@@ -226,16 +226,89 @@ static inline int normalize_c_microtask_cb(
     return 1;
 }
 
+static inline int is_plain_promise(const VmState *vm, const uint8_t *cage, uint64_t v) {
+    if ((v & PTAG_MASK) != PTAG_OBJECT || vm->promise_clean_epoch != vm->proto_epoch) return 0;
+    uint32_t p[6];
+    memcpy(p, cage + (uint32_t)v, sizeof(p));
+    return (p[0] & 0xffu) == CELL_PROMISE && p[2] == vm->promise_proto && p[5] == 0u;
+}
+
+/* Add `[on_fulfilled, on_rejected, child]` to a pending promise. */
+static int add_reaction(VmState *vm, uint8_t *cage, uint32_t p_off, uint32_t sv_f, uint32_t sv_r, uint32_t sv_child) {
+    uint32_t r_off; memcpy(&r_off, cage + p_off + 16, 4);
+    if (r_off == 0u) {
+        uint32_t sz = 40u; /* 16 + 6 * 4 */
+        if (vm->nursery_end < vm->nursery_ptr || vm->nursery_end - vm->nursery_ptr < sz) return 0;
+        uint32_t noff = vm->nursery_ptr; vm->nursery_ptr = noff + sz;
+        uint32_t ra[10] = {
+            CELL_SV_ARRAY, 6u, 3u, 0u, sv_f, sv_r, sv_child, SV_EMPTY, SV_EMPTY, SV_EMPTY
+        };
+        memcpy(cage + noff, ra, sizeof(ra));
+        memcpy(cage + p_off + 16, &noff, 4);
+        check_write_barrier(vm, cage, p_off, noff);
+        return 1;
+    }
+    uint8_t *ra = cage + r_off;
+    uint32_t rcap, rlen;
+    memcpy(&rcap, ra + 4, 4); memcpy(&rlen, ra + 8, 4);
+    if (rlen + 3u > rcap) return 0;
+    uint32_t *sl = (uint32_t *)(ra + 16);
+    sl[rlen] = sv_f; sl[rlen + 1u] = sv_r; sl[rlen + 2u] = sv_child;
+    uint32_t nl = rlen + 3u;
+    memcpy(ra + 8, &nl, 4);
+    check_write_barrier(vm, cage, r_off, sv_f);
+    check_write_barrier(vm, cage, r_off, sv_r);
+    check_write_barrier(vm, cage, r_off, sv_child);
+    return 1;
+}
+
+static inline void stage_job(VmState *vm, uint64_t callback, uint64_t arg, uint32_t child) {
+    vm->c_microtasks[vm->c_microtasks_len++] = (CMicrotaskJob){
+        .callback = callback, .arg = arg, .child = child
+    };
+}
+
+/* @ref LLP 0007.021#2.5 — run the job that adopts the plain promise `inner` into `child`.
+ * The caller checked `then`, `constructor` and the species. */
+int ibex_try_adopt_promise_fast(VmState *vm, uint8_t *cage, uint32_t inner, uint32_t child) {
+    uint32_t meta; memcpy(&meta, cage + inner, 4);
+    if (meta >> 16 == 0u) return add_reaction(vm, cage, inner, SV_UNDEFINED, SV_UNDEFINED, child | STAG_OBJECT);
+    if (meta >> 16 != 1u || vm->c_microtasks_len >= vm->c_microtasks_cap) return 0;
+    uint32_t sv; memcpy(&sv, cage + inner + 12, 4);
+    stage_job(vm, ETAG_UNDEFINED, unpack_sv(cage, sv), child);
+    return 1;
+}
+
+/* @ref LLP 0007.021#2.5 — an async function that did not suspend returns a new promise that is
+ * resolved with `val`. */
+static int complete_async_value(VmState *vm, uint8_t *cage, uint64_t val, uint64_t *out_val) {
+    if (vm->gc_stress != 0u) return 0;
+    uint32_t meta = CELL_PROMISE | (1u << 16), sv = SV_UNDEFINED;
+    if ((val & PTAG_MASK) == PTAG_OBJECT && !ibex_is_cached_non_thenable_obj(vm, cage, (uint32_t)val)) {
+        if (!is_plain_promise(vm, cage, val) || vm->c_microtasks_len >= vm->c_microtasks_cap) return 0;
+        meta = CELL_PROMISE;
+    } else if (!try_pack_sv_fast(vm, cage, val, &sv)) {
+        return 0;
+    }
+    if (vm->nursery_end - vm->nursery_ptr < 24u) return 0;
+    uint32_t off = vm->nursery_ptr;
+    vm->nursery_ptr = off + 24u;
+    uint32_t cell[6] = { meta, 0u, vm->promise_proto, sv, 0u, 0u };
+    memcpy(cage + off, cell, sizeof(cell));
+    if (meta == CELL_PROMISE) stage_job(vm, val, ETAG_UNDEFINED, off);
+    *out_val = PTAG_OBJECT | (uint64_t)off;
+    return 1;
+}
+
 /* `for await` over a sync iterator: return a pending promise and queue the job that resolves it
  * with `{ value, done }`. Handles a value that is not thenable and an unmodified fulfilled promise. */
 static int await_sync_value(VmState *vm, uint8_t *cage, uint64_t val, uint64_t done, uint64_t *out_val) {
     if (vm->gc_stress != 0u || vm->iter_result_shape == 0u || vm->c_microtasks_len >= vm->c_microtasks_cap
         || (done != ETAG_TRUE && done != ETAG_FALSE && done != ETAG_UNDEFINED)) return 0;
     if ((val & PTAG_MASK) == PTAG_OBJECT && !ibex_is_cached_non_thenable_obj(vm, cage, (uint32_t)val)) {
-        uint32_t inner[6];
+        uint32_t inner[4];
         memcpy(inner, cage + (uint32_t)val, sizeof(inner));
-        if ((inner[0] & 0xffu) != CELL_PROMISE || inner[0] >> 16 != 1u || inner[2] != vm->promise_proto
-            || inner[5] != 0u || vm->promise_clean_epoch != vm->proto_epoch) return 0;
+        if (inner[0] >> 16 != 1u || !is_plain_promise(vm, cage, val)) return 0;
         val = unpack_sv(cage, inner[3]);
     }
     uint32_t value_sv;
@@ -248,9 +321,7 @@ static int await_sync_value(VmState *vm, uint8_t *cage, uint64_t val, uint64_t d
         CELL_PROMISE, 0u, vm->promise_proto, SV_UNDEFINED, 0u, 0u
     };
     memcpy(cage + off, cells, sizeof(cells));
-    vm->c_microtasks[vm->c_microtasks_len++] = (CMicrotaskJob){
-        .callback = ETAG_UNDEFINED, .arg = PTAG_OBJECT | (uint64_t)off, .child = off + 24u
-    };
+    stage_job(vm, ETAG_UNDEFINED, PTAG_OBJECT | (uint64_t)off, off + 24u);
     *out_val = PTAG_OBJECT | (uint64_t)(off + 24u);
     return 1;
 }
@@ -264,6 +335,7 @@ int ibex_try_await_promise_pending_fast(
     uint32_t argc,
     uint64_t *out_val
 ) {
+    if (argc == 1u) return complete_async_value(vm, cage, args[0], out_val);
     if (argc == 2u) return await_sync_value(vm, cage, args[0], args[1], out_val);
 #ifdef IBEX_HOST_ASYNC_CONTEXT
     /* @ref LLP 0019.003#43-async-context — bind both continuations at registration in Rust. */
@@ -312,37 +384,9 @@ int ibex_try_await_promise_pending_fast(
     uint32_t sv_f, sv_r;
     if (!normalize_promise_cb_c(cage, args[1], &sv_f)
         || !normalize_promise_cb_c(cage, args[2], &sv_r)) return 0;
-    uint32_t r_off; memcpy(&r_off, p + 16, 4);
-    if (r_off == 0u) {
-        uint32_t sz = 40u; /* 16 + 6 * 4 */
-        if (vm->nursery_end < vm->nursery_ptr || vm->nursery_end - vm->nursery_ptr < sz) return 0;
-        uint32_t noff = vm->nursery_ptr; vm->nursery_ptr = noff + sz;
-        uint8_t *ra = cage + noff;
-        uint64_t w0 = (uint64_t)CELL_SV_ARRAY | (6ull << 32);
-        uint64_t w1 = 3ull;
-        memcpy(ra, &w0, 8); memcpy(ra + 8, &w1, 8);
-        uint32_t *sl = (uint32_t *)(ra + 16);
-        sl[0] = sv_f; sl[1] = sv_r; sl[2] = SV_UNDEFINED;
-        sl[3] = SV_EMPTY; sl[4] = SV_EMPTY; sl[5] = SV_EMPTY;
-        memcpy(p + 16, &noff, 4);
-        check_write_barrier(vm, cage, p_off, noff);
-        *out_val = ETAG_UNDEFINED;
-        return 1;
-    }
-    uint8_t *ra = cage + r_off;
-    uint32_t rcap, rlen;
-    memcpy(&rcap, ra + 4, 4); memcpy(&rlen, ra + 8, 4);
-    if (rlen + 3u <= rcap) {
-        uint32_t *sl = (uint32_t *)(ra + 16);
-        sl[rlen] = sv_f; sl[rlen + 1u] = sv_r; sl[rlen + 2u] = SV_UNDEFINED;
-        uint32_t nl = rlen + 3u;
-        memcpy(ra + 8, &nl, 4);
-        check_write_barrier(vm, cage, r_off, sv_f);
-        check_write_barrier(vm, cage, r_off, sv_r);
-        *out_val = ETAG_UNDEFINED;
-        return 1;
-    }
-    return 0;
+    if (!add_reaction(vm, cage, p_off, sv_f, sv_r, SV_UNDEFINED)) return 0;
+    *out_val = ETAG_UNDEFINED;
+    return 1;
 }
 
 static inline int coll_hash_sv_1b_or_num(
@@ -926,6 +970,42 @@ int ibex_try_ta_fill_byte_fast(
     return 1;
 }
 
+/* Resolve a pending promise for the job that owns it. Returns 0 without any effect on a miss. */
+int ibex_try_resolve_child_fast(VmState *vm, uint8_t *cage, uint32_t p_off, uint64_t val) {
+    uint8_t *p = cage + p_off;
+    uint32_t p_meta; memcpy(&p_meta, p, 4);
+    if (__builtin_expect((p_meta & 0xffu) != CELL_PROMISE || p_meta >> 16 != 0u, 0)) return 0;
+    if ((val & PTAG_MASK) == PTAG_OBJECT && !ibex_is_cached_non_thenable_obj(vm, cage, (uint32_t)val)) {
+        /* A job adopts the inner promise, as if it called its unmodified `then`. */
+        if ((uint32_t)val == p_off || vm->gc_stress != 0u || vm->c_microtasks_len >= vm->c_microtasks_cap
+            || !is_plain_promise(vm, cage, val)) return 0;
+        p_meta |= 0x3000u;
+        memcpy(p, &p_meta, 4);
+        stage_job(vm, val, ETAG_UNDEFINED, p_off);
+        return 1;
+    }
+    uint32_t res_sv;
+    if (!try_pack_sv_fast(vm, cage, val, &res_sv)) return 0;
+    uint32_t r_off; memcpy(&r_off, p + 16, 4);
+    uint32_t new_meta = (p_meta & 0x0000ffffu) | 0x2000u | (1u << 16);
+    if (r_off != 0u) {
+        const uint8_t *ra = cage + r_off;
+        uint32_t rlen; memcpy(&rlen, ra + 8, 4);
+        if (vm->c_microtasks_len + rlen / 3u > vm->c_microtasks_cap) return 0;
+        const uint32_t *sl = (const uint32_t *)(ra + 16);
+        uint32_t zero = 0u;
+        memcpy(p + 16, &zero, 4);
+        for (uint32_t i = 0u; i + 3u <= rlen; i += 3u) {
+            uint32_t c_sv = sl[i + 2u];
+            stage_job(vm, unpack_sv(cage, sl[i]), val, ((c_sv & 7u) == STAG_OBJECT) ? (c_sv & ~7u) : 0u);
+        }
+    }
+    memcpy(p, &new_meta, 4);
+    memcpy(p + 12, &res_sv, 4);
+    check_write_barrier(vm, cage, p_off, res_sv);
+    return 1;
+}
+
 /* @ref LLP 0007.022#21-pure-c-promiseresolve-boundcallback160--plain-object-awaitpromisethen572-callbacksrs-promisers-promise_es2024rs-dispatch_fast_w16c-dispatch_fast_w18c — pure-C BoundCallback::PromiseResolve(160) */
 int ibex_try_bound_promise_resolve_fast(
     VmState *vm,
@@ -935,110 +1015,11 @@ int ibex_try_bound_promise_resolve_fast(
     uint32_t argc,
     uint64_t *out_res
 ) {
-    uint8_t *p = cage + p_off;
-    uint32_t p_meta; memcpy(&p_meta, p, 4);
+    uint32_t p_meta; memcpy(&p_meta, cage + p_off, 4);
     if (__builtin_expect((p_meta & 0xffu) != CELL_PROMISE, 0)) return 0;
-    if (__builtin_expect((p_meta >> 16) != 0u, 0)) {
-        *out_res = ETAG_UNDEFINED;
-        return 2;
-    }
-    if (__builtin_expect((p_meta & 0x2000u) != 0u, 0)) return 0;
-    uint64_t val = (argc >= 1u) ? args[0] : ETAG_UNDEFINED;
-    if ((val & PTAG_MASK) == PTAG_OBJECT) {
-        uint32_t v_off = (uint32_t)val;
-        if (v_off == p_off) return 0;
-        uint32_t vm0; memcpy(&vm0, cage + v_off, 4);
-        if ((vm0 & 0xffu) == CELL_PROMISE) {
-            if (vm->promise_clean_epoch != vm->proto_epoch || vm->gc_stress != 0u) return 0;
-            uint32_t iproto, iprops; memcpy(&iproto, cage + v_off + 8, 4); memcpy(&iprops, cage + v_off + 20, 4);
-            if (iproto != vm->promise_proto || iprops != 0u) return 0;
-            uint32_t istate = vm0 >> 16;
-            if (istate == 0u) {
-                /* Pending inner Promise: attach reaction [undef, undef, p_off] directly in C! */
-                uint32_t new_meta = (p_meta & 0x0000ffffu) | 0x3000u;
-                uint32_t ir_off; memcpy(&ir_off, cage + v_off + 16, 4);
-                uint32_t p_sv = p_off | STAG_OBJECT;
-                if (ir_off == 0u) {
-                    uint32_t sz = 40u;
-                    if (vm->nursery_end < vm->nursery_ptr || vm->nursery_end - vm->nursery_ptr < sz) return 0;
-                    uint32_t noff = vm->nursery_ptr; vm->nursery_ptr = noff + sz;
-                    uint8_t *ra = cage + noff;
-                    uint64_t w0 = (uint64_t)CELL_SV_ARRAY | (6ull << 32), w1 = 3ull;
-                    memcpy(ra, &w0, 8); memcpy(ra + 8, &w1, 8);
-                    uint32_t *sl = (uint32_t *)(ra + 16);
-                    sl[0] = SV_UNDEFINED; sl[1] = SV_UNDEFINED; sl[2] = p_sv;
-                    sl[3] = SV_EMPTY; sl[4] = SV_EMPTY; sl[5] = SV_EMPTY;
-                    memcpy(p, &new_meta, 4);
-                    memcpy(cage + v_off + 16, &noff, 4);
-                    check_write_barrier(vm, cage, v_off, noff);
-                    *out_res = ETAG_UNDEFINED;
-                    return 2;
-                }
-                uint8_t *ra = cage + ir_off;
-                uint32_t rcap, rlen; memcpy(&rcap, ra + 4, 4); memcpy(&rlen, ra + 8, 4);
-                if (rlen + 3u <= rcap) {
-                    uint32_t *sl = (uint32_t *)(ra + 16);
-                    sl[rlen] = SV_UNDEFINED; sl[rlen + 1u] = SV_UNDEFINED; sl[rlen + 2u] = p_sv;
-                    uint32_t nl = rlen + 3u;
-                    memcpy(p, &new_meta, 4);
-                    memcpy(ra + 8, &nl, 4);
-                    check_write_barrier(vm, cage, ir_off, p_sv);
-                    *out_res = ETAG_UNDEFINED;
-                    return 2;
-                }
-                return 0;
-            } else if (istate == 1u) {
-                /* Already-fulfilled inner Promise: enqueue single adoption microtask [undef, res, p_off]! */
-                if (vm->c_microtasks_len >= vm->c_microtasks_cap) return 0;
-                uint32_t new_meta = (p_meta & 0x0000ffffu) | 0x3000u;
-                memcpy(p, &new_meta, 4);
-                uint32_t ires_sv; memcpy(&ires_sv, cage + v_off + 12, 4);
-                uint32_t idx = vm->c_microtasks_len;
-                vm->c_microtasks[idx].callback = ETAG_UNDEFINED;
-                vm->c_microtasks[idx].arg = unpack_sv(cage, ires_sv);
-                vm->c_microtasks[idx].child = p_off;
-                vm->c_microtasks[idx].pad = 0u;
-                vm->c_microtasks_len = idx + 1u;
-                *out_res = ETAG_UNDEFINED;
-                return 2;
-            } else {
-                return 0;
-            }
-        } else if (!ibex_is_cached_non_thenable_obj(vm, cage, v_off)) {
-            return 0;
-        }
-    }
-    uint32_t res_sv;
-    if (!try_pack_sv_fast(vm, cage, val, &res_sv)) return 0;
-    uint32_t r_off; memcpy(&r_off, p + 16, 4);
-    if (r_off != 0u) {
-        const uint8_t *ra = cage + r_off;
-        uint32_t rlen; memcpy(&rlen, ra + 8, 4);
-        uint32_t n_jobs = rlen / 3u;
-        if (vm->c_microtasks_len + n_jobs > vm->c_microtasks_cap) return 0;
-        const uint32_t *sl = (const uint32_t *)(ra + 16);
-        uint32_t new_meta = (p_meta & 0x0000ffffu) | 0x2000u | (1u << 16);
-        uint32_t zero = 0u;
-        memcpy(p, &new_meta, 4);
-        memcpy(p + 12, &res_sv, 4);
-        memcpy(p + 16, &zero, 4);
-        check_write_barrier(vm, cage, p_off, res_sv);
-        uint32_t idx = vm->c_microtasks_len;
-        for (uint32_t i = 0u; i + 3u <= rlen; i += 3u) {
-            uint32_t c_sv = sl[i + 2u];
-            uint32_t child_ptr = ((c_sv & 7u) == STAG_OBJECT) ? (c_sv & ~7u) : 0u;
-            vm->c_microtasks[idx].callback = unpack_sv(cage, sl[i]);
-            vm->c_microtasks[idx].arg = val;
-            vm->c_microtasks[idx].child = child_ptr;
-            vm->c_microtasks[idx].pad = 0u;
-            idx++;
-        }
-        vm->c_microtasks_len = idx;
-    } else {
-        uint32_t new_meta = (p_meta & 0x0000ffffu) | 0x2000u | (1u << 16);
-        memcpy(p, &new_meta, 4);
-        memcpy(p + 12, &res_sv, 4);
-        check_write_barrier(vm, cage, p_off, res_sv);
+    if (__builtin_expect((p_meta >> 16) == 0u, 1)) {
+        if (__builtin_expect((p_meta & 0x2000u) != 0u, 0)) return 0;
+        if (!ibex_try_resolve_child_fast(vm, cage, p_off, (argc >= 1u) ? args[0] : ETAG_UNDEFINED)) return 0;
     }
     *out_res = ETAG_UNDEFINED;
     return 2;

@@ -69,7 +69,7 @@ struct VerifiedJob {
 #[inline(always)]
 fn next_verified_job(vm: &mut Vm, in_frame: bool, _warmup: bool) -> Option<VerifiedJob> {
     let job = vm.roots.microtasks.front()?;
-    let settles_child = job.callback.is_undefined() && !job.child.is_null() && !job.is_reject;
+    let settles_child = settles_child(vm, job);
     if (!settles_child && (!job.child.is_null() || !job.callback.is_object()))
         || vm.roots.active_frames != usize::from(in_frame)
         || vm.roots.frames.is_empty()
@@ -155,27 +155,42 @@ fn next_verified_job(vm: &mut Vm, in_frame: bool, _warmup: bool) -> Option<Verif
     })
 }
 
-// @ref LLP 0007.021#2.5 — a leading job without a callback only settles its child, which usually
-// queues the next callback. Settle it here so the batch can go on. Returns `false` if the
-// ordinary drain must take the queue.
+fn settles_child(vm: &Vm, job: &MicrotaskJob) -> bool {
+    !job.child.is_null()
+        && !job.is_reject
+        && (job.callback.is_undefined() || is_promise(vm, job.callback))
+}
+
+// @ref LLP 0007.021#2.5 — a leading job without a callback only settles its child or adopts a
+// promise into it, which usually queues the next callback. Run it here so the batch can go on.
+// Returns `false` if the ordinary drain must take the queue.
 fn settle_children(vm: &mut Vm, in_frame: bool) -> bool {
     if !in_frame {
         vm.sync_heap_from_state();
         vm.sync_state_from_heap();
     }
-    while let Some(&MicrotaskJob {
-        callback,
-        arg,
-        child,
-        is_reject,
-        ..
-    }) = vm.roots.microtasks.front()
-        && callback.is_undefined()
-        && !child.is_null()
-        && !is_reject
+    while let Some(&job) = vm.roots.microtasks.front()
+        && settles_child(vm, &job)
     {
-        // A promise can need a reaction array, and thus a nursery cell.
-        if is_promise(vm, arg) || !forward::resolve(vm, child, arg) {
+        let adopts = job.callback.is_object();
+        if adopts && !adopts_directly(vm, job.callback) {
+            return false;
+        }
+        let (state, cage, child) = (vm.state.as_ptr(), vm.state.cage_base, job.child.raw());
+        // SAFETY: the queue roots the live promises. The C fast paths do not collect or
+        // reenter, and settle nothing on a miss.
+        let done = unsafe {
+            if adopts {
+                let inner = job.callback.as_ptr().unwrap().raw();
+                ibex_try_adopt_promise_fast(state, cage, inner, child)
+            } else {
+                ibex_try_resolve_child_fast(state, cage, child, job.arg.raw())
+            }
+        };
+        // A reaction array and a boxed number are nursery cells.
+        vm.heap.nursery_ptr = vm.state.nursery_ptr;
+        vm.state.record_box_floor = 0;
+        if done == 0 {
             return false;
         }
         vm.roots.microtasks.pop_front();
@@ -456,6 +471,15 @@ fn sync_iterator_values_keep_order_and_fuel() {
         }
         work();
     "#;
+    assert_eq!(
+        run_all_drains(source),
+        r#"..1..2.5..a..null..{"a":1}..[2]..;...3..{"b":1.5}..4..;....5..!6;....8..9..;..328350"#
+    );
+}
+
+/// Run `source` in the batched, ordinary and resumed drains. They must agree on `answer` and fuel.
+#[cfg(test)]
+fn run_all_drains(source: &str) -> String {
     let bytes = ibex_compile::compile_source(source, &Default::default()).unwrap();
     let run = |grant, ordinary| {
         let mut vm = Vm::new(crate::VmConfig {
@@ -478,12 +502,130 @@ fn sync_iterator_values_keep_order_and_fuel() {
         (crate::coerce::to_string_val(&mut vm, answer).unwrap(), fuel)
     };
     let batch = run(u64::MAX, false);
-    assert_eq!(
-        batch.0,
-        r#"..1..2.5..a..null..{"a":1}..[2]..;...3..{"b":1.5}..4..;....5..!6;....8..9..;..328350"#
-    );
     assert_eq!(batch, run(u64::MAX, true));
     assert_eq!(batch, run(500, false));
+    assert_eq!(batch, run(7, false));
+    batch.0
+}
+
+#[test]
+fn returned_promises_take_the_same_turns_as_in_node() {
+    // A dot is one turn of another async function. Node 26.13.1 prints the same line.
+    let source = r#"
+        const log = [];
+        const tick = async state => { while (state.on) { await undefined; log.push('.'); } };
+        const run = async (name, f) => {
+            const state = { on: true };
+            log.push(' ' + name);
+            tick(state);
+            try { log.push(await f()); } catch (e) { log.push('!' + e); }
+            state.on = false;
+            await undefined;
+        };
+        const p = Promise.resolve(1.5), late = async v => { await 0; return v; };
+        const give = async v => v, after = async v => { await 0; return v; };
+        const iterator = extra => ({ [Symbol.iterator]: () => ({ next: () => ({ value: 1 }), ...extra }) });
+        const first = async values => { for await (const v of values) return v; };
+        const fail = async values => { for await (const v of values) throw v; };
+        const work = async () => {
+            await run('value', () => give(1));
+            await run('object', () => give([2]));
+            await run('promise', () => give(p));
+            await run('call', () => give(give(give(3))));
+            await run('pending', () => give(late(4)));
+            await run('rejected', () => give(Promise.reject(5)));
+            await run('thenable', () => give({ then(r) { r(6); } }));
+            await run('getter', () => give({ get then() { throw 7; } }));
+            await run('resumed', () => after(p));
+            await run('reaction', () => p.then(() => p));
+            await run('executor', () => new Promise(r => { r(p); r(8); }));
+            await run('array', () => first([9]));
+            await run('return', () => first(iterator({ return: () => ({}) })));
+            await run('pending return', () => first(iterator({ return: () => ({ value: late(0) }) })));
+            await run('throw', () => fail([10]));
+            await run('throwing return', () => fail(iterator({ return() { throw 0; } })));
+            let sum = 0;
+            const all = [];
+            for (let n = 0; n < 100; n++) all.push(give(give(n)));
+            for (const one of all) sum += await one;
+            const same = give(p);
+            globalThis.answer = log.join('') + ' ' + sum + ' ' + (same === p);
+        };
+        work();
+    "#;
+    let expected = [
+        " value.1. object.2. promise...1.5. call....3. pending...4. rejected...!5. thenable..6.",
+        " getter.!7. resumed....1.5. reaction....1.5. executor...1.5. array....9. return.....1.",
+        " pending return......1. throw....!10. throwing return....!1. 4950 false",
+    ];
+    assert_eq!(run_all_drains(source), expected.concat());
+}
+
+#[test]
+fn adoption_reads_the_species_when_its_job_runs() {
+    let source = r#"
+        const log = [];
+        const give = async v => v;
+        const mark = async name => { for (let i = 0; i < 4; i++) { await 0; log.push(name + i); } };
+        const watch = (name, q) => q.then(v => log.push(name + v), e => log.push(name + '!' + e));
+        const work = async () => {
+            const p = Promise.resolve(5), r = Promise.resolve(6), s = Promise.resolve(7);
+            watch('p', give(p));
+            watch('r', give(r));
+            Object.defineProperty(p, 'constructor', { get() { log.push('get'); return Promise; } });
+            Object.defineProperty(r, 'constructor', { get() { throw 'late'; } });
+            mark('m');
+            await mark('n');
+            watch('s', give(s));
+            const then = Promise.prototype.then;
+            Promise.prototype.then = function(...args) { log.push('then'); return then.apply(this, args); };
+            Object.defineProperty(Promise, Symbol.species, { get() { log.push('species'); return this; } });
+            await mark('o');
+            globalThis.answer = log.join();
+        };
+        work();
+    "#;
+    assert_eq!(
+        run_all_drains(source),
+        "get,m0,n0,r!late,m1,n1,p5,m2,n2,m3,n3,species,o0,o1,s7,o2,o3"
+    );
+}
+
+#[test]
+fn adoption_reports_exhausted_fuel_and_memory() {
+    for (body, memory) in [("for (;;);", false), ("for (;;) all.push(new Array(1000).fill(1));", true)] {
+        let source = format!(
+            r#"
+            const all = [], p = Promise.resolve(1);
+            const give = async v => v;
+            globalThis.answer = 0;
+            give(p).then(() => {{ answer = 1; }}, () => {{ answer = 2; }});
+            Object.defineProperty(p, 'constructor', {{ get() {{ {body} }} }});
+            "#
+        );
+        let bytes = ibex_compile::compile_source(&source, &Default::default()).unwrap();
+        let mut vm = Vm::new(crate::VmConfig {
+            fuel_budget: if memory { u64::MAX } else { 10_000 },
+            max_heap_bytes: 16 << 20,
+            lockdown: false,
+            ..Default::default()
+        })
+        .unwrap();
+        vm.load_module(bytes).unwrap();
+        let mut result = vm.run_loaded_module_stepped();
+        for _ in 0..100 {
+            if !matches!(result, Ok(RunOutcome::OutOfFuel)) {
+                break;
+            }
+            result = vm.resume_with_fuel(10_000);
+        }
+        if memory {
+            assert!(matches!(result, Err(VmError::OutOfMemory)), "{result:?}");
+        } else {
+            assert!(matches!(result, Err(VmError::BudgetExceeded)), "{result:?}");
+        }
+        assert_eq!(vm.get_global("answer").as_f64(), Some(0.0));
+    }
 }
 
 #[cfg(all(test, feature = "aot-jobs", not(feature = "jit")))]

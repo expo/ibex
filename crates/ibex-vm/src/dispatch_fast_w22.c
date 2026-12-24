@@ -268,7 +268,7 @@ int ibex_try_construct_promise_fast(
 /*
  * Pure-C fast microtask drain loop (`drain_microtasks_stepped` fast path when
  * `!allow_pause && roots.microtasks.is_empty() && fuel_remaining_u64 == UINT64_MAX && !profiler`).
- * Drain direct adoptions and at most one JS callback. Only Rust can see whether the callback
+ * Resolve children directly and run at most one JS callback. Only Rust can see whether the callback
  * enqueued work ahead of the next staged job.
  *
  * Returns: 0 = progress, 1 = needs Rust fallback (remaining jobs left in `c_microtasks[0..len]`),
@@ -311,27 +311,13 @@ int32_t ibex_try_drain_c_microtasks_fast(VmState *vm, CallFrame *base_fp, uint64
             head = 0u;
         }
 
-        /* Case A: callback == undefined && child != 0 -> direct Promise adoption! */
-        if (job.callback == ETAG_UNDEFINED && job.child != 0u) {
-            uint64_t dummy = ETAG_UNDEFINED;
-            uint64_t arg_buf[1] = { job.arg };
-            int rk = ibex_try_bound_promise_resolve_fast(vm, cage, job.child, arg_buf, 1u, &dummy);
-            if (__builtin_expect(rk == 2, 1)) continue;
-            uint32_t rem = vm->c_microtasks_len - head;
-            if (rem > 0u) {
-                memmove(&vm->c_microtasks[1], &vm->c_microtasks[head], (size_t)rem * sizeof(CMicrotaskJob));
+        /* Case A: the job resolves its child, or adopts a promise into it. */
+        if (job.child != 0u) {
+            if (job.callback == ETAG_UNDEFINED) {
+                if (__builtin_expect(ibex_try_resolve_child_fast(vm, cage, job.child, job.arg), 1)) continue;
+            } else if (cage[(uint32_t)job.callback] == CELL_PROMISE && ibex_adopts_directly(vm, job.callback)) {
+                if (ibex_try_adopt_promise_fast(vm, cage, (uint32_t)job.callback, job.child)) continue;
             }
-            for (uint32_t i = rem + 1u; i < vm->c_microtasks_len; i++) {
-                vm->c_microtasks[i].callback = ETAG_UNDEFINED;
-                vm->c_microtasks[i].arg = ETAG_UNDEFINED;
-                vm->c_microtasks[i].child = 0u;
-                vm->c_microtasks[i].pad = 0u;
-            }
-            vm->c_microtasks[0] = job;
-            vm->c_microtasks_len = rem + 1u;
-            vm->fp = prev_fp; vm->entry_fp = prev_entry_fp; vm->cur_ip = prev_cur_ip;
-            vm->fuel_budget_left = budget;
-            return 1;
         }
 
         /* Case B: same-module verified ClosureCell with no child Promise (99% of async/await steps)! */

@@ -81,12 +81,11 @@ pub(super) fn target(vm: &Vm, id: u32, callback: Value, native: bool) -> Option<
     (promise != 0).then_some(HeapPtr32::new(promise))
 }
 
-// @ref LLP 0032.002#2.4 — leave old targets and promise adoption for
-// the prepared frame. They can need a write barrier or a reaction array.
-// Once attempted, a miss goes straight to the original bytecode.
+// @ref LLP 0032.002#2.4 — leave old targets for the prepared frame.
+// They can need a write barrier. Once attempted, a miss goes straight to the original bytecode.
 #[inline]
 pub(super) fn try_reuse(vm: &mut Vm, resolver: &mut Option<HeapPtr32>, arg: Value) -> bool {
-    let Some(promise) = resolver.take_if(|p| vm.heap.is_nursery(*p) && !is_promise(vm, arg)) else {
+    let Some(promise) = resolver.take_if(|p| vm.heap.is_nursery(*p)) else {
         return false;
     };
     let resolved = resolve(vm, promise, arg);

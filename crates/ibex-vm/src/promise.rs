@@ -325,14 +325,18 @@ pub fn resolve_promise(vm: &mut Vm, promise: HeapPtr32, val: Value) -> Result<()
         return settle_promise(scope.vm(), p_live, PROMISE_REJECTED, err);
     }
     if is_promise(vm, val) {
-        let p_ptr = val.as_ptr().unwrap();
-        let (has_own_props, proto_ok) = unsafe {
-            let pc = &*(vm.heap.ptr_to_raw(p_ptr) as *const PromiseCell);
-            (!pc.props.is_null(), pc.proto == vm.roots.intrinsics.promise_proto)
-        };
-        if proto_ok && !has_own_props && crate::object_fast::is_promise_then_clean(vm) {
-            // Adopt `inner` directly via `child = promise` (0 NativeFnCells / BoundCallbacks!).
-            return perform_promise_then(vm, p_ptr, Value::UNDEFINED, Value::UNDEFINED, promise);
+        // @ref LLP 0007.021#2.5 — NewPromiseResolveThenableJob for an unmodified `then`. The
+        // inner promise takes the place of the callback, so the job needs no function.
+        if crate::promise_es2024::is_plain_promise_cell(vm, val)
+            && crate::object_fast::is_promise_then_clean(vm)
+        {
+            return vm.enqueue_microtask(MicrotaskJob {
+                callback: val,
+                arg: Value::UNDEFINED,
+                child: promise,
+                is_reject: false,
+                host: false,
+            });
         }
     }
     // Check for thenable object (`.then` callable); fast-path non-thenable plain objects.
@@ -349,30 +353,11 @@ pub fn resolve_promise(vm: &mut Vm, promise: HeapPtr32, val: Value) -> Result<()
             return settle_promise(scope.vm(), p_live, PROMISE_REJECTED, exc);
         }
         if is_callable(scope.vm_ref(), then_fn) {
-            let h_then = scope.root(then_fn);
             let p_live = scope.get_ptr(h_p);
-            let (res_fn, rej_fn) = make_resolver_pair(scope.vm(), p_live)?;
-            let h_res = scope.root(res_fn);
-            let h_rej = scope.root(rej_fn);
-            let helper_fn = alloc_native_fn(scope.vm(), BuiltinId::PromiseResolve as u32, "", 1)?;
-            let h_helper = scope.root(Value::from_object(helper_fn));
-            let job_fn = alloc_native_fn(scope.vm(), BuiltinId::BoundCallback as u32, "", u32::MAX)?;
-            let h_live = scope.get(h_helper);
             let v_live = scope.get(h_val);
-            let tf_live = scope.get(h_then);
-            let res_live = scope.get(h_res);
-            let rej_live = scope.get(h_rej);
-            let vm = scope.vm();
-            vm.attach_bound_callback(
-                job_fn,
-                BoundCallback::BoundFn {
-                    target: h_live,
-                    this_arg: v_live,
-                    preset_args: vec![tf_live, res_live, rej_live],
-                },
-            );
-            enqueue_callback(vm, MicrotaskJob {
-                callback: Value::from_object(job_fn),
+            let callback = thenable_job(scope.vm(), p_live, v_live, then_fn)?;
+            enqueue_callback(scope.vm(), MicrotaskJob {
+                callback,
                 arg: Value::UNDEFINED,
                 child: HeapPtr32::NULL,
                 is_reject: false,
@@ -385,6 +370,46 @@ pub fn resolve_promise(vm: &mut Vm, promise: HeapPtr32, val: Value) -> Result<()
         return settle_promise(scope.vm(), p_live, PROMISE_FULFILLED, v_live);
     }
     settle_promise(vm, promise, PROMISE_FULFILLED, val)
+}
+
+/// Make the function that runs `PromiseResolveThenableJob` for `promise`.
+fn thenable_job(
+    vm: &mut Vm,
+    promise: HeapPtr32,
+    thenable: Value,
+    then_fn: Value,
+) -> Result<Value, OutOfMemory> {
+    let mut scope = vm.root_scope();
+    let h_val = scope.root(thenable);
+    let h_then = scope.root(then_fn);
+    let (res_fn, rej_fn) = make_resolver_pair(scope.vm(), promise)?;
+    let h_res = scope.root(res_fn);
+    let h_rej = scope.root(rej_fn);
+    let helper_fn = alloc_native_fn(scope.vm(), BuiltinId::PromiseResolve as u32, "", 1)?;
+    let h_helper = scope.root(Value::from_object(helper_fn));
+    let job_fn = alloc_native_fn(scope.vm(), BuiltinId::BoundCallback as u32, "", u32::MAX)?;
+    let bound = BoundCallback::BoundFn {
+        target: scope.get(h_helper),
+        this_arg: scope.get(h_val),
+        preset_args: vec![scope.get(h_then), scope.get(h_res), scope.get(h_rej)],
+    };
+    scope.vm().attach_bound_callback(job_fn, bound);
+    Ok(Value::from_object(job_fn))
+}
+
+/// Whether the job that adopts `inner` can attach a reaction directly. Other code can have
+/// changed the species or a `constructor` after the job was queued.
+fn adopts_directly(vm: &mut Vm, inner: Value) -> bool {
+    crate::promise_es2024::is_plain_promise_cell(vm, inner)
+        && crate::object_fast::is_promise_combinator_clean(vm)
+}
+
+/// [`adopts_directly`] for the C drain, which cannot check the species.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn ibex_adopts_directly(state: *mut crate::abi::VmState, inner: u64) -> u32 {
+    // SAFETY: the C drain passes the state of a live VM.
+    let mut vm = unsafe { crate::slow::vm_from_state(state) };
+    adopts_directly(&mut vm, Value(inner)).into()
 }
 
 /// Execute a queued `PromiseResolveThenableJob(thenable, thenFn, resolve, reject)`.
@@ -601,6 +626,18 @@ unsafe extern "C" {
         base_fp: *mut crate::abi::CallFrame,
         base_regs: *mut u64,
     ) -> i32;
+    fn ibex_try_adopt_promise_fast(
+        vm: *mut crate::abi::VmState,
+        cage: *mut u8,
+        inner: u32,
+        child: u32,
+    ) -> i32;
+    fn ibex_try_resolve_child_fast(
+        vm: *mut crate::abi::VmState,
+        cage: *mut u8,
+        child: u32,
+        val: u64,
+    ) -> i32;
 }
 
 mod batch;
@@ -690,8 +727,11 @@ pub(crate) fn drain_microtasks_stepped(
             vm.pause_pending = false;
             return Ok(DrainStepOutcome::PausedQueue);
         }
-        let need_extra = allow_pause
-            && vm.roots.microtasks.front().is_some_and(|j| is_js_invoking_native_job(vm, j.callback));
+        let callback = vm.roots.microtasks[0].callback;
+        let adopts = is_promise(vm, callback);
+        let direct = adopts && adopts_directly(vm, callback);
+        let need_extra =
+            allow_pause && !direct && (adopts || is_js_invoking_native_job(vm, callback));
         let min_fuel = if need_extra { 2 } else { 1 };
         if vm.state.fuel_remaining_u64 < min_fuel {
             return if allow_pause {
@@ -706,8 +746,23 @@ pub(crate) fn drain_microtasks_stepped(
         let mut scope = vm.root_scope();
         let h_cb = scope.root(job.callback);
         let h_arg = scope.root(job.arg);
-        let h_child = (!job.child.is_null()).then(|| scope.root(Value::from_object(job.child)));
+        let mut h_child = (!job.child.is_null()).then(|| scope.root(Value::from_object(job.child)));
 
+        if direct {
+            let inner = job.callback.as_ptr().unwrap();
+            perform_promise_then(scope.vm(), inner, Value::UNDEFINED, Value::UNDEFINED, job.child)
+                .map_err(|_| VmError::OutOfMemory)?;
+            continue;
+        }
+        if adopts {
+            // The original `then` calls user code here, so it needs a real job function.
+            let then_fn = alloc_native_fn(scope.vm(), BuiltinId::PromiseThen as u32, "", 0)
+                .map_err(|_| VmError::OutOfMemory)?;
+            let (inner, child) = (scope.get(h_cb), scope.get_ptr(h_child.take().unwrap()));
+            let cb = thenable_job(scope.vm(), child, inner, Value::from_object(then_fn))
+                .map_err(|_| VmError::OutOfMemory)?;
+            scope.set(h_cb, cb);
+        }
         let cb = scope.get(h_cb);
         let arg = scope.get(h_arg);
         if is_callable(scope.vm_ref(), cb) {
@@ -766,6 +821,9 @@ pub(crate) fn drain_microtasks_stepped(
                     scope.vm().state.status = DISPATCH_OK;
                     scope.vm().overdraw_exceeded = false;
                     return Err(VmError::BudgetExceeded);
+                }
+                if res.is_err() && scope.vm_ref().memory_exhausted() {
+                    return Err(VmError::OutOfMemory);
                 }
                 match res {
                     Ok(v) => {

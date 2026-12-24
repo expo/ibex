@@ -203,7 +203,7 @@ pub fn builtin_promise_try(vm: &mut Vm, this_val: Value, args: &[Value]) -> Resu
 
 /// Fast check: `val` is a plain `PromiseCell` with unmodified prototype and no own properties.
 #[inline(always)]
-fn is_plain_promise_cell(vm: &Vm, val: Value) -> bool {
+pub(crate) fn is_plain_promise_cell(vm: &Vm, val: Value) -> bool {
     if !is_promise(vm, val) {
         return false;
     }
@@ -1143,8 +1143,20 @@ pub fn builtin_promise_combinator_es2024(
 ///   resolves `val` with intrinsic `PromiseResolve(%Promise%, val)` and returns a fresh Promise
 ///   that one job later resolves with `{ value, done }`. Only a pending or unusual `val` needs
 ///   `AsyncFromSyncFulfill(done)` as the callback of that job.
+/// - `argc == 1` (`(val)`): the return of an async function that did not suspend: returns a
+///   fresh Promise resolved with `val`, as `Call(promiseCapability.[[Resolve]], undefined, val)`.
 pub fn builtin_await_promise_then(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
     // @ref LLP 0007.017#25-dense-array-higher-order-methods-faster-objectrest--async--await-microtask-fast-path-fast_pathsrs-array_genericrs-iter_opsrs-promise_es2024rs-promisers-dispatch_fast_extrac — direct microtask enqueue for non-thenables & plain Promises
+    if args.len() == 1 {
+        let mut scope = vm.root_scope();
+        let h_val = scope.root(args[0]);
+        let p = alloc_promise(scope.vm()).map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+        let h_p = scope.root(Value::from_object(p));
+        let val = scope.get(h_val);
+        crate::promise::resolve_promise(scope.vm(), p, val)
+            .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+        return Ok(scope.get(h_p));
+    }
     if args.len() == 2 {
         let val = args[0];
         let done = unsafe { value_to_bool(vm.heap.cage_base(), args[1]) };

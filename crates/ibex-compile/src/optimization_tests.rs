@@ -659,7 +659,7 @@ fn async_without_suspension_needs_no_driver() {
         let body = code(&bytes, name);
         assert_eq!(count(&body, Opcode::NewCell), 0);
         assert_eq!(count(&body, Opcode::Construct), 0);
-        assert!(count(&body, Opcode::CallThis1) >= 2);
+        assert!(count(&body, Opcode::CallBuiltin) >= 1);
     }
     for source in [
         "async function f(p = 1) { return p; }",

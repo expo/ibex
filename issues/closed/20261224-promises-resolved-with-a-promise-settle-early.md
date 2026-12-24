@@ -1,6 +1,7 @@
 # Promises resolved with a Promise settle early
 
-**Status:** Open
+**Status:** Closed
+**Resolution:** Resolving a promise with a promise queues a job that adopts it, as in Node.
 **Systems:** ibex-vm
 **Author:** Charlie Cheever
 **Date:** 2026-12-24
