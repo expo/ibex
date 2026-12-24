@@ -19,7 +19,10 @@ record Plan:
 
 const CALL = 1
 const ENTRY = 2
+const LOOKUP = 4
 const BACK = 2
+const METHOD = 3
+const ALL_LOCATIONS = 31
 const VIA_CALL = 1
 const VIA_JOIN = 2
 
@@ -116,7 +119,12 @@ fn continuation(op: Op, i: u32, writes: u32, edit plan: Plan) -> bool:
 	if op.dst >= 256: return false
 	plan.writes = writes
 	if (op.flags & CALL) != 0:
-		plan.action = CALL | (op.dst << 8)
+		// A method enters only after the lookup has finished. A guard
+		// miss keeps the resolved value. No proof predates the lookup.
+		let method = (op.flags & LOOKUP) != 0
+		if method and (op.writes & ALL_LOCATIONS) != ALL_LOCATIONS: return false
+		let phase = METHOD if method else CALL
+		plan.action = phase | (op.dst << 8)
 		plan.resume = op.first
 	else if op.first > 0 and op.first <= i:
 		plan.action = BACK
@@ -202,14 +210,30 @@ law resume_position(i: u32, successor: u32, flags: u32, dst: u8):
 	var op: Op
 	op.first = successor
 	op.dst = u32(dst)
+	op.writes = ALL_LOCATIONS
 	op.flags = flags
 	var plan: Plan
 	let ok = continuation(op, i, 0, edit plan)
 	assert ok
 	if (flags & CALL) != 0:
-		assert (plan.action & 255) == CALL and plan.resume == successor
+		if (flags & LOOKUP) != 0:
+			assert (plan.action & 255) == METHOD
+		else:
+			assert (plan.action & 255) == CALL
+		assert plan.resume == successor
 		assert plan.action >> 8 == u32(dst)
 	else if successor > 0 and successor <= i:
 		assert plan.action == BACK and plan.resume == successor
 	else:
 		assert plan.action == 0 and plan.resume == 0
+
+law method_lookup(writes: u32, dst: u8):
+	var op: Op
+	op.flags = CALL | LOOKUP
+	op.writes = writes
+	op.dst = u32(dst)
+	op.first = 2
+	var plan: Plan
+	if continuation(op, 1, writes, edit plan):
+		assert (writes & ALL_LOCATIONS) == ALL_LOCATIONS
+		assert (plan.action & 255) == METHOD and plan.resume == 2

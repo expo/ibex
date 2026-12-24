@@ -1,4 +1,4 @@
-//! @ref LLP 0037.000.001#5-recover-exactly-once — rederive all class checks at verified direct calls.
+//! @ref LLP 0037.000.001#5-recover-exactly-once — rederive all class checks at verified calls.
 use super::{Input, Program};
 use crate::{
     profile::RESULT,

@@ -164,7 +164,7 @@ impl<'a> Reference<'a> {
                     self.links.push([source, f.fn_id + 2]);
                 }
                 if op.callee != 0 {
-                    let call = CallSite::at(inst).ok_or("missing direct call")?;
+                    let call = CallSite::at(inst).ok_or("missing predicted call")?;
                     let target = &self.program.bodies[op.callee - 1];
                     for (k, r) in target.live_in[0].iter().enumerate() {
                         if u16::from(r) >= target.meta.num_params {

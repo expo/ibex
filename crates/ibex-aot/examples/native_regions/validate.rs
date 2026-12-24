@@ -20,6 +20,7 @@ pub struct Stats {
     pub across_calls: usize,
     pub across_joins: usize,
     pub calls: usize,
+    pub methods: usize,
     pub backedges: usize,
     pub predicted: usize,
     graph: ssa::Counts,
@@ -245,8 +246,25 @@ pub fn validate(
                     }
                 }
                 stats.calls += 1;
+                let phase = if let Some(call) = CallSite::at(inst)
+                    && let Some((atom, _)) = call.lookup
+                {
+                    let receiver = call.receiver.ok_or_else(|| error("method receiver"))?;
+                    if flow.step(i).input(receiver).is_none()
+                        || op.base != receiver
+                        || op.key != atom
+                        || op.writes != ibex_aot::program::Locations::ALL
+                        || row[18] != u32::from(ibex_aot::program::Locations::ALL)
+                    {
+                        return Err(error("method lookup"));
+                    }
+                    stats.methods += 1;
+                    3
+                } else {
+                    1
+                };
                 (
-                    1 | (u32::from(dst) << 8),
+                    phase | (u32::from(dst) << 8),
                     inst.pc + inst.len,
                     Phase::Returned,
                 )
