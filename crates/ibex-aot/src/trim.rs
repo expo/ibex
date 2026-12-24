@@ -4,10 +4,13 @@
 //! subsystems (`JSON`, `Date`, `RegExp`, `TypedArray`/`DataView`, `Collections`, `Promise`,
 //! `URI/structuredClone`) the module can reach. Whenever dynamic reflection (`globalThis`, `eval`,
 //! `Function`, `Reflect`, `Proxy`, `structuredClone`) is present, conservatively enables **all**
-//! subsystems so ES2024 semantics are never violated.
+//! subsystems so ES2024 semantics are never violated. `globalThis` itself only counts once its
+//! value leaves fixed-name accesses.
 
-use ibex_bc::format::ModuleView;
-use ibex_bc::{DecodedOp, FUNC_FLAG_ASYNC, decode_all};
+use ibex_bc::format::{ExceptionHandler, ModuleView};
+use ibex_bc::liveness::{op_normal_succs, op_use_def};
+use ibex_bc::{DecodedInst, DecodedOp, FUNC_FLAG_ASYNC, decode_all};
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct RequiredSubsystems {
@@ -127,21 +130,69 @@ const ITERATOR_HELPERS_TRIGGER_STRINGS: &[&str] = &[
     "find",
 ];
 
-/// Built-ins and host hooks the compiler reads via `LoadGlobal r; GetById r, r, name` so
-/// classic-script lexicals cannot shadow them (`LLP 0005.003`). Restricting the skip to these
-/// names keeps `--aot-size` trimming working for module bundles without losing escape detection
-/// when user code aliases `globalThis` onto another property (`let g = globalThis; g = g.gg; g[k]`).
-const COMPILER_GLOBAL_READ_STRINGS: &[&str] = &[
-    "Object",
-    "Promise",
-    "Reflect",
-    "Symbol",
-    "SuppressedError",
-    "__ibex_import_builtin",
-    "__ibex_link_source",
-    "__ibex_bundle_location",
-    "__ibex_drain_ticks",
-];
+/// Whether the `globalThis` loaded into `reg` by `insts[start]` can go anywhere but a read, write
+/// or test under a fixed name. Those names are in the string pool, which the caller has already
+/// scanned. A call receiver, stored value, capture or computed key can hand the object to code
+/// that builds a name at run time, in any function of the module.
+fn global_escapes(
+    insts: &[DecodedInst],
+    handlers: &[ExceptionHandler],
+    pcs: &BTreeMap<usize, usize>,
+    num_regs: u16,
+    start: usize,
+    reg: u8,
+) -> bool {
+    let fixed_key = |at: usize, key: u8| {
+        insts[at.saturating_sub(2)..at]
+            .iter()
+            .rev()
+            .find(|i| op_use_def(i.op, num_regs).1.contains(key))
+            .is_some_and(|i| matches!(i.op, DecodedOp::LoadStr { .. }))
+    };
+    let mut seen = BTreeSet::new();
+    let mut work = vec![(start + 1, reg)];
+    while let Some((at, r)) = work.pop() {
+        if at >= insts.len() || !seen.insert((at, r)) {
+            continue;
+        }
+        let op = insts[at].op;
+        let (uses, defs) = op_use_def(op, num_regs);
+        if uses.contains(r) {
+            match op {
+                DecodedOp::GetById { .. } | DecodedOp::TypeOf { .. } => {}
+                DecodedOp::PutById { val, .. } if val != r => {}
+                DecodedOp::In { key, obj, .. } if obj == r && key != r && fixed_key(at, key) => {}
+                DecodedOp::Mov { dst, .. } if dst != r => {
+                    work.extend(
+                        op_normal_succs(op, at, insts.len(), pcs)
+                            .into_iter()
+                            .flatten()
+                            .map(|s| (s, dst)),
+                    );
+                }
+                _ => return true,
+            }
+        }
+        // A handler still sees the value the instruction would have overwritten.
+        for h in handlers {
+            if (h.try_start as usize..h.try_end as usize).contains(&insts[at].pc)
+                && h.exc_reg != u16::from(r)
+                && let Some(&to) = pcs.get(&(h.handler_pc as usize))
+            {
+                work.push((to, r));
+            }
+        }
+        if !defs.contains(r) {
+            work.extend(
+                op_normal_succs(op, at, insts.len(), pcs)
+                    .into_iter()
+                    .flatten()
+                    .map(|s| (s, r)),
+            );
+        }
+    }
+    false
+}
 
 /// Conservatively compute which optional ES2024 subsystems an `.ibc` module can reach.
 pub fn analyze_required_subsystems(view: &ModuleView<'_>) -> RequiredSubsystems {
@@ -200,29 +251,25 @@ pub fn analyze_required_subsystems(view: &ModuleView<'_>) -> RequiredSubsystems 
         let Ok(insts) = decode_all(code) else {
             return RequiredSubsystems::all();
         };
-        let mut has_global_or_this = false;
+        let Some(handlers) = view.function_handlers(fid) else {
+            return RequiredSubsystems::all();
+        };
+        let pcs: BTreeMap<_, _> = insts
+            .iter()
+            .enumerate()
+            .map(|(i, inst)| (inst.pc, i))
+            .collect();
+        let mut has_this = false;
         let mut has_dynamic_lookup = false;
-        let mut insts = insts.iter().peekable();
-        while let Some(inst) = insts.next() {
+        for (i, inst) in insts.iter().enumerate() {
             match inst.op {
-                // `LoadGlobal r; GetById r, r, name` for compiler-internal built-in and host-hook
-                // reads does not hand `globalThis` to user dynamic indexing (`GetByVal`).
-                DecodedOp::LoadGlobal(r)
-                    if insts.peek().is_some_and(|next| {
-                        matches!(
-                            next.op,
-                            DecodedOp::GetById { dst, obj, atom, .. }
-                                if dst == r
-                                    && obj == r
-                                    && view.string_entry(u32::from(atom)).is_some_and(|e| {
-                                        !e.is_two_byte
-                                            && core::str::from_utf8(e.raw)
-                                                .is_ok_and(|s| COMPILER_GLOBAL_READ_STRINGS.contains(&s))
-                                    })
-                        )
-                    }) => {}
-                DecodedOp::LoadGlobal(_) | DecodedOp::LoadThis(_) => {
-                    has_global_or_this = true;
+                DecodedOp::LoadGlobal(r) => {
+                    if global_escapes(&insts, &handlers, &pcs, meta.num_regs, i, r) {
+                        return RequiredSubsystems::all();
+                    }
+                }
+                DecodedOp::LoadThis(_) => {
+                    has_this = true;
                 }
                 DecodedOp::GetByVal { .. } => {
                     has_dynamic_lookup = true;
@@ -247,7 +294,7 @@ pub fn analyze_required_subsystems(view: &ModuleView<'_>) -> RequiredSubsystems 
                 _ => {}
             }
         }
-        if has_global_or_this && has_dynamic_lookup {
+        if has_this && has_dynamic_lookup {
             return RequiredSubsystems::all();
         }
     }
@@ -389,6 +436,13 @@ mod tests {
         let cases = [
             "globalThis.gg = globalThis; function look(k) { let g = globalThis; g = g.gg; return g[k]; } look(['Da', 'te'].join(''));",
             "globalThis.gg = globalThis; function look(g, k) { g = globalThis; g = g.gg; return g[k]; } look(0, ['Da', 'te'].join(''));",
+            // The lookup need not be in the function that reads `globalThis`.
+            "function set() { globalThis.gg = globalThis; } function look(k) { return gg[k]; } set(); look(['Da', 'te'].join(''));",
+            "function get(k) { return (x => x[k])(globalThis); } get(['Da', 'te'].join(''));",
+            "globalThis.f = function () { return this; }; const g = globalThis.f(); const look = k => g[k]; look('Da' + 'te');",
+            "const g = globalThis; const look = k => g[k]; look(['Da', 'te'].join(''));",
+            "let g = 1; try { g = globalThis; g.missing(); } catch { g = [g]; }",
+            "const has = k => k in globalThis; has(['Da', 'te'].join(''));",
         ];
         for src in cases {
             let bytes = compile_source(src, &CompileOptions::default()).expect("compile");
@@ -397,6 +451,26 @@ mod tests {
                 analyze_required_subsystems(&view),
                 RequiredSubsystems::all(),
                 "aliased globalThis property read followed by dynamic lookup must keep all subsystems: {src}"
+            );
+        }
+    }
+
+    #[test]
+    fn fixed_global_names_keep_unused_subsystems_out() {
+        use ibex_compile::{CompileOptions, compile_source};
+
+        let cases = [
+            "globalThis.answer = 3; const a = [1, 2]; let i = 1; a[i] + globalThis.answer;",
+            "if (typeof globalThis.x === 'undefined') globalThis.x = [1, 2]; const at = i => globalThis.x[i]; at(1);",
+            "const g = globalThis; g.x = 1; let i = 0; [4, 5][i] + g.x;",
+        ];
+        for src in cases {
+            let bytes = compile_source(src, &CompileOptions::default()).expect("compile");
+            let view = verify_module_header(&bytes).expect("verify");
+            assert_eq!(
+                analyze_required_subsystems(&view),
+                RequiredSubsystems::none(),
+                "{src}"
             );
         }
     }

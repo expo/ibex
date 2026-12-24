@@ -402,13 +402,14 @@ export function init(host, handle) {
       }
       return result;
     };
-    for (const key of ["arch","platform","availableParallelism","endianness","homedir","tmpdir",
-      "hostname","type","machine","version","release","totalmem","freemem","uptime"]) {
-      const value = osMod[key];
-      value[Symbol.toPrimitive] = () => value();
-    }
   } else {
     osMod.cpus = () => [{model:"cpu", speed:0, times:{user:0, nice:0, sys:0, idle:0, irq:0}}];
+  }
+  // Windows has no osQuery, so some of these are missing there.
+  for (const key of ["arch","platform","availableParallelism","endianness","homedir","tmpdir",
+    "hostname","type","machine","version","release","totalmem","freemem","uptime"]) {
+    const value = osMod[key];
+    if (value) value[Symbol.toPrimitive] = () => value();
   }
 
   // --- node:fs ---

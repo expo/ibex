@@ -197,9 +197,14 @@ test('assertions retain mode and count',async t => {
 // moving heap. Collect at every allocation to expose a pointer held too long.
 #[test]
 fn native_value_paths_match_node_and_survive_every_collection() {
+    // Report every failure at once: CI builds platforms and features that a
+    // local run does not.
+    let mut failures = Vec::new();
     for name in [
         "native-values.mjs", "host-leaves.mjs", "node-globals.mjs", "module-calls.mjs", "module-constructs.mjs",
-        "inspect-plain.mjs", "stream-delivery.mjs", "error-stacks.mjs", "env-proxy.mjs", "microtask-context.mjs", "microtask-queue.mjs", "remembered-values.mjs", "abort-signals.mjs", "url-parse.mjs", "dict-methods.mjs", "checkpoint-order.mjs", "byte-leaves.mjs",
+        "inspect-plain.mjs", "stream-delivery.mjs", "error-stacks.mjs", "env-proxy.mjs", "microtask-context.mjs", "microtask-queue.mjs", "remembered-values.mjs", "abort-signals.mjs", "url-parse.mjs", "checkpoint-order.mjs", "byte-leaves.mjs",
+        #[cfg(feature = "net")]
+        "dict-methods.mjs",
     ] {
         let file = format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
         for stress in ["0", "1"] {
@@ -208,10 +213,12 @@ fn native_value_paths_match_node_and_survive_every_collection() {
                 .arg(&file)
                 .output()
                 .unwrap();
-            assert!(out.status.success(), "{name}: {out:?}");
-            assert_eq!(out.stdout, b"ok\n", "{name}");
+            if !out.status.success() || out.stdout != b"ok\n" {
+                failures.push(format!("{name}, GC stress {stress}: {out:?}"));
+            }
         }
     }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 // @ref LLP 0001#8 — import reads bypass the export getter's frame. Live and

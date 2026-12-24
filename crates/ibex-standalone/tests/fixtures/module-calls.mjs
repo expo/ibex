@@ -45,7 +45,7 @@ assert.equal(sum, 5050);
 
 function* emits() { for (let i = 1; i < 5; i++) yield e.emit('nested', i); }
 assert.deepEqual([...emits()], [true, true, true, true]);
-assert.equal(util.inspect({ a: { [util.inspect.custom]() { return path.join('q', 'r'); } } }), '{ a: q/r }');
+assert.equal(util.inspect({ a: { [util.inspect.custom]() { return path.posix.join('q', 'r'); } } }), '{ a: q/r }');
 
 const t = new Transform({
   transform(chunk, _, done) {
