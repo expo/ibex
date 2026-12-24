@@ -27,6 +27,8 @@ extern int32_t ibex_dispatch_enter(
     uint32_t budget
 );
 extern uint32_t ibex_own_data_slot(const VmState *vm, uint32_t shape, uint32_t mod_str_id);
+extern int32_t ibex_sort_scratch_charge(VmState *vm, size_t bytes);
+extern void ibex_sort_scratch_release(VmState *vm, size_t bytes);
 extern void ibex_slow_array_hof_charge(VmState *vm, uint32_t units);
 extern int32_t ibex_slow_flat_map_push_proxy(VmState *vm, uint64_t out_arr, uint64_t proxy_val) IBEX_COLD;
 
@@ -140,13 +142,27 @@ static int w25_charge_sort_blocks(
     return 1;
 }
 
+static inline void *w25_sort_heap_alloc(VmState *vm, size_t bytes) {
+    if (!ibex_sort_scratch_charge(vm, bytes)) return NULL;
+    void *p = malloc(bytes);
+    if (!p) ibex_sort_scratch_release(vm, bytes);
+    return p;
+}
+
+static inline void w25_sort_heap_free(VmState *vm, void *p, size_t bytes) {
+    if (p) {
+        free(p);
+        ibex_sort_scratch_release(vm, bytes);
+    }
+}
+
 /*
  * Check whether comparator bytecode `bc` is one of the verified zero-side-effect numeric
  * comparators (`a - b`, `b - a`, `a.p - b.p`, `b.p - a.p`, or `({p:a}, {p:b}) => b - a`).
  * Never inline into `ibex_try_array_sort_fast`, which may nest via general JS comparators.
  * Returns: 0 = bail with no side effects, 1 = sorted in-place in pure C, 2 = interrupted/budget.
  */
-static int __attribute__((noinline)) w25_sort_specialized_inner(
+__attribute__((noinline)) int ibex_try_array_sort_specialized_fast(
     VmState *vm,
     uint8_t *cage,
     CallFrame *fp,
@@ -161,6 +177,10 @@ static int __attribute__((noinline)) w25_sort_specialized_inner(
 ) {
     if (__builtin_expect(alen > 65536u || cfm->code == NULL, 0)) return 0;
     const uint8_t *bc = cfm->code;
+    union {
+        double dbl[2048];
+        SortKeySv kv[2048];
+    } stack_buf;
 
     /* Pattern 1: `(a, b) => a - b` or `(a, b) => b - a` on `PackedDouble` (`ek == 0u`).
      * Bytecode (6 bytes): `OP_SUB rd, ra, rb; OP_RET rd` where `{ra, rb} == {0, 1}`. */
@@ -168,12 +188,13 @@ static int __attribute__((noinline)) w25_sort_specialized_inner(
         uint8_t ra = bc[2], rb = bc[3];
         if ((ra == 0u && rb == 1u) || (ra == 1u && rb == 0u)) {
             int desc = (ra == 1u);
-            double stack_a[1024], stack_b[1024];
             double *heap_buf = NULL;
-            double *buf_a = stack_a;
-            double *buf_b = stack_b;
+            size_t heap_bytes = 0u;
+            double *buf_a = stack_buf.dbl;
+            double *buf_b = stack_buf.dbl + 1024u;
             if (alen > 1024u) {
-                heap_buf = (double *)malloc((size_t)alen * 2u * sizeof(double));
+                heap_bytes = (size_t)alen * 2u * sizeof(double);
+                heap_buf = (double *)w25_sort_heap_alloc(vm, heap_bytes);
                 if (!heap_buf) return 0;
                 buf_a = heap_buf;
                 buf_b = heap_buf + alen;
@@ -182,18 +203,18 @@ static int __attribute__((noinline)) w25_sort_specialized_inner(
             for (uint32_t i = 0u; i < alen; i++) {
                 double d = dp[i];
                 if (__builtin_expect(!isfinite(d), 0)) {
-                    free(heap_buf);
+                    w25_sort_heap_free(vm, heap_buf, heap_bytes);
                     return 0;
                 }
                 buf_a[i] = d;
             }
             if (!w25_charge_sort_blocks(vm, fp, ret_ip, alen, io_budget)) {
-                free(heap_buf);
+                w25_sort_heap_free(vm, heap_buf, heap_bytes);
                 return 2;
             }
             w25_sort_f64_stable(buf_a, buf_b, alen, desc);
             memcpy(cage + st_off + 16, buf_a, (size_t)alen * sizeof(double));
-            free(heap_buf);
+            w25_sort_heap_free(vm, heap_buf, heap_bytes);
             *out_res = arr_v;
             return 1;
         }
@@ -203,30 +224,31 @@ static int __attribute__((noinline)) w25_sort_specialized_inner(
     if (ek == 1u && bc[0] == OP_SUB && bc[4] == OP_RET && bc[1] == bc[5]
         && bc[2] <= 1u && bc[3] <= 1u && bc[2] != bc[3]) {
         uint32_t *sp = (uint32_t *)(cage + st_off + 16);
-        SortKeySv stack_a[1024], stack_b[1024];
         SortKeySv *heap_buf = NULL;
-        SortKeySv *buf_a = stack_a;
-        SortKeySv *buf_b = stack_b;
+        size_t heap_bytes = 0u;
+        SortKeySv *buf_a = stack_buf.kv;
+        SortKeySv *buf_b = stack_buf.kv + 1024u;
         if (alen > 1024u) {
-            heap_buf = (SortKeySv *)malloc((size_t)alen * 2u * sizeof(SortKeySv));
+            heap_bytes = (size_t)alen * 2u * sizeof(SortKeySv);
+            heap_buf = (SortKeySv *)w25_sort_heap_alloc(vm, heap_bytes);
             if (!heap_buf) return 0;
             buf_a = heap_buf;
             buf_b = heap_buf + alen;
         }
         for (uint32_t i = 0u; i < alen; i++) {
             if (!w25_finite_number(cage, sp[i], &buf_a[i].key)) {
-                free(heap_buf);
+                w25_sort_heap_free(vm, heap_buf, heap_bytes);
                 return 0;
             }
             buf_a[i].sv = sp[i];
         }
         if (!w25_charge_sort_blocks(vm, fp, ret_ip, alen, io_budget)) {
-            free(heap_buf);
+            w25_sort_heap_free(vm, heap_buf, heap_bytes);
             return 2;
         }
         w25_sort_kv_stable(buf_a, buf_b, alen, bc[2] == 1u);
         for (uint32_t i = 0u; i < alen; i++) sp[i] = buf_a[i].sv;
-        free(heap_buf);
+        w25_sort_heap_free(vm, heap_buf, heap_bytes);
         *out_res = arr_v;
         return 1;
     }
@@ -271,13 +293,15 @@ static int __attribute__((noinline)) w25_sort_specialized_inner(
         uint32_t sh = (uint32_t)(h0 >> 32);
         /* @ref LLP 0019.003#34-array-sorting — look the key up once. A comparator reached only through sort may never fill its cache. */
         uint32_t slot = ibex_own_data_slot(vm, sh, atom_a);
+        if (__builtin_expect(slot >= ((uint32_t)h0 >> 16), 0)) return 0;
 
-        SortKeySv stack_a[1024], stack_b[1024];
         SortKeySv *heap_buf = NULL;
-        SortKeySv *buf_a = stack_a;
-        SortKeySv *buf_b = stack_b;
+        size_t heap_bytes = 0u;
+        SortKeySv *buf_a = stack_buf.kv;
+        SortKeySv *buf_b = stack_buf.kv + 1024u;
         if (alen > 1024u) {
-            heap_buf = (SortKeySv *)malloc((size_t)alen * 2u * sizeof(SortKeySv));
+            heap_bytes = (size_t)alen * 2u * sizeof(SortKeySv);
+            heap_buf = (SortKeySv *)w25_sort_heap_alloc(vm, heap_bytes);
             if (!heap_buf) return 0;
             buf_a = heap_buf;
             buf_b = heap_buf + alen;
@@ -285,7 +309,7 @@ static int __attribute__((noinline)) w25_sort_specialized_inner(
         for (uint32_t i = 0u; i < alen; i++) {
             uint32_t sv = sp[i];
             if (__builtin_expect((sv & STAG_MASK) != STAG_OBJECT, 0)) {
-                free(heap_buf);
+                w25_sort_heap_free(vm, heap_buf, heap_bytes);
                 return 0;
             }
             const uint8_t *o = cage + (sv & ~7u);
@@ -294,47 +318,29 @@ static int __attribute__((noinline)) w25_sort_specialized_inner(
             if (__builtin_expect((om & 0xffu) != CELL_OBJECT
                 || (uint32_t)(ohdr >> 32) != sh
                 || slot >= (om >> 16), 0)) {
-                free(heap_buf);
+                w25_sort_heap_free(vm, heap_buf, heap_bytes);
                 return 0;
             }
             uint32_t fsv; memcpy(&fsv, o + 16 + (size_t)slot * 4u, 4);
             if (!w25_finite_number(cage, fsv, &buf_a[i].key)) {
-                free(heap_buf);
+                w25_sort_heap_free(vm, heap_buf, heap_bytes);
                 return 0;
             }
             buf_a[i].sv = sv;
         }
         if (!w25_charge_sort_blocks(vm, fp, ret_ip, alen, io_budget)) {
-            free(heap_buf);
+            w25_sort_heap_free(vm, heap_buf, heap_bytes);
             return 2;
         }
         w25_sort_kv_stable(buf_a, buf_b, alen, desc);
         uint32_t *dst_sp = (uint32_t *)(cage + st_off + 16);
         for (uint32_t i = 0u; i < alen; i++) dst_sp[i] = buf_a[i].sv;
-        free(heap_buf);
+        w25_sort_heap_free(vm, heap_buf, heap_bytes);
         *out_res = arr_v;
         return 1;
     }
 
     return 0;
-}
-
-int ibex_try_array_sort_specialized_fast(
-    VmState *vm,
-    uint8_t *cage,
-    CallFrame *fp,
-    const uint8_t *ret_ip,
-    const FuncExecMeta *cfm,
-    uint32_t ek,
-    uint32_t alen,
-    uint32_t st_off,
-    uint64_t arr_v,
-    uint32_t *io_budget,
-    uint64_t *out_res
-) {
-    return w25_sort_specialized_inner(
-        vm, cage, fp, ret_ip, cfm, ek, alen, st_off, arr_v, io_budget, out_res
-    );
 }
 
 /* ============================================================================
