@@ -410,6 +410,30 @@ impl Intrinsics {
     }
 }
 
+impl VmRoots {
+    // @ref LLP 0024#245-stack-traces — GC and stack capture see the same published prefix.
+    pub(crate) fn compact_roots(&self, state: &VmState) -> &[u32] {
+        let bytes = (state.lean_sp as usize).saturating_sub(state.lean_base as usize);
+        let used = bytes / core::mem::size_of::<SmallValue>();
+        &self.lean_roots[..used.min(self.lean_roots.len())]
+    }
+
+    fn sync_native_roots(&mut self, state: &VmState) {
+        // @ref LLP 0032.000#24-active-prefix-jit_root_stack-gc-scan-cratesibex-vmsrcvm_configrs425-vmrs776 — sync live jit_root_stack watermark
+        self.jit_root_active_len = if !state.jit_root_sp.is_null()
+            && !self.jit_root_stack.is_empty()
+        {
+            let base = self.jit_root_stack.as_ptr() as usize;
+            let sp = state.jit_root_sp as usize;
+            sp.saturating_sub(base) / core::mem::size_of::<Value>()
+        } else {
+            0
+        }
+        .min(self.jit_root_stack.len());
+        self.lean_active_len = self.compact_roots(state).len();
+    }
+}
+
 impl RootVisitor for VmRoots {
     fn visit_roots(&mut self, v: &mut dyn SlotVisitor) {
         // 1. Visit active call frames and the contiguous live prefix of reg_stack.

@@ -866,20 +866,7 @@ impl Vm {
                 self.roots.active_frames = (depth + 1).min(self.roots.frames.len());
             }
         }
-        // @ref LLP 0032.000#24-active-prefix-jit_root_stack-gc-scan-cratesibex-vmsrcvm_configrs425-vmrs776 — sync live jit_root_stack watermark
-        self.roots.jit_root_active_len = if !self.state.jit_root_sp.is_null()
-            && !self.roots.jit_root_stack.is_empty()
-        {
-            let base = self.roots.jit_root_stack.as_ptr() as usize;
-            let sp = self.state.jit_root_sp as usize;
-            sp.saturating_sub(base) / core::mem::size_of::<Value>()
-        } else {
-            0
-        }
-        .min(self.roots.jit_root_stack.len());
-        self.roots.lean_active_len = ((self.state.lean_sp as usize - self.state.lean_base as usize)
-            / core::mem::size_of::<SmallValue>())
-        .min(self.roots.lean_roots.len());
+        self.roots.sync_native_roots(&self.state);
     }
 
     #[inline(always)]
