@@ -349,6 +349,11 @@ pub enum BuiltinId {
     CallSuperSpread = 413,
     CallArgc = 414,
     CallSuperForward = 415,
+    #[cfg(feature = "intl")]
+    IntlLocaleCtor = 416,
+    /// All methods and getters of `Intl.Locale.prototype`. The bound value selects one.
+    #[cfg(feature = "intl")]
+    IntlLocaleMember = 417,
     // ES2024 DataView, Error subclasses, Object.groupBy, Array/TypedArray non-mutating, & external native dispatch (420..=459)
     DataViewCtor = 420,
     DataViewGetBuffer = 421,
@@ -861,6 +866,10 @@ impl BuiltinId {
             413 => Self::CallSuperSpread,
             414 => Self::CallArgc,
             415 => Self::CallSuperForward,
+            #[cfg(feature = "intl")]
+            416 => Self::IntlLocaleCtor,
+            #[cfg(feature = "intl")]
+            417 => Self::IntlLocaleMember,
             420 => Self::DataViewCtor,
             421 => Self::DataViewGetBuffer,
             422 => Self::DataViewGetByteLength,
@@ -1356,6 +1365,7 @@ impl BuiltinId {
             Self::DateCtor | Self::DateUtc => 7,
             #[cfg(feature = "intl")]
             Self::IntlGetCanonicalLocales
+            | Self::IntlLocaleCtor
             | Self::IntlSupportedLocalesOf
             | Self::IntlListFormatFormat
             | Self::IntlListFormatFormatToParts
@@ -1417,6 +1427,7 @@ impl BuiltinId {
             Self::IntlNumberFormatCtor
             | Self::IntlDateTimeFormatCtor
             | Self::IntlListFormatCtor
+            | Self::IntlLocaleCtor
             | Self::IntlPluralRulesCtor => true,
             #[cfg(feature = "web-apis")]
             Self::WebApi => matches!(bound_cap, 1 | 4 | 10 | 30 | 40 | crate::web_apis::finalizers::FIRST),
@@ -1429,7 +1440,7 @@ impl BuiltinId {
             #[cfg(feature = "web-apis")]
             Self::WebApi => _bound_cap == crate::web_apis::finalizers::FIRST,
             #[cfg(feature = "intl")]
-            Self::IntlListFormatCtor | Self::IntlPluralRulesCtor => true,
+            Self::IntlListFormatCtor | Self::IntlLocaleCtor | Self::IntlPluralRulesCtor => true,
             _ => self.requires_new(),
         }
     }

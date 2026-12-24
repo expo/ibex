@@ -25,6 +25,8 @@ mod list_format;
 pub use list_format::{
     ListFormatOptions, ListJoiner, ListLiterals, ListStyle, ListType, ResolvedListFormatOptions,
 };
+mod locale;
+pub use locale::{LOCALE_FIELDS, LocaleBuilder, expand_locale, locale_direction, locale_field};
 mod plural_rules;
 pub use plural_rules::{PluralRulesOptions, PluralSelector, ResolvedPluralRulesOptions};
 mod supported_locales;
