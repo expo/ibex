@@ -69,17 +69,11 @@ impl Vm {
         if !callee.is_object() {
             return Err(self.make_type_error("value is not a function"));
         }
-        if !allow_class_ctor && args.is_empty() && self.profiler.is_none() {
-            let ptr = callee.as_ptr().unwrap();
-            let hdr = unsafe { *(self.heap.ptr_to_raw(ptr) as *const CellHeader) };
-            if hdr.kind() == Some(CellKind::NativeFn)
-                && hdr.extra == BuiltinId::DateGetTime as u32
-                && !self.check_deadline()
-                && !self.check_interrupt_abort()
-                && let Some(ms) = crate::date::read_own_date_ms(self, this_val)
-            {
-                return Ok(Value::from_f64(ms));
-            }
+        if !allow_class_ctor
+            && args.is_empty()
+            && let Some(ms) = crate::date::try_get_time(self, callee, this_val)
+        {
+            return Ok(ms);
         }
         let saved = self.push_root(callee);
         self.push_root(this_val);

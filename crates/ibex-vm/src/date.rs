@@ -151,6 +151,24 @@ fn local_to_utc(env: &HostEnv, wall: f64) -> f64 {
     wall - (i64::from(env.tz_offset_minutes) * MS_PER_MINUTE) as f64
 }
 
+/// `date.getTime()` called from Rust. Kept out of line because nested host calls repeat their
+/// caller's frame, and debug builds give each of these temporaries its own stack slot.
+#[inline(never)]
+pub(crate) fn try_get_time(vm: &mut Vm, callee: Value, this_val: Value) -> Option<Value> {
+    if vm.profiler.is_some() {
+        return None;
+    }
+    let hdr = unsafe { *(vm.heap.ptr_to_raw(callee.as_ptr()?) as *const CellHeader) };
+    if hdr.kind() != Some(CellKind::NativeFn)
+        || hdr.extra != BuiltinId::DateGetTime as u32
+        || vm.check_deadline()
+        || vm.check_interrupt_abort()
+    {
+        return None;
+    }
+    read_own_date_ms(vm, this_val).map(Value::from_f64)
+}
+
 /// Read a receiver's OWN `[[DateValue]]` internal slot (`\0@date_ms`) without consulting its
 /// prototype chain (ES2024 §21.4.4 `thisTimeValue`).
 pub fn read_own_date_ms(vm: &Vm, val: Value) -> Option<f64> {
