@@ -1026,7 +1026,7 @@ IBEX_ALWAYS_INLINE uint32_t inline_str_strict_eq(VmState *vm, const uint8_t *cag
 
 IBEX_ALWAYS_INLINE uint32_t inline_truthy(VmState *vm, const uint8_t *cage, uint64_t v) {
     // @ref LLP 0001#3.4 — Empty through True occupy four adjacent immediate tags.
-#if defined(IBEX_ARM64_INTERP_FAST_PATHS) && !defined(IBEX_JIT)
+#if defined(IBEX_ARM64_INTERP_FAST_PATHS)
     // Signed tag -14 is Empty. Numbers wrap above the fourteen tag values.
     uint32_t tag = (uint32_t)((int64_t)v >> 47) + 14u;
     if (tag <= 3u) return (v & ~ETAG_MASK) != 0;

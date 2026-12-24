@@ -278,6 +278,33 @@ fn coerced_keys_index_primitive_strings_once_before_prototypes() {
     assert_eq!(vm.get_global("answer").as_f64(), Some(4.0));
 }
 
+#[test]
+fn forwarded_own_property_calls_check_the_live_functions_receiver_and_key() {
+    let src = r#"
+        const has = Object.prototype.hasOwnProperty, forward = Function.prototype.call;
+        const sym = Symbol(), bound = has.bind({ b: 1 });
+        let reads = 0;
+        const key = { toString() { reads++; return "a"; } };
+        const receivers = [
+            { a: 1, 1: 2, [sym]: 3 }, Object.create({ a: 1 }), [5, , 6], "ab",
+            new Proxy({ a: 1 }, {}), Object.freeze({ a: 1 }), null,
+        ];
+        let bits = "";
+        function test(target, o, k) {
+            try { bits += Number(target.call(o, k)); } catch (e) { bits += e instanceof TypeError ? "T" : "?"; }
+        }
+        for (let i = 0; i < 2; i++) for (const o of receivers) for (const k of ["a", "b", 1, sym, key]) test(has, o, k);
+        test(bound, { a: 1 }, "a"); test(bound, { a: 1 }, "b");
+        Function.prototype.call = () => 7;
+        test(has, { a: 1 }, "a");
+        Function.prototype.call = forward;
+        test(has, { a: 1 }, "a");
+        const once = "10111" + "00000" + "00000" + "00100" + "10001" + "10001" + "TTTTT";
+        globalThis.answer = reads * 10 + Number(bits === once + once + "0171");
+    "#;
+    check_cached_calls(src, 141.0, false);
+}
+
 fn make_desc(vm: &mut Vm, pairs: &[(&str, Value)]) -> Value {
     let op = vm.roots.intrinsics.object_proto;
     let obj = alloc_object_with_proto(vm, op, 6).unwrap();
