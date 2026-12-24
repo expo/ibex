@@ -906,11 +906,7 @@ async fn run_server_loop(
             res = &mut shutdown_rx => {
                 break res.unwrap_or(true);
             }
-            accepted = listener.accept() => {
-                let stream = match accepted {
-                    Ok(v) => v,
-                    Err(_) => continue,
-                };
+            stream = listener.accept() => {
                 if let Some(s) = stream.tcp() { cfg.socket.apply(s); }
                 let permit = match cfg.slots.clone().try_acquire_owned() {
                     Ok(p) => p,
@@ -1049,7 +1045,10 @@ pub fn dispatch_http_server(vm: &mut Vm, args: &[Value], op: u16) -> Result<Valu
             let source::Binding { source, addr: bound_addr, guard } =
                 source::bind(vm, args, node_http, &hostname, port)?;
             let server_id = NEXT_SERVER_ID.fetch_add(1, Ordering::Relaxed);
-            let capacity = max_conns.clamp(1, 1024);
+            // @ref LLP 0019.003#5-http-server — Node has no default limit. Its
+            // `server.maxConnections` is applied when JavaScript sees the socket.
+            let capacity =
+                if node_http { Semaphore::MAX_PERMITS } else { max_conns.clamp(1, 1024) };
             let source::Budgets { slots, body, dispatch } = source.budgets(capacity);
             let (shutdown_tx, shutdown_rx) = oneshot::channel::<bool>();
             let event_tx = EVENT_LOOP.with(|el| {

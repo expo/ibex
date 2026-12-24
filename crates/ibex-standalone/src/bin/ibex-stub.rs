@@ -167,6 +167,8 @@ fn report_error(vm: &Vm, err: &VmError) {
 }
 
 fn main() {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    ibex_standalone::cli_host::raise_file_limit();
     // Preserve the build-time compatibility marker even in stripped stubs.
     std::hint::black_box(ibex_standalone::trailer::RESTRICTED_STUB_MARKER);
     let exe_path = match env::current_exe() {

@@ -207,6 +207,8 @@ fn native_value_paths_match_node_and_survive_every_collection() {
         "dict-methods.mjs",
         #[cfg(feature = "net")]
         "http-last-response.mjs",
+        #[cfg(feature = "net")]
+        "many-connections.mjs",
     ] {
         let file = format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
         for stress in ["0", "1"] {

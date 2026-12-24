@@ -14,6 +14,34 @@ use std::ptr;
 
 pub(super) const QUERY: u16 = 135;
 
+/// Raise the soft limit on open files to the hard one, as Node does. A macOS
+/// terminal starts programs with 256, which a small server exceeds.
+pub fn raise_file_limit() {
+    let mut limit = MaybeUninit::<libc::rlimit>::uninit();
+    // SAFETY: getrlimit fills the structure when it returns zero.
+    let limit = unsafe {
+        if libc::getrlimit(libc::RLIMIT_NOFILE, limit.as_mut_ptr()) != 0 {
+            return;
+        }
+        limit.assume_init()
+    };
+    let set = |rlim_cur| {
+        let limit = libc::rlimit { rlim_cur, ..limit };
+        // SAFETY: the structure is valid, and the soft limit is the only change.
+        unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) == 0 }
+    };
+    let (mut low, mut high) = (limit.rlim_cur, limit.rlim_max);
+    if low >= high || high != libc::RLIM_INFINITY && set(high) {
+        return;
+    }
+    // The kernel can refuse a hard limit that it reports. Find the largest it takes.
+    high = high.min(1 << 20);
+    while low + 1 < high {
+        let middle = low + (high - low) / 2;
+        if set(middle) { low = middle } else { high = middle }
+    }
+}
+
 // Keep variable-length records flat across the host boundary. Allocate
 // after releasing the OS resources, with a single GC root for the result.
 enum Field {
