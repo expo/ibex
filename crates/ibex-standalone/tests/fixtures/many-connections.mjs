@@ -7,7 +7,8 @@ import { once } from 'node:events';
 
 const ask = 'GET / HTTP/1.1\r\nHost: localhost\r\n\r\n';
 const makers = {
-  http: () => http.createServer((req, res) => res.end('ok')),
+  // Idle clients must outlast a slow run.
+  http: () => http.createServer({ keepAliveTimeout: 0 }, (req, res) => res.end('ok')),
   net: () => net.createServer(c => c.on('error', () => {}).on('data', () => c.write('HTTP/1.1 200 OK\r\n\r\n'))),
 };
 async function open(port, count) {
@@ -25,7 +26,8 @@ const settled = async (server, n) => { while (await count(server) !== n) await n
 
 for (const [kind, make] of Object.entries(makers)) {
   // Past the 64 that Ibex.serve allows, and for net past 1,024 sockets waiting to be accepted.
-  const total = kind === 'net' ? 1100 : 300;
+  // Collecting at every allocation makes each connection slow.
+  const total = process.env.IBEX_GC_STRESS === '1' ? 70 : kind === 'net' ? 1100 : 300;
   const server = make().listen(0, '127.0.0.1');
   await once(server, 'listening');
   const { port } = server.address();
