@@ -829,7 +829,6 @@ pub fn set_integrity_level(vm: &mut Vm, val: Value, freeze: bool) -> Result<Valu
             // can install length with its final descriptor. Existing side
             // objects and prototype arrays retain the full mutation path.
             let fresh = freeze
-                && !cfg!(feature = "jit")
                 && !scope.vm_ref().heap.gc_stress
                 && scope.vm_ref().state.gc_stress == 0
                 && !hdr.is_frozen_cell()
