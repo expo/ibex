@@ -1,0 +1,189 @@
+// @ref LLP 0037.000.001#use-laser-s-for-the-optimizer-and-recovery-planner — offline proposals only.
+// Operations and functions start at 1. Row 0 is the empty successor.
+// Each mask bit represents the same register or location as in Ibex.
+
+record Op:
+	owner, pc, first, second, handlers, limit: u32
+	callee, writes, reads, base, key, dst, flags: u32
+	uses, defs: u32[8]
+
+record Catch:
+	target, reg: u32
+
+record Plan:
+	live, saved: u32[8]
+	action, resume, writes, source, crossing: u32
+
+const CALL = 1
+const ENTRY = 2
+const BACK = 2
+const VIA_CALL = 1
+const VIA_JOIN = 2
+
+// Calls with no admissible target already carry the full write set.
+// A prediction only describes the branch on which the call guard holds.
+fn summarize(ops: Op[], edit effects: u32[]) -> bool:
+	if ops.len == 0: return false
+	for pass_no in 0..<effects.len:
+		var changed = false
+		for op in ops[1..<ops.len]:
+			if op.owner == 0 or op.owner >= effects.len or op.callee >= effects.len: return false
+			let mask = effects[op.owner] | op.writes | effects[op.callee]
+			if mask != effects[op.owner]:
+				effects[op.owner] = mask
+				changed = true
+		if not changed: return true
+	return false
+
+fn without(mask: u32, remove: u32) -> u32:
+	return mask & (remove ^ 0xffffffff)
+
+fn bit(reg: u32) -> u32:
+	return 1 << (reg & 31)
+
+// @ref LLP 0005.006#2-liveness-filtered-safepoint-spills-in-ibex-aot — a throw precedes the write to the result slot.
+// The handler supplies its exception register. It may read the old destination.
+fn before_result(normal: u32, defs: u32, exceptional: u32) -> u32:
+	return without(normal, defs) | exceptional
+
+fn recover(ops: Op[], edges: Catch[], edit out: Plan[]) -> bool:
+	if ops.len != out.len: return false
+	for pass_no in 0..<ops.len:
+		var changed = false
+		var i = ops.len
+		while i > 1:
+			keep i <= ops.len
+			i -= 1
+			let op = ops[i]
+			if op.first >= ops.len or op.second >= ops.len: return false
+			if op.handlers > op.limit or op.limit > edges.len: return false
+			for w in 0..<8:
+				let normal = out[op.first].live[w] | out[op.second].live[w]
+				var exceptional: u32 = 0
+				for h in edges[op.handlers..<op.limit]:
+					if h.target >= out.len: return false
+					var catch_live = out[h.target].live[w]
+					if (h.reg >> 5) == w: catch_live = without(catch_live, bit(h.reg))
+					exceptional |= catch_live
+				let saved = before_result(normal, op.defs[w], exceptional)
+				let live = saved | op.uses[w]
+				if out[i].live[w] != live or out[i].saved[w] != saved:
+					out[i].live[w] = live
+					out[i].saved[w] = saved
+					changed = true
+		if not changed: return true
+	return false
+
+// One dominating read at a time. A conflicting edge clears it.
+record Fact:
+	source, crossing: u32
+	seen: bool
+	_: u8[3]
+
+fn meet(a: Fact, b: Fact) -> Fact:
+	if not a.seen: return b
+	if a.source == 0 or a.source != b.source:
+		return Fact(source: 0, crossing: 0, seen: true)
+	return Fact(source: a.source, crossing: a.crossing | b.crossing | VIA_JOIN, seen: true)
+
+fn replaced(op: Op, reg: u32) -> bool:
+	if reg >= 256: return true
+	return (op.defs[reg >> 5] & bit(reg)) != 0
+
+fn survives(reads: u32, writes: u32, base_changed: bool, dst_changed: bool) -> bool:
+	return (reads & writes) == 0 and not base_changed and not dst_changed
+
+fn same_load(a: Op, b: Op) -> bool:
+	return a.reads == b.reads and a.base == b.base and a.key == b.key
+
+// Calls name the post-call continuation. The pending map still has
+// the old destination. A taken backedge resumes at its target.
+fn continuation(op: Op, i: u32, writes: u32, edit plan: Plan):
+	plan.writes = writes
+	if (op.flags & CALL) != 0:
+		plan.action = CALL
+		plan.resume = op.first
+	else if op.first > 0 and op.first <= i:
+		plan.action = BACK
+		plan.resume = op.first
+
+fn barriers(ops: Op[], edges: Catch[], edit incoming: Fact[]) -> bool:
+	if ops.len == 0 or ops.len != incoming.len: return false
+	let stop = Fact(source: 0, crossing: 0, seen: true)
+	for h in edges:
+		if h.target == 0 or h.target >= incoming.len or h.reg >= 256: return false
+		incoming[h.target] = stop
+	for i in 1..<ops.len:
+		let op = ops[i]
+		if (op.flags & ENTRY) != 0: incoming[i] = stop
+		if op.first > 0 and op.first <= i: incoming[op.first] = stop
+	return true
+
+fn propagate(ops: Op[], effects: u32[], edit incoming: Fact[], edit out: Plan[]) -> bool:
+	if ops.len == 0 or ops.len != incoming.len or ops.len != out.len: return false
+	let stop = Fact(source: 0, crossing: 0, seen: true)
+	for i in 1..<ops.len:
+		let op = ops[i]
+		if op.callee >= effects.len or op.base >= 256 or op.dst >= 256: return false
+		if op.first >= ops.len or op.second >= ops.len: return false
+		let writes = op.writes | effects[op.callee]
+		continuation(op, i, writes, edit out[i])
+		var fact = incoming[i]
+		if fact.source == 0:
+			fact = stop
+		else:
+			if fact.source >= i: return false
+			let old = ops[fact.source]
+			if same_load(old, op):
+				out[i].source = fact.source
+				out[i].crossing = fact.crossing
+			if not survives(old.reads, writes, replaced(op, old.base), replaced(op, old.dst)):
+				fact = stop
+			else if op.callee != 0:
+				fact.crossing |= VIA_CALL
+		if op.reads != 0:
+			fact = stop if op.dst == op.base else Fact(source: i, crossing: 0, seen: true)
+		if op.first > i: incoming[op.first] = meet(incoming[op.first], fact)
+		if op.second > i: incoming[op.second] = meet(incoming[op.second], fact)
+	return true
+
+pub fn propose(ops: Op[], edges: Catch[], edit out: Plan[], edit effects: u32[], edit incoming: Fact[]) -> bool:
+	if ops.len == 0 or effects.len == 0 or ops.len != out.len: return false
+	clear(edit effects)
+	clear(edit out)
+	if not summarize(ops, edit effects): return false
+	if not recover(ops, edges, edit out): return false
+	clear(edit incoming)
+	if not barriers(ops, edges, edit incoming): return false
+	return propagate(ops, effects, edit incoming, edit out)
+
+law throw_preserves_old_value(normal: u32, defs: u32, exceptional: u32):
+	let saved = before_result(normal, defs, exceptional)
+	assert (saved & exceptional) == exceptional
+	assert (saved & defs) == (exceptional & defs)
+
+law common_producer(left: u32, right: u32, a: u32, b: u32):
+	let f = meet(Fact(source: left, crossing: a, seen: true), Fact(source: right, crossing: b, seen: true))
+	assert f.seen
+	if f.source != 0:
+		assert f.source == left and f.source == right
+		assert (f.crossing & a) == a and (f.crossing & b) == b
+	if left == right: assert f.source == left
+
+law no_alias_write(reads: u32, local: u32, called: u32, base_changed: bool, dst_changed: bool):
+	if survives(reads, local | called, base_changed, dst_changed):
+		assert (reads & local) == 0 and (reads & called) == 0
+		assert not base_changed and not dst_changed
+
+law resume_position(i: u32, successor: u32, flags: u32):
+	var op: Op
+	op.first = successor
+	op.flags = flags
+	var plan: Plan
+	continuation(op, i, 0, edit plan)
+	if (flags & CALL) != 0:
+		assert plan.action == CALL and plan.resume == successor
+	else if successor > 0 and successor <= i:
+		assert plan.action == BACK and plan.resume == successor
+	else:
+		assert plan.action == 0 and plan.resume == 0

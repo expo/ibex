@@ -18,8 +18,9 @@ SSA becomes the default.
 
 **Current priority, 24 December 2026.** [LLP 0037.000](0037.000-true-bun-style-aot.rfc.md#current-priority)
 sets the application goals. Finish the [bounded Ibex3 comparison](0037.000.000-ibex4-execution-architecture.rfc.md#7-choose-an-architecture-before-integrating-it)
-and measure the opportunity for a separate engine. If the study passes,
-try [Laser S for the optimizer and recovery planner](0037.000.001-native-regions-across-calls.rfc.md#use-laser-s-for-the-optimizer-and-recovery-planner).
+and keep the [Laser S planner](0037.000.001-native-regions-across-calls.rfc.md#10-run-the-first-laser-s-planner-offline)
+offline. The [first scope](0037.000.001-native-regions-across-calls.rfc.md#11-the-first-scope-misses-the-coverage-threshold)
+covers too little elapsed time to justify lowering it.
 Keep optimized C11 as the control and native Bun as the external target.
 The four stages below still govern backend migration.
 
