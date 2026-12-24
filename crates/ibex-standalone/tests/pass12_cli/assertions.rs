@@ -205,6 +205,8 @@ fn native_value_paths_match_node_and_survive_every_collection() {
         "inspect-plain.mjs", "stream-delivery.mjs", "error-stacks.mjs", "env-proxy.mjs", "microtask-context.mjs", "microtask-queue.mjs", "remembered-values.mjs", "abort-signals.mjs", "url-parse.mjs", "checkpoint-order.mjs", "byte-leaves.mjs",
         #[cfg(feature = "net")]
         "dict-methods.mjs",
+        #[cfg(feature = "net")]
+        "http-last-response.mjs",
     ] {
         let file = format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
         for stress in ["0", "1"] {

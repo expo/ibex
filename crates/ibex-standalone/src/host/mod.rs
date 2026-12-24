@@ -414,14 +414,9 @@ impl CliHostHandle {
             #[cfg(all(feature = "node-api", any(target_os = "macos", target_os = "linux")))]
             HostEvent::NativeWork(id) => node_api::complete(vm, id),
             // @ref LLP 0019.003#4-scheduling — the preceding turn already
-            // drained jobs. A flush only releases the loop's liveness count.
+            // drained jobs. This only wakes the loop to count finished responses.
             #[cfg(feature = "net")]
-            HostEvent::HttpResponseFlushed => {
-                EVENT_LOOP.with_borrow_mut(|el| {
-                    el.in_flight_http_requests = el.in_flight_http_requests.saturating_sub(1);
-                });
-                return Ok(());
-            }
+            HostEvent::HttpResponseFlushed => return Ok(()),
             HostEvent::Wake => Ok(()),
         }?;
         self.drain_jobs(vm)
