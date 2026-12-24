@@ -1,0 +1,195 @@
+// @ref LLP 0037.000.001#compile-connected-regions — guarded value flow over verified bytecode.
+// Stable names are offsets in a flat array, scoped to one request.
+// Slots 0 and 1 stand for unknown and missing arguments respectively.
+// Function f has result slot f + 1. Copies refer to their source name.
+record Site:
+	tags, operand, writes, forms, params, first, limit: u32
+
+record Node:
+	first, defs, limit, leader, order: u32
+	memory: u32[5]
+
+record Binding:
+	reg, name, forms: u32
+
+record Link:
+	src, dst: u32
+
+const ANY_FORM = 16383
+const UNDEFINED_FORM = 1024
+const BRANCH = 1
+const COPY = 2
+const ITER = 4
+const RETURN = 8
+const EFFECT = 16
+
+fn mark(ops: Op[], sites: Site[], edges: Catch[], edit nodes: Node[], edit entries: u32[]) -> bool:
+	if ops.len == 0 or nodes.len != ops.len or sites.len != ops.len: return false
+	for i in 1..<ops.len:
+		let op = ops[i]
+		if op.owner == 0 or op.owner >= entries.len: return false
+		if (op.flags & ENTRY) != 0:
+			nodes[i].leader = 1
+			entries[op.owner] = i
+		if (sites[i].tags & BRANCH) != 0:
+			if op.first == 0 or op.first >= ops.len: return false
+			nodes[op.first].leader = 1
+		if op.first == 0 or (sites[i].tags & BRANCH) != 0:
+			if i + 1 < ops.len: nodes[i + 1].leader = 1
+	for h in edges:
+		if h.target == 0 or h.target >= ops.len: return false
+		nodes[h.target].leader = 2
+	return true
+
+// The effect token names the last ordered instruction. The five
+// memory tokens change only on a write to their respective classes.
+fn tokens(site: Site, i: u32, edit current: Node) -> bool:
+	if i > 2147483647: return false
+	if current.leader != 0:
+		current.order = i << 1
+		for w in 0..<5: current.memory[w] = current.order
+	if (site.tags & EFFECT) != 0:
+		current.order = (i << 1) | 1
+		for w in 0..<5:
+			if (site.writes & bit(w)) != 0: current.memory[w] = current.order
+	return true
+
+fn names(ops: Op[], sites: Site[], plan: Plan[], base: u32, edit nodes: Node[], edit slots: Binding[]) -> bool:
+	if ops.len == 0 or sites.len != ops.len or plan.len != ops.len or nodes.len != ops.len: return false
+	if base < 2 or base > slots.len: return false
+	for m in 0..<base: slots[m].name = m
+	slots[0].forms = ANY_FORM
+	slots[1].forms = UNDEFINED_FORM
+	var at = base
+	var current: Node
+	var value: u32[256]
+	for i in 1..<ops.len:
+		let op = ops[i]
+		let site = sites[i]
+		current.leader = nodes[i].leader
+		current.first = at
+		for w in 0..<8:
+			var mask = plan[i].live[w]
+			while mask != 0:
+				let reg = (w << 5) | trailing(mask)
+				mask &= mask - 1
+				if reg >= 256 or at >= slots.len: return false
+				var forms: u32 = 0
+				if current.leader != 0:
+					value[reg] = at
+					if current.leader == 2 or ((op.flags & ENTRY) != 0 and reg >= site.params): forms = ANY_FORM
+				slots[at] = Binding(reg: reg, name: value[reg], forms:)
+				at += 1
+		current.defs = at
+		if (site.tags & (ITER | COPY)) != 0 and site.operand >= 256: return false
+		for w in 0..<8:
+			var mask = op.defs[w]
+			if (site.tags & ITER) != 0 and (site.operand >> 5) == w: mask |= bit(site.operand)
+			while mask != 0:
+				let reg = (w << 5) | trailing(mask)
+				mask &= mask - 1
+				if reg >= 256 or at >= slots.len: return false
+				var id = at
+				if (site.tags & COPY) != 0:
+					if site.operand >= 256: return false
+					id = value[site.operand]
+				value[reg] = id
+				let forms = site.forms if id == at and op.callee == 0 else 0
+				slots[at] = Binding(reg: reg, name: id, forms:)
+				at += 1
+		current.limit = at
+		if not tokens(site, i, edit current): return false
+		nodes[i] = current
+	return at == slots.len
+
+fn slot(n: Node, slots: Binding[], reg: u32, after: bool) -> u32:
+	if n.first > n.defs or n.defs > n.limit or n.limit > slots.len: return 0
+	if after:
+		for b in slots[n.defs..<n.limit]:
+			if b.reg == reg: return b.name
+	for b in slots[n.first..<n.defs]:
+		if b.reg == reg: return b.name
+	return 0
+
+fn link(src: u32, dst: u32, edit links: Link[], edit count: u32) -> bool:
+	if src == 0 or dst < 2 or count >= links.len: return false
+	links[count] = Link(src:, dst:)
+	count += 1
+	return true
+
+// At an iterator's done edge the old destination is still visible.
+// Handlers start with unknown forms. Their pre-throw roots are in Plan.
+fn transfer(n: Node, to: Node, site: Site, taken: bool, slots: Binding[], edit links: Link[], edit count: u32) -> bool:
+	if to.leader == 0: return true
+	if to.first > to.defs or to.defs > slots.len: return false
+	for b in slots[to.first..<to.defs]:
+		let old = taken and (site.tags & ITER) != 0 and b.reg == site.operand
+		let id = slot(n, slots, b.reg, not old)
+		if not link(id, b.name, edit links, edit count): return false
+	return true
+
+fn connect(n: Node, entry: Node, params: u32, args: u32[], result: u32, slots: Binding[], edit links: Link[], edit count: u32) -> bool:
+	if entry.first > entry.defs or entry.defs > slots.len: return false
+	for b in slots[entry.first..<entry.defs]:
+		if b.reg >= params: continue
+		var id: u32 = 1
+		if b.reg < args.len: id = slot(n, slots, args[b.reg], false)
+		if not link(id, b.name, edit links, edit count): return false
+	if n.defs >= slots.len or n.limit != n.defs + 1: return false
+	return link(result, slots[n.defs].name, edit links, edit count)
+
+fn wire(ops: Op[], sites: Site[], args: u32[], entries: u32[], nodes: Node[], slots: Binding[], edit links: Link[]) -> bool:
+	if ops.len == 0 or sites.len != ops.len or nodes.len != ops.len: return false
+	var count: u32 = 0
+	for i in 1..<ops.len:
+		let op = ops[i]
+		let n = nodes[i]
+		let s = sites[i]
+		if op.first >= nodes.len or op.second >= nodes.len: return false
+		if not transfer(n, nodes[op.first], s, true, slots, edit links, edit count): return false
+		if not transfer(n, nodes[op.second], s, false, slots, edit links, edit count): return false
+		if (s.tags & RETURN) != 0:
+			if op.owner >= entries.len: return false
+			let id = 1 if s.operand == 256 else slot(n, slots, s.operand, false)
+			if not link(id, op.owner + 1, edit links, edit count): return false
+		if op.callee != 0:
+			if op.callee >= entries.len or s.first > s.limit or s.limit > args.len: return false
+			let j = entries[op.callee]
+			if j == 0 or j >= nodes.len: return false
+			if not connect(n, nodes[j], sites[j].params, args[s.first..<s.limit], op.callee + 1, slots, edit links, edit count): return false
+	return count == links.len
+
+fn widen(a: u32, b: u32) -> u32:
+	return a | b
+
+fn solve(links: Link[], edit slots: Binding[]) -> bool:
+	for pass_no in 0..<128:
+		var changed = false
+		for l in links:
+			if l.src >= slots.len or l.dst >= slots.len: return false
+			let forms = widen(slots[l.dst].forms, slots[l.src].forms)
+			if forms != slots[l.dst].forms:
+				slots[l.dst].forms = forms
+				changed = true
+		if not changed: return true
+	return false
+
+pub fn graph(ops: Op[], edges: Catch[], plan: Plan[], sites: Site[], args: u32[], edit entries: u32[], edit nodes: Node[], edit slots: Binding[], edit links: Link[]) -> bool:
+	if entries.len < 1 or entries.len >= slots.len: return false
+	clear(edit entries)
+	clear(edit nodes)
+	clear(edit slots)
+	if not mark(ops, sites, edges, edit nodes, edit entries): return false
+	if not names(ops, sites, plan, entries.len + 1, edit nodes, edit slots): return false
+	if not wire(ops, sites, args, entries, nodes, slots, edit links): return false
+	if not solve(links, edit slots): return false
+	// Uncalled and recursively ungrounded values are not evidence of a type.
+	for i in 0..<slots.len:
+		if slots[i].name == i and slots[i].forms == 0: slots[i].forms = ANY_FORM
+	return solve(links, edit slots)
+
+law both_types(a: u32, b: u32, take: bool):
+	let seen = widen(a, b)
+	let incoming = a if take else b
+	assert (incoming & seen) == incoming
+	assert widen(b, a) == seen and widen(a, a) == a
