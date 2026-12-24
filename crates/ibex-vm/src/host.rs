@@ -8,12 +8,9 @@ use crate::builtins::ExternalNativeFn;
 use crate::fuel::{
     TURN_IDLE, TURN_PAUSED_DRAIN_FRAME, TURN_PAUSED_DRAIN_QUEUE, TURN_PAUSED_MODULE,
 };
-use crate::object::alloc_native_fn;
 use crate::promise::{PROMISE_REJECTED, alloc_promise, resolve_promise, settle_promise};
 use crate::vm::{RunOutcome, Vm, VmError};
-use ibex_heap::OutOfMemory;
 use ibex_heap::{ArrayBufferCell, CellHeader, CellKind, FLAG_EXTERNAL, FLAG_HOST_ARENA};
-use ibex_value::HeapPtr32;
 use ibex_value::Value;
 use std::sync::Arc;
 
@@ -739,61 +736,10 @@ pub(crate) fn rebind_snapshot_ext_natives(
     Ok(())
 }
 
-/// Allocate a `NativeFnCell` backed by a registered [`ExternalNativeFn`] dispatcher and `op_id`.
-pub fn alloc_external_native_fn(
-    vm: &mut Vm,
-    name: &str,
-    mod_id: u16,
-    op_id: u16,
-) -> Result<HeapPtr32, OutOfMemory> {
-    alloc_external_native_fn_with_length(vm, name, mod_id, op_id, 0)
-}
-
-/// Allocate a `NativeFnCell` backed by a registered [`ExternalNativeFn`] with implicit `.length`.
-pub fn alloc_external_native_fn_with_length(
-    vm: &mut Vm,
-    name: &str,
-    mod_id: u16,
-    op_id: u16,
-    length: u16,
-) -> Result<HeapPtr32, OutOfMemory> {
-    let packed = ((mod_id as u32) << 16) | ((op_id & 0x7FFF) as u32);
-    let ptr = alloc_native_fn(
-        vm,
-        crate::builtin_ids::BuiltinId::InvokeExternalNative as u32,
-        name,
-        packed,
-    )?;
-    if length != 0 {
-        unsafe {
-            let cell = vm.heap.ptr_to_raw(ptr) as *mut ibex_heap::NativeFnCell;
-            (*cell).header = CellHeader::new(
-                CellKind::NativeFn,
-                (*cell).header.flags(),
-                length,
-                (*cell).header.extra,
-            );
-        }
-    }
-    Ok(ptr)
-}
-
-/// Allocate a non-constructor `NativeFnCell` backed by a registered [`ExternalNativeFn`]
-/// dispatcher (`isConstructor(fn) === false`, throws `TypeError` on `new` / `Reflect.construct`).
-pub fn alloc_external_native_method(
-    vm: &mut Vm,
-    name: &str,
-    mod_id: u16,
-    op_id: u16,
-) -> Result<HeapPtr32, OutOfMemory> {
-    let packed = ((mod_id as u32) << 16) | 0x8000 | ((op_id & 0x7FFF) as u32);
-    alloc_native_fn(
-        vm,
-        crate::builtin_ids::BuiltinId::InvokeExternalNative as u32,
-        name,
-        packed,
-    )
-}
+pub use crate::aux_budget::{
+    alloc_external_native_fn, alloc_external_native_fn_with_length, alloc_external_native_method,
+    alloc_external_native_method_with_length,
+};
 
 impl Vm {
     /// Whether any construct call is active. Lets a native skip [`Self::take_external_new_target`].

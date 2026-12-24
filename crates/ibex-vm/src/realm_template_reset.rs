@@ -660,6 +660,7 @@ impl Vm {
                 host_root_free,
                 live_host_roots,
                 ext_root_slabs,
+                next_ext_root_slab_id,
                 cap_table,
                 empty_str: _empty_str_restored,
                 ascii_chars: _ascii_chars_restored,
@@ -729,6 +730,7 @@ impl Vm {
             host_root_free.clear();
             *live_host_roots = 0;
             ext_root_slabs.clear();
+            *next_ext_root_slab_id = 1;
             cap_table.clear();
 
             if std::sync::Arc::strong_count(abort_hooks) != 1 || !abort_hooks.is_pristine() {

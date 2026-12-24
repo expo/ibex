@@ -984,6 +984,7 @@ fn call_super_impl(
     let ret = vm.construct_closure(base, this_val, call_args);
     let handled = external && vm.construct_targets.len() == saved;
     vm.construct_targets.truncate(saved);
+    vm.refresh_fast_ext_guards();
     let ret = ret.inspect_err(|_| {
         vm.pop_roots(r_this);
     })?;

@@ -573,7 +573,7 @@ impl Vm {
         }
         if self.roots.live_host_roots > 0 || !self.roots.ext_root_slabs.is_empty() {
             return Err(VmError::Internal(
-                "cannot capture RealmTemplate with live HostRoots".into(),
+                "cannot capture RealmTemplate with live HostRoots or external root slabs".into(),
             ));
         }
         if !self.abort_hooks.is_empty() {

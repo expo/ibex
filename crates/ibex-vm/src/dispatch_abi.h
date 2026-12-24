@@ -299,7 +299,7 @@ struct VmState {
 #endif
     IbexFastExtFn fast_ext_fn;
     void *fast_ext_ctx;
-    uint32_t fast_ext_guards, fast_ext_pad;
+    uint32_t fast_ext_guards, fast_ext_mod_id;
 };
 #if defined(IBEX_JIT) && defined(__x86_64__) && (defined(__unix__) || defined(__APPLE__))
 _Static_assert(offsetof(VmState, forward_proofs) == offsetof(VmState, forward_proof_generation) + 4, "ForwardProof table alignment");

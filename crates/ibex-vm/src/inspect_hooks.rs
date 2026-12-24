@@ -991,7 +991,7 @@ impl Vm {
                 emit(RootCategory::HostRoots, HeapEdgeLabel::Owned(label), ptr);
             }
         }
-        for (si, &(base, count, stride)) in self.roots.ext_root_slabs.iter().enumerate() {
+        for (si, &(_id, base, count, stride)) in self.roots.ext_root_slabs.iter().enumerate() {
             let mut p = base.cast::<u8>();
             for idx in 0..count {
                 if let Some(ptr) = unsafe { (*p.cast::<Value>()).as_ptr() } {

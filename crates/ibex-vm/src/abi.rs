@@ -877,9 +877,12 @@ pub(crate) struct DecimalInputs {
 
 /// Direct C-ABI fast hook for `BuiltinId::InvokeExternalNative`.
 ///
-/// Called from C dispatch when installed via `Vm::set_fast_ext_call` and `fast_ext_guards == 0`.
+/// Called from C dispatch when installed via `Vm::set_fast_ext_call`, `fast_ext_guards == 0`,
+/// and `(bound_cap >> 16) == fast_ext_mod_id`.
 /// Arguments: `(ctx, state, bound_cap, this_raw, args_ptr, argc, out_status)`.
-/// See `Vm::set_fast_ext_call` for the full GC-rooting, nursery-sync, error, and bailout contract.
+/// See `Vm::set_fast_ext_call` for the entry/settle, GC-rooting, and bailout contract.
+///
+/// @ref LLP 0007.001#5 -- direct C-ABI external-native hook
 pub type IbexFastExtFn = unsafe extern "C" fn(
     *mut core::ffi::c_void,
     *mut VmState,
@@ -1207,7 +1210,7 @@ pub struct VmState {
     pub fast_ext_fn: Option<IbexFastExtFn>,
     pub fast_ext_ctx: *mut core::ffi::c_void,
     pub fast_ext_guards: u32,
-    pub fast_ext_pad: u32,
+    pub fast_ext_mod_id: u32,
 }
 
 impl VmState {

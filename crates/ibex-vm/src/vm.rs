@@ -64,6 +64,8 @@ pub struct VmRoots {
     pub(crate) last_throw_exc: Value,
     pub microtasks: VecDeque<MicrotaskJob>,
     /// Mirror of `microtasks.len()` for O(1) embedder checks without touching `VecDeque` layout.
+    /// Counts only the Rust queue; embedders checking for pending microtasks must verify both
+    /// `rust_microtasks_len == 0` and `VmState::c_microtasks_len == 0` (matching `has_pending_microtasks`).
     pub rust_microtasks_len: u32,
     pub c_microtasks: Box<[crate::abi::CMicrotaskJob; 64]>,
     pub bound_callbacks: Vec<BoundCallback>,
@@ -78,8 +80,9 @@ pub struct VmRoots {
     pub host_roots: Vec<HostRootSlot>,
     pub host_root_free: Vec<u32>,
     pub live_host_roots: usize,
-    /// Fixed-address external host root slabs `(base_ptr, count, byte_stride)` traced on every GC.
-    pub ext_root_slabs: Vec<(*mut Value, usize, usize)>,
+    /// Fixed-address external host root slabs `(id, base_ptr, count, byte_stride)` traced on every GC.
+    pub ext_root_slabs: Vec<(u64, *mut Value, usize, usize)>,
+    pub(crate) next_ext_root_slab_id: u64,
     pub cap_table: CapTable,
     pub empty_str: HeapPtr32,
     pub ascii_chars: Box<[HeapPtr32; 128]>,
@@ -408,7 +411,7 @@ impl Vm {
             fast_ext_fn: None,
             fast_ext_ctx: core::ptr::null_mut(),
             fast_ext_guards: 0,
-            fast_ext_pad: 0,
+            fast_ext_mod_id: u32::MAX,
             #[cfg(feature = "ssa-abi")]
             aot_edit_rows: core::ptr::null(),
             #[cfg(ibex_relative_getter)]
@@ -529,6 +532,7 @@ impl Vm {
                 host_root_free: Vec::new(),
                 live_host_roots: 0,
                 ext_root_slabs: Vec::new(),
+                next_ext_root_slab_id: 1,
                 cap_table: CapTable::new(),
                 empty_str: HeapPtr32::NULL,
                 ascii_chars,
