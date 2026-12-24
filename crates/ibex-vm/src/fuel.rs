@@ -43,6 +43,7 @@ impl Vm {
         self.restore_unlimited_after_drain = false;
         self.state.fuel_remaining_u64 = budget;
         self.state.fuel_remaining = budget.min(u32::MAX as u64) as u32;
+        self.refresh_fast_ext_guards();
     }
 
     /// Install or clear an optional wall-clock preemption deadline.
@@ -55,6 +56,7 @@ impl Vm {
     pub fn set_deadline(&mut self, deadline: Option<std::time::Instant>) {
         self.deadline = deadline;
         self.timed_out = false;
+        self.refresh_fast_ext_guards();
     }
 
     /// Install or clear an optional host preemption predicate polled alongside
@@ -64,6 +66,7 @@ impl Vm {
     pub fn set_preempt_check(&mut self, check: Option<Box<dyn Fn() -> bool>>) {
         self.preempt_check = check;
         self.timed_out = false;
+        self.refresh_fast_ext_guards();
     }
 
     /// Clear any latched timeout flag before starting a new turn on a reused VM.
@@ -187,7 +190,7 @@ impl Vm {
 
     /// Record `exc` as the pending throw of the dispatch loop, unless the turn has ended (see
     /// `end_turn_if_spent`): guest `catch` never observes an exhausted budget or memory.
-    pub(crate) fn record_throw(&mut self, exc: Value) {
+    pub fn record_throw(&mut self, exc: Value) {
         if !self.end_turn_if_spent() {
             self.roots.pending_exception = exc;
             self.state.exception = exc;
@@ -199,7 +202,7 @@ impl Vm {
     /// heap is poisoned, the atom table is full or OOM was recorded, and say whether either
     /// holds. A slow path calls it before it throws and after it returns normally, since a
     /// helper may swallow a refused call and a frame entered after the refusal resets the status.
-    pub(crate) fn end_turn_if_spent(&mut self) -> bool {
+    pub fn end_turn_if_spent(&mut self) -> bool {
         if self.budget_exhausted() {
             self.state.status = DISPATCH_BUDGET;
         } else if self.memory_exhausted() {

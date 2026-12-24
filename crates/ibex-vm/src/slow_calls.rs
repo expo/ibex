@@ -209,7 +209,13 @@ pub unsafe extern "C" fn ibex_slow_call_external_native(
     vm.slow_call_cnt += 1;
     vm.slow_stats.record_native_call(BuiltinId::InvokeExternalNative as u32);
     let bound_cap = unsafe {
-        (*(vm.heap.ptr_to_raw(Value(callee_raw).as_ptr().unwrap()) as *const NativeFnCell)).bound_cap
+        let off = Value(callee_raw).as_ptr().unwrap();
+        let raw = if !vm.heap.gc_stress {
+            vm.state.cage_base.add(off.raw() as usize)
+        } else {
+            vm.heap.ptr_to_raw(off)
+        };
+        (*(raw as *const NativeFnCell)).bound_cap
     };
     let root_depth_before = vm.roots.handles.len();
     let res = if vm.check_deadline() || vm.check_interrupt_abort() {

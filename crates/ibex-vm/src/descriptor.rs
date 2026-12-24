@@ -1340,6 +1340,8 @@ pub fn fn_implicit_prop(vm: &mut Vm, ptr: HeapPtr32, kind: CellKind, atom: u32) 
                 if matches!(bcap, U8_OP_TO_BASE64 | U8_OP_TO_HEX) { 0 } else { 1 }
             } else if b == crate::builtin_ids::BuiltinId::IteratorHelperOp {
                 crate::iter_helpers::iter_helper_op_length(bcap)
+            } else if b == crate::builtin_ids::BuiltinId::InvokeExternalNative {
+                return Some(Value::from_f64(hdr.aux() as f64));
             } else {
                 b.spec_length()
             };

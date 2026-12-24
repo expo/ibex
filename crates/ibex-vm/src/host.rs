@@ -746,13 +746,36 @@ pub fn alloc_external_native_fn(
     mod_id: u16,
     op_id: u16,
 ) -> Result<HeapPtr32, OutOfMemory> {
+    alloc_external_native_fn_with_length(vm, name, mod_id, op_id, 0)
+}
+
+/// Allocate a `NativeFnCell` backed by a registered [`ExternalNativeFn`] with implicit `.length`.
+pub fn alloc_external_native_fn_with_length(
+    vm: &mut Vm,
+    name: &str,
+    mod_id: u16,
+    op_id: u16,
+    length: u16,
+) -> Result<HeapPtr32, OutOfMemory> {
     let packed = ((mod_id as u32) << 16) | ((op_id & 0x7FFF) as u32);
-    alloc_native_fn(
+    let ptr = alloc_native_fn(
         vm,
         crate::builtin_ids::BuiltinId::InvokeExternalNative as u32,
         name,
         packed,
-    )
+    )?;
+    if length != 0 {
+        unsafe {
+            let cell = vm.heap.ptr_to_raw(ptr) as *mut ibex_heap::NativeFnCell;
+            (*cell).header = CellHeader::new(
+                CellKind::NativeFn,
+                (*cell).header.flags(),
+                length,
+                (*cell).header.extra,
+            );
+        }
+    }
+    Ok(ptr)
 }
 
 /// Allocate a non-constructor `NativeFnCell` backed by a registered [`ExternalNativeFn`]

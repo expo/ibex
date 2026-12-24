@@ -389,14 +389,14 @@ impl Heap {
     /// Returns `true` iff mid-GC evacuation aborted and left this heap terminally corrupt.
     #[inline(always)]
     pub fn is_corrupt(&self) -> bool { self.corrupt }
-
     /// Returns `true` iff a consistent-heap OOM latch is active (recoverable via template reset).
     #[inline(always)]
     pub fn is_oom_latched(&self) -> bool { self.oom_latched }
-
+    /// Raw pointers to `(oom_latched, corrupt)` for zero-overhead host embedder checks.
+    #[inline(always)]
+    pub fn oom_ptrs(&self) -> (*const bool, *const bool) { (&raw const self.oom_latched, &raw const self.corrupt) }
     #[inline(always)]
     fn active_old_start(&self) -> u32 { if self.old_in_b { self.old_b_start } else { self.old_a_start } }
-
     #[inline(always)]
     fn active_old_bounds(&self) -> (u32, u32) { let s = self.active_old_start(); (s, s + self.old_space_size) }
 

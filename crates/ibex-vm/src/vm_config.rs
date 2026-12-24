@@ -515,6 +515,17 @@ impl RootVisitor for VmRoots {
                 v.visit_value(&mut slot.value);
             }
         }
+        // 10b. External fixed-address host root slabs (e.g. C++ JSI handle pool slabs).
+        for &(base, count, stride) in &self.ext_root_slabs {
+            let mut p = base.cast::<u8>();
+            for _ in 0..count {
+                let slot = unsafe { &mut *(p.cast::<Value>()) };
+                if slot.as_ptr().is_some() {
+                    v.visit_value(slot);
+                }
+                p = unsafe { p.add(stride) };
+            }
+        }
         // 11. Internal Web Core realm bridge slots.
         for slot in &mut self.web_slots {
             v.visit_value(slot);
@@ -674,4 +685,40 @@ unsafe extern "C" {
 /// (Laser A3 inline arithmetic/bitwise/comparison/`IncDec`/`IncAndJLessN8` handlers).
 pub fn laser_arith_dispatch_active() -> bool {
     unsafe { ibex_vm_laser_arith_dispatch_active() != 0 }
+}
+
+impl crate::vm::Vm {
+    /// Register a fixed-address external slab of `Value` slots (`count` entries at byte `stride`)
+    /// to be traced and updated in place on every minor and major GC. Returns its slab index.
+    ///
+    /// # Safety
+    /// Every slot at `base + i * stride` for `0 <= i < count` must remain valid, aligned for
+    /// `Value`, and initialized to a valid `Value` (for example `Value::UNDEFINED`) until
+    /// unregistered via [`Self::clear_ext_root_slabs`], `reset_from_template`, or VM drop.
+    /// `count * stride` must not overflow `isize::MAX`.
+    pub unsafe fn register_ext_root_slab(
+        &mut self,
+        base: *mut Value,
+        count: usize,
+        stride: usize,
+    ) -> usize {
+        debug_assert!(
+            count == 0
+                || (!base.is_null()
+                    && (base as usize).is_multiple_of(core::mem::align_of::<Value>()))
+        );
+        debug_assert!(
+            count <= 1
+                || (stride >= core::mem::size_of::<Value>()
+                    && stride.is_multiple_of(core::mem::align_of::<Value>()))
+        );
+        let id = self.roots.ext_root_slabs.len();
+        self.roots.ext_root_slabs.push((base, count, stride));
+        id
+    }
+
+    /// Unregister all external host root slabs (must be called before freeing slab memory).
+    pub fn clear_ext_root_slabs(&mut self) {
+        self.roots.ext_root_slabs.clear();
+    }
 }

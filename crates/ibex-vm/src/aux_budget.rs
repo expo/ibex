@@ -190,6 +190,7 @@ impl Vm {
     #[inline]
     pub(crate) fn clear_all_microtasks(&mut self) {
         self.roots.microtasks.clear();
+        self.roots.rust_microtasks_len = 0;
         let len = (self.state.c_microtasks_len as usize).min(self.roots.c_microtasks.len());
         for job in &mut self.roots.c_microtasks[..len] {
             *job = crate::abi::CMicrotaskJob::default();
@@ -248,6 +249,7 @@ impl Vm {
         }
         let prev_cap = self.roots.microtasks.capacity();
         self.roots.microtasks.push_back(job);
+        self.roots.rust_microtasks_len = self.roots.microtasks.len() as u32;
         // @ref LLP 0007.010#3-fast-promiseresolve-promiseall-and-o1-enqueue_microtask-aux_budgetrs-shapers-object_fastrs-promise_es2024rs — skip aux sync when capacity unchanged
         if self.roots.microtasks.capacity() != prev_cap {
             self.sync_kernel_aux_bytes()?;
@@ -309,6 +311,62 @@ impl Vm {
         assert_eq!(self.state.num_cap_fast, cf_len, "C/Rust num_cap_fast desync");
     }
 
+    /// Install or clear an optional direct C-ABI external-native fast call hook.
+    ///
+    /// When installed and `fast_ext_guards == 0`, C dispatch invokes `func` directly for
+    /// `BuiltinId::InvokeExternalNative` instead of crossing Rust `ibex_slow_call_external_native`.
+    ///
+    /// # Contract
+    /// - `this_raw` and `args[0..argc]` are unrooted raw NaN-boxed `Value` bits; any hook that
+    ///   allocates on the GC heap or re-enters JS must root them first.
+    /// - `state.nursery_ptr` holds the live nursery cursor on entry (`vm.heap.nursery_ptr` may lag
+    ///   until synced).
+    /// - On handled return (`*out_status == 0`), the hook must propagate throws via
+    ///   [`Self::record_throw`] and check OOM/budget exhaustion via [`Self::end_turn_if_spent`] if
+    ///   it allocated or interned atoms.
+    /// - On bailout (`*out_status != 0`), C dispatch falls through to
+    ///   `ibex_slow_call_external_native` with the original unrooted C arguments, so the hook must
+    ///   not have triggered GC, mutated JS/VM state, or modified `VmState::status`.
+    /// - In-place `Vm::reset_from_template` preserves `fast_ext_fn` and `fast_ext_ctx` (refreshing
+    ///   guards), while `Vm::from_template` starts with `None`.
+    pub fn set_fast_ext_call(
+        &mut self,
+        func: Option<crate::abi::IbexFastExtFn>,
+        ctx: *mut core::ffi::c_void,
+    ) {
+        self.state.fast_ext_fn = func;
+        self.state.fast_ext_ctx = ctx;
+        self.refresh_fast_ext_guards();
+    }
+
+    /// Recompute `VmState::fast_ext_guards`: non-zero forces the full Rust external-native path
+    /// whenever profiling, preemption, interrupts, GC stress, OOM, finite fuel, stats detail, or
+    /// active construct targets are present.
+    #[inline(always)]
+    pub(crate) fn refresh_fast_ext_guards(&mut self) {
+        if self.state.fast_ext_fn.is_none() {
+            self.state.fast_ext_guards = 0;
+            return;
+        }
+        #[cfg(feature = "pgo-calls")]
+        let has_observer = self.call_observer.is_some();
+        #[cfg(not(feature = "pgo-calls"))]
+        let has_observer = false;
+        let blocked = self.profiler.is_some()
+            || has_observer
+            || self.deadline.is_some()
+            || self.preempt_check.is_some()
+            || self.interrupt_handle.is_some()
+            || self.slow_stats.detail
+            || self.heap.gc_stress
+            || self.heap.is_poisoned()
+            || self.heap.remembered_overflow
+            || self.roots.atoms.is_oom()
+            || self.state.fuel_remaining_u64 != u64::MAX
+            || !self.construct_targets.is_empty();
+        self.state.fast_ext_guards = u32::from(blocked);
+    }
+
     /// Single-active-context C dispatch entry (`LLP 0015` §4.2): derives `NonNull<Vm>` and
     /// `state_ptr` cleanly from `StateBox` immediately before crossing into C with no
     /// intervening `&mut self` re-borrows (used by `enter_closure_in`, `resume_with_fuel`,
@@ -325,6 +383,7 @@ impl Vm {
         ics: *mut crate::abi::Pic4,
         budget: u32,
     ) -> i32 {
+        self.refresh_fast_ext_guards();
         let vm_nn = core::ptr::NonNull::from(&mut *self);
         unsafe {
             let state_ptr = (*vm_nn.as_ptr()).state.as_ptr();
@@ -346,6 +405,7 @@ impl Vm {
         frame_ptr: *mut crate::abi::CallFrame,
         out_ret: *mut u64,
     ) -> i32 {
+        self.refresh_fast_ext_guards();
         let vm_nn = core::ptr::NonNull::from(&mut *self);
         unsafe {
             let state_ptr = (*vm_nn.as_ptr()).state.as_ptr();
@@ -397,5 +457,340 @@ mod tests {
                 && slot.arg == Value::UNDEFINED
                 && slot.child.is_null()
         }));
+    }
+
+    #[test]
+    fn fast_ext_call_hook_dispatch_bailout_throw_oom_and_guards() {
+        use crate::host::{
+            alloc_external_native_fn_with_length, register_external_native,
+        };
+        use crate::inspect_hooks::{JsBoundaryKind, NativeCallee, ProfilerSink};
+        use crate::{InterruptHandle, VmConfig, VmError};
+        use ibex_compile::{CompileOptions, compile_source};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::{Duration, Instant};
+
+        static SLOW_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+        struct HookCounters {
+            fast_calls: usize,
+        }
+
+        struct DummyProfiler;
+        impl ProfilerSink for DummyProfiler {
+            fn on_js_boundary(&mut self, _vm: &Vm, _kind: JsBoundaryKind, _now: Instant, _f: u64) {}
+            fn on_native_enter(&mut self, _vm: &Vm, _c: NativeCallee, _now: Instant, _f: u64) {}
+            fn on_native_exit(&mut self, _vm: &Vm, _c: NativeCallee, _now: Instant, _f: u64) {}
+            fn as_any(&self) -> &dyn core::any::Any { self }
+            fn into_any(self: Box<Self>) -> Box<dyn core::any::Any> { self }
+        }
+
+        fn slow_ext(
+            vm: &mut Vm,
+            _this: Value,
+            args: &[Value],
+            op_id: u16,
+        ) -> Result<Value, Value> {
+            SLOW_CALLS.fetch_add(1, Ordering::Relaxed);
+            match op_id {
+                1 | 2 => {
+                    let x = args.first().and_then(|v| v.as_f64()).unwrap_or(0.0);
+                    Ok(Value::from_f64(x + 10.0))
+                }
+                3 => Err(vm.make_type_error("slow_boom")),
+                4 => {
+                    vm.heap.latch_oom();
+                    let _ = vm.end_turn_if_spent();
+                    Ok(Value::UNDEFINED)
+                }
+                _ => Ok(Value::UNDEFINED),
+            }
+        }
+
+        unsafe extern "C" fn fast_ext(
+            ctx: *mut core::ffi::c_void,
+            state: *mut crate::abi::VmState,
+            bound_cap: u32,
+            _this_raw: u64,
+            args_ptr: *const u64,
+            argc: u32,
+            out_status: *mut i32,
+        ) -> u64 {
+            let op_id = (bound_cap & 0x7FFF) as u16;
+            if op_id == 2 {
+                unsafe { *out_status = 1; }
+                return Value::UNDEFINED.raw();
+            }
+            let counters = unsafe { &mut *(ctx as *mut HookCounters) };
+            counters.fast_calls += 1;
+            let vm = unsafe { &mut *((*state).vm_ptr as *mut Vm) };
+            match op_id {
+                1 => {
+                    let x = if argc > 0 && !args_ptr.is_null() {
+                        Value(unsafe { *args_ptr }).as_f64().unwrap_or(0.0)
+                    } else {
+                        0.0
+                    };
+                    // Allocate via Vm to verify nursery_ptr sync on entry.
+                    let _ = vm.alloc_ascii_fast(b"fast_alloc");
+                    Value::from_f64(x + 100.0).raw()
+                }
+                3 => {
+                    let err = vm.make_type_error("fast_boom");
+                    vm.record_throw(err);
+                    Value::UNDEFINED.raw()
+                }
+                4 => {
+                    vm.heap.latch_oom();
+                    let _ = vm.end_turn_if_spent();
+                    Value::UNDEFINED.raw()
+                }
+                _ => Value::UNDEFINED.raw(),
+            }
+        }
+
+        let mut vm = Vm::new(VmConfig { lockdown: false, ..VmConfig::default() }).unwrap();
+        vm.heap.gc_stress = false;
+        vm.state.gc_stress = 0;
+        let mod_id = register_external_native(&mut vm, slow_ext);
+        for (name, op, len) in [
+            ("extFast", 1u16, 1u16),
+            ("extBail", 2u16, 2u16),
+            ("extThrow", 3u16, 0u16),
+            ("extOom", 4u16, 0u16),
+        ] {
+            let fn_ptr = alloc_external_native_fn_with_length(&mut vm, name, mod_id, op, len).unwrap();
+            let r = vm.push_root(Value::from_object(fn_ptr));
+            let atom = vm.roots.atoms.intern(name);
+            let global = vm.roots.intrinsics.global_obj;
+            let v = vm.root_at(r);
+            crate::object::put_own_prop_unchecked(&mut vm, global, atom, v).unwrap();
+            vm.pop_roots(r);
+        }
+        let tmpl = vm.capture_realm_template().unwrap();
+
+        let mut counters = Box::new(HookCounters { fast_calls: 0 });
+        vm.set_fast_ext_call(Some(fast_ext), (&raw mut *counters).cast());
+        SLOW_CALLS.store(0, Ordering::Relaxed);
+
+        // 1. Direct fast hit + bailout + caught throw + implicit .length.
+        let ibc = compile_source(
+            "let caught = '';
+             try { extThrow(); } catch (e) { caught = e.message; }
+             [extFast(5), extBail(5), caught, extFast.length, extBail.length, extThrow.length].join('|');",
+            &CompileOptions::default(),
+        )
+        .unwrap();
+        let out = vm.run_module(ibc).unwrap();
+        assert_eq!(vm.format_value(out), "105|15|fast_boom|1|2|0");
+        assert_eq!(counters.fast_calls, 2); // extFast + extThrow
+        assert_eq!(SLOW_CALLS.load(Ordering::Relaxed), 1); // extBail
+
+        // 2. Uncaught throw from fast hook surfaces as VmError::Thrown.
+        let ibc_throw = compile_source("extThrow();", &CompileOptions::default()).unwrap();
+        let err = vm.run_module(ibc_throw).unwrap_err();
+        assert!(matches!(err, VmError::Thrown(ref m) if m.contains("fast_boom")), "got {err:?}");
+
+        // 3. Each guard forces fallback to slow path instead of fast hook.
+        let run_once = |vm: &mut Vm, counters: &mut HookCounters| -> (String, usize, usize) {
+            let before_f = counters.fast_calls;
+            let before_s = SLOW_CALLS.load(Ordering::Relaxed);
+            let ibc = compile_source("extFast(7);", &CompileOptions::default()).unwrap();
+            let val = vm.run_module(ibc).unwrap();
+            (
+                vm.format_value(val),
+                counters.fast_calls - before_f,
+                SLOW_CALLS.load(Ordering::Relaxed) - before_s,
+            )
+        };
+
+        vm.set_fuel_budget(100_000);
+        assert_eq!(run_once(&mut vm, &mut counters), ("17".into(), 0, 1));
+        vm.set_fuel_budget(u64::MAX);
+        assert_eq!(run_once(&mut vm, &mut counters), ("107".into(), 1, 0));
+
+        vm.set_deadline(Some(Instant::now() + Duration::from_secs(60)));
+        assert_eq!(run_once(&mut vm, &mut counters), ("17".into(), 0, 1));
+        vm.set_deadline(None);
+        assert_eq!(run_once(&mut vm, &mut counters), ("107".into(), 1, 0));
+
+        vm.set_preempt_check(Some(Box::new(|| false)));
+        assert_eq!(run_once(&mut vm, &mut counters), ("17".into(), 0, 1));
+        vm.set_preempt_check(None);
+        assert_eq!(run_once(&mut vm, &mut counters), ("107".into(), 1, 0));
+
+        vm.set_interrupt_handle(Some(InterruptHandle::new()));
+        assert_eq!(run_once(&mut vm, &mut counters), ("17".into(), 0, 1));
+        vm.set_interrupt_handle(None);
+        assert_eq!(run_once(&mut vm, &mut counters), ("107".into(), 1, 0));
+
+        vm.set_profiler(Some(Box::new(DummyProfiler)));
+        assert_eq!(run_once(&mut vm, &mut counters), ("17".into(), 0, 1));
+        let _ = vm.take_profiler();
+        assert_eq!(run_once(&mut vm, &mut counters), ("107".into(), 1, 0));
+
+        vm.heap.gc_stress = true;
+        vm.state.gc_stress = 1;
+        assert_eq!(run_once(&mut vm, &mut counters), ("17".into(), 0, 1));
+        vm.heap.gc_stress = false;
+        vm.state.gc_stress = 0;
+        assert_eq!(run_once(&mut vm, &mut counters), ("107".into(), 1, 0));
+
+        // 4. OOM latched in fast hook cannot be caught by JS try/catch.
+        let ibc_oom = compile_source(
+            "try { extOom(); } catch (e) { 'caught'; }",
+            &CompileOptions::default(),
+        )
+        .unwrap();
+        let oom_err = vm.run_module(ibc_oom).unwrap_err();
+        assert!(matches!(oom_err, VmError::OutOfMemory), "got {oom_err:?}");
+
+        // 5. reset_from_template preserves fast_ext_fn and clears OOM/guards;
+        //    Vm::from_template starts without fast_ext_fn.
+        vm.reset_from_template(&tmpl).unwrap();
+        assert_eq!(run_once(&mut vm, &mut counters), ("107".into(), 1, 0));
+
+        let mut vm2 = Vm::from_template(&tmpl, VmConfig::default()).unwrap();
+        vm2.heap.gc_stress = false;
+        vm2.state.gc_stress = 0;
+        assert!(vm2.state.fast_ext_fn.is_none());
+        let ibc2 = compile_source("extFast(7);", &CompileOptions::default()).unwrap();
+        let out2 = vm2.run_module(ibc2).unwrap();
+        assert_eq!(vm2.format_value(out2), "17");
+    }
+
+    #[test]
+    fn ext_root_slab_gc_relocation_and_capture_rejection() {
+        #[repr(C)]
+        struct SlabSlot {
+            val: Value,
+            tag: u64,
+        }
+
+        let mut vm = Vm::new(crate::VmConfig::default()).unwrap();
+        let mut slab = Box::new([
+            SlabSlot { val: Value::UNDEFINED, tag: 1 },
+            SlabSlot { val: Value::from_f64(42.0), tag: 2 },
+            SlabSlot { val: Value::UNDEFINED, tag: 3 },
+        ]);
+
+        let s_ptr = vm.alloc_str("slab_rooted_string").unwrap();
+        let r_s = vm.push_root(Value::from_string(s_ptr));
+        let obj_proto = vm.roots.intrinsics.object_proto;
+        let o_ptr = crate::object::alloc_object_with_proto(&mut vm, obj_proto, 4).unwrap();
+        let r_o = vm.push_root(Value::from_object(o_ptr));
+        let k_atom = vm.roots.atoms.intern("k");
+        let v_ptr = vm.alloc_str("hello_slab").unwrap();
+        let o_live = vm.root_at(r_o).as_ptr().unwrap();
+        crate::object::put_own_prop_unchecked(&mut vm, o_live, k_atom, Value::from_string(v_ptr))
+            .unwrap();
+
+        slab[0].val = vm.root_at(r_s);
+        slab[2].val = vm.root_at(r_o);
+        vm.pop_roots(r_s);
+
+        let id = unsafe {
+            vm.register_ext_root_slab(
+                &raw mut slab[0].val,
+                slab.len(),
+                core::mem::size_of::<SlabSlot>(),
+            )
+        };
+        assert_eq!(id, 0);
+
+        // Template capture and snapshot save must refuse live external root slabs.
+        assert!(vm.capture_realm_template().is_err());
+        assert!(vm.save_snapshot().is_err());
+
+        // Minor GC promotes young objects from nursery to old space and updates slab slots in place.
+        let before_s = slab[0].val.as_ptr().unwrap();
+        let before_o = slab[2].val.as_ptr().unwrap();
+        let was_nursery_s = vm.heap.is_nursery(before_s);
+        let was_nursery_o = vm.heap.is_nursery(before_o);
+        vm.sync_heap_from_state();
+        vm.heap.collect_minor(&mut vm.roots).unwrap();
+        vm.sync_state_from_heap();
+        if was_nursery_s {
+            assert_ne!(slab[0].val.as_ptr().unwrap(), before_s);
+        }
+        if was_nursery_o {
+            assert_ne!(slab[2].val.as_ptr().unwrap(), before_o);
+        }
+
+        // Major GC compacts old space and updates slab slots again.
+        vm.sync_heap_from_state();
+        vm.heap.collect_major(&mut vm.roots).unwrap();
+        vm.sync_state_from_heap();
+        assert_eq!(vm.format_value(slab[0].val), "slab_rooted_string");
+        assert_eq!(slab[1].val, Value::from_f64(42.0));
+        let got_k = crate::object::get_prop_by_atom(&mut vm, slab[2].val, k_atom);
+        assert_eq!(vm.format_value(got_k), "hello_slab");
+
+        // Unregistering allows template capture and snapshot save again; reset clears slabs.
+        vm.clear_ext_root_slabs();
+        let tmpl = vm.capture_realm_template().unwrap();
+        assert!(vm.save_snapshot().is_ok());
+
+        unsafe {
+            vm.register_ext_root_slab(
+                &raw mut slab[0].val,
+                slab.len(),
+                core::mem::size_of::<SlabSlot>(),
+            );
+        }
+        assert_eq!(vm.roots.ext_root_slabs.len(), 1);
+        vm.reset_from_template(&tmpl).unwrap();
+        assert!(vm.roots.ext_root_slabs.is_empty());
+    }
+
+    #[test]
+    fn rust_microtasks_len_and_oom_ptrs_stay_in_sync() {
+        use ibex_compile::{CompileOptions, compile_source};
+
+        let mut vm = Vm::new(crate::VmConfig::default()).unwrap();
+        assert_eq!(vm.roots.rust_microtasks_len, 0);
+
+        // OOM pointers start false and reflect heap latch.
+        let (heap_oom_p, heap_corrupt_p) = vm.heap.oom_ptrs();
+        let atom_oom_p = vm.roots.atoms.oom_ptr();
+        unsafe {
+            assert!(!*heap_oom_p);
+            assert!(!*heap_corrupt_p);
+            assert!(!*atom_oom_p);
+        }
+
+        // Enqueue 3 jobs and verify mirror matches queue len.
+        for i in 0..3 {
+            vm.enqueue_microtask(MicrotaskJob {
+                callback: Value::UNDEFINED,
+                arg: Value::from_f64(i as f64),
+                child: ibex_value::HeapPtr32::NULL,
+                is_reject: false,
+                host: false,
+            })
+            .unwrap();
+            assert_eq!(vm.roots.rust_microtasks_len as usize, vm.roots.microtasks.len());
+        }
+        assert_eq!(vm.roots.rust_microtasks_len, 3);
+        vm.clear_all_microtasks();
+        assert_eq!(vm.roots.rust_microtasks_len, 0);
+        assert!(vm.roots.microtasks.is_empty());
+
+        // Drain via JS Promise microtask checkpoint.
+        let ibc = compile_source(
+            "let hits = 0; Promise.resolve(1).then(() => { hits++; }).then(() => { hits++; });",
+            &CompileOptions::default(),
+        )
+        .unwrap();
+        vm.run_module(ibc).unwrap();
+        assert_eq!(vm.roots.rust_microtasks_len, 0);
+        assert!(vm.roots.microtasks.is_empty());
+
+        // Latching OOM flips the pointed-to flag in place.
+        vm.heap.latch_oom();
+        unsafe {
+            assert!(*heap_oom_p);
+            assert!(!*heap_corrupt_p);
+        }
     }
 }
