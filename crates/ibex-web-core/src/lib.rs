@@ -306,7 +306,8 @@ impl EmbeddedModule {
     }
 
     fn verify(&self) -> Result<ibex_vm::VerifiedModule, VmError> {
-        #[cfg(feature = "compressed-shims")]
+        // SAFETY (both): build.rs verified every function of this payload.
+        #[cfg(all(feature = "compressed-shims", not(feature = "raw-shims")))]
         {
             use flate2::read::DeflateDecoder;
             use std::io::Read as _;
@@ -316,10 +317,12 @@ impl EmbeddedModule {
                 .map_err(|e| {
                     VmError::Thrown(format!("failed to inflate embedded web shim: {e}"))
                 })?;
-            ibex_vm::VerifiedModule::from_bytes(out)
+            unsafe { ibex_vm::VerifiedModule::from_preverified_bytes(out) }
         }
-        #[cfg(not(feature = "compressed-shims"))]
-        ibex_vm::VerifiedModule::from_bytes(self.raw)
+        #[cfg(any(not(feature = "compressed-shims"), feature = "raw-shims"))]
+        unsafe {
+            ibex_vm::VerifiedModule::from_preverified_bytes(self.raw)
+        }
     }
 
     fn run(&self, vm: &mut Vm) -> Result<Value, VmError> {

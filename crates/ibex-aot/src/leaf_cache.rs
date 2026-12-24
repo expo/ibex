@@ -180,6 +180,9 @@ pub fn resolve_source_cache_dir() -> Option<PathBuf> {
         if std::env::var_os("IBEX_NO_CACHE").is_some_and(|v| v == "1" || v == "true") {
             return None;
         }
+        if let Some(dir) = std::env::var_os("TMPDIR").and_then(|tmp| darwin_cache_dir(Path::new(&tmp))) {
+            return Some(dir.join("ibex3/source-cache/v1"));
+        }
         let mut buf = vec![0u8; libc::PATH_MAX as usize];
         // SAFETY: confstr writes at most `buf.len()` bytes, including the terminator.
         let len = unsafe {
@@ -195,6 +198,27 @@ pub fn resolve_source_cache_dir() -> Option<PathBuf> {
         }
     }
     leaf?.parent()?.parent().map(|dir| dir.join("source-cache/v1"))
+}
+
+/// The private cache next to a login session's `TMPDIR`: `confstr` gives the same answer, but
+/// asks a system service, which takes about a quarter of a short program's start. Accept only
+/// the system's own layout and a private directory of this user.
+#[cfg(target_os = "macos")]
+fn darwin_cache_dir(tmp: &Path) -> Option<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    let rest = tmp.to_str()?.strip_prefix("/var/folders/")?;
+    let mut parts = rest.strip_suffix('/').unwrap_or(rest).split('/');
+    let (Some(a), Some(b), Some("T"), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else {
+        return None;
+    };
+    if [a, b].iter().any(|s| s.is_empty() || !s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')) {
+        return None;
+    }
+    let dir = PathBuf::from(format!("/var/folders/{a}/{b}/C/"));
+    let meta = std::fs::symlink_metadata(format!("/var/folders/{a}/{b}/C")).ok()?;
+    // SAFETY: geteuid takes no arguments and has no preconditions.
+    let own = meta.is_dir() && meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o022 == 0;
+    own.then_some(dir)
 }
 
 fn is_safe_entry_name(name: &str) -> bool {
@@ -574,6 +598,26 @@ mod tests {
             got,
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn darwin_cache_dir_agrees_with_the_system_and_rejects_other_layouts() {
+        let ask = |name| {
+            let mut buf = vec![0u8; 1024];
+            // SAFETY: confstr writes at most `buf.len()` bytes, including the terminator.
+            let len = unsafe { libc::confstr(name, buf.as_mut_ptr().cast(), buf.len()) };
+            buf.truncate(len - 1);
+            PathBuf::from(String::from_utf8(buf).unwrap())
+        };
+        let (tmp, cache) = (ask(libc::_CS_DARWIN_USER_TEMP_DIR), ask(libc::_CS_DARWIN_USER_CACHE_DIR));
+        if tmp.starts_with("/var/folders") {
+            assert_eq!(darwin_cache_dir(&tmp), Some(cache));
+        }
+        for bad in ["", "/tmp", "/var/folders", "/var/folders/a/T/", "/var/folders/../x/T/", "/var/folders/a//T",
+            "/var/folders/zz/no_such_user/T/", "/var/folders/a/b/T/x", "/private/tmp/var/folders/a/b/T/"] {
+            assert_eq!(darwin_cache_dir(Path::new(bad)), None, "{bad}");
+        }
     }
 
     #[test]
