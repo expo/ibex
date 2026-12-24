@@ -9,6 +9,8 @@ record Node:
 	first, defs, limit, leader, order: u32
 	memory: u32[5]
 
+// Only block parameters and definitions get a row. Between leaders,
+// the current register map recovers names without storing a copy per use.
 record Binding:
 	reg, name, forms, need: u32
 
@@ -69,16 +71,15 @@ fn names(ops: Op[], sites: Site[], plan: Plan[], base: u32, edit nodes: Node[], 
 		current.leader = nodes[i].leader
 		current.first = at
 		for w in 0..<8:
-			var mask = plan[i].live[w]
+			var mask = plan[i].live[w] if current.leader != 0 else 0
 			while mask != 0:
 				let reg = (w << 5) | trailing(mask)
 				mask &= mask - 1
 				if reg >= 256 or at >= slots.len: return false
 				var forms: u32 = 0
-				if current.leader != 0:
-					value[reg] = at
-					if current.leader == 2 or ((op.flags & ENTRY) != 0 and reg >= site.params): forms = ANY_FORM
-				slots[at] = Binding(reg: reg, name: value[reg], forms:, need: 0)
+				value[reg] = at
+				if current.leader == 2 or ((op.flags & ENTRY) != 0 and reg >= site.params): forms = ANY_FORM
+				slots[at] = Binding(reg: reg, name: at, forms:, need: 0)
 				at += 1
 		current.defs = at
 		if (site.tags & (ITER | COPY)) != 0 and site.operand >= 256: return false
@@ -102,14 +103,15 @@ fn names(ops: Op[], sites: Site[], plan: Plan[], base: u32, edit nodes: Node[], 
 		nodes[i] = current
 	return at == slots.len
 
-fn slot(n: Node, slots: Binding[], reg: u32, after: bool) -> u32:
-	if n.first > n.defs or n.defs > n.limit or n.limit > slots.len: return 0
-	if after:
-		for b in slots[n.defs..<n.limit]:
-			if b.reg == reg: return b.name
-	for b in slots[n.first..<n.defs]:
-		if b.reg == reg: return b.name
-	return 0
+fn source(value: u32[], reg: u32) -> u32:
+	if reg >= value.len: return 0
+	return value[reg]
+
+fn bind(rows: Binding[], edit value: u32[]) -> bool:
+	for row in rows:
+		if row.reg >= value.len: return false
+		value[row.reg] = row.name
+	return true
 
 fn link(src: u32, dst: u32, check: u32, edit links: Link[], edit count: u32) -> bool:
 	if src == 0 or dst < 2 or count >= links.len: return false
@@ -119,44 +121,52 @@ fn link(src: u32, dst: u32, check: u32, edit links: Link[], edit count: u32) -> 
 
 // At an iterator's done edge the old destination is still visible.
 // Handlers start with unknown forms. Their pre-throw roots are in Plan.
-fn transfer(n: Node, to: Node, site: Site, taken: bool, slots: Binding[], edit links: Link[], edit count: u32) -> bool:
+fn transfer(to: Node, site: Site, taken: bool, value: u32[], old: u32, slots: Binding[], edit links: Link[], edit count: u32) -> bool:
 	if to.leader == 0: return true
 	if to.first > to.defs or to.defs > slots.len: return false
 	for b in slots[to.first..<to.defs]:
-		let old = taken and (site.tags & ITER) != 0 and b.reg == site.operand
-		let id = slot(n, slots, b.reg, not old)
+		let done = taken and (site.tags & ITER) != 0 and b.reg == site.operand
+		let id = old if done else source(value, b.reg)
 		if not link(id, b.name, 0, edit links, edit count): return false
 	return true
 
-fn connect(i: u32, n: Node, entry: Node, params: u32, args: u32[], result: u32, slots: Binding[], edit links: Link[], edit count: u32) -> bool:
+fn connect(i: u32, n: Node, entry: Node, params: u32, args: u32[], result: u32, value: u32[], slots: Binding[], edit links: Link[], edit count: u32) -> bool:
 	if i > 2147483647 or entry.first > entry.defs or entry.defs > slots.len: return false
 	for b in slots[entry.first..<entry.defs]:
 		if b.reg >= params: continue
 		var id: u32 = 1
-		if b.reg < args.len: id = slot(n, slots, args[b.reg], false)
+		if b.reg < args.len: id = source(value, args[b.reg])
 		if not link(id, b.name, i << 1, edit links, edit count): return false
 	if n.defs >= slots.len or n.limit != n.defs + 1: return false
 	return link(result, slots[n.defs].name, (i << 1) | 1, edit links, edit count)
 
 fn wire(ops: Op[], sites: Site[], args: u32[], entries: u32[], nodes: Node[], slots: Binding[], edit links: Link[]) -> bool:
 	if ops.len == 0 or sites.len != ops.len or nodes.len != ops.len: return false
+	var value: u32[256]
 	var count: u32 = 0
 	for i in 1..<ops.len:
 		let op = ops[i]
 		let n = nodes[i]
 		let s = sites[i]
 		if op.first >= nodes.len or op.second >= nodes.len: return false
-		if not transfer(n, nodes[op.first], s, true, slots, edit links, edit count): return false
-		if not transfer(n, nodes[op.second], s, false, slots, edit links, edit count): return false
+		if n.first > n.defs or n.defs > n.limit or n.limit > slots.len: return false
+		if n.leader != 0:
+			clear(edit value)
+			if not bind(slots[n.first..<n.defs], edit value): return false
+		// Calls read their operands before replacing the destination.
+		let old = source(value, s.operand) if (s.tags & ITER) != 0 else 0
 		if (s.tags & RETURN) != 0:
 			if op.owner >= entries.len: return false
-			let id = 1 if s.operand == 256 else slot(n, slots, s.operand, false)
+			let id = 1 if s.operand == 256 else source(value, s.operand)
 			if not link(id, op.owner + 1, 0, edit links, edit count): return false
 		if op.callee != 0:
 			if op.callee >= entries.len or s.first > s.limit or s.limit > args.len: return false
 			let j = entries[op.callee]
 			if j == 0 or j >= nodes.len: return false
-			if not connect(i, n, nodes[j], sites[j].params, args[s.first..<s.limit], op.callee + 1, slots, edit links, edit count): return false
+			if not connect(i, n, nodes[j], sites[j].params, args[s.first..<s.limit], op.callee + 1, value, slots, edit links, edit count): return false
+		if not bind(slots[n.defs..<n.limit], edit value): return false
+		if not transfer(nodes[op.first], s, true, value, old, slots, edit links, edit count): return false
+		if not transfer(nodes[op.second], s, false, value, old, slots, edit links, edit count): return false
 	return count == links.len
 
 fn widen(a: u32, b: u32) -> u32:

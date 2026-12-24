@@ -89,8 +89,10 @@ impl Input {
                     Effects::of(inst).0.writes
                 };
                 let (uses, defs) = op_use_def(inst.op, f.meta.num_regs);
-                let call = CallSite::at(inst).is_some()
-                    || matches!(inst.op, GetById { .. } | GetLength { .. });
+                let call = match inst.op {
+                    GetById { dst, .. } | GetLength { dst, .. } => Some(dst),
+                    _ => CallSite::at(inst).map(|site| site.dst),
+                };
                 ops.push(Op {
                     owner: f.fn_id as usize + 1,
                     pc: inst.pc,
@@ -101,8 +103,8 @@ impl Input {
                     reads,
                     base: receiver,
                     key,
-                    dst,
-                    flags: (u32::from(call) * CALL) | (u32::from(i == 0) * ENTRY),
+                    dst: call.unwrap_or(dst),
+                    flags: (u32::from(call.is_some()) * CALL) | (u32::from(i == 0) * ENTRY),
                     uses,
                     defs,
                 });
@@ -122,7 +124,7 @@ impl Input {
     pub fn encode(&self, ibc: &[u8]) -> Vec<u8> {
         let mut bytes = Vec::new();
         let counts = [
-            0x03525849,
+            0x04525849,
             self.ops.len(),
             self.handlers.len(),
             self.functions,

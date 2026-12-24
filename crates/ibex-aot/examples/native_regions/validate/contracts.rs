@@ -26,6 +26,7 @@ pub(super) struct Checks {
     pub before: usize,
     pub external: usize,
     pub after: usize,
+    pub resumed: usize,
 }
 
 // Count abstentions in the denominator. At most one observation in
@@ -103,21 +104,25 @@ pub(super) fn verify(
             && edge == i
         {
             calls.next();
+            // Either end of an ordinary call can break the chain. A
+            // returned value must satisfy even an inferred union before
+            // the caller can use the name of the call's definition.
+            let allowed = slots[dst as usize][2];
+            if allowed != ANY {
+                external = allowed;
+            }
             if site & 1 == 0 {
-                // No incoming proof on a fresh entry. This includes inferred
-                // types for which the profile never requested a guard.
-                let allowed = slots[dst as usize][2];
-                if allowed != ANY {
-                    external = allowed;
-                    checks.external += 1;
-                }
+                checks.external += usize::from(external != 0);
                 if requires(src, dst) {
                     checks.before += 1;
                     expected = site;
                 }
-            } else if returns[src as usize] {
-                checks.after += 1;
-                expected = site;
+            } else {
+                checks.resumed += usize::from(external != 0);
+                if returns[src as usize] {
+                    checks.after += 1;
+                    expected = site;
+                }
             }
         } else if dst as usize > functions && needed[dst as usize] != 0 {
             return Err("unchecked branch into specialized parameter".into());

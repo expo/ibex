@@ -49,7 +49,7 @@ impl<'a> Reference<'a> {
             starts.push(at as u32);
             for (i, inst) in f.insts.iter().enumerate() {
                 let defs = ibex_aot::analyze::op_use_def(inst.op, f.meta.num_regs).1;
-                at += f.live_in[i].iter().count()
+                at += crate::schema::parameters(f, i)
                     + defs.iter().count()
                     + usize::from(matches!(inst.op, DecodedOp::IterNext { .. }));
             }
@@ -74,15 +74,19 @@ impl<'a> Reference<'a> {
     pub fn visit(&mut self, flow: &Flow<'_>, base: usize) -> Result<(), String> {
         let f = flow.body();
         let mut at = self.slots.len() as u32;
-        let offsets: Vec<_> = (0..f.insts.len())
-            .map(|i| {
+        let mut offsets = Vec::with_capacity(f.insts.len());
+        for block in flow.blocks() {
+            for i in block.range.clone() {
                 let step = flow.step(i);
                 let first = at;
-                let defs = first + step.live.len() as u32;
-                at = defs + step.definitions.len() as u32;
-                [first, defs, at]
-            })
-            .collect();
+                if i == block.range.start {
+                    at += step.live.len() as u32;
+                }
+                let defs = at;
+                at += step.definitions.len() as u32;
+                offsets.push([first, defs, at]);
+            }
+        }
         let origin = |o| match o {
             Origin::Operation(pc) => (f.pc_to_idx[&pc], 1),
             Origin::Parameter(pc) => (f.pc_to_idx[&pc], 0),
@@ -135,10 +139,12 @@ impl<'a> Reference<'a> {
                         f.fn_id, inst.pc
                     ));
                 }
-                for &(r, v) in &step.live {
-                    let top = leader == 2 || (i == 0 && u16::from(r) >= f.meta.num_params);
-                    self.slots
-                        .push([r.into(), name(v)?, if top { ANY } else { 0 }]);
+                if leader != 0 {
+                    for &(r, v) in &step.live {
+                        let top = leader == 2 || (i == 0 && u16::from(r) >= f.meta.num_params);
+                        self.slots
+                            .push([r.into(), name(v)?, if top { ANY } else { 0 }]);
+                    }
                 }
                 for &(r, v) in &step.definitions {
                     let forms = if op.callee == 0 && !matches!(inst.op, DecodedOp::Mov { .. }) {
@@ -147,14 +153,6 @@ impl<'a> Reference<'a> {
                         0
                     };
                     self.slots.push([r.into(), name(v)?, forms]);
-                }
-                if i + 1 == block.range.end {
-                    for edge in &block.successors {
-                        let first = offsets[f.pc_to_idx[&edge.target]][0];
-                        for (k, &(_, v)) in edge.arguments.iter().enumerate() {
-                            self.links.push([name(v)?, first + k as u32]);
-                        }
-                    }
                 }
                 let read = |r| name(step.input(r).ok_or("missing SSA input")?);
                 let ret = match inst.op {
@@ -189,6 +187,14 @@ impl<'a> Reference<'a> {
                         .push((self.links.len(), ((index as u32) << 1) | 1));
                     self.links.push([target.fn_id + 2, dst]);
                     self.results.push(dst);
+                }
+                if i + 1 == block.range.end {
+                    for edge in &block.successors {
+                        let first = offsets[f.pc_to_idx[&edge.target]][0];
+                        for (k, &(_, v)) in edge.arguments.iter().enumerate() {
+                            self.links.push([name(v)?, first + k as u32]);
+                        }
+                    }
                 }
             }
         }

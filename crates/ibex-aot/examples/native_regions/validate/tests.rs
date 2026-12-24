@@ -162,6 +162,7 @@ fn check_real_plans_and_reject_corruption() {
             links + 12,
             row(0),
             row(call) + 64,
+            row(call) + 65, // destination of the committed result
             row(call) + 68,
             row(call) + 72,
             row(call) + 76,
@@ -385,14 +386,45 @@ fn require_entry_checks_even_when_all_known_callers_agree() {
         let counts = check(&reply).unwrap().graph.checks;
         assert_eq!((counts.before, counts.external, counts.after), (0, 1, 0));
         let base = reply.len() - 16 * input.graph.links;
-        let i = (base + 12..reply.len())
+        assert_eq!(counts.resumed, 1);
+        let guards: Vec<_> = (base + 12..reply.len())
             .step_by(16)
-            .find(|&i| reply[i..i + 4] != [0; 4])
-            .unwrap();
-        assert_eq!(reply[i - 4..i], [0; 4]);
-        for wrong in [0u32, crate::schema::ANY, crate::schema::UNDEFINED] {
-            reply[i..i + 4].copy_from_slice(&wrong.to_le_bytes());
-            assert!(check(&reply).is_err());
+            .filter(|&i| reply[i..i + 4] != [0; 4])
+            .collect();
+        // The caller provides a literal. A slow callee may return
+        // anything, even when every compiled exit returns a number.
+        assert_eq!(guards.len(), 2);
+        for i in guards {
+            assert_eq!(reply[i - 4..i], [0; 4]);
+            let original: [u8; 4] = reply[i..i + 4].try_into().unwrap();
+            for wrong in [0u32, crate::schema::ANY, crate::schema::UNDEFINED] {
+                reply[i..i + 4].copy_from_slice(&wrong.to_le_bytes());
+                assert!(check(&reply).is_err());
+            }
+            reply[i..i + 4].copy_from_slice(&original);
+            assert!(check(&reply).is_ok());
         }
+    }
+}
+
+#[test]
+#[ignore = "requires the compiled Laser S worker in IBEX_LASER_PLANNER"]
+fn require_the_whole_inferred_union_after_a_split() {
+    use ibex_aot::pgo_feedback::ValueFeedback as V;
+    let (ibc, p, input, _, _) = observed_call("if (x) return true; return 1", "x");
+    let request = input.encode(&ibc);
+    let mut reply = worker(&request, true);
+    let check = |plan: &[u8]| validate(&p, &input, &request, plan);
+    let checks = check(&reply).unwrap().graph.checks;
+    assert_eq!((checks.external, checks.after, checks.resumed), (0, 0, 1));
+    let base = reply.len() - 16 * input.graph.links;
+    let mask = u32::from(V::NUMBER | V::BOOL).to_le_bytes();
+    let at = (base + 12..reply.len())
+        .step_by(16)
+        .find(|&i| reply[i..i + 4] == mask)
+        .unwrap();
+    for wrong in [0, u32::from(V::NUMBER), crate::schema::ANY] {
+        reply[at..at + 4].copy_from_slice(&wrong.to_le_bytes());
+        assert!(check(&reply).is_err());
     }
 }
