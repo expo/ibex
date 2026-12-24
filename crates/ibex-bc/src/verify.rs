@@ -487,7 +487,7 @@ impl InstructionBoundaries {
 
     #[inline(always)]
     fn index(&self, pc: usize) -> Option<usize> {
-        let block = self.0[pc >> 6];
+        let block = *self.0.get(pc >> 6)?;
         let bit = 1u64 << (pc & 63);
         (block.starts & bit != 0)
             .then(|| (block.first_index + (block.starts & (bit - 1)).count_ones()) as usize)
@@ -732,21 +732,20 @@ fn validate_handlers(
                 "exception register out of bounds",
             ));
         };
-        let Some(hidx) = boundaries.index(hp) else {
+        let hidx = if check_exc_handler_bounds(s, e, hp, code_len, exc_reg, nr)
+            && boundaries.index(s).is_some()
+            && (e >= code_len || boundaries.index(e).is_some())
+        {
+            boundaries.index(hp)
+        } else {
+            None
+        };
+        let Some(hidx) = hidx else {
             return Err(VerifyError::new(
                 "func.exc",
                 "invalid exception handler offsets",
             ));
         };
-        if !check_exc_handler_bounds(s, e, hp, code_len, exc_reg, nr)
-            || boundaries.index(s).is_none()
-            || (e < code_len && boundaries.index(e).is_none())
-        {
-            return Err(VerifyError::new(
-                "func.exc",
-                "invalid exception handler offsets",
-            ));
-        }
         on_handler(s, e, hidx, exc_reg);
     }
     Ok(())

@@ -58,6 +58,43 @@ fn handlers_are_verified_when_the_function_flag_is_clear() {
 }
 
 #[test]
+fn rejects_out_of_bounds_handler_pc_without_panicking() {
+    for bad_hp in [64u32, 1024, u32::MAX] {
+        let mut e = Emitter::new();
+        e.emit_u8(Opcode::LoadZero, 0);
+        e.emit_u8(Opcode::Throw, 0);
+        let code = e.finish();
+        let end = code.len() as u32;
+
+        let mut mb = ModuleBuilder::new();
+        let name = mb.intern_string("oob_exc");
+        let id = mb.add_function(FuncBuild {
+            name_str: name,
+            num_regs: 1,
+            num_params: 0,
+            num_ics: 0,
+            num_upvalues: 0,
+            flags: 0,
+            code,
+            handlers: vec![ExceptionHandler {
+                try_start: 0,
+                try_end: end,
+                handler_pc: bad_hp,
+                exc_reg: 0,
+                pad: 0,
+            }],
+        });
+        mb.set_entry(u32::from(id));
+        let bytes = mb.finish();
+
+        let view = verify_module_header(&bytes).unwrap();
+        assert_eq!(verify_function(&view, 0).unwrap_err().kind, "func.exc");
+        let mut cache = VerifyCache::new(1);
+        assert_eq!(verify_function_cached(&view, 0, &mut cache).unwrap_err().kind, "func.exc");
+    }
+}
+
+#[test]
 fn cross_call_verified_child_certifies_parent_and_delays_uninit() {
     // Chain: root_a -> child (leaf, 1 upval), root_b -> parent (1 upval) -> child.
     // Verifying root_a certifies `child` (`verified_child(child) == true`).
