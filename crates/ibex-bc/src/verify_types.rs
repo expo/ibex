@@ -97,8 +97,9 @@ pub(super) fn verify_heap_operands(
         return Ok(UpvalDemands::default());
     }
     ANALYZE_SCRATCH.with(|cell| {
-        if let Ok(mut guard) = cell.try_borrow_mut() {
-            verify_heap_operands_with_scratch(module, func_id, decoded, cache, &mut guard)
+        if let Ok(mut borrowed) = cell.try_borrow_mut() {
+            let guard = AnalyzeScratchGuard(&mut borrowed);
+            verify_heap_operands_with_scratch(module, func_id, decoded, cache, guard.0)
         } else {
             let mut local = AnalyzeScratch::default();
             verify_heap_operands_with_scratch(module, func_id, decoded, cache, &mut local)
@@ -256,6 +257,56 @@ struct AnalyzeScratch {
     worklist: VecDeque<usize>,
     state_regs: Vec<RegType>,
     initial: Vec<Option<InitialType>>,
+}
+
+const ANALYZE_SLOTS_CAP_LIMIT: usize = 4096;
+const ANALYZE_SMALL_CAP_LIMIT: usize = 512;
+
+impl AnalyzeScratch {
+    fn trim(&mut self) {
+        self.leader_states.slots.clear();
+        if self.leader_states.slots.capacity() > ANALYZE_SLOTS_CAP_LIMIT {
+            self.leader_states.slots = Vec::new();
+        }
+        self.leader_states.offsets.clear();
+        if self.leader_states.offsets.capacity() > ANALYZE_SMALL_CAP_LIMIT {
+            self.leader_states.offsets = Vec::new();
+        }
+        self.leader_states.next = 0;
+        self.leader_states.leaders = 0;
+        self.leader_masks.clear();
+        if self.leader_masks.capacity() > ANALYZE_SMALL_CAP_LIMIT {
+            self.leader_masks = Vec::new();
+        }
+        self.leader_visited.clear();
+        if self.leader_visited.capacity() > ANALYZE_SMALL_CAP_LIMIT {
+            self.leader_visited = Vec::new();
+        }
+        self.in_worklist.clear();
+        if self.in_worklist.capacity() > ANALYZE_SMALL_CAP_LIMIT {
+            self.in_worklist = Vec::new();
+        }
+        self.worklist.clear();
+        if self.worklist.capacity() > ANALYZE_SMALL_CAP_LIMIT {
+            self.worklist = VecDeque::new();
+        }
+        self.state_regs.clear();
+        if self.state_regs.capacity() > ANALYZE_SMALL_CAP_LIMIT {
+            self.state_regs = Vec::new();
+        }
+        self.initial.clear();
+        if self.initial.capacity() > ANALYZE_SMALL_CAP_LIMIT {
+            self.initial = Vec::new();
+        }
+    }
+}
+
+struct AnalyzeScratchGuard<'a>(&'a mut AnalyzeScratch);
+
+impl Drop for AnalyzeScratchGuard<'_> {
+    fn drop(&mut self) {
+        self.0.trim();
+    }
 }
 
 std::thread_local! {

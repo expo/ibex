@@ -414,7 +414,7 @@ impl VerifyCache {
 ///   receives a statically proved cell/closure/object operand and matching capture layout.
 /// - The last instruction terminates control flow (`Ret`, `RetUndef`, `Throw`, `Jmp`, `Jmp32`).
 pub fn verify_function(module: &ModuleView<'_>, func_id: u32) -> Result<(), VerifyError> {
-    if let Some(decoded) = verify_function_structure_opt(module, func_id)? {
+    if let StructureResult::NeedsTypes(decoded) = verify_function_structure_opt(module, func_id)? {
         verify_heap_operands(module, func_id, &decoded, None)?;
     }
     Ok(())
@@ -438,16 +438,16 @@ pub fn verify_function_demands_cached(
     func_id: u32,
     cache: &mut VerifyCache,
 ) -> Result<UpvalDemands, VerifyError> {
-    if let Some(decoded) = verify_function_structure_opt(module, func_id)? {
-        verify_heap_operands(module, func_id, &decoded, Some(cache))
-    } else {
-        let num_upvalues = module
-            .function_meta(func_id)
-            .map_or(0, |m| m.num_upvalues);
-        if num_upvalues > 0 {
-            cache.set(func_id, UpvalDemands::default(), false);
+    match verify_function_structure_opt(module, func_id)? {
+        StructureResult::NeedsTypes(decoded) => {
+            verify_heap_operands(module, func_id, &decoded, Some(cache))
         }
-        Ok(UpvalDemands::default())
+        StructureResult::FastLeaf { num_upvalues, .. } => {
+            if num_upvalues > 0 {
+                cache.set(func_id, UpvalDemands::default(), false);
+            }
+            Ok(UpvalDemands::default())
+        }
     }
 }
 
@@ -501,9 +501,46 @@ struct StructScratch {
     inst_pcs: Vec<u32>,
 }
 
+const STRUCT_BOUNDARIES_CAP_LIMIT: usize = 512;
+const STRUCT_JUMPS_CAP_LIMIT: usize = 1024;
+const STRUCT_INST_PCS_CAP_LIMIT: usize = 4096;
+
+impl StructScratch {
+    fn trim(&mut self) {
+        self.boundaries.0.clear();
+        if self.boundaries.0.capacity() > STRUCT_BOUNDARIES_CAP_LIMIT {
+            self.boundaries.0 = Vec::new();
+        }
+        self.jumps.clear();
+        if self.jumps.capacity() > STRUCT_JUMPS_CAP_LIMIT {
+            self.jumps = Vec::new();
+        }
+        self.inst_pcs.clear();
+        if self.inst_pcs.capacity() > STRUCT_INST_PCS_CAP_LIMIT {
+            self.inst_pcs = Vec::new();
+        }
+    }
+}
+
+struct StructScratchGuard<'a>(&'a mut StructScratch);
+
+impl Drop for StructScratchGuard<'_> {
+    fn drop(&mut self) {
+        self.0.trim();
+    }
+}
+
 std::thread_local! {
     static STRUCT_SCRATCH: std::cell::RefCell<StructScratch> =
         std::cell::RefCell::new(StructScratch::default());
+}
+
+enum StructureResult {
+    FastLeaf {
+        num_regs: usize,
+        num_upvalues: u16,
+    },
+    NeedsTypes(DecodedFunction),
 }
 
 struct DecodedFunction {
@@ -617,15 +654,14 @@ fn verify_function_structure(
     module: &ModuleView<'_>,
     func_id: u32,
 ) -> Result<DecodedFunction, VerifyError> {
-    if let Some(decoded) = verify_function_structure_opt(module, func_id)? {
-        Ok(decoded)
-    } else {
-        let meta = module
-            .function_meta(func_id)
-            .ok_or_else(|| VerifyError::new("func.id", format!("bad function id {func_id}")))?;
-        Ok(DecodedFunction {
-            num_regs: meta.num_regs as usize,
-            num_upvalues: meta.num_upvalues,
+    match verify_function_structure_opt(module, func_id)? {
+        StructureResult::NeedsTypes(decoded) => Ok(decoded),
+        StructureResult::FastLeaf {
+            num_regs,
+            num_upvalues,
+        } => Ok(DecodedFunction {
+            num_regs,
+            num_upvalues,
             needs_type_analysis: false,
             has_jumps: false,
             num_leaders: 0,
@@ -634,17 +670,18 @@ fn verify_function_structure(
             leader_id: Vec::new(),
             closure_targets: Vec::new(),
             handlers: Vec::new(),
-        })
+        }),
     }
 }
 
 fn verify_function_structure_opt(
     module: &ModuleView<'_>,
     func_id: u32,
-) -> Result<Option<DecodedFunction>, VerifyError> {
+) -> Result<StructureResult, VerifyError> {
     STRUCT_SCRATCH.with(|cell| {
-        if let Ok(mut guard) = cell.try_borrow_mut() {
-            verify_function_structure_with_scratch(module, func_id, &mut guard)
+        if let Ok(mut borrowed) = cell.try_borrow_mut() {
+            let guard = StructScratchGuard(&mut borrowed);
+            verify_function_structure_with_scratch(module, func_id, guard.0)
         } else {
             let mut local = StructScratch::default();
             verify_function_structure_with_scratch(module, func_id, &mut local)
@@ -652,11 +689,74 @@ fn verify_function_structure_opt(
     })
 }
 
+fn validate_jumps(
+    func_id: u32,
+    code_len: usize,
+    jumps: &[(usize, isize)],
+    boundaries: &InstructionBoundaries,
+    mut on_target: impl FnMut(usize),
+) -> Result<(), VerifyError> {
+    for &(src, rel) in jumps {
+        let Some(tgt) = check_jump_target_in_bounds(src, rel, code_len) else {
+            return Err(VerifyError::new(
+                "inst.jump_target",
+                format!("fn {func_id} pc {src}: invalid jump target"),
+            ));
+        };
+        let Some(target_idx) = boundaries.index(tgt) else {
+            return Err(VerifyError::new(
+                "inst.jump_target",
+                format!("fn {func_id} pc {src}: invalid jump target {tgt}"),
+            ));
+        };
+        on_target(target_idx);
+    }
+    Ok(())
+}
+
+fn validate_handlers(
+    raw_handlers: &[crate::format::ExceptionHandler],
+    code_len: usize,
+    nr: usize,
+    boundaries: &InstructionBoundaries,
+    mut on_handler: impl FnMut(usize, usize, usize, u8),
+) -> Result<(), VerifyError> {
+    for h in raw_handlers {
+        let s = h.try_start as usize;
+        let e = h.try_end as usize;
+        let hp = h.handler_pc as usize;
+        let exc_reg_u8 = u8::try_from(h.exc_reg).ok().filter(|&r| (r as usize) < nr);
+        let Some(exc_reg) = exc_reg_u8 else {
+            return Err(VerifyError::new(
+                "func.exc",
+                "exception register out of bounds",
+            ));
+        };
+        let Some(hidx) = boundaries.index(hp) else {
+            return Err(VerifyError::new(
+                "func.exc",
+                "invalid exception handler offsets",
+            ));
+        };
+        if !check_exc_handler_bounds(s, e, hp, code_len, exc_reg, nr)
+            || boundaries.index(s).is_none()
+            || (e < code_len && boundaries.index(e).is_none())
+        {
+            return Err(VerifyError::new(
+                "func.exc",
+                "invalid exception handler offsets",
+            ));
+        }
+        on_handler(s, e, hidx, exc_reg);
+    }
+    Ok(())
+}
+
 fn verify_function_structure_with_scratch(
     module: &ModuleView<'_>,
     func_id: u32,
     scratch: &mut StructScratch,
-) -> Result<Option<DecodedFunction>, VerifyError> {
+) -> Result<StructureResult, VerifyError> {
     let meta = module
         .function_meta(func_id)
         .ok_or_else(|| VerifyError::new("func.id", format!("bad function id {func_id}")))?;
@@ -1017,53 +1117,29 @@ fn verify_function_structure_with_scratch(
     }
 
     let has_jumps = !jumps.is_empty();
-    let has_exc = meta.exc_count != 0;
+    // Always consult the module's exc directory directly when the module contains any
+    // exception handlers: runtime unwinding ignores the per-function `has_exc` flag bit,
+    // so Stage 2 must not skip handler validation when a crafted module clears that bit.
+    let raw_handlers = if module.header.num_exc == 0 {
+        Vec::new()
+    } else {
+        module
+            .function_handlers(func_id)
+            .ok_or_else(|| VerifyError::new("func.exc", "missing handler"))?
+    };
+    let has_exc = !raw_handlers.is_empty();
 
     // Fast path: when Pass 4 type analysis is not needed, validate jump targets and exception
-    // handlers in place using scratch buffers with zero heap allocations.
+    // handlers in place using scratch buffers without cloning `DecodedFunction`.
     if !needs_type_analysis {
-        for &(src, rel) in jumps.iter() {
-            let Some(tgt) = check_jump_target_in_bounds(src, rel, code.len()) else {
-                return Err(VerifyError::new(
-                    "inst.jump_target",
-                    format!("fn {func_id} pc {src}: invalid jump target"),
-                ));
-            };
-            if boundaries.index(tgt).is_none() {
-                return Err(VerifyError::new(
-                    "inst.jump_target",
-                    format!("fn {func_id} pc {src}: invalid jump target {tgt}"),
-                ));
-            }
-        }
+        validate_jumps(func_id, code.len(), jumps, boundaries, |_| {})?;
         if has_exc {
-            let raw_handlers = module
-                .function_handlers(func_id)
-                .ok_or_else(|| VerifyError::new("func.exc", "missing handler"))?;
-            for h in raw_handlers {
-                let s = h.try_start as usize;
-                let e = h.try_end as usize;
-                let hp = h.handler_pc as usize;
-                let exc_reg_u8 = u8::try_from(h.exc_reg).ok().filter(|&r| (r as usize) < nr);
-                let Some(exc_reg) = exc_reg_u8 else {
-                    return Err(VerifyError::new(
-                        "func.exc",
-                        "exception register out of bounds",
-                    ));
-                };
-                if !check_exc_handler_bounds(s, e, hp, code.len(), exc_reg, nr)
-                    || boundaries.index(s).is_none()
-                    || (e < code.len() && boundaries.index(e).is_none())
-                    || boundaries.index(hp).is_none()
-                {
-                    return Err(VerifyError::new(
-                        "func.exc",
-                        "invalid exception handler offsets",
-                    ));
-                }
-            }
+            validate_handlers(&raw_handlers, code.len(), nr, boundaries, |_, _, _, _| {})?;
         }
-        return Ok(None);
+        return Ok(StructureResult::FastLeaf {
+            num_regs: nr,
+            num_upvalues: meta.num_upvalues,
+        });
     }
 
     let single_block = !has_jumps && !has_exc;
@@ -1084,57 +1160,20 @@ fn verify_function_structure_with_scratch(
     }
 
     // Pass 2: verify every jump target lands on an instruction boundary.
-    for &(src, rel) in jumps.iter() {
-        let Some(tgt) = check_jump_target_in_bounds(src, rel, code.len()) else {
-            return Err(VerifyError::new(
-                "inst.jump_target",
-                format!("fn {func_id} pc {src}: invalid jump target"),
-            ));
-        };
-        let Some(target_idx) = boundaries.index(tgt) else {
-            return Err(VerifyError::new(
-                "inst.jump_target",
-                format!("fn {func_id} pc {src}: invalid jump target {tgt}"),
-            ));
-        };
+    validate_jumps(func_id, code.len(), jumps, boundaries, |target_idx| {
         mark_leader(target_idx);
-    }
+    })?;
 
     // Pass 3: verify exception handlers.
-    let mut handlers = Vec::new();
+    let mut handlers = Vec::with_capacity(raw_handlers.len());
     if has_exc {
-        let raw_handlers = module
-            .function_handlers(func_id)
-            .ok_or_else(|| VerifyError::new("func.exc", "missing handler"))?;
-        handlers.reserve(raw_handlers.len());
-        for h in raw_handlers {
-            let s = h.try_start as usize;
-            let e = h.try_end as usize;
-            let hp = h.handler_pc as usize;
-            let exc_reg_u8 = u8::try_from(h.exc_reg).ok().filter(|&r| (r as usize) < nr);
-            let Some(exc_reg) = exc_reg_u8 else {
-                return Err(VerifyError::new(
-                    "func.exc",
-                    "exception register out of bounds",
-                ));
-            };
-            if !check_exc_handler_bounds(s, e, hp, code.len(), exc_reg, nr)
-                || boundaries.index(s).is_none()
-                || (e < code.len() && boundaries.index(e).is_none())
-                || boundaries.index(hp).is_none()
-            {
-                return Err(VerifyError::new(
-                    "func.exc",
-                    "invalid exception handler offsets",
-                ));
-            }
-            let hidx = boundaries.index(hp).unwrap();
+        validate_handlers(&raw_handlers, code.len(), nr, boundaries, |s, e, hidx, exc_reg| {
             mark_leader(hidx);
             handlers.push((s, e, hidx, exc_reg));
-        }
+        })?;
     }
 
-    Ok(Some(DecodedFunction {
+    Ok(StructureResult::NeedsTypes(DecodedFunction {
         num_regs: nr,
         num_upvalues: meta.num_upvalues,
         needs_type_analysis,

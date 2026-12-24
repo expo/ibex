@@ -1411,3 +1411,6 @@ fn joins_restore_swapped_capture_indices_across_all_mask_words() {
 
 #[path = "verify_upval_tests.rs"]
 mod upval_tests;
+
+#[path = "verify_fastpath_tests.rs"]
+mod fastpath_tests;
