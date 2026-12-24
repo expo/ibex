@@ -118,7 +118,7 @@ pub fn predicted_captures(
 
 /// Current AOT ABI version (lockstep with `ibex_vm::abi::IBEX_AOT_ABI_VERSION`).
 /// @ref LLP 0031.020#revised-ownership-boundary — v9 places the private bounds before the JIT tables
-pub const IBEX_AOT_ABI_VERSION: u32 = 16;
+pub const IBEX_AOT_ABI_VERSION: u32 = 17;
 
 /// Deterministic 64-bit FNV-1a content hash of an `.ibc` module (lockstep with `ibex_vm::aot_rt::fnv1a64`).
 pub fn fnv1a64(bytes: &[u8]) -> u64 {

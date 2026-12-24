@@ -919,6 +919,8 @@ static int ibex_try_ta_set_fast(
     memcpy(&dbuf, dst + 8, 4); memcpy(&dboff, dst + 12, 4); memcpy(&dept, dst + 24, 4);
     memcpy(&sbuf, src + 8, 4); memcpy(&sboff, src + 12, 4); memcpy(&sept, src + 24, 4);
     if (__builtin_expect(dbuf == 0u || sbuf == 0u, 0)) return 0;
+    /* A view over a resizable buffer can be out of bounds, which the capacity check below misses. */
+    if (__builtin_expect(((rd_u32(cage + dbuf) | rd_u32(cage + sbuf)) & FLAG_AB_RESIZABLE) != 0u, 0)) return 0;
     uint8_t *dp; uint32_t d_ept_len;
     const uint8_t *sp; uint32_t s_ept_len;
     if (__builtin_expect(!ept_resolve_buffer_rw(vm, dept, &dp, &d_ept_len)

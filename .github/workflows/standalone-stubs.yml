@@ -38,7 +38,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@1.99.1
         with:
-          components: clippy
+          components: clippy, llvm-tools
 
       - name: Install nightly toolchain + rust-src (for IBEX_TINY_STD=1 stubs)
         run: |
@@ -50,7 +50,7 @@ jobs:
 
       - name: Install clang & lld (Linux)
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y clang lld
+        run: sudo apt-get update && sudo apt-get install -y clang lld llvm
 
       - name: Test & lint standalone crates
         run: |
@@ -62,6 +62,9 @@ jobs:
       - name: Build stripped prebuilt stubs, AOT staticlib, and ibex
         env:
           IBEX_TINY_STD: "1"
+          # Pull requests skip the profile-guided build of `ibex`. Start this
+          # workflow by hand to check it before tagging a release.
+          IBEX_PGO: ${{ github.event_name != 'pull_request' && '1' || '0' }}
         run: ./scripts/build-standalone-stubs.sh
 
       - name: End-to-end zero-bun standalone & --aot smoke test

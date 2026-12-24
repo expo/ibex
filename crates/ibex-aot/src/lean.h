@@ -1035,7 +1035,7 @@ LN_NI uint32_t ln_callprop_slow(VmState *vm, LRoot *top, uint32_t o, uint32_t a0
     Pic4 *pic = ln_pic(vm, c);
     uint64_t key = ln_key(vm, o);
     uint64_t ov = UNP(o), cv;
-    if (ibex_aot_compact_get_by_id(vm, vm->cage_base, ov, (uint16_t)c->atom, pic, &cv) != 1) {
+    if (!ibex_aot_get_callee(vm, vm->cage_base, ov, (uint16_t)c->atom, pic, &cv)) {
         cv = ibex_slow_get_prop_for_call(vm, &ov, c->atom, pic);
         if (UNLIKELY(vm->status != DISPATCH_OK)) return SV_EMPTY;
     }

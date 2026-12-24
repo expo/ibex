@@ -103,15 +103,17 @@ read:
     return 1;
 }
 
+/* @ref LLP 0037.000#208 — Apple Clang rejects some instrumented
+ * preserve_most prologues. Use the ordinary ABI for checked reads. */
+#ifdef IBEX_AOT_CHECK_FACTS
+#define IB4_READ_ABI
+#else
+#define IB4_READ_ABI IBEX_PRESERVE
+#endif
+
 #ifdef IBEX_AOT_PAIR_RESOLVE
 #define unpack_sv aot_unpack_sv
-/* @ref LLP 0037.000#208 — avoid nested preserve_most returns in
- * the unoptimized UBSan build on Apple silicon. This helper is private. */
-static __attribute__((noinline,unused))
-#ifndef IBEX_AOT_CHECK_FACTS
-IBEX_PRESERVE
-#endif
-AotRes ib4_read_miss(
+static __attribute__((noinline,unused)) IB4_READ_ABI AotRes ib4_read_miss(
         const VmState *vm,const uint8_t *c,uint64_t obj,uint16_t atom,const Pic4 *pic) {
     uint64_t v=ETAG_UNDEFINED;
     int hit=ibex_aot_compact_get_by_id(vm,c,obj,atom,pic,&v);
@@ -123,7 +125,7 @@ AotRes ib4_read_miss(
 /* @ref LLP 0037.000.000#3 — keep the lookup result and status in
  * registers across the helper call. An accessor is still a lookup,
  * never an invocation. Preserve an untouched destination on a miss. */
-static __attribute__((noinline,unused)) IBEX_PRESERVE AotRes ib4_read_pair(
+static __attribute__((noinline,unused)) IB4_READ_ABI AotRes ib4_read_pair(
         const VmState *vm,const uint8_t *c,uint64_t obj,uint16_t atom,const Pic4 *pic) {
     uint64_t v=ETAG_UNDEFINED;
     int hit=ib4_probe_value(vm,c,obj,atom,pic,&v);
@@ -147,21 +149,8 @@ IBEX_ALWAYS_INLINE int ib4_get(
     if (res.status) *out=res.value;
     return (int)res.status;
 }
-
-IBEX_ALWAYS_INLINE int ib4_get_callable(
-        const VmState *vm,const uint8_t *c,uint64_t obj,
-        uint16_t atom,const Pic4 *pic,uint64_t *out) {
-    AotRes res=ib4_read_pair(vm,c,obj,atom,pic);
-    if (res.status!=1) return ibex_aot_get_callee(vm,c,obj,atom,pic,out);
-#ifdef IBEX_AOT_AUDIT_READS
-    uint64_t check;
-    if (!ibex_aot_get_callee(vm,c,obj,atom,pic,&check) || check!=res.value) __builtin_trap();
-#endif
-    *out=res.value;
-    return 1;
-}
 #else
-static __attribute__((noinline,unused)) IBEX_PRESERVE int ib4_get(
+static __attribute__((noinline,unused)) IB4_READ_ABI int ib4_get(
         const VmState *vm,const uint8_t *c,uint64_t obj,
         uint16_t atom,const Pic4 *pic,uint64_t *out) {
     if (!ib4_probe_value(vm,c,obj,atom,pic,out))
@@ -172,18 +161,8 @@ static __attribute__((noinline,unused)) IBEX_PRESERVE int ib4_get(
 #endif
     return 1;
 }
-
-static __attribute__((noinline,unused)) IBEX_PRESERVE int ib4_get_callable(
-        const VmState *vm,const uint8_t *c,uint64_t obj,
-        uint16_t atom,const Pic4 *pic,uint64_t *out) {
-    if (!ib4_probe_value(vm,c,obj,atom,pic,out))
-        return ibex_aot_get_callee(vm,c,obj,atom,pic,out);
-#ifdef IBEX_AOT_AUDIT_READS
-    uint64_t check;
-    if (!ibex_aot_get_callee(vm,c,obj,atom,pic,&check) || check!=*out) __builtin_trap();
 #endif
-    return 1;
-}
-#endif
-#define ibex_aot_get_callee ib4_get_callable
-#define aot_get_callee ib4_get_callable
+#undef IB4_READ_ABI
+/* @ref LLP 0024#242-property-access — leave named calls on the VM's
+ * method probe. A successful value read may be an absent property or a
+ * synthetic receiver that cannot use the shared method cache. */
