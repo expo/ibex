@@ -27,7 +27,7 @@ pub use leaf::forwarded_indices;
         all(feature = "jit", target_os = "macos"),
         all(not(feature = "jit"), target_vendor = "apple"),
     )),
-    all(feature = "aot-checked-methods", not(feature = "jit"), target_arch = "x86_64", target_os = "linux"),
+    ibex_checked_methods,
 ))]
 mod limit;
 #[cfg(all(not(feature = "jit"), target_arch = "aarch64", target_vendor = "apple"))]
