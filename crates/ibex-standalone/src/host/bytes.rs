@@ -1,5 +1,6 @@
 //! @ref LLP 0019.003#32-binary-data — bulk operations over bounded Uint8Array views.
 //! No guest call or allocation can intervene between validation and the last access.
+use core::cell::Cell;
 use ibex_heap::{CellHeader, CellKind, EPT_KIND_BUFFER, TypedArrayCell, TypedArrayKind};
 use ibex_value::{HeapPtr32, Value};
 use ibex_vm::{
@@ -251,12 +252,20 @@ pub(super) fn mark(vm: &mut Vm, owner: Value, state: Option<Value>) -> Result<()
     ibex_vm::object::put_own_prop_with_attrs(vm, owner, atom, value, 0)
 }
 
+/// The key of a mark. `slot` is where this thread remembers it.
+pub(super) fn mark_atom(vm: &Vm, name: &str, slot: usize) -> Option<u32> {
+    thread_local! {
+        static HINTS: [Cell<u32>; 3] = const { [const { Cell::new(0) }; 3] };
+    }
+    HINTS.with(|hints| ibex_vm::host_leaf::mark_atom(vm, name, &hints[slot]))
+}
+
 /// The prototype of a view that inherits directly from `Buffer.prototype`.
 fn buffer_prototype(vm: &Vm, view: Value) -> Option<HeapPtr32> {
     span(vm, view)?;
     // SAFETY: span accepts only a live typed-array cell.
     let proto = unsafe { (*(vm.heap.ptr_to_raw(view.as_ptr()?) as *const TypedArrayCell)).proto };
-    let atom = vm.roots.atoms.lookup_internal(BUFFER_PROTOTYPE)?;
+    let atom = mark_atom(vm, BUFFER_PROTOTYPE, 0)?;
     // SAFETY: a typed array's prototype is null or a live cell.
     let header = unsafe { *(vm.heap.ptr_to_raw((!proto.is_null()).then_some(proto)?) as *const CellHeader) };
     if header.kind() != Some(CellKind::Object) {

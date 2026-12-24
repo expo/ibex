@@ -1184,7 +1184,9 @@ export function init(host, standalone, buffers, createEvents, createEnvNames) {
   // Only this thread can change the directory, and only through chdir(). A
   // worker replaces the function, since its parent may move at any time.
   let directory;
-  proc.cwd = standalone ? () => directory ??= host.cwd() : () => host.cwd();
+  const readDirectory = () => directory = host.cwd();
+  proc.cwd = standalone ? () => directory ?? readDirectory() : () => host.cwd();
+  if (standalone && host.leaf) proc.cwd = host.leaf(proc.cwd,"captured","");
   proc.chdir = dir => {
     if (typeof dir !== "string") throw Object.assign(
       new TypeError('The "directory" argument must be of type string'), {code:"ERR_INVALID_ARG_TYPE"});
@@ -1327,6 +1329,7 @@ export function init(host, standalone, buffers, createEvents, createEnvNames) {
     handle._ctx.restoreContext?.();
     osInfo = host.osInfo();
     refreshProcess();
+    handle._ctx.refreshPlatform?.();
     handle._ctx.refreshBundlePaths?.();
     readonly(versions, "ibex", osInfo.ibexVersion);
     globalThis.__ibex_main_url = handle._ctx.pathToFileURL && proc.argv[1]

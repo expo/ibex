@@ -50,7 +50,7 @@ fn own(vm: &Vm, object: Value, atom: u32) -> Option<Value> {
 }
 
 fn state(vm: &Vm, buffer: Value) -> Option<HeapPtr32> {
-    own(vm, buffer, vm.roots.atoms.lookup_internal(STATE)?)?.as_ptr()
+    own(vm, buffer, super::bytes::mark_atom(vm, STATE, 1)?)?.as_ptr()
 }
 
 struct Room {

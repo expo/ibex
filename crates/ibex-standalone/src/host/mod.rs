@@ -984,6 +984,7 @@ fn install_cli_host_inner(
         let args = [Value::from_bool(lockdown), vm.root_at(r_b)];
         run_shim_init(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_performance.ibc")), &args)
             .inspect_err(|_| vm.pop_roots(r_b))?;
+        leaves::install_clock(vm).map_err(|_| VmError::OutOfMemory).inspect_err(|_| vm.pop_roots(r_b))?;
     }
     // @ref LLP 0019.003#32-binary-data — protect pooled ArrayBuffers before lockdown.
     let limits = [Value::from_bool(standalone), Value::from_f64(vm.heap.max_heap_bytes as f64)];

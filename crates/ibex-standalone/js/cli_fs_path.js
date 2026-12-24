@@ -173,8 +173,8 @@ export function init(host, handle) {
         ? base.slice(0, -suffix.length) : base;
     }
     function parse(input) {
-      const s = convert(pathString(input));
-      const offset = rootOf(s).end;
+      const s = win ? convert(pathString(input)) : pathString(input);
+      const offset = win ? rootOf(s).end : s[0] === sep ? 1 : 0;
       const root = input.slice(0,offset);
       let end = s.length;
       while (end > offset && s[end - 1] === sep) end--;
@@ -263,11 +263,15 @@ export function init(host, handle) {
       return legacyConstants;
     },
   });
+  // Kept in variables of their own, so the VM can answer without entering this module.
+  let {platform, arch} = getOsInfo();
+  handle._ctx.refreshPlatform = () => { ({platform, arch} = getOsInfo()); };
+  const captured = (name,fn) => host.leaf ? host.leaf(fn,"captured",name) : fn;
   const osMod = {
     get constants() { return getOsConstants(); },
     get EOL() { return getOsInfo().eol; },
-    platform: () => getOsInfo().platform,
-    arch: () => getOsInfo().arch,
+    platform: captured("platform",() => platform),
+    arch: captured("arch",() => arch),
     availableParallelism: () => getOsInfo().parallelism,
     endianness: () => getOsInfo().endianness,
     homedir: () => getOsInfo().homedir,

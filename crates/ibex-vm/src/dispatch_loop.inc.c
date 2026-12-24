@@ -407,6 +407,8 @@ L_call_native_slow: {
                 } else if (leaf == HOST_LEAF_SAME) {
                     hit = slow_argc >= 2u && inline_try_object_is(slow_args[0], slow_args[1], &lres) && lres == ETAG_TRUE;
                     lres = ETAG_UNDEFINED;
+                } else if (leaf == HOST_LEAF_CAPTURED) {
+                    hit = host_leaf_captured(cage, slow_callee, &lres) && lres != ETAG_UNDEFINED;
                 } else {
                     PREP_SLOW();
                     hit = ibex_host_leaf(vm, leaf, slow_this, slow_args, slow_argc, &lres);

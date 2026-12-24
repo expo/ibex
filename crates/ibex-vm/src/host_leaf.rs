@@ -17,7 +17,8 @@ pub const WRITE: u16 = 1 << 4;
 pub const SAME: u16 = 1;
 
 /// Return the first variable that the fallback captures. The interpreter reads
-/// it at a global property whose getter is this leaf.
+/// it at a global property whose getter is this leaf. A call runs the fallback
+/// while the variable is undefined.
 pub const CAPTURED: u16 = 2;
 
 /// Answer any other leaf. `None` runs the fallback, and is valid only while
@@ -89,6 +90,19 @@ pub fn is_closure(vm: &Vm, value: Value) -> bool {
                 (*(vm.heap.ptr_to_raw(p) as *const CellHeader)).kind() == Some(CellKind::Closure)
             }
         })
+}
+
+/// The atom of a hidden mark that a leaf tests on every call. The hint keeps the last
+/// answer and is checked against this VM's table, so one from another VM does no harm.
+pub fn mark_atom(vm: &Vm, name: &str, hint: &core::cell::Cell<u32>) -> Option<u32> {
+    let atoms = &vm.roots.atoms;
+    let id = hint.get() as usize;
+    if atoms.kinds.get(id) == Some(&crate::string::AtomKind::Internal) && atoms.names[id] == name {
+        return Some(id as u32);
+    }
+    let id = atoms.lookup_internal(name)?;
+    hint.set(id);
+    Some(id)
 }
 
 /// The original behind a leaf, or the value itself. Only a call can use the

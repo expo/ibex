@@ -3,8 +3,10 @@
 //! @ref LLP 0019.003#3-built-in-identity-and-discovery — a leaf answers only
 //! ordinary inputs. Everything else, including every error, runs the shim.
 use super::bytes::ascii;
+use ibex_heap::{CellHeader, CellKind, OutOfMemory};
 use ibex_value::Value;
 use ibex_vm::bigint::{BigIntVal, alloc_bigint, read_bigint};
+use ibex_vm::object::put_own_prop_with_attrs;
 use ibex_vm::{Vm, host_leaf};
 
 pub(super) const MAKE: u16 = 199;
@@ -39,6 +41,7 @@ const CONCAT: u16 = TEXT + 26;
 const IS_BUFFER: u16 = TEXT + 27;
 const STRIP: u16 = TEXT + 28;
 const QUEUE_MICROTASK: u16 = TEXT + 29;
+const CLOCK: u16 = TEXT + 30;
 
 // A 64-bit integer in a byte view: this base, then the bits below.
 const BIGINT: u16 = 64;
@@ -392,6 +395,39 @@ fn part(
     allocate(vm, &text)
 }
 
+/// Marks the one object that `performance.now` answers for.
+const CLOCK_OWNER: &str = "\0@performance";
+
+/// Give the realm's clock a native entry. The shims reach the VM after
+/// lockdown has frozen its prototype, so this runs before.
+pub(super) fn install_clock(vm: &mut Vm) -> Result<(), OutOfMemory> {
+    let clock = vm.get_global("performance");
+    let Some(owner) = clock.as_ptr().filter(|_| clock.is_object()) else { return Ok(()) };
+    let mut scope = vm.root_scope();
+    let proto = ibex_vm::es2024_ops::prototype_of(scope.vm(), clock);
+    let proto = scope.root(Value::from_object(proto));
+    let atom = scope.vm().roots.atoms.intern_internal(CLOCK_OWNER);
+    put_own_prop_with_attrs(scope.vm(), owner, atom, Value::TRUE, 0)?;
+    let atom = scope.vm().roots.atoms.intern("now");
+    let target = scope.get(proto);
+    let now = ibex_vm::object::get_prop_by_atom(scope.vm(), target, atom);
+    if !host_leaf::is_closure(scope.vm(), now) {
+        return Ok(());
+    }
+    let now = host_leaf::alloc(scope.vm(), now, CLOCK, "now")?;
+    let target = scope.get_ptr(proto);
+    put_own_prop_with_attrs(scope.vm(), target, atom, now, ibex_vm::shape::PROP_NON_ENUM)
+}
+
+fn is_clock(vm: &Vm, this: Value) -> bool {
+    this.is_object()
+        && this.as_ptr().zip(super::bytes::mark_atom(vm, CLOCK_OWNER, 2)).is_some_and(|(p, atom)| {
+            // SAFETY: an object value refers to a live cell.
+            let header = unsafe { *(vm.heap.ptr_to_raw(p) as *const CellHeader) };
+            header.kind() == Some(CellKind::Object) && vm.shapes.lookup(header.extra, atom).is_some()
+        })
+}
+
 fn allocate(vm: &mut Vm, text: &[u8]) -> Result<Option<Value>, Value> {
     vm.alloc_ascii_fast(text)
         .map(|s| Some(Value::from_string(s)))
@@ -463,6 +499,7 @@ pub(super) fn answer(
                 _ => None,
             });
         }
+        CLOCK => return Ok(is_clock(vm, this).then(|| Value::from_f64(vm.perf_now_ms()))),
         IS_ABSOLUTE => {
             return Ok(path(vm, first).map(|s| Value::from_bool(s.first() == Some(&b'/'))));
         }

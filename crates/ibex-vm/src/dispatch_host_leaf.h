@@ -51,7 +51,8 @@ IBEX_ALWAYS_INLINE int captured_cell(
     *value = unpack_sv(cage, sv);
     return 1;
 }
-/* Read what a getter's only purpose is to return: its first captured variable.
+/* Read what a leaf's only purpose is to return: its first captured variable.
+ * A call also declines `undefined`, so a function that remembers its answer can compute it.
  * @ref LLP 0019.003#3-built-in-identity-and-discovery — a Node global costs what a data property does. */
 IBEX_ALWAYS_INLINE int host_leaf_captured(const uint8_t *cage, uint64_t getter, uint64_t *value) {
     const uint8_t *fn = cage + (uint32_t)getter;
