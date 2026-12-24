@@ -26,9 +26,6 @@ members = [
     "crates/ibex-standalone-aot-rt",
     "bench/mobile-size",
 ]
-# The size probe turns on ibex-vm's `web-apis`. Leave it out of builds from the root, because Cargo
-# would build `ibex3` with that feature too.
-default-members = ["crates/*"]
 exclude = ["bench/real-embed-bench", "bench/go-vs-ibx/track2"]
 
 [workspace.package]

@@ -36,7 +36,7 @@ esac
 
 # Sets `size` and `zipped` to the bytes of the library built from the checkout in $1.
 measure() {
-  (cd "$1" && RUSTFLAGS="$flags" cargo build --locked -p ibex-mobile-size \
+  (cd "$1" && RUSTFLAGS="$flags" cargo build --locked -p ibex-mobile-size --features phone \
     --profile release-size --target "$target" --target-dir "$out" >&2)
   size="$(wc -c < "$out/$target/release-size/$file")"
   zipped="$(gzip -9c "$out/$target/release-size/$file" | wc -c)"
