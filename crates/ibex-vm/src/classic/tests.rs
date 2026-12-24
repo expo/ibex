@@ -363,17 +363,45 @@ fn web_intrinsics_preserve_code_units() {
     check(
         &mut vm,
         r#"
-        let bad = false;
-        try {"".normalize("bad")}catch(e){bad = e instanceof RangeError}
-        bad && "e\u0301".normalize() === "é" && "é".normalize("NFD") === "e\u0301" &&
-        "１".normalize("NFKC") === "1" && "abc".substr(-2, 1) === "b" &&
+        "abc".substr(-2, 1) === "b" &&
         escape("é🙂+ ") === "%E9%uD83D%uDE42+%20" && unescape("%E9%uD83D%uDE42%xx") === "é🙂%xx" &&
-        unescape("%uD800").normalize().charCodeAt(0) === 55296 &&
         "<".link('a"b') === '<a href="a&quot;b"><</a>' && "x".bold() === "<b>x</b>" &&
         new Date(0).getYear() === 70 && Date.prototype.toGMTString === Date.prototype.toUTCString &&
         !Object.keys(String.prototype).includes("link")
     "#,
     );
+}
+
+#[cfg(feature = "web-apis")]
+#[test]
+fn normalize_is_present_only_after_the_host_installs_it() {
+    let mut vm = realm();
+    check(&mut vm, r#"!("normalize" in String.prototype) && "x".normalize === undefined"#);
+    let mut vm = realm();
+    crate::web_apis::normalize::install(&mut vm).unwrap();
+    vm.lockdown_intrinsics();
+    let template = vm.capture_realm_template().unwrap();
+    let mut restored = Vm::from_template(&template, VmConfig::default()).unwrap();
+    for vm in [&mut vm, &mut restored] {
+        check(
+            vm,
+            r#"
+            const thrown = f => { try { f() } catch (e) { return e.name } };
+            const order = [], method = String.prototype.normalize;
+            const receiver = { toString() { order.push("this"); return "e\u0301" } };
+            const form = { toString() { order.push("form"); return "NFC" } };
+            method.call(receiver, form) === "é" && order.join() === "this,form" &&
+            thrown(() => "".normalize("bad")) === "RangeError" &&
+            thrown(() => method.call(null)) === "TypeError" &&
+            thrown(() => new method()) === "TypeError" &&
+            "e\u0301".normalize() === "é" && "é".normalize("NFD") === "e\u0301" &&
+            "１".normalize("NFKC") === "1" && "ﬁ".normalize("NFKD") === "fi" &&
+            "\ud800e\u0301".normalize() === "\ud800é" &&
+            method.name === "normalize" && method.length === 0 &&
+            !Object.keys(String.prototype).includes("normalize")
+        "#,
+        );
+    }
 }
 
 #[test]

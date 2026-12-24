@@ -1,16 +1,14 @@
-//! Annex B browser intrinsics and Unicode normalization.
+//! Annex B browser intrinsics.
 //! @ref LLP 0005.003#classic-scripts — opt-in compatibility for page realms.
 use super::*;
 use crate::intrinsics::def_non_enum_val;
 use crate::string_es2024::{alloc_utf16_units, require_coercible_str, value_to_utf16_units};
-use unicode_normalization::UnicodeNormalization;
 
 pub(super) const FIRST: u32 = 100;
 const ESCAPE: u32 = FIRST;
 const UNESCAPE: u32 = FIRST + 1;
 const GET_YEAR: u32 = FIRST + 2;
-const NORMALIZE: u32 = FIRST + 3;
-const HTML_START: u32 = FIRST + 4;
+const HTML_START: u32 = FIRST + 3;
 const HTML: &[(&str, &str, &str)] = &[
     ("anchor", "a", "name"),
     ("big", "big", ""),
@@ -40,7 +38,6 @@ pub(super) fn install(vm: &mut Vm) -> Result<(), OutOfMemory> {
     };
     method(vm, "escape", ESCAPE)?;
     method(vm, "unescape", UNESCAPE)?;
-    method(vm, "normalize", NORMALIZE)?;
     for (i, &(name, _, _)) in HTML.iter().enumerate() {
         method(vm, name, HTML_START + i as u32)?;
     }
@@ -99,41 +96,6 @@ fn unescape(mut input: &[u16]) -> Vec<u16> {
     out
 }
 
-fn normalize(vm: &mut Vm, input: Vec<u16>, form: Value) -> Result<Vec<u16>, Value> {
-    let name = if form.is_undefined() {
-        "NFC".into()
-    } else {
-        to_string_val(vm, form)?
-    };
-    if !matches!(name.as_str(), "NFC" | "NFD" | "NFKC" | "NFKD") {
-        return Err(vm.make_range_error("Invalid normalization form"));
-    }
-    // A lone surrogate separates two independently normalizable runs.
-    let mut out = Vec::with_capacity(input.len());
-    let flush = |out: &mut Vec<u16>, s: &str| {
-        let run: String = match name.as_str() {
-            "NFC" => s.nfc().collect(),
-            "NFD" => s.nfd().collect(),
-            "NFKC" => s.nfkc().collect(),
-            _ => s.nfkd().collect(),
-        };
-        out.extend(run.encode_utf16());
-    };
-    let mut run = String::new();
-    for c in char::decode_utf16(input) {
-        match c {
-            Ok(c) => run.push(c),
-            Err(e) => {
-                flush(&mut out, &run);
-                out.push(e.unpaired_surrogate());
-                run.clear();
-            }
-        }
-    }
-    flush(&mut out, &run);
-    Ok(out)
-}
-
 pub(super) fn dispatch(vm: &mut Vm, cap: u32, this: usize, arg: usize) -> Result<Value, Value> {
     let receiver = vm.root_at(this);
     let units = match cap {
@@ -145,11 +107,6 @@ pub(super) fn dispatch(vm: &mut Vm, cap: u32, this: usize, arg: usize) -> Result
             };
             let year = (date.call_builtin)(vm, BuiltinId::DateGetFullYear, receiver, &[])?;
             return Ok(Value::from_f64(year.as_f64().unwrap_or(f64::NAN) - 1900.0));
-        }
-        NORMALIZE => {
-            require_coercible_str(vm, receiver, "normalize")?;
-            let input = value_to_utf16_units(vm, receiver)?;
-            normalize(vm, input, vm.root_at(arg))?
         }
         _ => {
             let (name, tag, attr) = HTML[(cap - HTML_START) as usize];
