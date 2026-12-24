@@ -293,7 +293,11 @@ impl Vm {
                     {
                         use ibex_bc::Opcode;
                         let view = ibex_bc::ModuleView { bytes: &tm.bytes, header: tm.header };
-                        for (fid, region) in table.iter_mut().enumerate() {
+                        for (fid, region) in table
+                            .iter_mut()
+                            .take(tm.header.num_functions as usize)
+                            .enumerate()
+                        {
                             if region.entry.is_none() {
                                 continue;
                             }
@@ -1124,4 +1128,80 @@ fn epoch_and_template_reset_clear_sparse_and_dense_lookups() {
             assert_eq!(vm.caches_dirty, 0);
         }
     }
+}
+
+#[cfg(all(test, feature = "jit"))]
+#[test]
+fn template_reset_preserves_second_jit_loops_array_with_lazy_strings() {
+    unsafe extern "C" fn dummy_loop(
+        _vm: *mut crate::abi::VmState,
+        _fp: *mut crate::abi::CallFrame,
+        _regs: *mut u64,
+    ) -> i32 {
+        0
+    }
+
+    let long = "x".repeat(4097);
+    let src = format!(
+        "function pick() {{ return '{long}'; }}\nfunction keep(a) {{ let s = 0; for (let i = 0; i < a.length; i++) s += a[i]; return s; }}\nglobalThis.pick = pick; globalThis.keep = keep;"
+    );
+    let bc = ibex_compile::compile_source(&src, &ibex_compile::CompileOptions::default()).unwrap();
+    let cfg = || crate::VmConfig {
+        lockdown: false,
+        ..crate::VmConfig::default()
+    };
+    let mut base = Vm::new(cfg()).unwrap();
+    base.run_module(bc).unwrap();
+    let tmpl = base.capture_realm_template().unwrap();
+    let mut vm = Vm::from_template(&tmpl, cfg()).unwrap();
+
+    // Confirm the template left at least one module string lazy (null).
+    assert!(vm.roots.mod_strings[0].iter().any(|p| p.is_null()));
+
+    let m = &mut vm.modules[0];
+    let nf = m.header.num_functions as usize;
+    let view = m.view();
+    let (str_fid, str_pc) = (0..nf)
+        .find_map(|fid| {
+            let meta = view.function_meta(fid as u32)?;
+            let code = view.function_code(&meta)?;
+            let pc = code.iter().position(|&op| {
+                matches!(
+                    ibex_bc::Opcode::from_u8(op),
+                    Some(
+                        ibex_bc::Opcode::LoadStr
+                            | ibex_bc::Opcode::LoadStr8
+                            | ibex_bc::Opcode::LoadStr16
+                    )
+                )
+            })?;
+            Some((fid, pc as u32))
+        })
+        .expect("expected a function containing LoadStr");
+
+    let mut table = vec![crate::abi::JitLoop::default(); nf * 2].into_boxed_slice();
+    table[str_fid] = crate::abi::JitLoop {
+        entry: Some(dummy_loop),
+        header: str_pc,
+        misses: 0,
+        alternate: 0,
+    };
+    table[nf + str_fid] = crate::abi::JitLoop {
+        entry: Some(dummy_loop),
+        header: 0,
+        misses: 0,
+        alternate: 0,
+    };
+    m.jit_loops = Some(table);
+
+    vm.reset_from_template(&tmpl).unwrap();
+    let table = vm.modules[0].jit_loops.as_ref().unwrap();
+    assert!(
+        table[str_fid].entry.is_none(),
+        "LoadStr-headed switch in first array should be invalidated"
+    );
+    assert!(
+        table[nf + str_fid].entry.is_some(),
+        "loop entry in second array (fid >= num_functions) must be preserved"
+    );
 }
