@@ -140,9 +140,9 @@ pub(super) fn from(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Option<Va
         let (from, len) = (data.as_ptr(), data.len());
         let room = room(vm, this, state(vm, this)?, len)?;
         let target = read_target(vm, room.bytes, room.start + len)?;
-        // SAFETY: both ranges were just checked, nothing has run since, and no
-        // other view covers a part of the slab that is not reserved yet.
-        unsafe { std::ptr::copy_nonoverlapping(from, target[room.start..].as_mut_ptr(), len) };
+        // SAFETY: both ranges were just checked, and nothing has run since. They
+        // may overlap: `buffer.buffer` exposes the slab's unreserved part too.
+        unsafe { std::ptr::copy(from, target[room.start..].as_mut_ptr(), len) };
         Some(room)
     })();
     match copied {
@@ -158,8 +158,8 @@ fn gather(vm: &mut Vm, list: HeapPtr32, target: Value, mut at: usize, end: usize
         let (from, len) = (source.as_ptr(), source.len());
         let to = read_target(vm, target, end)?.get_mut(at..at + len)?;
         // SAFETY: both ranges were just checked and nothing has run since.
-        // The target is new storage or an unreserved part of the slab.
-        unsafe { std::ptr::copy_nonoverlapping(from, to.as_mut_ptr(), len) };
+        // A source may overlap the slab, as in `from`.
+        unsafe { std::ptr::copy(from, to.as_mut_ptr(), len) };
         at += len;
     }
     Some(())

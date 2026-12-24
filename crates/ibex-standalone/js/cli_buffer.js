@@ -272,7 +272,7 @@ export function init(standalone = false, heapLimit = 0x7fffffff) {
     return out;
   }
   function allocate(size, owned) {
-    if (size < small && size > 0 && size >>> 0 === size && owned === undefined && Buffer.poolSize === slab[3]) {
+    if (typeof size === "number" && size < small && size > 0 && size >>> 0 === size && owned === undefined && Buffer.poolSize === slab[3]) {
       const start = slab[2], end = start + size;
       if (end <= slab[3]) {
         const out = view(slab[0],start,end,shared);

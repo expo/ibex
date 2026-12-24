@@ -185,4 +185,14 @@ for (const [name, size] of [['md5', 16], ['sha1', 20], ['sha256', 32]]) for (con
   assert.strictEqual(expected.length, size);
 }
 assert.strictEqual(crypto.pbkdf2Sync('password', 'salt', 2, 20, 'sha1').toString('hex'), 'ea6c014dc72d6f8ccd1ed92ace1d41f0d8de8957');
+// `buffer.buffer` exposes the pool, so a source can overlap the bytes handed out next.
+for (const copy of [s => Buffer.from(s), s => Buffer.concat([s])]) for (const n of [16, 100, 1000]) for (const shift of [1, 8, 9]) {
+  const b = Buffer.from('y'), at = b.byteOffset + 8;
+  if (at + n + shift > b.buffer.byteLength) continue;
+  const source = new Uint8Array(b.buffer, at + shift, n).map((_, i) => i * 7);
+  new Uint8Array(b.buffer, at + shift, n).set(source);
+  assert.deepStrictEqual([...copy(new Uint8Array(b.buffer, at + shift, n))], [...source]);
+}
+for (const size of [5n, '5', true, null]) for (const make of [Buffer.alloc, Buffer.allocUnsafe, Buffer.allocUnsafeSlow])
+  assert.strictEqual(outcome(() => make(size)), 'TypeError:ERR_INVALID_ARG_TYPE');
 console.log('ok');
