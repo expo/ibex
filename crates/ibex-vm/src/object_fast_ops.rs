@@ -792,7 +792,7 @@ pub fn builtin_object_keys_values_entries(
                 push_kv_item(scope.vm(), arr_r, mode, Some(atom), "", val)?;
             }
         }
-        Some(CellKind::TypedArray | CellKind::Closure | CellKind::NativeFn) => {
+        _ => {
             use crate::object_es2024::aux_props_of;
             // @ref LLP 0019.003#32-binary-data — typed array indices precede
             // named properties. Detached and resized views use their live length.
@@ -825,7 +825,6 @@ pub fn builtin_object_keys_values_entries(
                 }
             }
         }
-        _ => {}
     }
     Ok(scope.get(h_arr))
 }

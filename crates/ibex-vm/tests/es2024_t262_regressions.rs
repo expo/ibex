@@ -1103,3 +1103,60 @@ fn typed_array_set_checks_the_bounds_of_resizable_views() {
     );
     assert_eq!(result, ["0111 TypeError TypeError 0000"; 4].join(" "));
 }
+
+#[test]
+fn own_fields_of_built_in_objects_are_listed_and_serialized() {
+    let result = eval_str(
+        r#"
+        class Table extends Map { b = [2]; constructor() { super([[1, 2]]); this.a = 1; } }
+        const objects = [new Table, new Set([1]), /a/g, Promise.resolve(), new WeakMap, new WeakSet,
+                         new ArrayBuffer(1), new WeakRef({}), new Uint8Array([7, 8])];
+        const out = [];
+        for (const o of objects) {
+            if (!(o instanceof Table)) Object.assign(o, { b: [2], a: 1 });
+            Object.defineProperty(o, "hidden", { value: 1 });
+            Object.defineProperty(o, "live", { enumerable: true, get() { return this === o; } });
+            o.skipped = undefined;
+            const plain = { ...o };
+            out.push(String(Object.keys(o)) === String(Object.keys(plain)) &&
+                     String(Object.entries(o)) === String(Object.entries(plain)) &&
+                     Object.values(o).length === Object.keys(o).length &&
+                     JSON.stringify(o) === JSON.stringify(plain) &&
+                     JSON.stringify([o], null, 1) === JSON.stringify([plain], null, 1) &&
+                     JSON.stringify(o, (k, v) => v) === JSON.stringify(plain) &&
+                     JSON.stringify(o, ["a", "0"]) === JSON.stringify(plain, ["a", "0"]));
+        }
+        out.push(JSON.stringify(objects[0]), JSON.stringify(objects[8]));
+        const cycle = new Set; cycle.self = cycle;
+        try { JSON.stringify(cycle); } catch (e) { out.push(e.name); }
+        out.push(JSON.stringify([new Map([[1, 2]]), new Float64Array([1.5, NaN])]));
+        return out.join(" ");
+        "#,
+    );
+    let expected = r#"{"b":[2],"a":1,"live":true} {"0":7,"1":8,"b":[2],"a":1,"live":true} TypeError [{},{"0":1.5,"1":null}]"#;
+    assert_eq!(result, format!("{}{expected}", "true ".repeat(9)));
+}
+
+#[test]
+fn bigint_arrays_keep_their_elements() {
+    let result = eval_str(
+        r#"
+        const thrown = f => { try { return f(); } catch (e) { return e.name; } };
+        const out = [];
+        for (const TA of [BigInt64Array, BigUint64Array]) {
+            const a = new TA([3n, 1n, -1n]);
+            out.push(a.toReversed().join(), a.join(), ((...x) => x.join()).apply(null, a),
+                     Reflect.apply((...x) => typeof x[0], null, a),
+                     thrown(() => Math.max.apply(null, a)), thrown(() => String.fromCharCode.apply(null, a)),
+                     thrown(() => JSON.stringify(a)), JSON.stringify(a, (k, v) => typeof v === "bigint" ? `${v}` : v));
+        }
+        return out.join(" ");
+        "#,
+    );
+    let expected = |last: &str| {
+        format!(
+            r#"{last},1,3 3,1,{last} 3,1,{last} bigint TypeError TypeError TypeError {{"0":"3","1":"1","2":"{last}"}}"#
+        )
+    };
+    assert_eq!(result, format!("{} {}", expected("-1"), expected("18446744073709551615")));
+}

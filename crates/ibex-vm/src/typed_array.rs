@@ -7,7 +7,7 @@
 
 pub(crate) mod half;
 
-use crate::object::{array_get, array_len, get_prop_result, to_int32, value_to_number};
+use crate::object::{array_len, get_prop_result, to_int32, value_to_number};
 use crate::string::heap_string_to_rust;
 use crate::vm::Vm;
 use ibex_heap::{
@@ -884,10 +884,9 @@ pub fn alloc_ta_from_arg(
 mod ops;
 pub(crate) use ops::require_typed_array;
 pub use ops::{
-    builtin_array_buffer_slice, builtin_typed_array_fill, builtin_typed_array_from,
-    builtin_typed_array_of, builtin_typed_array_set, builtin_typed_array_slice,
-    builtin_typed_array_subarray, builtin_typed_array_to_reversed, builtin_typed_array_to_sorted,
-    builtin_typed_array_with,
+    builtin_array_buffer_slice, builtin_typed_array_fill, builtin_typed_array_set,
+    builtin_typed_array_slice, builtin_typed_array_subarray, builtin_typed_array_to_reversed,
+    builtin_typed_array_to_sorted, builtin_typed_array_with,
 };
 
 pub use crate::typed_array_methods::{
