@@ -7,10 +7,37 @@ static_assert(sizeof(Op) == 29*4 && sizeof(Catch) == 2*4 && sizeof(Plan) == 21*4
               sizeof(Site) == 7*4 && sizeof(Node) == 10*4 &&
               sizeof(Binding) == 5*4 && sizeof(Observation) == 4*4 && sizeof(Link) == 4*4 && sizeof(Votes) == 9*4, "unexpected planner layout");
 
+// @ref LLP 0037.000.001#18-choose-producer-checks-together — separate cost certificate.
+static int price(const uint32_t header[17]) {
+    size_t n = header[1], m = header[2];
+    if (n < 2 || n > 1048576 || m > 4194304) return 1;
+    for (size_t i = 3; i < 9; ++i) if (header[i]) return 1;
+    Offer *offers = calloc(m ? m : 1, sizeof(*offers));
+    Search *nodes = calloc(n, sizeof(*nodes));
+    Residual *arcs = calloc(2 + m * 2, sizeof(*arcs));
+    uint32_t *queue = calloc(n, sizeof(*queue));
+    uint64_t *flow = calloc(m ? m : 1, sizeof(*flow));
+    int status = 1;
+    if (offers && nodes && arcs && queue && flow &&
+        fread(offers, sizeof(*offers), m, stdin) == m &&
+        fgetc(stdin) == EOF && !ferror(stdin) &&
+        budget(offers, m, nodes, n, arcs, 2 + m * 2, queue, n, flow, m) &&
+        fwrite(header, sizeof(*header), 17, stdout) == 17 &&
+        fwrite(flow, sizeof(*flow), m, stdout) == m && !fflush(stdout)) status = 0;
+    free(flow);
+    free(queue);
+    free(arcs);
+    free(nodes);
+    free(offers);
+    return status;
+}
+
 int main(void) {
     // Little-endian version, counts, input digest.
     uint32_t header[17];
-    if (fread(header, sizeof(header), 1, stdin) != 1 || header[0] != 0x07525849) return 1;
+    if (fread(header, sizeof(header), 1, stdin) != 1) return 1;
+    if (header[0] == 0x01465849) return price(header);
+    if (header[0] != 0x07525849) return 1;
     size_t n = header[1], h = header[2], f = header[3];
     size_t a = header[4], v = header[5], l = header[6], p = header[7], d = header[8];
     if (!n || n > 1048576 || h > 1048576 || !f || f > n ||

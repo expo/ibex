@@ -23,7 +23,13 @@ fn bucket(token: &str) -> Result<usize, String> {
     }
 }
 
-pub fn read(p: &Program, input: &Input, ibc: &[u8], data: &str) -> Result<Vec<Votes>, String> {
+pub fn read(
+    p: &Program,
+    input: &Input,
+    ibc: &[u8],
+    data: &str,
+    mut count_site: impl FnMut(usize, u32),
+) -> Result<Vec<Votes>, String> {
     let mut lines = data.lines();
     let expected = format!("IXC1 {:x}", Sha256::digest(ibc));
     if lines.next() != Some(&expected) {
@@ -60,6 +66,7 @@ pub fn read(p: &Program, input: &Input, ibc: &[u8], data: &str) -> Result<Vec<Vo
         if input.ops[bases[owner].0 + index].callee != target + 1 {
             continue;
         }
+        count_site(bases[owner].0 + index, count);
         let mut add = |r: u32, kind: usize| -> Result<(), String> {
             let row = votes.entry((target, r)).or_insert_with(|| {
                 let mut v = [0u32; 9];
