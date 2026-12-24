@@ -16,6 +16,22 @@ const CLASSES: [u32; 6] = [
     V::NULL as u32,
 ];
 
+// @ref LLP 0037.000.001#17-check-values-once-at-the-producer — independently classify the full union.
+pub(super) fn storage(forms: u32) -> u32 {
+    const EMPTY: u32 = (V::UNDEFINED | V::NULL) as u32;
+    match forms {
+        0 => 0,
+        m if m & !u32::from(V::NUMBER | V::SMI) == 0 => 1,
+        m if m == u32::from(V::UNDEFINED) => 2,
+        m if m == u32::from(V::NULL) => 3,
+        m if m & !(EMPTY | u32::from(V::BOOL)) == 0 => 4,
+        m if m & !(EMPTY | OBJECT) == 0 => 5,
+        m if m & !EMPTY == u32::from(V::STRING) => 6,
+        m if m & !EMPTY == u32::from(V::CELL) => 7,
+        _ => 0,
+    }
+}
+
 pub(super) fn single(forms: u32) -> bool {
     forms.is_power_of_two() || (forms != 0 && forms & !OBJECT == 0)
 }
@@ -88,10 +104,7 @@ pub(super) fn verify(
     functions: usize,
     proposed: &[[u32; 4]],
 ) -> Result<Checks, String> {
-    let mut checks = Checks {
-        contracts: needed.iter().filter(|&&f| f != 0).count(),
-        ..Default::default()
-    };
+    let mut checks = Checks::default();
     // A forced result can be discharged only if every incoming normal
     // return satisfies it. Throwing edges never consume such a result.
     let mut returns = vec![false; functions + 1];

@@ -14,8 +14,10 @@ use validate::{output_size, validate};
 
 fn run() -> Result<(), String> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    if !(2..=4).contains(&args.len()) || (args[0] != "emit" && args[0] != "verify") {
-        return Err("usage: native_regions (emit|verify) MODULE.ibc [PROFILE.pgo [CALLS]]".into());
+    if !(2..=5).contains(&args.len()) || (args[0] != "emit" && args[0] != "verify") {
+        return Err(
+            "usage: native_regions (emit|verify) MODULE.ibc [PROFILE.pgo [CALLS [VALUES]]]".into(),
+        );
     }
     let ibc = std::fs::read(&args[1]).map_err(|e| e.to_string())?;
     let view = verify_module_header(&ibc).map_err(|e| format!("invalid bytecode: {e}"))?;
@@ -31,15 +33,19 @@ fn run() -> Result<(), String> {
         return Err("feedback does not match bytecode".into());
     }
     let mut input = Input::from_program(&program, profile.as_ref())?;
-    if let Some(path) = args.get(3) {
+    for (i, path) in args.iter().enumerate().skip(3) {
         let mut data = String::new();
         std::fs::File::open(path)
             .and_then(|f| f.take(profile::MAX_BYTES + 1).read_to_string(&mut data))
             .map_err(|e| e.to_string())?;
         if data.len() as u64 > profile::MAX_BYTES {
-            return Err("call observations exceed trial limit".into());
+            return Err("observations exceed trial limit".into());
         }
-        input.graph.votes = profile::read(&program, &input, &ibc, &data)?;
+        if i == 3 {
+            input.graph.votes = profile::read(&program, &input, &ibc, &data)?;
+        } else {
+            input.graph.locals = profile::definitions(&input, &ibc, &data)?;
+        }
     }
     let request = input.encode(&ibc);
     if args[0] == "emit" {

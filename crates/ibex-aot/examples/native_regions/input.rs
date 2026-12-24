@@ -135,7 +135,7 @@ impl Input {
     pub fn encode(&self, ibc: &[u8]) -> Vec<u8> {
         let mut bytes = Vec::new();
         let counts = [
-            0x06525849,
+            0x07525849,
             self.ops.len(),
             self.handlers.len(),
             self.functions,
@@ -143,6 +143,7 @@ impl Input {
             self.graph.slots,
             self.graph.links,
             self.graph.votes.len(),
+            self.graph.locals.len(),
         ];
         for n in counts {
             bytes.extend((n as u32).to_le_bytes());
@@ -182,6 +183,7 @@ impl Input {
             .iter()
             .flatten()
             .chain(self.graph.args.iter())
+            .chain(self.graph.locals.iter().flatten())
             .chain(self.graph.votes.iter().flatten())
         {
             bytes.extend(word.to_le_bytes());
@@ -190,7 +192,7 @@ impl Input {
             .chain_update(Sha256::digest(ibc))
             .chain_update(&bytes)
             .finalize();
-        bytes[32..HEADER].copy_from_slice(&hash);
+        bytes[36..HEADER].copy_from_slice(&hash);
         bytes
     }
 }

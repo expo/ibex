@@ -13,7 +13,7 @@ record Node:
 // Only block parameters and definitions get a row. Between leaders,
 // the current register map recovers names without storing a copy per use.
 record Binding:
-	reg, name, forms, need: u32
+	reg, name, forms, need, storage: u32
 
 record Link:
 	src, dst, check, external: u32
@@ -80,7 +80,7 @@ fn names(ops: Op[], sites: Site[], plan: Plan[], base: u32, edit nodes: Node[], 
 				var forms: u32 = 0
 				value[reg] = at
 				if current.leader == 2 or ((op.flags & ENTRY) != 0 and reg >= site.params): forms = ANY_FORM
-				slots[at] = Binding(reg: reg, name: at, forms:, need: 0)
+				slots[at] = Binding(reg: reg, name: at, forms:, need: 0, storage: 0)
 				at += 1
 		current.defs = at
 		if (site.tags & (ITER | COPY)) != 0 and site.operand >= 256: return false
@@ -97,7 +97,7 @@ fn names(ops: Op[], sites: Site[], plan: Plan[], base: u32, edit nodes: Node[], 
 					id = value[site.operand]
 				value[reg] = id
 				let forms = site.forms if id == at and op.callee == 0 else 0
-				slots[at] = Binding(reg: reg, name: id, forms:, need: 0)
+				slots[at] = Binding(reg: reg, name: id, forms:, need: 0, storage: 0)
 				at += 1
 		current.limit = at
 		if not tokens(site, i, edit current): return false
@@ -202,7 +202,7 @@ fn solve(links: Link[], edit slots: Binding[]) -> bool:
 		if not changed: return true
 	return false
 
-pub fn graph(ops: Op[], edges: Catch[], plan: Plan[], sites: Site[], args: u32[], votes: Votes[], edit entries: u32[], edit nodes: Node[], edit slots: Binding[], edit links: Link[]) -> bool:
+pub fn graph(ops: Op[], edges: Catch[], plan: Plan[], sites: Site[], args: u32[], votes: Votes[], locals: Observation[], edit entries: u32[], edit nodes: Node[], edit slots: Binding[], edit links: Link[]) -> bool:
 	if entries.len < 1 or entries.len >= slots.len: return false
 	clear(edit entries)
 	clear(edit nodes)
@@ -210,12 +210,17 @@ pub fn graph(ops: Op[], edges: Catch[], plan: Plan[], sites: Site[], args: u32[]
 	if not mark(ops, sites, edges, edit nodes, edit entries): return false
 	if not names(ops, sites, plan, entries.len + 1, edit nodes, edit slots): return false
 	if not wire(ops, sites, args, entries, nodes, slots, edit links): return false
+	if not producers(ops, plan, nodes, links, locals, edit slots): return false
 	if not specialize(votes, entries, nodes, edit slots): return false
 	if not solve(links, edit slots): return false
 	// Uncalled and recursively ungrounded values are not evidence of a type.
 	for i in 0..<slots.len:
 		if slots[i].name == i and slots[i].forms == 0: slots[i].forms = ANY_FORM
 	if not solve(links, edit slots): return false
+	for i in 0..<slots.len:
+		let id = slots[i].name
+		if id >= slots.len: return false
+		slots[i].storage = storage_for(slots[id].forms)
 	return schedule(slots, edit links, edit entries)
 
 law both_types(a: u32, b: u32, take: bool):

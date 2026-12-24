@@ -3,12 +3,14 @@
 //! Reconstruct names from Ibex3's Flow. Never use a worker word as an index.
 use super::contracts::{self, Entry};
 use super::{CallSite, DecodedOp, Flow, Input, Program, VecDeque};
-use crate::schema::{ANY, UNDEFINED};
+use crate::schema::{ANY, BINDING, UNDEFINED};
 use ibex_aot::program::flow::{Origin, Value};
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct Counts {
     pub names: usize,
+    pub producers: usize,
+    pub native_names: usize,
     pub edges: usize,
     pub parameters: usize,
     pub single_parameters: usize,
@@ -23,6 +25,7 @@ pub(super) struct Reference<'a> {
     starts: Vec<u32>,
     slots: Vec<[u32; 3]>,
     links: Vec<[u32; 2]>,
+    candidates: Vec<(usize, u32)>,
     nodes: &'a [[u32; 10]],
     rest: &'a [u32],
     params: Vec<u32>,
@@ -69,6 +72,7 @@ impl<'a> Reference<'a> {
             params: vec![],
             results: vec![],
             entries: vec![],
+            candidates: vec![],
         })
     }
 
@@ -153,7 +157,24 @@ impl<'a> Reference<'a> {
                     } else {
                         0
                     };
-                    self.slots.push([r.into(), name(v)?, forms]);
+                    let id = name(v)?;
+                    // Flow must put the *same* new name in the following
+                    // live map, with no intervening block boundary.
+                    let profile = &self.input.graph.locals;
+                    if forms == ANY
+                        && i + 1 < block.range.end
+                        && id as usize == self.slots.len()
+                        && let Ok(k) = profile
+                            .binary_search_by_key(&(index as u32, u32::from(r)), |row| {
+                                (row[0], row[1])
+                            })
+                        && profile[k][2] >= 512
+                        && contracts::storage(profile[k][3]) != 0
+                        && flow.step(i + 1).live.contains(&(r, v))
+                    {
+                        self.candidates.push((id as usize, profile[k][3]));
+                    }
+                    self.slots.push([r.into(), id, forms]);
                 }
                 let read = |r| name(step.input(r).ok_or("missing SSA input")?);
                 let ret = match inst.op {
@@ -218,11 +239,24 @@ impl<'a> Reference<'a> {
         {
             return Err("incorrect SSA graph size".into());
         }
-        let (bindings, edges) = self.rest.split_at(self.slots.len() * 4);
-        let needed =
+        let (bindings, edges) = self.rest.split_at(self.slots.len() * BINDING);
+        let mut needed =
             contracts::assumptions(self.program, self.input, &self.starts, &mut self.slots)?;
+        let contracts = needed.iter().filter(|&&mask| mask != 0).count();
+        let mut sources = vec![false; self.slots.len()];
+        for &[src, _] in &self.links {
+            sources[src as usize] = true;
+        }
+        let mut producers = 0;
+        for (id, mask) in self.candidates {
+            if sources[id] {
+                needed[id] = mask;
+                self.slots[id][2] = mask;
+                producers += 1;
+            }
+        }
         solve(&mut self.slots, &self.links, &needed);
-        let checks = contracts::verify(
+        let mut checks = contracts::verify(
             &self.links,
             &self.entries,
             &self.slots,
@@ -230,19 +264,25 @@ impl<'a> Reference<'a> {
             self.input.functions,
             edges.as_chunks::<4>().0,
         )?;
+        checks.contracts = contracts;
+        let mut native_names = 0;
         for (i, (ours, theirs)) in self
             .slots
             .iter()
-            .zip(bindings.as_chunks::<4>().0)
+            .zip(bindings.as_chunks::<BINDING>().0)
             .enumerate()
         {
-            if ours[..] != theirs[..3] || needed[i] != theirs[3] {
+            let storage = contracts::storage(self.slots[ours[1] as usize][2]);
+            native_names += usize::from(ours[1] as usize == i && storage != 0);
+            if ours[..] != theirs[..3] || needed[i] != theirs[3] || storage != theirs[4] {
                 return Err(format!("bad SSA binding or forms at slot {i}"));
             }
         }
         let single = |r: &&u32| contracts::single(self.slots[**r as usize][2]);
         Ok(Counts {
             checks,
+            producers,
+            native_names,
             names: self
                 .slots
                 .iter()
