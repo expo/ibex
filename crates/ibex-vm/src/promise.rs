@@ -64,6 +64,84 @@ fn bind_context(vm: &mut Vm, callback: Value) -> Result<Value, OutOfMemory> {
     Ok(Value::from_object(bound))
 }
 
+const FAILURE_HANDLER: &str = "\0@microtaskFailure";
+
+/// Give each error thrown by a [`queue_host_callback`] job to `handler`.
+pub fn set_failure_handler(vm: &mut Vm, handler: Value) -> Result<(), OutOfMemory> {
+    let atom = vm.roots.atoms.intern_internal(FAILURE_HANDLER);
+    let global = vm.roots.intrinsics.global_obj;
+    crate::object::put_own_prop_with_attrs(vm, global, atom, handler, crate::shape::PROP_WRITABLE)
+}
+
+/// Queue a plain function as the host's `queueMicrotask`. False queues nothing:
+/// the callback needs an async frame, may pause, or is not a plain function.
+// @ref LLP 0019.003#4-scheduling — the function itself is the job, so the
+// drain can enter it without first entering the host's own module.
+pub fn queue_host_callback(vm: &mut Vm, callback: Value) -> Result<bool, OutOfMemory> {
+    #[cfg(feature = "host-async-context")]
+    if vm.state.async_context_atom != 0 {
+        return Ok(false);
+    }
+    if vm.state.fuel_remaining_u64 != u64::MAX
+        || !is_plain_function(vm, callback)
+    {
+        return Ok(false);
+    }
+    // The staging buffer always follows the Rust queue.
+    let staged = vm.state.c_microtasks_len as usize;
+    if staged < vm.roots.c_microtasks.len() {
+        vm.roots.c_microtasks[staged] = crate::abi::CMicrotaskJob { callback, pad: 1, ..Default::default() };
+        vm.state.c_microtasks_len += 1;
+        return Ok(true);
+    }
+    vm.enqueue_microtask(MicrotaskJob {
+        callback,
+        arg: Value::UNDEFINED,
+        child: HeapPtr32::NULL,
+        is_reject: false,
+        host: true,
+    })?;
+    Ok(true)
+}
+
+fn closure(vm: &Vm, value: Value) -> Option<&ibex_heap::ClosureCell> {
+    let ptr = value.as_ptr().filter(|_| crate::host_leaf::is_closure(vm, value))?;
+    // SAFETY: the check above found a live closure.
+    Some(unsafe { &*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::ClosureCell) })
+}
+
+fn closure_module(vm: &Vm, value: Value) -> Option<u32> {
+    closure(vm, value).map(|c| c.module_id)
+}
+
+/// A closure that is not a class constructor, whose call must throw.
+fn is_plain_function(vm: &Vm, value: Value) -> bool {
+    closure(vm, value)
+        .and_then(|c| vm.modules.get(c.module_id as usize)?.func_metas.get(c.header.extra as usize))
+        .is_some_and(|meta| meta.flags & ibex_bc::FUNC_FLAG_CLASS_CTOR == 0)
+}
+
+/// Run the failure handler as the next job. Its own error ends the drain.
+fn report_failure(vm: &mut Vm, error: Value) -> Result<bool, OutOfMemory> {
+    let Some(atom) = vm.roots.atoms.lookup_internal(FAILURE_HANDLER) else {
+        return Ok(false);
+    };
+    let global = Value::from_object(vm.roots.intrinsics.global_obj);
+    let callback = get_prop_by_atom(vm, global, atom);
+    if !is_callable(vm, callback) {
+        return Ok(false);
+    }
+    vm.enqueue_microtask(MicrotaskJob {
+        callback,
+        arg: error,
+        child: HeapPtr32::NULL,
+        is_reject: false,
+        host: false,
+    })?;
+    vm.roots.microtasks.rotate_right(1);
+    Ok(true)
+}
+
 /// Already fulfilled await, thenable resolution and queueMicrotask register
 /// and enqueue at once. Settlement of pending reactions must never rebind.
 #[inline]
@@ -78,6 +156,7 @@ pub(crate) fn enqueue_callback(vm: &mut Vm, job: MicrotaskJob) -> Result<(), Out
         let child = child.map_or(HeapPtr32::NULL, |h| scope.get_ptr(h));
         return scope.vm().enqueue_microtask(MicrotaskJob {
             callback, arg, child, is_reject: job.is_reject,
+            host: job.host,
         });
     }
     vm.enqueue_microtask(job)
@@ -226,6 +305,7 @@ pub fn settle_promise(
                 arg: val_live,
                 child,
                 is_reject,
+                host: false,
             })?;
             i += 3;
         }
@@ -296,6 +376,7 @@ pub fn resolve_promise(vm: &mut Vm, promise: HeapPtr32, val: Value) -> Result<()
                 arg: Value::UNDEFINED,
                 child: HeapPtr32::NULL,
                 is_reject: false,
+                host: false,
             })?;
             return Ok(());
         }
@@ -382,6 +463,7 @@ pub fn perform_promise_then(
             arg: res_val,
             child: child_live,
             is_reject,
+            host: false,
         })?;
         return Ok(());
     }
@@ -475,7 +557,11 @@ pub fn drain_microtasks(vm: &mut Vm) -> Result<(), VmError> {
     // must not start a recursive checkpoint. Mark the turn separately
     // from nested_rust_depth, which grants overdraw to pausable drains.
     let phase = std::mem::replace(&mut vm.state.pad0, crate::fuel::TURN_DRAINING_SYNC);
+    let module = vm.active_module;
     let result = drain_microtasks_stepped(vm, false);
+    if vm.active_module != module {
+        vm.activate_module(module);
+    }
     vm.state.pad0 = phase;
     match result {
         Ok(DrainStepOutcome::Done) => Ok(()),
@@ -505,6 +591,9 @@ fn is_js_invoking_native_job(vm: &Vm, cb: Value) -> bool {
         Some(BoundCallback::PromiseFinally { .. } | BoundCallback::BoundFn { .. })
     )
 }
+
+/// Added to a failure status of the C drain when the host queued the job.
+const HOST_JOB: i32 = 0x100;
 
 unsafe extern "C" {
     fn ibex_try_drain_c_microtasks_fast(
@@ -543,7 +632,15 @@ pub(crate) fn drain_microtasks_stepped(
             && vm.profiler.is_none()
             && vm.deadline.is_none()
             && !vm.state.funcs.is_null()
+            && !vm.interrupt_requested()
         {
+            // C runs only the active module's functions. A drain after a host
+            // event starts in the host's module, not in that of the callbacks.
+            if let Some(module) = closure_module(vm, vm.roots.c_microtasks[0].callback)
+                && module != vm.active_module
+            {
+                vm.activate_module(module);
+            }
             vm.sync_state_from_heap();
             vm.state.vm_ptr = (vm as *mut Vm) as *mut core::ffi::c_void;
             let base_fp = vm.roots.frames.as_mut_ptr();
@@ -553,17 +650,26 @@ pub(crate) fn drain_microtasks_stepped(
             // A callback can queue a Rust job and then stage a later await in C.
             let rc = loop {
                 let rc = unsafe { ibex_try_drain_c_microtasks_fast(&mut *vm.state, base_fp, base_regs) };
-                if rc != 0 || vm.state.c_microtasks_len == 0 || !vm.roots.microtasks.is_empty() {
+                if rc != 0
+                    || vm.state.c_microtasks_len == 0
+                    || !vm.roots.microtasks.is_empty()
+                    // Short jobs can requeue themselves without ever using up a
+                    // fuel slice. The ordinary path below stops the drain.
+                    || vm.interrupt_requested()
+                {
                     break rc;
                 }
             };
             vm.roots.active_frames = 0;
             vm.sync_heap_from_state();
             if rc < 0 {
-                let st = -rc;
+                let st = -rc & !HOST_JOB;
                 if st == crate::abi::DISPATCH_THROW {
                     let exc = vm.state.exception;
                     clear_throw_status(vm);
+                    if -rc & HOST_JOB != 0 && report_failure(vm, exc).map_err(|_| VmError::OutOfMemory)? {
+                        continue;
+                    }
                     vm.roots.pending_exception = exc;
                     let msg = vm.format_thrown(exc);
                     return Err(VmError::Thrown(msg));
@@ -617,7 +723,7 @@ pub(crate) fn drain_microtasks_stepped(
                     code_ptr,
                     cb,
                     Value::UNDEFINED,
-                    &[arg],
+                    &[arg][usize::from(job.host)..],
                     allow_pause,
                 ) {
                     Ok(RunOutcome::OutOfFuel) => {
@@ -637,7 +743,9 @@ pub(crate) fn drain_microtasks_stepped(
                             let child_live = scope.get_ptr(hc);
                             settle_promise(scope.vm(), child_live, PROMISE_REJECTED, exc)
                                 .map_err(|_| VmError::OutOfMemory)?;
-                        } else {
+                        } else if !job.host
+                            || !report_failure(scope.vm(), exc).map_err(|_| VmError::OutOfMemory)?
+                        {
                             scope.vm().roots.pending_exception = exc;
                             return Err(VmError::Thrown(msg));
                         }
@@ -1150,6 +1258,7 @@ pub fn builtin_queue_microtask(vm: &mut Vm, args: &[Value]) -> Result<Value, Val
         arg: Value::UNDEFINED,
         child: HeapPtr32::NULL,
         is_reject: false,
+        host: false,
     })
     .map_err(|_| vm.make_range_error("Out of memory"))?;
     Ok(Value::UNDEFINED)

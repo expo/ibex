@@ -97,6 +97,9 @@ pub struct MicrotaskJob {
     pub arg: Value,
     pub child: HeapPtr32,
     pub is_reject: bool,
+    /// The host queued this callback. It takes no argument, and a throw goes
+    /// to the function given to [`crate::promise::set_failure_handler`].
+    pub host: bool,
 }
 
 /// All GC roots owned by a `Vm`, separated from `Heap` for borrow-clean GC tracing.

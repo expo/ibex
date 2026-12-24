@@ -215,6 +215,7 @@ impl Vm {
                 arg: job.arg,
                 child: job.child,
                 is_reject: false,
+                host: job.pad != 0,
             }) {
                 self.roots.c_microtasks[i + 1..len].fill(crate::abi::CMicrotaskJob::default());
                 return Err(e);
@@ -368,6 +369,7 @@ mod tests {
             arg: Value::from_f64(0.0),
             child: ibex_value::HeapPtr32::NULL,
             is_reject: false,
+            host: false,
         })
         .unwrap();
         for (i, slot) in vm.roots.c_microtasks.iter_mut().enumerate() {

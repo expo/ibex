@@ -38,6 +38,7 @@ const FROM: u16 = TEXT + 25;
 const CONCAT: u16 = TEXT + 26;
 const IS_BUFFER: u16 = TEXT + 27;
 const STRIP: u16 = TEXT + 28;
+const QUEUE_MICROTASK: u16 = TEXT + 29;
 
 // A 64-bit integer in a byte view: this base, then the bits below.
 const BIGINT: u16 = 64;
@@ -76,6 +77,7 @@ const NAMES: &[(&str, u16)] = &[
     ("concat", CONCAT),
     ("isBuffer", IS_BUFFER),
     ("strip", STRIP),
+    ("queueMicrotask", QUEUE_MICROTASK),
     #[cfg(feature = "zlib")]
     ("crc32", CRC32),
 ];
@@ -422,6 +424,11 @@ pub(super) fn answer(
         IS_BUFFER => return Ok(super::bytes::is_buffer(vm, first)),
         // Every control sequence starts with one of two characters.
         STRIP => return Ok(ascii(vm, first).filter(|s| !s.contains(&0x1b)).map(|_| first)),
+        QUEUE_MICROTASK => {
+            return ibex_vm::promise::queue_host_callback(vm, first)
+                .map(|queued| queued.then_some(Value::UNDEFINED))
+                .map_err(|_| super::throw_io(vm, "Out of memory queueing a microtask"));
+        }
         ALLOC => return super::pool::alloc(vm, this, args),
         ALLOC_UNSAFE => return super::pool::alloc_unsafe(vm, this, args),
         FROM => return super::pool::from(vm, this, args),

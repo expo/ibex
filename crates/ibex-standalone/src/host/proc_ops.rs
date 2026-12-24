@@ -553,6 +553,11 @@ pub fn dispatch_proc(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Valu
         }
         OP_ASYNC_CONTEXT => {
             let dispatch = args.first().copied().unwrap_or(Value::UNDEFINED);
+            if let Some(&handler) = args.get(1) {
+                ibex_vm::promise::set_failure_handler(vm, handler)
+                    .map_err(|_| throw_io(vm, "Cannot install a microtask failure handler"))?;
+                return Ok(Value::UNDEFINED);
+            }
             ibex_vm::promise::set_async_context(vm, dispatch)
                 .map_err(|_| throw_io(vm, "Cannot capture async context"))?;
             Ok(Value::UNDEFINED)
@@ -744,6 +749,9 @@ pub fn dispatch_proc(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Valu
         }
         OP_IS_PROXY => {
             let value = args.first().copied().unwrap_or(Value::UNDEFINED);
+            if args.len() > 1 {
+                return Ok(ibex_vm::proxy::target(vm, value).unwrap_or(Value::UNDEFINED));
+            }
             Ok(Value::from_bool(ibex_vm::proxy::is_proxy(vm, value)))
         }
         OP_NATIVE_ERROR => {

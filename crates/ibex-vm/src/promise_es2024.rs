@@ -1177,6 +1177,7 @@ pub fn builtin_await_promise_then(vm: &mut Vm, args: &[Value]) -> Result<Value, 
                     arg: v_now,
                     child: out_ptr,
                     is_reject: false,
+                    host: false,
                 })
                 .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
             return Ok(scope.get(h_out));
@@ -1240,6 +1241,7 @@ pub fn builtin_await_promise_then(vm: &mut Vm, args: &[Value]) -> Result<Value, 
             arg: val,
             child: HeapPtr32::NULL,
             is_reject: false,
+            host: false,
         })
         .map_err(|_| vm.make_range_error("Out of memory"))?;
         return Ok(Value::UNDEFINED);
@@ -1267,6 +1269,7 @@ pub fn builtin_await_promise_then(vm: &mut Vm, args: &[Value]) -> Result<Value, 
                 arg: res_val,
                 child: HeapPtr32::NULL,
                 is_reject,
+                host: false,
             })
             .map_err(|_| vm.make_range_error("Out of memory"))?;
             return Ok(Value::UNDEFINED);
