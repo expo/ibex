@@ -175,7 +175,7 @@ pub(super) fn concat(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Option<
         for i in 0..array_len(vm, array) {
             sum += bytes(vm, array_get(vm, array, i))?.len();
         }
-        Some((state, array, sum)).filter(|_| sum > 0 && small(vm, sum))
+        (sum > 0 && small(vm, sum)).then_some((state, array, sum))
     })();
     let Some((state, array, sum)) = measured else {
         return Ok(None);
