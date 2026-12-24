@@ -10,6 +10,10 @@
 #ifndef IBEX_DISPATCH_FAST_INLINE_H
 #define IBEX_DISPATCH_FAST_INLINE_H
 
+/* @ref LLP 0024#242-property-access — shared interpreter and AOT lookup probes. */
+extern int ibex_try_get_non_obj_cell(const VmState *vm, const uint8_t *cage, const uint8_t *o, uint64_t ohdr, uint16_t atom, const Pic4 *pic, uint64_t *out_val);
+extern int ibex_try_call_prop_mega_get(const VmState *vm, const uint8_t *cage, uint64_t ov, uint16_t atom_id, uint64_t *out_val);
+
 /* Only ranges of at least 1,024 positions can require a separate native fill charge. */
 extern int32_t ibex_defer_fill_lookup(VmState *, uint64_t, uint64_t, uint64_t, uint32_t);
 IBEX_ALWAYS_INLINE int ibex_may_defer_fill_lookup(const VmState *vm, uint64_t receiver) {

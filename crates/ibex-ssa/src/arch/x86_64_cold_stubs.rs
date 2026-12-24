@@ -90,7 +90,7 @@ pub(super) fn emit_cold_get_by_id_slow(buf: &mut CodeBuf, lbl: Label) {
     a.mov_mr64(Gpr::Rsp, 16, Gpr::Rdx); // dst | (is_global << 8)
     a.mov_mr64(Gpr::Rsp, 24, SCR0);     // ov
 
-    // 1. `CompactGetById(vm, cage, ov, atom, &fm->ics[ic], &OFF_TMP_OUT)`
+    // 1. `CompactGetById` or `CompactGetCallee(vm, cage, ov, atom, &fm->ics[ic], &OFF_TMP_OUT)`
     a.mov_rm32(SCR2, Gpr::Rsp, 0);
     a.shr32_imm(SCR2, 16); // pic_off
     a.mov_rm64(Gpr::R8, Gpr::Rbp, OFF_FM_PTR);
@@ -101,7 +101,17 @@ pub(super) fn emit_cold_get_by_id_slow(buf: &mut CodeBuf, lbl: Label) {
     a.mov_rr(Gpr::Rsi, R_CAGE);
     a.mov_rm64(Gpr::Rdx, Gpr::Rsp, 24); // ov
     a.lea(Gpr::R9, Gpr::Rbp, OFF_TMP_OUT);
+    let lbl_callee = a.buf.new_label();
+    let lbl_probed = a.buf.new_label();
+    a.mov_rm32(SCR1, Gpr::Rsp, 16);
+    a.test32_ri(SCR1, CALL_PROP_PROBE as u32);
+    a.jcc(Cc::Ne, lbl_callee);
     call_helper_raw(&mut a, JitHelperId::CompactGetById);
+    a.jmp(lbl_probed);
+    // @ref LLP 0024#242-property-access — a named call shares fewer receivers.
+    a.buf.bind(lbl_callee);
+    call_helper_raw(&mut a, JitHelperId::CompactGetCallee);
+    a.buf.bind(lbl_probed);
     a.cmp32_ri(Gpr::Rax, 1);
     a.jcc(Cc::Ne, lbl_miss);
     a.mov_rm64(SCR0, Gpr::Rbp, OFF_TMP_OUT);

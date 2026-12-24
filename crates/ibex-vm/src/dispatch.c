@@ -99,7 +99,9 @@ static __attribute__((noinline)) int ibex_try_getter_entry(
 #include "dispatch_transfer.h"
 #include "dispatch_edit_row.h"
 
-static __attribute__((noinline)) int ibex_try_get_non_obj_cell(
+/* @ref LLP 0024#242-property-access — share the same local occupancy,
+ * prototype and shadow checks with AOT at the non-ordinary boundary. */
+__attribute__((noinline)) int ibex_try_get_non_obj_cell(
     const VmState *vm,
     const uint8_t *cage,
     const uint8_t *obj,
@@ -790,7 +792,9 @@ static __attribute__((noinline, cold)) int ibex_try_get_by_val_sym(
     return 0;
 }
 
-static __attribute__((noinline)) int ibex_try_call_prop_mega_get(
+/* @ref LLP 0024#242-property-access — a method call has fewer shared
+ * receiver kinds than a property read. Both tiers use this test. */
+__attribute__((noinline)) int ibex_try_call_prop_mega_get(
     const VmState *vm,
     const uint8_t *cage,
     uint64_t ov,
