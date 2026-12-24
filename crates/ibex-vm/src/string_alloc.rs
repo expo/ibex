@@ -80,16 +80,13 @@ pub fn alloc_ascii_owned(
     bytes: Vec<u8>,
     roots: &mut dyn RootVisitor,
 ) -> Result<HeapPtr32, OutOfMemory> {
-    let len = bytes.len();
-    if len <= LARGE_PAYLOAD_THRESHOLD.saturating_sub(32) {
-        return alloc_ascii_string(heap, &bytes, roots);
-    }
     let flags = if is_all_ascii(&bytes) {
         FLAG_STR_ASCII
     } else {
         0
     };
-    alloc_external_string_cell(heap, bytes.into_boxed_slice(), flags, len, len, 0, roots)
+    // SAFETY: `FLAG_STR_ASCII` is set only when the scan above found no byte `>= 0x80`.
+    unsafe { alloc_1byte_owned_with_flags_heap(heap, bytes, flags, roots) }
 }
 
 /// Allocate a 1-byte ASCII/Latin-1 string on the heap (inline if <= 16 KiB, external if > 16 KiB).
@@ -204,8 +201,10 @@ impl Vm {
     /// the raw 1-byte payload directly without scanning for high bytes (`>= 0x80`). Unpaired
     /// UTF-16 surrogates are encoded as U+FFFD, matching `heap_string_to_rust`.
     ///
-    /// Safe under LLP 0015 T1b: writes raw `u8` bytes into `Vec<u8>` without constructing a Rust
-    /// `&str`/`String` via `from_utf8_unchecked`, so an in-cage bit flip cannot cause Rust UB.
+    /// Writes raw `u8` bytes into `Vec<u8>` without constructing a Rust `&str`/`String` via
+    /// `from_utf8_unchecked`, so an in-cage bit flip cannot cause Rust UB.
+    ///
+    /// @ref LLP 0007.002#23-containment-utf-8-and-coercion-soundness -- raw-byte UTF-8 sink permitted to use FLAG_STR_ASCII hint
     ///
     /// # Safety
     /// `ptr` must point to a valid `StringInline`, `StringExternal`, or `StringSlice` cell inside
@@ -224,7 +223,7 @@ impl Vm {
                 out.extend_from_slice(raw);
                 return;
             }
-            out.reserve(raw.len());
+            out.reserve(raw.len() + (raw.len() >> 2));
             for &b in raw {
                 if b < 0x80 {
                     out.push(b);
@@ -235,12 +234,10 @@ impl Vm {
             }
             return;
         }
+        let chunks = raw.as_chunks::<2>().0;
+        out.reserve(chunks.len() + (chunks.len() >> 1));
         let mut tmp = [0u8; 4];
-        let iter = raw
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|&c| u16::from_le_bytes(c));
+        let iter = chunks.iter().map(|&c| u16::from_le_bytes(c));
         for decoded in char::decode_utf16(iter) {
             let ch = decoded.unwrap_or(char::REPLACEMENT_CHARACTER);
             out.extend_from_slice(ch.encode_utf8(&mut tmp).as_bytes());
