@@ -1209,7 +1209,7 @@ pub fn builtin_get_own_property_descriptor(
                     let c = &*(scope.vm_ref().heap.ptr_to_raw(ptr) as *const ibex_heap::RegExpCell);
                     scope.vm_ref().unpack_small_value(c.last_index)
                 };
-                return make_data_desc_obj(scope.vm(), li, true, false, false);
+                return make_data_desc_obj(scope.vm(), li, !hdr.is_frozen_cell(), false, false);
             }
             return Ok(Value::UNDEFINED);
         }

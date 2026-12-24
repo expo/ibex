@@ -1062,7 +1062,19 @@ fn lookup_proto_with_getter(
             return crate::collections::proxy_get(vm, cur, atom, receiver);
         } else {
             all_objects = false;
-            break;
+            let props = crate::object_es2024::aux_props_of(vm, cur);
+            if !props.is_null() {
+                let ps = unsafe { (*(vm.heap.ptr_to_raw(props) as *const ObjectCell)).header.extra };
+                if let Some(desc) = vm.shapes.lookup(ps, atom) {
+                    return crate::descriptor::read_own_prop_value(vm, receiver, props, desc);
+                }
+            }
+            if hdr.kind() == Some(CellKind::RegExp)
+                && let Some(v) = vm.subsystems.regexp.and_then(|h| (h.get_prop)(vm, cur, atom))
+            {
+                return Ok(v);
+            }
+            cur = prototype_of(vm, Value::from_object(cur));
         }
     }
     if atom != vm.wk.proto_key && all_objects && let Some(p) = pic && receiver_shape != 0 {

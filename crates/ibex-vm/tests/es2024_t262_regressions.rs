@@ -1206,3 +1206,38 @@ fn assignment_respects_inherited_array_elements() {
     let kinds = ["T0T01156"; 7].join(" ");
     assert_eq!(result, format!("{kinds} 0,length 0,length TypeError done TypeError false 2 7 x5 false"));
 }
+
+// A prototype can be any object. Its own and inherited properties reach the derived object.
+#[test]
+fn built_in_objects_work_as_prototypes() {
+    let result = eval_str(
+        r#"
+        "use strict";
+        const attempt = f => { try { return f(); } catch (e) { return e.name; } };
+        const out = [];
+        for (const proto of [new Map, new Set, new WeakMap, new WeakSet, new WeakRef({}), /a/g,
+                             Promise.resolve(), new ArrayBuffer(1)]) {
+            const { constructor } = proto;
+            proto.own = 1;
+            Object.defineProperty(proto, "self", { get() { return this; } });
+            out.push([Object.create(proto), Object.setPrototypeOf([], proto), Object.create(Object.create(proto))]
+                .every(o => o.own === 1 && o.self === o && o.constructor === constructor &&
+                       o.toString === proto.toString && o.missing === undefined));
+        }
+        out.push(attempt(() => Object.create(new Map).size), attempt(() => Object.create(/a/).flags));
+        for (const freeze of [r => r, Object.freeze]) {
+            const re = /a/g;
+            re.exec("ba");
+            const o = Object.create(freeze(re));
+            out.push(o.lastIndex, attempt(() => (o.lastIndex = 7)),
+                     Reflect.set(o, "lastIndex", 8), Object.hasOwn(o, "lastIndex"), re.lastIndex,
+                     Object.getOwnPropertyDescriptor(re, "lastIndex").writable);
+        }
+        const chars = Object.setPrototypeOf([], Object("ab"));
+        out.push(attempt(() => { chars[0] = 1; }), chars[0], (chars[2] = 5, chars[2]));
+        return out.join(" ");
+        "#,
+    );
+    let expected = "TypeError TypeError 2 7 true true 2 true 2 TypeError false false 2 false TypeError a 5";
+    assert_eq!(result, format!("{}{expected}", "true ".repeat(8)));
+}

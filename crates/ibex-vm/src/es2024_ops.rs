@@ -187,18 +187,21 @@ pub fn check_inherited_put(
     inherited_put(vm, receiver, atom, val, true)
 }
 
-/// Whether prototype `cell` is an array that owns `atom` as an element or as `length`, and
-/// if so whether a derived object may shadow it. Both can exist without a descriptor in the
-/// side object, where the frozen flag of the array is all that makes them read-only.
-pub(crate) fn inherited_array_prop_writable(
+/// Whether prototype `cell` owns `atom` without a descriptor in the side object, and if so
+/// whether a derived object may shadow it. This covers array elements and `length`, and
+/// `lastIndex` of a regular expression. Only the frozen flag of the cell makes these read-only.
+pub(crate) fn inherited_implicit_prop_writable(
     vm: &Vm, cell: HeapPtr32, hdr: CellHeader, atom: u32,
 ) -> Option<bool> {
-    if hdr.kind() != Some(CellKind::Array) {
-        return None;
-    }
-    let owned = atom == vm.wk.length
-        || crate::descriptor::parse_array_index_str(vm.roots.atoms.get_str(atom))
-            .is_some_and(|i| crate::array::array_has(vm, cell, i as usize));
+    let owned = match hdr.kind() {
+        Some(CellKind::Array) => {
+            atom == vm.wk.length
+                || crate::descriptor::parse_array_index_str(vm.roots.atoms.get_str(atom))
+                    .is_some_and(|i| crate::array::array_has(vm, cell, i as usize))
+        }
+        Some(CellKind::RegExp) => vm.roots.atoms.get_str(atom) == "lastIndex",
+        _ => false,
+    };
     owned.then(|| !hdr.is_frozen_cell() || hdr.has_immutable_proto())
 }
 
@@ -227,6 +230,9 @@ pub(crate) fn inherited_put(
                     return crate::object::reject_read_only(vm, receiver, atom, strict).map(|()| true);
                 }
                 return Ok(false);
+            }
+            if boxed_string_atom(vm, Value::from_object(cur), atom).is_some() {
+                return crate::object::reject_read_only(vm, receiver, atom, strict).map(|()| true);
             }
             cur = unsafe { (*(vm.heap.ptr_to_raw(cur) as *const ibex_heap::ObjectCell)).proto };
         } else if hdr.kind() == Some(CellKind::Proxy) {
@@ -258,7 +264,7 @@ pub(crate) fn inherited_put(
                     return Ok(false);
                 }
             }
-            match inherited_array_prop_writable(vm, cur, hdr, atom) {
+            match inherited_implicit_prop_writable(vm, cur, hdr, atom) {
                 Some(true) => return Ok(false),
                 Some(false) => {
                     return crate::object::reject_read_only(vm, receiver, atom, strict).map(|()| true);
