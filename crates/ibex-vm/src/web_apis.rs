@@ -8,6 +8,7 @@
 
 pub(crate) mod finalizers;
 mod legacy;
+pub mod normalize;
 
 use crate::builtin_ids::BuiltinId;
 use crate::coerce::to_string_val;

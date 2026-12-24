@@ -216,7 +216,9 @@ a Promise for the namespace.
 
 Synchronous iterator helpers ship with the default VM subsystems.
 Enable the `ibex-vm` feature `web-apis` for browser string and date methods
-and `FinalizationRegistry`. Between turns,
+and `FinalizationRegistry`. `String.prototype.normalize` links about 120 KB
+of Unicode tables, so it stays out until the host calls
+`ibex_vm::web_apis::normalize::install(&mut page)?`. Between turns,
 call `page.clear_weak_refs()?` after draining microtasks, then call
 `page.drain_microtasks()?` to run queued cleanup callbacks.
 Templates that generate JS require a trusted host to install a
