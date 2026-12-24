@@ -4,11 +4,11 @@
 #define LOG_CAP 256
 #endif
 #ifdef TURN_TRACE
-static unsigned long starts, turns, undos, finishes;
+static unsigned long starts, turns, undos, finishes, reused;
 #define COUNT(x) (++(x))
 
 __attribute__((destructor)) static void dump(void) {
-    fprintf(stderr, "ibex-turn visits=%lu commits=%lu rollbacks=%lu finishes=%lu\n", starts, turns, undos, finishes);
+    fprintf(stderr, "ibex-turn visits=%lu commits=%lu rollbacks=%lu finishes=%lu reused=%lu\n", starts, turns, undos, finishes, reused);
 }
 #else
 #define COUNT(x) ((void)0)

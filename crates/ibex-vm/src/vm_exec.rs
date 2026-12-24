@@ -69,6 +69,12 @@ impl Vm {
         if !callee.is_object() {
             return Err(self.make_type_error("value is not a function"));
         }
+        if !allow_class_ctor
+            && args.is_empty()
+            && let Some(ms) = crate::date::try_get_time(self, callee, this_val)
+        {
+            return Ok(ms);
+        }
         let saved = self.push_root(callee);
         self.push_root(this_val);
         let arg_base = self.roots.handles.len();

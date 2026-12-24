@@ -476,10 +476,21 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
         Ok(key)
     }
 
+    /// Read a property directly from `globalThis` (`LoadGlobal` + `GetById`) for compiler-internal
+    /// built-ins (`Promise`, `Reflect`, `Symbol`, `Object`, host hooks) so classic-script realm
+    /// lexicals never shadow them.
+    pub(crate) fn get_global_prop(&mut self, dst: u8, name: &str) -> Result<()> {
+        self.emit(Opcode::LoadGlobal, &[dst]);
+        self.get_id(dst, dst, name)
+    }
+
     pub fn get_global(&mut self, dst: u8, name: &str) -> Result<()> {
         let atom = match self.named_key(name) {
             Ok(atom) => atom,
             Err(sid) => {
+                if self.analysis.realm_bindings {
+                    return self.realm_read(dst, name, false);
+                }
                 let mark = self.mark();
                 let global = self.alloc()?;
                 self.emit(Opcode::LoadGlobal, &[global]);
@@ -492,6 +503,8 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
         if let Some(ic) = self.try_ic_for(0, atom) {
             let [a, b] = atom.to_le_bytes();
             self.emit(Opcode::GetGlobalById, &[dst, a, b, ic]);
+        } else if self.analysis.realm_bindings {
+            return self.realm_read(dst, name, false);
         } else {
             let mark = self.mark();
             let global = self.alloc()?;
@@ -911,15 +924,9 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             && let Some(&target_fn) = self.analysis.fn_arguments_target.get(&self.id)
         {
             self.load_synth(dst, SynthId::FnArguments(target_fn))?;
-        } else if self.analysis.realm_bindings && symbol.is_some_and(|s| {
-            let flags = self.analysis.scoping.symbol_flags(s);
-            flags.is_function() || flags.is_function_scoped_declaration()
-        }) {
-            // Script declaration instantiation binds these names on the global object.
-            // Keep the ordinary cached read (including its late lookup on each call).
-            self.get_global(dst, name)?;
         } else if self.analysis.realm_bindings {
-            self.realm_read(dst, name, false)?;
+            // Global reads check realm lexicals on miss and cache own global properties in the PIC.
+            self.get_global(dst, name)?;
         } else if name == "globalThis" && symbol.is_none() {
             self.emit(Opcode::LoadGlobal, &[dst]);
         } else if name == "undefined" && symbol.is_none() {
@@ -1347,7 +1354,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
         // @ref LLP 0019.003#6-source-loader — only the host knows the process entry.
         if let Some(hook) = self.analysis.source_loader {
             let create = self.alloc()?;
-            self.get_global(create, hook)?;
+            self.get_global_prop(create, hook)?;
             self.get_id(create, create, "importMeta")?;
             let url = self.alloc()?;
             self.string(url, &self.analysis.module_url);
@@ -1356,7 +1363,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             return Ok(());
         }
         let obj_ctor = self.alloc()?;
-        self.get_global(obj_ctor, "Object")?;
+        self.get_global_prop(obj_ctor, "Object")?;
         let create_fn = self.alloc()?;
         self.get_id(create_fn, obj_ctor, "create")?;
         let null_reg = self.alloc()?;

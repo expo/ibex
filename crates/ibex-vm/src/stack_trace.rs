@@ -6,6 +6,7 @@
 //! through the optional `.ibc` debug line table.
 
 use crate::object;
+use crate::shape::PROP_NON_ENUM;
 use crate::vm::Vm;
 use ibex_bc::ModuleView;
 use ibex_value::{HeapPtr32, Value};
@@ -57,6 +58,33 @@ pub(crate) fn capture_error(vm: &mut Vm, target: Value) -> Result<bool, Value> {
     Ok(true)
 }
 
+/// Where compact AOT code is, innermost first: the frame that entered it and the position of each
+/// function, counted in bytes of code from the first function of the module.
+/// @ref LLP 0024#245-stack-traces — `LN_MARK` in `lean.h` writes these between the root slots
+fn compact_frames(vm: &Vm) -> Vec<(usize, Vec<u32>)> {
+    let used = (vm.state.lean_sp as usize - vm.state.lean_base as usize) / size_of::<u32>();
+    let mut found = Vec::new();
+    let mut positions = Vec::new();
+    for slot in vm.roots.lean_roots[..used].iter().rev().filter(|&&slot| slot & 7 == 7 && slot >> 3 >= 32) {
+        let mark = (slot >> 3) - 32;
+        if mark & 1 == 0 {
+            positions.push(mark >> 1);
+        } else {
+            found.push(((mark >> 1) as usize, std::mem::take(&mut positions)));
+        }
+    }
+    found
+}
+
+/// The function and the offset in its code at a position of [`compact_frames`].
+fn compact_position(module: &crate::vm::LoadedModule, mut at: u32) -> Option<(u32, Option<u32>)> {
+    for (id, meta) in module.func_metas.iter().enumerate() {
+        if at < meta.code_len { return Some((id as u32, Some(at))); }
+        at -= meta.code_len;
+    }
+    None
+}
+
 /// Format a V8-compatible stack trace string from the currently active `Vm` frame stack.
 /// Never allocates on the GC heap or triggers GC.
 pub fn format_stack_trace(
@@ -90,32 +118,44 @@ pub fn format_stack_trace(
     let mut skipping = skip_until_closure.is_some();
     let mut emitted = 0usize;
     let mut cached_views: Vec<(usize, ModuleView<'_>)> = Vec::new();
+    let mut compact = compact_frames(vm).into_iter().peekable();
+    // Compact code does not keep the closure of a frame, so any closure of the function ends the skipping.
+    let skipped_fn = skip_until_closure.and_then(|v| v.as_ptr()).and_then(|p| {
+        let hdr = unsafe { *vm.heap.ptr_to_raw(p).cast::<ibex_heap::CellHeader>() };
+        (hdr.kind() == Some(ibex_heap::CellKind::Closure)).then_some(hdr.extra)
+    });
 
-    loop {
+    'frames: loop {
         let frame = unsafe { &*cur_fp };
         let caller_saved_ip = frame.saved_ip;
-
-        if skipping {
-            if Some(frame.closure) == skip_until_closure {
-                skipping = false;
-            }
+        let f_mod = frame.module_id() as usize;
+        let mod_id = if f_mod < vm.modules.len() {
+            f_mod
         } else {
-            let f_mod = frame.module_id() as usize;
-            let mod_id = if f_mod < vm.modules.len() {
-                f_mod
-            } else {
-                vm.active_module as usize
-            };
-            let Some(module) = vm.modules.get(mod_id) else {
-                break;
-            };
+            vm.active_module as usize
+        };
+        let Some(module) = vm.modules.get(mod_id) else {
+            break;
+        };
+        let depth = (cur_fp as usize - vm.state.frames_base as usize) / size_of::<crate::abi::CallFrame>();
+        let positions = compact.next_if(|&(entry, _)| entry == depth).map_or_else(Vec::new, |(_, positions)| positions);
+        let is_compact = !positions.is_empty();
+        // An array builtin roots its values in a copy of the frame that entered compact code.
+        let holder = compact.peek().is_some_and(|&(entry, _)| entry + 1 == depth) && unsafe { &*cur_fp.sub(1) }.closure == frame.closure;
+        let framed = (!is_compact && !holder).then(|| (frame.fn_id, resolve_frame_pc(module, frame.fn_id, frame_ip, is_innermost)));
+
+        for (fn_id, pc) in positions.iter().filter_map(|&at| compact_position(module, at)).chain(framed) {
+            if skipping {
+                skipping = if is_compact { Some(fn_id) != skipped_fn } else { Some(frame.closure) != skip_until_closure };
+                is_innermost = false;
+                continue;
+            }
             let view = if let Some(idx) = cached_views.iter().position(|(id, _)| *id == mod_id) {
                 &cached_views[idx].1
             } else {
                 cached_views.push((mod_id, module.view()));
                 &cached_views.last().unwrap().1
             };
-            let fn_id = frame.fn_id;
             let source_file = view.debug_func_source_text(fn_id);
             let raw_name = module
                 .func_metas
@@ -127,14 +167,9 @@ pub fn format_stack_trace(
                 "<ibex-module-graph>" | "<mod_run_dep>" | "<mod_import_lazy>" | "<mod_resolve_ns>"
             ) && !is_innermost
             {
-                if cur_fp == vm.state.frames_base {
-                    break;
-                }
-                cur_fp = unsafe { cur_fp.sub(1) };
-                frame_ip = caller_saved_ip;
-                is_innermost = false;
                 continue;
             }
+            is_innermost = false;
             let fn_name = match raw_name.as_ref() {
                 "<script>" => "<module>",
                 "<arrow>" | "" => {
@@ -147,7 +182,6 @@ pub fn format_stack_trace(
                 other => other,
             };
 
-            let pc = resolve_frame_pc(module, fn_id, frame_ip, is_innermost);
             let loc = pc.and_then(|p| view.lookup_line(fn_id, p));
 
             out.push_str("\n    at ");
@@ -164,7 +198,7 @@ pub fn format_stack_trace(
 
             emitted += 1;
             if emitted >= MAX_STACK_FRAMES {
-                break;
+                break 'frames;
             }
         }
 
@@ -237,15 +271,15 @@ pub fn make_error_with_proto(vm: &mut Vm, proto: HeapPtr32, name: &str, msg: &st
     let _ = object::put_own_prop_unchecked(vm, vm.root_at(saved).as_ptr().unwrap(), a_err, Value::TRUE);
     if let Ok(ns) = vm.alloc_str(name) {
         let cur_obj = vm.root_at(saved).as_ptr().unwrap();
-        let _ = object::put_own_prop_unchecked(vm, cur_obj, vm.wk.name, Value::from_string(ns));
+        let _ = object::put_own_prop_with_attrs(vm, cur_obj, vm.wk.name, Value::from_string(ns), PROP_NON_ENUM);
     }
     if let Ok(ms) = vm.alloc_str(msg) {
         let cur_obj = vm.root_at(saved).as_ptr().unwrap();
-        let _ = object::put_own_prop_unchecked(vm, cur_obj, vm.wk.message, Value::from_string(ms));
+        let _ = object::put_own_prop_with_attrs(vm, cur_obj, vm.wk.message, Value::from_string(ms), PROP_NON_ENUM);
     }
     if let Ok(ss) = vm.alloc_str(&stack_str) {
         let cur_obj = vm.root_at(saved).as_ptr().unwrap();
-        let _ = object::put_own_prop_unchecked(vm, cur_obj, vm.wk.stack, Value::from_string(ss));
+        let _ = object::put_own_prop_with_attrs(vm, cur_obj, vm.wk.stack, Value::from_string(ss), PROP_NON_ENUM);
     }
     let res = vm.root_at(saved);
     vm.pop_roots(saved);
@@ -277,7 +311,7 @@ pub fn builtin_error_capture_stack_trace(vm: &mut Vm, args: &[Value]) -> Result<
         .alloc_str(&stack_str)
         .map_err(|_| vm.make_range_error("Out of memory"))?;
     let cur_obj = vm.root_at(saved).as_ptr().unwrap();
-    let _ = object::put_own_prop_unchecked(vm, cur_obj, vm.wk.stack, Value::from_string(ss));
+    let _ = object::put_own_prop_with_attrs(vm, cur_obj, vm.wk.stack, Value::from_string(ss), PROP_NON_ENUM);
     vm.pop_roots(saved);
     Ok(Value::UNDEFINED)
 }

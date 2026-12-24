@@ -59,6 +59,7 @@ pub struct WellKnownAtoms {
     pub next: u32,
     pub done: u32,
     pub return_: u32,
+    pub date_ms: u32,
 }
 
 impl WellKnownAtoms {
@@ -86,6 +87,7 @@ impl WellKnownAtoms {
             next: atoms.intern("next"),
             done: atoms.intern("done"),
             return_: atoms.intern("return"),
+            date_ms: atoms.intern_internal("\0@date_ms"),
         }
     }
 }
@@ -160,6 +162,9 @@ pub struct VmRoots {
     pub jit_root_stack: Box<[Value]>,
     /// Live prefix of `jit_root_stack`, synced from `VmState::jit_root_sp` before GC (`LLP 0032.000` §2.4).
     pub jit_root_active_len: usize,
+    /// Root slots of compact AOT frames, and how many are live.
+    pub lean_roots: Box<[u32]>,
+    pub lean_active_len: usize,
     /// Optional GC-traced prototype/constant handle slots used by compiled code (`LLP 0029` §3.4).
     pub jit_handles: Vec<HeapPtr32>,
     /// @ref LLP 0036#22-native-cursors — `(collection, entries, entry index)` of each active native cursor
@@ -244,6 +249,7 @@ pub struct Vm {
     pub(crate) iter_result_shape: u32,
     pub(crate) match_props_shape: u32,
     pub(crate) descriptor_shapes: [u32; 2],
+    pub(crate) date_obj_shape: u32,
     pub(crate) fast_array_iter_epoch: u32,
     pub(crate) for_in_obj_proto_epoch: u32,
     pub(crate) for_in_obj_proto_clean: bool,
@@ -294,6 +300,7 @@ pub struct Vm {
     /// Per-VM opaque storage for descriptor-driven native SEAM C leaves (`LLP 0020.027 §3.2`).
     /// @ref LLP 0020.027#32-single-audited-dispatcher-cratesibex-seamsrcc_leafrs — per-VM leaf registry
     pub host_seam_registry: Option<Box<dyn core::any::Any>>,
+    pub host_ext: crate::host::VmHostExt,
     /// Opt-in runtime JIT compile callback (`0 B` when `jit` feature is disabled, `LLP 0029` §3.5).
     #[cfg(feature = "jit")]
     pub jit_compile_hook: Option<crate::jit_rt::JitCompileHook>,
@@ -460,6 +467,8 @@ impl Vm {
             regexp_split_valid_epoch: 0,
             record_box_floor: 0, record_box_end: 0,
             jit_root_sp: core::ptr::null_mut(), jit_root_end: core::ptr::null_mut(),
+            lean_sp: core::ptr::null_mut(), lean_base: core::ptr::null_mut(), lean_end: core::ptr::null_mut(),
+            lean_limit: 0, lean_owner: core::ptr::null(), lean_deep_chain: 0,
             jit_helpers: crate::jit_rt::initial_helper_table(),
             jit_stubs: core::ptr::null(),
             #[cfg(feature = "jit")]
@@ -581,6 +590,7 @@ impl Vm {
                 live_object_shapes_committed: false,
                 jit_root_stack: Box::default(),
                 jit_root_active_len: 0,
+                lean_roots: Box::default(), lean_active_len: 0,
                 jit_handles: Vec::new(),
                 active_coll_cursors: Vec::new(),
             },
@@ -644,6 +654,7 @@ impl Vm {
             iter_obj_shape: 0,
             iter_result_shape: 0,
             match_props_shape: 0,
+            date_obj_shape: 0,
             fast_array_iter_epoch: 0,
             for_in_obj_proto_epoch: u32::MAX,
             for_in_obj_proto_clean: false,
@@ -688,6 +699,7 @@ impl Vm {
             ephemeral_pic_dirty: false,
             subsystems,
             host_seam_registry: None,
+            host_ext: crate::host::VmHostExt::default(),
             #[cfg(feature = "jit")]
             jit_compile_hook: None,
             #[cfg(feature = "jit")]
@@ -921,6 +933,9 @@ impl Vm {
             0
         }
         .min(self.roots.jit_root_stack.len());
+        self.roots.lean_active_len = ((self.state.lean_sp as usize - self.state.lean_base as usize)
+            / core::mem::size_of::<SmallValue>())
+        .min(self.roots.lean_roots.len());
     }
 
     #[inline(always)]

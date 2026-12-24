@@ -9,7 +9,8 @@ use crate::bigint::{BigIntVal, alloc_bigint, read_bigint};
 use crate::builtins::BuiltinId;
 use crate::coerce::{PrimHint, to_number, to_primitive, to_string_val};
 use crate::collections::{collect_iterable, map_get, map_set};
-use crate::descriptor::{is_object_extensible, prevent_extensions};
+use crate::descriptor::is_object_extensible;
+use crate::object_es2024::prevent_extensions;
 use crate::es2024_ops::{to_object, unbox_primitive};
 use crate::object::{
     alloc_object_with_proto, get_prop_by_atom, get_prop_result, prototype_of,
@@ -663,8 +664,7 @@ fn builtin_reflect_prevent_extensions(vm: &mut Vm, target: Value) -> Result<Valu
             target.as_ptr().unwrap(),
         )?));
     }
-    prevent_extensions(vm, target.as_ptr().unwrap());
-    Ok(Value::TRUE)
+    Ok(Value::from_bool(prevent_extensions(vm, target.as_ptr().unwrap())))
 }
 
 fn builtin_reflect_set_proto(vm: &mut Vm, target: Value, proto: Value) -> Result<Value, Value> {

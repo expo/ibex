@@ -190,160 +190,74 @@ unsafe extern "C" fn ibex_slow_call_native_dispatch(
     unsafe { call_native(state, callee_raw, this_raw, args_ptr, argc, true) }
 }
 
-#[cfg(ibex_direct_dispatch)]
-impl Vm {
-    /// Bind a finished map of the active module, as `dispatch_bias` would on entry.
-    #[cfg(any(feature = "jit", feature = "ssa-abi"))]
-    pub(crate) fn bind_dispatch_window(&mut self) {
-        if let Some(window) = self.modules.get(self.active_module as usize).and_then(dispatch_window) {
-            self.state.dispatch_window = window;
-        }
-    }
-}
-
-/// The span of a module's code and the bias of its handler map, once it has one.
-#[cfg(ibex_direct_dispatch)]
-#[inline(always)]
-fn dispatch_window(m: &crate::modules_rt::LoadedModule) -> Option<[usize; 3]> {
-    let crate::dispatch_map::DispatchMap::Live(words) = &m.dispatch_map else {
-        return None;
-    };
-    if words[0] == 0 {
-        return None;
-    }
-    let start = m.bytes.get(m.header.code_off as usize..)?.as_ptr() as usize;
-    let table = words[1..].as_ptr() as usize;
-    let bias = table.wrapping_sub(start.wrapping_mul(size_of::<usize>()));
-    Some([start, m.header.code_len as usize, bias])
-}
-
-/// A caller suspended by a call into another module (lockstep with `dispatch_modules.c`).
-/// A module's tables are allocated once, when it loads. Only a realm reset or
-/// the collection of unused modules frees them, and neither can happen to a
-/// module with a live frame, so the caller's pointers survive the call.
-#[repr(C)]
-pub struct ModuleEntry {
-    window: [usize; 3],
-    funcs: *mut crate::abi::FuncExecMeta,
-    obj_tmpls: *mut crate::abi::ObjTmplEntry,
-    arr_tmpls: *mut crate::abi::ArrTmplEntry,
-    consts: *const f64,
-    mod_strings: *const ibex_value::HeapPtr32,
-    counts: [u32; 4],
-    module: u32,
-    pause: u32,
-}
-
-/// Switch to `module` for a nested call, or return null to use the general entry.
-///
-/// # Safety
-/// The interpreter owns `state`, and `caller` is writable.
+/// Fast direct entry from `dispatch_loop.inc.c` for `BuiltinId::InvokeExternalNative`.
+/// Skips `RootScope` when neither `this` (other than `globalThis`) nor any argument is a GC pointer.
 #[unsafe(no_mangle)]
-unsafe extern "C" fn ibex_enter_module(
+pub unsafe extern "C" fn ibex_slow_call_external_native(
     state: *mut VmState,
-    module: u32,
-    id: u32,
-    refused: u32,
-    caller: *mut ModuleEntry,
-) -> *const crate::abi::FuncExecMeta {
-    let vm = unsafe { &mut *((*state).vm_ptr as *mut Vm) };
-    // Fuel limits, profiling and stress tests need the complete entry protocol.
-    if vm.state.fuel_remaining_u64 != u64::MAX
-        || vm.profiler.is_some()
-        || vm.heap.gc_stress
-        || vm.memory_exhausted()
-        || vm.nested_rust_depth >= crate::vm::MAX_NATIVE_REENTRIES
-        || vm.nested_rust_depth >= Vm::SPREAD_STACK_GUARD.1 && vm.native_stack_low() == Some(true)
-    {
-        return core::ptr::null();
+    callee_raw: u64,
+    this_raw: u64,
+    args_ptr: *const u64,
+    argc: u32,
+) -> u64 {
+    let mut vm_guard = unsafe { vm_from_state(state) };
+    let vm: &mut Vm = &mut vm_guard;
+    if vm.profiler.is_some() {
+        drop(vm_guard);
+        return unsafe { call_native(state, callee_raw, this_raw, args_ptr, argc, true) };
     }
-    let index = module as usize;
-    let (Some(m), Some(strings)) = (vm.modules.get_mut(index), vm.roots.mod_strings.get(index)) else {
-        return core::ptr::null();
+    vm.slow_call_cnt += 1;
+    vm.slow_stats.record_native_call(BuiltinId::InvokeExternalNative as u32);
+    let bound_cap = unsafe {
+        (*(vm.heap.ptr_to_raw(Value(callee_raw).as_ptr().unwrap()) as *const NativeFnCell)).bound_cap
     };
-    let Some(f) = m.funcs.get(id as usize) else {
-        return core::ptr::null();
+    let root_depth_before = vm.roots.handles.len();
+    let res = if vm.check_deadline() || vm.check_interrupt_abort() {
+        vm.mark_budget_exceeded();
+        Err(Value::UNDEFINED)
+    } else if let Some(func) = crate::host::lookup_external_native(vm, (bound_cap >> 16) as usize) {
+        let op_id = (bound_cap & 0x7FFF) as u16;
+        let n = argc as usize;
+        let raw_args: &[Value] = if n == 0 || args_ptr.is_null() {
+            &[]
+        } else {
+            unsafe { core::slice::from_raw_parts(args_ptr as *const Value, n) }
+        };
+        let this_val = Value(this_raw);
+        let this_needs_root = this_val.as_ptr().is_some_and(|p| p != vm.roots.intrinsics.global_obj);
+        let any_arg_ptr = raw_args.iter().any(|v| v.as_ptr().is_some());
+        let out = if !this_needs_root && !any_arg_ptr {
+            func(vm, this_val, raw_args, op_id)
+        } else {
+            crate::host::call_external_native_rooted(vm, func, this_val, raw_args, op_id)
+        };
+        vm.finish_native_call(BuiltinId::InvokeExternalNative, root_depth_before, out)
+    } else {
+        Err(vm.make_type_error("unregistered external native function"))
     };
-    if f.code.is_null() || f.aot_fn.is_some() || u32::from(f.flags) & refused != 0 {
-        return core::ptr::null();
-    }
-    let f = f as *const _;
-    // Borrowed once, so the compiler need not reload the box before each store.
-    let s = &mut *vm.state;
-    let entry = ModuleEntry {
-        #[cfg(ibex_direct_dispatch)]
-        window: s.dispatch_window,
-        #[cfg(not(ibex_direct_dispatch))]
-        window: [0; 3],
-        funcs: s.funcs,
-        obj_tmpls: s.obj_tmpls,
-        arr_tmpls: s.arr_tmpls,
-        consts: s.consts,
-        mod_strings: s.mod_strings,
-        counts: [s.num_funcs, s.num_obj_tmpls, s.num_arr_tmpls, s.num_mod_strings],
-        module: vm.active_module,
-        pause: vm.allow_pause_active as u32,
-    };
-    unsafe { caller.write(entry) };
-    vm.nested_rust_depth += 1;
-    vm.allow_pause_active = false;
-    #[cfg(not(any(feature = "jit", feature = "ssa-abi")))]
-    {
-        // Lockstep with `Vm::activate_module`.
-        vm.active_module = module;
-        s.invalidate_relative_getter();
-        s.cur_module_id = module;
-        (s.funcs, s.num_funcs) = (m.funcs.as_mut_ptr(), m.funcs.len() as u32);
-        (s.obj_tmpls, s.num_obj_tmpls) = (m.obj_tmpls.as_mut_ptr(), m.obj_tmpls.len() as u32);
-        (s.arr_tmpls, s.num_arr_tmpls) = (m.arr_tmpls.as_mut_ptr(), m.arr_tmpls.len() as u32);
-        (s.mod_strings, s.num_mod_strings) = (strings.as_ptr(), strings.len() as u32);
-        s.consts = m.consts.as_ptr();
-        #[cfg(ibex_direct_dispatch)]
-        {
-            s.dispatch_window = dispatch_window(m).unwrap_or([0; 3]);
-        }
-    }
-    // These builds bind more tables, some of which change while code runs.
-    #[cfg(any(feature = "jit", feature = "ssa-abi"))]
-    {
-        let _ = strings;
-        vm.activate_module(module);
-        #[cfg(ibex_direct_dispatch)]
-        vm.bind_dispatch_window();
-    }
-    f
+    crate::slow::settle_slow_call(vm, res)
 }
 
-/// Undo [`ibex_enter_module`] once the callee's frame has finished with `status`.
-///
-/// # Safety
-/// The interpreter owns `state`, and `caller` came from the matching entry.
+/// Fast direct entry from `dispatch_call.inc.c` for `BuiltinId::SloppySet`.
 #[unsafe(no_mangle)]
-unsafe extern "C" fn ibex_leave_module(state: *mut VmState, caller: *const ModuleEntry, status: i32) {
-    let vm = unsafe { &mut *((*state).vm_ptr as *mut Vm) };
-    let caller = unsafe { &*caller };
-    if status != DISPATCH_OK {
-        vm.sync_heap_from_state();
-        vm.record_failed_entry(status);
+pub unsafe extern "C" fn ibex_slow_sloppy_set(
+    state: *mut VmState,
+    obj_raw: u64,
+    key_raw: u64,
+    val_raw: u64,
+) -> i32 {
+    let mut vm_guard = unsafe { vm_from_state(state) };
+    let vm: &mut Vm = &mut vm_guard;
+    let res = crate::classic::sloppy_set_fast(vm, Value(obj_raw), Value(key_raw), Value(val_raw));
+    if vm.heap.remembered_overflow {
+        vm.state.nursery_end = vm.state.nursery_ptr;
     }
-    vm.nested_rust_depth -= 1;
-    vm.allow_pause_active = caller.pause != 0;
-    #[cfg(any(feature = "jit", feature = "ssa-abi"))]
-    vm.activate_module(caller.module);
-    #[cfg(not(any(feature = "jit", feature = "ssa-abi")))]
-    {
-        vm.active_module = caller.module;
-        let s = &mut *vm.state;
-        s.invalidate_relative_getter();
-        s.cur_module_id = caller.module;
-        (s.funcs, s.obj_tmpls, s.arr_tmpls) = (caller.funcs, caller.obj_tmpls, caller.arr_tmpls);
-        (s.consts, s.mod_strings) = (caller.consts, caller.mod_strings);
-        [s.num_funcs, s.num_obj_tmpls, s.num_arr_tmpls, s.num_mod_strings] = caller.counts;
-    }
-    // The caller's frame is live, so its module and handler map are too.
-    #[cfg(ibex_direct_dispatch)]
-    {
-        vm.state.dispatch_window = caller.window;
+    match res {
+        Ok(()) => i32::from(vm.end_turn_if_spent()),
+        Err(exc) => {
+            vm.record_throw(exc);
+            1
+        }
     }
 }
 
@@ -709,7 +623,13 @@ pub unsafe extern "C" fn ibex_slow_begin_proxy_get(
         proxy = scope.get(saved);
         atom
     };
-    let resolved = crate::proxy::begin_proxy_get(vm, proxy.as_ptr().unwrap(), atom, proxy);
+    let proxy_ptr = proxy.as_ptr().unwrap();
+    if let Some(hooks) = crate::proxy::host_proxy_hooks(vm, proxy_ptr) {
+        let result = crate::proxy::call_host_get(vm, hooks, proxy_ptr, atom, proxy);
+        unsafe { *out = crate::slow::settle_slow_call(vm, result) };
+        return 0;
+    }
+    let resolved = crate::proxy::begin_proxy_get(vm, proxy_ptr, atom, proxy);
     if name >= 0 {
         crate::object_fast::sync_proxy_mod_str_cached(vm, name as u32, atom);
     }

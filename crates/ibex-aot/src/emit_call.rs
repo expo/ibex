@@ -716,8 +716,19 @@ fn emit_compact_call_site(
         emit_ta_invalidate(out, &ctx.ta_plan, inst_idx);
         let _ = writeln!(out, " }}\n              }}\n          }}\n      }}");
     }
+    // @ref LLP 0037.000#189 — only a same-module guest closure can have
+    // a register entry. On a miss the native probe cannot collect or reenter.
+    let guest_first = register_entry && hint_leaf.is_none() && native.is_some()
+        && ctx.feedback.is_none() && std::env::var("IBEX_AOT_IBEX4_ROUTE").as_deref() == Ok("guest");
     if let Some(code) = native {
+        if guest_first {
+            let _ = writeln!(out, "      IbexAotRegFn _rf = aot_reg_entry(vm, cage, {prefix}_reg_fns, _cv); /* resolved closure */");
+            out.push_str("      if (__builtin_expect(_rf == NULL, 0)) {\n");
+        }
         out.push_str(&code);
+        if guest_first {
+            out.push_str("      }\n");
+        }
     }
     if pre_spill {
         let _ = write!(out, "      if (__builtin_expect(!_fl_hit, {})) ", u8::from(hint_leaf.is_none()));
@@ -736,7 +747,11 @@ fn emit_compact_call_site(
         return;
     }
     // Natives, proxies, other modules and interpreted callees share one entry with the same signature.
-    let _ = write!(out, "{{ IbexAotRegFn _rf = aot_reg_entry(vm, cage, {prefix}_reg_fns, _cv); if (__builtin_expect(_rf == NULL, 0)) {{ _rf = ibex_aot_reg_slow; ");
+    out.push_str("{ ");
+    if !guest_first {
+        let _ = write!(out, "IbexAotRegFn _rf = aot_reg_entry(vm, cage, {prefix}_reg_fns, _cv); ");
+    }
+    out.push_str("if (__builtin_expect(_rf == NULL, 0)) { _rf = ibex_aot_reg_slow; ");
     // Such a call can pause and retry the instruction, which needs its last-use operands.
     for r in ctx.fa.live_in[inst_idx].difference(live_after).intersect(ctx.local_regs).iter() {
         let _ = write!(out, "fp->regs[{r}] = r{r}; ");

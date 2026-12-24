@@ -18,12 +18,15 @@ pub(super) fn check_entry(dir: &Path, mode: &str) {
         &code[start..=start + code[start..].find(';').unwrap()]
     } else if mode == "scan" {
         "if (_n) {"
-    } else if mode == "check-demand" {
+    } else if mode == "check-static-length" {
+        let pos = code.find("if(ib4_bound_length(").expect("bound getter");
+        &code[pos..=pos + code[pos..].find('{').unwrap()]
+    } else if matches!(mode, "check-demand" | "check-static-demand" | "check-static-sites") {
         "cv=PTAG_OBJECT|layout->methods[0].closure;"
     } else if matches!(mode, "check-index" | "check-producer") {
         let pos = code.find("pos=layout->numbers[").expect("unboxed index");
         &code[pos..=pos + code[pos..].find(';').unwrap()]
-    } else if mode == "check-cursor" {
+    } else if matches!(mode, "check-cursor" | "check-static-cursor") {
         "memcpy(s->pos,&packed,4);"
     } else if mode == "check-collections" {
         let start = code
@@ -65,6 +68,8 @@ pub(super) fn check_entry(dir: &Path, mode: &str) {
         "COUNT(turns);"
     } else if mode == "shared" {
         "budget-=spent-1u;"
+    } else if mode == "check-rejections" {
+        "rows += dropped;"
     } else if mode == "check-shared" {
         "window,ics,&budget);\n    if (done) {"
     } else if mode == "check-extent" {

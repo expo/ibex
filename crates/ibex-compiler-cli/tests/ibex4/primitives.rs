@@ -186,6 +186,13 @@ pub(super) fn selection(dir: &Path) -> &'static str {
 }
 
 pub(super) fn configure<'a>(cmd: &mut Command, mode: &'a str) -> &'a str {
+    let mode = if mode == "check-rejections" {
+        cmd.env("IBEX_AOT_IBEX4_REJECTIONS", "check");
+        "check-shared"
+    } else {
+        cmd.env_remove("IBEX_AOT_IBEX4_REJECTIONS");
+        mode
+    };
     if mode == "origins" {
         cmd.env("IBEX_AOT_IBEX4_REACH", "calls");
     } else if mode == "steps" {
@@ -243,7 +250,25 @@ pub(super) fn configure<'a>(cmd: &mut Command, mode: &'a str) -> &'a str {
     }
     cmd.env_remove("IBEX_AOT_IBEX4_LENGTHS");
     cmd.env_remove("IBEX_AOT_IBEX4_METHOD_GUARDS");
-    if matches!(mode, "check-demand" | "check-demand-fixed") {
+    cmd.env_remove("IBEX_AOT_IBEX4_CURSOR");
+    if mode == "check-static-sites" {
+        cmd.env("IBEX_AOT_IBEX4_REACH", "loops")
+            .env("IBEX_AOT_IBEX4_BINDINGS", "siblings")
+            .env("IBEX_AOT_IBEX4_METHOD_GUARDS", "demand");
+        "check-index"
+    } else if matches!(mode, "check-static-demand" | "check-static-length") {
+        cmd.env("IBEX_AOT_IBEX4_REACH", "loops");
+        if mode == "check-static-length" {
+            cmd.env("IBEX_AOT_IBEX4_LENGTHS", "static");
+        } else {
+            cmd.env("IBEX_AOT_IBEX4_METHOD_GUARDS", "demand");
+        }
+        "check-index"
+    } else if mode == "check-static-cursor" {
+        cmd.env("IBEX_AOT_IBEX4_REACH", "loops")
+            .env("IBEX_AOT_IBEX4_CURSOR", "static");
+        "check-change"
+    } else if matches!(mode, "check-demand" | "check-demand-fixed") {
         cmd.env("IBEX_AOT_IBEX4_METHOD_GUARDS", "demand");
         if mode == "check-demand-fixed" {
             "check-fixed"

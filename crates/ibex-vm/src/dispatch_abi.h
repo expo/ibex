@@ -19,7 +19,7 @@
 #define DISPATCH_VERIFY_ERR 4
 
 /* AOT ABI constants (exact lockstep with crates/ibex-vm/src/abi.rs) */
-#define IBEX_AOT_ABI_VERSION 14u
+#define IBEX_AOT_ABI_VERSION 15u
 #define FUNC_FLAG_CLASS_CTOR 1u
 #define FUNC_FLAG_NEEDS_ARGC 2u
 #define FUNC_FLAG_DERIVED_CTOR (1u << 7)
@@ -259,7 +259,6 @@ struct VmState {
     uint32_t jit_depth;
     uint32_t map_key_slot;
     struct JitLoop { IbexAotFn entry; uint32_t header; uint16_t misses, alternate; } *jit_loops;
-
 #endif
     uint64_t concat_keys[2];
     uint32_t concat_results[2];
@@ -297,6 +296,7 @@ struct VmState {
 #if defined(IBEX_JIT) || defined(__aarch64__)
     struct { uint64_t numbers[2]; uint32_t strings[2]; } decimals;
 #endif
+    uint32_t *lean_sp, *lean_base, *lean_end; uintptr_t lean_limit; const void *lean_owner; uint32_t lean_deep_chain;
 #ifdef IBEX_HOST_ASYNC_CONTEXT
     uint32_t async_context_atom;
 #endif

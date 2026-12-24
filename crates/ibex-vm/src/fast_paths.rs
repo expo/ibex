@@ -104,6 +104,9 @@ pub(crate) fn record_dict_get_by_id(
         return;
     }
     let ptr = ov.as_ptr().unwrap();
+    if ptr == vm.roots.intrinsics.global_obj && crate::classic::has_lexical(vm, atom) {
+        return;
+    }
     let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
     if hdr.kind() != Some(CellKind::Object) || !vm.shapes.is_dict(hdr.extra) {
         return;

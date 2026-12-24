@@ -10,7 +10,8 @@
 use crate::array::{array_get, array_len};
 use crate::builtins::BuiltinId;
 use crate::collections::same_value;
-use crate::descriptor::{is_object_extensible, prevent_extensions};
+use crate::descriptor::is_object_extensible;
+use crate::object_es2024::prevent_extensions;
 use crate::object::{
     alloc_array, alloc_native_fn, alloc_object_with_proto, array_push, delete_prop_by_atom,
     get_prop_by_atom, get_prop_result, has_prop_by_atom, prototype_of, put_own_prop_unchecked,
@@ -122,6 +123,23 @@ pub fn alloc_proxy(vm: &mut Vm, target: Value, handler: Value) -> Result<HeapPtr
     Ok(ptr)
 }
 
+/// Mark a `ProxyCell` with `FLAG_PROXY_HOST` so `[[Get]]` and `[[Set]]` dispatch directly to
+/// `Vm::host_ext.native_proxy_hooks`.
+pub fn mark_proxy_host(vm: &mut Vm, proxy_ptr: HeapPtr32) {
+    unsafe {
+        let cell = vm.heap.ptr_to_raw(proxy_ptr) as *mut ProxyCell;
+        let hdr = (*cell).header;
+        if hdr.kind() == Some(CellKind::Proxy) {
+            (*cell).header = CellHeader::new(
+                CellKind::Proxy,
+                hdr.flags() | ibex_heap::FLAG_PROXY_HOST,
+                hdr.aux(),
+                hdr.extra,
+            );
+        }
+    }
+}
+
 pub(super) fn proxy_parts(vm: &mut Vm, proxy_ptr: HeapPtr32) -> Result<(HeapPtr32, HeapPtr32), Value> {
     let (revoked, target, handler) = unsafe {
         let c = &*(vm.heap.ptr_to_raw(proxy_ptr) as *const ProxyCell);
@@ -225,6 +243,63 @@ fn invariant_descriptor(
     Ok((target_get_own_desc(vm, target, key)?, DescriptorSource::Stored))
 }
 
+/// Return the installed native proxy hooks when `ptr` is an unrevoked `FLAG_PROXY_HOST` proxy.
+#[inline(always)]
+pub(crate) fn host_proxy_hooks(
+    vm: &Vm,
+    ptr: HeapPtr32,
+) -> Option<crate::host::NativeProxyHooks> {
+    let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
+    if hdr.kind() == Some(CellKind::Proxy)
+        && (hdr.meta & ibex_heap::FLAG_PROXY_HOST) != 0
+        && hdr.extra == 0
+    {
+        vm.host_ext.native_proxy_hooks
+    } else {
+        None
+    }
+}
+
+/// Invoke a host proxy `get` hook with the same pre/post deadline, abort, OOM, and root-balance
+/// boundary checks as [`Vm::dispatch_native`].
+#[inline]
+pub(crate) fn call_host_get(
+    vm: &mut Vm,
+    hooks: crate::host::NativeProxyHooks,
+    ptr: HeapPtr32,
+    atom: u32,
+    receiver: Value,
+) -> Result<Value, Value> {
+    let depth = vm.roots.handles.len();
+    if vm.check_deadline() || vm.check_interrupt_abort() {
+        vm.mark_budget_exceeded();
+        return Err(Value::UNDEFINED);
+    }
+    let out = (hooks.get)(vm, ptr, atom, receiver);
+    vm.finish_native_call(crate::builtins::BuiltinId::InvokeExternalNative, depth, out)
+}
+
+/// Invoke a host proxy `set` hook with the same pre/post deadline, abort, OOM, and root-balance
+/// boundary checks as [`Vm::dispatch_native`].
+#[inline]
+pub(crate) fn call_host_set(
+    vm: &mut Vm,
+    hooks: crate::host::NativeProxyHooks,
+    ptr: HeapPtr32,
+    atom: u32,
+    val: Value,
+    receiver: Value,
+) -> Result<bool, Value> {
+    let depth = vm.roots.handles.len();
+    if vm.check_deadline() || vm.check_interrupt_abort() {
+        vm.mark_budget_exceeded();
+        return Err(Value::UNDEFINED);
+    }
+    let out = (hooks.set)(vm, ptr, atom, val, receiver).map(Value::from_bool);
+    vm.finish_native_call(crate::builtins::BuiltinId::InvokeExternalNative, depth, out)
+        .map(|v| v == Value::TRUE)
+}
+
 /// ES2024 §10.5.8 `[[Get]](P, Receiver)`
 pub fn proxy_get(
     vm: &mut Vm,
@@ -232,6 +307,9 @@ pub fn proxy_get(
     atom: u32,
     receiver: Value,
 ) -> Result<Value, Value> {
+    if let Some(hooks) = host_proxy_hooks(vm, proxy_ptr) {
+        return call_host_get(vm, hooks, proxy_ptr, atom, receiver);
+    }
     match begin_proxy_get(vm, proxy_ptr, atom, receiver)? {
         ProxyGet::Done(v) => Ok(v),
         ProxyGet::Trap(call) => call_proxy_get(vm, atom, call),
@@ -340,6 +418,9 @@ pub fn proxy_set(
     val: Value,
     receiver: Value,
 ) -> Result<bool, Value> {
+    if let Some(hooks) = host_proxy_hooks(vm, proxy_ptr) {
+        return call_host_set(vm, hooks, proxy_ptr, atom, val, receiver);
+    }
     let (target, handler) = proxy_parts(vm, proxy_ptr)?;
     let mut scope = vm.root_scope();
     let h_t = scope.root(Value::from_object(target));
@@ -788,8 +869,7 @@ pub fn proxy_prevent_extensions(vm: &mut Vm, proxy_ptr: HeapPtr32) -> Result<boo
         if is_proxy(scope.vm_ref(), tv) {
             return proxy_prevent_extensions(scope.vm(), tv.as_ptr().unwrap());
         }
-        prevent_extensions(scope.vm(), tv.as_ptr().unwrap());
-        return Ok(true);
+        return Ok(prevent_extensions(scope.vm(), tv.as_ptr().unwrap()));
     };
     let h_trap = scope.root(trap);
     let tr = scope.get(h_trap);
@@ -998,3 +1078,7 @@ pub use proxy_reflect::{
     proxy_get_own_prop_desc, proxy_keys_values_entries_within, proxy_own_keys,
     proxy_own_keys_within,
 };
+
+#[cfg(test)]
+#[path = "proxy_host_tests.rs"]
+mod host_proxy_and_external_native_tests;

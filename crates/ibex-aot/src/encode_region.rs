@@ -1,4 +1,4 @@
-//! Compile a profiled, length-prefixed string writer as a single guarded transaction.
+//! Compile a length-prefixed string writer as a single guarded transaction.
 //! @ref LLP 0037.000#78 — prove the taken path of each callee before writing any bytes.
 
 use crate::PreparedModule;
@@ -7,10 +7,25 @@ use crate::analyze::{
     FuncAnalysis, Start,
 };
 use crate::pgo_feedback::PgoFeedback;
+use crate::program::Predictions;
 use ibex_bc::ModuleView;
 use std::fmt::Write;
 
 pub(crate) mod cursor;
+
+// @ref LLP 0037.000#244 — choose a candidate at a verified bytecode
+// site. The generated code must still resolve and check the live call.
+fn predictions<'a>(
+    m: &'a PreparedModule<'_>,
+    profile: Option<&'a PgoFeedback>,
+) -> Option<Predictions<'a>> {
+    if let Some(p) = profile {
+        return Some(Predictions::Observed(p));
+    }
+    let paths = m.paths.as_ref()?;
+    (paths.static_loops && std::env::var("IBEX_AOT_IBEX4_CURSOR").as_deref() == Ok("static"))
+        .then_some(Predictions::Static(&paths.graph))
+}
 
 // Values 0..arity name the original arguments. Each definition gets a fresh
 // number, so matching two uses also proves no register clobber between them.
@@ -171,11 +186,11 @@ impl<'a> Path<'a> {
     fn child<'m>(
         &self,
         module: &'m PreparedModule<'_>,
-        fb: &PgoFeedback,
+        targets: Predictions<'_>,
         arity: u16,
     ) -> Option<Path<'m>> {
         let call = &self.f.insts[self.next - 1];
-        let id = fb.mono_callee(self.f.fn_id, call.pc, call.len)?;
+        let id = targets.single(self.f, call)?;
         module.compiled_fns.contains(&id).then_some(())?;
         Path::new(module.analyses.get(id as usize)?.as_ref()?, arity)
     }
@@ -306,7 +321,7 @@ struct Word {
 
 fn word<'a>(
     m: &'a PreparedModule<'_>,
-    fb: &PgoFeedback,
+    targets: Predictions<'_>,
     mut writer: Path<'_>,
     limit: Option<Path<'a>>,
 ) -> Option<Word> {
@@ -327,7 +342,7 @@ fn word<'a>(
     let mut limit = if let Some(p) = limit {
         p
     } else {
-        writer.child(m, fb, 1)?
+        writer.child(m, targets, 1)?
     };
     writer.set(dst);
     let (view, view_atom, view_ic) = writer.read(receiver)?;
@@ -407,13 +422,16 @@ pub(crate) fn emit(
     prefix: &str,
     feedback: Option<&PgoFeedback>,
 ) {
-    let (Some(module), Some(fb)) = (module, feedback) else {
+    let Some(module) = module else {
         return;
     };
     if !matches!(fa.insts.first().map(|i| i.op), Some(LoadThis(_))) {
         return;
     }
-    let Some(code) = plan(module, fa, prefix, fb, None) else {
+    let Some(targets) = predictions(module, feedback) else {
+        return;
+    };
+    let Some(code) = plan(module, fa, prefix, targets, None) else {
         return;
     };
     helpers.push_str(&code);
@@ -426,7 +444,7 @@ fn plan(
     m: &PreparedModule<'_>,
     fa: &FuncAnalysis,
     prefix: &str,
-    fb: &PgoFeedback,
+    targets: Predictions<'_>,
     stream: Option<&str>,
 ) -> Option<String> {
     let mut root = Path::new(fa, 1)?;
@@ -438,13 +456,13 @@ fn plan(
     (root.get(a0) == 0).then_some(())?;
     let count_slot = up.iter().position(|&v| v == root.get(callee))?;
     let n = root.set(dst);
-    let counter = root.child(m, fb, 1)?;
+    let counter = root.child(m, targets, 1)?;
     let (ensure, ensure_atom, ensure_ic) = root.read(self_)?;
     let (extra, pad) = root.constant()?;
     (1..=255).contains(&pad).then_some(())?;
     let requested = root.sum(extra, n)?;
     root.method(self_, ensure, requested)?;
-    let limit = root.child(m, fb, 1)?;
+    let limit = root.child(m, targets, 1)?;
     let CallProp1 {
         dst,
         obj,
@@ -457,12 +475,12 @@ fn plan(
     };
     ((root.get(obj), root.get(a0)) == (self_, n)).then_some(())?;
     root.set(dst);
-    let mut header = root.child(m, fb, 1)?;
+    let mut header = root.child(m, targets, 1)?;
     let (bytes, _, bytes_ic) = root.read(self_)?;
     let (index, pos_atom, index_ic) = root.read(self_)?;
     let dispatch = root.call3([0, bytes, index])?;
     let route_slot = up.iter().position(|&v| v == dispatch)?;
-    let mut router = root.child(m, fb, 3)?;
+    let mut router = root.child(m, targets, 3)?;
     let (current, atom, pos_ic) = root.read(self_)?;
     (atom == pos_atom).then_some(())?;
     let end = root.sum(current, n)?;
@@ -483,7 +501,7 @@ fn plan(
     (bias <= 256 - bound).then_some(())?;
     let byte = header.sum(base, 0)?;
     header.method(receiver, write_fn, byte)?;
-    let writer = header.child(m, fb, 1)?;
+    let writer = header.child(m, targets, 1)?;
     header.done()?;
 
     let write = writer.f.fn_id;
@@ -504,7 +522,7 @@ fn plan(
         limit: child,
         regs: word_regs,
         ..
-    } = word(m, fb, writer, Some(limit))?
+    } = word(m, targets, writer, Some(limit))?
     else {
         return None;
     };
@@ -531,7 +549,7 @@ fn plan(
     router.forward(target)?;
     let short = router.call3([0, 1, 2])?;
     let short_slot = env.iter().position(|&v| v == short)?;
-    let copier = router.child(m, fb, 3)?;
+    let copier = router.child(m, targets, 3)?;
     router.done()?;
 
     let regs = |p: &Path<'_>| usize::from(p.f.meta.num_regs);

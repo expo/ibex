@@ -104,7 +104,7 @@ impl<'a> Lower<'_, '_, 'a> {
                 let base = self.alloc_n(3)?;
                 let [lo, hi] = (self.fn_base + executor).to_le_bytes();
                 self.emit(Opcode::NewClosure1, &[base + 2, lo, hi, input]);
-                self.get_global(base, "Promise")?;
+                self.get_global_prop(base, "Promise")?;
                 self.emit(Opcode::LoadUndef, &[base + 1]);
                 let result = self.alloc()?;
                 self.emit(Opcode::Construct, &[result, base, 1]);
@@ -118,7 +118,7 @@ impl<'a> Lower<'_, '_, 'a> {
         let ctor = self.alloc()?;
         let reject = self.alloc()?;
         let result = self.alloc()?;
-        self.get_global(ctor, "Promise")?;
+        self.get_global_prop(ctor, "Promise")?;
         self.get_id(reject, ctor, "reject")?;
         self.emit(Opcode::CallThis1, &[result, reject, ctor, exc]);
         self.emit(Opcode::Ret, &[result]);

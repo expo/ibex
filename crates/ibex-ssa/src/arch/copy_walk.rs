@@ -241,6 +241,9 @@ impl Sample<'_> {
         Some(unsafe { &*raw.cast::<ObjectCell>() })
     }
     pub(super) fn read(&self, p: HeapPtr32, atom: u16) -> Option<(Field, Value)> {
+        if p == self.vm.state.global_obj && self.vm.has_classic_lexical(self.key(atom)?) {
+            return None;
+        }
         let obj = self.object(p)?;
         let shape = obj.header.extra;
         let slot = self.field(shape, atom)?;

@@ -1276,7 +1276,7 @@ impl<'a> Lower<'_, '_, 'a> {
                             self.emit(Opcode::LoadZero, &[zero]);
                             self.emit(Opcode::PutByVal, &[tmp_obj, raw_k, zero]);
                             let reflect = self.alloc()?;
-                            self.get_global(reflect, "Reflect")?;
+                            self.get_global_prop(reflect, "Reflect")?;
                             let own_keys = self.alloc()?;
                             self.get_id(own_keys, reflect, "ownKeys")?;
                             let keys = self.alloc()?;

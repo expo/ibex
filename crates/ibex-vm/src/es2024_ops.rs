@@ -214,24 +214,18 @@ pub(crate) fn inherited_put(
                 return Ok(false);
             }
             cur = unsafe { (*(vm.heap.ptr_to_raw(cur) as *const ibex_heap::ObjectCell)).proto };
-        } else if matches!(hdr.kind(), Some(CellKind::Closure | CellKind::NativeFn | CellKind::Array)) {
-            let (props, next) = unsafe {
-                let raw = vm.heap.ptr_to_raw(cur);
-                match hdr.kind() {
-                    Some(CellKind::Closure) => {
-                        let c = &*(raw as *const ibex_heap::ClosureCell);
-                        (c.props, c.proto)
-                    }
-                    Some(CellKind::NativeFn) => {
-                        let c = &*(raw as *const ibex_heap::NativeFnCell);
-                        (c.props, c.proto)
-                    }
-                    _ => {
-                        let c = &*(raw as *const ibex_heap::ArrayCell);
-                        (c.props, c.proto)
-                    }
-                }
-            };
+        } else if hdr.kind() == Some(CellKind::Proxy) {
+            if !crate::proxy::proxy_set(vm, cur, atom, val, receiver)? && strict {
+                return Err(vm.make_type_error("'set' on proxy: trap returned falsish"));
+            }
+            return Ok(true);
+        } else {
+            if hdr.kind() == Some(CellKind::TypedArray)
+                && let Some(n) = crate::subsystems::canonical_numeric_index_string(vm.roots.atoms.get_str(atom))
+            {
+                return Ok(vm.ta_valid_index(cur, n).is_none());
+            }
+            let props = crate::object_es2024::aux_props_of(vm, cur);
             if !props.is_null() {
                 let ps = unsafe { (*(vm.heap.ptr_to_raw(props) as *const ibex_heap::ObjectCell)).header.extra };
                 if let Some(desc) = vm.shapes.lookup(ps, atom) {
@@ -249,19 +243,7 @@ pub(crate) fn inherited_put(
                     return Ok(false);
                 }
             }
-            cur = next;
-        } else if hdr.kind() == Some(CellKind::TypedArray) {
-            if let Some(n) = crate::subsystems::canonical_numeric_index_string(vm.roots.atoms.get_str(atom)) {
-                return Ok(vm.ta_valid_index(cur, n).is_none());
-            }
-            cur = unsafe { (*(vm.heap.ptr_to_raw(cur) as *const ibex_heap::TypedArrayCell)).proto };
-        } else if hdr.kind() == Some(CellKind::Proxy) {
-            if !crate::proxy::proxy_set(vm, cur, atom, val, receiver)? && strict {
-                return Err(vm.make_type_error("'set' on proxy: trap returned falsish"));
-            }
-            return Ok(true);
-        } else {
-            break;
+            cur = crate::object::prototype_of(vm, Value::from_object(cur));
         }
     }
     Ok(false)
@@ -914,7 +896,18 @@ pub fn builtin_reflect_construct(vm: &mut Vm, args: &[Value]) -> Result<Value, V
         vm.push_root(elem);
     }
 
+    construct_rooted(vm, saved, r_nt, arg_base, len)
+}
 
+/// Core constructor dispatch operating on pre-rooted `target` (`saved`), `newTarget` (`r_nt`),
+/// and `args` (`arg_base..arg_base + len`). Pops roots back to `saved` on all exit paths.
+pub(crate) fn construct_rooted(
+    vm: &mut Vm,
+    saved: usize,
+    r_nt: usize,
+    arg_base: usize,
+    len: usize,
+) -> Result<Value, Value> {
     // @ref LLP 0005.001#tier-1--rootscope-scope-branded-handlescope-and-from-space-poisoning — prototype getters
     // and receiver allocation can move every argument. Copy them only at dispatch.
     let live_args = |vm: &Vm| -> Vec<Value> {
@@ -1009,7 +1002,19 @@ pub fn builtin_reflect_construct(vm: &mut Vm, args: &[Value]) -> Result<Value, V
                     (nf.header.aux(), nf.name_str)
                 };
                 entries = crate::collections::collections_builtins::entries_kind(bid);
-                let call_args = if entries.is_some() { Vec::new() } else { live_args(vm) };
+                let mut stack_buf = [Value::UNDEFINED; 8];
+                let heap_buf: Vec<Value>;
+                let call_args: &[Value] = if entries.is_some() || len == 0 {
+                    &[]
+                } else if len <= 8 {
+                    for (i, slot) in stack_buf.iter_mut().enumerate().take(len) {
+                        *slot = vm.root_at(arg_base + i);
+                    }
+                    &stack_buf[..len]
+                } else {
+                    heap_buf = live_args(vm);
+                    &heap_buf
+                };
                 let r = if (bid == BuiltinId::ObjectCtor || bid == BuiltinId::IteratorCtor)
                     && vm.root_at(r_nt) != vm.root_at(saved)
                 {
@@ -1022,7 +1027,7 @@ pub fn builtin_reflect_construct(vm: &mut Vm, args: &[Value]) -> Result<Value, V
                         .map(Value::from_object)
                         .map_err(|_| vm.make_range_error("Out of memory"))
                 } else if bid == BuiltinId::DateCtor {
-                    vm.construct_date_hook(&call_args)
+                    vm.construct_date_hook(call_args)
                 } else if bid == BuiltinId::RegExpCtor {
                     let p = call_args.first().copied().unwrap_or(Value::UNDEFINED);
                     let f = call_args.get(1).copied().unwrap_or(Value::UNDEFINED);
@@ -1030,7 +1035,7 @@ pub fn builtin_reflect_construct(vm: &mut Vm, args: &[Value]) -> Result<Value, V
                 } else if bid == BuiltinId::InvokeExternalNative {
                     let saved_ct = vm.construct_targets.len();
                     vm.construct_targets.push((0, r_nt));
-                    let r = vm.dispatch_native(bid, aux, name_str, Value::UNDEFINED, &call_args, bound_cap);
+                    let r = vm.dispatch_native(bid, aux, name_str, Value::UNDEFINED, call_args, bound_cap);
                     if vm.construct_targets.len() == saved_ct {
                         deferred_proto_apply = false;
                     } else {
@@ -1038,7 +1043,7 @@ pub fn builtin_reflect_construct(vm: &mut Vm, args: &[Value]) -> Result<Value, V
                     }
                     r
                 } else {
-                    vm.dispatch_native(bid, aux, name_str, Value::UNDEFINED, &call_args, bound_cap)
+                    vm.dispatch_native(bid, aux, name_str, Value::UNDEFINED, call_args, bound_cap)
                 };
                 match r {
                     Ok(v)

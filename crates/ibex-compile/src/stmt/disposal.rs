@@ -156,7 +156,7 @@ impl<'a> Lower<'_, '_, 'a> {
         }
         self.require_object(value, "An object is expected in using declarations")?;
         let symbol = self.alloc()?;
-        self.get_global(symbol, "Symbol")?;
+        self.get_global_prop(symbol, "Symbol")?;
         let check = self.ir.label();
         if async_ {
             self.get_id(key, symbol, "asyncDispose")?;
@@ -321,7 +321,7 @@ impl<'a> Lower<'_, '_, 'a> {
         self.ir
             .branch(Opcode::JStrictNeq, &[completion.kind, thrown], first);
         let base = self.alloc_n(5)?;
-        self.get_global(base, "SuppressedError")?;
+        self.get_global_prop(base, "SuppressedError")?;
         self.emit(Opcode::LoadUndef, &[base + 1]);
         self.mov(base + 2, error);
         if let Some(slot) = completion.value_slot {

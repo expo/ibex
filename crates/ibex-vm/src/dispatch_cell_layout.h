@@ -193,6 +193,7 @@ _Static_assert(sizeof(IbexRelativeProof) == 24 * sizeof(uint32_t), "VmState rela
 #define FLAG_HOST_ARENA     (1u << 12)
 #define FLAG_DATAVIEW       (1u << 12)
 #define FLAG_NF_BOUND_PTR   (1u << 12)
+#define FLAG_PROXY_HOST     (1u << 12)
 #define FLAG_NON_EXTENSIBLE (1u << 13)
 #define FLAG_ARRAY_HAS_INDEX_PROPS (1u << 13)
 #define FLAG_AB_RESIZABLE   (1u << 13)
@@ -509,6 +510,7 @@ _Static_assert(sizeof(IbexRelativeProof) == 24 * sizeof(uint32_t), "VmState rela
 #define BID_PROMISE_RESOLVE_DIRECT  577u
 #define BID_HOST_LEAF               600u
 #define BID_PROMISE_REJECT_DIRECT   578u
+#define BID_SLOPPY_SET              591u
 
 /* @ref LLP 0031.004#search — findIndex is outside the original contiguous range. */
 static inline int ibex_is_array_hof(uint32_t bid) {

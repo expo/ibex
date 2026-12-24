@@ -138,10 +138,14 @@ static __attribute__((noinline)) void observe_call(
     if (!m->code) goto retry;
     /* Only plans executed within the callee may use the ordinary
      * activation template. Entry projections still need their probes. */
+#ifdef IBEX_FAST_NUMERIC_STEPS
     if ((m->flags & FUNC_FLAG_CLASS_CTOR) || m->aot_fn ||
         (m->init_kind && m->init_kind != RECORD_DIFF &&
          m->init_kind != UNUSED_ARGUMENT && m->init_kind != COPY_KEYS &&
          m->init_kind != FILTER_KEYS && m->init_kind != RECORD_EQUAL)) goto reject;
+#else
+    if ((m->flags & FUNC_FLAG_CLASS_CTOR) || m->aot_fn || m->init_kind) goto reject;
+#endif
     uint32_t nregs = m->num_regs;
     if (nregs < argc) nregs = argc;
     record[1] = fn | ((uint64_t)nregs << 32) | ((uint64_t)ip[1] << 48) | ((uint64_t)len << 56);

@@ -100,6 +100,9 @@ impl Plan {
                 if !f.label_pcs.contains(&target) || f.counted_loops.contains_key(&target) {
                     return None;
                 }
+                if self.static_loops && crate::fast_leaf::projection::rows::claims(ctx, start) {
+                    return None;
+                }
                 let mut hits = 0u64;
                 let mut peak = 0;
                 for edge in summary
@@ -273,6 +276,8 @@ impl Builder<'_> {
         let mut next = std::collections::VecDeque::from([header]);
         let mut exits = BTreeSet::new();
         let mut back = false;
+        let mut routes = BTreeMap::new();
+        let demand = self.layout.as_ref().is_some_and(|l| l.demand);
         let mut inlined = false;
         let mut peak = Space::default();
         'blocks: while let Some(pc) = next.pop_back() {
@@ -280,6 +285,7 @@ impl Builder<'_> {
                 continue;
             };
             writeln!(body, "at_{pc}: ;").unwrap();
+            let mut covered = true;
             for i in block.range.clone() {
                 let inst = &f.insts[i];
                 let pc = inst.pc;
@@ -319,6 +325,9 @@ impl Builder<'_> {
                             &format!("{{ {clear}dst={dst}; *resume={after}u; goto spill; }}"),
                         )
                     } else {
+                        // A native-only arm cannot carry the predicted guest
+                        // call. Keep emitting it for alternative targets.
+                        covered &= edge.prediction.is_none();
                         self.invoke(flow, &site, pc, None, &mut reuse, "")
                     }
                 } else if matches!(inst.op, Op::Ret(_) | Op::RetUndef) {
@@ -341,6 +350,9 @@ impl Builder<'_> {
                 )
                 .unwrap();
             }
+            if demand && covered {
+                routes.insert(pc, block);
+            }
             for e in &block.successors {
                 back |= e.charge && e.target == header;
                 if blocks.contains_key(&e.target) {
@@ -359,7 +371,7 @@ impl Builder<'_> {
                 writeln!(body, "    goto at_{};", fall.pc).unwrap();
             }
         }
-        if !back || !inlined || exits.is_empty() {
+        if !back || !inlined || exits.is_empty() || (demand && !reaches_header(routes, header)) {
             return None;
         }
         for i in exits {
@@ -409,4 +421,26 @@ impl Builder<'_> {
         }
         Some(body)
     }
+}
+
+// @ref LLP 0037.000#259 — deferring a method guard can expose a
+// second miss in the body. Enter only if at least one predicted path
+// can complete an iteration. Do not require coverage on cold arms.
+fn reaches_header(
+    mut routes: BTreeMap<usize, &crate::program::flow::Block>,
+    header: usize,
+) -> bool {
+    let mut pending = vec![header];
+    while let Some(pc) = pending.pop() {
+        let Some(block) = routes.remove(&pc) else {
+            continue;
+        };
+        for e in &block.successors {
+            if e.charge && e.target == header {
+                return true;
+            }
+            pending.push(e.target);
+        }
+    }
+    false
 }

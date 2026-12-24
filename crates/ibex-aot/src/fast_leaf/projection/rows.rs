@@ -15,6 +15,14 @@ pub(crate) fn emit(out: &mut String, helpers: &mut String, ctx: &EmitCtx<'_>, to
     }
 }
 
+// @ref LLP 0037.000#250 — the general loop can consume a
+// backedge before the checked projection at the same header.
+pub(crate) fn claims(ctx: &EmitCtx<'_>, top: usize) -> bool {
+    ctx.feedback.is_none()
+        && ctx.fa.cfg_label_pcs.contains(&ctx.fa.insts[top].pc)
+        && plan(ctx, top).is_some()
+}
+
 fn plan(ctx: &EmitCtx<'_>, top: usize) -> Option<String> {
     let fa = ctx.fa;
     let code = &fa.insts;
@@ -25,7 +33,16 @@ fn plan(ctx: &EmitCtx<'_>, top: usize) -> Option<String> {
     else {
         return None;
     };
-    if ctx.frame_backed || ctx.feedback.is_none() || !crate::emit::loop_fast::distinct_sites(fa) {
+    if ctx.frame_backed || !crate::emit::loop_fast::distinct_sites(fa) {
+        return None;
+    }
+    // @ref LLP 0037.000#244 — an origin proposes the child to lower.
+    // The header still checks the actual closure before the first row.
+    if ctx.feedback.is_none()
+        && (!cfg!(feature = "linked-regions")
+            || std::env::var("IBEX_AOT_IBEX4_PROJECTION").as_deref() != Ok("rows")
+            || ctx.origins.is_none_or(|targets| targets.is_empty()))
+    {
         return None;
     }
     let (JLess {
@@ -93,7 +110,8 @@ fn plan(ctx: &EmitCtx<'_>, top: usize) -> Option<String> {
     if modified.contains(index) || ctx.lazy.keys().any(|&r| read.contains(r)) {
         return None;
     }
-    if writes.is_empty()
+    if ctx.feedback.is_some()
+        && writes.is_empty()
         && let Some(fold) = reduction::emit(&p, source, len, modified)
     {
         return Some(fold);
@@ -212,7 +230,11 @@ impl Plan<'_> {
                 {
                     return None;
                 }
-                let id = self.ctx.feedback?.mono_callee(f.fn_id, ins.pc, ins.len)?;
+                let id = if let Some(profile) = self.ctx.feedback {
+                    profile.mono_callee(f.fn_id, ins.pc, ins.len)?
+                } else {
+                    *self.ctx.origins?.get(&(f.fn_id, ins.pc))?
+                };
                 if !self.ctx.hints.compiled_fns.contains(&id) {
                     return None;
                 }

@@ -87,6 +87,7 @@ impl Builder<'_> {
                 layout.fixed.len(),
                 layout.numeric,
                 layout.stable.guards.len(),
+                layout.alternate_sites.len(),
             );
             layout.owner = edge
                 .site
@@ -107,6 +108,7 @@ impl Builder<'_> {
                 layout.slots.truncate(owner.1);
                 layout.fields.truncate(owner.1);
                 layout.methods.truncate(owner.2);
+                layout.alternate_sites.truncate(owner.12);
                 layout.roles.truncate(owner.3);
                 layout.lengths.truncate(owner.4);
                 layout.rows.truncate(owner.5);
@@ -161,7 +163,8 @@ impl Builder<'_> {
         };
         let sibling = !self.ctx.hints.compiled_fns.contains(&id);
         let method = self.layout.as_mut().filter(|_| !sibling).and_then(|l| {
-            let hot = l.level >= Level::Guarded && calls >= 10_000;
+            let hot = l.level >= Level::Guarded
+                && (calls >= 10_000 || (l.demand && self.ctx.feedback.is_none()));
             l.bind_method(parent, site, id, hot)
         });
         if let Some(layout) = self.layout.as_mut() {

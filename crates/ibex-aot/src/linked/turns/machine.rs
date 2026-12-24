@@ -150,8 +150,16 @@ impl Block<'_> {
                 } else {
                     format!("s->vm->funcs[{f}].ics")
                 };
-                self.text +=
-                    &format!("TRY(turn_field(s->vm,s->receiver,o{obj},{pics}+{ic},&d{dst}));");
+                let args = format!("s->vm,s->receiver,o{obj},{pics}+{ic},&d{dst}");
+                // A generated load always uses the same verified callback
+                // and property, even if the caller swaps its arguments.
+                if let Some(site @ 0..8) = p.record_reads {
+                    p.record_reads = Some(site + 1);
+                    let check = u8::from(p.guards == Guard::Checked);
+                    self.text += &format!("TRY(turn_read({args},&s->read{site},{check}));");
+                } else {
+                    self.text += &format!("TRY(turn_field({args}));");
+                }
             }
             GetById { dst, obj, atom, ic } => {
                 self.input(dst, p.field(f, ic, atom, self.read(obj)?, false)?)

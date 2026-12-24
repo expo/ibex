@@ -48,6 +48,84 @@ fn lexical(vm: &Vm, atom: u32) -> Option<(HeapPtr32, PropDesc)> {
     Some((env, own(vm, env, atom)?))
 }
 
+/// Returns `true` if `atom` is declared in the realm's classic-script lexical record.
+#[inline]
+pub(crate) fn has_lexical(vm: &Vm, atom: u32) -> bool {
+    lexical(vm, atom).is_some()
+}
+
+impl Vm {
+    /// Returns `true` if `atom` is declared in this realm's classic-script lexical record.
+    /// JIT/AOT global-by-name samplers must decline caching `globalThis` slots shadowed by a lexical.
+    ///
+    /// @ref LLP 0005.003#classic-scripts — classic-script lexical shadowing guard
+    #[inline]
+    pub fn has_classic_lexical(&self, atom: u32) -> bool {
+        has_lexical(self, atom)
+    }
+}
+
+pub(crate) fn try_read_lexical(vm: &mut Vm, atom: u32) -> Option<Result<Value, Value>> {
+    let (env, desc) = lexical(vm, atom)?;
+    if desc.attrs & PROP_CONFIGURABLE != 0 {
+        let name = vm.roots.atoms.get_str(atom);
+        return Some(Err(
+            vm.make_reference_error(&format!("Cannot access '{name}' before initialization")),
+        ));
+    }
+    Some(Ok(object::read_own_slot(vm, env, desc.slot)))
+}
+
+// @ref LLP 0005.003#classic-scripts — invalidate cached global reads when a lexical shadows globalThis
+fn bump_global_shape(vm: &mut Vm) {
+    let g = vm.roots.intrinsics.global_obj;
+    let sh = unsafe { (*(vm.heap.ptr_to_raw(g) as *const CellHeader)).extra };
+    let new_sh = vm.shapes.bump_shape_version(sh);
+    unsafe {
+        (*(vm.heap.ptr_to_raw(g) as *mut ibex_heap::ObjectCell)).header.extra = new_sh;
+    }
+    vm.invalidate_dict_caches_for_shape(sh);
+}
+
+fn invalidate_global_mega_get(vm: &mut Vm) {
+    let g = vm.roots.intrinsics.global_obj;
+    let sh = unsafe { (*(vm.heap.ptr_to_raw(g) as *const CellHeader)).extra };
+    vm.invalidate_dict_caches_for_shape(sh);
+}
+
+pub(crate) fn sloppy_set_fast(
+    vm: &mut Vm,
+    receiver: Value,
+    key: Value,
+    value: Value,
+) -> Result<(), Value> {
+    if receiver.is_object() && key.is_string() {
+        let ptr = receiver.as_ptr().unwrap();
+        let atom = unsafe {
+            vm.roots
+                .atoms
+                .intern_heap_string(&vm.heap, key.as_ptr().unwrap())
+        };
+        if vm.roots.atoms.is_oom() {
+            return Err(vm.make_range_error("Out of memory"));
+        }
+        if let Some(hooks) = crate::proxy::host_proxy_hooks(vm, ptr) {
+            let _ = crate::proxy::call_host_set(vm, hooks, ptr, atom, value, receiver)?;
+            return Ok(());
+        }
+        object::set_property(vm, receiver, atom, value, None, false)?;
+        return Ok(());
+    }
+    let mut scope = vm.root_scope();
+    let h_recv = scope.root(receiver);
+    let h_val = scope.root(value);
+    let atom = crate::es2024_wave2::to_property_key_atom(scope.vm(), key)?;
+    let recv_live = scope.get(h_recv);
+    let val_live = scope.get(h_val);
+    object::set_property(scope.vm(), recv_live, atom, val_live, None, false)?;
+    Ok(())
+}
+
 // GlobalDeclarationInstantiation validates the complete declaration list
 // before installing any bindings. No getter or guest code runs here.
 fn declare(vm: &mut Vm, source: Value) -> Result<Value, Value> {
@@ -88,7 +166,17 @@ fn declare(vm: &mut Vm, source: Value) -> Result<Value, Value> {
             entries.push((kind, atom));
         }
     }
+    let mut added_lexical = false;
+    let mut shadows_global = false;
     for (kind, atom) in entries {
+        if matches!(kind, b'l' | b'c') {
+            added_lexical = true;
+            // Installing a prior binding can trigger GC and relocate `global_obj`.
+            let global = Value::from_object(vm.roots.intrinsics.global_obj);
+            if !shadows_global && object::has_prop_by_atom(vm, global, atom) {
+                shadows_global = true;
+            }
+        }
         let (target, attrs) = match kind {
             // The configurable bit in this private record denotes the TDZ.
             // Initializing a binding clears it exactly once.
@@ -105,19 +193,19 @@ fn declare(vm: &mut Vm, source: Value) -> Result<Value, Value> {
         object::put_own_prop_with_attrs(vm, target, atom, Value::UNDEFINED, attrs)
             .map_err(|_| vm.make_range_error("Out of memory"))?;
     }
+    if shadows_global {
+        bump_global_shape(vm);
+    } else if added_lexical {
+        // Clear any `PIC_ABSENT` cached by `globalThis.x` in `mega_get` without cloning a shape.
+        invalidate_global_mega_get(vm);
+    }
     Ok(Value::UNDEFINED)
 }
 
 pub(crate) fn dispatch(vm: &mut Vm, id: BuiltinId, args: &[Value]) -> Result<Value, Value> {
     use BuiltinId::*;
     if let (SloppySet, &[receiver, key, value]) = (id, args) {
-        let mut scope = vm.root_scope();
-        let receiver = scope.root(receiver);
-        let value = scope.root(value);
-        let atom = crate::es2024_wave2::to_property_key_atom(scope.vm(), key)?;
-        let receiver = scope.get(receiver);
-        let value = scope.get(value);
-        object::set_property(scope.vm(), receiver, atom, value, None, false)?;
+        sloppy_set_fast(vm, receiver, key, value)?;
         return Ok(Value::UNDEFINED);
     }
     let Some(&key) = args.first().filter(|v| v.is_string()) else {

@@ -189,6 +189,8 @@ static __attribute__((noinline)) int ibex_try_get_non_obj_cell(
 #define CONTINUATION_FRAME 0x40000000u
 extern int32_t ibex_slow_begin_proxy_get(VmState *, uint64_t, uint64_t, int32_t, uint64_t *) IBEX_COLD;
 extern uint64_t ibex_slow_finish_proxy_get(VmState *, uint64_t, uint64_t, uint64_t) IBEX_COLD;
+extern uint64_t ibex_slow_call_external_native(VmState *, uint64_t, uint64_t, const uint64_t *, uint32_t);
+extern int32_t ibex_slow_sloppy_set(VmState *, uint64_t, uint64_t, uint64_t);
 
 static inline int proxy_get_unrestricted(const uint8_t *target) {
     uint32_t meta;

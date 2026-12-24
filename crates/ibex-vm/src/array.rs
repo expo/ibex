@@ -82,6 +82,26 @@ fn sparse_lookup(vm: &Vm, props: HeapPtr32, idx: usize) -> Option<crate::shape::
     vm.shapes.lookup(ps, atom)
 }
 
+/// Whether element storage holds a value. Elements with their own
+/// attributes are in `props` instead.
+pub(crate) fn has_dense_element(vm: &Vm, arr_ptr: HeapPtr32) -> bool {
+    let arr = unsafe { &*(vm.heap.ptr_to_raw(arr_ptr) as *const ArrayCell) };
+    if arr.storage.is_null() {
+        return false;
+    }
+    let len = array_len(vm, arr_ptr) as u32;
+    let raw = vm.heap.ptr_to_raw(arr.storage);
+    if arr.header.aux() == ElementsKind::PackedDouble as u16 {
+        return len.min(unsafe { (*(raw as *const DoubleArrayCell)).len }) > 0;
+    }
+    let len = len.min(unsafe { (*(raw as *const SmallValueArrayCell)).len }) as usize;
+    let slots = unsafe {
+        let first = raw.add(core::mem::size_of::<SmallValueArrayCell>());
+        core::slice::from_raw_parts(first as *const SmallValue, len)
+    };
+    slots.iter().any(|&v| v != SmallValue::EMPTY)
+}
+
 /// @ref LLP 0007.011#24-nursery-bump-alloc-for-nativefncell-arraycell--promise-reactions-pic_cachers-arrayrs-promisers — dual nursery bump-alloc for storage + ArrayCell
 pub fn alloc_array(
     vm: &mut Vm,
@@ -181,6 +201,34 @@ pub fn alloc_array(
         (*cell).storage = storage_live;
         (*cell).props = HeapPtr32::NULL;
         (*cell).shape_id = vm.shapes.root_shape_id();
+    }
+    Ok(arr)
+}
+
+pub use crate::array_generic::array_push_slice;
+
+/// Allocate a dense array of `len` elements: empty (`len == 0`) arrays start as
+/// `ElementsKind::PackedDouble` so numeric pushes stay unboxed; non-empty arrays start as
+/// `ElementsKind::PackedValues` pre-filled with `SmallValue::UNDEFINED`.
+pub fn alloc_array_filled_undefined(vm: &mut Vm, len: usize) -> Result<HeapPtr32, OutOfMemory> {
+    if len == 0 {
+        return alloc_array(vm, 0, ElementsKind::PackedDouble);
+    }
+    if len > MAX_DENSE_ARRAY_CAP {
+        return Err(OutOfMemory);
+    }
+    let arr = alloc_array(vm, len, ElementsKind::PackedValues)?;
+    unsafe {
+        let arr_cell = &mut *(vm.heap.ptr_to_raw(arr) as *mut ArrayCell);
+        let st_raw = vm.heap.ptr_to_raw(arr_cell.storage);
+        let sva = &mut *(st_raw as *mut SmallValueArrayCell);
+        let elems = core::slice::from_raw_parts_mut(
+            st_raw.add(core::mem::size_of::<SmallValueArrayCell>()) as *mut SmallValue,
+            len,
+        );
+        elems.fill(SmallValue::UNDEFINED);
+        sva.len = len as u32;
+        arr_cell.header.extra = len as u32;
     }
     Ok(arr)
 }
@@ -487,6 +535,53 @@ pub fn array_set(
     idx: usize,
     val: Value,
 ) -> Result<(), OutOfMemory> {
+    // Fast in-place path: no allocation is possible so no GC roots are needed.
+    {
+        let arr = unsafe { &mut *(vm.heap.ptr_to_raw(arr_ptr) as *mut ArrayCell) };
+        if arr.header.kind() != Some(CellKind::Array) {
+            return Ok(());
+        }
+        let kind = arr.header.aux();
+        let cur_len = arr.header.extra as usize;
+        let st = arr.storage;
+        if !st.is_null() {
+            if kind == (ElementsKind::PackedDouble as u16) {
+                let st_raw = vm.heap.ptr_to_raw(st);
+                let da = unsafe { &mut *(st_raw as *mut DoubleArrayCell) };
+                if val.is_number()
+                    && idx <= cur_len
+                    && da.len as usize == cur_len
+                    && idx < da.header.extra as usize
+                {
+                    unsafe {
+                        *(st_raw.add(core::mem::size_of::<DoubleArrayCell>()) as *mut f64)
+                            .add(idx) = val.as_f64_unchecked();
+                    }
+                    if idx == cur_len {
+                        da.len = (idx + 1) as u32;
+                        arr.header.extra = (idx + 1) as u32;
+                    }
+                    return Ok(());
+                }
+            } else if (kind == (ElementsKind::PackedValues as u16)
+                || kind == (ElementsKind::HoleyValues as u16))
+                && idx < cur_len
+                && let Ok(sv) = SmallValue::try_pack_inline(val)
+            {
+                let st_raw = vm.heap.ptr_to_raw(st);
+                let sva = unsafe { &mut *(st_raw as *mut SmallValueArrayCell) };
+                if idx < sva.len as usize {
+                    unsafe {
+                        *(st_raw.add(core::mem::size_of::<SmallValueArrayCell>())
+                            as *mut SmallValue)
+                            .add(idx) = sv;
+                    }
+                    vm.heap.write_barrier_sv(st, sv);
+                    return Ok(());
+                }
+            }
+        }
+    }
     let saved = vm.roots.handles.len();
     vm.push_root(Value::from_object(arr_ptr));
     vm.push_root(val);

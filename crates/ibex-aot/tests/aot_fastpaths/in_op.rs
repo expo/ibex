@@ -32,6 +32,10 @@ print(out + rest([1, 2, 3]) + rest(new Set([4, 5])));
 
 /// Compare output and fuel with the interpreter, also under GC stress and with a pause every 7 ticks.
 pub(super) fn check_parity(name: &str, src: &str) {
+    check_parity_stepped(name, src, "7");
+}
+
+pub(super) fn check_parity_stepped(name: &str, src: &str, step: &str) {
     let (dir, rt) = (TempDir::new(name), ensure_aot_rt_lib());
     let ibc = compile_js(src);
     let (interp_out, interp_fuel) = run_interpreted(&ibc);
@@ -46,7 +50,7 @@ pub(super) fn check_parity(name: &str, src: &str) {
         },
     )
     .unwrap();
-    for (args, gc_stress) in [(&["--print-fuel"][..], false), (&[][..], true), (&["--step-fuel", "7"][..], false)] {
+    for (args, gc_stress) in [(&["--print-fuel"][..], false), (&[][..], true), (&["--step-fuel", step][..], false)] {
         let mut cmd = Command::new(&bin);
         cmd.args(args);
         if gc_stress {

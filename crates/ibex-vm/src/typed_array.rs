@@ -381,6 +381,17 @@ pub fn is_typed_array_detached(vm: &Vm, ta: &TypedArrayCell) -> bool {
     false
 }
 
+/// False only for a view over a resizable buffer (ES2025 IsTypedArrayFixedLength).
+pub(crate) fn has_fixed_length(vm: &Vm, ptr: HeapPtr32) -> bool {
+    let raw = vm.heap.ptr_to_raw(ptr);
+    if unsafe { (*(raw as *const CellHeader)).kind() } != Some(CellKind::TypedArray) {
+        return true;
+    }
+    let buffer = unsafe { (*(raw as *const TypedArrayCell)).buffer };
+    buffer.is_null()
+        || !is_array_buffer_resizable(unsafe { &*(vm.heap.ptr_to_raw(buffer) as *const ArrayBufferCell) })
+}
+
 #[inline(always)]
 pub fn typed_array_effective_len(vm: &Vm, ta: &TypedArrayCell) -> usize {
     if is_typed_array_detached(vm, ta) {

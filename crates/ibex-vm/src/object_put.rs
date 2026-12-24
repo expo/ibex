@@ -185,21 +185,22 @@ pub(crate) fn set_property_for_dispatch(
                         }
                         cur = unsafe { (*(craw as *const ObjectCell)).proto };
                     }
-                    Some(CellKind::Closure | CellKind::NativeFn | CellKind::Array) => {
-                        let (props, next) = match chdr.kind() {
-                            Some(CellKind::Closure) => unsafe {
-                                let c = &*(craw as *const ClosureCell);
-                                (c.props, c.proto)
-                            },
-                            Some(CellKind::NativeFn) => unsafe {
-                                let c = &*(craw as *const NativeFnCell);
-                                (c.props, c.proto)
-                            },
-                            _ => unsafe {
-                                let c = &*(craw as *const ArrayCell);
-                                (c.props, c.proto)
-                            },
-                        };
+                    Some(CellKind::Proxy) => {
+                        if !crate::proxy::proxy_set(vm, cur, atom, val, receiver)? {
+                            return rejected(vm, strict, "'set' on proxy: trap returned falsish");
+                        }
+                        return Ok(());
+                    }
+                    _ => {
+                        if chdr.kind() == Some(CellKind::TypedArray)
+                            && let Some(n) = crate::subsystems::canonical_numeric_index_string(vm.roots.atoms.get_str(atom))
+                        {
+                            if vm.ta_valid_index(cur, n).is_none() {
+                                return Ok(());
+                            }
+                            break;
+                        }
+                        let props = crate::object_es2024::aux_props_of(vm, cur);
                         if !props.is_null() {
                             let ps = unsafe {
                                 (*(vm.heap.ptr_to_raw(props) as *const ObjectCell)).header.extra
@@ -218,38 +219,8 @@ pub(crate) fn set_property_for_dispatch(
                                 break;
                             }
                         }
-                        cur = next;
+                        cur = crate::object::prototype_of(vm, Value::from_object(cur));
                     }
-                    Some(CellKind::TypedArray) => {
-                        if let Some(n) = crate::subsystems::canonical_numeric_index_string(vm.roots.atoms.get_str(atom)) {
-                            if vm.ta_valid_index(cur, n).is_none() {
-                                return Ok(());
-                            }
-                            break;
-                        }
-                        let (props, next) = unsafe { let ta = &*(craw as *const ibex_heap::TypedArrayCell); (ta.props, ta.proto) };
-                        if !props.is_null() {
-                            let ps = unsafe { (*(vm.heap.ptr_to_raw(props) as *const ObjectCell)).header.extra };
-                            if let Some(desc) = vm.shapes.lookup(ps, atom) {
-                                if (desc.attrs & PROP_ACCESSOR) != 0 {
-                                    let slot_val = read_own_slot(vm, props, desc.slot);
-                                    return crate::descriptor::set_accessor(vm, receiver, atom, slot_val, val, strict);
-                                }
-                                if (desc.attrs & PROP_WRITABLE) == 0 {
-                                    return rejected(vm, strict, "cannot assign to read-only property");
-                                }
-                                break;
-                            }
-                        }
-                        cur = next;
-                    }
-                    Some(CellKind::Proxy) => {
-                        if !crate::proxy::proxy_set(vm, cur, atom, val, receiver)? {
-                            return rejected(vm, strict, "'set' on proxy: trap returned falsish");
-                        }
-                        return Ok(());
-                    }
-                    _ => break,
                 }
             }
 
@@ -313,7 +284,10 @@ pub(crate) fn set_property_for_dispatch(
         }
         Some(CellKind::Array) => {
             if hdr.is_frozen_cell() {
-                return rejected(vm, strict, "cannot mutate frozen array");
+                let owned = atom == vm.wk.length
+                    || crate::descriptor::parse_array_index_str(vm.roots.atoms.get_str(atom))
+                        .is_some_and(|i| crate::array::array_has(vm, ptr, i as usize));
+                return put_frozen(vm, receiver, ptr, owned, atom, val, strict);
             }
             if atom == vm.wk.length {
                 let mut scope = vm.root_scope();
@@ -329,6 +303,19 @@ pub(crate) fn set_property_for_dispatch(
                 let arr_p = scope.get_ptr(h_r);
                 if !crate::object_es2024::is_array_length_writable(scope.vm_ref(), arr_p) {
                     return rejected(scope.vm(), strict, "Cannot assign to read only property 'length'");
+                }
+                // Only elements in `props`, or of a sealed array, can refuse
+                // deletion. The cached shrink applies without `props`.
+                let props = unsafe { (*(scope.vm_ref().heap.ptr_to_raw(arr_p) as *const ArrayCell)).props };
+                if !props.is_null() && (new_len as usize) < array_len(scope.vm_ref(), arr_p) {
+                    let root = scope.vm().push_root(Value::from_object(arr_p));
+                    let shrunk = crate::object_es2024::array_shrink(scope.vm(), root, new_len);
+                    scope.vm().pop_roots(root);
+                    return if shrunk? {
+                        Ok(())
+                    } else {
+                        rejected(scope.vm(), strict, "Cannot delete array element")
+                    };
                 }
                 crate::es2024_wave2::record_array_len_put_pic(scope.vm(), arr_p, pic);
                 if array_set_length(scope.vm(), arr_p, new_len).is_err() {
@@ -433,24 +420,11 @@ pub(crate) fn set_property_for_dispatch(
         }
         Some(CellKind::NativeFn) => {
             let props = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const NativeFnCell)).props };
-            // Freeze preserves an own accessor's setter. Invoke it without changing
-            // the constructor, its property descriptors or its prototype.
-            if hdr.is_frozen_cell() && !props.is_null() {
-                let sh = unsafe { (*(vm.heap.ptr_to_raw(props) as *const ObjectCell)).header.extra };
-                if let Some(desc) = vm.shapes.lookup(sh, atom)
-                    && (desc.attrs & PROP_ACCESSOR) != 0
-                {
-                    let pair = read_own_slot(vm, props, desc.slot);
-                    return crate::descriptor::set_accessor(vm, receiver, atom, pair, val, strict);
-                }
-            }
             if hdr.is_frozen_cell() {
-                if ptr == vm.roots.intrinsics.error_ctor
-                    && vm.roots.atoms.get_str(atom) == "stackTraceLimit"
-                {
-                    return Ok(());
-                }
-                return rejected(vm, strict, "cannot mutate frozen function");
+                let ignored = ptr == vm.roots.intrinsics.error_ctor
+                    && vm.roots.atoms.get_str(atom) == "stackTraceLimit";
+                let owned = crate::descriptor::fn_implicit_is_present(vm, ptr, atom);
+                return put_frozen(vm, receiver, ptr, owned, atom, val, strict && !ignored);
             }
             if !props.is_null() {
                 let sh = unsafe { (*(vm.heap.ptr_to_raw(props) as *const ObjectCell)).header.extra };
@@ -493,7 +467,10 @@ pub(crate) fn set_property_for_dispatch(
         }
         Some(CellKind::Closure) => {
             if hdr.is_frozen_cell() {
-                return rejected(vm, strict, "cannot mutate frozen function");
+                let owned = crate::descriptor::fn_implicit_is_present(vm, ptr, atom)
+                    || (atom == vm.wk.prototype
+                        && crate::es2024_ops::closure_has_implicit_prototype(vm, ptr));
+                return put_frozen(vm, receiver, ptr, owned, atom, val, strict);
             }
             if atom == vm.wk.prototype {
                 unsafe {
@@ -591,4 +568,29 @@ pub(crate) fn set_property_for_dispatch(
             Ok(())
         }
     }
+}
+
+// Freezing keeps setters, so an own or inherited one still runs. `owned`
+// covers properties that are not in the side object, such as elements.
+fn put_frozen(
+    vm: &mut Vm, receiver: Value, ptr: HeapPtr32, owned: bool, atom: u32, val: Value, strict: bool,
+) -> Result<(), Value> {
+    let props = crate::object_es2024::aux_props_of(vm, ptr);
+    if !props.is_null() {
+        let shape = unsafe { (*(vm.heap.ptr_to_raw(props) as *const ObjectCell)).header.extra };
+        if let Some(desc) = vm.shapes.lookup(shape, atom) {
+            if (desc.attrs & PROP_ACCESSOR) == 0 {
+                return reject_read_only(vm, receiver, atom, strict);
+            }
+            let pair = read_own_slot(vm, props, desc.slot);
+            return crate::descriptor::set_accessor(vm, receiver, atom, pair, val, strict);
+        }
+    }
+    if owned {
+        return reject_read_only(vm, receiver, atom, strict);
+    }
+    if crate::es2024_ops::inherited_put(vm, receiver, atom, val, strict)? {
+        return Ok(());
+    }
+    rejected(vm, strict, "Cannot add property, object is not extensible")
 }

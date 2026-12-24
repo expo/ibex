@@ -33,6 +33,37 @@ pub unsafe extern "C" fn ibex_aot_ty_allowed(state: *const VmState, observe_args
     if observe_args == 0 { vm.aot_serial } else { arguments_allowed(vm) }
 }
 
+/// Whether two objects of this shape can differ in where they find a property. A dictionary changes in
+/// place, and the built-in iterators have one shape but different prototypes.
+///
+/// # Safety
+/// The state belongs to this active VM, and `shape` comes from one of its objects.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibex_aot_ambiguous_shape(state: *mut VmState, shape: u32) -> u32 {
+    let shapes = &unsafe { &*((*state).vm_ptr.cast::<Vm>()) }.shapes;
+    u32::from(shapes.is_dict(shape) || shapes.is_iterator(shape))
+}
+
+/// Like [`ibex_aot_ty_allowed`] for compact code, which also needs its root slots.
+/// @ref LLP 0024#24-compact-calling-convention-2026-12-22 — a VM that never enters compact code has none
+///
+/// # Safety
+/// The state belongs to this active VM.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibex_aot_lean_allowed(state: *mut VmState) -> u32 {
+    const SLOTS: usize = 1 << 18;
+    let vm = unsafe { &mut *((*state).vm_ptr.cast::<Vm>()) };
+    if observable_boundary(vm) { return 0; }
+    if vm.state.lean_base.is_null() {
+        // Past the last check, a caller and a callee without a check of its own still have to fit in the
+        // spare tail. Bytecode registers bound a frame and its arguments to under 1024 slots.
+        vm.roots.lean_roots = vec![0u32; SLOTS + 4096].into_boxed_slice();
+        let base = vm.roots.lean_roots.as_mut_ptr();
+        (vm.state.lean_sp, vm.state.lean_base, vm.state.lean_end) = (base, base, unsafe { base.add(SLOTS) });
+    }
+    vm.aot_serial
+}
+
 #[cold]
 #[inline(never)]
 fn arguments_allowed(vm: &Vm) -> u32 {
@@ -90,11 +121,15 @@ pub unsafe extern "C" fn ibex_aot_own_slot(state: *mut VmState, obj: u32, sid: u
 
 /// The own property `atom` of the plain object `obj`, if its shape can tell.
 fn own_slot(vm: &crate::vm::Vm, obj: u32, atom: Option<u32>) -> Option<Option<crate::shape::PropDesc>> {
+    let atom = atom?;
+    if obj == vm.roots.intrinsics.global_obj.offset() && crate::classic::has_lexical(vm, atom) {
+        return None;
+    }
     let shape = unsafe { (vm.state.cage_base.add(obj as usize + 4) as *const u32).read_unaligned() };
     if shape == 0 || !vm.shapes.is_valid_id(shape) || vm.shapes.is_dict(shape) {
         return None;
     }
-    Some(vm.shapes.lookup(shape, atom?))
+    Some(vm.shapes.lookup(shape, atom))
 }
 
 /// Like `ibex_aot_own_slot`, also for a property that cannot be written. `u32::MAX - 1` says that

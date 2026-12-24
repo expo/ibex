@@ -33,6 +33,8 @@ fn global_declarations_share_live_bindings_but_not_properties() {
     let mut vm = realm();
     let clean = vm.capture_realm_template().unwrap();
     run(&mut vm, "globalThis.n = 99; function early(){return n}").unwrap();
+    // Warm the global-read inline cache on `early` before a later script shadows `n` with `let`.
+    check(&mut vm, "(() => { let s = 0; for (let i = 0; i < 64; i++) s += early(); return s === 64 * 99; })()");
     run(&mut vm, "let n = 1; const k = 2; class C { read(){return n + k} } var v = 1; function inc(){return ++n}").unwrap();
     vm.collect_major().unwrap();
     check(
@@ -446,6 +448,25 @@ fn unicode_set_flags_and_code_point_operations() {
 }
 
 #[test]
+fn unicode_sets_ignore_case_beyond_ascii() {
+    let mut vm = realm();
+    check(
+        &mut vm,
+        r#"
+        const hits = re => ["é", "É", "k", "\u212a", "σ", "ς", "𐐀", "𐐨", "5"].map(c => +re.test(c)).join("");
+        const same = (re, want) => { if (hits(re) !== want) throw new Error(re + " " + hits(re)); return true; };
+        same(/[é]/iv, "110000000") && same(/[_\p{Nd}É]/iv, "110000001") &&
+        same(/[^é]/iv, "001111111") && same(/[α-ω𐐀]/iv, "000011110") &&
+        same(/[\q{é|xy}]/iv, "110000000") && same(/[[é5]--[É]]/iv, "000000001") &&
+        same(/[é5]/v, "100000001") &&
+        // v complements the folded set, u folds the complement.
+        same(/\P{Ll}/iv, "000000001") && same(/[\P{Ll}]/iv, "000000001") &&
+        same(/[^\P{Ll}]/iv, "111111110") && same(/\P{Ll}/iu, "111111111")
+    "#,
+    );
+}
+
+#[test]
 fn iterator_helpers_are_lazy_traced_and_close_on_abrupt_completion() {
     let mut vm = realm();
     check(
@@ -548,5 +569,205 @@ fn unicode_emoji_strings_and_script_extensions() {
         /\p{scx=Kana}/v.test('ー') && !/\p{sc=Kana}/u.test('ー') &&
         /\p{Script_Extensions=Bopomofo}/u.test('ㄅ')
         "#,
+    );
+}
+
+#[test]
+fn cached_global_reads_respect_dict_megaget_tdz_active_frames_ic_overflow_and_templates() {
+    // 1. Dictionary global + globalThis.n read after `let n = 1` must NOT poison mega_get.
+    let mut vm = realm();
+    run(
+        &mut vm,
+        r#"
+        globalThis.tmp = 1;
+        delete globalThis.tmp;
+        globalThis.n = 99;
+        function early() { return n; }
+        function prop() { return globalThis.n; }
+        "#,
+    )
+    .unwrap();
+    check(&mut vm, "early() === 99 && early() === 99 && prop() === 99");
+    run(&mut vm, "let n = 1;").unwrap();
+    check(&mut vm, "prop() === 99 && early() === 1 && prop() === 99 && early() === 1");
+
+    // 2. Template captured after `let n = 1` must preserve lexical precedence across reset.
+    let post_let_tmpl = vm.capture_realm_template().unwrap();
+    check(&mut vm, "n = 42; early() === 42 && prop() === 99");
+    vm.reset_from_template(&post_let_tmpl).unwrap();
+    check(&mut vm, "prop() === 99 && early() === 1");
+
+    // 3. Plain (non-typeof) TDZ read through OP_GET_GLOBAL_BY_ID8 throws ReferenceError,
+    // even when globalThis has a property of the same name and after reading globalThis.tdzProp.
+    let mut vm_tdz = realm();
+    run(
+        &mut vm_tdz,
+        "globalThis.tmp = 1; delete globalThis.tmp; globalThis.tdzProp = 7; function readTdz(){ return tdzProp; }",
+    )
+    .unwrap();
+    check(&mut vm_tdz, "readTdz() === 7 && readTdz() === 7");
+    let err = run(&mut vm_tdz, "globalThis.tdzProp; readTdz(); let tdzProp = 123;")
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("ReferenceError"), "expected TDZ ReferenceError, got: {err}");
+    check(
+        &mut vm_tdz,
+        "globalThis.tdzProp === 7 && (()=>{ try { return readTdz(); } catch (e) { return e instanceof ReferenceError; } })()",
+    );
+
+    // 4. Active-frame warm loop calling a host function that shadows `n` with `let n = 5`.
+    let mut vm_active = realm();
+    let (inject_fn, _) = vm_active
+        .mint_host_cap(
+            "injectLet",
+            Box::new(|vm, _, _| {
+                run(vm, "let n = 5;").map_err(|e| vm.make_type_error(&e.to_string()))
+            }),
+        )
+        .unwrap();
+    let a_inject = vm_active.roots.atoms.intern("injectLet");
+    let g = vm_active.roots.intrinsics.global_obj;
+    crate::object::put_own_prop_unchecked(&mut vm_active, g, a_inject, inject_fn).unwrap();
+    run(
+        &mut vm_active,
+        r#"
+        globalThis.n = 10;
+        function loopRead() {
+            let sum = 0;
+            for (let i = 0; i < 10; i++) {
+                if (i === 5) injectLet();
+                sum += n;
+            }
+            return sum;
+        }
+        "#,
+    )
+    .unwrap();
+    // First 5 iterations read globalThis.n (10), next 5 read lexical n (5): 50 + 25 = 75.
+    check(&mut vm_active, "loopRead() === 75 && globalThis.n === 10");
+
+    // 5. IC slot exhaustion (> 256 cached sites in one classic-script function) must still fall
+    // back to realm_read: see lexical bindings, throw TDZ, and throw ReferenceError on undeclared.
+    let mut vm_ic = realm();
+    run(
+        &mut vm_ic,
+        "globalThis.afterIc = 999; let afterIc = 77;",
+    )
+    .unwrap();
+    let mut body = String::from("function big(o) { let s = 0;\n");
+    for i in 0..270 {
+        body.push_str(&format!("s += (o.p{i} | 0);\n"));
+    }
+    body.push_str("return s + afterIc; }\n");
+    run(&mut vm_ic, &body).unwrap();
+    check(&mut vm_ic, "big({}) === 77 && globalThis.afterIc === 999");
+
+    let mut missing_body = String::from("function bigMissing(o) { let s = 0;\n");
+    for i in 0..270 {
+        missing_body.push_str(&format!("s += (o.q{i} | 0);\n"));
+    }
+    missing_body.push_str("return s + definitelyUndeclaredAfterIc; }\n");
+    run(&mut vm_ic, &missing_body).unwrap();
+    check(
+        &mut vm_ic,
+        "(()=>{ try { bigMissing({}); return false; } catch (e) { return e instanceof ReferenceError; } })()",
+    );
+}
+
+#[test]
+fn classic_lexicals_do_not_break_compiler_builtins_gc_stress_or_megaget() {
+    // 1. Multiple lexicals under gc_stress must re-read global_obj across allocations and bump shape.
+    let mut vm_gc = realm();
+    vm_gc.heap.gc_stress = true;
+    vm_gc.state.gc_stress = 1;
+    run(&mut vm_gc, "globalThis.n = 99; function early() { return n; } early(); early();").unwrap();
+    run(&mut vm_gc, "let a = 1, b = 2, n = 42;").unwrap();
+    check(&mut vm_gc, "early() === 42 && a === 1 && b === 2 && globalThis.n === 99");
+
+    // 2. Top-level lexical Promise / Reflect must not shadow compiler-internal builtin reads.
+    let mut vm_bi = realm();
+    run(
+        &mut vm_bi,
+        r#"
+        globalThis.__asyncOut = [];
+        async function load(x) { return x + 1; }
+        load(10).then(v => __asyncOut.push(v));
+        let Promise = { resolve() { throw new Error("shadowed Promise"); } };
+        load(20).then(v => __asyncOut.push(v));
+        const Reflect = {};
+        class Base { val() { return 7; } }
+        class Sub extends Base { val() { return super.val() + 1; } }
+        globalThis.__superVal = new Sub().val();
+        "#,
+    )
+    .unwrap();
+    check(
+        &mut vm_bi,
+        "__asyncOut.length === 2 && __asyncOut[0] === 11 && __asyncOut[1] === 21 && __superVal === 8 && typeof Promise.resolve === 'function'",
+    );
+
+    // 3. Megamorphic o.missingName on globalThis must not suppress ReferenceError for unqualified missingName.
+    let mut vm_abs = realm();
+    run(
+        &mut vm_abs,
+        r#"
+        function readProp(o) { return o.missingName; }
+        const objs = [{ a: 1 }, { b: 2 }, { c: 3 }, { d: 4 }, { e: 5 }, globalThis];
+        for (let r = 0; r < 4; r++) {
+            for (const o of objs) readProp(o);
+        }
+        function readUnqualified() { return missingName; }
+        "#,
+    )
+    .unwrap();
+    check(
+        &mut vm_abs,
+        "(() => { try { readUnqualified(); return false; } catch (e) { return e instanceof ReferenceError; } })()",
+    );
+
+    // 4. Hot loops in the interpreter respect lexical shadowing (JIT coverage lives in ibex-ssa).
+    let mut vm_jit = realm();
+    run(
+        &mut vm_jit,
+        r#"
+        globalThis.hotFn = function(x) { return x + 1; };
+        function callHot(n) {
+            let s = 0;
+            for (let i = 0; i < n; i++) s += hotFn(i);
+            return s;
+        }
+        globalThis.__beforeHot = callHot(2000);
+        "#,
+    )
+    .unwrap();
+    run(&mut vm_jit, "let hotFn = function(x) { return x + 2; };").unwrap();
+    run(
+        &mut vm_jit,
+        r#"
+        function callHotAfter(n) {
+            let s = 0;
+            for (let i = 0; i < n; i++) s += hotFn(i);
+            return s;
+        }
+        globalThis.__afterOld = callHot(100);
+        globalThis.__afterNew = callHotAfter(2000);
+
+        const Math = { imul(a, b) { return 7; } };
+        function foldHash(str) {
+            let h = 1;
+            for (let i = 0; i < str.length; i++) {
+                h = (Math.imul(h, 31) + str.charCodeAt(i)) | 0;
+            }
+            return h;
+        }
+        let fh = 0;
+        for (let k = 0; k < 400; k++) fh = foldHash("abcdef");
+        globalThis.__foldOut = fh;
+        "#,
+    )
+    .unwrap();
+    check(
+        &mut vm_jit,
+        "__beforeHot === 2001000 && __afterOld === 5150 && __afterNew === 2003000 && __foldOut === (7 + 'f'.charCodeAt(0))",
     );
 }

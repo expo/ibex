@@ -127,6 +127,22 @@ const ITERATOR_HELPERS_TRIGGER_STRINGS: &[&str] = &[
     "find",
 ];
 
+/// Built-ins and host hooks the compiler reads via `LoadGlobal r; GetById r, r, name` so
+/// classic-script lexicals cannot shadow them (`LLP 0005.003`). Restricting the skip to these
+/// names keeps `--aot-size` trimming working for module bundles without losing escape detection
+/// when user code aliases `globalThis` onto another property (`let g = globalThis; g = g.gg; g[k]`).
+const COMPILER_GLOBAL_READ_STRINGS: &[&str] = &[
+    "Object",
+    "Promise",
+    "Reflect",
+    "Symbol",
+    "SuppressedError",
+    "__ibex_import_builtin",
+    "__ibex_link_source",
+    "__ibex_bundle_location",
+    "__ibex_drain_ticks",
+];
+
 /// Conservatively compute which optional ES2024 subsystems an `.ibc` module can reach.
 pub fn analyze_required_subsystems(view: &ModuleView<'_>) -> RequiredSubsystems {
     let mut req = RequiredSubsystems::none();
@@ -186,8 +202,25 @@ pub fn analyze_required_subsystems(view: &ModuleView<'_>) -> RequiredSubsystems 
         };
         let mut has_global_or_this = false;
         let mut has_dynamic_lookup = false;
-        for inst in insts {
+        let mut insts = insts.iter().peekable();
+        while let Some(inst) = insts.next() {
             match inst.op {
+                // `LoadGlobal r; GetById r, r, name` for compiler-internal built-in and host-hook
+                // reads does not hand `globalThis` to user dynamic indexing (`GetByVal`).
+                DecodedOp::LoadGlobal(r)
+                    if insts.peek().is_some_and(|next| {
+                        matches!(
+                            next.op,
+                            DecodedOp::GetById { dst, obj, atom, .. }
+                                if dst == r
+                                    && obj == r
+                                    && view.string_entry(u32::from(atom)).is_some_and(|e| {
+                                        !e.is_two_byte
+                                            && core::str::from_utf8(e.raw)
+                                                .is_ok_and(|s| COMPILER_GLOBAL_READ_STRINGS.contains(&s))
+                                    })
+                        )
+                    }) => {}
                 DecodedOp::LoadGlobal(_) | DecodedOp::LoadThis(_) => {
                     has_global_or_this = true;
                 }
@@ -295,5 +328,76 @@ mod tests {
         let b_ih = single_fn_module(&["values", "reduce"], 0);
         let r_ih = analyze_required_subsystems(&verify_module_header(&b_ih).unwrap());
         assert!(r_ih.iterator_helpers && !r_ih.json && !r_ih.promise);
+    }
+
+    #[test]
+    fn two_module_bundle_trims_unused_subsystems() {
+        use ibex_compile::{
+            CompileOptions, ModuleFormat, ModuleResolver, ResolveError, ResolveRequest,
+            ResolvedModule, compile_with_resolver,
+        };
+        use std::collections::HashMap;
+
+        struct MemResolver(HashMap<String, String>);
+        impl ModuleResolver for MemResolver {
+            fn resolve(&mut self, req: ResolveRequest<'_>) -> Result<ResolvedModule, ResolveError> {
+                let key = req.specifier.trim_start_matches("./").to_string();
+                let source = self
+                    .0
+                    .get(&key)
+                    .ok_or_else(|| ResolveError::new(format!("missing: {key}")))?
+                    .clone();
+                Ok(ResolvedModule {
+                    id: key,
+                    source,
+                    format: ModuleFormat::Esm,
+                    package_id: "app".into(),
+                    side_effects: true,
+                    inject_globals: Vec::new(),
+                })
+            }
+        }
+
+        let mut files = HashMap::new();
+        files.insert("dep.mjs".to_string(), "export function add(a, b) { return a + b; }".to_string());
+        files.insert(
+            "entry.mjs".to_string(),
+            "import { add } from './dep.mjs'; export const out = add(2, 3);".to_string(),
+        );
+        let mut resolver = MemResolver(files);
+        let bytes = compile_with_resolver(
+            "entry.mjs",
+            &mut resolver,
+            &CompileOptions {
+                filename: "entry.mjs".into(),
+                ..CompileOptions::default()
+            },
+        )
+        .expect("compile two-module bundle");
+        let view = verify_module_header(&bytes).expect("verify bundle");
+        let req = analyze_required_subsystems(&view);
+        assert!(
+            !req.regexp && !req.date && !req.json && !req.typed_array && !req.collections,
+            "two-module bundle should still trim unused subsystems: {req:?}"
+        );
+    }
+
+    #[test]
+    fn user_global_alias_read_before_dynamic_lookup_keeps_all_subsystems() {
+        use ibex_compile::{CompileOptions, compile_source};
+
+        let cases = [
+            "globalThis.gg = globalThis; function look(k) { let g = globalThis; g = g.gg; return g[k]; } look(['Da', 'te'].join(''));",
+            "globalThis.gg = globalThis; function look(g, k) { g = globalThis; g = g.gg; return g[k]; } look(0, ['Da', 'te'].join(''));",
+        ];
+        for src in cases {
+            let bytes = compile_source(src, &CompileOptions::default()).expect("compile");
+            let view = verify_module_header(&bytes).expect("verify");
+            assert_eq!(
+                analyze_required_subsystems(&view),
+                RequiredSubsystems::all(),
+                "aliased globalThis property read followed by dynamic lookup must keep all subsystems: {src}"
+            );
+        }
     }
 }

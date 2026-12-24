@@ -311,7 +311,15 @@ fn headers(out: &mut String, link: Link) {
         out.push_str(include_str!("linked/columns.c"));
         out.push_str("#define IBEX_BAND_COLUMNS ib4_columns\n");
     }
+    if link == Link::Cursor {
+        match std::env::var("IBEX_AOT_IBEX4_REJECTIONS").as_deref() {
+            Ok("span") => out.push_str("#define IBEX_BAND_REJECTIONS 1\n"),
+            Ok("check") => out.push_str("#define IBEX_BAND_REJECTIONS 2\n"),
+            _ => {}
+        }
+    }
     out.push_str(include_str!("../../ibex-vm/src/dispatch_edit_band.h"));
+    out.push_str("\n#undef IBEX_BAND_REJECTIONS\n");
     out.push_str("\n#undef IBEX_BAND_COLUMNS\n");
     out.push_str("\n#undef ibex_dispatch_iter_next\n");
     if link != Link::Shared {

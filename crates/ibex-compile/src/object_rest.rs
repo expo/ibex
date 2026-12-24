@@ -33,13 +33,13 @@ impl Lower<'_, '_, '_> {
         self.emit(Opcode::NewObject, &[dst, 4]);
         let mark = self.mark();
         let reflect = self.alloc()?;
-        self.get_global(reflect, "Reflect")?;
+        self.get_global_prop(reflect, "Reflect")?;
         let own_keys = self.alloc()?;
         self.get_id(own_keys, reflect, "ownKeys")?;
         let keys = self.alloc()?;
         self.call_registers(keys, own_keys, Some(reflect), &[source])?;
         let object = self.alloc()?;
-        self.get_global(object, "Object")?;
+        self.get_global_prop(object, "Object")?;
         let descriptor = self.alloc()?;
         self.get_id(descriptor, object, "getOwnPropertyDescriptor")?;
         let define = self.alloc()?;

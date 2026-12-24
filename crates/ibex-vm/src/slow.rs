@@ -921,6 +921,15 @@ pub unsafe extern "C" fn ibex_slow_get_global_by_id(
         vm.state.status = DISPATCH_OOM;
         return Value::UNDEFINED.raw();
     };
+    if let Some(res) = crate::classic::try_read_lexical(vm, atom) {
+        return match res {
+            Ok(v) => v.raw(),
+            Err(err) => {
+                set_throw(vm, err);
+                Value::UNDEFINED.raw()
+            }
+        };
+    }
     let global_val = Value(obj_raw);
     if !crate::object::has_prop_by_atom(vm, global_val, atom) {
         // @ref LLP 0019.003#63-script-contexts — a sandbox can supply
@@ -1046,6 +1055,37 @@ pub unsafe extern "C" fn ibex_slow_put_by_id_dispatch(
         vm.state.status = DISPATCH_OOM;
         return 1;
     };
+    if let Some(proxy_ptr) = Value(obj_raw).as_ptr().filter(|_| Value(obj_raw).is_object())
+        && let Some(hooks) = crate::proxy::host_proxy_hooks(vm, proxy_ptr)
+    {
+        let res = crate::proxy::call_host_set(vm, hooks, proxy_ptr, atom, Value(val_raw), Value(obj_raw));
+        if vm.heap.remembered_overflow {
+            vm.state.nursery_end = vm.state.nursery_ptr;
+        }
+        return match res {
+            Ok(true) => i32::from(vm.end_turn_if_spent()),
+            Ok(false) => {
+                if vm.end_turn_if_spent() {
+                    return 1;
+                }
+                #[cfg(feature = "host-source-text")]
+                let strict = !source_put::sloppy(vm);
+                #[cfg(not(feature = "host-source-text"))]
+                let strict = true;
+                if strict {
+                    let exc = vm.make_type_error("'set' on proxy: trap returned falsish");
+                    vm.record_throw(exc);
+                    1
+                } else {
+                    0
+                }
+            }
+            Err(exc) => {
+                vm.record_throw(exc);
+                1
+            }
+        };
+    }
     vm.slow_stats.record_put_by_id(atom);
     #[cfg(feature = "host-source-text")]
     let strict = match source_put::by_id(vm, Value(obj_raw), atom, Value(val_raw)) {
@@ -1281,11 +1321,6 @@ pub unsafe extern "C" fn ibex_slow_put_by_val(state: *mut VmState, obj_raw: u64,
             }
             Some(CellKind::Array) => {
                 crate::pic_cache::refresh_array_push_clean_epoch(vm);
-                if hdr.is_frozen_cell() {
-                    let err = vm.make_type_error("Cannot mutate frozen array");
-                    set_throw(vm, err);
-                    return 1;
-                }
                 let props =
                     unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::ArrayCell)).props };
                 let has_own_prop = if !props.is_null() && !key.is_object() {
@@ -1300,6 +1335,7 @@ pub unsafe extern "C" fn ibex_slow_put_by_val(state: *mut VmState, obj_raw: u64,
                     false
                 };
                 if !has_own_prop
+                    && !hdr.is_frozen_cell()
                     && !key.is_object()
                     && let Some(idx) = value_to_array_index(vm, key)
                     && array_has(vm, ptr, idx)
@@ -1395,6 +1431,7 @@ pub unsafe extern "C" fn ibex_slow_delete_by_val(
 
 #[path = "for_each.rs"]
 mod for_each;
+mod module_calls;
 #[path = "slow_calls.rs"]
 mod slow_calls;
 pub use slow_calls::*;

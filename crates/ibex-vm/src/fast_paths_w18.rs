@@ -612,6 +612,84 @@ pub(crate) fn record_instanceof_cache(
     vm.caches_dirty |= 2048;
 }
 
+/// Shape-cached `instanceof` fast path for Rust/JSI callers (`es2024_instanceof`),
+/// mirroring `ibex_rt_instanceof_fast` in `dispatch_fast_w21.c`.
+pub(crate) fn try_cached_instanceof(vm: &Vm, lhs: Value, rhs: Value) -> Option<bool> {
+    let rptr = rhs.as_ptr().filter(|_| rhs.is_object())?;
+    let rraw = vm.heap.ptr_to_raw(rptr);
+    let rhdr = unsafe { *(rraw as *const CellHeader) };
+    let (rproto, rprops) = match rhdr.kind() {
+        Some(CellKind::Closure) => unsafe {
+            let c = &*(rraw as *const ibex_heap::ClosureCell);
+            (c.proto, c.props)
+        },
+        Some(CellKind::NativeFn)
+            if rhdr.extra != crate::builtin_ids::BuiltinId::BoundCallback as u32 =>
+        unsafe {
+            let n = &*(rraw as *const ibex_heap::NativeFnCell);
+            (n.proto, n.props)
+        },
+        _ => return None,
+    };
+    if rproto.is_null() || rprops.is_null() {
+        return None;
+    }
+    let phdr = unsafe { *(vm.heap.ptr_to_raw(rprops) as *const CellHeader) };
+    if phdr.kind() != Some(CellKind::Object) {
+        return None;
+    }
+    let psh = phdr.extra;
+    let idx = (psh.wrapping_mul(2654435761) as usize) & (crate::abi::INSTANCEOF_CACHE_LEN - 1);
+    let e = vm.caches.instanceof_cache[idx];
+    if e.rhs_props_shape != psh
+        || e.proto_epoch != vm.shapes.proto_epoch
+        || e.rhs_proto != rproto.raw()
+    {
+        return None;
+    }
+    let target = crate::object::read_own_slot(vm, rprops, u32::from(e.proto_slot));
+    let target_ptr = target.as_ptr().filter(|_| target.is_object())?;
+    if !lhs.is_object() {
+        return Some(false);
+    }
+    let mut cur = lhs.as_ptr().unwrap();
+    for _ in 0..64 {
+        let craw = vm.heap.ptr_to_raw(cur);
+        let chdr = unsafe { *(craw as *const CellHeader) };
+        let next = match chdr.kind() {
+            Some(CellKind::Object) => unsafe { (*(craw as *const ibex_heap::ObjectCell)).proto },
+            Some(CellKind::Array) => unsafe { (*(craw as *const ibex_heap::ArrayCell)).proto },
+            Some(CellKind::Closure) => {
+                let p = unsafe { (*(craw as *const ibex_heap::ClosureCell)).proto };
+                // `prototype_of` substitutes async/generator prototypes for these closures.
+                if p == vm.roots.intrinsics.function_proto
+                    && crate::es2024_ops::closure_async_gen_flags(vm, cur) != (false, false)
+                {
+                    return None;
+                }
+                p
+            }
+            Some(CellKind::NativeFn) => unsafe { (*(craw as *const ibex_heap::NativeFnCell)).proto },
+            Some(
+                CellKind::Map | CellKind::Set | CellKind::WeakMap | CellKind::WeakSet,
+            ) => unsafe { (*(craw as *const ibex_heap::CollectionCell)).proto },
+            Some(CellKind::Promise) => unsafe { (*(craw as *const ibex_heap::PromiseCell)).proto },
+            Some(CellKind::RegExp) => unsafe { (*(craw as *const ibex_heap::RegExpCell)).proto },
+            Some(CellKind::TypedArray) => unsafe { (*(craw as *const ibex_heap::TypedArrayCell)).proto },
+            Some(CellKind::ArrayBuffer) => unsafe { (*(craw as *const ibex_heap::ArrayBufferCell)).proto },
+            _ => return None,
+        };
+        if next == target_ptr {
+            return Some(true);
+        }
+        if next.is_null() {
+            return Some(false);
+        }
+        cur = next;
+    }
+    None
+}
+
 #[cfg(test)]
 mod wave18_tests {
     use crate::{Vm, VmConfig};

@@ -162,6 +162,7 @@ impl Vm {
         self.match_props_shape = 0;
         self.descriptor_shapes = [0; 2];
         self.state.match_props_shape = 0;
+        self.date_obj_shape = 0;
         self.fast_array_iter_epoch = 0;
         self.construct_targets.clear();
         self.join.clear();
@@ -571,6 +572,7 @@ impl Vm {
                 iter_result_shape: _iter_res_restored,
                 match_props_shape: _match_props_reset,
                 descriptor_shapes: _descriptor_shapes_reset,
+                date_obj_shape: _date_obj_shape_reset,
                 fast_array_iter_epoch: _fast_arr_epoch_reset,
                 for_in_obj_proto_epoch,
                 for_in_obj_proto_clean,
@@ -613,6 +615,7 @@ impl Vm {
                 ephemeral_pic_dirty,
                 subsystems: _subsystems_preserved,
                 host_seam_registry,
+                host_ext: _host_ext_preserved,
                 #[cfg(feature = "jit")]
                 jit_compile_hook: _jit_compile_preserved,
                 #[cfg(feature = "jit")]
@@ -672,12 +675,15 @@ impl Vm {
                 live_object_shapes_committed,
                 jit_root_stack,
                 jit_root_active_len,
+                lean_roots: _,
+                lean_active_len,
                 jit_handles,
                 active_coll_cursors,
             } = roots;
 
             *active_frames = 0;
             *jit_root_active_len = 0;
+            *lean_active_len = 0;
             jit_root_stack.fill(Value::UNDEFINED);
             jit_handles.clear();
             #[cfg(feature = "host-source-text")]
@@ -832,6 +838,8 @@ impl Vm {
         if !self.roots.jit_root_stack.is_empty() {
             self.state.jit_root_sp = self.roots.jit_root_stack.as_mut_ptr() as *mut u64;
         }
+        self.state.lean_sp = self.state.lean_base;
+        self.state.lean_owner = core::ptr::null();
         #[cfg(feature = "jit")]
         {
             self.state.jit_depth = 0;

@@ -7,6 +7,14 @@ use crate::vm::Vm;
 use ibex_heap::{CellHeader, CellKind, ObjectCell};
 use ibex_value::{HeapPtr32, Value};
 
+impl crate::abi::PrivBrandEntry {
+    /// Shape IDs stay far below this bit, so a read never matches a tagged entry.
+    pub const INIT: u32 = 1 << 31;
+    pub fn index(brand_shape: u32, target_shape: u32) -> usize {
+        ((brand_shape.wrapping_mul(2654435761) ^ target_shape.wrapping_mul(40503)) & 63) as usize
+    }
+}
+
 impl Vm {
     /// @ref LLP 0007.017#2.3 — index both banks and all ways by their common bucket.
     #[inline]
@@ -198,6 +206,22 @@ pub(crate) fn record_mega_get_key_impl(vm: &mut Vm, mkey: u32, e: crate::abi::Pi
 
 #[inline]
 pub(crate) fn record_mega_get_impl(vm: &mut Vm, mod_str_id: u32, e: crate::abi::PicEntry) {
+    // `GetGlobalById` probes the same key, so skip global `PIC_ABSENT` and lexical-shadowed entries.
+    let g = vm.roots.intrinsics.global_obj;
+    if !g.is_null()
+        && e.shape_id
+            == unsafe { (*(vm.heap.ptr_to_raw(g) as *const ibex_heap::CellHeader)).extra }
+    {
+        let lexical = vm
+            .modules
+            .get(vm.state.cur_module_id as usize)
+            .and_then(|m| m.mod_str_atoms.get(mod_str_id as usize))
+            .copied()
+            .is_some_and(|a| a != u32::MAX && crate::classic::has_lexical(vm, a));
+        if lexical || (e.kind_epoch & 0xff) == crate::abi::PIC_ABSENT {
+            return;
+        }
+    }
     let mkey = (vm.state.cur_module_id << 16) | mod_str_id;
     record_mega_get_key_impl(vm, mkey, e);
 }
@@ -1034,7 +1058,10 @@ pub(crate) fn fn_props_synth_shape(
     fn_proto: HeapPtr32,
     atom: u32,
 ) -> u32 {
-    if fn_proto != vm.roots.intrinsics.function_proto {
+    // Some functions have these without a slot, and others inherit them.
+    if fn_proto != vm.roots.intrinsics.function_proto
+        || [vm.wk.proto_key, vm.wk.prototype, vm.wk.name, vm.wk.length].contains(&atom)
+    {
         return 0;
     }
     if fn_props.is_null() {
@@ -1043,10 +1070,6 @@ pub(crate) fn fn_props_synth_shape(
     let ph_sh = unsafe { (*(vm.heap.ptr_to_raw(fn_props) as *const ObjectCell)).header.extra };
     if !vm.shapes.is_dict(ph_sh)
         && ph_sh < 0x4000_0000
-        && atom != vm.wk.proto_key
-        && atom != vm.wk.prototype
-        && atom != vm.wk.name
-        && atom != vm.wk.length
     {
         ph_sh | 0x4000_0000
     } else {

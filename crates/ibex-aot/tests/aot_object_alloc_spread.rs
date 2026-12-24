@@ -1077,8 +1077,7 @@ probe();
 }
 
 // @ref LLP 0037.000#55 — a slow second write cannot repeat the first or lose the next input.
-fn packed_rows_binary(driver: &str) -> (Vec<u8>, TempDir, PathBuf) {
-    let source = r#"
+const PACKED_MAP: &str = r#"
 function split(row,k) {
   const v=row[k];
   if (typeof v==='object') return v;
@@ -1095,7 +1094,9 @@ function mapRows(xs,a,b,fn,k) {
   return seen;
 }
 "#;
-    let ibc = compile_js(&[source, driver].concat());
+
+fn packed_rows_binary(driver: &str) -> (Vec<u8>, TempDir, PathBuf) {
+    let ibc = compile_js(&[PACKED_MAP, driver].concat());
     let view = ibex_bc::verify_module_header(&ibc).unwrap();
     let find = |name: &str| {
         (0..view.header.num_functions)
@@ -1467,3 +1468,7 @@ mod relative;
 mod sparse;
 #[path = "aot_object_alloc_spread/strings.rs"]
 mod strings;
+
+#[cfg(feature = "linked-regions")]
+#[path = "aot_object_alloc_spread/inferred.rs"]
+mod inferred;

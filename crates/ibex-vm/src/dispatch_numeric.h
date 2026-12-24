@@ -32,7 +32,7 @@ IBEX_ALWAYS_INLINE int inline_min_max(uint32_t bid, uint64_t a, uint64_t b, uint
 #include "dispatch_record_diff.h"
 #endif
 
-#if defined(IBEX_FAST_NUMERIC_STEPS) && !__FINITE_MATH_ONLY__
+#if (defined(IBEX_FAST_NUMERIC_STEPS) || defined(IBEX_WANT_DIRECT_DISPATCH)) && !__FINITE_MATH_ONLY__
 #define IBEX_ORDERED_ARITH 1
 #else
 #define IBEX_ORDERED_ARITH 0
@@ -55,6 +55,21 @@ IBEX_ALWAYS_INLINE int numeric_pair(uint64_t a, uint64_t b) {
 
 IBEX_ALWAYS_INLINE int strict_eq_i8(uint64_t a, int8_t n) {
     return (IBEX_ORDERED_ARITH || a < FIRST_TAG_BITS) && u64_to_f64(a) == (double)n;
+}
+
+IBEX_ALWAYS_INLINE uint32_t interp_native_id(const uint8_t *cage, uint64_t callee) {
+    if ((callee & PTAG_MASK) != PTAG_OBJECT) return 0;
+    uint64_t hdr;
+    memcpy(&hdr, cage + (uint32_t)callee, 8);
+    return (uint8_t)hdr == CELL_NATIVE_FN ? (uint32_t)(hdr >> 32) : 0;
+}
+
+IBEX_ALWAYS_INLINE int plain_native(const uint8_t *cage, uint64_t value, uint32_t id) {
+    return interp_native_id(cage, value) == id && !rd_u32(cage + (uint32_t)value + OFF_NF_BOUND_CAP);
+}
+
+IBEX_ALWAYS_INLINE int scan_index(uint64_t value, uint32_t *out) {
+    return value < UINT64_C(0x41e0000000000000) && decode_nonnegative_index(u64_to_f64(value), out);
 }
 
 #ifdef IBEX_FAST_NUMERIC_STEPS
@@ -125,13 +140,6 @@ static __attribute__((noinline)) const uint8_t *dataview_reads(
         next = call + (two ? OP_LEN_CALL_THIS2 : OP_LEN_CALL_THIS1);
     }
     return next;
-}
-
-IBEX_ALWAYS_INLINE uint32_t interp_native_id(const uint8_t *cage, uint64_t callee) {
-    if ((callee & PTAG_MASK) != PTAG_OBJECT) return 0;
-    uint64_t hdr;
-    memcpy(&hdr, cage + (uint32_t)callee, 8);
-    return (uint8_t)hdr == CELL_NATIVE_FN ? (uint32_t)(hdr >> 32) : 0;
 }
 
 #include "dispatch_copy.h"
@@ -281,10 +289,6 @@ IBEX_ALWAYS_INLINE int scan_disjoint(const IndexScan *scan) {
         if (scan->inputs[j] & scan->outputs[j]) return 0;
     }
     return 1;
-}
-
-IBEX_ALWAYS_INLINE int scan_index(uint64_t value, uint32_t *out) {
-    return value < UINT64_C(0x41e0000000000000) && decode_nonnegative_index(u64_to_f64(value), out);
 }
 
 /* @ref LLP 0004#ascii-prefix-loops — consume only the empty default arm

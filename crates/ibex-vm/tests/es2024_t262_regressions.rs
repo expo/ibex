@@ -955,3 +955,128 @@ fn mixed_addition_preserves_original_code_units_and_conversion_order() {
     );
     assert_eq!(result, "xdefaultyyxdefaultxdefault");
 }
+
+// ArraySetLength deletes from the end and stops at the first element it cannot
+// delete. A plain assignment takes a separate path from Object.defineProperty.
+#[test]
+fn length_assignment_keeps_nonconfigurable_elements() {
+    let result = eval_str(
+        r#"
+        const out = [];
+        const locked = {
+            sealed: a => Object.seal(a),
+            one: a => Object.defineProperty(a, 1, { configurable: false }),
+            getter: a => Object.defineProperty(a, 1, { get() { return 5; }, configurable: false }),
+            open: a => { a.tag = 1; },
+        };
+        for (const make of [() => [1, 2, 3], () => [1.5, 2.5, 3.5], () => ["x", , {}]]) {
+            for (const lock of Object.values(locked)) {
+                const a = make();
+                lock(a);
+                try { a.length = 0; } catch (e) { out.push(e.name); }
+                out.push(a.length);
+            }
+        }
+        return out.join(" ");
+        "#,
+    );
+    let row = "TypeError 3 TypeError 2 TypeError 2 0";
+    assert_eq!(result, [row; 3].join(" "));
+}
+
+#[test]
+fn integrity_levels_account_for_elements() {
+    let result = eval_str(
+        r#"
+        const show = o => [Object.isSealed(o), Object.isFrozen(o), Object.isExtensible(o)]
+            .map(Number).join("");
+        const fixed = n => {
+            const a = [1, 2];
+            for (let i = 0; i < n; i++)
+                Object.defineProperty(a, i, { configurable: false, writable: false });
+            Object.defineProperty(a, "length", { writable: false });
+            return Object.preventExtensions(a);
+        };
+        const lengthOnly = Object.seal([1]);
+        Object.defineProperty(lengthOnly, "length", { writable: false });
+        const out = [show(Object.preventExtensions([1])), show(Object.preventExtensions([,])),
+            show(Object.seal([1])), show(lengthOnly), show(fixed(1)), show(fixed(2)),
+            show(Object.preventExtensions(new Uint8Array(2))), show(Object.seal(new Uint8Array(0)))];
+        // Elements stay configurable, so either level fails after preventing extensions.
+        for (const change of [Object.seal, Object.freeze]) {
+            const t = new Float64Array([4]);
+            try { change(t); out.push("no throw"); } catch (e) { out.push(e.name, show(t)); }
+            t[0] = 6;
+            out.push(t[0]);
+        }
+        // A view that can change length refuses before anything else.
+        const buffer = new ArrayBuffer(8, { maxByteLength: 16 });
+        for (const view of [new Uint8Array(buffer), new Uint8Array(buffer, 0, 2), new Uint8Array(buffer, 8)]) {
+            const row = [Reflect.preventExtensions(view), Reflect.preventExtensions(new Proxy(view, {}))];
+            for (const change of [Object.preventExtensions, Object.seal, Object.freeze])
+                try { change(view); } catch (e) { row.push(e instanceof TypeError); }
+            out.push(row.map(Number).join("") + show(view));
+        }
+        return out.join(" ");
+        "#,
+    );
+    assert_eq!(
+        result,
+        "000 100 100 100 000 110 000 110 TypeError 000 6 TypeError 000 6 00111001 00111001 00111001"
+    );
+}
+
+// Freezing makes data properties read-only. An accessor keeps its setter.
+#[test]
+fn assignment_runs_setters_on_frozen_objects() {
+    let result = eval_str(
+        r#"
+        const out = [];
+        const attempt = f => { try { f(); } catch (e) { out.push(e.name); } };
+        class Counter { static total = 0; static set add(v) { state.sum += v; } }
+        const state = { sum: 0 };
+        class Child extends Counter {}
+        Object.freeze(Counter); Object.freeze(Child);
+        attempt(() => { Counter.add = 2; }); attempt(() => { Child.add = 3; });
+        attempt(() => { Counter.total = 1; }); attempt(() => { Counter.name = ""; });
+        out.push(state.sum);
+        const setter = { configurable: true, set(v) { state.sum += v; } };
+        const make = () => {
+            const a = Object.defineProperty([1, 2], 1, setter);
+            return Object.freeze(Object.defineProperty(a, "tag", setter));
+        };
+        const list = make();
+        attempt(() => { list[1] = 10; }); attempt(() => { list.tag = 10; });
+        attempt(() => { list[0] = 10; }); attempt(() => { list[5] = 10; });
+        attempt(() => { list.length = 0; }); attempt(() => { list.copyWithin(1, 0, 1); });
+        out.push(state.sum, list.length);
+        return out.join(" ");
+        "#,
+    );
+    assert_eq!(result, "TypeError TypeError 5 TypeError TypeError TypeError 26 2");
+}
+
+#[test]
+fn assignment_finds_setters_on_any_kind_of_prototype() {
+    let result = eval_str(
+        r#"
+        const out = [];
+        for (const proto of [new Map, new Set, /a/, new ArrayBuffer(1), new Uint8Array(1),
+                             Promise.resolve(), [], () => 1, {}]) {
+            let got = 0;
+            Object.defineProperty(proto, "x", { set(v) { got += v; } });
+            Object.defineProperty(proto, "y", { value: 1 });
+            const receivers = [Object.create(proto), Object.setPrototypeOf([], proto),
+                               Object.setPrototypeOf(() => 1, proto)];
+            for (const o of receivers) {
+                o.x = 1;
+                try { o.y = 2; } catch (e) { got += e instanceof TypeError ? 10 : 100; }
+                if (Object.hasOwn(o, "x") || Object.hasOwn(o, "y")) got += 1000;
+            }
+            out.push(got);
+        }
+        return out.join(" ");
+        "#,
+    );
+    assert_eq!(result, [33; 9].map(|n| n.to_string()).join(" "));
+}

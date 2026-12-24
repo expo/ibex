@@ -5,12 +5,27 @@ use super::*;
 // @ref LLP 0037.000.000#3 — a profiled field can suggest the receiver
 // at an unobserved length operation. Never treat the unique producer
 // as a proof that the receiver is unchanged across the backedge.
-fn length_hits(ctx: &EmitCtx<'_>, flow: &Flow<'_>, i: usize, obj: u8) -> Option<u64> {
+fn length_guard(
+    layout: &layout::Layout,
+    ctx: &EmitCtx<'_>,
+    flow: &Flow<'_>,
+    i: usize,
+    obj: u8,
+) -> Option<bool> {
     use crate::pgo_feedback::ValueFeedback as V;
     let f = flow.body();
+    let hot = |hits| layout.level >= Level::Getters && layout.traffic(hits) >= 10_000;
+    if cfg!(feature = "linked-regions") && ctx.feedback.is_none() {
+        // @ref LLP 0037.000#251 — without samples, keep the
+        // ordinary checked lookup available at the point of use.
+        if std::env::var("IBEX_AOT_IBEX4_LENGTHS").as_deref() != Ok("static") {
+            return None;
+        }
+        return matches!(f.insts[flow.producer(i, obj)?].op, Op::GetById { .. }).then_some(false);
+    }
     let values = &ctx.feedback?.values;
     if let Some(v) = values.get(&(f.fn_id, f.insts[i].pc as u32)) {
-        return (v.first == V::PLAIN).then_some(v.hits);
+        return (v.first == V::PLAIN).then(|| hot(v.hits));
     }
     if !cfg!(feature = "linked-regions")
         || std::env::var("IBEX_AOT_IBEX4_LENGTHS").as_deref() != Ok("producer")
@@ -23,7 +38,7 @@ fn length_hits(ctx: &EmitCtx<'_>, flow: &Flow<'_>, i: usize, obj: u8) -> Option<
     }
     let v = values.get(&(f.fn_id, load.pc as u32))?;
     (v.first == V::PLAIN && matches!(v.result, V::PLAIN | V::OBJECT) && v.hits >= 10_000)
-        .then_some(v.hits)
+        .then(|| hot(v.hits))
 }
 
 impl Builder<'_> {
@@ -137,10 +152,9 @@ impl Builder<'_> {
         let frames = self.chain.len();
         if let Some(layout) = self.layout.as_mut()
             && layout.level >= Level::Derived
-            && let Some(hits) = length_hits(self.ctx, flow, i, obj)
+            && let Some(hot) = length_guard(layout, self.ctx, flow, i, obj)
             && let Some(role) = layout.predict(self.ctx, flow, i, obj)
         {
-            let hot = layout.level >= Level::Getters && layout.traffic(hits) >= 10_000;
             layout.lengths.push((role, frames, offset, hot));
             let p = layout::member(role);
             let audit = if layout.verify {

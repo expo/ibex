@@ -172,7 +172,7 @@ pub fn freeze_object(vm: &mut Vm, ptr: HeapPtr32) {
     }
 }
 
-fn apply_integrity_flags(vm: &mut Vm, ptr: HeapPtr32, set_flags: u16, clear_attrs: u8) {
+pub(crate) fn apply_integrity_flags(vm: &mut Vm, ptr: HeapPtr32, set_flags: u16, clear_attrs: u8) {
     let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
     let target = if hdr.kind() == Some(CellKind::Object) {
         ptr
@@ -204,10 +204,6 @@ fn apply_integrity_flags(vm: &mut Vm, ptr: HeapPtr32, set_flags: u16, clear_attr
 
 pub fn seal_object(vm: &mut Vm, ptr: HeapPtr32) {
     apply_integrity_flags(vm, ptr, SHAPE_FLAG_SEALED | SHAPE_FLAG_NON_EXTENSIBLE, PROP_CONFIGURABLE);
-}
-
-pub fn prevent_extensions(vm: &mut Vm, ptr: HeapPtr32) {
-    apply_integrity_flags(vm, ptr, SHAPE_FLAG_NON_EXTENSIBLE, 0);
 }
 
 pub fn is_object_extensible(vm: &Vm, ptr: HeapPtr32) -> bool {

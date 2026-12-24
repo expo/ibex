@@ -82,9 +82,10 @@ export function init(host, handle) {
     "last-modified", "location", "max-forwards", "proxy-authorization", "referer",
     "retry-after", "server", "user-agent"]);
 
-  function distinctFields(raw) {
+  // Stop at the end of what arrived. A handler can edit the raw list.
+  function distinctFields(raw, end = 0) {
     const fields = Object.create(null);
-    for (let i = 0; i < raw.length; i += 2) (fields[raw[i].toLowerCase()] ||= []).push(raw[i+1]);
+    for (let i = 0; i < Math.min(end,raw.length); i += 2) (fields[raw[i].toLowerCase()] ||= []).push(raw[i+1]);
     return fields;
   }
   class IncomingImpl extends Readable {
@@ -121,19 +122,19 @@ export function init(host, handle) {
       this.resume();
     }
     // Few handlers read these, so build each on its first read, as Node does.
-    get headersDistinct() { return this._distinct ??= distinctFields(this.rawHeaders); }
+    get headersDistinct() { return this._distinct ??= distinctFields(this.rawHeaders,this._rawEnd); }
     set headersDistinct(value) { this._distinct = value; }
     get trailers() { return this._trailers ??= {}; }
     set trailers(value) { this._trailers = value; }
-    get trailersDistinct() { return this._distinctTrailers ??= distinctFields(this.rawTrailers); }
+    get trailersDistinct() { return this._distinctTrailers ??= distinctFields(this.rawTrailers,this._rawTrailersEnd); }
     set trailersDistinct(value) { this._distinctTrailers = value; }
     _addHeaderLines(lines, trailers = false, count = 0) {
       const headers = trailers ? this.trailers : this.headers;
       const raw = trailers ? this.rawTrailers : this.rawHeaders;
+      const distinct = trailers ? this._distinctTrailers : this._distinct;
       // The raw list keeps fields past the limit, which the views leave out.
-      const distinct = count > 0 && lines.length > 2 * count ?
-        (trailers ? this.trailersDistinct : this.headersDistinct) :
-        trailers ? this._distinctTrailers : this._distinct;
+      const end = raw.length + (count > 0 ? Math.min(lines.length, 2 * count) : lines.length);
+      if (trailers) this._rawTrailersEnd = end; else this._rawEnd = end;
       for (let i = 0; i < lines.length; i += 2) {
         const name = lines[i], value = lines[i+1], key = name.toLowerCase();
         raw.push(name, value);

@@ -518,6 +518,11 @@ impl RootVisitor for VmRoots {
         for slot in &mut self.jit_root_stack[..jit_limit] {
             v.visit_value(slot);
         }
+        for slot in &mut self.lean_roots[..self.lean_active_len] {
+            let mut value = SmallValue(*slot);
+            v.visit_small_value(&mut value);
+            *slot = value.0;
+        }
         for p in &mut self.jit_handles {
             v.visit_ptr(p);
         }

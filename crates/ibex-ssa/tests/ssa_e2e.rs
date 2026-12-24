@@ -1189,3 +1189,183 @@ fn jit_x86_64_waves18_19_overflow_dataview_poly2_remat_instanceof_and_spread() {
         assert_eq!(vm.fuel_spent(), interp_stepped_fuel, "waves18-19 case '{name}' stepped fuel mismatch");
     }
 }
+
+// A getter for `length` may throw after it has changed something. It must
+// not run again in the interpreter. A handler sees the value a variable had
+// at the throw, even if the rest of the block would have replaced it.
+#[cfg(feature = "jit")]
+#[test]
+fn throws_run_once_and_keep_variables_for_the_handler() {
+    let src = r#"
+    "use strict";
+    let calls = 0;
+    class Box {
+        constructor() { this.limit = Infinity; }
+        get length() { if (++calls > this.limit) throw calls; return 1; }
+    }
+    function read(s, n) {
+        let t = 0;
+        for (let i = 0; i < n; i++) t += s.length;
+        return t;
+    }
+    function guarded(s, n) {
+        let t = 0, at = "none";
+        for (let i = 0; i < n; i++) {
+            try { at = "before" + i; t += s.length; at = "after" + i; }
+            catch (e) { return [t, at, e].join(); }
+        }
+        return t;
+    }
+    function called(s, n) {
+        let t = 0, at = 0;
+        for (let i = 0; i < n; i++) {
+            try { at = i * 2; t += next(s); at = i * 3; }
+            catch (e) { return [t, at, e].join(); }
+        }
+        return t;
+    }
+    function next(s) { if (++calls > s.limit) throw calls; return 1; }
+    const box = new Box(), log = [];
+    for (let i = 0; i < 40; i++) { read(box, 20); guarded(box, 20); called(box, 20); }
+    for (const f of [read, guarded, called, read, guarded, called]) {
+        calls = 0;
+        box.limit = 2;
+        let result;
+        try { result = f(box, 9); } catch (e) { result = "threw " + e; }
+        log.push(result, calls);
+        box.limit = Infinity;
+        f(box, 20);
+    }
+    log.join(" ");
+    "#;
+    let expected = "threw 3 3 2,before2,3 3 2,4,3 3 threw 3 3 2,before2,3 3 2,4,3 3";
+    for stress in [false, true] {
+        let (out, fuel) = run_interp(src, None, stress);
+        assert_eq!(out, expected);
+        for profitable in [true, false] {
+            let mut vm = vm_with_fuel(u64::MAX);
+            vm.heap.gc_stress = stress;
+            vm.state.gc_stress = u32::from(stress);
+            let mut cfg = CompileConfig { verify_always: true, clobber_dead: true, ..CompileConfig::default() };
+            // Compile the function with a handler even if it is not worthwhile.
+            cfg.build.skip_profitability = !profitable;
+            ibex_ssa::driver_jit::install_runtime_jit(&mut vm, cfg, 6);
+            let value = vm.run_module(compile_source(src, &CompileOptions::default()).unwrap()).unwrap();
+            let compiled = ibex_ssa::driver_jit::runtime_jit_stats(&vm).map_or(0, |(n, _)| n);
+            assert!(compiled >= if profitable { 1 } else { 3 }, "compiled={compiled}");
+            assert_eq!((vm.format_value(value), vm.fuel_spent()), (expected.to_owned(), fuel));
+        }
+    }
+}
+
+#[cfg(feature = "jit")]
+#[test]
+fn direct_dispatch_templates_and_cursors_tier_up_to_jit() {
+    let src = r#"
+    "use strict";
+    function add0() { return 7; }
+    function add1(x) { return (x * 3 + 1) | 0; }
+    function add2(a, b) { return (a + b * 2) | 0; }
+    function add3(a, b, c) { return (a + b + c) | 0; }
+    function add4(a, b, c, d) { return (a + b + c + d) | 0; }
+
+    function Counter(base, tag) {
+        this.base = base;
+        this.tag = tag;
+    }
+    Counter.prototype.bump = function(x) {
+        return (this.base + x * 2) | 0;
+    };
+    Counter.prototype.mix = function(x, y) {
+        return (this.base + x - y) | 0;
+    };
+    Counter.prototype.withTry = function(x) {
+        try {
+            return (this.base + x) | 0;
+        } catch (e) {
+            return -1;
+        }
+    };
+
+    function classify(tag) {
+        if (tag === "alpha") return 1;
+        if (tag === "beta") return 2;
+        if (tag === "gamma") return 3;
+        if (tag === "delta") return 4;
+        return 5;
+    }
+
+    function buildLabel(prefix, name, n) {
+        return prefix + ":" + name + "/" + n;
+    }
+
+    function runAll(arr, objs) {
+        let sum = 0;
+        for (let i = 0; i < arr.length; i++) {
+            const v = arr[i];
+            sum = (sum + v) | 0;
+        }
+        for (let k = 0; k < 24; k++) {
+            const o = objs[k & 3];
+            const missing = o.absentField ?? 3;
+            sum = (sum + add0() + add1(k) + add2(k, 5) + add3(k, 1, 2) + add4(k, 1, 2, 3)) | 0;
+            sum = (sum + o.bump(k) + o.mix(k, 2) + o.withTry(k) + missing) | 0;
+            sum = (sum + classify(o.tag) + buildLabel("p", o.tag, k).length) | 0;
+        }
+        return sum;
+    }
+
+    const arr = [];
+    for (let i = 0; i < 64; i++) arr.push((i * 7 + 3) & 255);
+    const objs = [
+        new Counter(10, "alpha"),
+        new Counter(20, "beta"),
+        new Counter(30, "gamma"),
+        new Counter(40, "other"),
+    ];
+    runAll(arr, objs);
+    "#;
+
+    let (interp_out, interp_fuel) = run_interp(src, None, false);
+    // hotness = 6 lets direct-dispatch frame templates train on calls 1..5,
+    // compile on call 6, and dispatch JIT entries from L_record_* on calls 7..24.
+    let (jit_out, jit_fuel, compiled) = run_jit(src, 6, false, true);
+    assert!(compiled >= 4, "expected direct-dispatch calls/methods to tier up (compiled={compiled})");
+    assert_eq!(jit_out, interp_out, "direct-dispatch JIT output mismatch");
+    assert_eq!(jit_fuel, interp_fuel, "direct-dispatch JIT fuel_spent mismatch");
+
+    let (interp_gc_out, interp_gc_fuel) = run_interp(src, None, true);
+    let (jit_gc_out, jit_gc_fuel, _) = run_jit(src, 6, true, true);
+    assert_eq!(interp_gc_out, interp_out, "interp GC_STRESS output mismatch");
+    assert_eq!(jit_gc_out, interp_out, "JIT GC_STRESS output mismatch");
+    assert_eq!(jit_gc_fuel, interp_gc_fuel, "JIT GC_STRESS fuel mismatch");
+
+    let ibc = compile_source(src, &CompileOptions::default()).unwrap();
+    for step in [1u64, 2, 3, 7] {
+        let mut ivm = vm_with_fuel(step);
+        let mut iout = ivm.run_module_stepped(ibc.clone()).unwrap();
+        while matches!(iout, RunOutcome::OutOfFuel) {
+            iout = ivm.resume_with_fuel(step).unwrap();
+        }
+        let RunOutcome::Completed(ires) = iout else { unreachable!() };
+        assert_eq!(ivm.format_value(ires), interp_out, "step={step} interp output mismatch");
+
+        let mut vm = vm_with_fuel(step);
+        ibex_ssa::driver_jit::install_runtime_jit(
+            &mut vm,
+            CompileConfig {
+                verify_always: true,
+                clobber_dead: true,
+                ..CompileConfig::default()
+            },
+            6,
+        );
+        let mut out = vm.run_module_stepped(ibc.clone()).unwrap();
+        while matches!(out, RunOutcome::OutOfFuel) {
+            out = vm.resume_with_fuel(step).unwrap();
+        }
+        let RunOutcome::Completed(res) = out else { unreachable!() };
+        assert_eq!(vm.format_value(res), interp_out, "step={step} JIT output mismatch");
+        assert_eq!(vm.fuel_spent(), ivm.fuel_spent(), "step={step} JIT fuel mismatch");
+    }
+}

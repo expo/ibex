@@ -27,6 +27,18 @@ fn mix32(mut x: u32) -> u32 {
     x
 }
 
+#[inline(always)]
+pub(crate) fn hash_f64_key(n: f64) -> u32 {
+    let bits = if n == 0.0 {
+        0u64
+    } else if n.is_nan() {
+        0x7ff8_0000_0000_0000
+    } else {
+        n.to_bits()
+    };
+    mix32((bits ^ (bits >> 32)) as u32)
+}
+
 /// Deterministic content hash consistent with `SameValueZero` across 1-byte/2-byte strings,
 /// `-0.0`/`+0.0`/`NaN`, and `PTAG_OBJECT` addresses (guarded by `CollectionCell::pad == proto_epoch`).
 ///
@@ -54,14 +66,7 @@ pub fn hash_collection_key(vm: &Vm, key: Value) -> Option<u32> {
         return Some(h);
     }
     if let Some(n) = key.as_f64() {
-        let bits = if n == 0.0 {
-            0u64
-        } else if n.is_nan() {
-            0x7ff8_0000_0000_0000
-        } else {
-            n.to_bits()
-        };
-        return Some(mix32((bits ^ (bits >> 32)) as u32));
+        return Some(hash_f64_key(n));
     }
     if key.is_object() {
         return Some(mix32(key.as_ptr().unwrap().raw() >> 3));

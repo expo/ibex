@@ -114,9 +114,7 @@ impl Vm {
         kind_arity: u32,
         fallback: CapCallback,
     ) -> Result<(Value, CapSlot), VmError> {
-        if self.roots.cap_table.live_count() >= self.roots.cap_table.max_caps() {
-            return Err(VmError::OutOfMemory);
-        }
+        self.reserve_cap_slot()?;
         let ptr = alloc_native_fn(self, BuiltinId::InvokeHostCap as u32, name, 0)
             .map_err(|_| VmError::OutOfMemory)?;
         let (handle, gen_tag) = self

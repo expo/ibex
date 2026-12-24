@@ -136,6 +136,9 @@ pub(crate) fn build_for_target(
     // Only live incoming bytecode registers need block parameters and snapshots.
     let (bc_live_in, mut bc_live_out, mut forward, successors) =
         compute_bc_block_liveness(&bb_insts, &pc_to_bb, nregs, &handlers);
+    let handler_live: Vec<_> = handlers.iter()
+        .filter_map(|h| Some((*h, bc_live_in[pc_to_bb.get(&(h.handler_pc as usize))?.0 as usize])))
+        .collect();
     let mut cold = cold_scanner.then(|| crate::build_cfg::cold_blocks(&bb_insts, &successors, snap.empty_ics));
     let mut bb_param_regs: Vec<Vec<u8>> = Vec::with_capacity(leader_vec.len());
 
@@ -220,7 +223,7 @@ pub(crate) fn build_for_target(
             );
         }
         let inst_live_before =
-            compute_block_inst_live_before(&bb_insts[bi], bc_live_out[bi], nregs);
+            compute_block_inst_live_before(&bb_insts[bi], bc_live_out[bi], nregs, &handler_live);
         let mut terminated = false;
         let mut char_cmp = None;
 
