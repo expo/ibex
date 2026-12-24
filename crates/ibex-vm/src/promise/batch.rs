@@ -75,7 +75,7 @@ fn next_verified_job(vm: &Vm, in_frame: bool, _warmup: bool) -> Option<VerifiedJ
         || vm.roots.frames.is_empty()
         || vm.profiler.is_some()
         || vm.deadline.is_some()
-        || vm.interrupt_handle().is_some()
+        || vm.interrupt_requested()
         || vm.timed_out
         || vm.interrupted_abort
         || vm.pause_pending
@@ -165,6 +165,7 @@ fn flush_reserved_jobs(vm: &mut Vm) -> Result<(), OutOfMemory> {
             arg: job.arg,
             child: job.child,
             is_reject: false,
+            host: job.pad != 0,
         });
     }
     Ok(())
@@ -265,7 +266,7 @@ pub(super) fn drain_verified_jobs(
                     num_regs: nregs,
                     dst_reg: 0,
                     call_len: 0,
-                    argc: 1,
+                    argc: u32::from(!job.host),
                     mod_id,
                 };
                 vm.roots.active_frames = 1;
@@ -366,6 +367,9 @@ pub(super) fn drain_verified_jobs(
             Err(VmError::Thrown(msg)) => {
                 let exc = vm.roots.pending_exception;
                 clear_throw_status(vm);
+                if job.host && report_failure(vm, exc).map_err(|_| VmError::OutOfMemory)? {
+                    continue;
+                }
                 vm.roots.pending_exception = exc;
                 return Err(VmError::Thrown(msg));
             }
@@ -414,7 +418,7 @@ mod native_cases {
                     .unwrap();
             }
             if disable {
-                vm.set_interrupt_handle(Some(crate::interrupt::InterruptHandle::new()));
+                vm.set_deadline(Some(std::time::Instant::now() + std::time::Duration::from_secs(3600)));
             }
             assert!(matches!(
                 vm.run_loaded_module_stepped().unwrap(),
@@ -428,6 +432,7 @@ mod native_cases {
                     arg: Value::from_f64(f64::from(n)),
                     child: HeapPtr32::NULL,
                     is_reject: false,
+                    host: false,
                 })
                 .unwrap();
             }
@@ -576,7 +581,7 @@ mod native_cases {
                 })
                 .unwrap();
                 if disable {
-                    vm.set_interrupt_handle(Some(crate::interrupt::InterruptHandle::new()));
+                    vm.set_deadline(Some(std::time::Instant::now() + std::time::Duration::from_secs(3600)));
                 }
                 vm.load_module(bytes.clone()).unwrap();
                 if bind {

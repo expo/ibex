@@ -32,6 +32,18 @@ export function init(bridge, streamsInternal) {
     return null;
   }
 
+  // Programs repeat a few names. Remember the first of them in the form the
+  // bridge returned, and call it for the rest.
+  const knownNames = new Map();
+  function headerName(value) {
+    const name = String(value);
+    const known = knownNames.get(name);
+    if (known !== undefined) return known;
+    const key = bridge.validateHeaderName(name);
+    if (knownNames.size < 128 && name.length <= 64) knownNames.set(name, key);
+    return key;
+  }
+
   class Headers {
     #entries = [];
     #guard = "none";
@@ -59,7 +71,7 @@ export function init(bridge, streamsInternal) {
         if (pairs !== undefined && pairs !== null) {
           for (let i = 0; i < pairs.length; i++) {
             const p = pairs[i];
-            const k = bridge.validateHeaderName(String(p[0]));
+            const k = headerName(p[0]);
             const v = bridge.normalizeHeaderValue(String(p[1]));
             h.#entries.push([k, v]);
           }
@@ -110,7 +122,7 @@ export function init(bridge, streamsInternal) {
       if (__ibex_argc() < 2) {
         throw new TypeError("Failed to execute 'append' on 'Headers': 2 arguments required.");
       }
-      const key = bridge.validateHeaderName(String(name));
+      const key = headerName(name);
       const val = bridge.normalizeHeaderValue(String(value));
       this.#checkMutable();
       this.#entries.push([key, val]);
@@ -120,7 +132,7 @@ export function init(bridge, streamsInternal) {
       if (__ibex_argc() < 1) {
         throw new TypeError("Failed to execute 'delete' on 'Headers': 1 argument required.");
       }
-      const key = bridge.validateHeaderName(String(name));
+      const key = headerName(name);
       this.#checkMutable();
       const kept = [];
       for (let i = 0; i < this.#entries.length; i++) {
@@ -133,12 +145,12 @@ export function init(bridge, streamsInternal) {
       if (__ibex_argc() < 1) {
         throw new TypeError("Failed to execute 'get' on 'Headers': 1 argument required.");
       }
-      const key = bridge.validateHeaderName(String(name));
+      const key = headerName(name);
+      const entries = this.#entries;
       let out = null;
-      for (let i = 0; i < this.#entries.length; i++) {
-        if (this.#entries[i][0] === key) {
-          out = out === null ? this.#entries[i][1] : out + ", " + this.#entries[i][1];
-        }
+      for (let i = 0; i < entries.length; i++) {
+        const entry = entries[i];
+        if (entry[0] === key) out = out === null ? entry[1] : out + ", " + entry[1];
       }
       return out;
     }
@@ -157,9 +169,10 @@ export function init(bridge, streamsInternal) {
       if (__ibex_argc() < 1) {
         throw new TypeError("Failed to execute 'has' on 'Headers': 1 argument required.");
       }
-      const key = bridge.validateHeaderName(String(name));
-      for (let i = 0; i < this.#entries.length; i++) {
-        if (this.#entries[i][0] === key) return true;
+      const key = headerName(name);
+      const entries = this.#entries;
+      for (let i = 0; i < entries.length; i++) {
+        if (entries[i][0] === key) return true;
       }
       return false;
     }
@@ -168,23 +181,20 @@ export function init(bridge, streamsInternal) {
       if (__ibex_argc() < 2) {
         throw new TypeError("Failed to execute 'set' on 'Headers': 2 arguments required.");
       }
-      const key = bridge.validateHeaderName(String(name));
+      const key = headerName(name);
       const val = bridge.normalizeHeaderValue(String(value));
       this.#checkMutable();
-      let replaced = false;
-      const next = [];
-      for (let i = 0; i < this.#entries.length; i++) {
-        if (this.#entries[i][0] === key) {
-          if (!replaced) {
-            next.push([key, val]);
-            replaced = true;
-          }
-        } else {
-          next.push(this.#entries[i]);
-        }
+      const entries = this.#entries;
+      let kept = 0;
+      while (kept < entries.length && entries[kept][0] !== key) kept++;
+      const found = kept < entries.length;
+      entries[kept++] = [key, val];
+      if (!found) return;
+      // Drop later entries with the same name.
+      for (let i = kept; i < entries.length; i++) {
+        if (entries[i][0] !== key) entries[kept++] = entries[i];
       }
-      if (!replaced) next.push([key, val]);
-      this.#entries = next;
+      entries.length = kept;
     }
 
     #sortedPairs() {

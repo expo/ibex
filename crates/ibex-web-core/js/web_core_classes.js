@@ -253,10 +253,8 @@ export function init(bridge) {
           return entries ? entries.map(entry => entry.callback) : [];
         },
         watchAbort(target, fn) { add.call(target, "abort", fn, protectedOnce); },
-        enableSignalProxies(isProxy) {
-          proxySignal = isProxy;
-          readSignal = Symbol("read signal");
-        },
+        // The host follows a proxy to the object behind it.
+        enableSignalProxies(proxyTarget) { signalTarget = proxyTarget; },
       };
       targetDispatchTrusted = (target, ev) => {
         return target.#dispatchInner(ev, true);
@@ -421,24 +419,22 @@ export function init(bridge) {
 
   let abortSignalRun;
   let createAbortSignal;
-  let proxySignal, readSignal;
-  const defineProperty = Object.defineProperty;
+  let signalTarget;
 
   class AbortSignal extends EventTarget {
     #id;
     #aborted = false;
     #reason = undefined;
-    #onabort = null;
-    #onabortWrapper = null;
-    #dependents;
-    #nextPrune = 16;
-    #sources;
-    #key;
-    #producer;
+    #onabort = null; // {fn, wrapper} from the first handler on
     #observed = false;
-    #internalHooks = [];
+    #hooks;
+    // What only composite and followed signals need. Most have neither.
+    #links;
 
     static #source(ref) { return #id in ref ? ref : ref.deref(); }
+    static #link(sig) {
+      return sig.#links ??= {dependents: undefined, nextPrune: 16, sources: undefined, key: undefined, producer: undefined};
+    }
 
     static {
       // @ref LLP 0019.003#4-scheduling — a timer or message channel
@@ -452,26 +448,28 @@ export function init(bridge) {
       }
       listenerAccess.follow = () => {
         const signal = createAbortSignal(false, undefined);
-        const state = signal.#producer = {weak: new WeakRef(signal), active: null, count: 0};
+        const state = AbortSignal.#link(signal).producer = {weak: new WeakRef(signal), active: null, count: 0};
         return {signal, deliver: delivery(state)};
       };
       function watchProducer(source, observed) {
-        const state = source.#producer;
+        const state = source.#links?.producer;
         if (!state) return;
         state.count += observed ? 1 : -1;
         state.active = state.count ? source : null;
       }
       updateSignalWatch = sig => {
         if (!(#id in sig) || sig.#aborted) return;
-        const observed = hasAbortListeners(sig) || sig.#internalHooks.length > 0;
+        const observed = hasAbortListeners(sig) || sig.#hooks?.length > 0;
         if (sig.#observed === observed) return;
         sig.#observed = observed;
+        const links = sig.#links;
+        if (!links) return;
         watchProducer(sig, observed);
-        if (!sig.#sources) return;
-        for (const ref of sig.#sources) {
+        if (!links.sources) return;
+        for (const ref of links.sources) {
           const root = AbortSignal.#source(ref);
           if (!root) continue;
-          root.#dependents.set(sig.#key, observed ? sig : undefined);
+          root.#links.dependents.set(links.key, observed ? sig : undefined);
           watchProducer(root, observed);
         }
       };
@@ -483,12 +481,12 @@ export function init(bridge) {
       signalIsAborted = (sig) => sig.#aborted;
       signalReason = (sig) => sig.#reason;
       signalAddInternalHook = (sig, fn) => {
-        sig.#internalHooks.push(fn);
+        (sig.#hooks ??= []).push(fn);
         updateSignalWatch(sig);
       };
       signalRemoveInternalHook = (sig, fn) => {
-        const idx = sig.#internalHooks.indexOf(fn);
-        if (idx >= 0) sig.#internalHooks.splice(idx, 1);
+        const hooks = sig.#hooks, idx = hooks ? hooks.indexOf(fn) : -1;
+        if (idx >= 0) hooks.splice(idx, 1);
         updateSignalWatch(sig);
       };
       createAbortSignal = (aborted, reason) => {
@@ -505,31 +503,34 @@ export function init(bridge) {
           cur.#aborted = true;
           cur.#reason = resolved;
           bridge.stampSignal(cur, cur.#id, true);
-          if (cur.#producer) cur.#producer.active = null;
-          cur.#producer = undefined;
-          if (cur.#dependents) {
-            for (const key of cur.#dependents.keys()) {
+          const links = cur.#links;
+          if (!links) continue;
+          if (links.producer) links.producer.active = null;
+          links.producer = undefined;
+          if (links.dependents) {
+            for (const key of links.dependents.keys()) {
               const dep = key.deref();
               if (dep && !dep.#aborted) affected.push(dep);
             }
-            cur.#dependents = undefined;
+            links.dependents = undefined;
           }
-          if (cur.#sources) {
-            for (const ref of cur.#sources) {
+          if (links.sources) {
+            for (const ref of links.sources) {
               const source = AbortSignal.#source(ref);
               if (!source || source.#aborted) continue;
-              source.#dependents.delete(cur.#key);
+              source.#links.dependents.delete(links.key);
               if (cur.#observed) watchProducer(source, false);
             }
-            cur.#sources = undefined;
+            links.sources = undefined;
           }
         }
         // 1. Fire per-VM Rust host cancellation hooks & EventTarget signal removals.
         for (let i = 0; i < affected.length; i++) {
           const s = affected[i];
           bridge.fireAbortHooks(s.#id);
-          const hooks = s.#internalHooks;
-          s.#internalHooks = [];
+          const hooks = s.#hooks;
+          if (!hooks) continue;
+          s.#hooks = undefined;
           for (let j = 0; j < hooks.length; j++) {
             try { hooks[j](); } catch (_err) {}
           }
@@ -550,39 +551,27 @@ export function init(bridge) {
       this.#aborted = Boolean(aborted);
       this.#reason = this.#aborted ? reason : undefined;
       bridge.stampSignal(this, this.#id, this.#aborted);
-      // @ref LLP 0019.003#41-file-io — Node's read-only options wrappers
-      // forward property access with a proxy receiver. Give them only the
-      // two public reads, leaving the private brand and host hooks intact.
-      if (readSignal) defineProperty(this, readSignal, {
-        value:wantReason => wantReason ? this.#reason : this.#aborted,
-      });
     }
 
-    get aborted() {
-      if (proxySignal && !(#id in this) && proxySignal(this)) return this[readSignal](false);
-      return this.#aborted;
-    }
-    get reason() {
-      if (proxySignal && !(#id in this) && proxySignal(this)) return this[readSignal](true);
-      return this.#reason;
-    }
+    // @ref LLP 0019.003#41-file-io — Node's read-only options wrappers
+    // forward property access with a proxy receiver. Give them only the
+    // two public reads, leaving the private brand and host hooks intact.
+    get aborted() { return (#id in this ? this : signalTarget?.(this) ?? this).#aborted; }
+    get reason() { return (#id in this ? this : signalTarget?.(this) ?? this).#reason; }
 
-    get onabort() { return this.#onabort; }
+    get onabort() { return this.#onabort && this.#onabort.fn; }
     set onabort(fn) {
       const next = typeof fn === "function" ? fn : null;
-      if (this.#onabortWrapper !== null && next === null) {
-        this.removeEventListener("abort", this.#onabortWrapper);
-        this.#onabortWrapper = null;
-      } else if (this.#onabortWrapper === null && next !== null) {
-        const wrapper = (ev) => {
-          if (typeof this.#onabort === "function") {
-            this.#onabort.call(this, ev);
-          }
-        };
-        this.#onabortWrapper = wrapper;
-        this.addEventListener("abort", wrapper);
+      const handler = this.#onabort;
+      if (handler !== null && next === null) {
+        this.removeEventListener("abort", handler.wrapper);
+        this.#onabort = null;
+      } else if (handler !== null) handler.fn = next;
+      else if (next !== null) {
+        const added = {fn: next, wrapper: ev => { added.fn.call(this, ev); }};
+        this.addEventListener("abort", added.wrapper);
+        this.#onabort = added;
       }
-      this.#onabort = next;
     }
 
     throwIfAborted() {
@@ -636,27 +625,30 @@ export function init(bridge) {
       // may be collected without interrupting propagation to descendants.
       const roots = new Set();
       for (const sig of list) {
-        if (!sig.#sources) roots.add(sig);
-        else for (const ref of sig.#sources) {
+        const sources = sig.#links?.sources;
+        if (!sources) roots.add(sig);
+        else for (const ref of sources) {
           const source = AbortSignal.#source(ref);
           if (source) roots.add(source);
         }
       }
       const out = createAbortSignal(false, undefined);
-      out.#sources = [];
-      out.#key = new WeakRef(out);
+      const own = AbortSignal.#link(out);
+      own.sources = [];
+      own.key = new WeakRef(out);
       for (const root of roots) {
-        const deps = root.#dependents ??= new Map();
-        if (deps.size >= root.#nextPrune) {
+        const links = AbortSignal.#link(root);
+        const deps = links.dependents ??= new Map();
+        if (deps.size >= links.nextPrune) {
           for (const key of deps.keys()) {
             if (key.deref() === undefined) deps.delete(key);
           }
-          root.#nextPrune = 16 + deps.size * 2;
+          links.nextPrune = 16 + deps.size * 2;
         }
-        deps.set(out.#key, undefined);
+        deps.set(own.key, undefined);
         // A live composite must keep inline producers reachable, even
         // when callers poll aborted instead of registering an observer.
-        out.#sources.push(root.#producer ? root : new WeakRef(root));
+        own.sources.push(links.producer ? root : new WeakRef(root));
       }
       return out;
     }

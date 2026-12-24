@@ -197,16 +197,28 @@ test('assertions retain mode and count',async t => {
 // moving heap. Collect at every allocation to expose a pointer held too long.
 #[test]
 fn native_value_paths_match_node_and_survive_every_collection() {
-    let file = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/native-values.mjs");
-    for stress in ["0", "1"] {
-        let out = crate::compat::trusted(Command::new(ibex_bin()))
-            .env("IBEX_GC_STRESS", stress)
-            .arg(file)
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "{out:?}");
-        assert_eq!(out.stdout, b"ok\n");
+    // Report every failure at once: CI builds platforms and features that a
+    // local run does not.
+    let mut failures = Vec::new();
+    for name in [
+        "native-values.mjs", "host-leaves.mjs", "node-globals.mjs", "module-calls.mjs", "module-constructs.mjs",
+        "inspect-plain.mjs", "stream-delivery.mjs", "error-stacks.mjs", "env-proxy.mjs", "microtask-context.mjs", "microtask-queue.mjs", "remembered-values.mjs", "abort-signals.mjs", "url-parse.mjs", "checkpoint-order.mjs", "byte-leaves.mjs",
+        #[cfg(feature = "net")]
+        "dict-methods.mjs",
+    ] {
+        let file = format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
+        for stress in ["0", "1"] {
+            let out = crate::compat::trusted(Command::new(ibex_bin()))
+                .env("IBEX_GC_STRESS", stress)
+                .arg(&file)
+                .output()
+                .unwrap();
+            if !out.status.success() || out.stdout != b"ok\n" {
+                failures.push(format!("{name}, GC stress {stress}: {out:?}"));
+            }
+        }
     }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 // @ref LLP 0001#8 — import reads bypass the export getter's frame. Live and
@@ -290,6 +302,7 @@ fn fast_paths_match_the_paths_they_replace() {
         "array-sorting.mjs",
         "enumeration-and-text.mjs",
         "iterator-helpers.mjs",
+        "typed-array-subclasses.mjs",
         "iterators-and-copies.mjs",
         "json-indent.mjs",
         "native-limits.mjs",

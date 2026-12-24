@@ -51,6 +51,21 @@ pub(super) fn is_clone_record(vm: &mut Vm, val: Value) -> bool {
     get_prop_by_atom(vm, global, key).as_ptr() == val.as_ptr()
 }
 
+/// The object behind any number of proxies, or `None` for any other value and
+/// for a revoked proxy.
+pub fn target(vm: &Vm, proxy: Value) -> Option<Value> {
+    let mut value = proxy;
+    while is_proxy(vm, value) {
+        // SAFETY: the check above found a live proxy cell.
+        let cell = unsafe { &*(vm.heap.ptr_to_raw(value.as_ptr()?) as *const ProxyCell) };
+        if cell.header.extra != 0 || cell.target.is_null() {
+            return None;
+        }
+        value = Value::from_object(cell.target);
+    }
+    (value.as_ptr() != proxy.as_ptr()).then_some(value)
+}
+
 /// Unified ECMAScript `IsCallable` check: true for `Closure`, `NativeFn`, and callable `Proxy`
 /// (including revoked proxies whose original target was callable; safely handles nested proxies).
 #[inline]

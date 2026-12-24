@@ -43,6 +43,9 @@ pub struct MicrotaskJob {
     pub arg: Value,
     pub child: HeapPtr32,
     pub is_reject: bool,
+    /// The host queued this callback. It takes no argument, and a throw goes
+    /// to the function given to [`crate::promise::set_failure_handler`].
+    pub host: bool,
 }
 
 /// All GC roots owned by a `Vm`, separated from `Heap` for borrow-clean GC tracing.
@@ -189,6 +192,7 @@ pub struct Vm {
     pub(crate) iter_obj_shape: u32,
     pub(crate) iter_result_shape: u32,
     pub(crate) match_props_shape: u32,
+    pub(crate) descriptor_shapes: [u32; 2],
     pub(crate) date_obj_shape: u32,
     pub(crate) fast_array_iter_epoch: u32,
     pub(crate) for_in_obj_proto_epoch: u32,
@@ -211,6 +215,7 @@ pub struct Vm {
     pub(crate) regexp_trial: Option<crate::subsystems::RegExpTrial>,
     pub(crate) regexp_scratch: Option<crate::regexp_exec::ExecScratch>,
     pub(crate) external_natives: Vec<crate::host::ExternalNativeEntry>,
+    pub(crate) host_leaf: Option<crate::host_leaf::Handler>,
     pub(crate) join: crate::array_generic::JoinState,
     pub(crate) interrupt_handle: Option<crate::interrupt::InterruptHandle>,
     pub(crate) interrupted_abort: bool,
@@ -589,6 +594,7 @@ impl Vm {
             overdraw_exceeded: false,
             restore_unlimited_after_drain: false,
             null_proto_root_shape: 0,
+            descriptor_shapes: [0; 2],
             iter_obj_shape: 0,
             iter_result_shape: 0,
             match_props_shape: 0,
@@ -616,6 +622,7 @@ impl Vm {
             external_natives: cfg.external_natives.into_iter().map(|(name, func)| {
                 crate::host::ExternalNativeEntry { name: Some(name), func }
             }).collect(),
+            host_leaf: None,
             join: crate::array_generic::JoinState::default(),
             interrupt_handle: None,
             interrupted_abort: false,

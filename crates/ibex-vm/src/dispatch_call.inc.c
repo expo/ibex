@@ -681,6 +681,8 @@ L_enter_construct: ;
                 }
             }
         }
+        slow_dst = dst; slow_ret_ip = ip + OP_LEN_CONSTRUCT;
+        TRY_MODULE_CONSTRUCT(regs[base], 0, &regs[base + 2], argc, 0);
         PREP_SLOW();
         uint64_t r;
         int ready = ibex_slow_begin_construct(vm, regs[base], &regs[base + 2], argc, dst, &r);
@@ -779,6 +781,11 @@ L_enter_construct: ;
                 fp = snxt; regs = snxt->regs; ics = sfm->ics;
                 if (__builtin_expect(--budget == 0u, 0)) { REFILL_BUDGET_AT(scode); }
                 NEXT_AT(scode);
+            }
+            if ((bid == BID_CALL_SUPER || bid == BID_CALL_SUPER_SPREAD) && argc >= 2u
+                && (regs[base + 1] & PTAG_MASK) == PTAG_OBJECT) {
+                slow_dst = dst; slow_ret_ip = ret_ip;
+                TRY_MODULE_CONSTRUCT(regs[base], regs[base + 1], &regs[base + 2], argc - 2u, bid == BID_CALL_SUPER_SPREAD);
             }
             if (bid == BID_CALL_SUPER || bid == BID_CALL_SUPER_SPREAD) {
                 uint64_t br;

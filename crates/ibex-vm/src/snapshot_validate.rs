@@ -624,26 +624,28 @@ fn validate_snapshot_image(
                                     .into(),
                             ));
                         }
-                    } else if aux != 0 {
+                    } else if aux != 0 && extra != BuiltinId::HostLeaf as u32 {
                         return Err(VmError::Verify(
                             "IBS0 non-HostCap NativeFn has non-zero aux".into(),
                         ));
                     }
                     if (flags & ibex_heap::FLAG_NF_BOUND_PTR) != 0
+                        && extra != BuiltinId::HostLeaf as u32
                         && extra != BuiltinId::PromiseResolveDirect as u32
                         && extra != BuiltinId::PromiseRejectDirect as u32
                     {
                         return Err(VmError::Verify(
-                            "IBS0 NativeFn FLAG_NF_BOUND_PTR requires PromiseResolveDirect/PromiseRejectDirect"
+                            "IBS0 NativeFn FLAG_NF_BOUND_PTR requires HostLeaf or a direct Promise resolver"
                                 .into(),
                         ));
                     }
-                    if (extra == BuiltinId::PromiseResolveDirect as u32
+                    if (extra == BuiltinId::HostLeaf as u32
+                        || extra == BuiltinId::PromiseResolveDirect as u32
                         || extra == BuiltinId::PromiseRejectDirect as u32)
                         && (flags & ibex_heap::FLAG_NF_BOUND_PTR) == 0
                     {
                         return Err(VmError::Verify(
-                            "IBS0 direct Promise resolver NativeFn missing FLAG_NF_BOUND_PTR".into(),
+                            "IBS0 HostLeaf or direct Promise resolver NativeFn missing FLAG_NF_BOUND_PTR".into(),
                         ));
                     }
                     if extra == BuiltinId::BoundCallback as u32 {
@@ -1238,11 +1240,14 @@ fn validate_snapshot_image(
                 if (cell.flags & ibex_heap::FLAG_NF_BOUND_PTR) != 0 {
                     let bp = rd_ptr(buf, off + 12)?;
                     check_not_host_slots(bp)?;
+                    // A leaf always calls its fallback on a miss, so that one cannot be null.
+                    let leaf = cell.extra == BuiltinId::HostLeaf as u32;
+                    let kind = if leaf { CellKind::Closure } else { CellKind::Promise };
                     validate_ptr_kind(
                         &cells,
                         bp,
-                        true,
-                        |k| k == CellKind::Promise,
+                        !leaf,
+                        |k| k == kind,
                         "NativeFn.bound_ptr",
                     )?;
                 }

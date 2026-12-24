@@ -35,17 +35,22 @@ export function init(host, handle) {
       });
     },
   });
+  // The domain module fills these in when it loads. Most programs never load
+  // it, and looking up a missing name on `ctx` would be slow in every callback.
+  const domains = ctx.domains = {resume:undefined, link:undefined, callback:undefined, listening:undefined};
   const hooks = new Set();
   let nextId = 1;
-  const root = {id:1, trigger:0, resource:{}, stores:new Map()};
+  const root = {id:1, trigger:0, resource:{}, stores:new Map(), dispatch:undefined};
   let current = root;
   let enabled = false;
 
+  let setContext = dispatch => { host.asyncContext(dispatch); };
+  if (host.leaf) setContext = host.leaf(setContext,"asyncContext","");
   function activate(frame) {
     // A Promise reaction holds this closure from registration until delivery.
     // Recreate the VM's private reference on snapshot restore as well.
     frame.dispatch ||= (fn, ...args) => invoke(frame, fn, undefined, args);
-    host.asyncContext(frame.dispatch);
+    setContext(frame.dispatch);
     current = frame;
   }
   function enable() {
@@ -59,13 +64,13 @@ export function init(host, handle) {
     const saved = current;
     if (saved !== frame) activate(frame);
     try {
-      ctx.resumeDomain?.(saved);
+      domains.resume?.(saved);
       if (receiver === undefined && !args.length) return fn();
       return Reflect.apply(fn, receiver, args);
     } catch (err) {
       // Network callbacks may have entered a new request domain. Deliver
       // before restoring the listener's frame or falling back to HTTP 500.
-      if (!hostEvent || !ctx.domainListening?.()) throw err;
+      if (!hostEvent || !domains.listening?.()) throw err;
       ctx.uncaught(err);
     } finally { if (current !== saved) activate(saved); }
   }
@@ -74,10 +79,10 @@ export function init(host, handle) {
       throw Object.assign(new TypeError('The "' + name + '" argument must be of type function'), {code:"ERR_INVALID_ARG_TYPE"});
   }
   function update(store, value) {
-    const stores = new Map(current.stores);
+    const {id,trigger,resource,stores:outer} = current;
+    const stores = outer.size ? new Map(outer) : new Map();
     stores.set(store._key,value);
-    const {id,trigger,resource} = current;
-    return {id,trigger,resource,stores};
+    return {id,trigger,resource,stores,dispatch:undefined};
   }
   function restore(key, previous, entered) {
     if (current === entered) return activate(previous);
@@ -179,7 +184,7 @@ export function init(host, handle) {
       const id = ++nextId;
       const resource = token === wrap ? owner : this;
       this._frame = {id, trigger, resource, stores:current.stores};
-      ctx.linkDomain?.(resource);
+      domains.link?.(resource);
       if (hooks.size) notify("init", id, type, trigger, resource);
     }
     asyncId() { return this._frame.id; }
@@ -214,7 +219,7 @@ export function init(host, handle) {
 
   // @ref LLP 0019.003#61-native-addons — a native context retains its resource
   // and creation-time stores. An unscoped callback starts with empty stores.
-  const destroyed = [];
+  const destroyed = handle.destroyQueue = [];
   const unscoped = resource => ({id:0, trigger:0, resource, stores:new Map()});
   ctx.nativeAsync = {
     init(name,resource) {
@@ -231,7 +236,7 @@ export function init(host, handle) {
       try {
         return invoke(frame || unscoped(receiver), () => {
           if (frame && hooks.size) notify("before",frame.id);
-          owner = ctx.callbackDomain?.(receiver);
+          owner = domains.callback?.(receiver);
           owner?.enter();
           const result = Reflect.apply(fn,receiver,args);
           owner?.exit();
@@ -291,7 +296,7 @@ export function init(host, handle) {
     };
   }
   function captureTick(fn,args) {
-    if (ctx.standalone && !hooks.size && !ctx.linkDomain) {
+    if (ctx.standalone && !hooks.size && !domains.link) {
       const resource = {callback:fn,args:args.length ? args : undefined};
       return {fn,args,frame:{id:++nextId,trigger:current.id,resource,stores:current.stores,dispatch:undefined}};
     }
@@ -313,7 +318,7 @@ export function init(host, handle) {
     outer = saved;
   }
   function runTick(tick) {
-    if (hooks.size || ctx.resumeDomain) {
+    if (hooks.size || domains.resume) {
       endTicks();
       captureTask(ctx.turn(tick.fn,!tick.args.length),tick.frame,tick.args)();
       return;
@@ -327,12 +332,32 @@ export function init(host, handle) {
     } catch (err) { ctx.uncaught(err); }
     deferDestroy(frame.id);
   }
+  let enqueueMicrotask;
+  // The VM calls the active dispatcher with each queued callback. Queue under
+  // one that enters the task's own frame, so that nothing else wraps it.
+  // @ref LLP 0019.003#43-async-context — one closure per tracked microtask
+  function queueTracked(callback) {
+    const frame = new AsyncResource("Microtask")._frame;
+    setContext(fn => {
+      if (hooks.size || domains.resume) return ctx.turn(captureTask(fn,frame,[]),true)();
+      const saved = current;
+      activate(frame);
+      let failed = false, error;
+      try { fn(); } catch (err) { failed = true; error = err; }
+      if (current !== saved) activate(saved);
+      deferDestroy(frame.id);
+      if (failed) ctx.uncaught(error);
+    });
+    try { enqueueMicrotask(callback); }
+    finally { setContext(current.dispatch); }
+  }
   // A host installed into an already locked VM keeps its frozen binding.
   if (Object.getOwnPropertyDescriptor(globalThis,"queueMicrotask")?.writable) {
-    const enqueue = globalThis.queueMicrotask;
-    globalThis.queueMicrotask = Object.freeze({
+    const enqueue = enqueueMicrotask = globalThis.queueMicrotask;
+    const {queueMicrotask} = {
       queueMicrotask(callback) {
         validate(callback,"callback");
+        if (enabled && ctx.standalone && !hooks.size && !domains.link) return queueTracked(callback);
         const run = enabled ? captureTask(callback,new AsyncResource("Microtask")._frame,[]) : callback;
         // Drop the VM reaction value. A microtask leaves its async scope
         // before reporting an uncaught exception, unlike a next tick.
@@ -340,7 +365,12 @@ export function init(host, handle) {
           try { run(); } catch (err) { ctx.uncaught(err); }
         } : () => { run(); });
       },
-    }.queueMicrotask);
+    };
+    // Outside an async context the VM queues a plain function as it is. The
+    // second argument here installs what the wrapper above does on a throw.
+    if (host.leaf && ctx.standalone) host.asyncContext(undefined,err => { ctx.uncaught(err); });
+    globalThis.queueMicrotask = Object.freeze(host.leaf && ctx.standalone ?
+      host.leaf(queueMicrotask,"queueMicrotask","queueMicrotask") : queueMicrotask);
   }
 
   // @ref LLP 0019.003#43-async-context — synchronous crypto jobs have
@@ -702,10 +732,10 @@ function installCapture(ctx, AsyncLocalStorage) {
 // @ref LLP 0019.003#43-async-context — only the active domain travels
 // with a continuation. Its synchronous parents stay on the calling stack.
 function installDomains(ctx, storage, releasePrimary) {
-  const {proc,EventEmitter} = ctx;
+  const {proc,EventEmitter,domains} = ctx;
   const state = () => storage.getStore();
   const set = (stack,active = stack[stack.length - 1]) => storage.enterWith({stack,active});
-  ctx.resumeDomain = saved => {
+  domains.resume = saved => {
     const {stack,active} = state();
     if (stack.length > 1) set([active]);
     // With no domain to enter, retain the idle loop's empty state.
@@ -785,7 +815,7 @@ function installDomains(ctx, storage, releasePrimary) {
 
   // Install event ownership only on first import. Explicit membership
   // also works for emitters that predate that import.
-  ctx.linkDomain = resource => {
+  domains.link = resource => {
     const owner = state().active;
     if (owner && Object.isExtensible(resource)) link(resource,owner);
   };
@@ -839,10 +869,10 @@ function installDomains(ctx, storage, releasePrimary) {
     reject(owner,reason);
     return true;
   };
-  ctx.callbackDomain = receiver => {
+  domains.callback = receiver => {
     const owner = receiver.domain;
     return owner instanceof Domain ? owner : undefined;
   };
-  ctx.domainListening = listening;
+  domains.listening = listening;
   return {api,listening,capture};
 }

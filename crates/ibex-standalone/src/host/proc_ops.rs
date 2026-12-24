@@ -452,6 +452,7 @@ fn inspect_container(vm: &mut Vm, value: Value, detailed: bool, limit: usize) ->
                 }
                 if vm.roots.atoms.symbol_for_atom(atom).is_some()
                     || vm.roots.atoms.get_str(atom) == "__proto__"
+                    || vm.roots.atoms.get_str(atom).starts_with(|c: char| c.is_ascii_digit())
                     || desc.attrs & PROP_ACCESSOR == 0
                         && ibex_vm::object::read_own_slot(vm, ptr, desc.slot).is_object()
                 {
@@ -464,179 +465,6 @@ fn inspect_container(vm: &mut Vm, value: Value, detailed: bool, limit: usize) ->
     }
 }
 
-// @ref LLP 0019.003#3-built-in-identity-and-discovery — resolve the caller in its original source file.
-#[cfg(feature = "builder")]
-pub(super) type ExpressionFinder = for<'a> fn(&'a str, &str, u32, u32) -> Option<&'a str>;
-
-// @ref LLP 0019.003#63-script-contexts — a suspended caller can live
-// on another thread. Resolve metadata there, without passing VM values.
-pub(super) struct Site {
-    frame: ibex_vm::inspect_hooks::ResolvedFrame,
-    source_url: Option<String>,
-    expression: Option<String>,
-    construct: bool,
-    toplevel: bool,
-}
-
-pub(super) fn capture(
-    vm: &Vm,
-    span: std::ops::Range<usize>,
-    count: usize,
-    #[cfg(feature = "builder")] mut expression: Option<ExpressionFinder>,
-) -> Vec<Site> {
-    let mut frames = Vec::new();
-    vm.capture_raw_stack(&mut frames);
-    let top = vm.live_stack_depth();
-    let mut sites = Vec::new();
-    let mut wrapper = None;
-    #[cfg(feature = "builder")]
-    let contexts = super::native_state::NativeState::get(vm).map(|s| &s.contexts);
-    for (depth, raw) in frames.into_iter().rev().enumerate() {
-        let index = top - depth - 1;
-        if index < span.start || sites.len() >= count {
-            break;
-        }
-        if index >= span.end {
-            continue;
-        }
-        #[cfg(feature = "builder")]
-        if let Some(state) = contexts {
-            state.append_callback(index + 1, &mut sites, count);
-            if sites.len() >= count {
-                break;
-            }
-        }
-        if wrapper.take() == Some(raw.mod_id) {
-            continue;
-        }
-        let mut frame = vm.resolve_frame(raw);
-        // @ref LLP 0019.003#3-built-in-identity-and-discovery — these
-        // resumable helpers have no source span. They must not consume
-        // a stackTraceLimit slot or reach user source map consumers.
-        if frame.line == 0 {
-            match frame.fn_name.as_str() {
-                // On first entry the driver has already supplied this
-                // function's position. The caller of AsyncRun is its
-                // wrapper. Resumed continuations have no such caller.
-                "<async_run>" => {
-                    wrapper = Some(raw.mod_id);
-                    continue;
-                }
-                "<async_step>" | "<async_executor>" | "<async_fulfilled>"
-                | "<async_rejected>" | "<async_gen_run>" | "<async_gen_executor>"
-                | "<async_gen_step>" | "<mod_run_dep>" | "<mod_import_lazy>"
-                | "<mod_resolve_ns>" | "<ibex-module-graph>" => continue,
-                _ => {}
-            }
-        }
-        #[cfg(feature = "builder")]
-        if contexts.is_some_and(|state| state.is_bridge(raw.mod_id, &frame.fn_name)) {
-            continue;
-        }
-        if let Some(file) = vm.modules[raw.mod_id as usize].view().debug_func_source_file(raw.fn_id) {
-            frame.source_file = file;
-        }
-        #[cfg(feature = "builder")]
-        let source_url = contexts.and_then(|c| c.filenames.get(&raw.mod_id))
-            .map(|file| std::mem::replace(&mut frame.source_file, file.clone()));
-        // @ref LLP 0019.003#33-assertions — only the first application
-        // call can supply the text of a failed assertion.
-        #[cfg(feature = "builder")]
-        let text = if frame.source_file.is_empty() {
-            None
-        } else {
-            expression.take().and_then(|find| {
-                let text = vm.frame_source(raw)?;
-                find(text, &frame.source_file, frame.line, frame.col).map(str::to_owned)
-            })
-        };
-        #[cfg(not(feature = "builder"))]
-        let (source_url, text) = (None, None);
-        let receiver = vm.roots.frames[index].this_val;
-        sites.push(Site {
-            frame, source_url, expression: text,
-            construct: ibex_vm::stack_trace::is_constructor_frame(vm, index),
-            toplevel: receiver.is_undefined() || receiver.is_null()
-                || receiver.as_ptr() == Some(vm.roots.intrinsics.global_obj),
-        });
-    }
-    sites
-}
-
-pub(super) fn call_sites(
-    vm: &mut Vm,
-    count: usize,
-    skip: Option<Value>,
-    structured: bool,
-    #[cfg(feature = "builder")] expression: Option<ExpressionFinder>,
-) -> Result<Value, Value> {
-    use ibex_heap::ElementsKind;
-    use ibex_value::HeapPtr32;
-    use ibex_vm::array::{alloc_array, array_push};
-
-    // Compare closures before allocating. The default skip omits the
-    // getCallSites or captureStackTrace wrapper.
-    let live = &vm.roots.frames[..vm.live_stack_depth()];
-    let end = match skip {
-        None => Some(live.len().saturating_sub(1)),
-        Some(ctor) => live.iter().rposition(|f| f.closure == ctor),
-    };
-    #[cfg(feature = "builder")]
-    let sites = end.map_or_else(Vec::new, |end| {
-        super::script_context::capture_stack(vm, end, count, expression)
-    });
-    #[cfg(not(feature = "builder"))]
-    let sites = capture(vm, 0..end.unwrap_or(0), count);
-    let arr = alloc_array(vm, sites.len(), ElementsKind::PackedValues)
-        .map_err(|_| throw_io(vm, "Cannot allocate call sites"))?;
-    let root = vm.push_root(Value::from_object(arr));
-    let result = (|| {
-        for Site {frame, source_url, expression, construct, toplevel} in sites {
-            let obj = alloc_object_with_proto(vm, HeapPtr32::NULL, 6)
-                .map_err(|_| throw_io(vm, "Cannot allocate call site"))?;
-            let site = vm.push_root(Value::from_object(obj));
-            if structured {
-                if let Some(url) = source_url {
-                    let url = alloc_str_val(vm, &url)?;
-                    set_prop(vm, site, "sourceURL", url)?;
-                }
-                set_prop(vm, site, "construct", Value::from_bool(construct))?;
-                set_prop(vm, site, "toplevel", Value::from_bool(toplevel))?;
-            }
-            if let Some(text) = expression {
-                let value = alloc_str_val(vm, &text)?;
-                set_prop(vm, site, "expression", value)?;
-            }
-            let name = match frame.fn_name.as_str() {
-                "<module>" | "<anonymous>" | "<ibex-module-graph>" => "",
-                name => name,
-            };
-            let id = frame.mod_id.to_string();
-            for (key, val) in [
-                ("functionName", name),
-                ("scriptId", &id),
-                ("scriptName", &frame.source_file),
-            ] {
-                let string = alloc_str_val(vm, val)?;
-                set_prop(vm, site, key, string)?;
-            }
-            for (key, n) in [
-                ("lineNumber", frame.line),
-                ("columnNumber", frame.col),
-                ("column", frame.col),
-            ] {
-                set_prop(vm, site, key, Value::from_f64(n as f64))?;
-            }
-            let ptr = vm.root_at(root).as_ptr().unwrap();
-            array_push(vm, ptr, vm.root_at(site))
-                .map_err(|_| throw_io(vm, "Cannot store call site"))?;
-            vm.pop_roots(site);
-        }
-        Ok(vm.root_at(root))
-    })();
-    vm.pop_roots(root);
-    result
-}
 
 // @ref LLP 0019.003#3-built-in-identity-and-discovery — measure the process separately from the VM budget.
 fn resident_bytes() -> Option<u64> {
@@ -725,11 +553,17 @@ pub fn dispatch_proc(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Valu
         }
         OP_ASYNC_CONTEXT => {
             let dispatch = args.first().copied().unwrap_or(Value::UNDEFINED);
+            if let Some(&handler) = args.get(1) {
+                ibex_vm::promise::set_failure_handler(vm, handler)
+                    .map_err(|_| throw_io(vm, "Cannot install a microtask failure handler"))?;
+                return Ok(Value::UNDEFINED);
+            }
             ibex_vm::promise::set_async_context(vm, dispatch)
                 .map_err(|_| throw_io(vm, "Cannot capture async context"))?;
             Ok(Value::UNDEFINED)
         }
-        OP_CALL_SITES => call_sites(
+        OP_CALL_SITES if args.first().is_some_and(|v| v.is_object()) => super::call_sites::saved_sites(vm, args[0]),
+        OP_CALL_SITES => super::call_sites::call_sites(
             vm,
             args.first()
                 .and_then(|v| v.as_f64())
@@ -915,6 +749,9 @@ pub fn dispatch_proc(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Valu
         }
         OP_IS_PROXY => {
             let value = args.first().copied().unwrap_or(Value::UNDEFINED);
+            if args.len() > 1 {
+                return Ok(ibex_vm::proxy::target(vm, value).unwrap_or(Value::UNDEFINED));
+            }
             Ok(Value::from_bool(ibex_vm::proxy::is_proxy(vm, value)))
         }
         OP_NATIVE_ERROR => {
@@ -950,6 +787,24 @@ pub fn dispatch_proc(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Valu
                 ..Default::default()
             };
             let value = args.first().copied().unwrap_or(Value::UNDEFINED);
+            let layout = ibex_vm::inspect_fmt::InspectLayout {
+                break_length: limit(5, 80, opts.max_bytes),
+                numeric_separator: args.get(6).and_then(|v| v.as_bool()).unwrap_or(false),
+                show_collapsed_array_length: false,
+            };
+            // A plain tree that fits on the line reads the same from either
+            // formatter. The walk keeps nine columns for the enclosing field.
+            if let Some(level) = args.get(8).and_then(|v| v.as_f64()) {
+                let hook = args.get(9).and_then(|v| v.as_symbol()).map(|s| vm.roots.atoms.intern_symbol(s));
+                let (depth, items) = (opts.max_depth.min(16), opts.max_array_items);
+                if ibex_vm::inspect_fmt::is_plain_tree(vm, value, hook, depth, items, &mut 64) {
+                    let text = ibex_vm::inspect_fmt::format_inspect_with_layout(vm, value, &opts, layout);
+                    if !text.contains('\n') && text.len() + level as usize * 2 + 9 <= layout.break_length.min(4096) {
+                        return alloc_str_val(vm, &text);
+                    }
+                }
+                return Ok(Value::UNDEFINED);
+            }
             // The optional result slot requests a standalone descriptor walk.
             // Otherwise return the regular bounded string, including for
             // native objects and opaque proxies.
@@ -958,11 +813,6 @@ pub fn dispatch_proc(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Valu
             {
                 return Ok(Value::from_f64(kind as u8 as f64));
             }
-            let layout = ibex_vm::inspect_fmt::InspectLayout {
-                break_length: limit(5, 80, opts.max_bytes),
-                numeric_separator: args.get(6).and_then(|v| v.as_bool()).unwrap_or(false),
-                show_collapsed_array_length: false,
-            };
             let text = ibex_vm::inspect_fmt::format_inspect_with_layout(vm, value, &opts, layout);
             alloc_str_val(vm, &text)
         }

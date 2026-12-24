@@ -202,7 +202,33 @@ export function init(standalone = false, heapLimit = 0x7fffffff) {
     pendingDeprecation = pending;
     proc = process;
     modules = builtins;
+    if (host.leaf) leaves();
     return Object.freeze({add: value => { marked.add(value); }, has: value => marked.has(value)});
+  }
+  // @ref LLP 0019.003#32-binary-data — the VM reads or writes a plain number
+  // itself, and calls the JavaScript method for everything else.
+  function leaves() {
+    for (const [name, op] of [["toString","text"],["equals","equals"],["compare","compare"],["write","write"]])
+      Object.defineProperty(Buffer.prototype,name,{value:host.leaf(Buffer.prototype[name],op,name)});
+    for (const name of ["indexOf","includes","fill","copy"])
+      Object.defineProperty(Buffer.prototype,name,{value:host.leaf(Buffer.prototype[name],name,name)});
+    Object.defineProperty(Buffer.prototype,"subarray",{value:host.leaf(Buffer.prototype.subarray,"subarray","subarray",shared)});
+    slab[1] = shared;
+    if (pooling) for (const name of ["from","alloc","allocUnsafe","concat"])
+      Buffer[name] = name === "from" ? host.leaf(Buffer.from,name,name,Buffer,slab) : host.leaf(Buffer[name],name,name);
+    Buffer.prototype.toLocaleString = Buffer.prototype.toString;
+    Buffer.isBuffer = host.leaf(Buffer.isBuffer,"isBuffer","isBuffer");
+    Buffer.byteLength = host.leaf(Buffer.byteLength,"byteLength","byteLength");
+    const number = (name, op) => {
+      const leaf = Buffer.prototype[name] = host.leaf(Buffer.prototype[name],op,name);
+      if (name.includes("UInt")) Buffer.prototype[name.replace("UInt","Uint")] = leaf;
+    };
+    for (let op = 0; op < 8; op++)
+      number((op & 4 ? "write" : "read") + (op & 1 ? "BigInt64" : "BigUInt64") + (op & 2 ? "LE" : "BE"),64 + op);
+    ["Int8","UInt8","Int16","UInt16","Int32","UInt32","Float","Double"].forEach((type, kind) => {
+      for (const end of kind < 2 ? [""] : ["BE","LE"]) for (const write of [0,1])
+        number((write ? "write" : "read") + type + end,kind + (end === "LE" ? 8 : 0) + write * 16);
+    });
   }
   function sizeOf(size) {
     if (typeof size !== "number") invalidType("size","of type number",size);
@@ -214,19 +240,48 @@ export function init(standalone = false, heapLimit = 0x7fffffff) {
   }
   // @ref LLP 0019.003#32-binary-data — reserve before reading array
   // elements. Their getters may recursively allocate from the same pool.
-  let pool, poolBytes, cursor = 0;
+  let pool;
+  // The pool's bytes, Buffer.prototype, the next offset and the size. Sizes
+  // below half of that follow this pool's rules while `Buffer.poolSize` still
+  // equals it, so common calls skip every check that a refill has made.
+  // The last entry is set when `concat` found only the slab too full.
+  // Keep in sync with host/pool.rs, which reserves from the same array.
+  const slab = [undefined,undefined,0,0,0];
+  let small = 0, view;
+  function refill(capacity) {
+    pool = new ArrayBuffer(capacity);
+    slab[0] = new Uint8Array(pool);
+    marked.add(pool);
+    slab[2] = 0;
+    if (host?.bufferView) {
+      view = host.bufferView;
+      slab[3] = capacity;
+      small = capacity >>> 1;
+    }
+  }
   // Encode a short string straight into the slab. Undefined means that it
   // does not fit, or needs the permissive decoders.
   function poolString(value, mode) {
     const capacity = Buffer.poolSize;
+    const poolBytes = slab[0], cursor = slab[2];
     if (!poolBytes || !Number.isSafeInteger(capacity) || capacity <= 0 || capacity >= heapLimit) return;
     const end = Math.min(pool.byteLength,cursor + (capacity >>> 1) - 1);
     if (value.length > end - cursor) return;
     const out = host.bufferPut(poolBytes,value,mode,cursor,end,shared);
-    if (out) cursor += Math.ceil(out.length / 8) * 8;
+    if (out) slab[2] = cursor + Math.ceil(out.length / 8) * 8;
     return out;
   }
   function allocate(size, owned) {
+    if (typeof size === "number" && size < small && size > 0 && size >>> 0 === size && owned === undefined && Buffer.poolSize === slab[3]) {
+      const start = slab[2], end = start + size;
+      if (end <= slab[3]) {
+        const out = view(slab[0],start,end,shared);
+        if (out) {
+          slab[2] = end + 7 & -8;
+          return out;
+        }
+      }
+    }
     const n = sizeOf(size);
     const capacity = Buffer.poolSize;
     if (!pooling || !n || !Number.isSafeInteger(capacity) || capacity <= 0 ||
@@ -235,14 +290,10 @@ export function init(standalone = false, heapLimit = 0x7fffffff) {
       // supplies fresh, exact storage. A caller's view always gets copied.
       return owned ? setPrototypeOf(owned,FastBuffer.prototype) : new FastBuffer(n);
     }
-    if (!pool || n > pool.byteLength - cursor) {
-      pool = new ArrayBuffer(capacity);
-      poolBytes = new Uint8Array(pool);
-      marked.add(pool);
-      cursor = 0;
-    }
-    const out = host?.bufferView?.(poolBytes,cursor,cursor + n,shared) || new FastBuffer(pool,cursor,n);
-    cursor += Math.ceil(n / 8) * 8;
+    if (!pool || n > pool.byteLength - slab[2]) refill(capacity);
+    const cursor = slab[2];
+    const out = host?.bufferView?.(slab[0],cursor,cursor + n,shared) || new FastBuffer(pool,cursor,n);
+    slab[2] = cursor + Math.ceil(n / 8) * 8;
     if (owned) out.set(owned);
     return out;
   }
@@ -281,7 +332,7 @@ export function init(standalone = false, heapLimit = 0x7fffffff) {
     const enc = typeof encoding === "string" && encoding ? requireEncoding(encoding) : "utf8";
     // Host UTF-8 decoding succeeds only on ASCII, one byte per code unit.
     const ascii = enc === "utf8";
-    if (asBuffer && poolBytes && host.bufferPut) {
+    if (asBuffer && slab[0] && host.bufferPut) {
       const out = poolString(value,ascii ? 0 : codecMode(enc));
       if (out) return out;
     }
@@ -389,6 +440,14 @@ export function init(standalone = false, heapLimit = 0x7fffffff) {
     concat: function concat(list, totalLength) {
       if (!Array.isArray(list)) invalidType("list", "an instance of Array", list);
       if (!list.length) return new FastBuffer(0);
+      if (slab[4]) {
+        slab[4] = 0;
+        if (Buffer.poolSize === slab[3]) {
+          refill(slab[3]);
+          const out = host.bufferConcat(Buffer,list);
+          if (out) return out;
+        }
+      }
       if (totalLength !== undefined) fillIndex("length",totalLength,bufferConstants.MAX_LENGTH);
       // @ref LLP 0019.003#32-binary-data — count the underlying views, not an
       // application-defined length. Read each list entry only once.
@@ -808,8 +867,7 @@ export function init(standalone = false, heapLimit = 0x7fffffff) {
     throw Object.assign(err, {code:"ERR_OUT_OF_RANGE"});
   }
   function bufferIndex(key, n, low, high) {
-    if (typeof n !== "number")
-      throw Object.assign(new TypeError('The "' + key + '" argument must be of type number'), {code:"ERR_INVALID_ARG_TYPE"});
+    if (typeof n !== "number") invalidType(key,"of type number",n);
     if (!Number.isInteger(n) && (Number.isNaN(n) || Number.isFinite(n))) bufferRange(key, "an integer", n);
     if (high < 0)
       throw Object.assign(new RangeError("Attempt to access memory outside buffer bounds"), {code:"ERR_BUFFER_OUT_OF_BOUNDS"});
@@ -830,8 +888,10 @@ export function init(standalone = false, heapLimit = 0x7fffffff) {
     bufferIndex("offset", offset, 0, buf.length - n);
   }
   function checkWrite(buf, value, offset, n, low, high) {
-    bufferIndex("offset", offset, 0, buf.length - n);
+    // Node checks the value first, after the type of a one-byte offset.
+    if (n === 1 && typeof offset !== "number") invalidType("offset","of type number",offset);
     if (value < low || value > high) bufferRange("value", ">= " + low + " and <= " + high, value);
+    bufferIndex("offset", offset, 0, buf.length - n);
   }
   const fixed = {
     UInt8: [function(offset = 0) {

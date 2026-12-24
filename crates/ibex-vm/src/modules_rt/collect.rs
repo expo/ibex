@@ -6,6 +6,7 @@ impl Vm {
     /// Pin JS values you plan to use afterwards. Pass the number of modules the
     /// host keeps by ID (e.g. a template prefix). IDs in the discarded suffix
     /// can be reused. Earlier modules remain in place, even across gaps.
+    /// Any `RawFrame` the host saved into that suffix is stale afterwards.
     ///
     /// @ref LLP 0005.001#tier-2--heap-reclaimable-native-callback-captures — scan after compaction, when queued and pinned closures are live.
     pub fn collect_unused_modules(&mut self, keep_prefix: usize) -> Result<usize, VmError> {

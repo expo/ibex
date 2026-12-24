@@ -173,8 +173,8 @@ export function init(host, handle) {
         ? base.slice(0, -suffix.length) : base;
     }
     function parse(input) {
-      const s = convert(pathString(input));
-      const offset = rootOf(s).end;
+      const s = win ? convert(pathString(input)) : pathString(input);
+      const offset = win ? rootOf(s).end : s[0] === sep ? 1 : 0;
       const root = input.slice(0,offset);
       let end = s.length;
       while (end > offset && s[end - 1] === sep) end--;
@@ -209,12 +209,16 @@ export function init(host, handle) {
       if (s.startsWith("\\\\") && s[2] !== "?" && s[2] !== ".") return "\\\\?\\UNC\\" + s.slice(2);
       return s;
     }
-    return {
+    const dialect = {
       sep, delimiter:win ? ";" : ":", normalize, join, resolve, relative, dirname, basename,
       isAbsolute: input => rootOf(convert(pathString(input))).absolute,
       extname: input => extension(basename(input)), parse, format, toNamespacedPath,
       _makeLong:toNamespacedPath,
     };
+    // @ref LLP 0019.003#31-paths — the host answers short ASCII POSIX paths.
+    if (!win && host.leaf) for (const name of ["normalize","join","resolve","relative","dirname","basename","isAbsolute","extname"])
+      dialect[name] = host.leaf(dialect[name],name,name);
+    return dialect;
   }
   const posix = pathDialect(false), win32 = pathDialect(true);
   posix.posix = win32.posix = posix;
@@ -259,11 +263,15 @@ export function init(host, handle) {
       return legacyConstants;
     },
   });
+  // Kept in variables of their own, so the VM can answer without entering this module.
+  let {platform, arch} = getOsInfo();
+  handle._ctx.refreshPlatform = () => { ({platform, arch} = getOsInfo()); };
+  const captured = (name,fn) => host.leaf ? host.leaf(fn,"captured",name) : fn;
   const osMod = {
     get constants() { return getOsConstants(); },
     get EOL() { return getOsInfo().eol; },
-    platform: () => getOsInfo().platform,
-    arch: () => getOsInfo().arch,
+    platform: captured("platform",() => platform),
+    arch: captured("arch",() => arch),
     availableParallelism: () => getOsInfo().parallelism,
     endianness: () => getOsInfo().endianness,
     homedir: () => getOsInfo().homedir,
@@ -394,13 +402,14 @@ export function init(host, handle) {
       }
       return result;
     };
-    for (const key of ["arch","platform","availableParallelism","endianness","homedir","tmpdir",
-      "hostname","type","machine","version","release","totalmem","freemem","uptime"]) {
-      const value = osMod[key];
-      value[Symbol.toPrimitive] = () => value();
-    }
   } else {
     osMod.cpus = () => [{model:"cpu", speed:0, times:{user:0, nice:0, sys:0, idle:0, irq:0}}];
+  }
+  // Windows has no osQuery, so some of these are missing there.
+  for (const key of ["arch","platform","availableParallelism","endianness","homedir","tmpdir",
+    "hostname","type","machine","version","release","totalmem","freemem","uptime"]) {
+    const value = osMod[key];
+    if (value) value[Symbol.toPrimitive] = () => value();
   }
 
   // --- node:fs ---

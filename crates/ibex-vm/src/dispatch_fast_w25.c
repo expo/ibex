@@ -1289,7 +1289,9 @@ int ibex_pic_get_obj_non_obj_ool(
         memcpy(&proto, obj + 8, 4);
         memcpy(&props, obj + 16, 4);
         if (props == 0u && proto == vm->weakmap_proto) synth = SYNTH_SHAPE_WEAKMAP;
-    } else if (kind == CELL_TYPED_ARRAY && (meta & (FLAG_TA_AUTO_LEN | FLAG_TA_CUSTOM_PROTO)) == 0u) {
+    } else if (kind == CELL_WEAKSET) {
+        if (rd_u32(obj + 16) == 0u) synth = WEAKSET_KEY(rd_u32(obj + 8));
+    } else if (kind == CELL_TYPED_ARRAY && (meta & FLAG_TA_AUTO_LEN) == 0u) {
         uint32_t ab_off, props;
         memcpy(&ab_off, obj + 8, 4);
         memcpy(&props, obj + 32, 4);
@@ -1301,7 +1303,7 @@ int ibex_pic_get_obj_non_obj_ool(
             const uint8_t *_ep; uint32_t _el;
             if ((ab_meta & 0xffu) == CELL_ARRAY_BUFFER && (ab_meta & FLAG_AB_RESIZABLE) == 0u
                 && ept_resolve_buffer_ro(vm, ab_h, &_ep, &_el)) {
-                synth = SYNTH_SHAPE_TYPED_ARRAY;
+                synth = TYPED_ARRAY_KEY(obj, meta);
             }
         }
     } else if (kind == CELL_NATIVE_FN || kind == CELL_CLOSURE) {

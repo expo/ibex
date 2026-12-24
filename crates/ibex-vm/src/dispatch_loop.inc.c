@@ -12,12 +12,17 @@
     const uint8_t *frame_code;
 #endif
 #if defined(__aarch64__) && !defined(IBEX_JIT)
-    NumericMemo numeric = {0};
-    DistancePlan distance_plan = {0};
-    PrefixPlan prefix_plan = {0};
+    /* Calls between modules enter here, so clear only the field each plan
+     * checks before it reads any other. */
+    NumericMemo numeric;
+    DistancePlan distance_plan;
+    PrefixPlan prefix_plan;
+    numeric.code = NULL;
+    distance_plan.head = prefix_plan.head = NULL;
 #endif
 #if defined(__aarch64__) && (!defined(IBEX_JIT) || defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__))
-    KeyFilterPlan filter_plan = {0};
+    KeyFilterPlan filter_plan;
+    filter_plan.head = NULL;
 #endif
     uint32_t slow_fn_id = 0u, slow_argc = 0u;
     uint64_t slow_callee = ETAG_UNDEFINED, slow_this = ETAG_UNDEFINED;
@@ -222,6 +227,7 @@ L_call_setter_slow: {
         if (__builtin_expect(--budget == 0u, 0)) { REFILL_BUDGET_AT(scode); }
         NEXT_AT(scode);
     }
+    TRY_MODULE_SETTER(slow_callee, slow_this, slow_abuf);
     PREP_SLOW(); vm->fuel_budget_left = budget;
     uint16_t satom = (*ip == OP_PUT_BY_ID8) ? (uint16_t)ip[3] : rd_u16(ip + 3);
     uint8_t sic = (*ip == OP_PUT_BY_ID8) ? ip[4] : ip[5];
@@ -392,6 +398,29 @@ L_call_native_slow: {
                     NEXT_AT(slow_ret_ip);
                 }
                 break;
+            }
+            case BID_HOST_LEAF: {
+                uint32_t leaf = (uint32_t)nhdr >> 16;
+                uint64_t lres = ETAG_UNDEFINED;
+                int hit;
+                if (leaf & HOST_LEAF_NUMBER) {
+                    hit = host_leaf_number(vm, cage, leaf, slow_this, slow_args, slow_argc, &lres);
+                } else if (leaf == HOST_LEAF_SAME) {
+                    hit = slow_argc >= 2u && inline_try_object_is(slow_args[0], slow_args[1], &lres) && lres == ETAG_TRUE;
+                    lres = ETAG_UNDEFINED;
+                } else if (leaf == HOST_LEAF_CAPTURED) {
+                    hit = host_leaf_captured(cage, slow_callee, &lres) && lres != ETAG_UNDEFINED;
+                } else {
+                    PREP_SLOW();
+                    hit = ibex_host_leaf(vm, leaf, slow_this, slow_args, slow_argc, &lres);
+                    CHECK_SLOW_STATUS();
+                }
+                if (__builtin_expect(hit, 1)) {
+                    regs[slow_dst] = lres;
+                    NEXT_AT(slow_ret_ip);
+                }
+                slow_callee = PTAG_OBJECT | rd_u32(nf + OFF_NF_BOUND_CAP);
+                goto L_call_native_slow;
             }
             case BID_PROMISE_RESOLVE_DIRECT: {
                 uint32_t p_off; memcpy(&p_off, nf + OFF_NF_BOUND_CAP, 4);

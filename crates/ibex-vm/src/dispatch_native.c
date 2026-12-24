@@ -255,7 +255,7 @@ IBEX_NATIVE_ROUTER {
     case BID_ARRAY_FILL:
     case BID_ARRAY_SHIFT: case BID_STRING_FROM_CHAR_CODE: case BID_FUNCTION_APPLY:
     case BID_PROMISE_RESOLVE: case BID_REFLECT_GET: case BID_DECODE_URI_COMPONENT:
-    case BID_WEAKMAP_GET: case BID_WEAKMAP_SET: case BID_WEAKMAP_HAS:
+    case BID_WEAKMAP_GET: case BID_WEAKMAP_SET: case BID_WEAKMAP_HAS: case BID_WEAKSET_HAS:
         return ibex_try_call_extra_fast(vm, cage, bid, slow_this, slow_args, slow_argc, out_res);
     case BID_PARSE_FLOAT: case BID_GLOBAL_IS_FINITE: case BID_ARRAY_CONCAT:
     case BID_NUMBER_CTOR: case BID_BOOLEAN_CTOR: case BID_NUMBER_TO_FIXED:

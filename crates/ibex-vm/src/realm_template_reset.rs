@@ -160,6 +160,7 @@ impl Vm {
         self.iter_obj_shape = tmpl.iter_obj_shape;
         self.iter_result_shape = tmpl.iter_result_shape;
         self.match_props_shape = 0;
+        self.descriptor_shapes = [0; 2];
         self.state.match_props_shape = 0;
         self.date_obj_shape = 0;
         self.fast_array_iter_epoch = 0;
@@ -570,6 +571,7 @@ impl Vm {
                 iter_obj_shape: _iter_obj_restored,
                 iter_result_shape: _iter_res_restored,
                 match_props_shape: _match_props_reset,
+                descriptor_shapes: _descriptor_shapes_reset,
                 date_obj_shape: _date_obj_shape_reset,
                 fast_array_iter_epoch: _fast_arr_epoch_reset,
                 for_in_obj_proto_epoch,
@@ -592,6 +594,7 @@ impl Vm {
                 regexp_trial: _regexp_trial_preserved,
                 regexp_scratch,
                 external_natives: _ext_natives_restored,
+                host_leaf: _,
                 join: _join_cleared,
                 interrupt_handle: _host_preserved_interrupt,
                 interrupted_abort,

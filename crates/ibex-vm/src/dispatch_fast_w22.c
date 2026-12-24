@@ -371,7 +371,7 @@ int32_t ibex_try_drain_c_microtasks_fast(VmState *vm, CallFrame *base_fp, uint64
                 base_fp->this_val = ETAG_UNDEFINED;
                 uint64_t fmeta = (uint64_t)cfid | ((uint64_t)fregs << 32);
                 memcpy(&base_fp->fn_id, &fmeta, 8);
-                base_fp->argc = 1u;
+                base_fp->argc = job.pad ? 0u : 1u; /* a host job takes no argument */
                 base_fp->mod_id = cmod;
 
                 vm->fp = base_fp;
@@ -416,7 +416,7 @@ int32_t ibex_try_drain_c_microtasks_fast(VmState *vm, CallFrame *base_fp, uint64
                 if (__builtin_expect(st == DISPATCH_OK, 1)) break;
                 vm->fp = prev_fp; vm->entry_fp = prev_entry_fp; vm->cur_ip = prev_cur_ip;
                 vm->status = st;
-                return -st;
+                return -(st | (job.pad ? 0x100 : 0)); /* HOST_JOB in promise.rs */
             }
         }
 

@@ -177,7 +177,7 @@ fn forward_keeps_late_then_lookup_and_fuel() {
             }
             #[cfg(not(feature = "jit"))]
             if !batch {
-                vm.set_interrupt_handle(Some(crate::interrupt::InterruptHandle::new()));
+                vm.set_deadline(Some(std::time::Instant::now() + std::time::Duration::from_secs(3600)));
             }
             HITS.set(0);
             REUSED.set(0);

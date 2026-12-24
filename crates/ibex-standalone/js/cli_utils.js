@@ -13,7 +13,7 @@ export function init(host, handle, listenerAccess, comparisons) {
 
   const eventTypeError = what => Object.assign(new TypeError("Invalid " + what), {code:"ERR_INVALID_ARG_TYPE"});
   if (listenerAccess) {
-    listenerAccess.enableSignalProxies(host.isProxy);
+    listenerAccess.enableSignalProxies(value => host.isProxy(value,true));
     // @ref LLP 0019.003#4-scheduling — let every listener finish before
     // routing a thrown value or rejected callback to uncaughtException.
     listenerAccess.reportErrorsWith(error => proc.nextTick(() => { throw error; }));

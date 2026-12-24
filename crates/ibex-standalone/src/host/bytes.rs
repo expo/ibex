@@ -1,5 +1,6 @@
 //! @ref LLP 0019.003#32-binary-data — bulk operations over bounded Uint8Array views.
 //! No guest call or allocation can intervene between validation and the last access.
+use core::cell::Cell;
 use ibex_heap::{CellHeader, CellKind, EPT_KIND_BUFFER, TypedArrayCell, TypedArrayKind};
 use ibex_value::{HeapPtr32, Value};
 use ibex_vm::{
@@ -23,6 +24,7 @@ pub(super) const VIEW: u16 = 195;
 pub(super) const PUT: u16 = 196;
 pub(super) const COPY: u16 = 197;
 pub(super) const NEW: u16 = 198;
+pub(super) const CONCAT: u16 = 200;
 
 pub(super) const OPS: &[(&str, u16)] = &[
     ("bufferRepeat", REPEAT),
@@ -38,6 +40,7 @@ pub(super) const OPS: &[(&str, u16)] = &[
     ("bufferPut", PUT),
     ("bufferCopy", COPY),
     ("bufferNew", NEW),
+    ("bufferConcat", CONCAT),
 ];
 
 struct Span {
@@ -94,7 +97,7 @@ pub(super) fn read_target(vm: &mut Vm, view: Value, len: usize) -> Option<&mut [
     }
 }
 
-fn index(v: Value) -> Option<usize> {
+pub(super) fn index(v: Value) -> Option<usize> {
     let n = v.as_f64()?;
     (n >= 0.0 && n <= u32::MAX as f64 && n.fract() == 0.0).then_some(n as usize)
 }
@@ -135,6 +138,71 @@ pub(super) fn find(vm: &Vm, args: &[Value]) -> Option<Value> {
     Some(Value::from_f64(found.map_or(-1.0, |i| i as f64)))
 }
 
+/// The bytes of a view with no properties of its own, such as another `length`.
+pub(super) fn plain(vm: &Vm, view: Value) -> Option<&[u8]> {
+    let bytes = bytes(vm, view)?;
+    // SAFETY: bytes accepts only a live typed-array cell.
+    let ta = unsafe { &*(vm.heap.ptr_to_raw(view.as_ptr()?) as *const TypedArrayCell) };
+    ta.props.is_null().then_some(bytes)
+}
+
+pub(super) fn ascii(vm: &Vm, value: Value) -> Option<&[u8]> {
+    if !value.is_string() {
+        return None;
+    }
+    // SAFETY: the live string is only read during this borrow of the VM.
+    let (raw, wide, _, _) = unsafe { ibex_vm::string::string_parts(&vm.heap, value.as_ptr()?) };
+    (!wide && raw.is_ascii()).then_some(raw)
+}
+
+/// `indexOf` and `includes` for a byte, ASCII text or another view, searching
+/// from the start or a position inside the Buffer.
+pub(super) fn position(vm: &mut Vm, this: Value, args: &[Value], includes: bool) -> Result<Option<Value>, Value> {
+    let found = (|| {
+        let (needle, from) = match *args {
+            [needle] => (needle, 0),
+            [needle, from] => (needle, index(from)?),
+            _ => return None,
+        };
+        let haystack = plain(vm, this)?;
+        let rest = haystack.get(from..).filter(|rest| !rest.is_empty())?;
+        let at = if let Some(n) = index(needle) {
+            memchr::memchr(n as u8, rest)
+        } else {
+            let needle = ascii(vm, needle).or_else(|| plain(vm, needle)).filter(|n| !n.is_empty())?;
+            memchr::memmem::find(rest, needle)
+        };
+        Some((at.map(|i| from + i), rest.len()))
+    })();
+    let Some((at, len)) = found else {
+        return Ok(None);
+    };
+    charge(vm, len)?;
+    Ok(Some(if includes {
+        Value::from_bool(at.is_some())
+    } else {
+        Value::from_f64(at.map_or(-1.0, |i| i as f64))
+    }))
+}
+
+/// Fill a whole Buffer with one byte or ASCII character.
+pub(super) fn fill(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Option<Value>, Value> {
+    let &[value] = args else { return Ok(None) };
+    let byte = index(value).map(|n| n as u8).or_else(|| match ascii(vm, value)? {
+        &[byte] => Some(byte),
+        _ => None,
+    });
+    let (Some(byte), Some(len)) = (byte, plain(vm, this).map(<[u8]>::len)) else {
+        return Ok(None);
+    };
+    let Some(target) = read_target(vm, this, len) else {
+        return Ok(None);
+    };
+    target.fill(byte);
+    charge(vm, len)?;
+    Ok(Some(this))
+}
+
 // @ref LLP 0019.003#32-binary-data — make a Buffer over fresh zeroed storage
 // in one step. The shim passes the prototype, and allocates large ones itself.
 pub(super) fn new(vm: &mut Vm, args: &[Value]) -> Option<Value> {
@@ -168,8 +236,62 @@ pub(super) fn view(vm: &mut Vm, args: &[Value]) -> Option<Value> {
     subview(vm, source, start, end.saturating_sub(start), proto)
 }
 
+const BUFFER_PROTOTYPE: &str = "\0@bufferPrototype";
+
+/// Let [`slice`] recognize `Buffer.prototype`, whatever else shares its
+/// methods, or give `Buffer` the state of its pool.
+pub(super) fn mark(vm: &mut Vm, owner: Value, state: Option<Value>) -> Result<(), ibex_heap::gc::OutOfMemory> {
+    let Some(owner) = owner.as_ptr().filter(|_| owner.is_object()) else {
+        return Ok(());
+    };
+    let (name, value) = match state {
+        Some(state) => (super::pool::STATE, state),
+        None => (BUFFER_PROTOTYPE, Value::TRUE),
+    };
+    let atom = vm.roots.atoms.intern_internal(name);
+    ibex_vm::object::put_own_prop_with_attrs(vm, owner, atom, value, 0)
+}
+
+/// The key of a mark. `slot` is where this thread remembers it.
+pub(super) fn mark_atom(vm: &Vm, name: &str, slot: usize) -> Option<u32> {
+    thread_local! {
+        static HINTS: [Cell<u32>; 3] = const { [const { Cell::new(0) }; 3] };
+    }
+    HINTS.with(|hints| ibex_vm::host_leaf::mark_atom(vm, name, &hints[slot]))
+}
+
+/// The prototype of a view that inherits directly from `Buffer.prototype`.
+fn buffer_prototype(vm: &Vm, view: Value) -> Option<HeapPtr32> {
+    span(vm, view)?;
+    // SAFETY: span accepts only a live typed-array cell.
+    let proto = unsafe { (*(vm.heap.ptr_to_raw(view.as_ptr()?) as *const TypedArrayCell)).proto };
+    let atom = mark_atom(vm, BUFFER_PROTOTYPE, 0)?;
+    // SAFETY: a typed array's prototype is null or a live cell.
+    let header = unsafe { *(vm.heap.ptr_to_raw((!proto.is_null()).then_some(proto)?) as *const CellHeader) };
+    if header.kind() != Some(CellKind::Object) {
+        return None;
+    }
+    vm.shapes.lookup(header.extra, atom)?;
+    Some(proto)
+}
+
+/// True for a plain Buffer, false for a primitive, and otherwise for the shim.
+pub(super) fn is_buffer(vm: &Vm, value: Value) -> Option<Value> {
+    if !value.is_object() {
+        return Some(Value::FALSE);
+    }
+    buffer_prototype(vm, value).map(|_| Value::TRUE)
+}
+
+/// `subarray` on a plain Buffer. A subclass or other view runs the shim.
+pub(super) fn slice(vm: &mut Vm, this: Value, args: &[Value]) -> Option<Value> {
+    let proto = buffer_prototype(vm, this)?;
+    let at = |i: usize| args.get(i).copied().unwrap_or(Value::UNDEFINED);
+    view(vm, &[this, at(0), at(1), Value::from_object(proto)])
+}
+
 // The caller has checked that the range lies inside a live Uint8Array.
-fn subview(vm: &mut Vm, source: Value, start: usize, len: usize, proto: Value) -> Option<Value> {
+pub(super) fn subview(vm: &mut Vm, source: Value, start: usize, len: usize, proto: Value) -> Option<Value> {
     // SAFETY: span accepts only a typed-array cell, and nothing has allocated since.
     let ta = unsafe { &*(vm.heap.ptr_to_raw(source.as_ptr()?) as *const TypedArrayCell) };
     let (buffer, offset) = (ta.buffer, ta.byte_offset as usize + start);
@@ -182,7 +304,7 @@ fn subview(vm: &mut Vm, source: Value, start: usize, len: usize, proto: Value) -
 }
 
 // Allocating the view can move the prototype, so read it back from a root.
-fn with_proto(
+pub(super) fn with_proto(
     vm: &mut Vm,
     proto: Value,
     alloc: impl FnOnce(&mut Vm) -> Result<HeapPtr32, ibex_heap::gc::OutOfMemory>,
@@ -192,7 +314,9 @@ fn with_proto(
     let proto = vm.root_at(root);
     vm.pop_roots(root);
     let (view, proto) = (view.ok()?, proto.as_ptr().filter(|_| proto.is_object())?);
-    ibex_vm::object::set_prototype_of(vm, view, proto).ok()?;
+    // SAFETY: both allocators return a new typed-array cell, and the rooted
+    // prototype is an object.
+    unsafe { ibex_vm::object::set_new_typed_array_prototype(vm, view, proto) };
     Some(Value::from_object(view))
 }
 
@@ -427,7 +551,7 @@ pub(super) fn swap(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
     Ok(Value::TRUE)
 }
 
-fn charge(vm: &mut Vm, len: usize) -> Result<(), Value> {
+pub(super) fn charge(vm: &mut Vm, len: usize) -> Result<(), Value> {
     let units = len as u64 / 2048 * 8;
     if units != 0 && vm.charge_runtime_fuel(units).is_err() {
         return Err(Value::UNDEFINED);

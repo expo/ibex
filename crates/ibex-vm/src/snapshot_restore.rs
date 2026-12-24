@@ -457,6 +457,7 @@ pub fn restore_snapshot_with_caps(
     vm.sync_atom_aux_bytes().map_err(|_| VmError::OutOfMemory)?;
     vm.symbols = symbols;
     vm.shapes = shapes;
+    vm.descriptor_shapes = [0; 2];
     vm.roots.promise_settled = promise_settled;
     vm.roots.combinator_remaining = combinator_remaining;
     vm.roots.bound_preset_bytes = crate::aux_budget::bound_callbacks_preset_bytes(&bound_callbacks);

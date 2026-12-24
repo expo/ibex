@@ -559,7 +559,7 @@ int ibex_aot_pic_get_synth_cell(
         memcpy(&proto, o + 8, 4);
         memcpy(&props, o + 20, 4);
         if (props == 0u && proto == vm->promise_proto) synth = SYNTH_SHAPE_PROMISE;
-    } else if (kind == CELL_TYPED_ARRAY && (meta & (FLAG_TA_AUTO_LEN | FLAG_TA_CUSTOM_PROTO)) == 0u) {
+    } else if (kind == CELL_TYPED_ARRAY && (meta & FLAG_TA_AUTO_LEN) == 0u) {
         uint32_t ab_off, props;
         memcpy(&ab_off, o + 8, 4);
         memcpy(&props, o + 32, 4);
@@ -571,7 +571,7 @@ int ibex_aot_pic_get_synth_cell(
             const uint8_t *_ep;
             uint32_t _el;
             if ((abm & 0xffu) == CELL_ARRAY_BUFFER && (abm & FLAG_AB_RESIZABLE) == 0u
-                && ept_resolve_buffer_ro(vm, abh, &_ep, &_el)) synth = SYNTH_SHAPE_TYPED_ARRAY;
+                && ept_resolve_buffer_ro(vm, abh, &_ep, &_el)) synth = TYPED_ARRAY_KEY(o, meta);
         }
     } else if (kind == CELL_ARRAY_BUFFER && (meta & FLAG_AB_SHARED) == 0u) {
         uint32_t proto, props;

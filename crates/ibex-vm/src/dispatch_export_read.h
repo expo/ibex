@@ -2,21 +2,6 @@
 #define IBEX_EXPORT_READ_H
 /* An import reads a namespace property whose getter returns one captured cell.
  * @ref LLP 0001#8 — charge the getter's entry tick, and keep its stack check. */
-/* Read a captured cell, as an import of another module's binding does. */
-IBEX_ALWAYS_INLINE int captured_cell(
-    const uint8_t *cage, uint64_t closure, uint32_t index, uint64_t *value
-) {
-    uint32_t capture, kind, sv;
-    memcpy(&capture, cage + (uint32_t)closure + OFF_CL_UPVALS + (size_t)index * 4u, 4);
-    if ((capture & STAG_MASK) != STAG_CELL) return 0;
-    const uint8_t *cell = cage + (capture & ~7u);
-    memcpy(&kind, cell, 4);
-    if ((kind & 0xffu) != CELL_UPVAL_CELL) return 0;
-    memcpy(&sv, cell + OFF_UPVAL_VALUE, 4);
-    if (sv == SV_EMPTY) return 0;
-    *value = unpack_sv(cage, sv);
-    return 1;
-}
 /* Match the two bodies that `compile_module_export_getter` gives a local binding.
  * Returns the value's capture index, with EXPORT_READY set when the next capture
  * must hold `true` first, or -1. An uninitialized one runs the real getter, which throws. */

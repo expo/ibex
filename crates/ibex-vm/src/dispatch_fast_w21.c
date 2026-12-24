@@ -1142,7 +1142,9 @@ int ibex_rt_instanceof_fast(
             e->rhs_props_shape != psh || e->proto_epoch != vm->proto_epoch
                 || e->rhs_proto != rproto,
             0)) {
-        return 0;
+        /* Classes often share a shape, so the recorder keeps the entry it replaces next door. */
+        e = &vm->instanceof_cache[INSTANCEOF_CACHE_INDEX(psh) ^ 1u];
+        if (e->rhs_props_shape != psh || e->proto_epoch != vm->proto_epoch || e->rhs_proto != rproto) return 0;
     }
     /* ES2024 OrdinaryHasInstance checks Type(lhs) is Object BEFORE reading rhs.prototype. */
     if ((lhs & PTAG_MASK) != PTAG_OBJECT) {

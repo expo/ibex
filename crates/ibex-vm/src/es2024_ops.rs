@@ -114,6 +114,7 @@ pub fn is_generator_closure(vm: &Vm, ptr: HeapPtr32) -> bool {
 
 /// Returns true if `val` is a constructor per ES2024 `IsConstructor`.
 pub fn is_constructor(vm: &Vm, val: Value) -> bool {
+    let val = crate::host_leaf::original(vm, val);
     if !val.is_object() {
         return false;
     }
@@ -861,6 +862,7 @@ pub fn builtin_reflect_construct(vm: &mut Vm, args: &[Value]) -> Result<Value, V
     let target = args.first().copied().unwrap_or(Value::UNDEFINED);
     let arg_list = args.get(1).copied().unwrap_or(Value::UNDEFINED);
     let new_target = args.get(2).copied().unwrap_or(target);
+    let [target, new_target] = [target, new_target].map(|f| crate::host_leaf::original(vm, f));
     if !is_constructor(vm, target) {
         return Err(vm.make_type_error("Reflect.construct target is not a constructor"));
     }

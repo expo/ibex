@@ -553,11 +553,7 @@ pub fn set_prototype_of(vm: &mut Vm, obj_ptr: HeapPtr32, new_proto: HeapPtr32) -
                     }
                     Some(CellKind::Array) => (*(raw as *mut ArrayCell)).proto = new_proto,
                     Some(CellKind::NativeFn) => (*(raw as *mut NativeFnCell)).proto = new_proto,
-                    Some(CellKind::TypedArray) => {
-                        let ta = &mut *(raw as *mut ibex_heap::TypedArrayCell);
-                        ta.proto = new_proto;
-                        ta.header.meta |= ibex_heap::FLAG_TA_CUSTOM_PROTO;
-                    }
+                    Some(CellKind::TypedArray) => write_typed_array_proto(raw, new_proto),
                     Some(CellKind::ArrayBuffer) => (*(raw as *mut ibex_heap::ArrayBufferCell)).proto = new_proto,
                     Some(CellKind::RegExp) => (*(raw as *mut ibex_heap::RegExpCell)).proto = new_proto,
                     Some(CellKind::Promise) => (*(raw as *mut ibex_heap::PromiseCell)).proto = new_proto,
@@ -578,6 +574,28 @@ pub fn set_prototype_of(vm: &mut Vm, obj_ptr: HeapPtr32, new_proto: HeapPtr32) -
         _ => {}
     }
     Ok(())
+}
+
+/// Inline caches key on the flag: without it, they would find the methods of
+/// the default prototype here.
+///
+/// # Safety
+/// `raw` must point to a live typed-array cell.
+unsafe fn write_typed_array_proto(raw: *mut u8, proto: HeapPtr32) {
+    let ta = unsafe { &mut *(raw as *mut ibex_heap::TypedArrayCell) };
+    ta.proto = proto;
+    ta.header.meta |= ibex_heap::FLAG_TA_CUSTOM_PROTO;
+}
+
+/// Give a typed array that nothing refers to yet another prototype. Being new,
+/// it is extensible and cannot already be on that prototype's chain.
+///
+/// # Safety
+/// `view` must be a live typed-array cell, and `proto` a live object.
+pub unsafe fn set_new_typed_array_prototype(vm: &mut Vm, view: HeapPtr32, proto: HeapPtr32) {
+    unsafe { write_typed_array_proto(vm.heap.ptr_to_raw(view), proto) };
+    vm.heap.write_barrier_ptr(view, proto);
+    mark_as_prototype_chain(vm, proto);
 }
 
 /// Lookup property `atom` on `receiver`, propagating any getter/Proxy exception cleanly.
@@ -851,7 +869,13 @@ fn get_prop_result_with_getter(
                     return crate::descriptor::read_own_prop_value(vm, receiver, props, desc);
                 }
             }
-            let synth = if props.is_null() && hdr.kind() == Some(CellKind::WeakMap) && proto == vm.roots.intrinsics.weakmap_proto { crate::abi::SYNTH_SHAPE_WEAKMAP } else { 0 };
+            // In lockstep with C, where WEAKSET_KEY names the prototype.
+            let synth = match hdr.kind() {
+                _ if !props.is_null() || proto.is_null() => 0,
+                Some(CellKind::WeakMap) if proto == vm.roots.intrinsics.weakmap_proto => crate::abi::SYNTH_SHAPE_WEAKMAP,
+                Some(CellKind::WeakSet) if proto.raw() < 0x3fff_ff00 => 0xc000_0003 | proto.raw(),
+                _ => 0,
+            };
             lookup_proto_chain(vm, receiver, proto, atom, if synth != 0 { pic } else { None }, synth)
         }
         Some(CellKind::WeakRef) => {

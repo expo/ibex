@@ -23,6 +23,7 @@
 #endif
 #include "dispatch_direct.h"
 #include "dispatch_fast_inline.h"
+#include "dispatch_host_leaf.h"
 #include "dispatch_string_unit.h"
 #include "dispatch_ctor_inline.h"
 #include "ibex_isa_gen.h"
@@ -137,7 +138,7 @@ static __attribute__((noinline)) int ibex_try_get_non_obj_cell(
     } else if (ck == CELL_PROMISE) {
         uint32_t proto, props; memcpy(&proto, obj + 8, 4); memcpy(&props, obj + 20, 4);
         if (props == 0u && proto == vm->promise_proto) synth = SYNTH_SHAPE_PROMISE;
-    } else if (ck == CELL_TYPED_ARRAY && (meta & (FLAG_TA_AUTO_LEN | FLAG_TA_CUSTOM_PROTO)) == 0u) {
+    } else if (ck == CELL_TYPED_ARRAY && (meta & FLAG_TA_AUTO_LEN) == 0u) {
         uint32_t ab_off, props; memcpy(&ab_off, obj + 8, 4); memcpy(&props, obj + 32, 4);
         if (ab_off != 0u && props == 0u) {
             const uint8_t *ab = cage + ab_off;
@@ -145,7 +146,7 @@ static __attribute__((noinline)) int ibex_try_get_non_obj_cell(
             const uint8_t *_ep; uint32_t _el;
             if ((ab_meta & 0xffu) == CELL_ARRAY_BUFFER && (ab_meta & FLAG_AB_RESIZABLE) == 0u
                 && ept_resolve_buffer_ro(vm, ab_h, &_ep, &_el)) {
-                synth = SYNTH_SHAPE_TYPED_ARRAY;
+                synth = TYPED_ARRAY_KEY(obj, meta);
             }
         }
     } else if (ck == CELL_ARRAY_BUFFER && (meta & FLAG_AB_SHARED) == 0u) {
@@ -154,6 +155,8 @@ static __attribute__((noinline)) int ibex_try_get_non_obj_cell(
     } else if (ck == CELL_WEAKMAP) {
         uint32_t proto, props; memcpy(&proto, obj + 8, 4); memcpy(&props, obj + 16, 4);
         if (props == 0u && proto == vm->weakmap_proto) synth = SYNTH_SHAPE_WEAKMAP;
+    } else if (ck == CELL_WEAKSET) {
+        if (rd_u32(obj + 16) == 0u) synth = WEAKSET_KEY(rd_u32(obj + 8));
     } else if (ck == CELL_NATIVE_FN || ck == CELL_CLOSURE) {
         uint32_t proto, props; memcpy(&proto, obj + 8, 4); memcpy(&props, obj + 16, 4);
         if (props != 0u) {
@@ -536,33 +539,10 @@ static __attribute__((noinline)) int ibex_try_call_super_fast(
         call_argc = cnt;
     } else {
         if (__builtin_expect(argc < 3u || (regs[base + 2] & PTAG_MASK) != PTAG_OBJECT, 0)) return 0;
-        const uint8_t *arr = cage + (uint32_t)regs[base + 2];
-        uint64_t ahdr; memcpy(&ahdr, arr, 8);
-        uint32_t ameta = (uint32_t)ahdr, alen = (uint32_t)(ahdr >> 32);
-        if (__builtin_expect((ameta & 0xffu) != CELL_ARRAY || alen > 16u, 0)) return 0;
-        if (alen > 0u) {
-            uint32_t st_off; memcpy(&st_off, arr + 12, 4);
-            if (__builtin_expect(st_off == 0u, 0)) return 0;
-            const uint8_t *st = cage + st_off;
-            uint32_t st_len; memcpy(&st_len, st + 8, 4);
-            if (__builtin_expect(alen > st_len, 0)) return 0;
-            uint32_t ek = ameta >> 16;
-            if (ek == 0u) {
-                for (uint32_t i = 0u; i < alen; i++) {
-                    double dv; memcpy(&dv, st + 16 + (size_t)i * 8u, 8);
-                    arg_buf[i] = f64_to_u64(dv);
-                }
-            } else if (ek == 1u) {
-                for (uint32_t i = 0u; i < alen; i++) {
-                    uint32_t sv; memcpy(&sv, st + 16 + (size_t)i * 4u, 4);
-                    arg_buf[i] = unpack_sv(cage, sv);
-                }
-            } else {
-                return 0;
-            }
-        }
+        int count = unpack_call_array(cage, regs[base + 2], arg_buf);
+        if (__builtin_expect(count < 0, 0)) return 0;
         call_args = arg_buf;
-        call_argc = alen;
+        call_argc = (uint32_t)count;
     }
     CallFrame *nxt = fp + 1;
     uint64_t *new_regs = regs + fp->num_regs;
@@ -871,12 +851,21 @@ static __attribute__((noinline)) int ibex_try_call_prop_mega_get(
 
 /* forward: 0 = call, 1 = Function.prototype.call, 2 = apply. */
 #define TRY_MODULE_CALL(target_, this_, args_, argc_, forward_) \
+    TRY_MODULE(ibex_try_module_call(vm, cage, fp, (target_), (this_), (args_), (argc_), (forward_), &_mb, &_mres))
+/* A zero this allocates the instance. */
+#define TRY_MODULE_CONSTRUCT(target_, this_, args_, argc_, spread_) \
+    TRY_MODULE(ibex_try_module_construct(vm, cage, fp, (target_), (this_), (args_), (argc_), (spread_), &_mb, &_mres))
+/* An assignment keeps its own value, not the setter's result. */
+#define TRY_MODULE_SETTER(target_, this_, value_) \
+    TRY_MODULE_THEN(ibex_try_module_call(vm, cage, fp, (target_), (this_), (value_), 1u, 0, &_mb, &_mres), (void)_mres)
+#define TRY_MODULE(enter_) TRY_MODULE_THEN(enter_, regs[slow_dst] = _mres)
+#define TRY_MODULE_THEN(enter_, store_) \
     do { \
         uint64_t _mres; uint32_t _mb = budget; \
         vm->cur_ip = ip; \
-        int _mk = ibex_try_module_call(vm, cage, fp, (target_), (this_), (args_), (argc_), (forward_), &_mb, &_mres); \
+        int _mk = (enter_); \
         budget = _mb; cage = vm->cage_base; \
-        if (__builtin_expect(_mk == 1, 1)) { regs[slow_dst] = _mres; NEXT_AT(slow_ret_ip); } \
+        if (__builtin_expect(_mk == 1, 1)) { store_; NEXT_AT(slow_ret_ip); } \
         if (_mk == 2) { \
             if (vm->status == DISPATCH_THROW) HANDLE_THROW(vm->exception); \
             return vm->status; \
@@ -1006,6 +995,7 @@ static __attribute__((noinline)) int ibex_try_call_prop_mega_get(
 extern int ibex_try_array_hof_fast(VmState *vm, uint8_t *cage, CallFrame *fp, const uint8_t *ret_ip, uint32_t nbid, uint64_t arr_v, const uint64_t *args, uint32_t argc, uint32_t *io_budget, uint64_t *out_res);
 extern int ibex_try_private_brand_init(VmState *vm, uint8_t *cage, uint64_t brand_v, uint64_t target_v, uint64_t *out_val);
 extern int ibex_try_module_call(VmState *vm, uint8_t *cage, CallFrame *fp, uint64_t target, uint64_t this_v, const uint64_t *args, uint32_t argc, int forward, uint32_t *io_budget, uint64_t *out);
+extern int ibex_try_module_construct(VmState *vm, uint8_t *cage, CallFrame *fp, uint64_t target, uint64_t this_v, const uint64_t *args, uint32_t argc, int spread, uint32_t *io_budget, uint64_t *out);
 extern int ibex_try_iter_next_closure_fast(VmState *vm, uint8_t *cage, CallFrame *fp, const uint8_t *ret_ip, uint64_t iter_v, uint64_t next_v, uint32_t *io_budget, uint64_t *out_val);
 extern int ibex_begin_proxy_call(VmState *vm, CallFrame *fp, uint64_t *regs, Pic4 *ics, const uint8_t *ret_ip, uint8_t dst, uint64_t proxy_v, uint64_t this_v, const uint64_t *call_args, uint32_t call_argc, CallFrame **out_nxt, const uint8_t **out_code, uint64_t *out_res);
 extern int ibex_try_coll_foreach_fast(VmState *vm, uint8_t *cage, CallFrame *fp, const uint8_t *ret_ip, uint32_t nbid, uint64_t col_v, const uint64_t *args, uint32_t argc, uint32_t *io_budget, uint64_t *out_res);

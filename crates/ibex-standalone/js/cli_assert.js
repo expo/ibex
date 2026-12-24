@@ -566,6 +566,8 @@ export function init(host, handle) {
         failure(a,b,op,arguments.length > 2 ? messageFor(a,b,message,args) : undefined,this,undefined,detail?.fields);
     };
   }
+  // @ref LLP 0019.003#3-built-in-identity-and-discovery — two identical values need no JavaScript.
+  if (host.leaf) methods.strictEqual = host.leaf(methods.strictEqual,"same","strictEqual");
   const exec = RegExp.prototype.exec;
   function matches(pattern,value) {
     return Reflect.apply(exec,pattern,[value]) !== null;

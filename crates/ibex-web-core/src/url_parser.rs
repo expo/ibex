@@ -91,14 +91,14 @@ fn encode_special_query(b: u8) -> bool {
 }
 
 fn encode_path(b: u8) -> bool {
-    encode_fragment(b) || matches!(b, b'#' | b'?' | b'{' | b'}')
+    encode_fragment(b) || matches!(b, b'#' | b'?' | b'^' | b'{' | b'}')
 }
 
 fn encode_userinfo(b: u8) -> bool {
     encode_path(b)
         || matches!(
             b,
-            b'/' | b':' | b';' | b'=' | b'@' | b'[' | b'\\' | b']' | b'^' | b'|'
+            b'/' | b':' | b';' | b'=' | b'@' | b'[' | b'\\' | b']' | b'|'
         )
 }
 
@@ -167,63 +167,41 @@ fn parse_host(raw: &str, special: bool) -> Result<String, &'static str> {
     Ok(lower)
 }
 
+/// A decimal, octal or hexadecimal part of an IPv4 address.
+fn ipv4_number(part: &str) -> Option<u64> {
+    let (digits, radix) = if let Some(hex) = part.strip_prefix("0x").or(part.strip_prefix("0X")) {
+        (hex, 16)
+    } else if part.len() > 1 && part.starts_with('0') {
+        (&part[1..], 8)
+    } else {
+        (part, 10)
+    };
+    if digits.is_empty() {
+        return (radix == 16).then_some(0);
+    }
+    if !digits.bytes().all(|b| (b as char).is_digit(radix)) {
+        return None;
+    }
+    // Every number too large for a u64 is out of range in the same way.
+    Some(u64::from_str_radix(digits, radix).unwrap_or(u64::MAX))
+}
+
 /// @ref LLP 0007.012#21-zero-re-parse-canonical-url-getters--zero-alloc-urlsearchparams-url_parserrs-url_apirs — stack-allocated IPv4 check
 fn try_parse_ipv4(s: &str) -> Result<Option<std::net::Ipv4Addr>, &'static str> {
-    // Fast-exit for ordinary domain names (e.g. "api.example.com"): last byte of a valid
-    // IPv4 literal must be an ASCII hex digit or trailing '.'.
-    let bytes = s.as_bytes();
-    let Some(&last_b) = bytes.last() else {
-        return Ok(None);
-    };
-    if !last_b.is_ascii_hexdigit() && last_b != b'.' {
-        return Ok(None);
-    }
-    let mut parts = [""; 4];
-    let mut n_parts = 0usize;
-    let mut trailing_empty = false;
-    for part in s.split('.') {
-        if n_parts < 4 {
-            parts[n_parts] = part;
-            n_parts += 1;
-        } else if part.is_empty() && !trailing_empty {
-            trailing_empty = true;
-        } else {
-            return Ok(None);
-        }
-    }
-    if !trailing_empty && n_parts > 0 && parts[n_parts - 1].is_empty() {
-        n_parts -= 1;
-    }
-    if n_parts == 0 {
+    // Only a host whose last label is a number can be an address, and then it
+    // has to be a valid one. A single trailing dot is ignored.
+    let host = s.strip_suffix('.').unwrap_or(s);
+    let last = host.rsplit('.').next().unwrap_or("");
+    let digits = !last.is_empty() && last.bytes().all(|b| b.is_ascii_digit());
+    if !digits && ipv4_number(last).is_none() {
         return Ok(None);
     }
     let mut nums = [0u64; 4];
-    for i in 0..n_parts {
-        let p = parts[i];
-        if p.is_empty() {
-            return Ok(None);
-        }
-        let parsed = if let Some(hex) = p.strip_prefix("0x").or_else(|| p.strip_prefix("0X")) {
-            if hex.is_empty() {
-                Some(0)
-            } else {
-                u64::from_str_radix(hex, 16).ok()
-            }
-        } else if p.len() > 1 && p.starts_with('0') {
-            if p.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
-                u64::from_str_radix(&p[1..], 8).ok()
-            } else {
-                None
-            }
-        } else if p.bytes().all(|b| b.is_ascii_digit()) {
-            p.parse::<u64>().ok()
-        } else {
-            None
-        };
-        match parsed {
-            Some(n) => nums[i] = n,
-            None => return Ok(None),
-        }
+    let mut n_parts = 0;
+    for part in host.split('.') {
+        let slot = nums.get_mut(n_parts).ok_or("invalid IPv4 address")?;
+        *slot = ipv4_number(part).ok_or("invalid IPv4 address")?;
+        n_parts += 1;
     }
     let last = nums[n_parts - 1];
     let max_last = 1u64 << (8 * (5 - n_parts));
@@ -554,6 +532,8 @@ impl ParsedUrl {
                 return Ok(out);
             }
             let (auth, path_raw) = if special {
+                // Further slashes are ignored, as they are after `scheme:`.
+                let after = after.trim_start_matches(['/', '\\']);
                 match after.find(['/', '\\']) {
                     Some(i) => (&after[..i], &after[i + 1..]),
                     None => (after, ""),
@@ -865,6 +845,84 @@ pub struct CanonicalHrefSlices<'a> {
     pub pathname: &'a str,
     pub search: &'a str,
     pub hash: &'a str,
+}
+
+/// Bytes that no part of a URL encodes, and that end no part.
+const PLAIN: [bool; 256] = {
+    let mut table = [false; 256];
+    let mut b = 0;
+    while b < 128 {
+        let c = b as u8;
+        table[b] = c.is_ascii_alphanumeric()
+            || matches!(c, b'-' | b'_' | b'.' | b'~' | b'!' | b'$' | b'&' | b'(' | b')' | b'*')
+            || matches!(c, b'+' | b',' | b';' | b'=' | b':' | b'@' | b'%' | b'/');
+        b += 1;
+    }
+    table
+};
+
+/// The href of an absolute HTTP URL that parsing would leave alone, except
+/// for an omitted root path. None means that the URL needs the parser, not
+/// that it is invalid.
+///
+/// @ref LLP 0019.003#31-paths — most URLs that a program parses are already normal
+pub fn canonical_http_href(input: &str) -> Option<std::borrow::Cow<'_, str>> {
+    let bytes = input.as_bytes();
+    let (start, default_port) = if bytes.starts_with(b"http://") {
+        (7, 80)
+    } else if bytes.starts_with(b"https://") {
+        (8, 443)
+    } else {
+        return None;
+    };
+    let run = |from: usize, allowed: fn(u8) -> bool| {
+        bytes[from..].iter().position(|&b| !allowed(b)).map_or(bytes.len(), |n| from + n)
+    };
+    let host = run(start, |b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.'));
+    // A last label that starts with a letter rules out every form of IPv4 address.
+    let label = bytes[start..host].rsplit(|&b| b == b'.').next()?;
+    if !label.first()?.is_ascii_lowercase() {
+        return None;
+    }
+    let mut at = host;
+    if bytes.get(at) == Some(&b':') {
+        let end = run(at + 1, |b| b.is_ascii_digit());
+        let port = input[at + 1..end].parse::<u16>().ok()?;
+        if bytes[at + 1] == b'0' || port == default_port {
+            return None;
+        }
+        at = end;
+    }
+    if at == bytes.len() {
+        return Some(format!("{input}/").into());
+    }
+    // A segment that starts with a dot or an escape may be "." or "..".
+    let path = run(at, |b| PLAIN[b as usize]);
+    if bytes[at] != b'/'
+        || bytes[at..path].windows(2).any(|w| w[0] == b'/' && matches!(w[1], b'.' | b'%'))
+    {
+        return None;
+    }
+    let mut end = path;
+    for mark in *b"?#" {
+        if bytes.get(end) == Some(&mark) {
+            end = run(end + 1, |b| PLAIN[b as usize]);
+        }
+    }
+    (end == bytes.len()).then_some(input.into())
+}
+
+/// The same for a path such as a request's, against an absolute HTTP base.
+pub fn canonical_http_join(path: &str, base: &str) -> Option<String> {
+    if !path.starts_with('/') || path.starts_with("//") {
+        return None;
+    }
+    let base = canonical_http_href(base)?;
+    let authority = base.find("//")? + 2;
+    let root = authority + base[authority..].find('/')?;
+    let href = [&base[..root], path].concat();
+    // An unchanged result borrows. Its root path is present, so nothing was added.
+    matches!(canonical_http_href(&href), Some(std::borrow::Cow::Borrowed(_))).then_some(href)
 }
 
 pub fn slice_canonical_href(href: &str) -> Option<CanonicalHrefSlices<'_>> {
@@ -1267,5 +1325,37 @@ mod tests {
         }
         assert_eq!(updated, serialize_urlencoded(&expected));
         assert_eq!(urlencoded_set("", "host", "api.example.com"), "host=api.example.com");
+    }
+    #[test]
+    fn canonical_http_hrefs_match_the_parser() {
+        let bits = [
+            "http://", "https://", "HTTP://", "a.b", "xn--a", "1.2", "0x1", "a", "A", "-", ".", "..", ":80", ":443",
+            ":8080", ":0", ":", ":99999", "/", "//", "/.", "/%2e", "%2E", "%", "%41", "?", "#", "'", "`", "@", "|", "\\",
+            " ", "\t", "\u{e9}", "{", "^", "~", "a=1&b=2", "x/y.z",
+        ];
+        let mut seed = 7u64;
+        let mut next = |n: usize| {
+            seed = seed * 48271 % 2147483647;
+            seed as usize % n
+        };
+        let mut hits = 0;
+        for i in 0..200_000 {
+            let mut s = String::from(if i % 4 == 0 { "" } else { "http://a.b" });
+            for _ in 0..next(7) {
+                s.push_str(bits[next(bits.len())]);
+            }
+            if let Some(href) = canonical_http_href(&s) {
+                hits += 1;
+                assert_eq!(Ok(href.into_owned()), ParsedUrl::parse(&s, None).map(|p| p.href()), "{s}");
+            }
+            let base = ["http://a.b", "https://a.b:81/c/d?e#f", "HTTP://a.b/", "ftp://a.b/"][next(4)];
+            let path = ["/", ""][next(2)].to_owned() + s.strip_prefix("http://a.b").unwrap_or(&s);
+            if let Some(href) = canonical_http_join(&path, base) {
+                hits += 1;
+                let base = ParsedUrl::parse(base, None).unwrap();
+                assert_eq!(Ok(href), ParsedUrl::parse(&path, Some(&base)).map(|p| p.href()), "{path}");
+            }
+        }
+        assert!(hits > 10_000);
     }
 }

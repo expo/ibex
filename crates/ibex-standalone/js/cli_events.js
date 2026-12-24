@@ -17,9 +17,24 @@ export function init() {
       if (typeof value !== "boolean") throw context().argumentTypeError(name,"boolean",value);
       return value;
     }
-    function EventEmitter(options) { EventEmitter.init.call(this,options); }
+    function EventEmitter(options) {
+      const custom = EventEmitter.init;
+      // Most emitters start plain. A patched init, a preset listener map or
+      // options run the function that packages may also call themselves.
+      if (custom !== init || options !== undefined || this._events || this._maxListeners || proto[capture])
+        return void custom.call(this,options);
+      this[shape] = false;
+      this._events = Object.create(null);
+      this._eventsCount = 0;
+      this._maxListeners = undefined;
+      this[capture] = false;
+    }
+    // Create the prototype before any static. Construction only caches one
+    // that is among the first few properties.
+    const proto = EventEmitter.prototype;
     EventEmitter.usingDomains = false;
-    EventEmitter.init = function init(options) {
+    EventEmitter.init = init;
+    function init(options) {
       // Streams preset their common names. Keep those keys, since deleting one
       // costs every later lookup. A plain emitter drops names it no longer uses.
       this[shape] = !!this._events && Object.hasOwn(this,"_events");
@@ -30,7 +45,7 @@ export function init() {
       const enabled = options?.captureRejections;
       this[capture] = (enabled != null && captureFlag("options.captureRejections",enabled))
         || EventEmitter.prototype[capture];
-    };
+    }
     function maxListeners(name,n) {
       if (typeof n !== "number") throw context().argumentTypeError(name,"number",n);
       if (!(n >= 0)) throw Object.assign(new RangeError('The value of "' + name +
@@ -113,7 +128,6 @@ export function init() {
           then.call(result,undefined,err => context().proc.nextTick(reject,target,err,type,args));
       } catch (err) { target.emit("error",err); }
     }
-    const proto = EventEmitter.prototype;
     // Enumerable methods also support packages mixing the prototype into
     // another object without invoking the constructor.
     Object.assign(proto,{
@@ -214,7 +228,7 @@ export function init() {
       captureRejectionSymbol:{enumerable:true,value:rejection},
       errorMonitor:{enumerable:true,value:monitor},
     });
-    return { EventEmitter, iterateEvents };
+    return { EventEmitter, iterateEvents, capture };
   };
 }
 

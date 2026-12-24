@@ -421,74 +421,101 @@ fn require_text_encoder(vm: &mut Vm, this_val: Value) -> Result<(), Value> {
     Ok(())
 }
 
-fn base64_encode(bytes: &[u8]) -> String {
+// This crate is built for size. Plain loops over whole groups stay fast there.
+fn base64_encode(bytes: &[u8]) -> Vec<u8> {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    let mut out = vec![b'='; bytes.len().div_ceil(3) * 4];
+    let (groups, rest) = bytes.as_chunks::<3>();
+    let (quads, _) = out.as_chunks_mut::<4>();
     let mut i = 0;
-    while i < bytes.len() {
-        let b0 = bytes[i] as u32;
-        let b1 = if i + 1 < bytes.len() { bytes[i + 1] as u32 } else { 0 };
-        let b2 = if i + 2 < bytes.len() { bytes[i + 2] as u32 } else { 0 };
-        let triple = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
-        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
-        if i + 1 < bytes.len() {
-            out.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
-        } else {
-            out.push('=');
+    while i < groups.len() {
+        let [a, b, c] = groups[i];
+        quads[i] = [
+            TABLE[(a >> 2) as usize],
+            TABLE[((a & 3) << 4 | b >> 4) as usize],
+            TABLE[((b & 15) << 2 | c >> 6) as usize],
+            TABLE[(c & 63) as usize],
+        ];
+        i += 1;
+    }
+    if let [a, tail @ ..] = rest {
+        let b = if let [b] = tail { *b } else { 0 };
+        quads[i][0] = TABLE[(a >> 2) as usize];
+        quads[i][1] = TABLE[((a & 3) << 4 | b >> 4) as usize];
+        if !tail.is_empty() {
+            quads[i][2] = TABLE[((b & 15) << 2) as usize];
         }
-        if i + 2 < bytes.len() {
-            out.push(TABLE[(triple & 0x3F) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        i += 3;
     }
     out
 }
 
-fn base64_decode_whatwg(units: &[u16]) -> Result<Vec<u8>, ()> {
-    let mut cleaned: Vec<u8> = Vec::with_capacity(units.len());
-    for &u in units {
-        if u > 0x7F {
-            return Err(());
-        }
-        let b = u as u8;
-        if matches!(b, b'\t' | b'\n' | 0x0C | b'\r' | b' ') {
-            continue;
-        }
-        cleaned.push(b);
+/// The value of each Base64 digit, or 255.
+const BASE64_VALUES: [u8; 256] = {
+    let mut table = [255; 256];
+    let digits = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut i = 0;
+    while i < 64 {
+        table[digits[i] as usize] = i as u8;
+        i += 1;
     }
-    if cleaned.len().is_multiple_of(4) {
-        if cleaned.ends_with(b"==") {
-            cleaned.truncate(cleaned.len() - 2);
-        } else if cleaned.ends_with(b"=") {
-            cleaned.truncate(cleaned.len() - 1);
-        }
+    table
+};
+
+/// Decode narrow text, whose bytes are its code units.
+fn base64_decode_whatwg(text: &[u8]) -> Result<Vec<u8>, ()> {
+    let cleaned: Vec<u8>;
+    let mut digits = text;
+    if text.iter().any(|&b| b <= b' ') {
+        // Any other control character stays, and fails below.
+        cleaned = text.iter().copied().filter(|b| !matches!(b, b'\t' | b'\n' | 0x0C | b'\r' | b' ')).collect();
+        digits = &cleaned;
     }
-    if cleaned.len() % 4 == 1 {
+    if digits.len().is_multiple_of(4) {
+        digits = digits.strip_suffix(b"==").or_else(|| digits.strip_suffix(b"=")).unwrap_or(digits);
+    }
+    let (quads, rest) = digits.as_chunks::<4>();
+    if rest.len() == 1 {
         return Err(());
     }
-    let mut out = Vec::with_capacity((cleaned.len() * 3) / 4);
-    let mut acc: u32 = 0;
-    let mut bits: u32 = 0;
-    for b in cleaned {
-        let val: u32 = match b {
-            b'A'..=b'Z' => (b - b'A') as u32,
-            b'a'..=b'z' => (b - b'a' + 26) as u32,
-            b'0'..=b'9' => (b - b'0' + 52) as u32,
-            b'+' => 62,
-            b'/' => 63,
-            _ => return Err(()),
-        };
-        acc = (acc << 6) | val;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push(((acc >> bits) & 0xFF) as u8);
+    let mut out = vec![0; digits.len() * 3 / 4];
+    let (groups, tail) = out.as_chunks_mut::<3>();
+    let mut seen = 0;
+    let mut i = 0;
+    while i < quads.len() {
+        let [a, b, c, d] = quads[i];
+        let (a, b) = (BASE64_VALUES[a as usize], BASE64_VALUES[b as usize]);
+        let (c, d) = (BASE64_VALUES[c as usize], BASE64_VALUES[d as usize]);
+        seen |= a | b | c | d;
+        groups[i] = [a << 2 | b >> 4, b << 4 | c >> 2, c << 6 | d];
+        i += 1;
+    }
+    if let &[a, b, ref third @ ..] = rest {
+        let (a, b) = (BASE64_VALUES[a as usize], BASE64_VALUES[b as usize]);
+        seen |= a | b;
+        tail[0] = a << 2 | b >> 4;
+        if let &[c] = third {
+            let c = BASE64_VALUES[c as usize];
+            seen |= c;
+            tail[1] = b << 4 | c >> 2;
         }
     }
-    Ok(out)
+    if seen > 63 { Err(()) } else { Ok(out) }
+}
+
+/// Pass the code units of `value` as bytes, or `None` if one does not fit.
+fn with_narrow<T>(vm: &mut Vm, value: Value, use_text: impl FnOnce(Option<&[u8]>) -> T) -> Result<T, Value> {
+    if value.is_string()
+        && let Some(ptr) = value.as_ptr()
+    {
+        // SAFETY: the live string is only read during this borrow of the VM.
+        let (raw, wide, _, _) = unsafe { ibex_vm::string::string_parts(&vm.heap, ptr) };
+        if !wide {
+            return Ok(use_text(Some(raw)));
+        }
+    }
+    let units = read_js_string_utf16(vm, value)?;
+    let narrow: Option<Vec<u8>> = units.into_iter().map(|unit| u8::try_from(unit).ok()).collect();
+    Ok(use_text(narrow.as_deref()))
 }
 
 fn decode_utf8_streaming<'a>(
@@ -1054,28 +1081,22 @@ pub fn dispatch(vm: &mut Vm, this_val: Value, args: &[Value], op: u16) -> Result
             if args.is_empty() {
                 return Err(vm.make_type_error("btoa requires 1 argument"));
             }
-            let units = read_js_string_utf16(vm, args[0])?;
-            let mut bytes = Vec::with_capacity(units.len());
-            for u in units {
-                if u > 0xFF {
-                    return Err(make_dom_exception(
-                        vm,
-                        "The string to be encoded contains characters outside of the Latin1 range.",
-                        "InvalidCharacterError",
-                    )?);
-                }
-                bytes.push(u as u8);
-            }
-            let b64 = base64_encode(&bytes);
-            let sp = vm.alloc_ascii(b64.as_bytes()).map_err(|_| vm.make_range_error("Out of memory"))?;
+            let Some(b64) = with_narrow(vm, args[0], |text| text.map(base64_encode))? else {
+                return Err(make_dom_exception(
+                    vm,
+                    "The string to be encoded contains characters outside of the Latin1 range.",
+                    "InvalidCharacterError",
+                )?);
+            };
+            let sp = vm.alloc_ascii_fast(&b64).map_err(|_| vm.make_range_error("Out of memory"))?;
             Ok(Value::from_string(sp))
         }
         OP_ATOB => {
             if args.is_empty() {
                 return Err(vm.make_type_error("atob requires 1 argument"));
             }
-            let units = read_js_string_utf16(vm, args[0])?;
-            let bytes = match base64_decode_whatwg(&units) {
+            let decoded = with_narrow(vm, args[0], |text| base64_decode_whatwg(text.ok_or(())?))?;
+            let bytes = match decoded {
                 Ok(b) => b,
                 Err(()) => {
                     return Err(make_dom_exception(
@@ -1086,7 +1107,7 @@ pub fn dispatch(vm: &mut Vm, this_val: Value, args: &[Value], op: u16) -> Result
                 }
             };
             // Store as 1-byte Latin-1 heap string (exact code units 0x00..=0xFF)
-            let sp = vm.alloc_ascii(&bytes).map_err(|_| vm.make_range_error("Out of memory"))?;
+            let sp = vm.alloc_ascii_fast(&bytes).map_err(|_| vm.make_range_error("Out of memory"))?;
             Ok(Value::from_string(sp))
         }
         _ => Ok(Value::UNDEFINED),

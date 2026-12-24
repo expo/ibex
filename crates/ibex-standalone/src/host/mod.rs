@@ -7,6 +7,8 @@
 //! - `#[cfg(feature = "net")]`: `net_ops` (`fetch()` via `B1-tokio/hyper` + `rustls` + OS CA store)
 
 mod bytes;
+mod leaves;
+mod pool;
 mod child_io;
 mod ports;
 #[cfg(any(feature = "builder", feature = "wasm"))]
@@ -46,6 +48,7 @@ pub mod http_server_ops;
 pub mod net_ops;
 #[cfg(all(feature = "node-api", any(target_os = "macos", target_os = "linux")))]
 mod node_api;
+mod call_sites;
 pub mod proc_ops;
 #[cfg(windows)]
 mod windows_console;
@@ -471,10 +474,12 @@ impl CliHostHandle {
     /// @ref LLP 0019.003#4-scheduling — each host callback ends a turn. A promise
     /// reaction can enqueue ticks, and those ticks can in turn schedule more jobs.
     pub fn drain_jobs(&self, vm: &mut Vm) -> Result<(), VmError> {
-        self.call_hook(vm, "drainTicks", &[])?;
+        self.drain_ticks(vm)?;
         loop {
             vm.drain_microtasks()?;
-            if self.invoke_hook(vm, "drainTicks", &[Value::TRUE])?.as_bool() == Some(true) {
+            if (self.has_queued(vm, "tickQueue") || self.has_queued(vm, "destroyQueue"))
+                && self.invoke_hook(vm, "drainTicks", &[Value::TRUE])?.as_bool() == Some(true)
+            {
                 continue;
             }
             // A tick can still attach a catch. After each batch of reports
@@ -489,8 +494,25 @@ impl CliHostHandle {
                 vm.finish_gc_job();
                 return Ok(());
             }
+            self.drain_ticks(vm)?;
+        }
+    }
+
+    fn drain_ticks(&self, vm: &mut Vm) -> Result<(), VmError> {
+        if self.has_queued(vm, "tickQueue") {
             self.call_hook(vm, "drainTicks", &[])?;
         }
+        Ok(())
+    }
+
+    /// Whether the shim's array under this name has an entry.
+    // @ref LLP 0019.003#4-scheduling — most checkpoints find both queues empty.
+    // Entering the interpreter only to learn that costs more than the check.
+    fn has_queued(&self, vm: &mut Vm, name: &str) -> bool {
+        let handle = vm.root_at(self.root_idx);
+        let atom = vm.roots.atoms.intern(name);
+        let queue = get_prop_by_atom(vm, handle, atom);
+        queue.as_ptr().is_some_and(|ptr| queue.is_object() && ibex_vm::array::array_len(vm, ptr) != 0)
     }
 
     /// Inline entries lack the source loader that normally installs execArgv.
@@ -617,6 +639,7 @@ fn attach_restored_cli_host_inner(
     }
 
     let mod_id = register_named_external_native(vm, "ibex-standalone/cli", dispatch_cli_host);
+    ibex_vm::host_leaf::set_handler(vm, leaves::answer);
     #[cfg(feature = "net")]
     {
         net_ops::install_net_fetch(vm, mod_id)?;
@@ -929,6 +952,7 @@ fn install_cli_host_inner(
     let _ = enable_crypto;
 
     let mod_id = register_named_external_native(vm, "ibex-standalone/cli", dispatch_cli_host);
+    ibex_vm::host_leaf::set_handler(vm, leaves::answer);
     // Wrap only the default stdio sink before console is frozen.
     if vm.host_env.console.is_none() && vm.print_sink.is_none() {
         proc_ops::install_console(vm, standalone, mod_id)?;
@@ -960,6 +984,7 @@ fn install_cli_host_inner(
         let args = [Value::from_bool(lockdown), vm.root_at(r_b)];
         run_shim_init(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_performance.ibc")), &args)
             .inspect_err(|_| vm.pop_roots(r_b))?;
+        leaves::install_clock(vm).map_err(|_| VmError::OutOfMemory).inspect_err(|_| vm.pop_roots(r_b))?;
     }
     // @ref LLP 0019.003#32-binary-data — protect pooled ArrayBuffers before lockdown.
     let limits = [Value::from_bool(standalone), Value::from_f64(vm.heap.max_heap_bytes as f64)];
@@ -1053,6 +1078,7 @@ fn install_cli_host_inner(
         ("childKill", child_ops::KILL),
         ("fsAsync", fs_ops::OP_FS_ASYNC),
     ];
+    ops.push(("leaf", leaves::MAKE));
     ops.extend_from_slice(bytes::OPS);
     ops.extend_from_slice(plain::OPS);
     ops.extend_from_slice(fs_ops::OPS);
