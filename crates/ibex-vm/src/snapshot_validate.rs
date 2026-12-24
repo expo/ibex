@@ -533,15 +533,21 @@ fn validate_snapshot_image(
                         .ok_or_else(|| VmError::Verify("IBS0 StringInline size overflow".into()))?;
                     if (flags & FLAG_TWO_BYTE) != 0 {
                         if (flags & ibex_heap::FLAG_STR_ASCII) != 0 || (byte_len & 1) != 0 || byte_len / 2 != extra {
-                            return Err(VmError::Verify("inconsistent IBS0 UTF-16 StringInline len".into()));
+                            return Err(VmError::Verify(
+                                "inconsistent IBS0 UTF-16 StringInline len".into(),
+                            ));
                         }
                     } else if byte_len != extra {
-                        return Err(VmError::Verify("inconsistent IBS0 ASCII StringInline len".into()));
+                        return Err(VmError::Verify(
+                            "inconsistent IBS0 ASCII StringInline len".into(),
+                        ));
                     } else if (flags & ibex_heap::FLAG_STR_ASCII) != 0
                         && off.checked_add(cell_end).is_some_and(|end| end <= buf.len())
                         && !crate::string::is_all_ascii(&buf[off + 16..off + cell_end])
                     {
-                        return Err(VmError::Verify("IBS0 StringInline FLAG_STR_ASCII on non-ASCII bytes".into()));
+                        return Err(VmError::Verify(
+                            "IBS0 StringInline FLAG_STR_ASCII on non-ASCII bytes".into(),
+                        ));
                     }
                     cell_end
                 }
@@ -550,29 +556,45 @@ fn validate_snapshot_image(
                         return Err(VmError::Verify("truncated IBS0 StringExternal".into()));
                     }
                     if (flags & FLAG_EXTERNAL) == 0 {
-                        return Err(VmError::Verify("IBS0 StringExternal missing FLAG_EXTERNAL".into()));
+                        return Err(VmError::Verify(
+                            "IBS0 StringExternal missing FLAG_EXTERNAL".into(),
+                        ));
                     }
                     let ext_id = rd_u32_le(buf, off + 12);
                     let byte_len = rd_u32_le(buf, off + 24);
-                    let ext = externals.get(ext_id as usize).filter(|e| e.live)
-                        .ok_or_else(|| VmError::Verify("IBS0 StringExternal invalid ext_id".into()))?;
+                    let ext = externals
+                        .get(ext_id as usize)
+                        .filter(|e| e.live)
+                        .ok_or_else(|| {
+                            VmError::Verify("IBS0 StringExternal invalid ext_id".into())
+                        })?;
                     if claimed_exts[ext_id as usize] {
-                        return Err(VmError::Verify("IBS0 duplicate external payload ownership".into()));
+                        return Err(VmError::Verify(
+                            "IBS0 duplicate external payload ownership".into(),
+                        ));
                     }
                     claimed_exts[ext_id as usize] = true;
                     if (byte_len as usize) > ext.data.byte_len() {
-                        return Err(VmError::Verify("IBS0 StringExternal byte_len exceeds external payload".into()));
+                        return Err(VmError::Verify(
+                            "IBS0 StringExternal byte_len exceeds external payload".into(),
+                        ));
                     }
                     if (flags & FLAG_TWO_BYTE) != 0 {
                         if (flags & ibex_heap::FLAG_STR_ASCII) != 0 || (byte_len & 1) != 0 || byte_len / 2 != extra {
-                            return Err(VmError::Verify("inconsistent IBS0 UTF-16 StringExternal len".into()));
+                            return Err(VmError::Verify(
+                                "inconsistent IBS0 UTF-16 StringExternal len".into(),
+                            ));
                         }
                     } else if byte_len != extra {
-                        return Err(VmError::Verify("inconsistent IBS0 ASCII StringExternal len".into()));
+                        return Err(VmError::Verify(
+                            "inconsistent IBS0 ASCII StringExternal len".into(),
+                        ));
                     } else if (flags & ibex_heap::FLAG_STR_ASCII) != 0
                         && !ext.data.as_slice().is_some_and(|s| crate::string::is_all_ascii(&s[..byte_len as usize]))
                     {
-                        return Err(VmError::Verify("IBS0 StringExternal FLAG_STR_ASCII on non-ASCII bytes".into()));
+                        return Err(VmError::Verify(
+                            "IBS0 StringExternal FLAG_STR_ASCII on non-ASCII bytes".into(),
+                        ));
                     }
                     core::mem::size_of::<StringExternalCell>()
                 }

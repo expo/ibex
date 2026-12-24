@@ -462,6 +462,7 @@ pub mod slow_stats;
 pub mod snapshot;
 pub mod stack_trace;
 pub mod string;
+mod string_alloc;
 pub mod string_es2024;
 pub mod string_ops;
 pub mod subsystems;

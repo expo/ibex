@@ -11,9 +11,15 @@ pub const FLAG_MARKED: u32 = 1 << 9;
 ///
 /// @ref LLP 0006.005#phase-0-prerequisites-two-live-lockdown-gaps-in-ibex3-fix-first — header FLAG_FROZEN
 pub const FLAG_FROZEN: u32 = 1 << 9;
-/// On `CellKind::StringInline` / `CellKind::StringExternal`, bit 9 guarantees every 1-byte
-/// code unit is pure 7-bit ASCII (`< 0x80`), allowing UTF-8/JSI bridges to skip scanning.
-/// (Shares unused live bit 9 on string cells and is legal in IBS0 snapshots.)
+/// Best-effort hint on `CellKind::StringInline` and `CellKind::StringExternal` (bit 9):
+/// when set on a 1-byte string, every code unit is pure 7-bit ASCII (`< 0x80`). Unset means
+/// unknown (callers must scan). Shares unused live bit 9 on string cells and is validated in IBS0
+/// snapshots.
+///
+/// LLP 0015 T1b containment rule: because cell headers live inside the guest cage, Rust host code
+/// constructing `&str` or `String` must still validate bytes (e.g. `is_all_ascii`) before
+/// `from_utf8_unchecked`. Only raw-byte UTF-8 sinks (writing `u8` into `Vec<u8>` or foreign byte
+/// buffers without Rust `str` validity invariants) may skip scanning when this bit is set.
 pub const FLAG_STR_ASCII: u32 = 1 << 9;
 pub const FLAG_TWO_BYTE: u32 = 1 << 10;
 /// Object/callable/array cell has an immutable `[[Prototype]]` slot (`setPrototypeOf` forbidden).

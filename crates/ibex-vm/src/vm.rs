@@ -1245,6 +1245,7 @@ impl Vm {
     }
 
     /// Fast nursery-first 1-byte string allocation with deferred hash (`hash = 0`).
+    /// Does not scan `bytes` or set `FLAG_STR_ASCII`.
     #[inline]
     pub fn alloc_ascii_fast(&mut self, bytes: &[u8]) -> Result<HeapPtr32, OutOfMemory> {
         unsafe { self.alloc_1byte_fast(bytes, 0) }
@@ -1254,12 +1255,16 @@ impl Vm {
     ///
     /// # Safety
     /// Every byte in `bytes` must be pure 7-bit ASCII (`< 0x80`). Stamping `FLAG_STR_ASCII` on
-    /// non-ASCII bytes violates the UTF-8 invariant relied upon by `AtomTable::intern_heap_string`.
+    /// non-ASCII bytes violates the `FLAG_STR_ASCII` invariant checked by IBS0 snapshots and
+    /// relied upon by raw-byte UTF-8 bridges such as [`Self::write_heap_string_utf8_bytes`].
     #[inline]
     pub unsafe fn alloc_pure_ascii_fast(&mut self, bytes: &[u8]) -> Result<HeapPtr32, OutOfMemory> {
         unsafe { self.alloc_1byte_fast(bytes, ibex_heap::FLAG_STR_ASCII) }
     }
 
+    /// Allocate a 1-byte string taking ownership of `bytes`. Small inline strings use
+    /// [`Self::alloc_ascii_fast`] without scanning or setting `FLAG_STR_ASCII`; large external
+    /// strings scan and stamp `FLAG_STR_ASCII` when pure ASCII.
     pub fn alloc_ascii_owned(&mut self, bytes: Vec<u8>) -> Result<HeapPtr32, OutOfMemory> {
         if bytes.len() <= ibex_heap::LARGE_PAYLOAD_THRESHOLD.saturating_sub(32) {
             return self.alloc_ascii_fast(&bytes);
