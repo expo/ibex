@@ -67,10 +67,10 @@ struct VerifiedJob {
 // Both callers pass a constant frame state. Inline the hot handoff so
 // the validator can reuse its guards and return the frame fields in registers.
 #[inline(always)]
-fn next_verified_job(vm: &Vm, in_frame: bool, _warmup: bool) -> Option<VerifiedJob> {
+fn next_verified_job(vm: &mut Vm, in_frame: bool, _warmup: bool) -> Option<VerifiedJob> {
     let job = vm.roots.microtasks.front()?;
-    if !job.child.is_null()
-        || !job.callback.is_object()
+    let settles_child = job.callback.is_undefined() && !job.child.is_null() && !job.is_reject;
+    if (!settles_child && (!job.child.is_null() || !job.callback.is_object()))
         || vm.roots.active_frames != usize::from(in_frame)
         || vm.roots.frames.is_empty()
         || vm.profiler.is_some()
@@ -85,6 +85,13 @@ fn next_verified_job(vm: &Vm, in_frame: bool, _warmup: bool) -> Option<VerifiedJ
         || vm.state.funcs.is_null()
         || (!in_frame && vm.roots.handles.len() + 2 > vm.roots.handles.capacity())
     {
+        return None;
+    }
+    if settles_child && !settle_children(vm, in_frame) {
+        return None;
+    }
+    let job = vm.roots.microtasks.front()?;
+    if !job.child.is_null() || !job.callback.is_object() {
         return None;
     }
     // The job still roots its callback. No safepoint between checking
@@ -146,6 +153,42 @@ fn next_verified_job(vm: &Vm, in_frame: bool, _warmup: bool) -> Option<VerifiedJ
         #[cfg(feature = "jit")]
         count_down,
     })
+}
+
+// @ref LLP 0007.021#2.5 — a leading job without a callback only settles its child, which usually
+// queues the next callback. Settle it here so the batch can go on. Returns `false` if the
+// ordinary drain must take the queue.
+fn settle_children(vm: &mut Vm, in_frame: bool) -> bool {
+    if !in_frame {
+        vm.sync_heap_from_state();
+        vm.sync_state_from_heap();
+    }
+    while let Some(&MicrotaskJob {
+        callback,
+        arg,
+        child,
+        is_reject,
+        ..
+    }) = vm.roots.microtasks.front()
+        && callback.is_undefined()
+        && !child.is_null()
+        && !is_reject
+    {
+        // A promise can need a reaction array, and thus a nursery cell.
+        if is_promise(vm, arg) || !forward::resolve(vm, child, arg) {
+            return false;
+        }
+        vm.roots.microtasks.pop_front();
+        vm.roots.rust_microtasks_len = vm.roots.microtasks.len() as u32;
+        vm.state.fuel_spent = vm.state.fuel_spent.saturating_add(1);
+        if vm.roots.microtasks.len() + vm.state.c_microtasks_len as usize
+            > vm.roots.microtasks.capacity()
+            || flush_reserved_jobs(vm).is_err()
+        {
+            return false;
+        }
+    }
+    true
 }
 
 // @ref LLP 0032.002#2.4 — a verified handoff already reserved enough
@@ -382,6 +425,67 @@ pub(super) fn drain_verified_jobs(
     Ok(None)
 }
 
+#[cfg(test)]
+#[test]
+fn sync_iterator_values_keep_order_and_fuel() {
+    let source = r#"
+        const log = [];
+        let on = true;
+        async function tick() { while (on) { await undefined; log.push('.'); } }
+        const late = v => Promise.resolve().then(() => {}).then(() => v);
+        async function walk(values) {
+            try {
+                for await (const v of values) log.push(typeof v === 'object' ? JSON.stringify(v) : v);
+            } catch (e) { log.push('!' + e); }
+            log.push(';');
+        }
+        async function work() {
+            tick();
+            await walk([1, 2.5, 'a', null, { a: 1 }, [2]]);
+            await walk([Promise.resolve(3), Promise.resolve({ b: 1.5 }), late(4)]);
+            await walk([{ then(r) { r(5); } }, Promise.reject(6), 7]);
+            Object.prototype.then = function(r) { delete Object.prototype.then; r({ value: 8 }); };
+            await walk([0, 9]);
+            on = false;
+            let sum = 0;
+            const many = async (n) => { for await (const v of Array(n).fill(n)) sum += v; };
+            const all = [];
+            for (let n = 0; n < 100; n++) all.push(many(n));
+            for (const one of all) await one;
+            globalThis.answer = log.join('') + sum;
+        }
+        work();
+    "#;
+    let bytes = ibex_compile::compile_source(source, &Default::default()).unwrap();
+    let run = |grant, ordinary| {
+        let mut vm = Vm::new(crate::VmConfig {
+            fuel_budget: grant,
+            lockdown: false,
+            ..Default::default()
+        })
+        .unwrap();
+        if ordinary {
+            vm.set_deadline(Some(
+                std::time::Instant::now() + std::time::Duration::from_secs(3600),
+            ));
+        }
+        vm.load_module(bytes.clone()).unwrap();
+        let mut result = vm.run_loaded_module_stepped().unwrap();
+        while matches!(result, RunOutcome::OutOfFuel) {
+            result = vm.resume_with_fuel(grant).unwrap();
+        }
+        let (answer, fuel) = (vm.get_global("answer"), vm.fuel_spent());
+        (crate::coerce::to_string_val(&mut vm, answer).unwrap(), fuel)
+    };
+    let batch = run(u64::MAX, false);
+    assert_eq!(
+        batch.0,
+        r#"..1..2.5..a..null..{"a":1}..[2]..;...3..{"b":1.5}..4..;....5..!6;....8..9..;..328350"#
+    );
+    assert_eq!(batch, run(u64::MAX, true));
+    assert_eq!(batch, run(500, false));
+}
+
 #[cfg(all(test, feature = "aot-jobs", not(feature = "jit")))]
 mod native_cases {
     use super::*;
@@ -440,9 +544,9 @@ mod native_cases {
                 .unwrap();
             }
             if bind && !disable && !vm.heap.gc_stress {
-                assert!(next_verified_job(&vm, false, false).is_some());
+                assert!(next_verified_job(&mut vm, false, false).is_some());
                 vm.nested_rust_depth = Vm::SPREAD_STACK_GUARD.1;
-                assert!(next_verified_job(&vm, false, false).is_none());
+                assert!(next_verified_job(&mut vm, false, false).is_none());
                 vm.nested_rust_depth = 0;
             }
             HANDOFFS.set(0);

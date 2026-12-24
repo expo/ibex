@@ -96,6 +96,12 @@ impl FsModuleResolver {
             from_dir.display()
         )))
     }
+
+    /// The format of a resolved module, or `None` if the file is not readable.
+    pub fn format(&self, path: &Path) -> Option<ModuleFormat> {
+        let source = fs::read_to_string(path).ok()?;
+        Some(detect_module_format(path, &source))
+    }
 }
 
 impl ModuleResolver for FsModuleResolver {
@@ -249,9 +255,9 @@ fn resolve_package_dir_entry(
     let pkg_json_path = pkg_dir.join("package.json");
     let json = read_package_json(&pkg_json_path)?;
 
-    let conditions: &[&str] = match import_kind {
-        ImportKind::CjsRequire => &["require", "node", "default", "import"],
-        _ => &["import", "module", "node", "default", "require"],
+    let (conditions, fields): (&[&str], _) = match import_kind {
+        ImportKind::CjsRequire => (&["require", "node", "default", "import"], ["main", "module"]),
+        _ => (&["import", "module", "node", "default", "require"], ["module", "main"]),
     };
 
     if let Some(exports) = json.get("exports")
@@ -262,7 +268,7 @@ fn resolve_package_dir_entry(
     }
 
     if export_key == "." {
-        for field in ["module", "main"] {
+        for field in fields {
             if let Some(JsonVal::Str(target)) = json.get(field)
                 && let Some(found) = probe_file_or_dir(&pkg_dir.join(target))
             {

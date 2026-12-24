@@ -436,7 +436,8 @@ fn strict_package_policy_transitively_hardens_esm_and_cjs_exports_and_gates_mult
                 class Helper {
                     tag() { return "cjs-ok"; }
                 }
-                module.exports = { Helper, nested: { ok: true } };
+                function Legacy() {}
+                module.exports = { Helper, Legacy, nested: { ok: true } };
             "#
             .into(),
             format: ModuleFormat::Cjs,
@@ -468,6 +469,7 @@ fn strict_package_policy_transitively_hardens_esm_and_cjs_exports_and_gates_mult
                     h.tag(),
                     config.nested.endpoint,
                     cjs.nested.ok,
+                    new cjs.Legacy() instanceof cjs.Legacy,
                 ].join("|");
             "#
             .into(),
@@ -531,6 +533,6 @@ fn strict_package_policy_transitively_hardens_esm_and_cjs_exports_and_gates_mult
 
     assert_eq!(
         summary,
-        "TypeError|TypeError|TypeError|TypeError|TOK42:hi#1|cjs-ok|https://api.example|true"
+        "TypeError|TypeError|TypeError|TypeError|TOK42:hi#1|cjs-ok|https://api.example|true|true"
     );
 }

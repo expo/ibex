@@ -226,6 +226,35 @@ static inline int normalize_c_microtask_cb(
     return 1;
 }
 
+/* `for await` over a sync iterator: return a pending promise and queue the job that resolves it
+ * with `{ value, done }`. Handles a value that is not thenable and an unmodified fulfilled promise. */
+static int await_sync_value(VmState *vm, uint8_t *cage, uint64_t val, uint64_t done, uint64_t *out_val) {
+    if (vm->gc_stress != 0u || vm->iter_result_shape == 0u || vm->c_microtasks_len >= vm->c_microtasks_cap
+        || (done != ETAG_TRUE && done != ETAG_FALSE && done != ETAG_UNDEFINED)) return 0;
+    if ((val & PTAG_MASK) == PTAG_OBJECT && !ibex_is_cached_non_thenable_obj(vm, cage, (uint32_t)val)) {
+        uint32_t inner[6];
+        memcpy(inner, cage + (uint32_t)val, sizeof(inner));
+        if ((inner[0] & 0xffu) != CELL_PROMISE || inner[0] >> 16 != 1u || inner[2] != vm->promise_proto
+            || inner[5] != 0u || vm->promise_clean_epoch != vm->proto_epoch) return 0;
+        val = unpack_sv(cage, inner[3]);
+    }
+    uint32_t value_sv;
+    if (!try_pack_sv_fast(vm, cage, val, &value_sv) || vm->nursery_end - vm->nursery_ptr < 48u) return 0;
+    uint32_t off = vm->nursery_ptr;
+    vm->nursery_ptr = off + 48u;
+    uint32_t cells[12] = {
+        CELL_OBJECT | (2u << 16), vm->iter_result_shape, 0u, vm->object_proto,
+        value_sv, done == ETAG_TRUE ? SV_TRUE : SV_FALSE,
+        CELL_PROMISE, 0u, vm->promise_proto, SV_UNDEFINED, 0u, 0u
+    };
+    memcpy(cage + off, cells, sizeof(cells));
+    vm->c_microtasks[vm->c_microtasks_len++] = (CMicrotaskJob){
+        .callback = ETAG_UNDEFINED, .arg = PTAG_OBJECT | (uint64_t)off, .child = off + 24u
+    };
+    *out_val = PTAG_OBJECT | (uint64_t)(off + 24u);
+    return 1;
+}
+
 /* @ref LLP 0007.020#24-asyncpromise-c-pipeline-dispatch_callincc-dispatchc-dispatch_fast_w18c-promisers-promise_es2024rs-abirs-dispatch_abih — C AwaitPromiseThen(572) for pending plain PromiseCell
  * @ref LLP 0007.021#25-pure-c-microtask-staging-queue-for-fulfilled-awaitpromisethen572-abirs-dispatch_abih-vmrs-promisers-dispatch_fast_w18c-dispatch_callincc — C microtask staging for fulfilled & primitive await */
 int ibex_try_await_promise_pending_fast(
@@ -235,6 +264,7 @@ int ibex_try_await_promise_pending_fast(
     uint32_t argc,
     uint64_t *out_val
 ) {
+    if (argc == 2u) return await_sync_value(vm, cage, args[0], args[1], out_val);
 #ifdef IBEX_HOST_ASYNC_CONTEXT
     /* @ref LLP 0019.003#43-async-context — bind both continuations at registration in Rust. */
     if (__builtin_expect(vm->async_context_atom != 0, 0)) return 0;

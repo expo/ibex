@@ -21,6 +21,18 @@ use icu_time::{DateTime, Time};
 use std::fmt;
 use writeable::Writeable;
 
+mod list_format;
+pub use list_format::{
+    ListFormatOptions, ListJoiner, ListLiterals, ListStyle, ListType, ResolvedListFormatOptions,
+};
+mod locale;
+pub use locale::{LOCALE_FIELDS, LocaleBuilder, expand_locale, locale_direction, locale_field};
+mod plural_rules;
+pub use plural_rules::{PluralRulesOptions, PluralSelector, ResolvedPluralRulesOptions};
+mod supported_locales;
+use supported_locales::parse_supported;
+pub use supported_locales::supported_locales;
+
 /// Error kind raised by ECMA-402 option resolution (`RangeError` vs `TypeError`).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum IntlError {
@@ -72,12 +84,12 @@ pub fn get_canonical_locales(tags: &[String]) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
-/// Resolve the first representable locale, falling back to the realm default and then en-US.
+/// Resolve the first supported locale, falling back to the realm default and then en-US.
 pub fn resolve_locale(
     requested: &[String],
     default_locale: &str,
 ) -> Result<(Locale, String), String> {
-    let supported = |tag: String| tag.parse::<Locale>().ok().map(|loc| (loc, tag));
+    let supported = |tag: String| parse_supported(&tag).map(|loc| (loc, tag));
     Ok(get_canonical_locales(requested)?
         .into_iter()
         .find_map(supported)
@@ -155,6 +167,49 @@ fn currency_symbol(code: &str) -> Option<&'static str> {
     }
 }
 
+/// ECMA-402 `SetNumberFormatDigitOptions` for the fraction digits. An explicit maximum also
+/// limits the default minimum (e.g. `{ style: "currency", currency: "USD", maximumFractionDigits: 0 }`).
+fn resolve_fraction_digits(
+    requested: (Option<u8>, Option<u8>),
+    (def_min, def_max): (u8, u8),
+) -> Result<(u8, u8), IntlError> {
+    let (min_frac, max_frac) = match requested {
+        (Some(min_f), Some(max_f)) => (min_f, max_f),
+        (Some(min_f), None) => (min_f, def_max.max(min_f)),
+        (None, Some(max_f)) => (def_min.min(max_f), max_f),
+        (None, None) => (def_min, def_max),
+    };
+    if min_frac > 20 || max_frac > 20 || min_frac > max_frac {
+        return Err(IntlError::Range(format!(
+            "fraction digits out of range: min={min_frac}, max={max_frac}"
+        )));
+    }
+    Ok((min_frac, max_frac))
+}
+
+/// The shortest round-trip decimal digits of a finite, nonnegative number.
+fn decimal_from_f64(value: f64) -> Decimal {
+    Decimal::try_from_str(&format!("{value:e}")).unwrap_or_else(|_| Decimal::from(0))
+}
+
+/// Multiply `dec` by `10^pow10` and round it half-away-from-zero (`halfExpand`) per ECMA-402
+/// §15.5.4, which avoids the half-to-even divergence of Rust `{:.N}`.
+fn round_to_fraction_digits(mut dec: Decimal, pow10: i16, (min_f, max_f): (u8, u8)) -> Decimal {
+    if pow10 != 0 && !dec.is_zero() {
+        dec.multiply_pow10(pow10);
+    }
+    dec.round_with_mode(
+        -i16::from(max_f),
+        SignedRoundingMode::Unsigned(UnsignedRoundingMode::HalfExpand),
+    );
+    dec.trim_start();
+    dec.trim_end();
+    if min_f > 0 {
+        dec.pad_end(-i16::from(min_f));
+    }
+    dec
+}
+
 impl NumberFormatter {
     pub fn try_new(
         requested_locales: &[String],
@@ -185,20 +240,10 @@ impl NumberFormatter {
             }
         };
 
-        // Clamp default minimumFractionDigits to explicit maximumFractionDigits per ECMA-402
-        // SetNumberFormatDigitOptions (e.g. `{ style: "currency", currency: "USD", maximumFractionDigits: 0 }`).
-        let (min_frac, max_frac) =
-            match (opts.minimum_fraction_digits, opts.maximum_fraction_digits) {
-                (Some(min_f), Some(max_f)) => (min_f, max_f),
-                (Some(min_f), None) => (min_f, def_max.max(min_f)),
-                (None, Some(max_f)) => (def_min.min(max_f), max_f),
-                (None, None) => (def_min, def_max),
-            };
-        if min_frac > 20 || max_frac > 20 || min_frac > max_frac {
-            return Err(IntlError::Range(format!(
-                "fraction digits out of range: min={min_frac}, max={max_frac}"
-            )));
-        }
+        let (min_frac, max_frac) = resolve_fraction_digits(
+            (opts.minimum_fraction_digits, opts.maximum_fraction_digits),
+            (def_min, def_max),
+        )?;
 
         let use_grouping = opts.use_grouping.unwrap_or(true);
         let mut dec_opts = DecimalFormatterOptions::default();
@@ -328,29 +373,33 @@ impl NumberFormatter {
             return self.apply_style(sign, "∞");
         }
 
-        let neg = value.is_sign_negative();
-        let abs_val = value.abs();
-        let max_f = self.resolved.maximum_fraction_digits as i16;
-        let min_f = self.resolved.minimum_fraction_digits as i16;
+        self.format_decimal(value.is_sign_negative(), decimal_from_f64(value.abs()))
+    }
 
-        // Round half-away-from-zero (`halfExpand`) per ECMA-402 §15.5.4 using shortest round-trip
-        // decimal digits (avoids Rust `{:.N}` half-to-even divergence). Scale percentages in base-10
-        // rather than binary64 `* 100.0` so decimal half-increments (e.g. 0.145 -> 14.5) and large
-        // finite inputs (e.g. 1e307) are not distorted or overflowed to infinity.
-        let mut dec =
-            Decimal::try_from_str(&format!("{abs_val:e}")).unwrap_or_else(|_| Decimal::from(0));
-        if self.resolved.style == NumberStyle::Percent && !dec.is_zero() {
-            dec.multiply_pow10(2);
-        }
-        dec.round_with_mode(
-            -max_f,
-            SignedRoundingMode::Unsigned(UnsignedRoundingMode::HalfExpand),
+    /// Format the decimal digits of a BigInt, with a `-` first if it is negative.
+    pub fn format_integer(&self, digits: &str) -> Result<String, IntlError> {
+        let magnitude = digits.trim_start_matches('-');
+        // `Decimal` has 16-bit exponents, and its `multiply_pow10` gives zero on overflow.
+        let dec = Some(magnitude)
+            .filter(|digits| digits.len() <= 32_000)
+            .and_then(|digits| Decimal::try_from_str(digits).ok())
+            .ok_or_else(|| IntlError::Range("BigInt is too large to format".into()))?;
+        Ok(self.format_decimal(magnitude.len() < digits.len(), dec))
+    }
+
+    fn format_decimal(&self, neg: bool, dec: Decimal) -> String {
+        // Scale percentages in base-10 rather than binary64 `* 100.0` so decimal half-increments
+        // (e.g. 0.145 -> 14.5) and large finite inputs (e.g. 1e307) are not distorted or
+        // overflowed to infinity.
+        let percent = self.resolved.style == NumberStyle::Percent;
+        let dec = round_to_fraction_digits(
+            dec,
+            if percent { 2 } else { 0 },
+            (
+                self.resolved.minimum_fraction_digits,
+                self.resolved.maximum_fraction_digits,
+            ),
         );
-        dec.trim_start();
-        dec.trim_end();
-        if min_f > 0 {
-            dec.pad_end(-min_f);
-        }
         let num_str = self.inner.format(&dec).write_to_string().into_owned();
         let sign = if neg { "-" } else { "" };
         self.apply_style(sign, &num_str)

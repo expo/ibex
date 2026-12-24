@@ -219,6 +219,16 @@ pub(crate) fn set_property_for_dispatch(
                                 break;
                             }
                         }
+                        match crate::es2024_ops::inherited_implicit_prop_writable(vm, cur, chdr, atom) {
+                            // Removing an element can expose a setter or a read-only property
+                            // without an epoch change, so a cached add would go stale.
+                            Some(true) => {
+                                can_pic_add &= atom == vm.wk.length;
+                                break;
+                            }
+                            Some(false) => return reject_read_only(vm, receiver, atom, strict),
+                            None => {}
+                        }
                         cur = crate::object::prototype_of(vm, Value::from_object(cur));
                     }
                 }

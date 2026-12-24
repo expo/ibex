@@ -445,6 +445,7 @@ async function mixed() {
   queueMicrotask(() => events.push("queued"));
   await 0;
   events.push("awaited");
+  for await (const n of [1, Promise.resolve(2.5)]) events.push(n);
   queueMicrotask(() => console.log(events.join(",")));
 }
 mixed();
@@ -463,5 +464,5 @@ mixed();
     .unwrap();
     let out = Command::new(&bin).output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "queued,awaited");
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "queued,awaited,1,2.5");
 }

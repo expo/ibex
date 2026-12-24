@@ -665,12 +665,13 @@ fn sync_record_bytes_dynamic_and_class_handles_end_to_end() {
             dynA: dyn.a,
             dynB: dyn.b,
             dynC: Array.from(dyn.c),
+            dynF: Audio.echoDynamic(function named(a, b) {}),
         });
         "#,
     );
     assert_eq!(
         res,
-        r#"{"ok":true,"rate":2.5,"quality":"high","pcm":[255,240,15],"dynA":1,"dynB":[true,null,"hi"],"dynC":[7,8]}"#
+        r#"{"ok":true,"rate":2.5,"quality":"high","pcm":[255,240,15],"dynA":1,"dynB":[true,null,"hi"],"dynC":[7,8],"dynF":{"length":2,"name":"named"}}"#
     );
 
     // 2. Class constructor, instanceof, #private invisibility, forgery refusal, explicit dispose & [Symbol.dispose]
