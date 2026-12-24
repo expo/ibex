@@ -4,10 +4,12 @@
 //! @ref LLP 0005.005#2-deterministic-hostenv-complete-date-unicode-p-and-opt-in-icu4x-intl — opt-in pure-Rust icu4x Intl bridge
 
 use crate::array::{alloc_array, array_push};
-use crate::array_generic::{JOIN_BYTES_PER_FUEL, elem_get, to_length};
+use crate::array_generic::{JOIN_BYTES_PER_FUEL, elem_get, elem_has, to_length};
 use crate::builtins::BuiltinId;
 use crate::coerce::{NumericVal, to_number, to_numeric, to_string_val};
 use crate::collections::collections_builtins::for_each_iterated;
+use crate::collections::{SYM_TO_STRING_TAG, symbol_to_prop_key};
+use crate::es2024_ops::to_object;
 use crate::intrinsics::def_prop_attrs;
 use crate::object::{
     alloc_native_fn, alloc_object_with_proto, get_prop_by_atom, get_prop_result,
@@ -21,7 +23,7 @@ use ibex_intl::{
     DateTimeFormatOptions, DateTimeFormatter, IntlError, ListFormatOptions, ListJoiner,
     ListLiterals, ListStyle, ListType, NumberFormatOptions, NumberFormatter, NumberStyle,
     PluralRulesOptions, PluralSelector, ResolvedPluralRulesOptions, StyleLength,
-    get_canonical_locales,
+    get_canonical_locales, supported_locales,
 };
 use ibex_value::{HeapPtr32, Value};
 
@@ -172,6 +174,14 @@ fn def_member(vm: &mut Vm, target: HeapPtr32, name: &str, val: Value) -> Result<
     def_prop_attrs(vm, target, name, val, open, false, open)
 }
 
+/// Define `Symbol.toStringTag`: read-only and not enumerable.
+fn def_tag(vm: &mut Vm, target: usize, tag: &str) -> Result<(), OutOfMemory> {
+    let value = Value::from_string(vm.alloc_str(tag)?);
+    let target = vm.root_at(target).as_ptr().unwrap();
+    let key = symbol_to_prop_key(SYM_TO_STRING_TAG);
+    def_prop_attrs(vm, target, &key, value, false, false, true)
+}
+
 struct IntlClass {
     name: &'static str,
     ctor: BuiltinId,
@@ -231,6 +241,7 @@ pub fn init_intl_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
         "getCanonicalLocales",
         BuiltinId::IntlGetCanonicalLocales,
     )?;
+    def_tag(vm, r_intl, "Intl")?;
     for class in &INTL_CLASSES {
         init_intl_class(vm, r_intl, class)?;
     }
@@ -248,6 +259,7 @@ fn init_intl_class(vm: &mut Vm, intl: usize, class: &IntlClass) -> Result<(), Ou
     for &(name, id) in class.methods {
         def_method(vm, vm.root_at(r_proto).as_ptr().unwrap(), name, id)?;
     }
+    def_tag(vm, r_proto, &format!("Intl.{}", class.name))?;
     let ctor = alloc_native_fn(vm, class.ctor as u32, class.name, 0)?;
     let r_ctor = vm.push_root(Value::from_object(ctor));
     for (target, name, value) in [
@@ -258,6 +270,12 @@ fn init_intl_class(vm: &mut Vm, intl: usize, class: &IntlClass) -> Result<(), Ou
         let value = vm.root_at(value);
         def_member(vm, vm.root_at(target).as_ptr().unwrap(), name, value)?;
     }
+    def_method(
+        vm,
+        vm.root_at(r_ctor).as_ptr().unwrap(),
+        "supportedLocalesOf",
+        BuiltinId::IntlSupportedLocalesOf,
+    )?;
     vm.pop_roots(r_proto);
     Ok(())
 }
@@ -286,20 +304,40 @@ pub fn lockdown_intl_intrinsics(vm: &mut Vm) {
     }
 }
 
-/// Read the `locales` argument, then the `options` argument with `parse`. Reading either one can
-/// run guest code that moves both, so each step gets a root index and not a `Value`.
+/// Read the `locales` argument, then the `options` argument: `localeMatcher`, and the options
+/// that `parse` reads. Any of these reads can run guest code that moves both arguments, so each
+/// step gets a root index and not a `Value`.
 fn read_args<T>(
     vm: &mut Vm,
     args: &[Value],
+    name: &str,
     parse: fn(&mut Vm, usize) -> Result<T, Value>,
 ) -> Result<(Vec<String>, T), Value> {
     let locales = vm.push_root(args.first().copied().unwrap_or(Value::UNDEFINED));
     let opts = vm.push_root(args.get(1).copied().unwrap_or(Value::UNDEFINED));
-    let res = extract_locale_list(vm, locales).and_then(|list| Ok((list, parse(vm, opts)?)));
+    let res = extract_locale_list(vm, locales).and_then(|list| {
+        root_to_object(vm, opts)?;
+        // Both values select the same locale.
+        opt_enum_prop(vm, opts, name, "localeMatcher", |s| {
+            matches!(s, "lookup" | "best fit").then_some(())
+        })?;
+        Ok((list, parse(vm, opts)?))
+    });
     vm.pop_roots(locales);
     res
 }
 
+/// `ToObject` for a rooted argument that can also be undefined.
+fn root_to_object(vm: &mut Vm, root: usize) -> Result<(), Value> {
+    let v = vm.root_at(root);
+    if !v.is_undefined() {
+        let obj = to_object(vm, v)?;
+        vm.set_root(root, obj);
+    }
+    Ok(())
+}
+
+/// ECMA-402 `CanonicalizeLocaleList`, without the canonicalization.
 fn extract_locale_list(vm: &mut Vm, locales: usize) -> Result<Vec<String>, Value> {
     let v = vm.root_at(locales);
     if v.is_undefined() {
@@ -308,12 +346,14 @@ fn extract_locale_list(vm: &mut Vm, locales: usize) -> Result<Vec<String>, Value
     if v.is_string() {
         return Ok(vec![vm.format_value(v)]);
     }
-    if !v.is_object() {
-        return Err(vm.make_type_error("Locales argument must be a string or array of strings"));
-    }
-    let len = to_length(vm, v)?;
+    root_to_object(vm, locales)?;
+    let len = to_length(vm, vm.root_at(locales))?;
     let mut out = Vec::with_capacity(len.min(32) as usize);
     for i in 0..len {
+        vm.charge_array_callback_step(i)?;
+        if !elem_has(vm, vm.root_at(locales), i)? {
+            continue;
+        }
         let elem = elem_get(vm, vm.root_at(locales), i)?;
         if !elem.is_string() && !elem.is_object() {
             return Err(vm.make_type_error("Language ID should be string or object"));
@@ -321,14 +361,6 @@ fn extract_locale_list(vm: &mut Vm, locales: usize) -> Result<Vec<String>, Value
         out.push(to_string_val(vm, elem)?);
     }
     Ok(out)
-}
-
-fn check_options(vm: &mut Vm, opts: usize, class: &str) -> Result<(), Value> {
-    let v = vm.root_at(opts);
-    if v.is_undefined() || v.is_object() {
-        return Ok(());
-    }
-    Err(vm.make_type_error(&format!("Intl.{class} options must be an object")))
 }
 
 /// The value of an option, or `None` if it is undefined or there is no options object.
@@ -390,7 +422,6 @@ fn opt_enum_prop<T: Default>(
 }
 
 fn parse_nf_options(vm: &mut Vm, opts: usize) -> Result<NumberFormatOptions, Value> {
-    check_options(vm, opts, "NumberFormat")?;
     let style = opt_enum_prop(vm, opts, "NumberFormat", "style", |s| match s {
         "decimal" => Some(NumberStyle::Decimal),
         "currency" => Some(NumberStyle::Currency),
@@ -407,7 +438,6 @@ fn parse_nf_options(vm: &mut Vm, opts: usize) -> Result<NumberFormatOptions, Val
 }
 
 fn parse_dtf_options(vm: &mut Vm, opts: usize) -> Result<DateTimeFormatOptions, Value> {
-    check_options(vm, opts, "DateTimeFormat")?;
     Ok(DateTimeFormatOptions {
         date_style: opt_style_prop(vm, opts, "dateStyle")?,
         time_style: opt_style_prop(vm, opts, "timeStyle")?,
@@ -422,9 +452,6 @@ fn parse_dtf_options(vm: &mut Vm, opts: usize) -> Result<DateTimeFormatOptions, 
 }
 
 fn parse_pr_options(vm: &mut Vm, opts: usize) -> Result<PluralRulesOptions, Value> {
-    if vm.root_at(opts).is_null() {
-        return Err(vm.make_type_error("Intl.PluralRules options must be an object"));
-    }
     let ordinal = opt_enum_prop(vm, opts, "PluralRules", "type", |s| match s {
         "cardinal" => Some(false),
         "ordinal" => Some(true),
@@ -438,7 +465,6 @@ fn parse_pr_options(vm: &mut Vm, opts: usize) -> Result<PluralRulesOptions, Valu
 }
 
 fn parse_lf_options(vm: &mut Vm, opts: usize) -> Result<ListFormatOptions, Value> {
-    check_options(vm, opts, "ListFormat")?;
     Ok(ListFormatOptions {
         kind: opt_enum_prop(vm, opts, "ListFormat", "type", ListType::parse)?,
         style: opt_enum_prop(vm, opts, "ListFormat", "style", ListStyle::parse)?,
@@ -550,7 +576,7 @@ fn lookup_intl_proto(vm: &mut Vm, ctor_name: &str) -> HeapPtr32 {
 }
 
 pub(crate) fn format_number_locale(vm: &mut Vm, num: f64, args: &[Value]) -> Result<Value, Value> {
-    let (locales, opts) = read_args(vm, args, parse_nf_options)?;
+    let (locales, opts) = read_args(vm, args, "NumberFormat", parse_nf_options)?;
     let nf = NumberFormatter::try_new(&locales, &vm.host_env.default_locale, opts)
         .map_err(|e| intl_err_to_vm(vm, e))?;
     let key = vm.intl_state.insert_nf(nf);
@@ -595,7 +621,7 @@ pub(crate) fn format_date_locale(
     args: &[Value],
     mode: LocaleDateMode,
 ) -> Result<Value, Value> {
-    let (locales, mut opts) = read_args(vm, args, parse_dtf_options)?;
+    let (locales, mut opts) = read_args(vm, args, "DateTimeFormat", parse_dtf_options)?;
     #[cfg(feature = "host-time-zone")]
     let ms = match calendar_zone(vm, &mut opts) {
         Some(zone) => ms + f64::from(zone.offset_seconds(ms as i64)) * 1000.0,
@@ -805,12 +831,20 @@ pub(crate) fn dispatch_intl(
 ) -> Result<Value, Value> {
     match id {
         BuiltinId::IntlGetCanonicalLocales => {
-            let (req, ()) = read_args(vm, args, |_, _| Ok(()))?;
-            let canonical = get_canonical_locales(&req).map_err(|e| vm.make_range_error(&e))?;
+            let locales = vm.push_root(args.first().copied().unwrap_or(Value::UNDEFINED));
+            let requested = extract_locale_list(vm, locales);
+            vm.pop_roots(locales);
+            let canonical =
+                get_canonical_locales(&requested?).map_err(|e| vm.make_range_error(&e))?;
             alloc_string_array(vm, &canonical).map_err(|_| vm.make_range_error("Out of memory"))
         }
+        BuiltinId::IntlSupportedLocalesOf => {
+            let (requested, ()) = read_args(vm, args, "supportedLocalesOf", |_, _| Ok(()))?;
+            let supported = supported_locales(&requested).map_err(|e| vm.make_range_error(&e))?;
+            alloc_string_array(vm, &supported).map_err(|_| vm.make_range_error("Out of memory"))
+        }
         BuiltinId::IntlNumberFormatCtor => {
-            let (locales, opts) = read_args(vm, args, parse_nf_options)?;
+            let (locales, opts) = read_args(vm, args, "NumberFormat", parse_nf_options)?;
             let nf = NumberFormatter::try_new(&locales, &vm.host_env.default_locale, opts)
                 .map_err(|e| intl_err_to_vm(vm, e))?;
             let key = vm.intl_state.insert_nf(nf);
@@ -905,7 +939,7 @@ pub(crate) fn dispatch_intl(
             Ok(out)
         }
         BuiltinId::IntlDateTimeFormatCtor => {
-            let (locales, opts) = read_args(vm, args, parse_dtf_options)?;
+            let (locales, opts) = read_args(vm, args, "DateTimeFormat", parse_dtf_options)?;
             #[cfg(feature = "host-time-zone")]
             let (opts, zone) = {
                 let mut opts = opts;
@@ -1035,7 +1069,7 @@ pub(crate) fn dispatch_intl(
             Ok(out)
         }
         BuiltinId::IntlPluralRulesCtor => {
-            let (locales, opts) = read_args(vm, args, parse_pr_options)?;
+            let (locales, opts) = read_args(vm, args, "PluralRules", parse_pr_options)?;
             let rules = PluralSelector::try_new(&locales, &vm.host_env.default_locale, opts)
                 .map_err(|e| intl_err_to_vm(vm, e))?;
             let key = vm.intl_state.insert_pr(rules);
@@ -1069,7 +1103,14 @@ pub(crate) fn dispatch_intl(
             })
         }
         BuiltinId::IntlListFormatCtor => {
-            let (locales, opts) = read_args(vm, args, parse_lf_options)?;
+            // The other constructors accept a primitive value and convert it to an object.
+            if args
+                .get(1)
+                .is_some_and(|v| !v.is_undefined() && !v.is_object())
+            {
+                return Err(vm.make_type_error("Intl.ListFormat options must be an object"));
+            }
+            let (locales, opts) = read_args(vm, args, "ListFormat", parse_lf_options)?;
             let list = ListJoiner::try_new(&locales, &vm.host_env.default_locale, opts)
                 .map_err(|e| intl_err_to_vm(vm, e))?;
             let key = vm.intl_state.insert_lf(list);

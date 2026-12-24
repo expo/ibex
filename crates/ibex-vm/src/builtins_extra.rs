@@ -561,6 +561,7 @@ pub fn call_builtin_extra(
         | BuiltinId::IntlDateTimeFormatCtor
         | BuiltinId::IntlDateTimeFormatFormat
         | BuiltinId::IntlDateTimeFormatResolvedOptions
+        | BuiltinId::IntlSupportedLocalesOf
         | BuiltinId::IntlListFormatCtor
         | BuiltinId::IntlListFormatFormat
         | BuiltinId::IntlListFormatFormatToParts

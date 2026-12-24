@@ -797,3 +797,48 @@ globalThis.lfOut = [
          |RangeError|TypeError:this is not an Intl.ListFormat object"
     );
 }
+
+#[cfg(feature = "intl")]
+#[test]
+fn intl_constructors_support_the_languages_that_have_data() {
+    let cfg = VmConfig {
+        host_env: HostEnv { default_locale: "pl".to_string(), ..HostEnv::default() },
+        ..VmConfig::default()
+    };
+    let mut vm = Vm::new(cfg).unwrap();
+    vm.heap.gc_stress = true;
+    let script = r#"
+const attempt = f => { try { return f(); } catch (e) { return e.name; } };
+const tag = value => Object.prototype.toString.call(value);
+const names = ["NumberFormat", "DateTimeFormat", "PluralRules", "ListFormat"];
+const results = names.map(name => {
+    const Class = Intl[name];
+    const { supportedLocalesOf } = Class;
+    const resolved = (locales, options) => new Class(locales, options).resolvedOptions().locale;
+    const log = [];
+    const options = { get localeMatcher() { log.push("matcher"); return { toString: () => "best fit" }; } };
+    return [
+        supportedLocalesOf(["ja", "gsw", "zxx", "en-us", "ja", "sr-ME", "de-u-nu-latn"], options),
+        [undefined, "gv", [], 5, { length: 3, 1: "en" }].map(l => supportedLocalesOf(l).length).join(""),
+        [["gsw", "de-AT"], "gsw", undefined].map(l => resolved(l, options)),
+        log.length,
+        [
+            () => supportedLocalesOf(null),
+            () => supportedLocalesOf([1]),
+            () => supportedLocalesOf("e_n"),
+            () => supportedLocalesOf("en", null),
+            () => supportedLocalesOf("en", { localeMatcher: "x" }),
+            () => new Class("en", { localeMatcher: "x" }),
+        ].map(attempt),
+        tag(new Class()) === `[object Intl.${name}]`,
+    ].join(";");
+});
+globalThis.slOut = [...new Set(results), tag(Intl), Object.keys(Intl).length].join("|");
+"#;
+    assert_eq!(
+        eval_global_str(&mut vm, script, "slOut"),
+        "ja,en-US,sr-ME,de-u-nu-latn;00001;de-AT,pl,pl;4\
+         ;TypeError,TypeError,RangeError,TypeError,RangeError,RangeError;true\
+         |[object Intl]|0"
+    );
+}
