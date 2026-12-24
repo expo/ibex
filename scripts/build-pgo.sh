@@ -12,6 +12,7 @@
 #
 # Usage:
 #   ./scripts/build-pgo.sh
+#   ./scripts/build-pgo.sh --standalone   # the `ibex` CLI -> target/pgo-release/ibex
 #   ./scripts/build-pgo.sh --bolt path/to/training-fixture.ibc ...
 #   ./scripts/build-pgo.sh --jit-bolt   # post-link only, canonical training set
 #   Linux x86-64 BOLT outputs: target/pgo-release/ibex3{-bolt,-jit-bolt}.
@@ -31,9 +32,9 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MODE="${1:-}"
 BOLT_INPUTS=()
-if [[ $# -gt 0 ]]; then
+if [[ $# -gt 0 && ! ($MODE == --standalone && $# -eq 1) ]]; then
   if ! [[ ($MODE == --bolt && $# -ge 2) || ($MODE == --jit-bolt && $# -eq 1) ]]; then
-    echo "usage: $0 [--bolt training-file.ibc ... | --jit-bolt]" >&2
+    echo "usage: $0 [--standalone | --bolt training-file.ibc ... | --jit-bolt]" >&2
     exit 2
   fi
   shift
@@ -58,11 +59,13 @@ cd "$ROOT"
 PGO_DATA="$ROOT/target/pgo-data"
 PGO_BUILD="$ROOT/target/pgo-build"
 OUT_DIR="$ROOT/target/pgo-release"
-OUT_BIN="$OUT_DIR/ibex3"
+NAME=ibex3
+[[ $MODE != --standalone ]] || NAME=ibex
+OUT_BIN="$OUT_DIR/$NAME"
 IBEX3C="${IBEX3C_BIN:-$ROOT/target/release/ibex3c}"
 
 RUST_HOST="$(rustc -vV | awk '/^host:/ { print $2 }')"
-TARGET_BIN="$PGO_BUILD/$RUST_HOST/release/ibex3"
+TARGET_BIN="$PGO_BUILD/$RUST_HOST/release/$NAME"
 
 # @ref LLP 0023#51-kept-build-time-pgo-upgrades-benchpgo-trainmjs-scriptsbuild-pgosh — profile and validate with the same inputs
 run_bolt_inputs() {
@@ -153,7 +156,7 @@ if [[ "${IBEX_PGO_REAL_APPS:-auto}" != "0" && -d "$REAL_APPS_DIR" ]]; then
   fi
 fi
 
-echo "==> ibex3 PGO Release Build Pipeline"
+echo "==> $NAME PGO Release Build Pipeline"
 echo "    target:         $RUST_HOST"
 echo "    clang:          $CLANG_BIN ($("$CLANG_BIN" --version | head -n 1))"
 echo "    c-profdata:     $C_PROFDATA_BIN"
@@ -165,7 +168,7 @@ if [[ -n "${REAL_APP_IBCS[0]:-}" ]]; then
 fi
 
 # Ensure the AOT compiler (`ibex3c`) exists for compiling training workloads.
-if [[ ! -x "$IBEX3C" ]]; then
+if [[ $NAME == ibex3 && ! -x "$IBEX3C" ]]; then
   echo "==> [0/4] Building ibex3c (AOT compiler for training workloads)..."
   cargo build --release --bin ibex3c
 fi
@@ -206,19 +209,32 @@ fi
 # @ref LLP 0023#5.1 — the final build also links ibex-aot-rt, which enables
 # ssa-abi on the shared VM. Train the same control flow in both passes.
 TRAIN_CLI=(-p ibex-cli --features ibex-vm/ssa-abi)
+FINAL=(-p ibex-cli -p ibex-aot-rt)
+if [[ $NAME == ibex ]]; then
+  TRAIN_CLI=(-p ibex-standalone --features builder,web-fetch,zlib,crypto,net,sqlite)
+  FINAL=("${TRAIN_CLI[@]}" --bin ibex)
+fi
 
-echo "==> [1/4] Building & training ibex3 with Clang runtime counters..."
-CC="$CLANG_BIN" \
-IBEX_PGO_GEN="$PGO_DATA/c-raw" \
-  cargo rustc "${TRAIN_CLI[@]}" --release --bin ibex3 --target "$RUST_HOST" --target-dir "$PGO_BUILD" -- \
-    "${C_LINK_ARGS[@]}"
-
-LLVM_PROFILE_FILE="$PGO_DATA/c-raw/c-%p-%m.profraw" \
+# Run the training programs with the instrumented binary.
+train() {
+  if [[ $NAME == ibex ]]; then
+    "$TARGET_BIN" --allow-all "$ROOT/bench/pgo-train-standalone.mjs"
+    return
+  fi
   node "$ROOT/bench/pgo-train.mjs" \
     --bin "$TARGET_BIN" \
     --compiler "$IBEX3C" \
     --cache-dir "$PGO_DATA/ibc" \
     ${TRAIN_EXTRA_ARGS[@]+"${TRAIN_EXTRA_ARGS[@]}"}
+}
+
+echo "==> [1/4] Building & training $NAME with Clang runtime counters..."
+CC="$CLANG_BIN" \
+IBEX_PGO_GEN="$PGO_DATA/c-raw" \
+  cargo rustc "${TRAIN_CLI[@]}" --release --bin "$NAME" --target "$RUST_HOST" --target-dir "$PGO_BUILD" -- \
+    "${C_LINK_ARGS[@]}"
+
+LLVM_PROFILE_FILE="$PGO_DATA/c-raw/c-%p-%m.profraw" train
 
 shopt -s nullglob
 C_RAW_FILES=("$PGO_DATA/c-raw"/*.profraw)
@@ -229,17 +245,12 @@ fi
 "$C_PROFDATA_BIN" merge -o "$PGO_DATA/c.profdata" "${C_RAW_FILES[@]}"
 echo "    merged ${#C_RAW_FILES[@]} C profile(s) -> $PGO_DATA/c.profdata"
 
-echo "==> [2/4] Building & training Rust-instrumented ibex3 (all Rust crates)..."
+echo "==> [2/4] Building & training Rust-instrumented $NAME (all Rust crates)..."
 CC="$CLANG_BIN" \
 RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-Cprofile-generate=$PGO_DATA/rust-raw" \
-  cargo build "${TRAIN_CLI[@]}" --release --bin ibex3 --target "$RUST_HOST" --target-dir "$PGO_BUILD"
+  cargo build "${TRAIN_CLI[@]}" --release --bin "$NAME" --target "$RUST_HOST" --target-dir "$PGO_BUILD"
 
-LLVM_PROFILE_FILE="$PGO_DATA/rust-raw/rust-%p-%m.profraw" \
-  node "$ROOT/bench/pgo-train.mjs" \
-    --bin "$TARGET_BIN" \
-    --compiler "$IBEX3C" \
-    --cache-dir "$PGO_DATA/ibc" \
-    ${TRAIN_EXTRA_ARGS[@]+"${TRAIN_EXTRA_ARGS[@]}"}
+LLVM_PROFILE_FILE="$PGO_DATA/rust-raw/rust-%p-%m.profraw" train
 
 RUST_RAW_FILES=("$PGO_DATA/rust-raw"/*.profraw)
 if [[ ${#RUST_RAW_FILES[@]} -eq 0 ]]; then
@@ -249,8 +260,15 @@ fi
 "$R_PROFDATA_BIN" merge -o "$PGO_DATA/rust.profdata" "${RUST_RAW_FILES[@]}"
 echo "    merged ${#RUST_RAW_FILES[@]} Rust profile(s) -> $PGO_DATA/rust.profdata"
 
-echo "==> [3/4] Building final PGO release ibex3 + libibex_aot_rt.a (Clang PGO + Rust PGO + fat LTO)..."
-PGO_FLAGS="${RUSTFLAGS:+$RUSTFLAGS }-Cprofile-use=$PGO_DATA/rust.profdata -Cllvm-args=-hot-callsite-threshold=1200 -Cllvm-args=-inline-cold-callsite-threshold=0"
+echo "==> [3/4] Building the final PGO release (Clang PGO + Rust PGO + fat LTO)..."
+PGO_FLAGS="${RUSTFLAGS:+$RUSTFLAGS }-Cprofile-use=$PGO_DATA/rust.profdata -Cllvm-args=-hot-callsite-threshold=1200"
+if [[ $NAME == ibex ]]; then
+  # @ref LLP 0023#5.1 — training reaches a small part of the library. Do not
+  # shrink the rest.
+  PGO_FLAGS="$PGO_FLAGS -Cllvm-args=-pgso=false"
+else
+  PGO_FLAGS="$PGO_FLAGS -Cllvm-args=-inline-cold-callsite-threshold=0"
+fi
 if [[ "$RUST_HOST" == aarch64-apple-darwin ]]; then
   # @ref LLP 0023#5.1 — keep the profile-guided thresholds without
   # duplicating large parts of the builtin dispatcher at each native entry.
@@ -259,20 +277,20 @@ fi
 CC="$CLANG_BIN" \
 IBEX_PGO_USE="$PGO_DATA/c.profdata" \
 RUSTFLAGS="$PGO_FLAGS" \
-  cargo build --release -p ibex-cli -p ibex-aot-rt --target "$RUST_HOST" --target-dir "$PGO_BUILD"
+  cargo build --release "${FINAL[@]}" --target "$RUST_HOST" --target-dir "$PGO_BUILD"
 
 cp "$TARGET_BIN" "$OUT_BIN"
 chmod +x "$OUT_BIN"
-cp "$PGO_BUILD/$RUST_HOST/release/libibex_aot_rt.a" "$OUT_DIR/libibex_aot_rt.a"
+[[ $NAME == ibex ]] || cp "$PGO_BUILD/$RUST_HOST/release/libibex_aot_rt.a" "$OUT_DIR/libibex_aot_rt.a"
 
 echo "==> [4/4] PGO release artifacts"
 PGO_BYTES="$(wc -c < "$OUT_BIN" | tr -d ' ')"
 PGO_MIB="$(awk "BEGIN { printf \"%.2f\", $PGO_BYTES / (1024 * 1024) }")"
 echo "    PGO binary:      $OUT_BIN"
-echo "    PGO AOT runtime: $OUT_DIR/libibex_aot_rt.a"
+[[ $NAME == ibex ]] || echo "    PGO AOT runtime: $OUT_DIR/libibex_aot_rt.a"
 echo "    PGO size:        $PGO_BYTES bytes ($PGO_MIB MiB, stripped)"
 
-STD_BIN="$ROOT/target/release/ibex3"
+STD_BIN="$ROOT/target/release/$NAME"
 if [[ -f "$STD_BIN" ]]; then
   STD_BYTES="$(wc -c < "$STD_BIN" | tr -d ' ')"
   STD_MIB="$(awk "BEGIN { printf \"%.2f\", $STD_BYTES / (1024 * 1024) }")"
