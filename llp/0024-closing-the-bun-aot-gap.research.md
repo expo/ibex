@@ -828,6 +828,8 @@ A [compact shared hit](../crates/ibex-aot/src/lean.h) must also leave the same l
 
 Fill two sites with six shapes and keep a third cold. Read a field across 135 prototypes at the first, second, third and second sites in order. For strings, arrays, numbers, booleans, symbols and functions, the [former AOT lookup](0037.000-true-bun-style-aot.rfc.md#136-count-common-property-reads-outside-the-loop) charged 670 ticks in a standalone case that cost the interpreter 414. Two extra walks cost 256 ticks. With method calls a string or plain array cost 430 ticks and the other four kinds cost 686. The [linked tests](../crates/ibex-aot/tests/aot_integration/forwarded_calls.rs) also delete the property and exercise failed calls under stepped grants.
 
+SSA code reaches both probes through the [helper table](../crates/ibex-vm/src/jit_rt.rs), so a named call needs a slot of its own. With only the read slot, five calls on a number cost 423 ticks in an `--aot=ssa` build instead of 935. On x86-64 the JIT had the same fault, which its [test](../crates/ibex-ssa/tests/ssa_e2e.rs) covers.
+
 ### 24.3 Which functions and modules
 
 Async functions, generators, derived constructors and functions that read the frame of their caller stay in ordinary code. So does every run with a fuel limit, a deadline, an interrupt handle or a profiler, or under GC stress, because these need resumable frames or a collection at each allocation. `ln_enter` decides that at run time.

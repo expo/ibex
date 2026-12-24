@@ -104,6 +104,16 @@ impl Arm64Emitter<'_> {
     }
 
     pub(super) fn probe_field(&mut self, obj: ValId, atom: u16, ic: u8, miss: Label) {
+        self.probe(JitHelperId::CompactGetById, obj, atom, ic, miss);
+    }
+
+    // @ref LLP 0024#242-property-access — a method call shares fewer
+    // receivers than a read, so it must not finish with a read's answer.
+    pub(super) fn probe_method(&mut self, obj: ValId, atom: u16, ic: u8, miss: Label) {
+        self.probe(JitHelperId::CompactGetCallee, obj, atom, ic, miss);
+    }
+
+    fn probe(&mut self, helper: JitHelperId, obj: ValId, atom: u16, ic: u8, miss: Label) {
         if u16::from(ic) >= self.hir.num_ics {
             Arm64Asm::new(&mut self.buf).b(miss);
             return;
@@ -117,7 +127,7 @@ impl Arm64Emitter<'_> {
         let mut a = Arm64Asm::new(&mut self.buf);
         // The first sixteen bytes below the spills are reserved scratch.
         a.add_x_imm(5, X_SP, 0);
-        self.emit_call_helper(JitHelperId::CompactGetById);
+        self.emit_call_helper(helper);
         let mut a = Arm64Asm::new(&mut self.buf);
         // A getter hit is a request to call it, not a finished read.
         a.cmp_w_imm(0, 1);

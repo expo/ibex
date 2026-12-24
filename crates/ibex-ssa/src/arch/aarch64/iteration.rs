@@ -77,7 +77,7 @@ impl Arm64Emitter<'_> {
             self.buf.set_section(Section::Far);
             self.buf.bind(ordinary);
         }
-        self.probe_field(obj, atom, ic, miss);
+        self.probe_method(obj, atom, ic, miss);
         let mut a = Arm64Asm::new(&mut self.buf);
         // Read the live property every time. A getter or replacement
         // closure must run in the interpreter at the original call.
