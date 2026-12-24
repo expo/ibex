@@ -44,23 +44,36 @@ pub fn replace_async_context(vm: &mut Vm, dispatch: Value) -> bool {
         && crate::object::write_own_slot(vm, global, slot.slot, dispatch).is_ok()
 }
 
+/// The dispatcher of the current async context, or `undefined` without one.
+fn async_context(vm: &mut Vm) -> Value {
+    #[cfg(feature = "host-async-context")]
+    if vm.state.async_context_atom != 0 {
+        let global = Value::from_object(vm.roots.intrinsics.global_obj);
+        return get_prop_by_atom(vm, global, vm.state.async_context_atom);
+    }
+    let _ = vm;
+    Value::UNDEFINED
+}
+
 #[cfg(feature = "host-async-context")]
 fn bind_context(vm: &mut Vm, callback: Value) -> Result<Value, OutOfMemory> {
     if callback.is_undefined() {
         return Ok(callback);
     }
+    let context = async_context(vm);
+    bind_to(vm, context, callback)
+}
+
+fn bind_to(vm: &mut Vm, context: Value, callback: Value) -> Result<Value, OutOfMemory> {
     let mut scope = vm.root_scope();
-    let cb = scope.root(callback);
+    let (context, callback) = (scope.root(context), scope.root(callback));
     let bound = alloc_native_fn(scope.vm(), BuiltinId::BoundCallback as u32, "", u32::MAX)?;
-    let callback = scope.get(cb);
-    let vm = scope.vm();
-    let global = Value::from_object(vm.roots.intrinsics.global_obj);
-    let target = get_prop_by_atom(vm, global, vm.state.async_context_atom);
-    vm.attach_bound_callback(bound, BoundCallback::BoundFn {
-        target,
+    let callback = BoundCallback::BoundFn {
+        target: scope.get(context),
         this_arg: Value::UNDEFINED,
-        preset_args: vec![callback],
-    });
+        preset_args: vec![scope.get(callback)],
+    };
+    scope.vm().attach_bound_callback(bound, callback);
     Ok(Value::from_object(bound))
 }
 
@@ -216,6 +229,13 @@ pub fn is_promise(vm: &Vm, val: Value) -> bool {
     false
 }
 
+fn is_rejected(vm: &Vm, promise: Value) -> bool {
+    // SAFETY: the caller found a live promise with `is_promise`.
+    promise.as_ptr().is_some_and(|p| unsafe {
+        (*(vm.heap.ptr_to_raw(p) as *const CellHeader)).aux() == PROMISE_REJECTED
+    })
+}
+
 use crate::proxy::is_callable;
 
 /// Create a `(resolve, reject)` pair sharing a single one-shot `settled` flag.
@@ -326,13 +346,15 @@ pub fn resolve_promise(vm: &mut Vm, promise: HeapPtr32, val: Value) -> Result<()
     }
     if is_promise(vm, val) {
         // @ref LLP 0007.021#2.5 — NewPromiseResolveThenableJob for an unmodified `then`. The
-        // inner promise takes the place of the callback, so the job needs no function.
+        // inner promise takes the place of the callback, so the job needs no function. The
+        // async context takes the place of the argument.
         if crate::promise_es2024::is_plain_promise_cell(vm, val)
             && crate::object_fast::is_promise_then_clean(vm)
         {
+            let arg = async_context(vm);
             return vm.enqueue_microtask(MicrotaskJob {
                 callback: val,
-                arg: Value::UNDEFINED,
+                arg,
                 child: promise,
                 is_reject: false,
                 host: false,
@@ -729,7 +751,10 @@ pub(crate) fn drain_microtasks_stepped(
         }
         let callback = vm.roots.microtasks[0].callback;
         let adopts = is_promise(vm, callback);
-        let direct = adopts && adopts_directly(vm, callback);
+        // A rejection of the child reports the async context, so the function must carry it.
+        let direct = adopts
+            && (vm.roots.microtasks[0].arg.is_undefined() || !is_rejected(vm, callback))
+            && adopts_directly(vm, callback);
         let need_extra =
             allow_pause && !direct && (adopts || is_js_invoking_native_job(vm, callback));
         let min_fuel = if need_extra { 2 } else { 1 };
@@ -759,8 +784,13 @@ pub(crate) fn drain_microtasks_stepped(
             let then_fn = alloc_native_fn(scope.vm(), BuiltinId::PromiseThen as u32, "", 0)
                 .map_err(|_| VmError::OutOfMemory)?;
             let (inner, child) = (scope.get(h_cb), scope.get_ptr(h_child.take().unwrap()));
-            let cb = thenable_job(scope.vm(), child, inner, Value::from_object(then_fn))
+            let mut cb = thenable_job(scope.vm(), child, inner, Value::from_object(then_fn))
                 .map_err(|_| VmError::OutOfMemory)?;
+            let context = scope.get(h_arg);
+            if !context.is_undefined() {
+                cb = bind_to(scope.vm(), context, cb).map_err(|_| VmError::OutOfMemory)?;
+                scope.set(h_arg, Value::UNDEFINED);
+            }
             scope.set(h_cb, cb);
         }
         let cb = scope.get(h_cb);

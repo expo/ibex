@@ -29,6 +29,14 @@ await wait(); log.push(['restored', a.getStore()]);
 process.on('unhandledRejection', e => log.push(['rejected', e.message, a.getStore()]));
 a.run('r', () => queueMicrotask(() => { Promise.reject(new Error('rej')); }));
 await wait();
+// a returned promise is adopted in the context that returned it
+a.run('ret', () => {
+  const p = Promise.resolve(1), same = async v => v;
+  same(p); new Promise(r => r(p));
+  Object.defineProperty(p, 'constructor', { get() { log.push(['adopt', a.getStore()]); return Promise; } });
+  same(Promise.reject(new Error('returned')));
+});
+await wait();
 // argument errors leave the context usable
 a.run('v', () => { try { queueMicrotask(5); } catch (e) { log.push([e.code, a.getStore()]); } Promise.resolve().then(() => log.push(['then', a.getStore()])); });
 await wait();
@@ -51,6 +59,9 @@ const expected = [
   ["after","t"],
   ["restored",null],
   ["rejected","rej","r"],
+  ["adopt","ret"],
+  ["adopt","ret"],
+  ["rejected","returned","ret"],
   ["ERR_INVALID_ARG_TYPE","v"],
   ["then","v"],
   ["hooks",true,true,true,"b","a"],

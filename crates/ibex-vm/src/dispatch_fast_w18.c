@@ -262,6 +262,14 @@ static int add_reaction(VmState *vm, uint8_t *cage, uint32_t p_off, uint32_t sv_
     return 1;
 }
 
+/* The C paths queue an adoption job without the async context that it needs. */
+static inline int can_stage_adoption(const VmState *vm) {
+#ifdef IBEX_HOST_ASYNC_CONTEXT
+    if (vm->async_context_atom != 0) return 0;
+#endif
+    return vm->gc_stress == 0u && vm->c_microtasks_len < vm->c_microtasks_cap;
+}
+
 static inline void stage_job(VmState *vm, uint64_t callback, uint64_t arg, uint32_t child) {
     vm->c_microtasks[vm->c_microtasks_len++] = (CMicrotaskJob){
         .callback = callback, .arg = arg, .child = child
@@ -285,7 +293,7 @@ static int complete_async_value(VmState *vm, uint8_t *cage, uint64_t val, uint64
     if (vm->gc_stress != 0u) return 0;
     uint32_t meta = CELL_PROMISE | (1u << 16), sv = SV_UNDEFINED;
     if ((val & PTAG_MASK) == PTAG_OBJECT && !ibex_is_cached_non_thenable_obj(vm, cage, (uint32_t)val)) {
-        if (!is_plain_promise(vm, cage, val) || vm->c_microtasks_len >= vm->c_microtasks_cap) return 0;
+        if (!can_stage_adoption(vm) || !is_plain_promise(vm, cage, val)) return 0;
         meta = CELL_PROMISE;
     } else if (!try_pack_sv_fast(vm, cage, val, &sv)) {
         return 0;
@@ -977,8 +985,7 @@ int ibex_try_resolve_child_fast(VmState *vm, uint8_t *cage, uint32_t p_off, uint
     if (__builtin_expect((p_meta & 0xffu) != CELL_PROMISE || p_meta >> 16 != 0u, 0)) return 0;
     if ((val & PTAG_MASK) == PTAG_OBJECT && !ibex_is_cached_non_thenable_obj(vm, cage, (uint32_t)val)) {
         /* A job adopts the inner promise, as if it called its unmodified `then`. */
-        if ((uint32_t)val == p_off || vm->gc_stress != 0u || vm->c_microtasks_len >= vm->c_microtasks_cap
-            || !is_plain_promise(vm, cage, val)) return 0;
+        if ((uint32_t)val == p_off || !can_stage_adoption(vm) || !is_plain_promise(vm, cage, val)) return 0;
         p_meta |= 0x3000u;
         memcpy(p, &p_meta, 4);
         stage_job(vm, val, ETAG_UNDEFINED, p_off);
