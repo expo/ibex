@@ -37,6 +37,7 @@ pub mod es2024_ops;
 pub mod es2024_wave;
 mod es2024_wave2;
 pub mod es2025_core;
+pub mod ext_call;
 #[cfg(feature = "host-native-state")]
 pub use es2024_wave2::{construct_value, to_property_key_atom};
 pub mod fast_host;
@@ -462,6 +463,7 @@ pub mod slow_stats;
 pub mod snapshot;
 pub mod stack_trace;
 pub mod string;
+mod string_alloc;
 pub mod string_es2024;
 pub mod string_ops;
 pub mod subsystems;

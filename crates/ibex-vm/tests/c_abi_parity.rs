@@ -806,6 +806,7 @@ fn dispatch_cell_layout_h_offsets_and_builtin_ids_match_rust() {
         ("BID_PROMISE_REJECT_DIRECT", BuiltinId::PromiseRejectDirect as u32),
         ("BID_HOST_LEAF", BuiltinId::HostLeaf as u32),
         ("BID_SLOPPY_SET", BuiltinId::SloppySet as u32),
+        ("FLAG_STR_ASCII", ibex_heap::FLAG_STR_ASCII),
     ];
 
     let mut c_src = String::from("#include \"dispatch_cell_layout.h\"\n");
@@ -1123,5 +1124,30 @@ int main(void) {{
     assert!(
         status.success(),
         "inline miss (exit code = bucket + 1): {status}"
+    );
+}
+
+#[test]
+fn vm_state_tail_fields_match_compiled_c_layout() {
+    use core::mem::{offset_of, size_of};
+    use ibex_vm::abi::VmState;
+
+    let (c_size, c_off_fn, c_off_guards, c_off_mod_id) =
+        ibex_vm::vm::c_vm_state_tail_layout();
+    assert_eq!(c_size, size_of::<VmState>(), "sizeof(VmState) C/Rust drift");
+    assert_eq!(
+        c_off_fn,
+        offset_of!(VmState, fast_ext_fn),
+        "VmState::fast_ext_fn offset C/Rust drift"
+    );
+    assert_eq!(
+        c_off_guards,
+        offset_of!(VmState, fast_ext_guards),
+        "VmState::fast_ext_guards offset C/Rust drift"
+    );
+    assert_eq!(
+        c_off_mod_id,
+        offset_of!(VmState, fast_ext_mod_id),
+        "VmState::fast_ext_mod_id offset C/Rust drift"
     );
 }

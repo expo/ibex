@@ -43,6 +43,7 @@ impl Vm {
         self.restore_unlimited_after_drain = false;
         self.state.fuel_remaining_u64 = budget;
         self.state.fuel_remaining = budget.min(u32::MAX as u64) as u32;
+        self.refresh_fast_ext_guards();
     }
 
     /// Install or clear an optional wall-clock preemption deadline.
@@ -55,6 +56,7 @@ impl Vm {
     pub fn set_deadline(&mut self, deadline: Option<std::time::Instant>) {
         self.deadline = deadline;
         self.timed_out = false;
+        self.refresh_fast_ext_guards();
     }
 
     /// Install or clear an optional host preemption predicate polled alongside
@@ -64,6 +66,7 @@ impl Vm {
     pub fn set_preempt_check(&mut self, check: Option<Box<dyn Fn() -> bool>>) {
         self.preempt_check = check;
         self.timed_out = false;
+        self.refresh_fast_ext_guards();
     }
 
     /// Clear any latched timeout flag before starting a new turn on a reused VM.
@@ -136,7 +139,7 @@ impl Vm {
 
     /// Whether C holds the current address and length of every table that Rust can move.
     #[inline]
-    fn tables_published(&self) -> bool {
+    pub(crate) fn tables_published(&self) -> bool {
         let state = &self.state;
         let regexps = &self.regexps.fast_table;
         self.bound_fn_fast.entries.len() == self.roots.bound_callbacks.len()
@@ -150,7 +153,7 @@ impl Vm {
 
     /// Check that a full exchange would have told C nothing new.
     #[cfg(debug_assertions)]
-    fn assert_state_synced(&mut self) {
+    pub(crate) fn assert_state_synced(&mut self) {
         use crate::abi::VmState;
         // Setting up a realm ends with an exchange, before any code can run.
         if self.modules.is_empty() {

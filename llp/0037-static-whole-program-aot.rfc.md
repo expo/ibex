@@ -16,12 +16,13 @@ SSA becomes the default.
 
 ## 1. Summary
 
-**Priority set by the owner on 2026-12-21.** [LLP 0037.000](0037.000-true-bun-style-aot.rfc.md#current-priority)
-sets the application goals. Pursue the [Ibex4 optimizer redesign](0037.000.000-ibex4-execution-architecture.rfc.md)
-inside Ibex3 as the main engineering effort. The four stages below govern
-backend migration. Work on whole-program analysis, internal calls and recovery
-can start before SSA reaches C11 parity. Measure it against optimized C11
-and judge suite performance against native Bun.
+**Current priority, 24 December 2026.** [LLP 0037.000](0037.000-true-bun-style-aot.rfc.md#current-priority)
+sets the application goals. Finish the [bounded Ibex3 comparison](0037.000.000-ibex4-execution-architecture.rfc.md#7-choose-an-architecture-before-integrating-it)
+and keep the [Laser S planner](0037.000.001-native-regions-across-calls.rfc.md#10-run-the-first-laser-s-planner-offline)
+offline. The [first scope](0037.000.001-native-regions-across-calls.rfc.md#11-the-first-scope-misses-the-coverage-threshold)
+covers too little elapsed time to justify lowering it.
+Keep optimized C11 as the control and native Bun as the external target.
+The four stages below still govern backend migration.
 
 Bun now has a true ahead-of-time compiler (`bun compile`, experimental). It compiles the whole
 program and its reachable npm code to machine code at build time. Static analysis

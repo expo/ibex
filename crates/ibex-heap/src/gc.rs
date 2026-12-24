@@ -139,9 +139,9 @@ pub struct Heap {
     /// Sticky consistent-heap OOM latch (blocks further turn allocations, safe to inspect/reset).
     ///
     /// @ref LLP 0014.001#22-splitting-oom_latched-vs-terminal-corrupt--vmfrom_template — consistent OOM latch vs terminal corrupt
-    oom_latched: bool,
+    pub(crate) oom_latched: bool,
     /// Set ONLY if major GC evacuation aborts mid-flight; permanently terminal (refuses reset/inspect).
-    corrupt: bool,
+    pub(crate) corrupt: bool,
     /// Test-only deterministic allocator fault injection during GC evacuation.
     #[cfg(test)]
     pub(crate) evac_fault: Option<EvacFault>,

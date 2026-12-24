@@ -512,7 +512,8 @@ IBEX_ALWAYS_INLINE int inline_latin1_concat_le64(
     uint32_t off = vm->nursery_ptr;
     vm->nursery_ptr = off + sz;
     uint8_t *dst = cage + off;
-    uint64_t h0 = (uint64_t)CELL_STRING_INLINE | ((uint64_t)tot << 32);
+    uint32_t ascii_flag = ((uint32_t)ha & (uint32_t)hb) & FLAG_STR_ASCII;
+    uint64_t h0 = (uint64_t)(CELL_STRING_INLINE | ascii_flag) | ((uint64_t)tot << 32);
     uint64_t h1 = (uint64_t)tot << 32;
     memcpy(dst, &h0, 8);
     memcpy(dst + 8, &h1, 8);
@@ -624,7 +625,8 @@ int ibex_try_add_str_fast(
             uint32_t off = vm->nursery_ptr;
             vm->nursery_ptr = off + sz;
             uint8_t *dst = cage + off;
-            uint64_t hdr0 = (uint64_t)(CELL_STRING_INLINE | history) | ((uint64_t)tot << 32);
+            uint32_t ascii_flag = (ma & mb) & FLAG_STR_ASCII;
+            uint64_t hdr0 = (uint64_t)(CELL_STRING_INLINE | ascii_flag | history) | ((uint64_t)tot << 32);
             uint64_t hdr1 = (uint64_t)tot << 32;
             memcpy(dst, &hdr0, 8);
             memcpy(dst + 8, &hdr1, 8);

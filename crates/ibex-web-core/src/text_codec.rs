@@ -169,60 +169,9 @@ fn read_js_string_utf16(vm: &mut Vm, val: Value) -> Result<Vec<u16>, Value> {
 /// Encode a JS string directly into UTF-8 bytes without an intermediate `Vec<u16>`.
 fn encode_js_string_utf8(vm: &mut Vm, val: Value) -> Result<Vec<u8>, Value> {
     if val.is_string() {
-        let ptr = val.as_ptr().unwrap();
-        let (raw, is_tb, _, _) = unsafe { string_parts(&vm.heap, ptr) };
-        if !is_tb {
-            if raw.is_ascii() {
-                return Ok(raw.to_vec());
-            }
-            let mut out = Vec::with_capacity(raw.len() + (raw.len() >> 2));
-            for &b in raw {
-                if b < 0x80 {
-                    out.push(b);
-                } else {
-                    out.push(0xC0 | (b >> 6));
-                    out.push(0x80 | (b & 0x3F));
-                }
-            }
-            return Ok(out);
-        }
-        let chunks = raw.as_chunks::<2>().0;
-        let mut out = Vec::with_capacity(chunks.len() + (chunks.len() >> 1));
-        let mut i = 0;
-        let mut tmp = [0u8; 4];
-        while i < chunks.len() {
-            let u = u16::from_le_bytes(chunks[i]);
-            if u < 0x80 {
-                out.push(u as u8);
-                i += 1;
-            } else if u < 0x800 {
-                out.push((0xC0 | (u >> 6)) as u8);
-                out.push((0x80 | (u & 0x3F)) as u8);
-                i += 1;
-            } else if (0xD800..=0xDBFF).contains(&u) {
-                if i + 1 < chunks.len() {
-                    let u2 = u16::from_le_bytes(chunks[i + 1]);
-                    if (0xDC00..=0xDFFF).contains(&u2) {
-                        let cp = 0x10000 + (((u as u32) - 0xD800) << 10) + ((u2 as u32) - 0xDC00);
-                        out.extend_from_slice(
-                            char::from_u32(cp).unwrap_or('\u{FFFD}').encode_utf8(&mut tmp).as_bytes(),
-                        );
-                        i += 2;
-                        continue;
-                    }
-                }
-                out.extend_from_slice(&[0xEF, 0xBF, 0xBD]);
-                i += 1;
-            } else if (0xDC00..=0xDFFF).contains(&u) {
-                out.extend_from_slice(&[0xEF, 0xBF, 0xBD]);
-                i += 1;
-            } else {
-                out.push((0xE0 | (u >> 12)) as u8);
-                out.push((0x80 | ((u >> 6) & 0x3F)) as u8);
-                out.push((0x80 | (u & 0x3F)) as u8);
-                i += 1;
-            }
-        }
+        let mut out = Vec::new();
+        // SAFETY: `val.is_string()` guarantees a live heap string cell pointer.
+        unsafe { vm.write_heap_string_utf8_bytes(val.as_ptr().unwrap(), &mut out) };
         return Ok(out);
     }
     let s = ibex_vm::coerce::to_string_val(vm, val)?;

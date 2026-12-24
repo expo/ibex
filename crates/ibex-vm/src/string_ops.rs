@@ -1313,12 +1313,19 @@ pub fn string_concat_values(vm: &mut Vm, a: Value, b: Value) -> Result<Value, Ou
         vm.pop_roots(saved);
         let (ra, tb_a, _, _) = unsafe { string_parts(&vm.heap, a_ptr) };
         let (rb, tb_b, _, _) = unsafe { string_parts(&vm.heap, b_ptr) };
+        let flags = if out_two_byte {
+            FLAG_TWO_BYTE
+        } else {
+            let fa = unsafe { (*(vm.heap.ptr_to_raw(a_ptr) as *const CellHeader)).flags() };
+            let fb = unsafe { (*(vm.heap.ptr_to_raw(b_ptr) as *const CellHeader)).flags() };
+            (fa & fb) & ibex_heap::FLAG_STR_ASCII
+        };
         unsafe {
             let dst_raw = vm.heap.ptr_to_raw(dst_ptr);
             let cell = dst_raw as *mut StringInlineCell;
             (*cell).header = CellHeader::new(
                 CellKind::StringInline,
-                if out_two_byte { FLAG_TWO_BYTE } else { 0 },
+                flags,
                 0,
                 total_units as u32,
             );

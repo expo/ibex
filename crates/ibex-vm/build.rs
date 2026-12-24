@@ -393,7 +393,7 @@ fn main() {
             build.flag_if_supported(gnu("-fomit-frame-pointer"));
         }
         // Apple clang outlines repeated arm64 code even at -O3, which puts extra calls on hot helper paths.
-        if !is_size_profile && target_triple == "aarch64-apple-darwin" && compiler.is_like_clang() {
+        if !is_size_profile && target_triple.starts_with("aarch64-apple-") && compiler.is_like_clang() {
             build.flag("-mno-outline");
         }
         // @ref LLP 0028.000#22-__cprover__-aware-ibex_assert-for-kernel-owned-state-only-dispatch_cell_layouth — enable IBEX_ASSERT in debug or IBEX_C_ASSERTS=1

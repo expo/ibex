@@ -591,36 +591,46 @@ fn builtin_reflect_define_property(
         return Err(vm.make_type_error("Reflect.defineProperty called on non-object"));
     }
     let r_t = vm.push_root(target);
+    let r_k = vm.push_root(key);
     let r_d = vm.push_root(desc);
-    let key_atom = crate::es2024_wave2::to_property_key_atom(vm, key).inspect_err(|_| vm.pop_roots(r_t))?;
+    let key_atom = crate::es2024_wave2::to_property_key_atom(vm, vm.root_at(r_k))
+        .inspect_err(|_| vm.pop_roots(r_t))?;
     if !vm.root_at(r_d).is_object() {
         vm.pop_roots(r_t);
         return Err(vm.make_type_error("Property description must be an object"));
     }
     // Validate descriptor BEFORE catching target-rejection errors (abrupt desc errors MUST throw!).
-    let _ = crate::descriptor::parse_descriptor(vm, r_d).inspect_err(|_| vm.pop_roots(r_t))?;
-    let k_val = if let Some(sid) = vm.roots.atoms.symbol_for_atom(key_atom) {
-        Value::from_symbol(sid)
-    } else {
-        let key_s = vm.roots.atoms.get_str(key_atom).to_string();
-        let p = vm.alloc_str(&key_s).map_err(|_| {
-            vm.pop_roots(r_t);
-            vm.make_range_error("oom")
-        })?;
-        Value::from_string(p)
-    };
-    let t_live = vm.root_at(r_t);
-    let d_live = vm.root_at(r_d);
-    vm.pop_roots(r_t);
-    if crate::proxy::is_proxy(vm, t_live) {
+    let pd = crate::descriptor::parse_descriptor(vm, r_d).inspect_err(|_| vm.pop_roots(r_t))?;
+    if crate::proxy::is_proxy(vm, vm.root_at(r_t)) {
+        let val_r = vm.push_root(pd.value);
+        let get_r = vm.push_root(pd.get);
+        let set_r = vm.push_root(pd.set);
+        let k_val = if let Some(sid) = vm.roots.atoms.symbol_for_atom(key_atom) {
+            Value::from_symbol(sid)
+        } else {
+            let p = vm.get_atom_str_cell(key_atom).map_err(|_| {
+                vm.pop_roots(r_t);
+                vm.make_range_error("oom")
+            })?;
+            Value::from_string(p)
+        };
+        let k_nr = vm.push_root(k_val);
+        let d_mat = crate::descriptor::materialize_desc_obj(vm, &pd, val_r, get_r, set_r)
+            .inspect_err(|_| vm.pop_roots(r_t))?;
+        let t_live = vm.root_at(r_t);
+        let k_live = vm.root_at(k_nr);
+        vm.pop_roots(r_t);
         return Ok(Value::from_bool(crate::proxy::proxy_define_property(
             vm,
             t_live.as_ptr().unwrap(),
-            k_val,
-            d_live,
+            k_live,
+            d_mat,
         )?));
     }
-    match crate::descriptor::builtin_define_property(vm, t_live, k_val, d_live) {
+    let t_live = vm.root_at(r_t);
+    let k_live = vm.root_at(r_k);
+    vm.pop_roots(r_t);
+    match crate::descriptor::define_property_parsed(vm, t_live, k_live, key_atom, pd, None) {
         Ok(_) => Ok(Value::TRUE),
         Err(_) => {
             vm.state.exception = Value::UNDEFINED;

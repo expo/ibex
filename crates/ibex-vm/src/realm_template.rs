@@ -571,9 +571,9 @@ impl Vm {
                     .into(),
             ));
         }
-        if self.roots.live_host_roots > 0 {
+        if self.roots.live_host_roots > 0 || !self.roots.ext_root_slabs.is_empty() {
             return Err(VmError::Internal(
-                "cannot capture RealmTemplate with live HostRoots".into(),
+                "cannot capture RealmTemplate with live HostRoots or external root slabs".into(),
             ));
         }
         if !self.abort_hooks.is_empty() {
@@ -730,7 +730,11 @@ impl Vm {
             intrinsics: self.roots.intrinsics,
             wk: self.wk,
             shapes: captured_shapes,
-            atoms: self.roots.atoms.clone(),
+            atoms: {
+                let mut cloned = self.roots.atoms.clone();
+                cloned.clear_heap_str_cache();
+                cloned
+            },
             symbols_descriptions: self.symbols.descriptions.clone(),
             symbols_global_for: self.symbols.global_for.clone(),
             symbols_registered: self.symbols.registered.clone(),

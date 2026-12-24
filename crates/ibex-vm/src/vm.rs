@@ -63,6 +63,10 @@ pub struct VmRoots {
     pub pending_exception: Value,
     pub(crate) last_throw_exc: Value,
     pub microtasks: VecDeque<MicrotaskJob>,
+    /// Mirror of `microtasks.len()` for O(1) embedder checks without touching `VecDeque` layout.
+    /// Counts only the Rust queue; embedders checking for pending microtasks must verify both
+    /// `rust_microtasks_len == 0` and `VmState::c_microtasks_len == 0` (matching `has_pending_microtasks`).
+    pub rust_microtasks_len: u32,
     pub c_microtasks: Box<[crate::abi::CMicrotaskJob; 64]>,
     pub bound_callbacks: Vec<BoundCallback>,
     /// O(1) running host-heap byte footprint of `BoundCallback::BoundFn::preset_args` (`T2` aux budget).
@@ -76,6 +80,9 @@ pub struct VmRoots {
     pub host_roots: Vec<HostRootSlot>,
     pub host_root_free: Vec<u32>,
     pub live_host_roots: usize,
+    /// Fixed-address external host root slabs `(id, base_ptr, count, byte_stride)` traced on every GC.
+    pub ext_root_slabs: Vec<(u64, *mut Value, usize, usize)>,
+    pub(crate) next_ext_root_slab_id: u64,
     pub cap_table: CapTable,
     pub empty_str: HeapPtr32,
     pub ascii_chars: Box<[HeapPtr32; 128]>,
@@ -401,6 +408,10 @@ impl Vm {
             async_context_atom: 0,
             #[cfg(ibex_direct_dispatch)]
             dispatch_window: [0; 3],
+            fast_ext_fn: None,
+            fast_ext_ctx: core::ptr::null_mut(),
+            fast_ext_guards: 0,
+            fast_ext_mod_id: u32::MAX,
             #[cfg(feature = "ssa-abi")]
             aot_edit_rows: core::ptr::null(),
             #[cfg(ibex_relative_getter)]
@@ -506,7 +517,9 @@ impl Vm {
                 obj_tmpl_slots: Vec::new(),
                 pending_exception: Value::UNDEFINED,
                 last_throw_exc: Value::UNDEFINED,
-                microtasks: VecDeque::new(), c_microtasks,
+                microtasks: VecDeque::new(),
+                rust_microtasks_len: 0,
+                c_microtasks,
                 bound_callbacks: Vec::new(),
                 bound_preset_bytes: 0,
                 promise_settled: Vec::new(),
@@ -518,6 +531,8 @@ impl Vm {
                 host_roots: Vec::new(),
                 host_root_free: Vec::new(),
                 live_host_roots: 0,
+                ext_root_slabs: Vec::new(),
+                next_ext_root_slab_id: 1,
                 cap_table: CapTable::new(),
                 empty_str: HeapPtr32::NULL,
                 ascii_chars,
@@ -1045,6 +1060,7 @@ impl Vm {
             // Immediately release compacted `bound_callbacks` / `promise_settled` / `combinator_remaining`
             // aux bytes back to `Heap` so long-lived realms stay strictly inside `max_heap_bytes`.
             let _ = self.sync_kernel_aux_bytes();
+            self.refresh_fast_ext_guards();
         } else if self.heap.minor_gcs != prev_minor {
             // Decouple object-key Map/Set/WeakMap nursery invalidation from `proto_epoch` so
             // minor GCs preserve `Pic4`, `by_val_get`/`put`, `mega_get`/`put`, `for_in_cache`, etc.
@@ -1097,8 +1113,21 @@ impl Vm {
         crate::object_fast::get_atom_str_cell_impl(self, atom)
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn sync_atom_aux_bytes(&mut self) -> Result<(), OutOfMemory> {
+        if !self.roots.atoms.is_oom()
+            && self.roots.atoms.pending_bytes() == 0
+            && self.shapes.tracked_bytes() == self.shapes.charged_bytes
+            && self.symbols.pending_bytes() == 0
+        {
+            return Ok(());
+        }
+        self.sync_atom_aux_bytes_slow()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn sync_atom_aux_bytes_slow(&mut self) -> Result<(), OutOfMemory> {
         self.roots.atoms.sync_to_heap(&mut self.heap).inspect_err(|_| { self.state.status = DISPATCH_OOM; })?;
         self.shapes.sync_to_heap(&mut self.heap).inspect_err(|_| { self.state.status = DISPATCH_OOM; })?;
         self.symbols.sync_to_heap(&mut self.heap).inspect_err(|_| { self.state.status = DISPATCH_OOM; })
@@ -1244,39 +1273,27 @@ impl Vm {
         Ok(ptr)
     }
 
-    /// Fast nursery-first ASCII string allocation with deferred hash (`hash = 0`),
-    /// avoiding per-byte FNV-1a hashing in `JSON.parse` / `JSON.stringify` / `concat`.
+    /// Fast nursery-first 1-byte string allocation with deferred hash (`hash = 0`).
+    /// Does not scan `bytes` or set `FLAG_STR_ASCII`.
     #[inline]
     pub fn alloc_ascii_fast(&mut self, bytes: &[u8]) -> Result<HeapPtr32, OutOfMemory> {
-        let len = bytes.len();
-        if self.can_nursery_bump()
-            && len <= ibex_heap::LARGE_PAYLOAD_THRESHOLD.saturating_sub(32)
-        {
-            let sz = ibex_heap::string_inline_size(len) as u32;
-            let next = self.state.nursery_ptr.wrapping_add(sz);
-            if next <= self.state.nursery_end {
-                let off = self.state.nursery_ptr;
-                self.state.nursery_ptr = next;
-                self.heap.nursery_ptr = next;
-                let ptr = HeapPtr32::new(off);
-                unsafe {
-                    let raw = self.state.cage_base.add(off as usize);
-                    let cell = raw as *mut ibex_heap::StringInlineCell;
-                    (*cell).header = CellHeader::new(CellKind::StringInline, 0, 0, len as u32);
-                    (*cell).hash = 0;
-                    (*cell).byte_len = len as u32;
-                    core::ptr::copy_nonoverlapping(
-                        bytes.as_ptr(),
-                        raw.add(core::mem::size_of::<ibex_heap::StringInlineCell>()),
-                        len,
-                    );
-                }
-                return Ok(ptr);
-            }
-        }
-        self.alloc_ascii(bytes)
+        unsafe { self.alloc_1byte_fast(bytes, 0) }
     }
 
+    /// Fast nursery-first pure 7-bit ASCII (`< 0x80`) string allocation stamped with `FLAG_STR_ASCII`.
+    ///
+    /// # Safety
+    /// Every byte in `bytes` must be pure 7-bit ASCII (`< 0x80`). Stamping `FLAG_STR_ASCII` on
+    /// non-ASCII bytes violates the `FLAG_STR_ASCII` invariant checked by IBS0 snapshots and
+    /// relied upon by raw-byte UTF-8 bridges such as [`Self::write_heap_string_utf8_bytes`].
+    #[inline]
+    pub unsafe fn alloc_pure_ascii_fast(&mut self, bytes: &[u8]) -> Result<HeapPtr32, OutOfMemory> {
+        unsafe { self.alloc_1byte_fast(bytes, ibex_heap::FLAG_STR_ASCII) }
+    }
+
+    /// Allocate a 1-byte string taking ownership of `bytes`. Small inline strings use
+    /// [`Self::alloc_ascii_fast`] without scanning or setting `FLAG_STR_ASCII`; large external
+    /// strings scan and stamp `FLAG_STR_ASCII` when pure ASCII.
     pub fn alloc_ascii_owned(&mut self, bytes: Vec<u8>) -> Result<HeapPtr32, OutOfMemory> {
         if bytes.len() <= ibex_heap::LARGE_PAYLOAD_THRESHOLD.saturating_sub(32) {
             return self.alloc_ascii_fast(&bytes);

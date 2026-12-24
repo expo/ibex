@@ -33,7 +33,13 @@
     IbexAotFn slow_aot_fn = NULL;
     CallFrame *slow_aot_nxt = NULL;
 #ifdef IBEX_FAST_NUMERIC_STEPS
-    DispatchCache cache = {0};
+    DispatchCache cache;
+    cache.cases.entry = NULL;
+    cache.fields.start = NULL;
+    cache.searches.paths[0].site = NULL;
+    cache.searches.paths[1].site = NULL;
+    cache.searches.next = 0u;
+    memset(cache.skipped_loops, 0, sizeof cache.skipped_loops);
 #endif
     uint32_t sh_u32 = 0u;
     uint8_t sh_u8 = 0u;
@@ -519,6 +525,22 @@ L_call_native_slow: {
                 break;
             case BID_INVOKE_EXTERNAL_NATIVE: {
                 PREP_SLOW(); vm->fuel_budget_left = budget;
+                uint32_t bound_cap = rd_u32(nf + OFF_NF_BOUND_CAP);
+                if (__builtin_expect(
+                        vm->fast_ext_fn != NULL && vm->fast_ext_guards == 0u
+                            && (bound_cap >> 16) == vm->fast_ext_mod_id,
+                        1)) {
+                    int32_t fast_st = 0;
+                    uint64_t res = vm->fast_ext_fn(
+                        vm->fast_ext_ctx, vm, bound_cap,
+                        slow_this, slow_args, slow_argc, &fast_st);
+                    vm->record_box_floor = 0u;
+                    if (__builtin_expect(fast_st == 0, 1)) {
+                        CHECK_SLOW_STATUS();
+                        regs[slow_dst] = res;
+                        NEXT_AT(slow_ret_ip);
+                    }
+                }
                 uint64_t res = ibex_slow_call_external_native(
                     vm, slow_callee, slow_this, slow_args, slow_argc);
                 budget = vm->fuel_budget_left; CHECK_SLOW_STATUS();

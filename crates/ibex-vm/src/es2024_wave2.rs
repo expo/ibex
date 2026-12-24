@@ -810,7 +810,8 @@ pub(crate) fn builtin_array_from_es2024(
         return Err(vm.make_type_error("Array.from mapFn is not a function"));
     }
     if !has_map
-        && this_val == Value::from_object(vm.roots.intrinsics.array_ctor)
+        && (this_val == Value::from_object(vm.roots.intrinsics.array_ctor)
+            || !crate::es2024_ops::is_constructor(vm, this_val))
         && let Some(out) = crate::direct_iter::to_array(vm, items)
     {
         return out;

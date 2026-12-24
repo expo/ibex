@@ -515,6 +515,17 @@ impl RootVisitor for VmRoots {
                 v.visit_value(&mut slot.value);
             }
         }
+        // 10b. External fixed-address host root slabs (e.g. embedder handle pools).
+        for &(_id, base, count, stride) in &self.ext_root_slabs {
+            let mut p = base.cast::<u8>();
+            for _ in 0..count {
+                let slot = unsafe { &mut *(p.cast::<Value>()) };
+                if slot.as_ptr().is_some() {
+                    v.visit_value(slot);
+                }
+                p = unsafe { p.add(stride) };
+            }
+        }
         // 11. Internal Web Core realm bridge slots.
         for slot in &mut self.web_slots {
             v.visit_value(slot);
@@ -669,6 +680,8 @@ unsafe extern "C" {
     ) -> i32;
     fn ibex_vm_laser_arith_dispatch_active() -> u32;
 }
+
+pub use crate::ext_call::c_vm_state_tail_layout;
 
 /// Returns true iff `dispatch.c` was compiled with `IBEX_LASER_ARITH_DISPATCH=1`
 /// (Laser A3 inline arithmetic/bitwise/comparison/`IncDec`/`IncAndJLessN8` handlers).
