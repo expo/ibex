@@ -1160,3 +1160,45 @@ fn bigint_arrays_keep_their_elements() {
     };
     assert_eq!(result, format!("{} {}", expected("-1"), expected("18446744073709551615")));
 }
+
+// Freezing an array makes its elements read-only, for objects that inherit them too.
+#[test]
+fn assignment_respects_inherited_array_elements() {
+    let result = eval_str(
+        r#"
+        const out = [];
+        const frozen = () => Object.freeze([1, , 3]);
+        const receivers = [
+            proto => Object.create(proto), proto => Object.create(Object.create(proto)),
+            proto => Object.setPrototypeOf([], proto), proto => Object.setPrototypeOf([, , , 4], proto),
+            proto => Object.setPrototypeOf(() => 1, proto), proto => Object.setPrototypeOf(new Map, proto),
+        ];
+        for (const make of receivers) {
+            let got = "";
+            for (const key of [0, "2", 1, 7]) {
+                const o = make(frozen());
+                try { o[key] = 5; } catch (e) { got += e instanceof TypeError ? "T" : "?"; }
+                got += Number(Object.hasOwn(o, key));
+            }
+            const o = make([1, , 3]);
+            o[0] = 5; o[1] = 6;
+            out.push(got + o[0] + o[1]);
+        }
+        // The nearest array decides, not a setter or a frozen array behind it.
+        const set = v => out.push(v);
+        for (const proto of [Object.create(null, { 0: { set }, length: { set } }), frozen()]) {
+            const o = Object.create(Object.setPrototypeOf([1], proto));
+            o[0] = 5; o.length = 6;
+            out.push(Object.getOwnPropertyNames(o));
+        }
+        const list = Object.setPrototypeOf([9], frozen());
+        for (const f of [() => list.push(1, 2), () => list.fill(8), () => Object.assign(list, [7, 7, 7])]) {
+            try { f(); out.push("done"); } catch (e) { out.push(e.name); }
+        }
+        out.push(Reflect.set(list, 2, 5), list.length, list[0]);
+        return out.join(" ");
+        "#,
+    );
+    let kinds = ["T0T01156"; 6].join(" ");
+    assert_eq!(result, format!("{kinds} 0,length 0,length TypeError done TypeError false 2 7"));
+}
