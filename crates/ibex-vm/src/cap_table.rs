@@ -53,7 +53,15 @@ struct CapTableInner {
     core: CapTableCore,
     callbacks: Vec<Option<CapHandler>>,
     fast_entries: Vec<CapFastEntry>,
+    gc_floor: usize,
+    last_major_live: usize,
     gc_threshold: usize,
+    young_slots: Vec<(u32, u16)>,
+    young_flags: Vec<u8>,
+    host_data_atom: core::cell::Cell<u32>,
+    host_data_shape: core::cell::Cell<u32>,
+    host_data_shape_gen: core::cell::Cell<u64>,
+    host_data_slot: core::cell::Cell<u32>,
 }
 
 /// Shared handle to a [`CapTable`]'s inner storage so turn-scoped guards (`Vm::with_fast_host_ctx`)
@@ -114,7 +122,15 @@ impl CapTable {
                     core: CapTableCore::new(),
                     callbacks: Vec::new(),
                     fast_entries: Vec::new(),
+                    gc_floor: DEFAULT_MAX_CAPS,
+                    last_major_live: 0,
                     gc_threshold: DEFAULT_MAX_CAPS,
+                    young_slots: Vec::new(),
+                    young_flags: Vec::new(),
+                    host_data_atom: core::cell::Cell::new(u32::MAX),
+                    host_data_shape: core::cell::Cell::new(0),
+                    host_data_shape_gen: core::cell::Cell::new(0),
+                    host_data_slot: core::cell::Cell::new(0),
                 },
             ))),
         }
@@ -151,19 +167,46 @@ impl CapTable {
         self.inner_mut().core.set_max_caps(max_caps);
     }
 
-    /// Returns `true` when `CapTable` is at its hard cap or geometric GC sweep threshold.
+    /// Set the minimum geometric GC sweep threshold for `CapTable` (default `DEFAULT_MAX_CAPS`).
+    /// Larger embedders (such as React Native with `max_caps = 1_048_576`) can raise this floor
+    /// to avoid frequent stop-the-world major GCs on tenured native state churn while young
+    /// capabilities are still swept on every minor GC.
+    #[inline]
+    pub fn set_gc_floor(&mut self, floor: usize) {
+        let inner = self.inner_mut();
+        let clamped = floor.max(DEFAULT_MAX_CAPS);
+        inner.gc_floor = clamped;
+        inner.gc_threshold = inner.last_major_live.saturating_mul(2).max(clamped);
+    }
+
+    /// Returns `true` when `CapTable` is at its hard cap or when tenured live slots reach
+    /// the geometric major-GC sweep threshold.
     ///
     /// At the hard cap (`live >= max_caps`), minting always runs a major GC before returning
     /// `OutOfMemory` so unreachable slots never cause spurious failures (accepting the collection
-    /// cost when a host stays right at its configured cap). When `max_caps > DEFAULT_MAX_CAPS`,
-    /// `gc_threshold` amortizes sweeps geometrically across unrooted temporary capabilities.
+    /// cost when a host stays right at its configured cap). Comparing only tenured slots against
+    /// `gc_threshold` prevents young nursery capabilities from preempting cheap minor-GC sweeps
+    /// when tenured slots sit below `gc_threshold`.
     ///
     /// @ref LLP 0013#5 -- collect unreachable CapTable slots before failing at max_caps
     #[inline]
     pub(crate) fn needs_gc_before_mint(&self) -> bool {
         let inner = self.inner();
         let live = inner.core.live_count();
-        live >= inner.core.max_caps() || live >= inner.gc_threshold
+        let tenured = live.saturating_sub(inner.young_slots.len());
+        live >= inner.core.max_caps() || tenured >= inner.gc_threshold
+    }
+
+    /// Returns `true` when enough nursery-allocated capabilities have accumulated to justify
+    /// a cheap minor-GC sweep, or when at the hard `max_caps` ceiling with young slots present.
+    ///
+    /// Deliberately does NOT fire on small `young_slots` counts just because `live >= gc_threshold`,
+    /// which would otherwise thrash minor GC on every mint when tenured caps sit near `gc_threshold`.
+    #[inline]
+    pub(crate) fn needs_minor_gc_before_mint(&self) -> bool {
+        let inner = self.inner();
+        inner.young_slots.len() >= DEFAULT_MAX_CAPS
+            || (!inner.young_slots.is_empty() && inner.core.live_count() >= inner.core.max_caps())
     }
 
     /// Map a 32-bit generation to a non-zero 16-bit tag (`1..=65535`) stored in `NativeFnCell.header.aux`.
@@ -254,6 +297,7 @@ impl CapTable {
         if is_new {
             inner.callbacks.push(Some(handler));
             inner.fast_entries.push(fast);
+            inner.young_flags.push(0);
         } else {
             inner.callbacks[idx] = Some(handler);
             inner.fast_entries[idx] = fast;
@@ -333,21 +377,69 @@ impl CapTable {
         self.inner_mut().core.mark_live(slot, gen_tag);
     }
 
+    /// Track a newly minted nursery-resident `HostCap` so minor GC can reclaim it if it dies
+    /// in the nursery without waiting for a stop-the-world major GC.
+    #[inline]
+    pub(crate) fn mark_young(&mut self, slot: u32, gen_tag: u16) {
+        let inner = self.inner_mut();
+        let idx = slot as usize;
+        if idx < inner.young_flags.len() {
+            inner.young_flags[idx] = 1;
+            inner.young_slots.push((slot, gen_tag));
+        }
+    }
+
+    /// Record that a young `HostCap` survived minor GC and was promoted to old space.
+    #[inline]
+    pub(crate) fn mark_promoted_young(&mut self, slot: u32) {
+        let inner = self.inner_mut();
+        if let Some(flag) = inner.young_flags.get_mut(slot as usize)
+            && *flag == 1
+        {
+            *flag = 2;
+        }
+    }
+
+    /// Reclaim all young `HostCap` entries whose nursery `NativeFnCell` was not promoted.
+    pub(crate) fn sweep_unpromoted_young(&mut self) -> usize {
+        let inner = self.inner_mut();
+        if inner.young_slots.is_empty() {
+            return 0;
+        }
+        let mut reclaimed = 0usize;
+        for (slot, gen_tag) in inner.young_slots.drain(..) {
+            let idx = slot as usize;
+            if idx >= inner.young_flags.len() {
+                continue;
+            }
+            let flag = inner.young_flags[idx];
+            inner.young_flags[idx] = 0;
+            if flag == 1 && inner.core.reclaim_slot(slot, gen_tag) {
+                inner.callbacks[idx] = None;
+                inner.fast_entries[idx] = CapFastEntry::EMPTY;
+                reclaimed += 1;
+            }
+        }
+        reclaimed
+    }
+
     /// Reclaim every `CapEntry` whose JS `HostCap` cell was unreachable during major GC.
     /// Permanently retires slots once `generation == 65_535` so 16-bit `gen_tag` never wraps.
     pub(crate) fn sweep_unmarked(&mut self) -> usize {
         let inner = self.inner_mut();
+        inner.young_slots.clear();
+        inner.young_flags.fill(0);
         let callbacks = &mut inner.callbacks;
         let fast_entries = &mut inner.fast_entries;
         let reclaimed = inner.core.sweep_unmarked_with(|idx| {
             callbacks[idx] = None;
             fast_entries[idx] = CapFastEntry::EMPTY;
         });
+        inner.last_major_live = inner.core.live_count();
         inner.gc_threshold = inner
-            .core
-            .live_count()
+            .last_major_live
             .saturating_mul(2)
-            .max(DEFAULT_MAX_CAPS);
+            .max(inner.gc_floor);
         reclaimed
     }
 
@@ -361,7 +453,14 @@ impl CapTable {
             *cb = None;
         }
         inner.fast_entries.fill(CapFastEntry::EMPTY);
-        inner.gc_threshold = DEFAULT_MAX_CAPS;
+        inner.young_slots.clear();
+        inner.young_flags.fill(0);
+        inner.last_major_live = 0;
+        inner.gc_threshold = inner.gc_floor;
+        inner.host_data_atom.set(u32::MAX);
+        inner.host_data_shape.set(0);
+        inner.host_data_shape_gen.set(0);
+        inner.host_data_slot.set(0);
     }
 
     /// Rebind a known prelude `CapSlot` at its exact `(slot, generation)` after a
@@ -399,6 +498,7 @@ impl CapTable {
         if inner.callbacks.len() < new_len {
             inner.callbacks.resize_with(new_len, || None);
             inner.fast_entries.resize(new_len, CapFastEntry::EMPTY);
+            inner.young_flags.resize(new_len, 0);
         }
         inner.callbacks[handle.slot as usize] = Some(CapHandler::Fn(callback));
         inner.fast_entries[handle.slot as usize] = CapFastEntry::EMPTY;
@@ -456,6 +556,9 @@ impl Vm {
     ///
     /// @ref LLP 0013#5 -- collect unreachable CapTable slots before failing at max_caps
     pub(crate) fn reserve_cap_slot(&mut self) -> Result<(), VmError> {
+        if self.roots.cap_table.needs_minor_gc_before_mint() {
+            self.collect_minor_for_aux().map_err(|_| VmError::OutOfMemory)?;
+        }
         if self.roots.cap_table.needs_gc_before_mint() {
             self.collect_for_aux().map_err(|_| VmError::OutOfMemory)?;
         }
@@ -488,6 +591,9 @@ impl Vm {
                 BuiltinId::InvokeHostCap as u32,
             );
             (*nf).bound_cap = handle.slot;
+        }
+        if self.heap.is_nursery(ptr) {
+            self.roots.cap_table.mark_young(handle.slot, gen_tag);
         }
         self.sync_cap_fast_state();
         Ok((Value::from_object(ptr), handle))
@@ -544,6 +650,9 @@ impl Vm {
             );
             (*nf).bound_cap = handle.slot;
         }
+        if self.heap.is_nursery(fn_ptr) {
+            self.roots.cap_table.mark_young(handle.slot, gen_tag);
+        }
         let out = self.root_at(r_fn);
         self.pop_roots(r_proto);
         self.sync_cap_fast_state();
@@ -594,6 +703,12 @@ impl Vm {
     #[inline]
     pub fn set_max_caps(&mut self, max_caps: usize) {
         self.roots.cap_table.set_max_caps(max_caps);
+    }
+
+    /// Set the minimum geometric major-GC sweep floor for `CapTable` slots.
+    #[inline]
+    pub fn set_cap_gc_floor(&mut self, floor: usize) {
+        self.roots.cap_table.set_gc_floor(floor);
     }
 
     /// Construct a frozen guest `TypeError` carrying non-writable, non-configurable own properties
@@ -679,8 +794,8 @@ pub(crate) const HOST_DATA: &str = "HostObjectData";
 impl Vm {
     /// Attach typed Rust data to an ordinary JS wrapper and return its relocated
     /// value. `traced` is a GC edge from the wrapper (use an array for several
-    /// values). Never store raw GC values in `data`. Rust Drop runs on major
-    /// collection, revocation or realm teardown and must not re-enter the VM.
+    /// values). Never store raw GC values in `data`. Rust Drop runs on minor or
+    /// major collection, revocation or realm teardown and must not re-enter the VM.
     ///
     /// @ref LLP 0005.001#tier-2--heap-reclaimable-native-callback-captures — share the generational cap lifetime and snapshot exclusion.
     pub fn attach_host_data<T: 'static>(
@@ -694,6 +809,7 @@ impl Vm {
         if self.roots.atoms.is_oom() {
             return Err(VmError::OutOfMemory);
         }
+        self.roots.cap_table.inner().host_data_atom.set(atom);
         let Some(ptr) = wrapper.as_ptr().filter(|_| wrapper.is_object()) else {
             return Err(VmError::Internal(
                 "host data requires an ordinary object".into(),
@@ -745,9 +861,27 @@ impl Vm {
         if hdr.kind() != Some(CellKind::Object) {
             return None;
         }
-        let atom = self.roots.atoms.lookup_internal(HOST_DATA)?;
-        let desc = self.shapes.lookup(hdr.extra, atom)?;
-        let pair = crate::object::read_own_slot(self, ptr, desc.slot);
+        let table = self.roots.cap_table.inner();
+        let shape = hdr.extra;
+        let shape_gen = self.shapes.shape_generation;
+        let slot_idx = if shape != 0
+            && table.host_data_shape.get() == shape
+            && table.host_data_shape_gen.get() == shape_gen
+        {
+            table.host_data_slot.get()
+        } else {
+            let mut atom = table.host_data_atom.get();
+            if atom == u32::MAX {
+                atom = self.roots.atoms.lookup_internal(HOST_DATA)?;
+                table.host_data_atom.set(atom);
+            }
+            let desc = self.shapes.lookup(shape, atom)?;
+            table.host_data_shape.set(shape);
+            table.host_data_shape_gen.set(shape_gen);
+            table.host_data_slot.set(desc.slot);
+            desc.slot
+        };
+        let pair = crate::object::read_own_slot(self, ptr, slot_idx);
         let arr = pair.as_ptr().filter(|_| pair.is_object())?;
         let hdr = unsafe { *self.heap.ptr_to_raw(arr).cast::<CellHeader>() };
         if hdr.kind() != Some(CellKind::Array) {
@@ -761,11 +895,103 @@ impl Vm {
             return None;
         }
         let slot = unsafe { (*raw.cast::<NativeFnCell>()).bound_cap };
-        let table = self.roots.cap_table.inner();
         table.core.authorize_invoke(slot, hdr.aux())?;
         let CapHandler::Data(data) = table.callbacks.get(slot as usize)?.as_ref()? else {
             return None;
         };
         Some((data.downcast_ref()?, crate::array::array_get(self, arr, 1)))
+    }
+}
+
+#[cfg(test)]
+mod host_data_gc_tests {
+    use super::*;
+    use crate::VmConfig;
+    use ibex_compile::{CompileOptions, compile_source};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct DropCounter(Arc<AtomicUsize>, u32);
+    impl Drop for DropCounter {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn attach_host_data_drops_unrooted_nursery_wrappers_on_minor_gc() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let mut vm = Vm::new(VmConfig::default()).unwrap();
+        let op = vm.roots.intrinsics.object_proto;
+        let live_obj = crate::object::alloc_object_with_proto(&mut vm, op, 1).unwrap();
+        let live_v = vm
+            .attach_host_data(
+                Value::from_object(live_obj),
+                DropCounter(drops.clone(), 77),
+                Value::UNDEFINED,
+            )
+            .unwrap();
+        let r_live = vm.push_root(live_v);
+        for i in 0..32u32 {
+            let dead_obj = crate::object::alloc_object_with_proto(&mut vm, op, 1).unwrap();
+            vm.attach_host_data(
+                Value::from_object(dead_obj),
+                DropCounter(drops.clone(), i),
+                Value::UNDEFINED,
+            )
+            .unwrap();
+        }
+        let before_major = vm.heap.major_gcs;
+        vm.collect_minor().unwrap();
+        assert_eq!(vm.heap.major_gcs, before_major);
+        assert_eq!(
+            drops.load(Ordering::Relaxed),
+            32,
+            "dead nursery host_data should Drop on minor GC"
+        );
+        let live_now = vm.root_at(r_live);
+        assert_eq!(vm.host_data::<DropCounter>(live_now).map(|(d, _)| d.1), Some(77));
+        vm.pop_roots(r_live);
+    }
+
+    #[test]
+    fn host_data_survives_recycled_dictionary_shape_after_major_gc() {
+        let mut vm = Vm::new(VmConfig::default()).unwrap();
+        let run_js = |vm: &mut Vm, src: &str| {
+            let ibc = compile_source(src, &CompileOptions::default()).unwrap();
+            vm.run_module(ibc).unwrap();
+        };
+        let obj_shape = |vm: &Vm, v: Value| -> u32 {
+            unsafe { (*vm.heap.ptr_to_raw(v.as_ptr().unwrap()).cast::<CellHeader>()).extra }
+        };
+        run_js(&mut vm, "globalThis.a = {t:1,x:2}; delete a.t;");
+        let a = vm.get_global("a");
+        let a = vm.attach_host_data(a, 1u32, Value::UNDEFINED).unwrap();
+        assert_eq!(vm.host_data::<u32>(a).map(|(d, _)| *d), Some(1));
+        let old_shape = obj_shape(&vm, a);
+        assert!(vm.shapes.is_dict(old_shape));
+        run_js(
+            &mut vm,
+            "globalThis.a = undefined; globalThis.later = {someOtherName: 1};",
+        );
+        vm.collect_major().unwrap();
+        let mut reused = 0;
+        for i in 0..40u32 {
+            run_js(
+                &mut vm,
+                "globalThis.b = {t:1,x:2,y:3,z:4,w:5}; delete b.t; (globalThis.keep ??= []).push(b);",
+            );
+            let b = vm.get_global("b");
+            let b = vm.attach_host_data(b, 100 + i, Value::UNDEFINED).unwrap();
+            if obj_shape(&vm, b) == old_shape {
+                reused += 1;
+                assert_eq!(
+                    vm.host_data::<u32>(b).map(|(d, _)| *d),
+                    Some(100 + i),
+                    "recycled dictionary shape {old_shape} lost host_data at i={i}"
+                );
+            }
+        }
+        assert!(reused >= 1, "expected recycled dictionary shape ID to be exercised");
     }
 }

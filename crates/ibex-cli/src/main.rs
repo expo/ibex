@@ -901,7 +901,12 @@ fn main() {
             Ok(b) => b,
             Err(e) => emit_simple_failure(json_output, EXIT_USAGE_OR_IO, "io", e),
         };
-        match vm.run_module(bytes) {
+        let run_result = if bytes.starts_with(&ibex_bc::IBXB_MAGIC) {
+            vm.run_bundle(&bytes)
+        } else {
+            vm.run_module(bytes)
+        };
+        match run_result {
             Ok(v) => {
                 if let Some(reason) = vm.promise_rejection(v) {
                     let rep = vm.inspect_thrown(reason);

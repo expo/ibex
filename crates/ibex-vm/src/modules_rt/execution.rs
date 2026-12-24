@@ -54,6 +54,63 @@ impl Vm {
         self.run_module_once(|vm| vm.run_module_stepped(ibc_bytes))
     }
 
+    /// Run Gate 1 admission checks (`runtime_profile`, `CapabilityResolver`, and
+    /// multi-package frozen-`globalThis` rules) on an already header-verified module view.
+    fn admit_module_view(
+        &self,
+        bytes: &[u8],
+        view: &ibex_bc::ModuleView<'_>,
+    ) -> Result<(), VmError> {
+        let manifest = view.cap_manifest();
+        let has_caps = manifest.as_ref().is_some_and(|m| !m.capabilities.is_empty());
+        let multi_package_caps = if has_caps {
+            let mut distinct_pkgs: HashSet<String> = manifest
+                .as_ref()
+                .unwrap()
+                .capabilities
+                .iter()
+                .map(|(p, _)| p.clone())
+                .collect();
+            for i in 0..view.header.num_functions {
+                let meta = view
+                    .function_meta(i)
+                    .ok_or_else(|| VmError::Verify(format!("missing meta for fn#{i}")))?;
+                if meta.package_str != u32::MAX
+                    && let Some(p) = view.string_to_rust(meta.package_str)
+                {
+                    distinct_pkgs.insert(p);
+                }
+            }
+            distinct_pkgs.len() > 1
+        } else {
+            false
+        };
+        self.admit_module_load(bytes, manifest.as_ref(), multi_package_caps)
+    }
+
+    /// Decode and execute an `IBXB` v1 multi-chunk bytecode bundle sequentially,
+    /// validating every chunk header and Gate 1 admission policy up front, stopping at
+    /// the first error, and running a single microtask checkpoint after the final chunk.
+    ///
+    /// @ref LLP 0001#34-bytecode-isa-and-musttail-dispatch -- IBXB sequential execution
+    pub fn run_bundle(&mut self, bytes: &[u8]) -> Result<Value, VmError> {
+        let chunks = ibex_bc::decode_ibxb(bytes).map_err(|e| VmError::Verify(e.to_string()))?;
+        for chunk in &chunks {
+            let view =
+                ibex_bc::verify_module_header(chunk).map_err(|e| VmError::Verify(e.to_string()))?;
+            self.admit_module_view(chunk, &view)?;
+        }
+        let last_idx = chunks.len() - 1;
+        let mut result = Value::UNDEFINED;
+        for (idx, chunk) in chunks.into_iter().enumerate() {
+            let checkpoint = idx == last_idx;
+            result = self.run_module_once(|vm| {
+                vm.run_module_stepped_with(chunk.to_vec(), checkpoint, None, |_| {})
+            })?;
+        }
+        Ok(result)
+    }
+
     /// Run a host module that was verified when this executable was built.
     ///
     /// # Safety

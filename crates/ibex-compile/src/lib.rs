@@ -10,6 +10,7 @@ mod async_gen;
 mod async_tail;
 pub mod boundary_check;
 mod boundary_types;
+pub mod bundle;
 pub mod cap_manifest;
 mod cjs;
 mod class;
@@ -68,6 +69,12 @@ pub use admit::{
 pub use boundary_check::{
     BoundaryCastScope, BoundaryField, BoundaryReport, BoundaryType, ExportedFunctionSignature,
     UncheckedBoundaryDiagnostic,
+};
+pub use bundle::{
+    IBXB_HEADER_SIZE, IBXB_MAGIC, IBXB_VERSION, compile_script_bundle,
+    compile_script_bundle_after_overflow, compile_script_chunks,
+    compile_script_chunks_after_overflow, decode_ibxb, encode_ibxb, is_pool_overflow_error,
+    split_metro_bundle_chunks,
 };
 pub use cap_manifest::PackagePolicy;
 pub use eval::compile_direct_eval;
@@ -480,8 +487,14 @@ fn compile_with_report(
             "automatic JSX runtime requires compile_with_resolver to resolve '<import_source>/jsx-runtime'",
         ));
     }
-    let mut source_type = if opts.is_script {
+    let mut source_type = if function.is_some() || origin.is_some() {
+        // Dynamic `new Function`, direct `eval`, and `node:vm` always parse JS scripts
+        // and must not infer TypeScript or JSX from a caller path or virtual label.
         SourceType::script()
+    } else if opts.is_script {
+        SourceType::from_path(&opts.filename)
+            .unwrap_or_default()
+            .with_script(true)
     } else {
         SourceType::from_path(&opts.filename)
             .unwrap_or_else(|_| SourceType::default().with_module(false))

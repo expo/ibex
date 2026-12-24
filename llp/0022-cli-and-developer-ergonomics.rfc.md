@@ -44,11 +44,13 @@ All five panel seats sat blind (**Neon xhigh**, **Fable xhigh**, **Astra max**, 
   Strict positional boundary: flags before `<file>` belong to `ibex`; all arguments after `<file>` go verbatim to `process.argv` with `process.argv[1]` set to the real source path (never a temp `.ibc`).
 - **`ibex3`** (`crates/ibex-cli`): Zero parser, zero compiler, zero `ibex-standalone`. Gains only:
   - Source-extension guardrail (`.ts/.tsx/.js/.jsx/.mjs/.mts` exits `2` with `ibex3: <file> is source; run 'ibex <file>' or compile with 'ibex3c <file>'`).
+  - Loads both single-module `IBC0` artifacts and `IBXB` v1 multi-chunk classic script bundles (`Vm::run_bundle`).
   - `--version` and `--help` to **stdout** (matching POSIX convention).
 - **`ibex3c`** (`crates/ibex-compiler-cli`): Zero-VM compiler plumbing for Exact3 & `bench/`. Keeps its fast `<15s` rebuild boundary and gains:
   - Default `-o` output paths (`ibex3c app.ts` → `app.ibc`; `ibex3c --aot app.ts` → `./app`).
   - `--aot-size` / `--aot=size` imply `--aot` (fixing the silent `.ibc` footgun); `--aot-select` / `--target-cpu` imply `--aot` unless `--emit-c` or `--aot-text-report` is passed.
   - `--filename foo.ts` implies TypeScript for stdin (`-`).
+  - `--script --bundle` opts into `IBXB` v1 multi-chunk output on pool/function-cap overflow after trying normal single-file compilation (`compile_file`), leaving plain `--script` single-module behavior and error reporting unchanged.
   - Unified `--json` (deleting `--diagnostics-json` in the same change per `rules/RULES.md`), emitting one structured JSON envelope (`{ ok, exitCode, error?, diagnostics: [...] }`), plus `--version` and grouped multi-line `--help` to stdout.
 
 ### 2.2 In-Process `ibex run`, Fixed Stub Lookup, and Shared AOT Linker

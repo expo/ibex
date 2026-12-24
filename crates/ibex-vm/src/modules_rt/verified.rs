@@ -124,10 +124,10 @@ impl Vm {
             m.ics_storage.insert(fn_id, ics);
         }
         // @ref LLP 0037.000#42 — classify verified code, never bind captured values.
-        // @ref LLP 0037.000#139 — classify only compiled entries on Linux.
+        // @ref LLP 0037.000#139 — classify only compiled entries here.
         #[cfg(any(
             all(not(feature = "jit"), target_arch = "aarch64", target_vendor = "apple"),
-            all(feature = "aot-checked-methods", not(feature = "jit"), target_arch = "x86_64", target_os = "linux"),
+            ibex_checked_methods,
         ))]
         if meta.exc_count == 0 && m.funcs[idx].pad0 == 0 {
             // @ref LLP 0037.000#45 — the compiled caller needs the same cursor proof.

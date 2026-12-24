@@ -643,10 +643,15 @@ impl RootVisitor for VmRoots {
     fn on_promoted_native_fn(
         &mut self, builtin_id: u32, bound_cap: u32, visitor: &mut dyn SlotVisitor,
     ) -> bool {
+        if builtin_id == crate::builtins::BuiltinId::InvokeHostCap as u32 {
+            self.cap_table.mark_promoted_young(bound_cap);
+            return false;
+        }
         self.callback_gc.trace_promoted(&mut self.bound_callbacks, builtin_id, bound_cap, visitor)
     }
 
     fn finish_minor_gc(&mut self) -> (usize, Vec<u32>) {
+        self.cap_table.sweep_unpromoted_young();
         self.in_minor_gc = false;
         self.mod_strings_young.clear();
         self.obj_tmpl_slots_young.clear();

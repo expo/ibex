@@ -1,0 +1,19 @@
+// @ref LLP 0037.000.001#29-test-an-arm64-array-prefix — no movement past the first hole.
+// Precondition: the caller owns a live contiguous span of SmallValues.
+// Return its length or the index of the first missing element.
+pub fn dense_prefix(words: u32[]) -> u32:
+	for i in 0..<words.len:
+		if words[i] == 7: return i
+	return words.len
+
+fast dense_prefix 8 arm64:
+	enter:
+		movi hole.4s, #7
+	ldp a.q, b.q, [words], #32
+	cmeq a.4s, a.4s, hole.4s
+	cmeq b.4s, b.4s, hole.4s
+	orr pair.16b, a.16b, b.16b
+	umaxp pair.16b, pair.16b, pair.16b
+	fmov test.x, pair.d
+	cbnz test.x, out
+	add i, i, #8

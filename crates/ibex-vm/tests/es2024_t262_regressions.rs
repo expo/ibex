@@ -1283,3 +1283,37 @@ fn built_in_objects_work_as_prototypes() {
     let expected = "TypeError TypeError 2 7 true true 2 true 2 TypeError false false 2 false TypeError a 5";
     assert_eq!(result, format!("{}{expected}", "true ".repeat(8)));
 }
+
+// Alternatives can use the same group name. The group that took part gives the value.
+#[test]
+fn regexp_alternatives_share_group_names() {
+    let result = eval_str(
+        r#"
+        const out = [];
+        const either = "(?:(?<n>a)|(?<n>b))", re = RegExp("(?<n>a)|(?<m>x)|(?<n>b)", "dg");
+        for (const text of ["a", "b"]) {
+            const { groups, indices } = /(?<n>a)|(?<m>x)|(?<n>b)/d.exec(text);
+            out.push(Object.keys(groups), groups.n, indices.groups.n.join("-"));
+        }
+        out.push([..."ab".matchAll(re)].map(m => m.groups.n).join("+"));
+        out.push("abx✓".replace(re, "[$<n>]"), "abx".replace(re, "[$<n>]"), "ab".replace(re, (...a) => a.at(-1).n + "!"));
+        for (const text of ["aa", "bb", "ab"]) out.push(RegExp(`^${either}\\k<n>$`).test(text));
+        out.push(RegExp(`^(?:${either}\\k<n>)*$`).exec("bbaa").groups.n, RegExp(`(?<=\\k<n>${either})x`).test("bbx"));
+        for (const [source, flags] of ["(?<n>a)(?<n>b)", "(?<n>a(?<n>b))", `${either}(?<n>c)`, `(?<n>c)${either}`,
+                "(?=(?<n>a))(?<n>b)", "(?:(?<n>a)|b)(?:(?<n>c)|d)", "(?<n>a)|(?<m>b)(?<n>c)"].flatMap(s => ["", "u", "v"].map(f => [s, f]))) {
+            const error = make => { try { make(); return "ok"; } catch (e) { return e.name; } };
+            out.push(error(() => RegExp(source, flags)));
+        }
+        // A reference needs a group, or matches `k` if the pattern has no named groups at all.
+        for (const source of ["\\k<n>", "\\k", "\\k<", "(?<m>k)\\k<n>", "\\k<(?<n>k)", "(?<n>k)\\k", "\\k<n>(?<n>k)"])
+            for (const flags of ["", "u"]) {
+                try { out.push(RegExp(source, flags).exec("k<n>")?.[0]); } catch (e) { out.push(e.name); }
+            }
+        return out.join(" ");
+        "#,
+    );
+    let errors = "SyntaxError ".repeat(18);
+    let expected = "n,m a 0-1 n,m b 0-1 a+b [a][b][]✓ [a][b][] a!b! true true false a true ";
+    assert_eq!(result, format!("{expected}{errors}ok ok ok \
+        k<n> SyntaxError k SyntaxError k< SyntaxError {}k k", "SyntaxError ".repeat(6)));
+}

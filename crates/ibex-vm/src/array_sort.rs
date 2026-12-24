@@ -1,8 +1,32 @@
 //! Generic ES2024 `Array.prototype.sort` and `Array.prototype.toSorted`.
 
 use super::*;
+use crate::abi::VmState;
 use crate::root::{Handle, VmScratch};
 use ibex_heap::{Heap, OutOfMemory};
+
+/// Charge host scratch memory for large C `Array.prototype.sort` fast paths (`alen > 1024`)
+/// against `Heap::max_heap_bytes`. Returns `1` on success, `0` if over budget (so C bails
+/// cleanly to Rust's `sort_scratch` without latching OOM).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibex_sort_scratch_charge(state: *mut VmState, bytes: usize) -> i32 {
+    if state.is_null() {
+        return 0;
+    }
+    let vm = unsafe { &mut *((*state).vm_ptr as *mut Vm) };
+    vm.sync_heap_from_state();
+    i32::from(vm.heap.charge_aux(bytes).is_ok())
+}
+
+/// Release host scratch memory charged by [`ibex_sort_scratch_charge`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibex_sort_scratch_release(state: *mut VmState, bytes: usize) {
+    if state.is_null() || bytes == 0 {
+        return;
+    }
+    let vm = unsafe { &mut *((*state).vm_ptr as *mut Vm) };
+    vm.heap.release_aux(bytes);
+}
 
 pub fn builtin_array_to_sorted(
     vm: &mut Vm,
@@ -452,6 +476,161 @@ fn sort_scratch_reclaims_dead_cells_and_keeps_live_inputs() {
             assert_eq!(
                 array_get(&vm, current.as_ptr().unwrap(), i),
                 vm.root_at(if first { a } else { z })
+            );
+        }
+    }
+}
+
+#[test]
+fn specialized_sort_handles_large_arrays_and_clean_bailout() {
+    let src = r#"
+        const n = 5000;
+        // Build via `[]` + `.push(...)` so the array stays PackedValues (ek == 1) and enters
+        // the C Pattern 2 specialized object sort above 1,024 elements.
+        const objs = [];
+        for (let i = 0; i < n; i++) {
+            objs.push({ id: i, score: ((i * 2654435761) >>> 0) % 100000 });
+        }
+        objs.sort((a, b) => a.score - b.score);
+        for (let i = 1; i < n; i++) {
+            if (objs[i - 1].score > objs[i].score) {
+                throw new Error("object sort order broken at " + i);
+            }
+            if (objs[i - 1].score === objs[i].score && objs[i - 1].id > objs[i].id) {
+                throw new Error("object sort stability broken at " + i);
+            }
+        }
+
+        // PackedDouble (ek == 0) numeric sort above 1,024 elements.
+        const nums = new Array(n);
+        for (let i = 0; i < n; i++) {
+            nums[i] = ((n - i) * 1.5) - 2500;
+        }
+        nums.sort((a, b) => a - b);
+        for (let i = 1; i < n; i++) {
+            if (nums[i - 1] > nums[i]) {
+                throw new Error("numeric sort order broken at " + i);
+            }
+        }
+
+        // PackedValues (ek == 1) finite-number sort above 1,024 elements.
+        const pvNums = [null];
+        pvNums.pop();
+        for (let i = 0; i < n; i++) {
+            pvNums.push(((n - i) * 1.25) - 1000);
+        }
+        pvNums.sort((a, b) => a - b);
+        for (let i = 1; i < n; i++) {
+            if (pvNums[i - 1] > pvNums[i]) {
+                throw new Error("PackedValues numeric sort broken at " + i);
+            }
+        }
+
+        // PackedDouble non-finite element near the tail must bail out cleanly to generic sort.
+        const nonFinite = [];
+        for (let i = 0; i < 1999; i++) {
+            nonFinite.push(2000 - i);
+        }
+        nonFinite.push(Infinity);
+        nonFinite.sort((a, b) => a - b);
+        if (nonFinite[0] !== 2 || nonFinite[1999] !== Infinity) {
+            throw new Error("non-finite tail bailout broken");
+        }
+
+        // PackedValues mixed-shape element near the tail must bail out cleanly to generic sort.
+        const mixed = [];
+        for (let i = 0; i < 1999; i++) {
+            mixed.push({ score: 2000 - i });
+        }
+        mixed.push({ extra: 1, score: 0 });
+        mixed.sort((a, b) => a.score - b.score);
+        if (mixed[0].score !== 0 || mixed[1999].score !== 2000) {
+            throw new Error("mixed shape sort broken");
+        }
+        objs[0].score + ":" + objs[n - 1].score + ":" + nums[0] + ":" + pvNums[0] + ":" + mixed[0].score
+    "#;
+    let ibc = ibex_compile::compile_source(src, &ibex_compile::CompileOptions::classic_script())
+        .unwrap();
+    for stress in [false, true] {
+        let mut vm = Vm::new(crate::VmConfig::default()).unwrap();
+        vm.heap.gc_stress = stress;
+        let val = vm.run_module(ibc.clone()).unwrap();
+        assert!(val.is_string(), "stress={stress}");
+    }
+
+    // Verify large C sort respects Heap::max_heap_bytes: when aux scratch does not fit,
+    // C bails cleanly without bypassing the cap, and Rust's sort_scratch enforces OOM.
+    let oom_src = r#"
+        const shared = { score: 1 };
+        const arr = [];
+        for (let i = 0; i < 10000; i++) arr.push(shared);
+        arr.sort((a, b) => a.score - b.score);
+        arr.length
+    "#;
+    let oom_ibc =
+        ibex_compile::compile_source(oom_src, &ibex_compile::CompileOptions::classic_script())
+            .unwrap();
+    let mut tight_vm = Vm::new(crate::VmConfig::default()).unwrap();
+    // Leave only 128 KiB free; 10,000 * 2 * 16 = 320 KiB C scratch must not bypass the cap.
+    let held = tight_vm.heap.max_heap_bytes - tight_vm.heap.charged_bytes() - (128 << 10);
+    tight_vm.heap.charge_aux(held).unwrap();
+    tight_vm.sync_state_from_heap();
+    let res = tight_vm.run_module(oom_ibc);
+    tight_vm.heap.release_aux(held);
+    assert!(res.is_err(), "large sort scratch must honor Heap::max_heap_bytes");
+}
+
+#[test]
+fn large_specialized_sort_matches_metered_fuel_blocks() {
+    for (label, src, expected) in [
+        (
+            "pattern2_objects",
+            r#"
+                const objs = [];
+                for (let i = 0; i < 3000; i++) {
+                    objs.push({ score: 3000 - i });
+                }
+                objs.sort((a, b) => a.score - b.score);
+                objs[0].score + objs[2999].score
+            "#,
+            3001.0,
+        ),
+        (
+            "pattern1_packed_values",
+            r#"
+                const arr = [null];
+                arr.pop();
+                for (let i = 0; i < 3000; i++) {
+                    arr.push(3000 - i);
+                }
+                arr.sort((a, b) => a - b);
+                arr[0] + arr[2999]
+            "#,
+            3001.0,
+        ),
+    ] {
+        let ibc = ibex_compile::compile_source(src, &ibex_compile::CompileOptions::classic_script())
+            .unwrap();
+        let mut total = None;
+        for budget in [u64::MAX, 1 << 40, 4096] {
+            let mut vm = Vm::new(crate::VmConfig {
+                fuel_budget: budget,
+                ..Default::default()
+            })
+            .unwrap();
+            let mut out = vm.run_module_stepped(ibc.clone()).unwrap();
+            while matches!(out, crate::RunOutcome::OutOfFuel) {
+                out = vm.resume_with_fuel(budget).unwrap();
+            }
+            let crate::RunOutcome::Completed(v) = out else {
+                panic!("{label} budget={budget}: expected completion, got {out:?}");
+            };
+            assert_eq!(v.as_f64(), Some(expected), "{label} budget={budget}");
+            let spent = vm.fuel_spent();
+            assert_eq!(
+                spent,
+                *total.get_or_insert(spent),
+                "{label}: fuel_spent must match across unlimited and finite budgets (budget={budget})"
             );
         }
     }

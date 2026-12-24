@@ -58,7 +58,7 @@ if [[ -n "$base" ]] && git cat-file -e "$base:bench/mobile-size/Cargo.toml" 2>/d
   row After "$new_size" "$new_zipped"
   row Change "$((new_size - size))" "$((new_zipped - zipped))"
   if ((new_size - size > WARN_BYTES)); then
-    echo "::warning title=Ibex grew on $name::This change adds $(((new_size - size) / 1000)) KB to every $name app that embeds Ibex." >&2
+    echo "::warning title=Ibex grew on $name::Every $name app that embeds Ibex gets $(((new_size - size) / 1000)) KB bigger than with $(git rev-parse --short "$base")." >&2
   fi
 else
   row Size "$size" "$zipped"

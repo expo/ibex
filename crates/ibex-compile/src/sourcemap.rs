@@ -104,9 +104,9 @@ impl SourceMapV3 {
         Some(Self { sources, lines })
     }
 
-    /// Detect and decode an inline `//# sourceMappingURL=data:application/json;...;base64,...`
-    /// comment near the end of `source`.
-    pub fn from_source_inline(source: &str) -> Option<Self> {
+    /// Extract and decode the raw JSON string from an inline
+    /// `//# sourceMappingURL=data:application/json;...` comment near the end of `source`.
+    pub fn extract_inline_json(source: &str) -> Option<String> {
         let url = Self::external_url(source)?;
         let rest = url.strip_prefix("data:")?;
         let (meta, payload) = rest.split_once(',')?;
@@ -114,12 +114,18 @@ impl SourceMapV3 {
         if !meta_lower.contains("application/json") {
             return None;
         }
-        let json = if meta_lower.contains(";base64") {
+        if meta_lower.contains(";base64") {
             let decoded = decode_base64(payload)?;
-            String::from_utf8(decoded).ok()?
+            String::from_utf8(decoded).ok()
         } else {
-            percent_decode(payload)?
-        };
+            percent_decode(payload)
+        }
+    }
+
+    /// Detect and decode an inline `//# sourceMappingURL=data:application/json;...;base64,...`
+    /// comment near the end of `source`.
+    pub fn from_source_inline(source: &str) -> Option<Self> {
+        let json = Self::extract_inline_json(source)?;
         Self::parse(&json)
     }
 
