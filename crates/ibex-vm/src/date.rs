@@ -151,22 +151,28 @@ fn local_to_utc(env: &HostEnv, wall: f64) -> f64 {
     wall - (i64::from(env.tz_offset_minutes) * MS_PER_MINUTE) as f64
 }
 
-/// `date.getTime()` called from Rust. Kept out of line because nested host calls repeat their
-/// caller's frame, and debug builds give each of these temporaries its own stack slot.
-#[inline(never)]
-pub(crate) fn try_get_time(vm: &mut Vm, callee: Value, this_val: Value) -> Option<Value> {
-    if vm.profiler.is_some() {
-        return None;
+/// Fast path for `Date.prototype.getTime()` and `Date.parse(asciiInlineStr)` called from
+/// `Vm::try_call_value_fast` (which stays `#[inline(never)]` to keep `call_value_inner` small).
+#[inline]
+pub(crate) fn try_fast_date_call(
+    vm: &mut Vm,
+    builtin_id: u32,
+    this_val: Value,
+    args: &[Value],
+) -> Option<Value> {
+    if args.is_empty() && builtin_id == BuiltinId::DateGetTime as u32 {
+        if vm.check_deadline() || vm.check_interrupt_abort() {
+            return None;
+        }
+        return read_own_date_ms(vm, this_val).map(Value::from_f64);
     }
-    let hdr = unsafe { *(vm.heap.ptr_to_raw(callee.as_ptr()?) as *const CellHeader) };
-    if hdr.kind() != Some(CellKind::NativeFn)
-        || hdr.extra != BuiltinId::DateGetTime as u32
-        || vm.check_deadline()
-        || vm.check_interrupt_abort()
-    {
-        return None;
+    if args.len() == 1 && builtin_id == BuiltinId::DateParse as u32 && args[0].is_string() {
+        if vm.check_deadline() || vm.check_interrupt_abort() {
+            return None;
+        }
+        return try_parse_inline_date_string(vm, args[0]).map(Value::from_f64);
     }
-    read_own_date_ms(vm, this_val).map(Value::from_f64)
+    None
 }
 
 /// Read a receiver's OWN `[[DateValue]]` internal slot (`\0@date_ms`) without consulting its
@@ -327,6 +333,32 @@ fn format_local_time(ms_f64: f64, env: &HostEnv, with_date: bool) -> String {
     } else {
         time
     }
+}
+
+/// Fast zero-allocation `Date.parse` for ASCII `StringInlineCell` arguments.
+#[inline]
+pub(crate) fn try_parse_inline_date_string(vm: &Vm, val: Value) -> Option<f64> {
+    let ptr = val.as_ptr().filter(|_| val.is_string())?;
+    let raw = vm.heap.ptr_to_raw(ptr);
+    let hdr = unsafe { *(raw as *const CellHeader) };
+    if hdr.kind() != Some(CellKind::StringInline)
+        || (hdr.flags() & ibex_heap::FLAG_TWO_BYTE) != 0
+    {
+        return None;
+    }
+    let sc = unsafe { &*(raw as *const ibex_heap::StringInlineCell) };
+    let bytes = unsafe {
+        core::slice::from_raw_parts(
+            raw.add(core::mem::size_of::<ibex_heap::StringInlineCell>()),
+            sc.byte_len as usize,
+        )
+    };
+    if !crate::string::is_all_ascii(bytes) {
+        return None;
+    }
+    // SAFETY: `is_all_ascii` verified every byte is `< 0x80`, hence valid UTF-8.
+    let s = unsafe { core::str::from_utf8_unchecked(bytes) };
+    Some(parse_date_string(s, &vm.host_env))
 }
 
 /// Parse ISO 8601 date-time strings (`YYYY`, `YYYY-MM`, `YYYY-MM-DD`, `YYYY-MM-DDTHH:mm:ss.sssZ`,
@@ -781,10 +813,13 @@ pub(crate) fn dispatch_date_and_locale(
             Ok(Value::from_f64(eval_date_args(vm, args, true)?))
         }
         BuiltinId::DateParse => {
-            let s = crate::coerce::to_string_val(
-                vm,
-                args.first().copied().unwrap_or(Value::UNDEFINED),
-            )?;
+            let arg = args.first().copied().unwrap_or(Value::UNDEFINED);
+            if arg.is_string()
+                && let Some(ms) = try_parse_inline_date_string(vm, arg)
+            {
+                return Ok(Value::from_f64(ms));
+            }
+            let s = crate::coerce::to_string_val(vm, arg)?;
             Ok(Value::from_f64(parse_date_string(&s, &vm.host_env)))
         }
         BuiltinId::DateGetTime => Ok(Value::from_f64(read_date_ms(vm, this)?)),
