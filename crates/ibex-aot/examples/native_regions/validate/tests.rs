@@ -48,7 +48,7 @@ fn example(callee: Option<&str>) -> (Program, Input, Vec<u8>) {
         };
         p = Program::analyze(&view, Some(&profile)).unwrap();
     }
-    let input = Input::from_program(&p).unwrap();
+    let input = Input::from_program(&p, None).unwrap();
     let request = input.encode(&ibc);
     (p, input, request)
 }
@@ -131,7 +131,7 @@ fn check_real_plans_and_reject_corruption() {
                 CallSite::at(inst).map(|site| (i, site.dst as usize))
             })
             .unwrap();
-        let row = |i| 48 + 4 * (input.functions + PLAN * i);
+        let row = |i| HEADER + 4 * (input.functions + PLAN * i);
         let saved = row(call) + 32 + dst / 8;
         let mask = 1 << (dst % 8);
         assert_ne!(bytes[saved] & mask, 0);
@@ -140,10 +140,23 @@ fn check_real_plans_and_reject_corruption() {
         bytes[saved] ^= mask;
         // Version, digest, effect summary, sentinel, phase, successor,
         // write set, load source and crossing flags must all agree.
+        let nodes = row(input.ops.len());
+        let slots = nodes + 40 * input.ops.len();
+        let links = slots + 12 * input.graph.slots;
+        assert_eq!(stats.predicted, stats.graph.results);
+        assert!(stats.graph.edges > 0);
         for index in [
             0,
             16,
             52,
+            HEADER + 4,
+            nodes,
+            nodes + call * 40 + 16,
+            nodes + call * 40 + 28,
+            links - 8,
+            links - 4,
+            links,
+            links + 4,
             row(0),
             row(call) + 64,
             row(call) + 68,
@@ -160,7 +173,86 @@ fn check_real_plans_and_reject_corruption() {
         assert!(check(&bytes).is_err());
         let mut bad = request;
         // Keep the header intact and corrupt a successor of operation one.
-        bad[48 + 4 * 31..48 + 4 * 32].fill(255);
+        bad[HEADER + 4 * 31..HEADER + 4 * 32].fill(255);
         worker(&bad, false);
     }
+}
+
+#[test]
+#[ignore = "requires the compiled Laser S worker in IBEX_LASER_PLANNER"]
+fn recursion_missing_arguments_and_done_iterators() {
+    // cycle has no concrete return. The recursive result of bounce has
+    // exactly one base case, a missing actual argument. The two copies
+    // of y must reach distinct formal parameters.
+    let ibc = compile_source(
+        "function bounce(self, x, y, absent) {
+            return x ? self(self, y, y) : absent;
+         }
+         function cycle(k) { return k(k); }
+         function unpack(xs, alt) {
+            const [a, b] = xs;
+            return a || b || alt;
+         }
+         let h = [bounce, cycle, unpack];",
+        &CompileOptions {
+            is_script: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let view = ibex_bc::verify_module_header(&ibc).unwrap();
+    let graph = Program::analyze(&view, None).unwrap();
+    let by_arity = |n| {
+        graph
+            .bodies
+            .iter()
+            .find(|b| b.meta.num_params == n)
+            .unwrap()
+    };
+    let bounce = by_arity(4);
+    let cycle = by_arity(1);
+    let mut pg = PgoFeedback {
+        module_hash: graph.digest,
+        ..Default::default()
+    };
+    for f in [bounce, cycle] {
+        let [edge] = graph.functions[f.fn_id as usize].calls.as_slice() else {
+            panic!("expected one recursive call");
+        };
+        if f.fn_id == bounce.fn_id {
+            assert_eq!(edge.site.args.len(), 3);
+            assert_eq!(edge.site.args[1], edge.site.args[2]);
+        }
+        let op = &f.insts[edge.index];
+        pg.mono_calls
+            .insert((f.fn_id, (op.pc + op.len - 1) as u32), (f.fn_id, 3));
+    }
+    let p = Program::analyze(&view, Some(&pg)).unwrap();
+    let input = Input::from_program(&p, Some(&pg)).unwrap();
+    let request = input.encode(&ibc);
+    let response = worker(&request, true);
+    let stats = validate(&p, &input, &request, &response).unwrap();
+    assert_eq!(stats.graph.results, 2);
+    let start = HEADER + 4 * (input.functions + (PLAN + 10) * input.ops.len());
+    let form = |id: u32| {
+        let at = start + (id as usize + 2) * 12 + 8;
+        u32::from_le_bytes(response[at..at + 4].try_into().unwrap())
+    };
+    assert_eq!(form(bounce.fn_id), crate::schema::UNDEFINED);
+    assert_eq!(form(cycle.fn_id), crate::schema::ANY);
+
+    let f = by_arity(2);
+    let flow = Flow::new(&graph, f.fn_id).unwrap();
+    assert!(flow.blocks().iter().any(|block| {
+        let i = block.range.end - 1;
+        let DecodedOp::IterNext { dst, .. } = f.insts[i].op else {
+            return false;
+        };
+        let step = flow.step(i);
+        step.input(dst) != step.output(dst)
+            && block.successors[0]
+                .arguments
+                .iter()
+                .any(|&(r, v)| r == dst && Some(v) == step.input(dst))
+    }));
 }

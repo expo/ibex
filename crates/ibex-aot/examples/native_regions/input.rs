@@ -1,4 +1,5 @@
 //! @ref LLP 0037.000.001#use-laser-s-for-the-optimizer-and-recovery-planner — verified inputs to a private offline experiment.
+use super::schema::{HEADER, Schema};
 use ibex_aot::analyze::{DecodedOp::*, RegSet, op_normal_succs, op_use_def};
 use ibex_aot::program::{CallSite, Effects, Locations, Program};
 use ibex_bc::{FUNC_FLAG_ASYNC, FUNC_FLAG_CLASS_CTOR, FUNC_FLAG_GENERATOR};
@@ -29,10 +30,14 @@ pub struct Input {
     pub ops: Vec<Op>,
     pub handlers: Vec<(usize, u16)>,
     pub functions: usize,
+    pub graph: Schema,
 }
 
 impl Input {
-    pub fn from_program(program: &Program) -> Result<Self, String> {
+    pub fn from_program(
+        program: &Program,
+        profile: Option<&ibex_aot::PgoFeedback>,
+    ) -> Result<Self, String> {
         let mut ops = vec![Op::default()];
         let mut handlers = Vec::new();
         for (f, summary) in program.bodies.iter().zip(&program.functions) {
@@ -103,7 +108,9 @@ impl Input {
                 });
             }
         }
+        let graph = Schema::from_program(program, &ops, profile)?;
         Ok(Self {
+            graph,
             ops,
             handlers,
             functions: program.bodies.len() + 1,
@@ -115,15 +122,19 @@ impl Input {
     pub fn encode(&self, ibc: &[u8]) -> Vec<u8> {
         let mut bytes = Vec::new();
         let counts = [
-            0x01525849,
+            0x02525849,
             self.ops.len(),
             self.handlers.len(),
             self.functions,
+            self.graph.args.len(),
+            self.graph.slots,
+            self.graph.links,
+            0,
         ];
         for n in counts {
             bytes.extend((n as u32).to_le_bytes());
         }
-        bytes.resize(48, 0);
+        bytes.resize(HEADER, 0);
         for op in &self.ops {
             for n in [
                 op.owner,
@@ -152,11 +163,20 @@ impl Input {
             bytes.extend((to as u32).to_le_bytes());
             bytes.extend(u32::from(reg).to_le_bytes());
         }
+        for &word in self
+            .graph
+            .sites
+            .iter()
+            .flatten()
+            .chain(self.graph.args.iter())
+        {
+            bytes.extend(word.to_le_bytes());
+        }
         let hash = Sha256::new()
             .chain_update(Sha256::digest(ibc))
             .chain_update(&bytes)
             .finalize();
-        bytes[16..48].copy_from_slice(&hash);
+        bytes[32..HEADER].copy_from_slice(&hash);
         bytes
     }
 }

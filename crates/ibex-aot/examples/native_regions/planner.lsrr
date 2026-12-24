@@ -2,6 +2,8 @@
 // Operations and functions start at 1. Row 0 is the empty successor.
 // Each mask bit represents the same register or location as in Ibex.
 
+use ssa
+
 record Op:
 	owner, pc, first, second, handlers, limit: u32
 	callee, writes, reads, base, key, dst, flags: u32

@@ -1,6 +1,7 @@
 //! Offline Laser S optimizer and recovery experiment. No plan enters the VM.
 //! @ref LLP 0037.000.001#use-laser-s-for-the-optimizer-and-recovery-planner — run and validate separately.
 mod input;
+mod schema;
 mod validate;
 
 use ibex_aot::{load_pgo_feedback, program::Program};
@@ -22,10 +23,13 @@ fn run() -> Result<(), String> {
         .map(|s| load_pgo_feedback(Path::new(s)))
         .transpose()?;
     let program = Program::analyze(&view, profile.as_ref())?;
-    if profile.is_some_and(|p| p.module_hash == 0 || p.module_hash != program.digest) {
+    if profile
+        .as_ref()
+        .is_some_and(|p| p.module_hash == 0 || p.module_hash != program.digest)
+    {
         return Err("feedback does not match bytecode".into());
     }
-    let input = Input::from_program(&program)?;
+    let input = Input::from_program(&program, profile.as_ref())?;
     let request = input.encode(&ibc);
     if args[0] == "emit" {
         return std::io::stdout()

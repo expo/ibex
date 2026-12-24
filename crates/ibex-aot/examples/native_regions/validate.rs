@@ -2,10 +2,13 @@
 //! The worker solves forward availability. Validate each read by walking
 //! *backwards* to the first read on every predecessor path.
 use super::input::{ENTRY, Input};
+use super::schema::HEADER;
 use ibex_aot::analyze::{DecodedOp, RegSet};
 use ibex_aot::program::flow::{Checkpoint, Flow, Phase};
 use ibex_aot::program::{CallSite, Program};
 use std::collections::VecDeque;
+
+mod ssa;
 
 const PLAN: usize = 21;
 
@@ -18,6 +21,7 @@ pub struct Stats {
     pub calls: usize,
     pub backedges: usize,
     pub predicted: usize,
+    graph: ssa::Counts,
 }
 
 fn effects(input: &Input) -> Vec<u8> {
@@ -134,7 +138,7 @@ fn agrees(mask: &[u32], regs: RegSet) -> bool {
 }
 
 pub fn output_size(input: &Input) -> usize {
-    48 + 4 * (input.functions + PLAN * input.ops.len())
+    HEADER + 4 * (input.functions + PLAN * input.ops.len() + input.graph.words())
 }
 
 pub fn validate(
@@ -143,10 +147,10 @@ pub fn validate(
     request: &[u8],
     bytes: &[u8],
 ) -> Result<Stats, String> {
-    if bytes.len() != output_size(input) || bytes[..48] != request[..48] {
+    if bytes.len() != output_size(input) || bytes[..HEADER] != request[..HEADER] {
         return Err("incomplete plan, wrong version or different input".into());
     }
-    let words: Vec<u32> = bytes[48..]
+    let words: Vec<u32> = bytes[HEADER..]
         .as_chunks::<4>()
         .0
         .iter()
@@ -154,6 +158,8 @@ pub fn validate(
         .map(u32::from_le_bytes)
         .collect();
     let (functions, plans) = words.split_at(input.functions);
+    let (plans, graph) = plans.split_at(PLAN * input.ops.len());
+    let mut reference = ssa::Reference::new(program, input, graph)?;
     let writes = effects(input);
     if functions
         .iter()
@@ -171,6 +177,7 @@ pub fn validate(
             .filter(|p| p.verify())
             .ok_or_else(|| format!("invalid reference flow in fn#{}", f.fn_id))?;
         let base = index + 1;
+        reference.visit(&flow, base)?;
         for (i, inst) in f.insts.iter().enumerate() {
             index += 1;
             let op = &input.ops[index];
@@ -233,6 +240,7 @@ pub fn validate(
             }
         }
     }
+    stats.graph = reference.finish()?;
     Ok(stats)
 }
 
