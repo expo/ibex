@@ -1,4 +1,5 @@
 // @ref LLP 0037.000.001#compile-connected-regions — guarded value flow over verified bytecode.
+// @ref LLP 0037.000.001#16-enter-at-a-taken-loop-edge — fresh entry at a charged backward jump.
 // Stable names are offsets in a flat array, scoped to one request.
 // Slots 0 and 1 stand for unknown and missing arguments respectively.
 // Function f has result slot f + 1. Copies refer to their source name.
@@ -12,7 +13,7 @@ record Node:
 // Only block parameters and definitions get a row. Between leaders,
 // the current register map recovers names without storing a copy per use.
 record Binding:
-	reg, name, forms, need: u32
+	reg, name, forms, need, storage: u32
 
 record Link:
 	src, dst, check, external: u32
@@ -79,7 +80,7 @@ fn names(ops: Op[], sites: Site[], plan: Plan[], base: u32, edit nodes: Node[], 
 				var forms: u32 = 0
 				value[reg] = at
 				if current.leader == 2 or ((op.flags & ENTRY) != 0 and reg >= site.params): forms = ANY_FORM
-				slots[at] = Binding(reg: reg, name: at, forms:, need: 0)
+				slots[at] = Binding(reg: reg, name: at, forms:, need: 0, storage: 0)
 				at += 1
 		current.defs = at
 		if (site.tags & (ITER | COPY)) != 0 and site.operand >= 256: return false
@@ -96,7 +97,7 @@ fn names(ops: Op[], sites: Site[], plan: Plan[], base: u32, edit nodes: Node[], 
 					id = value[site.operand]
 				value[reg] = id
 				let forms = site.forms if id == at and op.callee == 0 else 0
-				slots[at] = Binding(reg: reg, name: id, forms:, need: 0)
+				slots[at] = Binding(reg: reg, name: id, forms:, need: 0, storage: 0)
 				at += 1
 		current.limit = at
 		if not tokens(site, i, edit current): return false
@@ -140,6 +141,11 @@ fn connect(i: u32, n: Node, entry: Node, params: u32, args: u32[], result: u32, 
 	if n.defs >= slots.len or n.limit != n.defs + 1: return false
 	return link(result, slots[n.defs].name, (i << 1) | 1, edit links, edit count)
 
+// Only the target of a taken, charged edge into an ordinary block
+// admits a fresh frame. A catch requires its own exception state.
+fn loop_entry(at: u32, target: u32, leader: u32) -> bool:
+	return target != 0 and target <= at and leader == 1
+
 fn wire(ops: Op[], sites: Site[], args: u32[], entries: u32[], nodes: Node[], slots: Binding[], edit links: Link[]) -> bool:
 	if ops.len == 0 or sites.len != ops.len or nodes.len != ops.len: return false
 	var value: u32[256]
@@ -170,7 +176,13 @@ fn wire(ops: Op[], sites: Site[], args: u32[], entries: u32[], nodes: Node[], sl
 			if j == 0 or j >= nodes.len: return false
 			if not connect(i, n, nodes[j], sites[j].params, args[s.first..<s.limit], op.callee + 1, value, slots, edit links, edit count): return false
 		if not bind(slots[n.defs..<n.limit], edit value): return false
+		let first = count
 		if not transfer(nodes[op.first], s, true, value, old, slots, edit links, edit count): return false
+		if loop_entry(i, op.first, nodes[op.first].leader):
+			// Mark just the taken edge. Schedule replaces this flag with
+			// the target's full class mask after both solves.
+			if count > links.len: return false
+			for j in first..<count: links[j].external = 1
 		if not transfer(nodes[op.second], s, false, value, old, slots, edit links, edit count): return false
 	return count == links.len
 
@@ -190,7 +202,7 @@ fn solve(links: Link[], edit slots: Binding[]) -> bool:
 		if not changed: return true
 	return false
 
-pub fn graph(ops: Op[], edges: Catch[], plan: Plan[], sites: Site[], args: u32[], votes: Votes[], edit entries: u32[], edit nodes: Node[], edit slots: Binding[], edit links: Link[]) -> bool:
+pub fn graph(ops: Op[], edges: Catch[], plan: Plan[], sites: Site[], args: u32[], votes: Votes[], locals: Observation[], edit entries: u32[], edit nodes: Node[], edit slots: Binding[], edit links: Link[]) -> bool:
 	if entries.len < 1 or entries.len >= slots.len: return false
 	clear(edit entries)
 	clear(edit nodes)
@@ -198,12 +210,17 @@ pub fn graph(ops: Op[], edges: Catch[], plan: Plan[], sites: Site[], args: u32[]
 	if not mark(ops, sites, edges, edit nodes, edit entries): return false
 	if not names(ops, sites, plan, entries.len + 1, edit nodes, edit slots): return false
 	if not wire(ops, sites, args, entries, nodes, slots, edit links): return false
+	if not producers(ops, plan, nodes, links, locals, edit slots): return false
 	if not specialize(votes, entries, nodes, edit slots): return false
 	if not solve(links, edit slots): return false
 	// Uncalled and recursively ungrounded values are not evidence of a type.
 	for i in 0..<slots.len:
 		if slots[i].name == i and slots[i].forms == 0: slots[i].forms = ANY_FORM
 	if not solve(links, edit slots): return false
+	for i in 0..<slots.len:
+		let id = slots[i].name
+		if id >= slots.len: return false
+		slots[i].storage = storage_for(slots[id].forms)
 	return schedule(slots, edit links, edit entries)
 
 law both_types(a: u32, b: u32, take: bool):
@@ -211,3 +228,9 @@ law both_types(a: u32, b: u32, take: bool):
 	let incoming = a if take else b
 	assert (incoming & seen) == incoming
 	assert widen(b, a) == seen and widen(a, a) == a
+
+law taken_loop(at: u32, target: u32, leader: u32):
+	if loop_entry(at, target, leader):
+		assert target > 0 and target <= at and leader == 1
+	if target > 0 and target <= at:
+		assert loop_entry(at, target, 1)

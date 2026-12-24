@@ -88,3 +88,46 @@ pub fn read(p: &Program, input: &Input, ibc: &[u8], data: &str) -> Result<Vec<Vo
     }
     Ok(votes.into_values().collect())
 }
+
+// @ref LLP 0037.000.001#17-check-values-once-at-the-producer — feedback names a completed definition.
+// One aggregate per register, in any order. Reject conflicting or repeated
+// observations instead of letting the last row silently replace a mask.
+pub fn definitions(input: &Input, ibc: &[u8], data: &str) -> Result<Vec<[u32; 4]>, String> {
+    let mut lines = data.lines();
+    let expected = format!("IXV1 {:x}", Sha256::digest(ibc));
+    if lines.next() != Some(&expected) {
+        return Err("value observations do not match bytecode".into());
+    }
+    let mut rows = Vec::new();
+    for (line_no, line) in lines.enumerate() {
+        let bad = || format!("invalid value observation at line {}", line_no + 2);
+        let mut words = line.split_ascii_whitespace();
+        let mut number = || words.next()?.parse::<u32>().ok();
+        let owner = number().and_then(|x| x.checked_add(1)).ok_or_else(bad)? as usize;
+        let pc = number().ok_or_else(bad)? as usize;
+        let reg = number()
+            .and_then(|x| u8::try_from(x).ok())
+            .ok_or_else(bad)?;
+        let total = number().ok_or_else(bad)?;
+        let forms = number()
+            .filter(|&m| (1..=crate::schema::ANY).contains(&m))
+            .ok_or_else(bad)?;
+        let i = input.ops[1..]
+            .binary_search_by_key(&(owner, pc), |op| (op.owner, op.pc))
+            .map_err(|_| bad())?
+            + 1;
+        if words.next().is_some()
+            || total < forms.count_ones()
+            || !input.ops[i].defs.iter().any(|r| r == reg)
+            || rows.len() >= 1 << 20
+        {
+            return Err(bad());
+        }
+        rows.push([i as u32, reg.into(), total, forms]);
+    }
+    rows.sort_unstable();
+    if rows.windows(2).any(|pair| pair[0][..2] == pair[1][..2]) {
+        return Err("duplicate value observation".into());
+    }
+    Ok(rows)
+}

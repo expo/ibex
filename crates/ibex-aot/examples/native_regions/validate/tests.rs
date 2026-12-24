@@ -142,7 +142,7 @@ fn check_real_plans_and_reject_corruption() {
         // write set, load source and crossing flags must all agree.
         let nodes = row(input.ops.len());
         let slots = nodes + 40 * input.ops.len();
-        let links = slots + 16 * input.graph.slots;
+        let links = slots + 4 * crate::schema::BINDING * input.graph.slots;
         assert_eq!(stats.predicted, stats.graph.results);
         assert!(stats.graph.edges > 0);
         for index in [
@@ -239,7 +239,7 @@ fn recursion_missing_arguments_and_done_iterators() {
     assert_eq!(stats.graph.results, 2);
     let start = HEADER + 4 * (input.functions + (PLAN + 10) * input.ops.len());
     let form = |id: u32| {
-        let at = start + (id as usize + 2) * 16 + 8;
+        let at = start + (id as usize + 2) * 4 * crate::schema::BINDING + 8;
         u32::from_le_bytes(response[at..at + 4].try_into().unwrap())
     };
     assert_eq!(form(bounce.fn_id), crate::schema::UNDEFINED);
@@ -476,5 +476,149 @@ fn method_uses_the_resolved_callee_and_invalidates_prior_reads() {
         let mut unsafe_lookup = request;
         unsafe_lookup[HEADER + 4 * (29 * i + 7)] = 0;
         worker(&unsafe_lookup, false);
+    }
+}
+
+#[test]
+#[ignore = "requires the compiled Laser S worker in IBEX_LASER_PLANNER"]
+fn check_only_live_values_on_external_loop_entry() {
+    use ibex_aot::pgo_feedback::ValueFeedback as V;
+    for live in [false, true] {
+        let read = if live { "if (x === b) return x;" } else { "" };
+        let ibc = compile_source(
+            &format!(
+                "function choose(n, b) {{
+            let x = 1;
+            while (n) {{
+                {read}
+                x = b ? true : 2;
+                n = n - 1;
+            }}
+            return x;
+         }}"
+            ),
+            &CompileOptions {
+                is_script: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let view = ibex_bc::verify_module_header(&ibc).unwrap();
+        let program = Program::analyze(&view, None).unwrap();
+        let input = Input::from_program(&program, None).unwrap();
+        let request = input.encode(&ibc);
+        let mut bytes = worker(&request, true);
+        let check = |plan: &[u8]| validate(&program, &input, &request, plan);
+        let stats = check(&bytes).unwrap();
+        assert_eq!((stats.backedges, stats.predicted), (1, 0));
+        let start = bytes.len() - 16 * input.graph.links;
+        let masks: Vec<_> = (start + 12..bytes.len())
+            .step_by(16)
+            .filter(|&i| bytes[i..i + 4] != [0; 4])
+            .collect();
+        if !live {
+            // The value is overwritten before the next read in the body.
+            assert!(masks.is_empty());
+            assert_eq!(stats.graph.checks.loop_checks, 0);
+            continue;
+        }
+        assert!(!masks.is_empty());
+        assert_eq!(stats.graph.checks.loop_checks, masks.len());
+        let union = u32::from(V::NUMBER | V::BOOL).to_le_bytes();
+        let at = *masks.iter().find(|&&i| bytes[i..i + 4] == union).unwrap();
+        // A linked loop needs no extra check. A fresh entry can hold either
+        // value, so check the union after a split.
+        assert_eq!(bytes[at - 4..at], [0; 4]);
+        for wrong in [
+            0,
+            u32::from(V::NUMBER),
+            u32::from(V::BOOL),
+            crate::schema::ANY,
+        ] {
+            bytes[at..at + 4].copy_from_slice(&wrong.to_le_bytes());
+            assert!(check(&bytes).is_err());
+        }
+        bytes[at..at + 4].copy_from_slice(&union);
+        assert!(check(&bytes).is_ok());
+        bytes[at - 4..at].copy_from_slice(&1u32.to_le_bytes());
+        assert!(check(&bytes).is_err());
+    }
+}
+
+// @ref LLP 0037.000.001#17-check-values-once-at-the-producer — a check names the post-operation result.
+#[test]
+#[ignore = "requires the compiled Laser S worker in IBEX_LASER_PLANNER"]
+fn guard_a_live_producer_and_check_its_consumers() {
+    use crate::{profile::definitions, schema::BINDING};
+    use ibex_aot::pgo_feedback::ValueFeedback as V;
+    use sha2::{Digest, Sha256};
+
+    let ibc = compile_source(
+        "function get(o) { return o.x; } get({x:null});",
+        &CompileOptions {
+            is_script: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let view = ibex_bc::verify_module_header(&ibc).unwrap();
+    let p = Program::analyze(&view, None).unwrap();
+    let mut input = Input::from_program(&p, None).unwrap();
+    let (i, op) = input
+        .ops
+        .iter()
+        .enumerate()
+        .find(|(_, op)| op.reads != 0)
+        .unwrap();
+    let owner = op.owner;
+    let key = format!("{} {} {}", owner - 1, op.pc, op.dst);
+    let row = format!("{key} 512 4");
+    let head = format!("IXV1 {:x}\n", Sha256::digest(&ibc));
+    for suffix in [
+        format!("{row}\n{row}"),
+        format!("{key} 0 1"),
+        format!("{key} 1 3"),
+        format!("{key} 512 0"),
+        format!("{key} 512 16384"),
+        format!("{row} extra"),
+        format!("{} {} 256 512 4", owner - 1, op.pc),
+        "4294967295 0 0 512 4".to_owned(),
+    ] {
+        assert!(definitions(&input, &ibc, &format!("{head}{suffix}")).is_err());
+    }
+    assert!(definitions(&input, b"other", &head).is_err());
+    for (total, mask, storage) in [
+        (511, V::STRING, 0),
+        (512, V::NUMBER | V::NULL, 0),
+        (512, V::STRING | V::NULL, 6),
+        (512, V::BOOL | V::UNDEFINED, 4),
+        (512, V::OBJECT | V::ARRAY | V::NULL, 5),
+        (512, V::NUMBER, 1),
+        (512, V::NULL, 3),
+        (512, V::CELL, 7),
+    ] {
+        input.graph.locals =
+            definitions(&input, &ibc, &format!("{head}{key} {total} {mask}")).unwrap();
+        let request = input.encode(&ibc);
+        let mut response = worker(&request, true);
+        let check = |bytes: &[u8]| validate(&p, &input, &request, bytes);
+        let stats = check(&response).unwrap();
+        assert_eq!(stats.graph.producers, usize::from(storage != 0));
+        assert_eq!(stats.graph.checks.contracts, 0);
+        let nodes = HEADER + 4 * (input.functions + PLAN * input.ops.len());
+        let slots = nodes + 40 * input.ops.len();
+        let word = |at| u32::from_le_bytes(response[at..at + 4].try_into().unwrap());
+        let id = word(nodes + 40 * i + 4) as usize;
+        let at = slots + 4 * BINDING * id;
+        let result = slots + 4 * BINDING * (owner + 1);
+        assert_eq!(word(at + 12), if storage == 0 { 0 } else { mask.into() });
+        assert_eq!(word(at + 16), storage);
+        assert_eq!(word(result + 12), 0);
+        assert_eq!(word(result + 16), storage);
+        for pos in [at + 8, at + 12, at + 16, result + 12, result + 16] {
+            response[pos] ^= 1;
+            assert!(check(&response).is_err());
+            response[pos] ^= 1;
+        }
     }
 }

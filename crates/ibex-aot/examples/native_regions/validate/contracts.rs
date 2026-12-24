@@ -16,6 +16,22 @@ const CLASSES: [u32; 6] = [
     V::NULL as u32,
 ];
 
+// @ref LLP 0037.000.001#17-check-values-once-at-the-producer — independently classify the full union.
+pub(super) fn storage(forms: u32) -> u32 {
+    const EMPTY: u32 = (V::UNDEFINED | V::NULL) as u32;
+    match forms {
+        0 => 0,
+        m if m & !u32::from(V::NUMBER | V::SMI) == 0 => 1,
+        m if m == u32::from(V::UNDEFINED) => 2,
+        m if m == u32::from(V::NULL) => 3,
+        m if m & !(EMPTY | u32::from(V::BOOL)) == 0 => 4,
+        m if m & !(EMPTY | OBJECT) == 0 => 5,
+        m if m & !EMPTY == u32::from(V::STRING) => 6,
+        m if m & !EMPTY == u32::from(V::CELL) => 7,
+        _ => 0,
+    }
+}
+
 pub(super) fn single(forms: u32) -> bool {
     forms.is_power_of_two() || (forms != 0 && forms & !OBJECT == 0)
 }
@@ -27,6 +43,14 @@ pub(super) struct Checks {
     pub external: usize,
     pub after: usize,
     pub resumed: usize,
+    pub loop_checks: usize,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Entry {
+    Parameter(u32),
+    Result(u32),
+    Backedge,
 }
 
 // Count abstentions in the denominator. At most one observation in
@@ -74,16 +98,13 @@ pub(super) fn assumptions(
 
 pub(super) fn verify(
     links: &[[u32; 2]],
-    calls: &[(usize, u32)],
+    entries: &[(usize, Entry)],
     slots: &[[u32; 3]],
     needed: &[u32],
     functions: usize,
     proposed: &[[u32; 4]],
 ) -> Result<Checks, String> {
-    let mut checks = Checks {
-        contracts: needed.iter().filter(|&&f| f != 0).count(),
-        ..Default::default()
-    };
+    let mut checks = Checks::default();
     // A forced result can be discharged only if every incoming normal
     // return satisfies it. Throwing edges never consume such a result.
     let mut returns = vec![false; functions + 1];
@@ -96,43 +117,48 @@ pub(super) fn verify(
             returns[dst as usize] = true;
         }
     }
-    let mut calls = calls.iter().peekable();
+    let mut entries = entries.iter().peekable();
     for (i, (&[src, dst], row)) in links.iter().zip(proposed).enumerate() {
+        let entry = entries
+            .next_if(|&&(edge, _)| edge == i)
+            .map(|&(_, kind)| kind);
+        let allowed = slots[dst as usize][2];
+        let external = if entry.is_some() && allowed != ANY {
+            allowed
+        } else {
+            0
+        };
         let mut expected = 0;
-        let mut external = 0;
-        if let Some(&&(edge, site)) = calls.peek()
-            && edge == i
-        {
-            calls.next();
-            // Either end of an ordinary call can break the chain. A
-            // returned value must satisfy even an inferred union before
-            // the caller can use the name of the call's definition.
-            let allowed = slots[dst as usize][2];
-            if allowed != ANY {
-                external = allowed;
-            }
-            if site & 1 == 0 {
+        match entry {
+            Some(Entry::Parameter(site)) => {
                 checks.external += usize::from(external != 0);
                 if requires(src, dst) {
+                    expected = site << 1;
                     checks.before += 1;
-                    expected = site;
-                }
-            } else {
-                checks.resumed += usize::from(external != 0);
-                if returns[src as usize] {
-                    checks.after += 1;
-                    expected = site;
                 }
             }
-        } else if dst as usize > functions && needed[dst as usize] != 0 {
-            return Err("unchecked branch into specialized parameter".into());
+            Some(Entry::Result(site)) => {
+                checks.resumed += usize::from(external != 0);
+                if returns[src as usize] {
+                    expected = (site << 1) | 1;
+                    checks.after += 1;
+                }
+            }
+            other => {
+                if dst as usize > functions && needed[dst as usize] != 0 {
+                    return Err("unchecked branch into specialized parameter".into());
+                }
+                if matches!(other, Some(Entry::Backedge)) {
+                    checks.loop_checks += usize::from(external != 0);
+                }
+            }
         }
         if *row != [src, dst, expected, external] {
             return Err(format!("bad SSA transfer or check phase at edge {i}"));
         }
     }
-    if calls.next().is_some() {
-        return Err("missing call transfers".into());
+    if entries.next().is_some() {
+        return Err("missing entry transfers".into());
     }
     Ok(checks)
 }
