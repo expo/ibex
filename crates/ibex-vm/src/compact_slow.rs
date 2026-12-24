@@ -39,6 +39,9 @@ pub fn iter_next(vm: &mut Vm, iter: Value, next: Value) -> Result<Option<Value>,
     if is_intrinsic_native(vm, next, BuiltinId::IteratorNext) {
         return crate::iter_ops::step_iterator_raw(vm, iter);
     }
+    if is_intrinsic_native(vm, next, BuiltinId::RegExpStringIterNext) {
+        return crate::collections::collections_builtins::iter_step_value(vm, iter, next);
+    }
     let result = vm.call_value(next, iter, &[])?;
     if !result.is_object() {
         return Err(vm.make_type_error("Iterator result is not an object"));

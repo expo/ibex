@@ -104,6 +104,8 @@ pub mod root;
 pub mod set_es2025;
 pub mod shape;
 pub mod simd;
+pub(crate) mod simd_scan;
+pub(crate) mod text_builder;
 #[cfg(all(feature = "laser-vm-simd", not(miri)))]
 #[allow(dead_code, unused_imports, clippy::missing_safety_doc)]
 pub mod laser_vm_simd {
