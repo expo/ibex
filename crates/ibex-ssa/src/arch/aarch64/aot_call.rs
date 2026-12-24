@@ -120,7 +120,7 @@ impl Arm64Emitter<'_> {
         else {
             unreachable!()
         };
-        self.probe_field(obj, atom, ic, miss);
+        self.probe_method(obj, atom, ic, miss);
         self.load_gp(6, obj);
         let mut a = Arm64Asm::new(&mut self.buf);
         let direct = a.buf.new_label();
@@ -483,7 +483,7 @@ mod tests {
             false,
         );
         assert!(calls(&code, JitHelperId::TryNewRestArray));
-        assert!(calls(&code, JitHelperId::CompactGetById));
+        assert!(calls(&code, JitHelperId::CompactGetCallee));
         assert!(calls(&code, JitHelperId::CompactCallNoleaf));
         let mut pcs = Vec::new();
         for i in hir.insts.iter().filter(|i| !i.dead) {
@@ -612,7 +612,7 @@ mod tests {
     fn code_unit_prediction_keeps_the_cache_probe_and_closure_call() {
         let source = "function read(s,i){return s.charCodeAt(i)}";
         let (hir, code) = compile(source, true);
-        assert!(calls(&code, JitHelperId::CompactGetById));
+        assert!(calls(&code, JitHelperId::CompactGetCallee));
         assert!(calls(&code, JitHelperId::TryCallNativeFast));
         assert!(calls(&code, JitHelperId::CompactCallNoleaf));
         assert!(hir.insts.iter().any(|i| !i.dead
@@ -633,7 +633,7 @@ mod tests {
         let src = "function read(s,k) {return s.has(k)}";
         let (hir, code) = compile(src, true);
         assert_eq!(hir.set_has_atom.is_some(), enabled);
-        assert!(calls(&code, JitHelperId::CompactGetById));
+        assert!(calls(&code, JitHelperId::CompactGetCallee));
         assert!(calls(&code, JitHelperId::CompactCallNoleaf));
         assert_eq!(calls(&code, JitHelperId::TryCallNativeFast), enabled);
         assert!(hir.insts.iter().any(|i| !i.dead
