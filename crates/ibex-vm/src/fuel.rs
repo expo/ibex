@@ -136,7 +136,7 @@ impl Vm {
 
     /// Whether C holds the current address and length of every table that Rust can move.
     #[inline]
-    fn tables_published(&self) -> bool {
+    pub(crate) fn tables_published(&self) -> bool {
         let state = &self.state;
         let regexps = &self.regexps.fast_table;
         self.bound_fn_fast.entries.len() == self.roots.bound_callbacks.len()

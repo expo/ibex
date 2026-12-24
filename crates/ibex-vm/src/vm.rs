@@ -1097,8 +1097,21 @@ impl Vm {
         crate::object_fast::get_atom_str_cell_impl(self, atom)
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn sync_atom_aux_bytes(&mut self) -> Result<(), OutOfMemory> {
+        if !self.roots.atoms.is_oom()
+            && self.roots.atoms.pending_bytes() == 0
+            && self.shapes.tracked_bytes() == self.shapes.charged_bytes
+            && self.symbols.pending_bytes() == 0
+        {
+            return Ok(());
+        }
+        self.sync_atom_aux_bytes_slow()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn sync_atom_aux_bytes_slow(&mut self) -> Result<(), OutOfMemory> {
         self.roots.atoms.sync_to_heap(&mut self.heap).inspect_err(|_| { self.state.status = DISPATCH_OOM; })?;
         self.shapes.sync_to_heap(&mut self.heap).inspect_err(|_| { self.state.status = DISPATCH_OOM; })?;
         self.symbols.sync_to_heap(&mut self.heap).inspect_err(|_| { self.state.status = DISPATCH_OOM; })

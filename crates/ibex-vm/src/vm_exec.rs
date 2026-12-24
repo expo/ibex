@@ -69,12 +69,58 @@ impl Vm {
         if !callee.is_object() {
             return Err(self.make_type_error("value is not a function"));
         }
-        if !allow_class_ctor
-            && args.is_empty()
-            && let Some(ms) = crate::date::try_get_time(self, callee, this_val)
-        {
-            return Ok(ms);
+        #[cfg(feature = "pgo-calls")]
+        let has_observer = self.call_observer.is_some();
+        #[cfg(not(feature = "pgo-calls"))]
+        let has_observer = false;
+        if !allow_class_ctor && self.profiler.is_none() && !has_observer {
+            let ptr = callee.as_ptr().unwrap();
+            let hdr = unsafe {
+                if !self.heap.gc_stress {
+                    *(self.state.cage_base.add(ptr.raw() as usize) as *const CellHeader)
+                } else {
+                    *(self.heap.ptr_to_raw(ptr) as *const CellHeader)
+                }
+            };
+            if hdr.kind() == Some(CellKind::Closure)
+                && self.roots.active_frames == 0
+                && self.nested_rust_depth == 0
+                && !self.heap.gc_stress
+                && !self.heap.remembered_overflow
+                && !self.memory_exhausted()
+                && self.state.fuel_remaining_u64 == u64::MAX
+                && self.deadline.is_none()
+                && self.preempt_check.is_none()
+                && self.interrupt_handle.is_none()
+                && !self.interrupted_abort
+                && !self.timed_out
+                && !self.overdraw_exceeded
+                && self.state.nursery_ptr == self.heap.nursery_ptr
+                && self.state.proto_epoch == self.shapes.proto_epoch
+                && self.tables_published()
+            {
+                if let Some(res) = self.try_call_verified_closure_fast(ptr, callee, this_val, args) {
+                    return res;
+                }
+            } else if hdr.kind() == Some(CellKind::NativeFn)
+                && let Some(ms) = crate::date::try_fast_date_call(self, hdr.extra, this_val, args)
+            {
+                return Ok(ms);
+            }
         }
+        self.call_value_slow(callee, this_val, args, invocation)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn call_value_slow(
+        &mut self,
+        callee: Value,
+        this_val: Value,
+        args: &[Value],
+        invocation: Invocation,
+    ) -> Result<Value, Value> {
+        let allow_class_ctor = matches!(invocation, Invocation::Construct);
         let saved = self.push_root(callee);
         self.push_root(this_val);
         let arg_base = self.roots.handles.len();
@@ -197,6 +243,155 @@ impl Vm {
         }
         self.pop_roots(saved);
         res
+    }
+
+    /// Fast top-level entry for an already-verified JS closure with unlimited fuel and no active
+    /// hooks. Writes `callee`, `this_val`, and `args` directly into the GC-rooted `CallFrame` and
+    /// `reg_stack`, skipping `push_root`, `stack_args`, `ensure_verified_in`, and full `VmState`
+    /// resynchronization when tables are already published.
+    #[inline]
+    fn try_call_verified_closure_fast(
+        &mut self,
+        ptr: HeapPtr32,
+        callee: Value,
+        this_val: Value,
+        args: &[Value],
+    ) -> Option<Result<Value, Value>> {
+        let (fn_id, mod_id) = unsafe {
+            let cl = &*(self.state.cage_base.add(ptr.raw() as usize) as *const ClosureCell);
+            (cl.header.extra, cl.module_id)
+        };
+        let (code_ptr, num_regs, ics_ptr, flags) = {
+            let m = self.modules.get(mod_id as usize)?;
+            let meta = m.func_metas.get(fn_id as usize)?;
+            if (meta.flags & ibex_bc::FUNC_FLAG_CLASS_CTOR) != 0 {
+                return None;
+            }
+            let fm = m.funcs.get(fn_id as usize)?;
+            if fm.code.is_null() || fm.aot_fn.is_some() {
+                return None;
+            }
+            #[cfg(feature = "jit")]
+            if self.jit_compile_hook.is_some()
+                || self.jit_lifecycle_hook.is_some()
+                || m.jit_fns.get(fn_id as usize).copied().flatten().is_some()
+            {
+                return None;
+            }
+            (fm.code, fm.num_regs as usize, fm.ics, meta.flags)
+        };
+        if (flags & (ibex_bc::FUNC_FLAG_ASYNC | ibex_bc::FUNC_FLAG_GENERATOR)) == 0
+            && unsafe { *code_ptr } == ibex_bc::Opcode::RetUndef as u8
+        {
+            self.state.status = DISPATCH_OK;
+            return Some(Ok(Value::UNDEFINED));
+        }
+        let frame_regs = num_regs.max(args.len());
+        if frame_regs > u16::MAX as usize
+            || frame_regs > self.roots.reg_stack.len()
+            || self.roots.frames.len() <= 1
+        {
+            return None;
+        }
+        let root_depth_before = self.roots.handles.len();
+        let prev_mod = self.active_module;
+        self.roots.reg_stack[..args.len()].copy_from_slice(args);
+        for r in &mut self.roots.reg_stack[args.len()..frame_regs] {
+            *r = Value::UNDEFINED;
+        }
+        let regs_ptr = self.roots.reg_stack.as_mut_ptr() as *mut u64;
+        let frame_ptr = self.roots.frames.as_mut_ptr();
+        unsafe {
+            *frame_ptr = CallFrame {
+                saved_ip: core::ptr::null(),
+                saved_regs: core::ptr::null_mut(),
+                saved_ics: core::ptr::null_mut(),
+                regs: regs_ptr,
+                closure: callee,
+                this_val,
+                fn_id,
+                num_regs: frame_regs as u16,
+                dst_reg: 0,
+                call_len: 0,
+                argc: args.len() as u32,
+                mod_id,
+            };
+        }
+        self.roots.active_frames = 1;
+        self.state.fp = frame_ptr;
+        self.state.entry_fp = frame_ptr;
+        self.state.cur_ip = code_ptr;
+        self.state.status = DISPATCH_OK;
+        if self.active_module != mod_id || self.state.funcs.is_null() {
+            self.activate_module(mod_id);
+        }
+        self.allow_pause_active = false;
+        self.state.fuel_slice_granted = DEFAULT_FUEL_SLICE;
+        self.state.fuel_budget_left = DEFAULT_FUEL_SLICE;
+        let cage_ptr = self.state.cage_base;
+        let status = unsafe {
+            self.enter_c_dispatch(code_ptr, regs_ptr, cage_ptr, ics_ptr, DEFAULT_FUEL_SLICE)
+        };
+        if status == DISPATCH_OK && self.profiler.is_none() {
+            if self.state.fuel_remaining_u64 == u64::MAX && !self.overdraw_slice_active {
+                let left = self
+                    .state
+                    .fuel_budget_left
+                    .min(self.state.fuel_slice_granted);
+                self.state.fuel_spent = self
+                    .state
+                    .fuel_spent
+                    .saturating_add((self.state.fuel_slice_granted - left) as u64);
+                self.state.fuel_slice_granted = 0;
+                self.state.fuel_budget_left = 0;
+            } else {
+                self.settle_fuel_slice();
+            }
+            if self.state.str_append_ext_id != u32::MAX {
+                crate::pic_cache::flush_str_append_tip(self);
+            }
+            self.heap.nursery_ptr = self.state.nursery_ptr;
+            self.roots.active_frames = 0;
+            self.state.entry_fp = core::ptr::null_mut();
+            self.state.fp = core::ptr::null_mut();
+            self.state.cur_ip = core::ptr::null();
+            if self.active_module != prev_mod {
+                self.activate_module(prev_mod);
+            }
+            #[cfg(debug_assertions)]
+            if !self.memory_exhausted() {
+                assert_eq!(
+                    self.roots.handles.len(),
+                    root_depth_before,
+                    "try_call_verified_closure_fast leaked GC roots"
+                );
+            }
+            return Some(Ok(self.state.return_val));
+        }
+        let outcome = self.finish_entry(
+            status,
+            false,
+            false,
+            0,
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            core::ptr::null(),
+            prev_mod,
+            root_depth_before,
+        );
+        Some(match outcome {
+            Ok(RunOutcome::Completed(v)) => Ok(v),
+            Ok(RunOutcome::OutOfFuel) | Err(VmError::BudgetExceeded) => {
+                self.state.status = DISPATCH_BUDGET;
+                Err(Value::UNDEFINED)
+            }
+            Err(VmError::Thrown(_)) => Err(self.roots.pending_exception),
+            Err(VmError::OutOfMemory) => {
+                self.state.status = DISPATCH_OOM;
+                Err(Value::UNDEFINED)
+            }
+            Err(e) => Err(self.make_type_error(&e.to_string())),
+        })
     }
 
     fn enter_closure_in(
@@ -323,7 +518,6 @@ impl Vm {
         self.state.entry_fp = frame_ptr;
         self.state.cur_ip = code_ptr;
         self.state.status = DISPATCH_OK;
-        self.state.vm_ptr = (self as *mut Vm) as *mut core::ffi::c_void;
         if self.active_module != mod_id || self.state.funcs.is_null() {
             self.activate_module(mod_id);
         }
@@ -590,7 +784,9 @@ impl Vm {
             return Ok(RunOutcome::OutOfFuel);
         }
 
-        self.record_failed_entry(status);
+        if status != DISPATCH_OK {
+            self.record_failed_entry(status);
+        }
 
         self.roots.active_frames = prev_active;
         self.state.entry_fp = prev_entry_fp;
@@ -649,6 +845,349 @@ impl Vm {
             other => Err(VmError::Internal(format!(
                 "unexpected dispatch status {other}"
             ))),
+        }
+    }
+}
+
+#[cfg(test)]
+mod fast_path_tests {
+    use super::*;
+    use crate::inspect_hooks::{JsBoundaryKind, NativeCallee, ProfilerSink};
+    use ibex_compile::{CompileOptions, compile_source};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::time::{Duration, Instant};
+
+    struct CountingBoundaryProfiler {
+        enters: Rc<RefCell<usize>>,
+        exits: Rc<RefCell<usize>>,
+    }
+
+    impl ProfilerSink for CountingBoundaryProfiler {
+        fn on_js_boundary(
+            &mut self,
+            _vm: &Vm,
+            kind: JsBoundaryKind,
+            _now: Instant,
+            _total_fuel: u64,
+        ) {
+            match kind {
+                JsBoundaryKind::TopLevelEnter | JsBoundaryKind::ReentrantEnter => {
+                    *self.enters.borrow_mut() += 1;
+                }
+                JsBoundaryKind::FrameExit => {
+                    *self.exits.borrow_mut() += 1;
+                }
+                _ => {}
+            }
+        }
+        fn on_native_enter(&mut self, _vm: &Vm, _c: NativeCallee, _now: Instant, _f: u64) {}
+        fn on_native_exit(&mut self, _vm: &Vm, _c: NativeCallee, _now: Instant, _f: u64) {}
+        fn as_any(&self) -> &dyn core::any::Any { self }
+        fn into_any(self: Box<Self>) -> Box<dyn core::any::Any> { self }
+    }
+
+    #[test]
+    fn verified_closure_fast_call_ret_undef_multi_module_throw_and_guards() {
+        for gc_stress in [false, true] {
+            let mut vm = Vm::new(VmConfig { lockdown: false, ..VmConfig::default() }).unwrap();
+            vm.heap.gc_stress = gc_stress;
+            vm.state.gc_stress = u32::from(gc_stress);
+
+            // Module 0 defines add, empty (RetUndef), boom, and a class constructor.
+            let m0 = compile_source(
+                r#"
+                globalThis.add = function(a, b) { return a + b; };
+                globalThis.noop = function() {};
+                globalThis.boom = function() { throw new TypeError("fast_throw"); };
+                globalThis.Cls = class {};
+                add(1, 2);
+                noop();
+                "#,
+                &CompileOptions::default(),
+            )
+            .unwrap();
+            vm.run_module(m0).unwrap();
+
+            // Module 1 becomes active_module after running, so calling Module 0 closures tests
+            // cross-module activation and prev_mod restoration on the fast return path.
+            let m1 = compile_source("globalThis.m1Tag = 99;", &CompileOptions::default()).unwrap();
+            vm.run_module(m1).unwrap();
+            let active_before = vm.active_module;
+
+            let f_add = vm.get_global("add");
+            let f_noop = vm.get_global("noop");
+            let f_boom = vm.get_global("boom");
+            let f_cls = vm.get_global("Cls");
+            let r_base = vm.push_root(f_add);
+            let r_noop = vm.push_root(f_noop);
+            let r_boom = vm.push_root(f_boom);
+            let r_cls = vm.push_root(f_cls);
+
+            // 1. Verified closure fast path + prev_mod restoration.
+            let sum = vm
+                .call_value(
+                    vm.root_at(r_base),
+                    Value::UNDEFINED,
+                    &[Value::from_f64(19.0), Value::from_f64(23.0)],
+                )
+                .unwrap();
+            assert_eq!(sum.as_f64(), Some(42.0));
+            assert_eq!(vm.active_module, active_before);
+
+            // 2. 1-opcode RetUndef fast path returns undefined without changing fuel_spent.
+            let fuel_before = vm.state.fuel_spent;
+            let undef = vm
+                .call_value(vm.root_at(r_noop), Value::UNDEFINED, &[])
+                .unwrap();
+            assert!(undef.is_undefined());
+            assert_eq!(vm.state.fuel_spent, fuel_before);
+
+            // 3. Thrown exception routes through finish_entry and returns the thrown Error object.
+            let exc = vm
+                .call_value(vm.root_at(r_boom), Value::UNDEFINED, &[])
+                .unwrap_err();
+            assert!(vm.format_value(exc).contains("fast_throw"));
+            assert_eq!(vm.active_module, active_before);
+
+            // 4. Class constructor still rejects [[Call]] with TypeError.
+            let cls_err = vm
+                .call_value(vm.root_at(r_cls), Value::UNDEFINED, &[])
+                .unwrap_err();
+            assert!(vm.format_value(cls_err).contains("Class constructor"));
+
+            // 5. Profiler guard routes through normal entry/exit boundary notifications.
+            let enters = Rc::new(RefCell::new(0usize));
+            let exits = Rc::new(RefCell::new(0usize));
+            vm.set_profiler(Some(Box::new(CountingBoundaryProfiler {
+                enters: enters.clone(),
+                exits: exits.clone(),
+            })));
+            let p_sum = vm
+                .call_value(
+                    vm.root_at(r_base),
+                    Value::UNDEFINED,
+                    &[Value::from_f64(3.0), Value::from_f64(4.0)],
+                )
+                .unwrap();
+            assert_eq!(p_sum.as_f64(), Some(7.0));
+            assert_eq!(*enters.borrow(), 1);
+            assert_eq!(*exits.borrow(), 1);
+            let _ = vm.take_profiler();
+
+            // 6. Finite fuel and expired deadline fall back cleanly.
+            vm.set_fuel_budget(10_000);
+            let f_sum = vm
+                .call_value(
+                    vm.root_at(r_base),
+                    Value::UNDEFINED,
+                    &[Value::from_f64(10.0), Value::from_f64(5.0)],
+                )
+                .unwrap();
+            assert_eq!(f_sum.as_f64(), Some(15.0));
+            vm.set_fuel_budget(u64::MAX);
+
+            vm.set_deadline(Some(Instant::now() - Duration::from_secs(1)));
+            assert!(
+                vm.call_value(vm.root_at(r_base), Value::UNDEFINED, &[Value::from_f64(1.0)])
+                    .is_err()
+            );
+            assert!(vm.budget_exhausted());
+            vm.set_deadline(None);
+            vm.pop_roots(r_base);
+        }
+    }
+
+    #[test]
+    fn inline_date_parse_and_get_time_fast_paths() {
+        for gc_stress in [false, true] {
+            let mut vm = Vm::new(VmConfig { lockdown: false, ..VmConfig::default() }).unwrap();
+            vm.heap.gc_stress = gc_stress;
+            vm.state.gc_stress = u32::from(gc_stress);
+
+            let ibc = compile_source(
+                r#"
+                globalThis.dateParse = Date.parse;
+                globalThis.dateGetTime = Date.prototype.getTime;
+                globalThis.d = new Date("2020-01-01T00:00:00.000Z");
+                const iso = Date.parse("2020-01-01T00:00:00.000Z");
+                const coerced = Date.parse({ toString() { return "2020-01-01T00:00:00.000Z"; } });
+                const utf16 = Date.parse("2020-01-01T00:00:00.000Z\u2603");
+                const invalid = Date.parse("not-a-date");
+                [iso, coerced, Number.isNaN(utf16), Number.isNaN(invalid)].join("|");
+                "#,
+                &CompileOptions::default(),
+            )
+            .unwrap();
+            let out = vm.run_module(ibc).unwrap();
+            assert_eq!(vm.format_value(out), "1577836800000|1577836800000|true|true");
+
+            // Direct Vm::call_value hits try_fast_date_call for both Date.parse and Date.prototype.getTime.
+            let parse_fn = vm.get_global("dateParse");
+            let get_time_fn = vm.get_global("dateGetTime");
+            let d_obj = vm.get_global("d");
+            let r_p = vm.push_root(parse_fn);
+            let r_g = vm.push_root(get_time_fn);
+            let r_d = vm.push_root(d_obj);
+            let s_iso = vm.alloc_str("2020-01-01T00:00:00.000Z").unwrap();
+            let r_s = vm.push_root(Value::from_string(s_iso));
+
+            let ms1 = vm
+                .call_value(vm.root_at(r_p), Value::UNDEFINED, &[vm.root_at(r_s)])
+                .unwrap();
+            let ms2 = vm
+                .call_value(vm.root_at(r_g), vm.root_at(r_d), &[])
+                .unwrap();
+            assert_eq!(ms1.as_f64(), Some(1_577_836_800_000.0));
+            assert_eq!(ms2.as_f64(), Some(1_577_836_800_000.0));
+            vm.pop_roots(r_p);
+        }
+    }
+
+    #[test]
+    fn map_append_pairs_nursery_old_space_tombstones_and_gc_stress() {
+        for gc_stress in [false, true] {
+            let mut vm = Vm::new(VmConfig { lockdown: false, ..VmConfig::default() }).unwrap();
+            vm.heap.gc_stress = gc_stress;
+            vm.state.gc_stress = u32::from(gc_stress);
+
+            // Build a Map with strings, boxed doubles, objects, and deleted tombstones,
+            // plus an outer array promoted to old space before spreading Map entries into it.
+            let ibc = compile_source(
+                r#"
+                const m = new Map();
+                for (let i = 0; i < 40; i++) {
+                    m.set("k" + i, { v: i + 0.5 });
+                }
+                for (let i = 0; i < 40; i += 2) {
+                    m.delete("k" + i);
+                }
+                const fromEntries = Array.from(m);
+                const spreadEntries = [...m];
+                const nonCtorFrom = Array.from.call(null, m);
+                const nonCtorDoubles = Array.from.call(undefined, [1.5, 2.5, 3.5]);
+                globalThis.__m = m;
+                globalThis.__oldOuter = ["head"];
+                [
+                    fromEntries.length,
+                    spreadEntries.length,
+                    nonCtorFrom.length,
+                    nonCtorFrom instanceof Array,
+                    fromEntries[0][0],
+                    fromEntries[0][1].v,
+                    spreadEntries[19][0],
+                    spreadEntries[19][1].v,
+                    nonCtorDoubles.join(","),
+                ].join("|");
+                "#,
+                &CompileOptions::default(),
+            )
+            .unwrap();
+            let out = vm.run_module(ibc).unwrap();
+            assert_eq!(
+                vm.format_value(out),
+                "20|20|20|true|k1|1.5|k39|39.5|1.5,2.5,3.5",
+                "gc_stress={gc_stress}"
+            );
+
+            // Promote __oldOuter (and its storage) to old space, then push Map pairs into it via
+            // direct_iter::append so the old-space outer storage write barrier is exercised!
+            vm.sync_heap_from_state();
+            vm.heap.collect_minor(&mut vm.roots).unwrap();
+            vm.sync_state_from_heap();
+
+            let ibc2 = compile_source(
+                r#"
+                const combined = [...__m];
+                // Also grow pre-existing old-space array via Array.prototype.push(...__m) / spread
+                const dst = __oldOuter;
+                dst.push(...__m);
+                [combined.length, dst.length, dst[0], dst[1][0], dst[1][1].v, dst[20][0], dst[20][1].v].join("|");
+                "#,
+                &CompileOptions::default(),
+            )
+            .unwrap();
+            let out2 = vm.run_module(ibc2).unwrap();
+            assert_eq!(
+                vm.format_value(out2),
+                "20|21|head|k1|1.5|k39|39.5",
+                "old-space append_pairs gc_stress={gc_stress}"
+            );
+
+            // Force minor + major GC after old-space pair insertion to verify every remembered
+            // nursery pair pointer survived intact.
+            vm.sync_heap_from_state();
+            vm.heap.collect_minor(&mut vm.roots).unwrap();
+            vm.heap.collect_major(&mut vm.roots).unwrap();
+            vm.sync_state_from_heap();
+
+            let ibc3 = compile_source(
+                "__oldOuter.slice(1).map(([k, o]) => k + ':' + o.v).slice(0, 3).join(',');",
+                &CompileOptions::default(),
+            )
+            .unwrap();
+            let out3 = vm.run_module(ibc3).unwrap();
+            assert_eq!(vm.format_value(out3), "k1:1.5,k3:3.5,k5:5.5");
+        }
+    }
+
+    #[test]
+    fn reflect_define_property_single_parse_and_closure_prototype_attrs() {
+        for gc_stress in [false, true] {
+            let mut vm = Vm::new(VmConfig { lockdown: false, ..VmConfig::default() }).unwrap();
+            vm.heap.gc_stress = gc_stress;
+            vm.state.gc_stress = u32::from(gc_stress);
+
+            let ibc = compile_source(
+                r#"
+                let descReads = 0;
+                let keyToStrings = 0;
+                const target = {};
+                const keyObj = { toString() { keyToStrings++; return "propA"; } };
+                const desc = {
+                    get value() { descReads++; return 123; },
+                    writable: true,
+                    enumerable: true,
+                    configurable: true,
+                };
+                const ok1 = Reflect.defineProperty(target, keyObj, desc);
+
+                const frozen = Object.freeze({ x: 1 });
+                const ok2 = Reflect.defineProperty(frozen, "y", { value: 2 });
+
+                let trapKey = null;
+                let trapCalls = 0;
+                const p = new Proxy({}, {
+                    defineProperty(t, k, d) {
+                        trapCalls++;
+                        trapKey = k;
+                        return Reflect.defineProperty(t, k, d);
+                    }
+                });
+                const ok3 = Reflect.defineProperty(p, "px", { value: 7, configurable: true });
+
+                function RegularFn() {}
+                const cd = Object.getOwnPropertyDescriptor(RegularFn.prototype, "constructor");
+                function* GenFn() {}
+                const genHasCtor = Object.prototype.hasOwnProperty.call(GenFn.prototype, "constructor");
+
+                [
+                    ok1, target.propA, descReads, keyToStrings,
+                    ok2,
+                    ok3, trapCalls, trapKey, p.px,
+                    cd.value === RegularFn, cd.writable, cd.enumerable, cd.configurable,
+                    genHasCtor,
+                ].join("|");
+                "#,
+                &CompileOptions::default(),
+            )
+            .unwrap();
+            let out = vm.run_module(ibc).unwrap();
+            assert_eq!(
+                vm.format_value(out),
+                "true|123|1|1|false|true|1|px|7|true|true|false|true|false",
+                "gc_stress={gc_stress}"
+            );
         }
     }
 }

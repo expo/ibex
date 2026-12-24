@@ -257,11 +257,17 @@ L_jmp_body:
             /* @ref LLP 0001#8 — throttle repeated side exits at the same
              * backedge. Only the bytecode address escapes a failed lap. */
             unsigned slot = ((uintptr_t)ip >> 2) & 7;
+            uint8_t bit = (uint8_t)(1u << slot);
             uint8_t *retry = &cache.retry_count[slot];
-            if (cache.skipped_loops[slot] != (uintptr_t)ip || (*retry && --*retry == 0)) {
+            if ((cache.skipped_mask & bit) == 0u || cache.skipped_loops[slot] != (uintptr_t)ip || (*retry && --*retry == 0)) {
+                if ((cache.skipped_mask & bit) == 0u) {
+                    cache.skipped_loops[slot] = 0;
+                    *retry = 0;
+                }
                 uint32_t work = budget;
                 const uint8_t *next_pc = run_integer_loop(vm, cage, regs, ip + sh_rel, ip,
                                                          &work, &cache.skipped_loops[slot], retry);
+                if (cache.skipped_loops[slot] != 0) cache.skipped_mask |= bit;
                 budget = work;
                 NEXT_AT(next_pc);
             }

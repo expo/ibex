@@ -453,22 +453,147 @@ fn flatten(vm: &mut Vm, src: usize) -> Result<usize, OutOfMemory> {
 }
 
 fn append_pairs(vm: &mut Vm, dst: usize, src: usize) -> Result<(), OutOfMemory> {
-    let flat = flatten(vm, src)?;
-    let result = (|| {
-        for i in (0..array_len(vm, vm.root_at(flat).as_ptr().unwrap())).step_by(2) {
-            let pair = alloc_array(vm, 2, ElementsKind::PackedValues)?;
-            let pair = vm.push_root(Value::from_object(pair));
-            for i in [i, i + 1] {
-                let value = array_get(vm, vm.root_at(flat).as_ptr().unwrap(), i);
-                array_push(vm, vm.root_at(pair).as_ptr().unwrap(), value)?;
+    let span = find(vm, vm.root_at(src)).ok_or(OutOfMemory)?;
+    let (total_slots, count) = unsafe {
+        let slots = span.slots(vm);
+        let c = slots
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .filter(|e| e[0] != SmallValue::EMPTY)
+            .count();
+        (slots.len(), c)
+    };
+    if count == 0 {
+        return Ok(());
+    }
+    let base_len = array_len(vm, vm.root_at(dst).as_ptr().unwrap());
+    let total = base_len
+        .checked_add(count)
+        .filter(|&n| n < u32::MAX as usize)
+        .ok_or(OutOfMemory)?;
+    reserve(vm, dst, base_len, total)?;
+
+    // Fast path: bump all `count` two-element pair arrays directly in nursery with zero GC checks.
+    let pair_sv_sz = sv_array_size(2);
+    let pair_arr_sz = core::mem::size_of::<ArrayCell>();
+    debug_assert!(pair_sv_sz.is_multiple_of(8) && pair_arr_sz.is_multiple_of(8));
+    let pair_total_sz = pair_sv_sz + pair_arr_sz;
+    if vm.can_nursery_bump() {
+        let nursery_avail = vm.state.nursery_end.saturating_sub(vm.state.nursery_ptr) as usize;
+        vm.heap.nursery_ptr = vm.state.nursery_ptr;
+        let max_room = vm.heap.max_heap_bytes.saturating_sub(vm.heap.charged_bytes());
+        if count
+            .checked_mul(pair_total_sz)
+            .is_some_and(|need| need <= nursery_avail && need <= max_room)
+        {
+            let span = find(vm, vm.root_at(src)).ok_or(OutOfMemory)?;
+            let array_proto = vm.roots.intrinsics.array_proto;
+            let arr_live = vm.root_at(dst).as_ptr().unwrap();
+            let mut off = vm.state.nursery_ptr;
+            let outer_st = unsafe {
+                let base = vm.state.cage_base;
+                let src_slots = span.slots(vm);
+                let oac = base.add(arr_live.raw() as usize).cast::<ArrayCell>();
+                let ost = (*oac).storage;
+                let osv = base.add(ost.raw() as usize).cast::<SmallValueArrayCell>();
+                let mut odst = osv.add(1).cast::<SmallValue>().add(base_len);
+                let mut raw_idx = 0usize;
+                while raw_idx + 1 < src_slots.len() {
+                    let sv_key = src_slots[raw_idx];
+                    if sv_key == SmallValue::EMPTY {
+                        raw_idx += 2;
+                        continue;
+                    }
+                    let sv_val = src_slots[raw_idx + 1];
+                    let pst_ptr = HeapPtr32::new(off);
+                    let psv = base.add(off as usize).cast::<SmallValueArrayCell>();
+                    (*psv).header = CellHeader::new(CellKind::SmallValueArray, 0, 0, 2);
+                    (*psv).len = 2;
+                    (*psv).pad = 0;
+                    let pdst = psv.add(1).cast::<SmallValue>();
+                    *pdst = sv_key;
+                    *pdst.add(1) = sv_val;
+                    off += pair_sv_sz as u32;
+
+                    let pair_ptr = HeapPtr32::new(off);
+                    let pac = base.add(off as usize).cast::<ArrayCell>();
+                    (*pac).header =
+                        CellHeader::new(CellKind::Array, 0, ElementsKind::PackedValues as u16, 2);
+                    (*pac).proto = array_proto;
+                    (*pac).storage = pst_ptr;
+                    (*pac).props = HeapPtr32::NULL;
+                    (*pac).shape_id = 0;
+                    off += pair_arr_sz as u32;
+
+                    *odst = SmallValue::from_object(pair_ptr);
+                    odst = odst.add(1);
+                    raw_idx += 2;
+                }
+                (*osv).len = total as u32;
+                (*oac).header.extra = total as u32;
+                ost
+            };
+            vm.state.nursery_ptr = off;
+            vm.heap.nursery_ptr = off;
+            if !vm.heap.is_nursery(outer_st) {
+                vm.heap.remember_container(outer_st);
+                if vm.heap.remembered_overflow {
+                    vm.state.nursery_end = vm.state.nursery_ptr;
+                }
             }
-            array_push(vm, vm.root_at(dst).as_ptr().unwrap(), vm.root_at(pair))?;
-            vm.pop_roots(pair);
+            return Ok(());
         }
-        Ok(())
-    })();
-    vm.pop_roots(flat);
-    result
+    }
+
+    let mut out_idx = base_len;
+    let mut raw_idx = 0usize;
+    while raw_idx + 1 < total_slots {
+        let live = unsafe {
+            let span = find(vm, vm.root_at(src)).ok_or(OutOfMemory)?;
+            span.slots(vm)[raw_idx] != SmallValue::EMPTY
+        };
+        if !live {
+            raw_idx += 2;
+            continue;
+        }
+        let pair = alloc_array(vm, 2, ElementsKind::PackedValues)?;
+        let (pair_st, outer_st, sv_key, sv_val) = unsafe {
+            let span = find(vm, vm.root_at(src)).ok_or(OutOfMemory)?;
+            let slots = span.slots(vm);
+            let sv_key = slots[raw_idx];
+            let sv_val = slots[raw_idx + 1];
+
+            let pac = vm.heap.ptr_to_raw(pair).cast::<ArrayCell>();
+            (*pac).header.extra = 2;
+            let pst = (*pac).storage;
+            let psv = vm.heap.ptr_to_raw(pst).cast::<SmallValueArrayCell>();
+            (*psv).len = 2;
+            let pdst = psv.add(1).cast::<SmallValue>();
+            *pdst = sv_key;
+            *pdst.add(1) = sv_val;
+
+            let arr_live = vm.root_at(dst).as_ptr().unwrap();
+            let oac = vm.heap.ptr_to_raw(arr_live).cast::<ArrayCell>();
+            let ost = (*oac).storage;
+            let osv = vm.heap.ptr_to_raw(ost).cast::<SmallValueArrayCell>();
+            let odst = osv.add(1).cast::<SmallValue>();
+            *odst.add(out_idx) = SmallValue::from_object(pair);
+            out_idx += 1;
+            (*osv).len = out_idx as u32;
+            (*oac).header.extra = out_idx as u32;
+            (pst, ost, sv_key, sv_val)
+        };
+        vm.heap.write_barrier_sv(pair_st, sv_key);
+        vm.heap.write_barrier_sv(pair_st, sv_val);
+        vm.heap
+            .write_barrier_sv(outer_st, SmallValue::from_object(pair));
+        if vm.heap.remembered_overflow {
+            vm.state.nursery_end = vm.state.nursery_ptr;
+        }
+        raw_idx += 2;
+    }
+    Ok(())
 }
 
 /// Copy one of a collection's storage cells, sized to what it holds.

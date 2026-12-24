@@ -410,7 +410,7 @@ impl ShapeTable {
     }
 
     #[inline]
-    fn tracked_bytes(&self) -> usize {
+    pub(crate) fn tracked_bytes(&self) -> usize {
         self.shapes.len() * core::mem::size_of::<Shape>() + self.approx_bytes
     }
 
