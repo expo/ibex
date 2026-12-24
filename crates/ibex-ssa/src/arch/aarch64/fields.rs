@@ -160,7 +160,11 @@ impl Arm64Emitter<'_> {
             self.buf.set_section(Section::Far);
             self.buf.bind(slow);
         }
-        self.probe_field(obj, atom, ic, miss);
+        if call_pc.is_some() {
+            self.probe_method(obj, atom, ic, miss);
+        } else {
+            self.probe_field(obj, atom, ic, miss);
+        }
         let mut a = Arm64Asm::new(&mut self.buf);
         a.ldr_x(5, X_SP, 0);
         if call_pc.is_some() {

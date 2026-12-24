@@ -1156,6 +1156,13 @@ for(let i=0;i<2;i++) console.log("methods",go(arr),go(fn))
 fn.fn=function(){return 9}
 arr.fn=function(){return 2}
 console.log("changed",go(arr),go(fn))
+let errors=0
+for (const o of [{},{fn:39}]) {
+    for(let i=0;i<3;i++) try { go(o) } catch (e) {
+        if (e.name==="TypeError") errors++
+    }
+}
+console.log("errors",errors)
 Object.defineProperty(a,"key",{get(){console.log("called");throw 7}})
 for(let i=0;i<3;i++) try{read(h)}catch(err){console.log("threw",err)}
 Object.defineProperty(e,"key",{set(v){throw "write"}})
@@ -1186,6 +1193,7 @@ console.log("deep",read(deep),fresh(deep))
             "own\nreplaced false",
             "methods true 8",
             "changed 2 9",
+            "errors 6",
             "called\nthrew 7\ncalled\nthrew 7\ncalled\nthrew 7",
             "empty undefined undefined",
             "deep 42 42",

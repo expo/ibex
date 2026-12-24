@@ -1258,6 +1258,40 @@ fn throws_run_once_and_keep_variables_for_the_handler() {
     }
 }
 
+// @ref LLP 0024#242-property-access — a read at a full site can answer for
+// a number or a function, but a method call there still pays for the walk.
+#[cfg(feature = "jit")]
+#[test]
+fn method_calls_do_not_take_shared_reads() {
+    let src = r#"
+    function read(o, n) { let t = 0; for (let i = 0; i < n; i++) t += o.x === undefined ? 1 : 2; return t; }
+    function call(o, n) { let t = 0; for (let i = 0; i < n; i++) t += o.x(); return t; }
+    let chain = {x() { return 1; }};
+    for (let i = 0; i < 135; i++) chain = Object.create(chain);
+    for (const c of [String, Number, Boolean, Function, Symbol]) Object.setPrototypeOf(c.prototype, chain);
+    const shapes = [];
+    for (let i = 0; i < 6; i++) { const o = {x() { return 1; }}; o["k" + i] = i; shapes.push(o); }
+    let sum = 0;
+    for (let i = 0; i < 60; i++) { read(shapes[i % 6], 9); sum += call(shapes[i % 6], 9); }
+    for (const o of ["s", 4, true, () => 1, Symbol()]) for (let i = 0; i < 9; i++) { read(o, 3); sum += call(o, 3); }
+    sum;
+    "#;
+    for stress in [false, true] {
+        let (out, fuel) = run_interp(src, None, stress);
+        assert_eq!(out, "675");
+        let mut vm = vm_with_fuel(u64::MAX);
+        vm.heap.gc_stress = stress;
+        vm.state.gc_stress = u32::from(stress);
+        let mut cfg = CompileConfig { verify_always: true, clobber_dead: true, ..CompileConfig::default() };
+        cfg.build.skip_profitability = true;
+        ibex_ssa::driver_jit::install_runtime_jit(&mut vm, cfg, 6);
+        let value = vm.run_module(compile_source(src, &CompileOptions::default()).unwrap()).unwrap();
+        let compiled = ibex_ssa::driver_jit::runtime_jit_stats(&vm).map_or(0, |(n, _)| n);
+        assert!(compiled >= 1, "compiled={compiled}");
+        assert_eq!((vm.format_value(value), vm.fuel_spent()), (out, fuel));
+    }
+}
+
 #[cfg(feature = "jit")]
 #[test]
 fn direct_dispatch_templates_and_cursors_tier_up_to_jit() {

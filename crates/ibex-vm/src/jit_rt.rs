@@ -84,7 +84,7 @@ pub fn fixed_intrinsic_slot(
 pub const DEFAULT_JIT_ROOT_STACK_LEN: usize = 8_192;
 
 /// Number of C/Rust runtime helper slots exposed in `VmState::jit_helpers` (`LLP 0029` §4, `LLP 0032.000`–`.002`).
-pub const JIT_HELPER_COUNT: usize = 62
+pub const JIT_HELPER_COUNT: usize = 63
     + 8 * cfg!(all(feature = "jit", target_os = "macos", target_arch = "aarch64")) as usize
     + 16 * cfg!(feature = "jit") as usize
     + 2 * cfg!(all(unix, feature = "jit", target_arch = "aarch64")) as usize
@@ -187,48 +187,50 @@ pub enum JitHelperId {
     // @ref LLP 0037.000#11 — linked objects require the same slots with or without JIT.
     AsciiScan = 60,
     ByteString = 61,
+    // @ref LLP 0024#242-property-access — a named call shares fewer receivers than a read.
+    CompactGetCallee = 62,
     #[cfg(feature = "jit")]
-    DeoptWithReason = 62,
+    DeoptWithReason = 63,
     #[cfg(feature = "jit")]
-    TryIterOpen = 63,
+    TryIterOpen = 64,
     #[cfg(feature = "jit")]
-    TryIterClose = 64,
+    TryIterClose = 65,
     #[cfg(feature = "jit")]
-    FilterKeys = 65,
+    FilterKeys = 66,
     #[cfg(feature = "jit")]
-    ComparePrefix = 66,
+    ComparePrefix = 67,
     #[cfg(feature = "jit")]
-    TryCollLookup = 67,
+    TryCollLookup = 68,
     #[cfg(feature = "jit")]
-    AppendStrings = 68,
+    AppendStrings = 69,
     #[cfg(feature = "jit")]
-    TryAwait = 69,
+    TryAwait = 70,
     #[cfg(feature = "jit")]
-    TryResolve = 70,
+    TryResolve = 71,
     #[cfg(feature = "jit")]
-    TryCreateDataProperty = 71,
+    TryCreateDataProperty = 72,
     #[cfg(feature = "jit")]
-    ConcatStrings = 72,
+    ConcatStrings = 73,
     #[cfg(feature = "jit")]
-    RegExpScan = 73,
+    RegExpScan = 74,
     #[cfg(feature = "jit")]
-    TryInstanceof = 74,
+    TryInstanceof = 75,
     // @ref LLP 0032.002#2.1 — probe a verified factory before initializing the frame.
     #[cfg(feature = "jit")]
-    InitFactory = 75,
+    InitFactory = 76,
     #[cfg(feature = "jit")]
-    TryOldBatch = 76,
+    TryOldBatch = 77,
     #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
-    PositivePower = 77,
+    PositivePower = 78,
     #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
-    ParentRun = 78,
+    ParentRun = 79,
     #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
-    ParentEntry = 79,
+    ParentEntry = 80,
     #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
-    PaidContinue = 80,
+    PaidContinue = 81,
     // @ref LLP 0032.001#2.3 — the target-specific suffix starts after TryOldBatch.
     #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
-    TryStoreSlot = 77,
+    TryStoreSlot = 78,
     // @ref LLP 0032.003#2.3 — append after the target-specific helpers.
     #[cfg(feature = "jit")]
     StringFold,
@@ -733,6 +735,7 @@ extern "C" fn ibex_jit_format_decimal(n: f64, buf: &mut [u8; 24], state: &mut Vm
 unsafe extern "C" {
     #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
     fn ibex_aot_store_slot(vm: *mut VmState, cage: *mut u8, off: u32, slot: u32, v: u64) -> i32;
+    fn ibex_aot_get_callee(vm: *const VmState, cage: *const u8, ov: u64, atom_id: u16, pic: *const crate::abi::Pic4, out: *mut u64) -> i32;
     fn ibex_aot_compact_get_by_id(
         vm: *const VmState,
         cage: *const u8,
@@ -1038,6 +1041,7 @@ pub fn jit_helper_table() -> *const *const core::ffi::c_void {
         SyncPtr(ibex_try_new_rest_array_fast as *const core::ffi::c_void),
         SyncPtr(string_fold::ascii_scan as *const core::ffi::c_void),
         SyncPtr(string_fold::byte_string as *const core::ffi::c_void),
+        SyncPtr(ibex_aot_get_callee as *const core::ffi::c_void),
         #[cfg(feature = "jit")]
         SyncPtr(ibex_jit_deopt_to_interp_with_reason as *const core::ffi::c_void),
         #[cfg(feature = "jit")]

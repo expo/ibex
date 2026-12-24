@@ -615,3 +615,84 @@ fn prototype_walk_keeps_the_first_lookup_at_each_site() {
     );
     assert_selected_fuel_parity(&ibc, &[b"each", b"fresh", b"visit"], &[(&[], "seen 7 1 2")]);
 }
+
+/// @ref LLP 0024#242-property-access — a full site can use a shared
+/// primitive or array lookup. An untouched site still pays for the walk.
+#[test]
+fn prototype_walk_uses_shared_synthetic_shapes() {
+    let ibc = compile_js(
+        r#"
+        let hits = 0;
+        function warm(o) { hits++; return o.x; }
+        function repeat(o) { hits++; return o.x; }
+        function cold(o) { hits++; return o.x; }
+        let root = {x: 42}, chain = root;
+        for (let i = 0; i < 135; i++) chain = Object.create(chain);
+        Object.setPrototypeOf(String.prototype, chain);
+        Object.setPrototypeOf(Array.prototype, chain);
+        Object.setPrototypeOf(Function.prototype, chain);
+        for (let i = 0; i < 6; i++) {
+            let o = {x: i};
+            o["key" + i] = i;
+            warm(o);
+            repeat(o);
+        }
+        for (const target of ["word", [], function() {}]) {
+            print(warm(target), repeat(target), cold(target), repeat(target));
+        }
+        delete root.x;
+        print(warm("s"), repeat("s"), hits);
+        "#,
+    );
+    assert_selected_fuel_parity(
+        &ibc,
+        &[b"warm", b"repeat", b"cold"],
+        &[(
+            &["--no-lockdown"],
+            "42 42 42 42\n42 42 42 42\n42 42 42 42\nundefined undefined 26",
+        )],
+    );
+}
+
+/// @ref LLP 0024#242-property-access — a named call shares fewer
+/// synthetic shapes than an ordinary property read at a full site.
+#[test]
+fn prototype_walk_shares_only_eligible_method_receivers() {
+    let ibc = compile_js(
+        r#"
+        let hits = 0;
+        function warm(o) { hits++; return o.x(); }
+        function repeat(o) { hits++; return o.x(); }
+        function cold(o) { hits++; return o.x(); }
+        let root = {x() { return 42; }}, chain = root;
+        for (let i = 0; i < 135; i++) chain = Object.create(chain);
+        for (const ctor of [String, Array, Number, Boolean, Function, Symbol]) {
+            Object.setPrototypeOf(ctor.prototype, chain);
+        }
+        for (let i = 0; i < 6; i++) {
+            let o = {x() { return i; }};
+            o["key" + i] = i;
+            warm(o);
+            repeat(o);
+        }
+        let sum = 0;
+        for (const target of ["word", [], 4, true, function() {}, Symbol("x")]) {
+            sum += warm(target) + repeat(target) + cold(target) + repeat(target);
+        }
+        delete root.x;
+        try { repeat("s"); } catch (e) { print(e.name, sum, hits); }
+        let errors = 0;
+        for (const target of [{}, {x: 39}]) {
+            for (let i = 0; i < 2; i++) {
+                try { repeat(target); } catch (e) { if (e.name === "TypeError") errors++; }
+            }
+        }
+        print(errors, hits);
+        "#,
+    );
+    assert_selected_fuel_parity(
+        &ibc,
+        &[b"warm", b"repeat", b"cold"],
+        &[(&["--no-lockdown"], "TypeError 1008 37\n4 41")],
+    );
+}
