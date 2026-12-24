@@ -1017,6 +1017,9 @@ fn lookup_proto_with_getter(
                     return crate::descriptor::read_own_prop_value(vm, receiver, cl_props, desc);
                 }
             }
+            if atom == vm.wk.prototype && crate::es2024_ops::closure_has_prototype(vm, cur) {
+                return crate::descriptor::ensure_closure_prototype(vm, Value::from_object(cur));
+            }
             cur = cl_proto;
         } else if hdr.kind() == Some(CellKind::NativeFn) {
             all_objects = false;

@@ -610,8 +610,12 @@ fn encode_js_dynamic(
             }
             _ => {
                 let saved = vm.push_root(val);
-                let keys =
+                let mut keys =
                     ibex_vm::descriptor::collect_own_property_names(vm, vm.root_at(saved));
+                if hdr.kind() == Some(CellKind::Closure) {
+                    // `prototype.constructor` is the function again.
+                    keys.retain(|key| key.as_str(&vm.roots.atoms) != "prototype");
+                }
                 writer.write_u8(DYN_OBJECT).map_err(|e| { vm.pop_roots(saved); wire_err_to_js(vm, e) })?;
                 writer.write_u32(keys.len() as u32).map_err(|e| { vm.pop_roots(saved); wire_err_to_js(vm, e) })?;
                 for key in keys {
