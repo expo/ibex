@@ -115,7 +115,13 @@ typedef struct {
 enum { REST_WRAPPER = 52, REST_SELECTOR = 53, REST_RELATIVE = 54 };
 #endif
 
-typedef struct { const uint32_t *slots; uint32_t shape_id; uint16_t inline_cap, slot_count; uint32_t alloc_bytes, ready; } ObjTmplEntry;
+typedef struct {
+    const uint32_t *slots;
+    uint32_t shape_id;
+    uint16_t inline_cap, slot_count;
+    uint32_t alloc_bytes, ready;
+} ObjTmplEntry;
+
 typedef struct { const double *doubles; uint32_t elem_count, cap, da_bytes, ready; } ArrTmplEntry;
 
 struct CallFrame {

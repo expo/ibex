@@ -1041,7 +1041,6 @@ pub(crate) fn construct_rooted(
                     } else {
                         vm.construct_targets.truncate(saved_ct);
                     }
-                    vm.refresh_fast_ext_guards();
                     r
                 } else {
                     vm.dispatch_native(bid, aux, name_str, Value::UNDEFINED, call_args, bound_cap)
@@ -1078,7 +1077,6 @@ pub(crate) fn construct_rooted(
             vm.construct_targets.push((expected_fp, r_nt));
             let res = vm.construct_closure(vm.root_at(saved), inst_v, &live_args(vm));
             vm.construct_targets.pop();
-            vm.refresh_fast_ext_guards();
             let inst_live = vm.root_at(r_inst);
             match res {
                 Ok(v) if v.is_object() => Ok(v),

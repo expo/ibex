@@ -952,7 +952,6 @@ unsafe fn construct(
                 .vm()
                 .dispatch_native(bid, aux, name_str, Value::UNDEFINED, live_args, bound_cap);
             scope.vm().construct_targets.truncate(saved_ct);
-            scope.vm().refresh_fast_ext_guards();
             scope.vm().pop_roots(nt_root);
             r
         } else {
@@ -1086,7 +1085,6 @@ unsafe fn construct(
             s.release(&mut scope.vm().heap);
         }
         scope.vm().construct_targets.pop();
-        scope.vm().refresh_fast_ext_guards();
         scope.vm().pop_roots(nt_root);
         let inst_live = scope.get(h_inst);
         if let Ok(ret_v) = res {

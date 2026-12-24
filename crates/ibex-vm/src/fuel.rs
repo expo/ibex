@@ -190,7 +190,7 @@ impl Vm {
 
     /// Record `exc` as the pending throw of the dispatch loop, unless the turn has ended (see
     /// `end_turn_if_spent`): guest `catch` never observes an exhausted budget or memory.
-    pub fn record_throw(&mut self, exc: Value) {
+    pub(crate) fn record_throw(&mut self, exc: Value) {
         if !self.end_turn_if_spent() {
             self.roots.pending_exception = exc;
             self.state.exception = exc;
@@ -202,7 +202,7 @@ impl Vm {
     /// heap is poisoned, the atom table is full or OOM was recorded, and say whether either
     /// holds. A slow path calls it before it throws and after it returns normally, since a
     /// helper may swallow a refused call and a frame entered after the refusal resets the status.
-    pub fn end_turn_if_spent(&mut self) -> bool {
+    pub(crate) fn end_turn_if_spent(&mut self) -> bool {
         if self.budget_exhausted() {
             self.state.status = DISPATCH_BUDGET;
         } else if self.memory_exhausted() {

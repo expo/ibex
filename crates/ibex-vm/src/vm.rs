@@ -1060,6 +1060,7 @@ impl Vm {
             // Immediately release compacted `bound_callbacks` / `promise_settled` / `combinator_remaining`
             // aux bytes back to `Heap` so long-lived realms stay strictly inside `max_heap_bytes`.
             let _ = self.sync_kernel_aux_bytes();
+            self.refresh_fast_ext_guards();
         } else if self.heap.minor_gcs != prev_minor {
             // Decouple object-key Map/Set/WeakMap nursery invalidation from `proto_epoch` so
             // minor GCs preserve `Pic4`, `by_val_get`/`put`, `mega_get`/`put`, `for_in_cache`, etc.

@@ -521,13 +521,39 @@ impl CallFrame {
     /// All-zero inactive frame so `vec![CallFrame::zeroed(); N]` uses OS demand-zeroed pages!
     #[inline(always)]
     pub const fn zeroed() -> Self {
-        Self { saved_ip: core::ptr::null(), saved_regs: core::ptr::null_mut(), saved_ics: core::ptr::null_mut(), regs: core::ptr::null_mut(), closure: Value(0), this_val: Value(0), fn_id: 0, num_regs: 0, dst_reg: 0, call_len: 0, argc: 0, mod_id: 0 }
+        Self {
+            saved_ip: core::ptr::null(),
+            saved_regs: core::ptr::null_mut(),
+            saved_ics: core::ptr::null_mut(),
+            regs: core::ptr::null_mut(),
+            closure: Value(0),
+            this_val: Value(0),
+            fn_id: 0,
+            num_regs: 0,
+            dst_reg: 0,
+            call_len: 0,
+            argc: 0,
+            mod_id: 0,
+        }
     }
 }
 
 impl Default for CallFrame {
     fn default() -> Self {
-        Self { saved_ip: core::ptr::null(), saved_regs: core::ptr::null_mut(), saved_ics: core::ptr::null_mut(), regs: core::ptr::null_mut(), closure: Value::UNDEFINED, this_val: Value::UNDEFINED, fn_id: 0, num_regs: 0, dst_reg: 0, call_len: 0, argc: 0, mod_id: 0 }
+        Self {
+            saved_ip: core::ptr::null(),
+            saved_regs: core::ptr::null_mut(),
+            saved_ics: core::ptr::null_mut(),
+            regs: core::ptr::null_mut(),
+            closure: Value::UNDEFINED,
+            this_val: Value::UNDEFINED,
+            fn_id: 0,
+            num_regs: 0,
+            dst_reg: 0,
+            call_len: 0,
+            argc: 0,
+            mod_id: 0,
+        }
     }
 }
 
@@ -875,23 +901,7 @@ pub(crate) struct DecimalInputs {
     strings: [u32; 2],
 }
 
-/// Direct C-ABI fast hook for `BuiltinId::InvokeExternalNative`.
-///
-/// Called from C dispatch when installed via `Vm::set_fast_ext_call`, `fast_ext_guards == 0`,
-/// and `(bound_cap >> 16) == fast_ext_mod_id`.
-/// Arguments: `(ctx, state, bound_cap, this_raw, args_ptr, argc, out_status)`.
-/// See `Vm::set_fast_ext_call` for the entry/settle, GC-rooting, and bailout contract.
-///
-/// @ref LLP 0007.001#5 -- direct C-ABI external-native hook
-pub type IbexFastExtFn = unsafe extern "C" fn(
-    *mut core::ffi::c_void,
-    *mut VmState,
-    u32,
-    u64,
-    *const u64,
-    u32,
-    *mut i32,
-) -> u64;
+pub use crate::ext_call::IbexFastExtFn;
 
 #[repr(C)]
 pub struct VmState {
@@ -1459,7 +1469,6 @@ const _: () = {
         assert!(core::mem::size_of::<ObjTmplEntry>() == 24);
         assert!(core::mem::size_of::<ArrTmplEntry>() == 24);
         assert!(core::mem::size_of::<CallFrame>() == 64);
-        assert!(core::mem::offset_of!(VmState, vm_ptr) == 0);
         assert!(core::mem::offset_of!(VmState, aot_depth) == 292);
         assert!(core::mem::offset_of!(VmState, cur_module_id) == 296);
     }

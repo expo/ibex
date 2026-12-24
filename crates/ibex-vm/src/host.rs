@@ -736,7 +736,7 @@ pub(crate) fn rebind_snapshot_ext_natives(
     Ok(())
 }
 
-pub use crate::aux_budget::{
+pub use crate::ext_call::{
     alloc_external_native_fn, alloc_external_native_fn_with_length, alloc_external_native_method,
     alloc_external_native_method_with_length,
 };

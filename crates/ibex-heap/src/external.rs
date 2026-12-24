@@ -642,4 +642,10 @@ impl Heap {
         self.free_external_slot(id);
         data.into_owned_box()
     }
+
+    /// Raw pointers to `(oom_latched, corrupt)` for zero-overhead host embedder checks.
+    #[inline(always)]
+    pub fn oom_ptrs(&self) -> (*const bool, *const bool) {
+        (&raw const self.oom_latched, &raw const self.corrupt)
+    }
 }

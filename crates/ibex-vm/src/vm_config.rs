@@ -679,79 +679,12 @@ unsafe extern "C" {
         budget: u32,
     ) -> i32;
     fn ibex_vm_laser_arith_dispatch_active() -> u32;
-    fn ibex_vm_state_sizeof() -> usize;
-    fn ibex_vm_state_off_fast_ext_fn() -> usize;
-    fn ibex_vm_state_off_fast_ext_guards() -> usize;
-    fn ibex_vm_state_off_fast_ext_mod_id() -> usize;
 }
 
-/// Returns `(sizeof(VmState), offsetof(fast_ext_fn), offsetof(fast_ext_guards), offsetof(fast_ext_mod_id))`
-/// from the compiled C `dispatch.c` translation unit (for `tests/c_abi_parity.rs`).
-#[doc(hidden)]
-pub fn c_vm_state_tail_layout() -> (usize, usize, usize, usize) {
-    unsafe {
-        (
-            ibex_vm_state_sizeof(),
-            ibex_vm_state_off_fast_ext_fn(),
-            ibex_vm_state_off_fast_ext_guards(),
-            ibex_vm_state_off_fast_ext_mod_id(),
-        )
-    }
-}
+pub use crate::ext_call::c_vm_state_tail_layout;
 
 /// Returns true iff `dispatch.c` was compiled with `IBEX_LASER_ARITH_DISPATCH=1`
 /// (Laser A3 inline arithmetic/bitwise/comparison/`IncDec`/`IncAndJLessN8` handlers).
 pub fn laser_arith_dispatch_active() -> bool {
     unsafe { ibex_vm_laser_arith_dispatch_active() != 0 }
-}
-
-impl crate::vm::Vm {
-    /// Register a fixed-address external slab of `Value` slots (`count` entries at byte `stride`)
-    /// to be traced and updated in place on every minor and major GC. Returns a stable handle ID
-    /// that can be passed to [`Self::unregister_ext_root_slab`].
-    ///
-    /// @ref LLP 0007.001#5 -- external root slabs
-    ///
-    /// # Safety
-    /// Every slot at `base + i * stride` for `0 <= i < count` must remain valid, aligned for
-    /// `Value`, and initialized to a valid `Value` (for example `Value::UNDEFINED`) until
-    /// unregistered via [`Self::unregister_ext_root_slab`], [`Self::clear_ext_root_slabs`],
-    /// `reset_from_template`, or VM drop. `count * stride` must not overflow `isize::MAX`.
-    pub unsafe fn register_ext_root_slab(
-        &mut self,
-        base: *mut Value,
-        count: usize,
-        stride: usize,
-    ) -> u64 {
-        debug_assert!(
-            count == 0
-                || (!base.is_null()
-                    && (base as usize).is_multiple_of(core::mem::align_of::<Value>()))
-        );
-        debug_assert!(
-            count <= 1
-                || (stride >= core::mem::size_of::<Value>()
-                    && stride.is_multiple_of(core::mem::align_of::<Value>()))
-        );
-        let id = self.roots.next_ext_root_slab_id;
-        self.roots.next_ext_root_slab_id = self.roots.next_ext_root_slab_id.wrapping_add(1);
-        self.roots.ext_root_slabs.push((id, base, count, stride));
-        id
-    }
-
-    /// Unregister a single external root slab by the handle returned from
-    /// [`Self::register_ext_root_slab`]. Returns `true` if the slab was found and removed.
-    pub fn unregister_ext_root_slab(&mut self, id: u64) -> bool {
-        if let Some(pos) = self.roots.ext_root_slabs.iter().position(|&(sid, ..)| sid == id) {
-            self.roots.ext_root_slabs.swap_remove(pos);
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Unregister all external host root slabs (must be called before freeing slab memory).
-    pub fn clear_ext_root_slabs(&mut self) {
-        self.roots.ext_root_slabs.clear();
-    }
 }
