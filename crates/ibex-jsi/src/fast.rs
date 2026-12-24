@@ -1096,13 +1096,12 @@ pub unsafe extern "C" fn ibex_jsi_fast_function_call_raw3(
             let fn_id = cl.header.extra as usize;
             let mod_id = cl.module_id as usize;
             if let Some(m) = vm.modules.get(mod_id)
-                && let Some(meta) = m.func_metas.get(fn_id)
-                && (meta.flags
+                && let Some(fm) = m.funcs.get(fn_id)
+                && (fm.flags
                     & (ibex_bc::FUNC_FLAG_CLASS_CTOR
                         | ibex_bc::FUNC_FLAG_ASYNC
                         | ibex_bc::FUNC_FLAG_GENERATOR))
                     == 0
-                && let Some(fm) = m.funcs.get(fn_id)
                 && !fm.code.is_null()
                 && fm.aot_fn.is_none()
             {
