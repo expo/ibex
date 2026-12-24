@@ -1,7 +1,7 @@
 //! ES2024 compile-time RegExp literal early-error validation.
 //!
 //! Validates flags, quantifiers (including lookbehind quantifiers and out-of-order `{m,n}`),
-//! capturing group names (duplicates & ES2024 `RegExpIdentifierStart`/`Part`), `\k<name>`
+//! capturing group names (duplicates outside of alternatives & ES2024 `RegExpIdentifierStart`/`Part`), `\k<name>`
 //! references, `\p{...}`/`\P{...}` Unicode property escapes, `/u` identity/octal/decimal
 //! escapes, and character class ranges.
 
@@ -83,6 +83,8 @@ struct Validator<'a> {
     v_mode: bool,
     num_captures: u32,
     group_names: HashSet<String>,
+    /// Names that a group at `pos` cannot use: those outside other alternatives.
+    names_in_scope: Vec<String>,
     decimal_refs: Vec<u32>,
     named_refs: Vec<String>,
 }
@@ -97,6 +99,7 @@ impl<'a> Validator<'a> {
             v_mode,
             num_captures: 0,
             group_names: HashSet::new(),
+            names_in_scope: Vec::new(),
             decimal_refs: Vec::new(),
             named_refs: Vec::new(),
         }
@@ -107,14 +110,18 @@ impl<'a> Validator<'a> {
     }
 
     fn parse_disjunction(&mut self, in_group: bool) -> Result<()> {
+        let outside = self.names_in_scope.len();
+        let mut elsewhere = Vec::new();
         loop {
             self.parse_alternative(in_group)?;
             if self.peek() == Some(b'|') {
                 self.pos += 1;
+                elsewhere.extend(self.names_in_scope.drain(outside..));
             } else {
                 break;
             }
         }
+        self.names_in_scope.append(&mut elsewhere);
         Ok(())
     }
 
@@ -211,11 +218,13 @@ impl<'a> Validator<'a> {
                         }
                         _ => {
                             let name = self.parse_group_name()?;
-                            if !self.group_names.insert(name.clone()) {
+                            if self.names_in_scope.contains(&name) {
                                 return Err(CompileError::new(format!(
                                     "Duplicate capture group name `{name}`"
                                 )));
                             }
+                            self.names_in_scope.push(name.clone());
+                            self.group_names.insert(name);
                             self.num_captures += 1;
                         }
                     }
