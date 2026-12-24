@@ -2,7 +2,9 @@
 //! never permission to advance a frame or subtract unspent fuel.
 use crate::{Input, Program, schema::HEADER};
 use ibex_aot::{
-    analyze::DecodedOp::{NewCell, NewRestArray, RequireObject, Ret, RetUndef},
+    analyze::DecodedOp::{
+        CallProp1, InstanceOf, NewCell, NewRestArray, RequireObject, Ret, RetUndef,
+    },
     program::{CallSite, Effects},
 };
 use sha2::{Digest, Sha256};
@@ -17,10 +19,32 @@ const GUEST: u32 = 3;
 const REQUIRE: u32 = 4;
 const CELL: u32 = 5;
 const REST: u32 = 6;
+const INTRINSIC: u32 = 7;
+const INSTANCE: u32 = 8;
+
 type Step = [u32; 5];
 type Room = [u32; 4];
 
-fn steps(program: &Program, input: &Input, reserve: bool) -> Result<Vec<Step>, String> {
+#[derive(Clone, Copy, PartialEq)]
+#[repr(u8)]
+pub enum Policy {
+    Capacity = 1,
+    Reserve = 2,
+    Selective = 3,
+}
+
+impl Policy {
+    pub fn parse(flag: &std::ffi::OsStr) -> Option<Self> {
+        match flag.to_str()? {
+            "--capacity" => Some(Self::Capacity),
+            "--reserve" => Some(Self::Reserve),
+            "--selective" => Some(Self::Selective),
+            _ => None,
+        }
+    }
+}
+
+fn steps(program: &Program, input: &Input, policy: Policy) -> Result<Vec<Step>, String> {
     let mut entries = vec![0u32; input.functions];
     for (i, op) in input.ops.iter().enumerate().skip(1) {
         if op.flags & crate::input::ENTRY != 0 {
@@ -40,6 +64,10 @@ fn steps(program: &Program, input: &Input, reserve: bool) -> Result<Vec<Step>, S
                 RequireObject { .. } => Some(REQUIRE),
                 NewCell { .. } => Some(CELL),
                 NewRestArray { .. } => Some(REST),
+                // @ref LLP 0037.000.001#25-select-children-before-entry — a
+                // guarded fast branch only. Prefer a predicted guest below.
+                CallProp1 { .. } if policy == Policy::Selective => Some(INTRINSIC),
+                InstanceOf { .. } if policy == Policy::Selective => Some(INSTANCE),
                 _ => None,
             };
             let step = if matches!(inst.op, Ret(_) | RetUndef) {
@@ -54,7 +82,7 @@ fn steps(program: &Program, input: &Input, reserve: bool) -> Result<Vec<Step>, S
                     return Err(format!("invalid guest continuation at {i}"));
                 }
                 [GUEST, first, 0, entry, regs]
-            } else if reserve
+            } else if policy != Policy::Capacity
                 && first as usize == i + 1
                 && second == 0
                 && let Some(kind) = local
@@ -79,8 +107,9 @@ fn steps(program: &Program, input: &Input, reserve: bool) -> Result<Vec<Step>, S
     Ok(out)
 }
 
-fn request(ibc: &[u8], steps: &[Step], reserve: bool) -> Vec<u8> {
-    let mut bytes = if reserve { b"IXS\x02" } else { b"IXS\x01" }.to_vec();
+fn request(ibc: &[u8], steps: &[Step], policy: Policy) -> Vec<u8> {
+    let mut bytes = b"IXS".to_vec();
+    bytes.push(policy as u8);
     bytes.extend((steps.len() as u32).to_le_bytes());
     bytes.extend((LEVELS as u32).to_le_bytes());
     bytes.resize(HEADER, 0);
@@ -96,7 +125,11 @@ fn request(ibc: &[u8], steps: &[Step], reserve: bool) -> Vec<u8> {
 }
 
 fn payload_size(n: usize, version: u8) -> usize {
-    let tables = if version == 2 { 2 } else { 1 };
+    let tables = if version >= Policy::Reserve as u8 {
+        2
+    } else {
+        1
+    };
     tables * LEVELS * n * size_of::<Room>()
 }
 
@@ -110,14 +143,24 @@ fn validate(steps: &[Step], input: &[u8], reply: &[u8]) -> Result<(), String> {
         return Err("wrong capacity reply size or identity".into());
     }
     for (index, table) in reply[HEADER..].chunks_exact(size).enumerate() {
-        validate_table(steps, table, index == 1)?;
+        validate_table(
+            steps,
+            table,
+            index == 1,
+            input[3] == Policy::Selective as u8,
+        )?;
     }
     Ok(())
 }
 
 // An independent recurrence in Rust. The second table counts bytes,
 // with the same stack maxima and a separate biased returning cost.
-fn validate_table(steps: &[Step], table: &[u8], nursery: bool) -> Result<(), String> {
+fn validate_table(
+    steps: &[Step],
+    table: &[u8],
+    nursery: bool,
+    selective: bool,
+) -> Result<(), String> {
     let n = steps.len();
     let entry = u32::from(!nursery);
     let read = |depth: usize, i: usize| -> Room {
@@ -148,7 +191,7 @@ fn validate_table(steps: &[Step], table: &[u8], nursery: bool) -> Result<(), Str
                         }
                     }
                 }
-                REQUIRE | CELL | REST => {
+                REQUIRE | CELL | REST | INTRINSIC | INSTANCE => {
                     let amount = match (nursery, kind) {
                         (true, CELL) => 16,
                         (true, REST) => 48,
@@ -164,7 +207,11 @@ fn validate_table(steps: &[Step], table: &[u8], nursery: bool) -> Result<(), Str
                 GUEST if depth == 0 => {}
                 GUEST => {
                     let [cost, frames, slots, normal] = read(depth - 1, callee as usize);
-                    required = [cost + entry, frames + 1, slots + regs, 0];
+                    // A zero returning bound lets us decline the child
+                    // before dispatch. The parent's tail may still exit.
+                    if !selective || normal != 0 {
+                        required = [cost + entry, frames + 1, slots + regs, 0];
+                    }
                     if normal != 0 {
                         let prefix = if normal >= LIMIT {
                             LIMIT
@@ -197,10 +244,10 @@ pub fn run(
     input: &Input,
     ibc: &[u8],
     emit: bool,
-    reserve: bool,
+    policy: Policy,
 ) -> Result<(), String> {
-    let graph = steps(program, input, reserve)?;
-    let message = request(ibc, &graph, reserve);
+    let graph = steps(program, input, policy)?;
+    let message = request(ibc, &graph, policy);
     if emit {
         return std::io::stdout()
             .lock()
@@ -230,7 +277,11 @@ mod tests {
     const RET: Step = [RETURN, 0, 0, 0, 0];
 
     fn solve(steps: &[Step]) -> Vec<Room> {
-        let bytes = request(b"test", steps, false);
+        solve_for(steps, Policy::Capacity)
+    }
+
+    fn solve_for(steps: &[Step], policy: Policy) -> Vec<Room> {
+        let bytes = request(b"test", steps, policy);
         let result = worker(&bytes, true);
         validate(steps, &bytes, &result).unwrap();
         result[HEADER..]
@@ -278,23 +329,23 @@ mod tests {
             .iter()
             .position(|op| op.owner == caller.fn_id as usize + 1 && op.pc == inst.pc)
             .unwrap();
-        let row = steps(&trained, &input, false).unwrap()[at];
+        let row = steps(&trained, &input, Policy::Capacity).unwrap()[at];
         assert_eq!((row[0], row[4]), (GUEST, 5));
         let cold = Input::from_program(&p, None).unwrap();
-        assert_eq!(steps(&p, &cold, false).unwrap()[at], STOP);
+        assert_eq!(steps(&p, &cold, Policy::Capacity).unwrap()[at], STOP);
     }
 
     #[test]
     fn reject_changed_reply_without_a_worker() {
         let steps = [STOP, RET];
-        let bytes = request(b"test", &steps, false);
+        let bytes = request(b"test", &steps, Policy::Capacity);
         let mut reply = bytes[..HEADER].to_owned();
         for _ in 0..LEVELS {
             reply.extend([0; 28]);
             reply.extend(1u32.to_le_bytes());
         }
         validate(&steps, &bytes, &reply).unwrap();
-        assert!(validate(&steps, &request(b"other", &steps, false), &reply).is_err());
+        assert!(validate(&steps, &request(b"other", &steps, Policy::Capacity), &reply).is_err());
         for at in (HEADER..reply.len()).step_by(4) {
             reply[at] ^= 1;
             assert!(validate(&steps, &bytes, &reply).is_err());
@@ -374,10 +425,13 @@ mod tests {
             [GUEST, 2, 0, 1, 257],
             [4, 0, 0, 0, 0],
         ] {
-            worker(&request(b"test", &[STOP, step, RET], false), false);
+            worker(
+                &request(b"test", &[STOP, step, RET], Policy::Capacity),
+                false,
+            );
         }
         for (index, word) in [(0, 0u32), (1, u32::MAX), (2, 0), (2, 9), (3, 1)] {
-            let mut q = request(b"test", &[STOP, RET], false);
+            let mut q = request(b"test", &[STOP, RET], Policy::Capacity);
             q[index * 4..index * 4 + 4].copy_from_slice(&word.to_le_bytes());
             worker(&q, false);
         }
@@ -400,7 +454,7 @@ mod tests {
             [REST, 9, 0, 0, 0],
             STOP,
         ];
-        let message = request(b"test", &graph, true);
+        let message = request(b"test", &graph, Policy::Reserve);
         let mut result = worker(&message, true);
         validate(&graph, &message, &result).unwrap();
         let at =
@@ -418,7 +472,7 @@ mod tests {
                 result[j] ^= 1;
             }
         }
-        worker(&request(b"test", &graph, false), false);
+        worker(&request(b"test", &graph, Policy::Capacity), false);
         result.pop();
         assert!(validate(&graph, &message, &result).is_err());
     }
@@ -433,7 +487,10 @@ mod tests {
             [REQUIRE, 2, 0, 0, 1],
             [7, 2, 0, 0, 0],
         ] {
-            worker(&request(b"test", &[STOP, step, RET], true), false);
+            worker(
+                &request(b"test", &[STOP, step, RET], Policy::Reserve),
+                false,
+            );
         }
         let chain = [
             STOP,
@@ -441,12 +498,69 @@ mod tests {
             [REST, 3, 0, 0, 0],
             [ADVANCE, 1, 0, 0, 0],
         ];
-        let message = request(b"test", &chain, true);
+        let message = request(b"test", &chain, Policy::Reserve);
         let reply = worker(&message, true);
         validate(&chain, &message, &reply).unwrap();
         let second = HEADER + chain.len() * LEVELS * 16;
         assert_eq!(reply[HEADER + 16..HEADER + 20], 1u32.to_le_bytes());
         assert_eq!(reply[second + 16..second + 20], 48u32.to_le_bytes());
         assert_eq!(reply[second + 28..second + 32], 0u32.to_le_bytes());
+    }
+
+    #[test]
+    fn local_guards_need_an_immediate_continuation() {
+        let ibc = ibex_compile::compile_source(
+            "function check(o, x, k) { return o.inspect(x) && x instanceof k; }
+             check({inspect: Array.isArray}, [], Array);",
+            &ibex_compile::CompileOptions {
+                is_script: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let view = ibex_bc::verify_module_header(&ibc).unwrap();
+        let program = Program::analyze(&view, None).unwrap();
+        let input = Input::from_program(&program, None).unwrap();
+        let original = steps(&program, &input, Policy::Reserve).unwrap();
+        let guarded = steps(&program, &input, Policy::Selective).unwrap();
+        for kind in [INTRINSIC, INSTANCE] {
+            let i = guarded.iter().position(|s| s[0] == kind).unwrap();
+            assert_eq!(original[i], STOP);
+            assert_eq!(guarded[i], [kind, i as u32 + 1, 0, 0, 0]);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires the compiled Laser S worker in IBEX_LASER_PLANNER"]
+    fn skip_only_a_nonreturning_child_at_this_depth() {
+        // At depth one the middle child cannot cross its own call.
+        // At two the child may return, so the parent must allow the
+        // child's allocating exit even though the parent never returns.
+        let graph = [
+            STOP,
+            [GUEST, 2, 0, 3, 5],
+            STOP,
+            [INTRINSIC, 4, 0, 0, 0],
+            [GUEST, 5, 0, 6, 7],
+            RET,
+            [INSTANCE, 7, 0, 0, 0],
+            [ADVANCE, 8, 9, 0, 0],
+            RET,
+            [REST, 10, 0, 0, 0],
+            STOP,
+        ];
+        let n = graph.len();
+        let v = solve_for(&graph, Policy::Selective);
+        assert_eq!(v[n + 1], [0; 4]);
+        assert_eq!(v[(LEVELS + 1) * n + 1], [0; 4]);
+        assert_eq!(v[2 * n + 1], [2, 2, 12, 0]);
+        assert_eq!(v[(LEVELS + 2) * n + 1], [48, 2, 12, 0]);
+        assert_eq!(v[(LEVELS + 1) * n + 3], [48, 1, 7, 1]);
+        for kind in [INTRINSIC, INSTANCE] {
+            let bad = [STOP, [kind, 3, 0, 0, 0], RET, RET];
+            worker(&request(b"test", &bad, Policy::Selective), false);
+            let ext = [STOP, [kind, 2, 0, 0, 0], RET];
+            worker(&request(b"test", &ext, Policy::Reserve), false);
+        }
     }
 }

@@ -16,8 +16,8 @@ use validate::{output_size, validate};
 
 fn run() -> Result<(), String> {
     let mut args: Vec<_> = std::env::args_os().skip(1).collect();
-    let reserve = args.first().is_some_and(|arg| arg == "--reserve");
-    let capacity = reserve || args.first().is_some_and(|arg| arg == "--capacity");
+    let policy = args.first().and_then(|arg| capacity::Policy::parse(arg));
+    let capacity = policy.is_some();
     let demand = args.first().is_some_and(|arg| arg == "--demand");
     if demand || capacity {
         args.remove(0);
@@ -28,7 +28,7 @@ fn run() -> Result<(), String> {
     let pricing = !capacity && args.len() == 7 && (args[0] == "price" || args[0] == "choose");
     if !planning && !pricing {
         return Err(
-            "usage: native_regions [--demand] (emit|verify) MODULE.ibc [PROFILE.pgo [CALLS [VALUES]]]\n       native_regions (--capacity|--reserve) (emit|verify) MODULE.ibc [PROFILE.pgo]\n       native_regions [--demand] (price|choose) MODULE.ibc PROFILE.pgo CALLS VALUES BASE_REPLY FULL_REPLY".into(),
+            "usage: native_regions [--demand] (emit|verify) MODULE.ibc [PROFILE.pgo [CALLS [VALUES]]]\n       native_regions (--capacity|--reserve|--selective) (emit|verify) MODULE.ibc [PROFILE.pgo]\n       native_regions [--demand] (price|choose) MODULE.ibc PROFILE.pgo CALLS VALUES BASE_REPLY FULL_REPLY".into(),
         );
     }
     let ibc = std::fs::read(&args[1]).map_err(|e| e.to_string())?;
@@ -49,8 +49,8 @@ fn run() -> Result<(), String> {
     // observations to speculate on the results of local operations.
     let hints = profile.as_ref().filter(|_| !demand);
     let mut input = Input::from_program(&program, hints)?;
-    if capacity {
-        return capacity::run(&program, &input, &ibc, args[0] == "emit", reserve);
+    if let Some(policy) = policy {
+        return capacity::run(&program, &input, &ibc, args[0] == "emit", policy);
     }
     input.demand = demand;
     let mut sites = if pricing {

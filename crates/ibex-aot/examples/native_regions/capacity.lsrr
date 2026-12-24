@@ -43,6 +43,12 @@ fn nest_room(child: Room, after: Room, regs: u32, entry: u32) -> Room:
 		if after.normal != 0: x.normal = cap_add(used, after.normal)
 	return x
 
+// @ref LLP 0037.000.001#25-select-children-before-entry — a declined
+// child stays outside the region. An admitted child can still exit early.
+fn select_room(child: Room, after: Room, regs: u32, entry: u32, selective: bool) -> Room:
+	if selective and child.normal == 0: return stop_room()
+	return nest_room(child, after, regs, entry)
+
 fn edge_room(i: u32, next: u32, row: u32, table: Room[], back: u32) -> Room:
 	if next == 0: return stop_room()
 	if next <= i: return Room(cost: back, frames: 0, slots: 0, normal: 0)
@@ -60,11 +66,11 @@ fn debit(x: Room, amount: u32) -> Room:
 
 // Cutting the call depth makes recursive groups finite. At depth zero
 // the next call leaves before dispatch. A nonreturning child terminates
-// this region too. Never drop its cost or run its normal continuation.
+// this region too. Either decline it before entry or include its full cost.
 // Resource 0 is the original graph. Resources 1 (ticks) and 2 (nursery
 // bytes) admit non-nullish checks, cells and a single packed rest argument.
-pub fn capacity(steps: Step[], levels: u32, resource: u32, edit table: Room[]) -> bool:
-	if resource > 2: return false
+pub fn capacity(steps: Step[], levels: u32, resource: u32, selective: bool, edit table: Room[]) -> bool:
+	if resource > 2 or (selective and resource == 0): return false
 	let unit = 0 if resource == 2 else 1
 	let n = steps.len
 	if n < 2 or n > 1048576 or levels == 0 or levels > 8: return false
@@ -77,9 +83,12 @@ pub fn capacity(steps: Step[], levels: u32, resource: u32, edit table: Room[]) -
 			let i = n - offset
 			if i >= n or i >= table.len - row: return false
 			let s = steps[i]
-			if s.first >= n or s.second >= n or s.child >= n or s.kind > 6: return false
+			if s.first >= n or s.second >= n or s.child >= n or s.kind > 8: return false
 			var x = stop_room()
 			if s.kind >= 4:
+				// Tags 7 and 8 are the successful no-effect branches of
+				// a verified intrinsic lookup and a cached instanceof test.
+				if s.kind >= 7 and not selective: return false
 				if resource == 0 or s.first != i + 1 or s.second != 0 or s.child != 0 or s.regs != 0: return false
 				let after = edge_room(i, s.first, row, table, unit)
 				var amount: u32 = 0
@@ -99,7 +108,7 @@ pub fn capacity(steps: Step[], levels: u32, resource: u32, edit table: Room[]) -
 					if row < n or row - n + s.child >= table.len: return false
 					let child = table[row - n + s.child]
 					let after = edge_room(i, s.first, row, table, unit)
-					x = nest_room(child, after, s.regs, unit)
+					x = select_room(child, after, s.regs, unit, selective)
 			table[row + i] = x
 	return true
 
@@ -164,3 +173,23 @@ law debit_exit(amount: u32, prior: u32):
 	let after = debit(before, amount)
 	assert after.normal == 0
 	assert after.cost == cap_add(prior, amount)
+
+law skip_before_entry(body: u32, continuation: u32, regs: u32, charge: u32):
+	var child: Room
+	child.cost = body
+	var after: Room
+	after.normal = continuation
+	let x = select_room(child, after, regs, charge, true)
+	assert x.cost == 0 and x.frames == 0 and x.slots == 0 and x.normal == 0
+
+law preserve_return(body: u32, normal: u32, continuation: u32, regs: u32, charge: u32):
+	var child: Room
+	child.cost = body
+	child.normal = normal
+	var after: Room
+	after.normal = continuation
+	let x = select_room(child, after, regs, charge, true)
+	let y = nest_room(child, after, regs, charge)
+	assert x.normal == y.normal
+	if normal != 0:
+		assert x.cost == y.cost and x.frames == y.frames and x.slots == y.slots
