@@ -1010,30 +1010,26 @@ impl Vm {
     /// charge. The caller must still check the full charge after collection.
     #[cold]
     pub(crate) fn collect_for_aux(&mut self) -> Result<(), OutOfMemory> {
-        self.sync_heap_from_state();
-        let (prev_minor, prev_major) = (self.heap.minor_gcs, self.heap.major_gcs);
-        if self.heap.collect_major(&mut self.roots).is_ok() {
-            self.after_gc_caches(prev_minor, prev_major);
-            self.sync_state_from_heap();
-            if !self.heap.is_poisoned() {
-                return Ok(());
-            }
-        }
-        self.state.nursery_ptr = self.heap.nursery_ptr;
-        if self.heap.is_poisoned() {
-            self.state.nursery_end = self.heap.nursery_ptr;
-        }
-        self.state.status = DISPATCH_OOM;
-        Err(OutOfMemory)
+        self.collect_for_aux_inner(true)
     }
 
     /// Run a generational minor collection at a rooted safepoint before escalating to
     /// `collect_for_aux` (for example, to sweep dead nursery `CapTable` entries cheaply).
     #[cold]
     pub(crate) fn collect_minor_for_aux(&mut self) -> Result<(), OutOfMemory> {
+        self.collect_for_aux_inner(false)
+    }
+
+    #[cold]
+    fn collect_for_aux_inner(&mut self, major: bool) -> Result<(), OutOfMemory> {
         self.sync_heap_from_state();
         let (prev_minor, prev_major) = (self.heap.minor_gcs, self.heap.major_gcs);
-        if self.heap.collect_minor(&mut self.roots).is_ok() {
+        let collected = if major {
+            self.heap.collect_major(&mut self.roots)
+        } else {
+            self.heap.collect_minor(&mut self.roots)
+        };
+        if collected.is_ok() {
             self.after_gc_caches(prev_minor, prev_major);
             self.sync_state_from_heap();
             if !self.heap.is_poisoned() {
