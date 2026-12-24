@@ -132,6 +132,9 @@ impl Vm {
             );
             (*nf).bound_cap = handle.slot;
         }
+        if self.heap.is_nursery(ptr) {
+            self.roots.cap_table.mark_young(handle.slot, gen_tag);
+        }
         self.sync_cap_fast_state();
         Ok((Value::from_object(ptr), handle))
     }

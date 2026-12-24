@@ -512,6 +512,23 @@ impl CapTableCore {
         reclaimed
     }
 
+    /// Reclaim a single dead young slot whose owning `NativeFnCell` died in the nursery.
+    pub fn reclaim_slot(&mut self, slot: u32, gen_tag: u16) -> bool {
+        let Some(e) = self.entries.get_mut(slot as usize) else {
+            return false;
+        };
+        if !e.alive || Self::gen_tag(e.generation) != gen_tag {
+            return false;
+        }
+        let (updated, push_free) = cap_meta_on_reclaim(*e);
+        *e = updated;
+        if push_free {
+            self.free_list.push(slot);
+        }
+        self.live_count -= 1;
+        true
+    }
+
     pub fn clear(&mut self) {
         self.epoch = RevocationEpoch(cap_next_epoch(self.epoch.0));
         self.free_list.clear();
