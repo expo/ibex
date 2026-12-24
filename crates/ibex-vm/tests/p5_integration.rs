@@ -684,3 +684,57 @@ globalThis.prOut = [
          |TypeError:this is not an Intl.PluralRules object"
     );
 }
+
+#[cfg(feature = "intl")]
+#[test]
+fn intl_arguments_run_guest_code() {
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+    vm.heap.gc_stress = true;
+    let script = r#"
+const attempt = f => { try { return f(); } catch (e) { return e instanceof Error ? e.name + ":" + e.message : e; } };
+const fail = name => { throw new EvalError(name); };
+// Each read allocates, which moves the objects that are not rooted.
+const alloc = value => ({ value, pad: [1, 2, 3] }).value;
+const locales = tag => ({ length: 1, get 0() { return alloc(tag); } });
+const euro = {
+    get style() { return alloc("currency"); },
+    get currency() { return { toString: () => alloc("EUR") }; },
+    get useGrouping() { return alloc(false); },
+    get maximumFractionDigits() { return { valueOf: () => alloc(1) }; },
+};
+const utc = { get year() { return alloc("numeric"); }, get timeZone() { return alloc("UTC"); } };
+const log = [];
+const nf = new Intl.NumberFormat("en");
+globalThis.argsOut = [
+    new Intl.NumberFormat(locales("de"), euro).format(1234.56),
+    (1234.56).toLocaleString(locales("de"), euro),
+    new Intl.DateTimeFormat(locales("en"), utc).format(0),
+    new Date(0).toLocaleDateString(locales("en"), utc),
+    new Intl.PluralRules(locales("en"), { get type() { return alloc("ordinal"); } }).select(2),
+    Intl.getCanonicalLocales([{ toString: () => alloc("en-us") }, alloc("PL")]).join(),
+    attempt(() => new Intl.NumberFormat("en", {
+        get style() { log.push("style"); fail("style"); },
+        get currency() { log.push("currency"); },
+    })),
+    log.join(),
+    attempt(() => new Intl.DateTimeFormat("en", { get year() { fail("year"); }, get day() { throw 1; } })),
+    attempt(() => new Intl.NumberFormat("en", { maximumFractionDigits: { valueOf() { fail("digits"); } } })),
+    attempt(() => new Intl.NumberFormat("en", { style: Symbol() })).split(":")[0],
+    attempt(() => Intl.getCanonicalLocales({ length: 1, get 0() { fail("locale"); } })),
+    attempt(() => nf.format({ valueOf() { fail("value"); } })),
+    attempt(() => nf.format(Symbol())).split(":")[0],
+    [{ valueOf: () => 1234.5 }, "-0", null, undefined, -12345678901234567890n, 0n].map(v => nf.format(v)).join(";"),
+    new Intl.NumberFormat("de", { style: "percent" }).format(12n),
+    new Intl.NumberFormat("en", { style: "currency", currency: "USD" }).format(-1234n),
+    attempt(() => nf.format(1n << 120000n)),
+].join("|");
+"#;
+    assert_eq!(
+        eval_global_str(&mut vm, script, "argsOut"),
+        "1234,6\u{a0}€|1234,6\u{a0}€|1970|1970|two|en-US,pl\
+         |EvalError:style|style|EvalError:year|EvalError:digits|TypeError|EvalError:locale\
+         |EvalError:value|TypeError\
+         |1,234.5;-0;0;NaN;-12,345,678,901,234,567,890;0\
+         |1.200\u{a0}%|-$1,234.00|RangeError:BigInt is too large to format"
+    );
+}

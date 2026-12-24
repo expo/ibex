@@ -2,7 +2,9 @@
 //!
 //! @ref LLP 0005.005#2-deterministic-hostenv-complete-date-unicode-p-and-opt-in-icu4x-intl — phase 3 of the opt-in icu4x Intl
 
-use crate::{IntlError, resolve_fraction_digits, resolve_locale, round_to_fraction_digits};
+use crate::{
+    IntlError, decimal_from_f64, resolve_fraction_digits, resolve_locale, round_to_fraction_digits,
+};
 use icu_locale::Locale;
 use icu_plurals::{PluralCategory, PluralOperands, PluralRules, PluralRulesPreferences};
 
@@ -119,7 +121,7 @@ impl PluralSelector {
             self.resolved.minimum_fraction_digits,
             self.resolved.maximum_fraction_digits,
         );
-        let dec = round_to_fraction_digits(value.abs(), 0, digits);
+        let dec = round_to_fraction_digits(decimal_from_f64(value.abs()), 0, digits);
         category_name(self.rules.category_for(PluralOperands::from(&dec)))
     }
 }
