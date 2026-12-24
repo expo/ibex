@@ -27,8 +27,9 @@ pub fn storage_for(forms: u32) -> u32:
 
 // A guard is placed after a successful definition and before the next
 // instruction. A miss has the committed result. Do not redo the operation.
-// Only pay for this on a name that actually crosses an edge.
-fn producers(ops: Op[], plan: Plan[], nodes: Node[], links: Link[], locals: Observation[], edit slots: Binding[]) -> bool:
+// @ref LLP 0037.000.001#19-price-operations-with-all-their-operands — include straight-line consumers in demand mode.
+// In the original mode a name needs an outgoing edge to earn anything.
+fn producers(ops: Op[], plan: Plan[], nodes: Node[], links: Link[], locals: Observation[], demand: bool, edit slots: Binding[]) -> bool:
 	if nodes.len != ops.len or plan.len != ops.len: return false
 	// Reuse storage as the outgoing bit until the last form solve.
 	for edge in links:
@@ -52,7 +53,7 @@ fn producers(ops: Op[], plan: Plan[], nodes: Node[], links: Link[], locals: Obse
 		if n.defs > n.limit or n.limit > slots.len: return false
 		for j in n.defs..<n.limit:
 			let slot = slots[j]
-			if slot.reg == r and slot.name == j and slot.forms == ANY_FORM and slot.storage != 0:
+			if slot.reg == r and slot.name == j and slot.forms == ANY_FORM and (demand or slot.storage != 0):
 				slots[j].forms = obs.forms
 				slots[j].need = obs.forms
 	return true

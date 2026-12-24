@@ -14,11 +14,15 @@ use std::path::Path;
 use validate::{output_size, validate};
 
 fn run() -> Result<(), String> {
-    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let mut args: Vec<_> = std::env::args_os().skip(1).collect();
+    let demand = args.first().is_some_and(|arg| arg == "--demand");
+    if demand {
+        args.remove(0);
+    }
     let pricing = args.len() == 7 && (args[0] == "price" || args[0] == "choose");
     if !pricing && (!(2..=5).contains(&args.len()) || (args[0] != "emit" && args[0] != "verify")) {
         return Err(
-            "usage: native_regions (emit|verify) MODULE.ibc [PROFILE.pgo [CALLS [VALUES]]]\n       native_regions (price|choose) MODULE.ibc PROFILE.pgo CALLS VALUES BASE_REPLY FULL_REPLY".into(),
+            "usage: native_regions [--demand] (emit|verify) MODULE.ibc [PROFILE.pgo [CALLS [VALUES]]]\n       native_regions [--demand] (price|choose) MODULE.ibc PROFILE.pgo CALLS VALUES BASE_REPLY FULL_REPLY".into(),
         );
     }
     let ibc = std::fs::read(&args[1]).map_err(|e| e.to_string())?;
@@ -34,7 +38,12 @@ fn run() -> Result<(), String> {
     {
         return Err("feedback does not match bytecode".into());
     }
-    let mut input = Input::from_program(&program, profile.as_ref())?;
+    // @ref LLP 0037.000.001#19-price-operations-with-all-their-operands — charge every optional local check.
+    // Keep the original feedback for call prediction. Use only counted
+    // observations to speculate on the results of local operations.
+    let hints = profile.as_ref().filter(|_| !demand);
+    let mut input = Input::from_program(&program, hints)?;
+    input.demand = demand;
     let mut sites = if pricing {
         vec![0u64; input.ops.len()]
     } else {

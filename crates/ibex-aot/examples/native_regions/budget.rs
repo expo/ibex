@@ -1,6 +1,7 @@
 //! @ref LLP 0037.000.001#18-choose-producer-checks-together — price two checked proposals.
 //! The result is a subset of the observations. The user must run the ordinary
 //! solver and verifier again. No flow certificate supplies a type proof.
+mod demand;
 mod flow;
 
 use crate::schema::{ANY, BINDING, HEADER};
@@ -34,10 +35,9 @@ impl<'a> Tables<'a> {
 
     // Count before installing the result, including the old destination
     // if an exception handler needs it. Copies use their source name.
-    fn pending(
+    fn visit(
         &self,
-        sites: &[u64],
-        mut save: impl FnMut(usize, u64) -> Result<(), String>,
+        mut observe: impl FnMut(usize, &[usize; 256]) -> Result<(), String>,
     ) -> Result<(), String> {
         let mut names = [0usize; 256];
         for (i, node) in self.nodes.iter().enumerate().skip(1) {
@@ -48,6 +48,20 @@ impl<'a> Tables<'a> {
                     names[slot[0] as usize] = slot[1] as usize;
                 }
             }
+            observe(i, &names)?;
+            for slot in &self.slots[defs as usize..limit as usize] {
+                names[slot[0] as usize] = slot[1] as usize;
+            }
+        }
+        Ok(())
+    }
+
+    fn pending(
+        &self,
+        sites: &[u64],
+        mut save: impl FnMut(usize, u64) -> Result<(), String>,
+    ) -> Result<(), String> {
+        self.visit(|i, names| {
             let plan = &self.plans[i];
             if sites[i] != 0 && matches!(plan[16] & 255, 1 | 3) {
                 for (word, &mask) in plan[8..16].iter().enumerate() {
@@ -62,11 +76,8 @@ impl<'a> Tables<'a> {
                     }
                 }
             }
-            for slot in &self.slots[defs as usize..limit as usize] {
-                names[slot[0] as usize] = slot[1] as usize;
-            }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 }
 
@@ -153,12 +164,22 @@ impl Bid {
                 credit(new[0] as usize, sites[(old[2] >> 1) as usize])?;
             }
         }
+        let start = net.edges.len();
+        if input.demand {
+            demand::add(input, sites, &base, &full, &vertex, &mut net, &mut reward)?;
+        }
+        let end = net.edges.len();
         let mut hard = 1u64;
         for (v, &gain) in reward.iter().enumerate() {
             if gain > 0 {
                 hard = hard.checked_add(gain).ok_or("guard budget overflow")?;
                 net.edges.push((0, v as u32, gain));
             }
+        }
+        // Rejecting all rewards costs less than cutting a single
+        // prerequisite, including those for complete operand groups.
+        for (_, _, capacity) in &mut net.edges[start..end] {
+            *capacity = hard;
         }
         for &[src, dst, _, _] in full.links {
             let (i, j) = (src as usize, dst as usize);

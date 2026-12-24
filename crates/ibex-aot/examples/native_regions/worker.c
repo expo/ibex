@@ -37,7 +37,8 @@ int main(void) {
     uint32_t header[17];
     if (fread(header, sizeof(header), 1, stdin) != 1) return 1;
     if (header[0] == 0x01465849) return price(header);
-    if (header[0] != 0x07525849) return 1;
+    int demand = header[0] == 0x08525849;
+    if (!demand && header[0] != 0x07525849) return 1;
     size_t n = header[1], h = header[2], f = header[3];
     size_t a = header[4], v = header[5], l = header[6], p = header[7], d = header[8];
     if (!n || n > 1048576 || h > 1048576 || !f || f > n ||
@@ -67,7 +68,7 @@ int main(void) {
         fgetc(stdin) != EOF || ferror(stdin)) goto done;
     if (!propose(ops, n, edges, h, out, n, effects, f, scratch, n) ||
         !graph(ops, n, edges, h, out, n, sites, n, args, a, votes, p,
-               locals, d, entries, f, nodes, n, slots, v, links, l)) goto done;
+               locals, d, demand, entries, f, nodes, n, slots, v, links, l)) goto done;
     if (fwrite(header, sizeof(header), 1, stdout) != 1 ||
         fwrite(effects, sizeof(*effects), f, stdout) != f ||
         fwrite(out, sizeof(*out), n, stdout) != n ||
