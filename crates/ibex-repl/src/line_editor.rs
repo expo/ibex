@@ -6,6 +6,8 @@ use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 
 use crate::complete::CompletionResult;
+#[cfg(unix)]
+use crate::scan::highlight;
 
 const MAX_HISTORY_ENTRIES: usize = 2000;
 const MAX_HISTORY_FILE_BYTES: u64 = 16 * 1024 * 1024;
@@ -168,10 +170,12 @@ impl LineEditor {
         fs::write(path, out)
     }
 
-    /// Read a single line with prompt, editing, history navigation, and Tab completion.
+    /// Read a single line with prompt, editing, history navigation, and Tab completion. `context`
+    /// has the earlier lines of the same input, because they can change the colors of this line.
     pub fn read_line<F>(
         &mut self,
         prompt: &str,
+        context: &str,
         initial_indent: &str,
         mut completer: F,
     ) -> io::Result<ReadLineResult>
@@ -183,11 +187,11 @@ impl LineEditor {
         }
         #[cfg(unix)]
         {
-            self.read_line_raw(prompt, initial_indent, &mut completer)
+            self.read_line_raw(prompt, context, initial_indent, &mut completer)
         }
         #[cfg(not(unix))]
         {
-            let _ = (&prompt, &initial_indent, &mut completer);
+            let _ = (&prompt, &context, &initial_indent, &mut completer);
             read_piped_line()
         }
     }
@@ -196,6 +200,7 @@ impl LineEditor {
     fn read_line_raw<F>(
         &mut self,
         prompt: &str,
+        context: &str,
         initial_indent: &str,
         completer: &mut F,
     ) -> io::Result<ReadLineResult>
@@ -211,7 +216,7 @@ impl LineEditor {
         let mut hist_pos: Option<usize> = None;
         let mut saved_draft = String::new();
         let mut in_paste = false;
-        let mut view = LineView::default();
+        let mut view = LineView { cursor_row: 0, context: self.color.then_some(context) };
 
         let mut byte = [0u8; 1];
         loop {
@@ -287,7 +292,7 @@ impl LineEditor {
                             view.draw(&mut stdout, terminal_width(), prompt, &buf, buf.len())?;
                             write!(stdout, "\r\n")?;
                             print_completion_columns(&mut stdout, &res.candidates, self.color)?;
-                            view = LineView::default();
+                            view.cursor_row = 0;
                         }
                     }
                 }
@@ -329,7 +334,7 @@ impl LineEditor {
                 // Ctrl-L (clear screen)
                 0x0c => {
                     write!(stdout, "\x1b[2J\x1b[H")?;
-                    view = LineView::default();
+                    view.cursor_row = 0;
                 }
                 // Ctrl-R (reverse incremental history search)
                 0x12 => {
@@ -583,13 +588,15 @@ fn history_next(
 /// The prompt and the edited text, which can fill several rows of the terminal.
 #[cfg(unix)]
 #[derive(Default)]
-struct LineView {
+struct LineView<'a> {
     /// The row of the cursor, counted from the row of the prompt.
     cursor_row: usize,
+    /// The input before the edited text, or `None` if the text gets no colors.
+    context: Option<&'a str>,
 }
 
 #[cfg(unix)]
-impl LineView {
+impl LineView<'_> {
     /// Replace the rows of the last call. `cursor` is a byte offset in `text`.
     fn draw(
         &mut self,
@@ -608,7 +615,14 @@ impl LineView {
             _ => format!("\x1b[{rows}A"),
         };
 
-        write!(out, "{}\r\x1b[J{prompt}{}", up(self.cursor_row), display(text))?;
+        let colored = match self.context {
+            // A dot command is not JavaScript.
+            Some(context) if !(context.is_empty() && text.starts_with('.')) => {
+                highlight(&format!("{context}{text}"), context.len())
+            }
+            _ => text.to_string(),
+        };
+        write!(out, "{}\r\x1b[J{prompt}{}", up(self.cursor_row), display(&colored))?;
         // A terminal starts the next row only when it gets the next character.
         if len > 0 && len.is_multiple_of(width) {
             write!(out, "\r\n")?;
@@ -840,5 +854,19 @@ mod tests {
         assert_eq!(draw("abcdefghi", 1), "\x1b[1A\r\x1b[J> abcdefghi\x1b[1A\r\x1b[3C");
         assert_eq!(draw("é\nb", 3), "\r\x1b[J> é ↵ b\r\x1b[6C");
         assert_eq!(draw("", 0), "\r\x1b[J> \r\x1b[2C");
+    }
+
+    #[test]
+    fn draw_colors_code_but_not_dot_commands() {
+        let draw = |context: &str, text: &str| {
+            let mut out = Vec::new();
+            let mut view = LineView { cursor_row: 0, context: Some(context) };
+            view.draw(&mut out, 20, "> ", text, text.len()).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+        // The colors do not move the cursor.
+        assert_eq!(draw("", "x = 12"), "\r\x1b[J> x = \x1b[33m12\x1b[0m\r\x1b[8C");
+        assert_eq!(draw("`a\n", "b`"), "\r\x1b[J> \x1b[32mb`\x1b[0m\r\x1b[4C");
+        assert_eq!(draw("", ".load 1.js"), "\r\x1b[J> .load 1.js\r\x1b[12C");
     }
 }

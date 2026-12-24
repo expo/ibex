@@ -558,7 +558,8 @@ fn main() {
             compute_continuation_indent(&buffer)
         };
 
-        let read_res = match editor.read_line(&prompt, &indent, |line, cursor| {
+        let context = if buffer.is_empty() { String::new() } else { format!("{buffer}\n") };
+        let read_res = match editor.read_line(&prompt, &context, &indent, |line, cursor| {
             complete(&repl, line, cursor)
         }) {
             Ok(r) => r,
