@@ -702,25 +702,7 @@ static inline uint32_t w23_fmt_clean_dec2(double d, uint8_t buf[24]) {
     return pos;
 }
 
-int ibex_try_string_ctor_f64_fast(VmState *vm, uint8_t *cage, uint64_t a0, uint64_t *out_res) {
-    if (__builtin_expect(vm->gc_stress != 0u || a0 >= FIRST_TAG_BITS, 0)) return 0;
-    uint8_t buf[32];
-    uint32_t len = w23_fmt_clean_dec2(u64_to_f64(a0), buf);
-#ifdef IBEX_JIT
-    /* @ref LLP 0032.002#2.1 — keep fixed-point doubles on the non-collecting call path. */
-    if (len == 0u && vm->jit_stubs != NULL) {
-        extern uint32_t ibex_jit_format_decimal(double n, uint8_t buf[24], VmState *vm);
-        memset(buf, 0, sizeof(buf));
-        len = ibex_jit_format_decimal(u64_to_f64(a0), buf, vm);
-    }
-#else
-    if (len == 0u) {
-        extern uint32_t ibex_format_f64(double n, uint8_t buf[32], VmState *vm);
-        memset(buf, 0, sizeof(buf));
-        len = ibex_format_f64(u64_to_f64(a0), buf, vm);
-    }
-#endif
-    if (len == 0u) return 0;
+static inline int w23_bump_ascii(VmState *vm, uint8_t *cage, const uint8_t *buf, uint32_t len, uint64_t *out_res) {
     uint32_t sz = (16u + len + 7u) & ~7u;
     if (vm->nursery_end < vm->nursery_ptr || vm->nursery_end - vm->nursery_ptr < sz) return 0;
     uint32_t off = vm->nursery_ptr; vm->nursery_ptr = off + sz;
@@ -733,6 +715,34 @@ int ibex_try_string_ctor_f64_fast(VmState *vm, uint8_t *cage, uint64_t a0, uint6
     memcpy(dst + 16, buf, len);
     *out_res = PTAG_STRING | (uint64_t)off;
     return 1;
+}
+
+#ifdef IBEX_JIT
+/* @ref LLP 0032.002#2.1 — keep fixed-point doubles on the non-collecting call path.
+ * A hit drops the weak caches as the VM allocator does. */
+int ibex_try_jit_decimal_fast(VmState *vm, uint8_t *cage, uint64_t a0, uint64_t *out_res) {
+    extern uint32_t ibex_jit_format_decimal(double n, uint8_t buf[24], VmState *vm);
+    if (vm->jit_stubs == NULL || vm->gc_stress != 0u || a0 >= FIRST_TAG_BITS) return 0;
+    uint8_t buf[24] = { 0 };
+    uint32_t len = ibex_jit_format_decimal(u64_to_f64(a0), buf, vm);
+    return len != 0u && w23_bump_ascii(vm, cage, buf, len, out_res);
+}
+#endif
+
+int ibex_try_string_ctor_f64_fast(VmState *vm, uint8_t *cage, uint64_t a0, uint64_t *out_res) {
+    if (__builtin_expect(vm->gc_stress != 0u || a0 >= FIRST_TAG_BITS, 0)) return 0;
+    uint8_t buf[32];
+    uint32_t len = w23_fmt_clean_dec2(u64_to_f64(a0), buf);
+#ifndef IBEX_JIT
+    if (len == 0u) {
+        extern uint32_t ibex_format_f64(double n, uint8_t buf[32], VmState *vm);
+        memset(buf, 0, sizeof(buf));
+        len = ibex_format_f64(u64_to_f64(a0), buf, vm);
+    }
+#else
+    if (len == 0u) return ibex_try_jit_decimal_fast(vm, cage, a0, out_res);
+#endif
+    return len != 0u && w23_bump_ascii(vm, cage, buf, len, out_res);
 }
 
 int ibex_try_add_str_prim_fast(VmState *vm, uint8_t *cage, uint64_t a, uint64_t b, uint64_t *out_res) {

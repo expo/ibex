@@ -1222,7 +1222,6 @@ fn jit_preserves_first_constructor_overflow_slots() {
     }
 }
 
-#[cfg(not(feature = "jit"))]
 #[test]
 fn frozen_lengths_share_an_immutable_descriptor_but_keep_their_values() {
     // @ref LLP 0007.017#2.1 — a new length descriptor needs no dictionary.
