@@ -1,0 +1,62 @@
+// @ref LLP 0037.000.001#31-skip-a-prefix-of-collector-slots — stop at the first possible nursery reference.
+// @ref LLP 0028.001#2.4 — inspect only the initialized reference span of one live cell.
+// Compare three lowerings of the same scalar loop. The caller still
+// checks the tag and visits any admitted slots in their original order.
+pub fn older_mask(words: u32[], start: u32, size: u32) -> u32:
+	for i in 0..<words.len:
+		if (words[i] -% start) < size: return i
+	return words.len
+
+fast older_mask 4 arm64:
+	enter:
+		dup base.4s, start.w
+		dup len.4s, size.w
+	ldr block.q, [words], #16
+	sub diff.4s, block.4s, base.4s
+	cmhi inside.4s, len.4s, diff.4s
+	umaxp pair.16b, inside.16b, inside.16b
+	fmov test.x, pair.d
+	cbnz test.x, out
+	add i, i, #4
+
+pub fn older_prefix(words: u32[], start: u32, size: u32) -> u32:
+	for i in 0..<words.len:
+		if (words[i] -% start) < size: return i
+	return words.len
+
+fast older_prefix 4 arm64:
+	enter:
+		dup base.4s, start.w
+	ldr block.q, [words], #16
+	sub diff.4s, block.4s, base.4s
+	uminv pick.s, diff.4s
+	fmov test.w, pick.s
+	cmp test.w, size.w
+	b.lo out
+	add i, i, #4
+
+pub fn older_eight(words: u32[], start: u32, size: u32) -> u32:
+	for i in 0..<words.len:
+		if (words[i] -% start) < size: return i
+	return words.len
+
+fast older_eight 8 arm64:
+	enter:
+		dup base.4s, start.w
+	ldp block.q, blockb.q, [words], #32
+	sub diff.4s, block.4s, base.4s
+	sub other.4s, blockb.4s, base.4s
+	umin pair.4s, diff.4s, other.4s
+	uminv pick.s, pair.4s
+	fmov test.w, pick.s
+	cmp test.w, size.w
+	b.lo out
+	add i, i, #8
+
+// Both bounds are 8-byte aligned. Do not dereference an admitted
+// word until its low bits have also established a pointer type.
+law tags_cannot_cross_bounds(raw: u32, start: u32, size: u32):
+	let lo = start & 0xfffffff8
+	let n = size & 0xfffffff8
+	let address = raw & 0xfffffff8
+	assert ((raw -% lo) < n) == ((address -% lo) < n)
