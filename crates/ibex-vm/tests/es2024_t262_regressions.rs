@@ -1172,6 +1172,7 @@ fn assignment_respects_inherited_array_elements() {
             proto => Object.create(proto), proto => Object.create(Object.create(proto)),
             proto => Object.setPrototypeOf([], proto), proto => Object.setPrototypeOf([, , , 4], proto),
             proto => Object.setPrototypeOf(() => 1, proto), proto => Object.setPrototypeOf(new Map, proto),
+            proto => Object.setPrototypeOf(/a/, proto),
         ];
         for (const make of receivers) {
             let got = "";
@@ -1196,9 +1197,12 @@ fn assignment_respects_inherited_array_elements() {
             try { f(); out.push("done"); } catch (e) { out.push(e.name); }
         }
         out.push(Reflect.set(list, 2, 5), list.length, list[0]);
+        const re = Object.setPrototypeOf(/a/, new Proxy({}, { set: (_, key, v) => out.push(key + v) }));
+        re.x = 5;
+        out.push(Object.hasOwn(re, "x"));
         return out.join(" ");
         "#,
     );
-    let kinds = ["T0T01156"; 6].join(" ");
-    assert_eq!(result, format!("{kinds} 0,length 0,length TypeError done TypeError false 2 7"));
+    let kinds = ["T0T01156"; 7].join(" ");
+    assert_eq!(result, format!("{kinds} 0,length 0,length TypeError done TypeError false 2 7 x5 false"));
 }
