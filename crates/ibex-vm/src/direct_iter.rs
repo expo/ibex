@@ -489,6 +489,7 @@ fn append_pairs(vm: &mut Vm, dst: usize, src: usize) -> Result<(), OutOfMemory> 
         {
             let span = find(vm, vm.root_at(src)).ok_or(OutOfMemory)?;
             let array_proto = vm.roots.intrinsics.array_proto;
+            let root_shape_id = vm.shapes.root_shape_id();
             let arr_live = vm.root_at(dst).as_ptr().unwrap();
             let mut off = vm.state.nursery_ptr;
             let outer_st = unsafe {
@@ -523,7 +524,7 @@ fn append_pairs(vm: &mut Vm, dst: usize, src: usize) -> Result<(), OutOfMemory> 
                     (*pac).proto = array_proto;
                     (*pac).storage = pst_ptr;
                     (*pac).props = HeapPtr32::NULL;
-                    (*pac).shape_id = 0;
+                    (*pac).shape_id = root_shape_id;
                     off += pair_arr_sz as u32;
 
                     *odst = SmallValue::from_object(pair_ptr);

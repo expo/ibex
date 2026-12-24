@@ -39,7 +39,7 @@
     cache.searches.paths[0].site = NULL;
     cache.searches.paths[1].site = NULL;
     cache.searches.next = 0u;
-    cache.skipped_mask = 0u;
+    memset(cache.skipped_loops, 0, sizeof cache.skipped_loops);
 #endif
     uint32_t sh_u32 = 0u;
     uint8_t sh_u8 = 0u;

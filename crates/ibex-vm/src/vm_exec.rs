@@ -69,58 +69,11 @@ impl Vm {
         if !callee.is_object() {
             return Err(self.make_type_error("value is not a function"));
         }
-        #[cfg(feature = "pgo-calls")]
-        let has_observer = self.call_observer.is_some();
-        #[cfg(not(feature = "pgo-calls"))]
-        let has_observer = false;
-        if !allow_class_ctor && self.profiler.is_none() && !has_observer {
-            let ptr = callee.as_ptr().unwrap();
-            let hdr = unsafe {
-                if !self.heap.gc_stress {
-                    *(self.state.cage_base.add(ptr.raw() as usize) as *const CellHeader)
-                } else {
-                    *(self.heap.ptr_to_raw(ptr) as *const CellHeader)
-                }
-            };
-            if hdr.kind() == Some(CellKind::Closure)
-                && self.roots.active_frames == 0
-                && self.nested_rust_depth == 0
-                && !self.heap.gc_stress
-                && !self.heap.remembered_overflow
-                && !self.memory_exhausted()
-                && self.state.fuel_remaining_u64 == u64::MAX
-                && self.deadline.is_none()
-                && self.preempt_check.is_none()
-                && self.interrupt_handle.is_none()
-                && !self.interrupted_abort
-                && !self.timed_out
-                && !self.overdraw_exceeded
-                && self.state.nursery_ptr == self.heap.nursery_ptr
-                && self.state.proto_epoch == self.shapes.proto_epoch
-                && self.tables_published()
-            {
-                if let Some(res) = self.try_call_verified_closure_fast(ptr, callee, this_val, args) {
-                    return res;
-                }
-            } else if hdr.kind() == Some(CellKind::NativeFn)
-                && let Some(ms) = crate::date::try_fast_date_call(self, hdr.extra, this_val, args)
-            {
-                return Ok(ms);
-            }
+        if !allow_class_ctor
+            && let Some(res) = self.try_call_value_fast(callee, this_val, args)
+        {
+            return res;
         }
-        self.call_value_slow(callee, this_val, args, invocation)
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn call_value_slow(
-        &mut self,
-        callee: Value,
-        this_val: Value,
-        args: &[Value],
-        invocation: Invocation,
-    ) -> Result<Value, Value> {
-        let allow_class_ctor = matches!(invocation, Invocation::Construct);
         let saved = self.push_root(callee);
         self.push_root(this_val);
         let arg_base = self.roots.handles.len();
@@ -245,6 +198,59 @@ impl Vm {
         res
     }
 
+    /// Fast path for top-level verified JS closures, `Date.prototype.getTime()`, and
+    /// `Date.parse(asciiInlineStr)` called from `Vm::call_value`. Kept `#[inline(never)]` so its
+    /// stack temporaries are popped before the slow path runs in nested host calls, avoiding
+    /// debug recursion stack bloat under GC stress.
+    #[inline(never)]
+    fn try_call_value_fast(
+        &mut self,
+        callee: Value,
+        this_val: Value,
+        args: &[Value],
+    ) -> Option<Result<Value, Value>> {
+        #[cfg(feature = "pgo-calls")]
+        let has_observer = self.call_observer.is_some();
+        #[cfg(not(feature = "pgo-calls"))]
+        let has_observer = false;
+        if self.profiler.is_some() || has_observer {
+            return None;
+        }
+        let ptr = callee.as_ptr()?;
+        let hdr = unsafe { *(self.heap.ptr_to_raw(ptr) as *const CellHeader) };
+        if hdr.kind() == Some(CellKind::Closure)
+            && self.roots.active_frames == 0
+            && self.nested_rust_depth == 0
+            && !self.heap.gc_stress
+            && !self.heap.remembered_overflow
+            && !self.memory_exhausted()
+            && self.state.fuel_remaining_u64 == u64::MAX
+            && self.deadline.is_none()
+            && self.preempt_check.is_none()
+            && self.interrupt_handle.is_none()
+            && !self.interrupted_abort
+            && !self.timed_out
+            && !self.overdraw_exceeded
+            && self.state.nursery_ptr == self.heap.nursery_ptr
+            && self.state.proto_epoch == self.shapes.proto_epoch
+            && self.tables_published()
+            && self.roots.atoms.pending_bytes()
+                | self.shapes.pending_bytes()
+                | self.symbols.pending_bytes()
+                == 0
+            && self.state.nursery_end.saturating_sub(self.state.nursery_ptr) as usize
+                <= self.heap.max_heap_bytes.saturating_sub(self.heap.charged_bytes())
+        {
+            return self.try_call_verified_closure_fast(ptr, callee, this_val, args);
+        }
+        if hdr.kind() == Some(CellKind::NativeFn)
+            && let Some(ms) = crate::date::try_fast_date_call(self, hdr.extra, this_val, args)
+        {
+            return Some(Ok(ms));
+        }
+        None
+    }
+
     /// Fast top-level entry for an already-verified JS closure with unlimited fuel and no active
     /// hooks. Writes `callee`, `this_val`, and `args` directly into the GC-rooted `CallFrame` and
     /// `reg_stack`, skipping `push_root`, `stack_args`, `ensure_verified_in`, and full `VmState`
@@ -293,6 +299,8 @@ impl Vm {
         {
             return None;
         }
+        #[cfg(debug_assertions)]
+        self.assert_state_synced();
         let root_depth_before = self.roots.handles.len();
         let prev_mod = self.active_module;
         self.roots.reg_stack[..args.len()].copy_from_slice(args);
@@ -615,6 +623,7 @@ impl Vm {
             {
                 *hc = hc.saturating_sub(1);
                 if *hc == 0 {
+                    self.state.vm_ptr = (self as *mut Vm).cast();
                     unsafe { crate::jit_rt::ibex_slow_jit_compile(self.state.as_ptr(), fn_id) }
                 } else {
                     None
@@ -987,6 +996,33 @@ mod fast_path_tests {
             assert_eq!(f_sum.as_f64(), Some(15.0));
             vm.set_fuel_budget(u64::MAX);
 
+            // 6b. Host aux charges between calls tighten remaining heap headroom and must force
+            // the slow path to recompute nursery_end instead of letting C allocate past max_heap_bytes.
+            if !gc_stress {
+                let headroom = vm.heap.max_heap_bytes.saturating_sub(vm.heap.charged_bytes());
+                let charge = headroom.saturating_sub(64 * 1024);
+                if charge > 0 {
+                    vm.heap.charge_aux(charge).unwrap();
+                    let cur_avail = vm.state.nursery_end.saturating_sub(vm.state.nursery_ptr) as usize;
+                    assert!(cur_avail > vm.heap.max_heap_bytes.saturating_sub(vm.heap.charged_bytes()));
+                    let res = vm
+                        .call_value(
+                            vm.root_at(r_base),
+                            Value::UNDEFINED,
+                            &[Value::from_f64(2.0), Value::from_f64(3.0)],
+                        )
+                        .unwrap();
+                    assert_eq!(res.as_f64(), Some(5.0));
+                    let post_avail = vm.state.nursery_end.saturating_sub(vm.state.nursery_ptr) as usize;
+                    assert!(
+                        post_avail <= vm.heap.max_heap_bytes.saturating_sub(vm.heap.charged_bytes()),
+                        "call_value must clamp nursery_end after host aux charge"
+                    );
+                    vm.heap.release_aux(charge);
+                    vm.sync_state_from_heap();
+                }
+            }
+
             vm.set_deadline(Some(Instant::now() - Duration::from_secs(1)));
             assert!(
                 vm.call_value(vm.root_at(r_base), Value::UNDEFINED, &[Value::from_f64(1.0)])
@@ -1051,13 +1087,12 @@ mod fast_path_tests {
             vm.heap.gc_stress = gc_stress;
             vm.state.gc_stress = u32::from(gc_stress);
 
-            // Build a Map with strings, boxed doubles, objects, and deleted tombstones,
-            // plus an outer array promoted to old space before spreading Map entries into it.
+            // Build a Map with strings, boxed doubles, objects, and deleted tombstones.
             let ibc = compile_source(
                 r#"
                 const m = new Map();
                 for (let i = 0; i < 40; i++) {
-                    m.set("k" + i, { v: i + 0.5 });
+                    m.set("k" + i, i % 4 === 1 ? (i + 0.5) : { v: i + 0.5 });
                 }
                 for (let i = 0; i < 40; i += 2) {
                     m.delete("k" + i);
@@ -1067,14 +1102,15 @@ mod fast_path_tests {
                 const nonCtorFrom = Array.from.call(null, m);
                 const nonCtorDoubles = Array.from.call(undefined, [1.5, 2.5, 3.5]);
                 globalThis.__m = m;
-                globalThis.__oldOuter = ["head"];
                 [
                     fromEntries.length,
                     spreadEntries.length,
                     nonCtorFrom.length,
                     nonCtorFrom instanceof Array,
                     fromEntries[0][0],
-                    fromEntries[0][1].v,
+                    fromEntries[0][1],
+                    fromEntries[1][0],
+                    fromEntries[1][1].v,
                     spreadEntries[19][0],
                     spreadEntries[19][1].v,
                     nonCtorDoubles.join(","),
@@ -1086,48 +1122,83 @@ mod fast_path_tests {
             let out = vm.run_module(ibc).unwrap();
             assert_eq!(
                 vm.format_value(out),
-                "20|20|20|true|k1|1.5|k39|39.5|1.5,2.5,3.5",
+                "20|20|20|true|k1|1.5|k3|3.5|k39|39.5|1.5,2.5,3.5",
                 "gc_stress={gc_stress}"
             );
 
-            // Promote __oldOuter (and its storage) to old space, then push Map pairs into it via
-            // direct_iter::append so the old-space outer storage write barrier is exercised!
+            // Allocate an array with spare storage capacity (64 slots), promote it to old space,
+            // and invoke crate::direct_iter::append directly so reserve() keeps the storage in old
+            // space and exercises the `!vm.heap.is_nursery(outer_st)` write-barrier branch.
+            let m_atom = vm.roots.atoms.intern("__m");
+            let g_obj = Value::from_object(vm.roots.intrinsics.global_obj);
+            let m_val = crate::object::get_prop_by_atom(&mut vm, g_obj, m_atom);
+            let r_map = vm.push_root(m_val);
+            let dst_arr =
+                crate::array::alloc_array(&mut vm, 64, ibex_heap::ElementsKind::PackedValues)
+                    .unwrap();
+            let r_dst = vm.push_root(Value::from_object(dst_arr));
+            let head_str = vm.alloc_str("head").unwrap();
+            let dst_p = vm.root_at(r_dst).as_ptr().unwrap();
+            crate::array::array_push(&mut vm, dst_p, Value::from_string(head_str)).unwrap();
+
             vm.sync_heap_from_state();
             vm.heap.collect_minor(&mut vm.roots).unwrap();
             vm.sync_state_from_heap();
 
-            let ibc2 = compile_source(
-                r#"
-                const combined = [...__m];
-                // Also grow pre-existing old-space array via Array.prototype.push(...__m) / spread
-                const dst = __oldOuter;
-                dst.push(...__m);
-                [combined.length, dst.length, dst[0], dst[1][0], dst[1][1].v, dst[20][0], dst[20][1].v].join("|");
-                "#,
-                &CompileOptions::default(),
-            )
-            .unwrap();
-            let out2 = vm.run_module(ibc2).unwrap();
-            assert_eq!(
-                vm.format_value(out2),
-                "20|21|head|k1|1.5|k39|39.5",
-                "old-space append_pairs gc_stress={gc_stress}"
-            );
+            let dst_ptr = vm.root_at(r_dst).as_ptr().unwrap();
+            let outer_st_before = unsafe {
+                (*(vm.heap.ptr_to_raw(dst_ptr) as *const ibex_heap::ArrayCell)).storage
+            };
+            assert!(!vm.heap.is_nursery(outer_st_before), "outer storage must be in old space");
 
-            // Force minor + major GC after old-space pair insertion to verify every remembered
-            // nursery pair pointer survived intact.
+            crate::direct_iter::append(&mut vm, r_dst, r_map)
+                .expect("Map must use direct_iter::append")
+                .unwrap();
+
+            let dst_ptr_after = vm.root_at(r_dst).as_ptr().unwrap();
+            let outer_st_after = unsafe {
+                (*(vm.heap.ptr_to_raw(dst_ptr_after) as *const ibex_heap::ArrayCell)).storage
+            };
+            assert_eq!(
+                outer_st_after, outer_st_before,
+                "spare capacity must keep outer storage in old space across append_pairs"
+            );
+            assert!(!vm.heap.is_nursery(outer_st_after));
+            assert_eq!(crate::array::array_len(&vm, dst_ptr_after), 21);
+
+            // Verify bumped pairs carry the canonical root_shape_id() before GC.
+            let first_pair = crate::array::array_get(&vm, dst_ptr_after, 1).as_ptr().unwrap();
+            let first_shape = unsafe {
+                (*(vm.heap.ptr_to_raw(first_pair) as *const ibex_heap::ArrayCell)).shape_id
+            };
+            assert_eq!(first_shape, vm.shapes.root_shape_id());
+
+            // Force minor + major GC after old-space pair insertion so remembered nursery pairs
+            // and shared boxed doubles must survive intact.
             vm.sync_heap_from_state();
             vm.heap.collect_minor(&mut vm.roots).unwrap();
             vm.heap.collect_major(&mut vm.roots).unwrap();
             vm.sync_state_from_heap();
 
-            let ibc3 = compile_source(
-                "__oldOuter.slice(1).map(([k, o]) => k + ':' + o.v).slice(0, 3).join(',');",
-                &CompileOptions::default(),
-            )
-            .unwrap();
-            let out3 = vm.run_module(ibc3).unwrap();
-            assert_eq!(vm.format_value(out3), "k1:1.5,k3:3.5,k5:5.5");
+            let dst_live = vm.root_at(r_dst).as_ptr().unwrap();
+            assert_eq!(crate::array::array_len(&vm, dst_live), 21);
+            assert_eq!(vm.format_value(crate::array::array_get(&vm, dst_live, 0)), "head");
+            let p0 = crate::array::array_get(&vm, dst_live, 1).as_ptr().unwrap();
+            assert_eq!(vm.format_value(crate::array::array_get(&vm, p0, 0)), "k1");
+            assert_eq!(crate::array::array_get(&vm, p0, 1).as_f64(), Some(1.5));
+            let p1 = crate::array::array_get(&vm, dst_live, 2).as_ptr().unwrap();
+            assert_eq!(vm.format_value(crate::array::array_get(&vm, p1, 0)), "k3");
+            let v_atom = vm.roots.atoms.intern("v");
+            let p1_obj = crate::array::array_get(&vm, p1, 1);
+            assert_eq!(crate::object::get_prop_by_atom(&mut vm, p1_obj, v_atom).as_f64(), Some(3.5));
+            let p19 = crate::array::array_get(&vm, dst_live, 20).as_ptr().unwrap();
+            assert_eq!(vm.format_value(crate::array::array_get(&vm, p19, 0)), "k39");
+            let p19_obj = crate::array::array_get(&vm, p19, 1);
+            assert_eq!(
+                crate::object::get_prop_by_atom(&mut vm, p19_obj, v_atom).as_f64(),
+                Some(39.5)
+            );
+            vm.pop_roots(r_map);
         }
     }
 
@@ -1152,11 +1223,31 @@ mod fast_path_tests {
                 };
                 const ok1 = Reflect.defineProperty(target, keyObj, desc);
 
+                let taDescReads = 0;
+                const ta = new Uint8Array(4);
+                const taDesc = {
+                    get value() { taDescReads++; return 42; },
+                    writable: true,
+                    enumerable: true,
+                    configurable: true,
+                };
+                const okTa = Reflect.defineProperty(ta, "0", taDesc);
+
+                let pNoTrapReads = 0;
+                const pNoTrap = new Proxy({}, {});
+                const okNoTrap = Reflect.defineProperty(pNoTrap, "a", {
+                    get value() { pNoTrapReads++; return 9; },
+                    writable: true,
+                    enumerable: true,
+                    configurable: true,
+                });
+
                 const frozen = Object.freeze({ x: 1 });
                 const ok2 = Reflect.defineProperty(frozen, "y", { value: 2 });
 
                 let trapKey = null;
                 let trapCalls = 0;
+                let pTrapReads = 0;
                 const p = new Proxy({}, {
                     defineProperty(t, k, d) {
                         trapCalls++;
@@ -1164,7 +1255,10 @@ mod fast_path_tests {
                         return Reflect.defineProperty(t, k, d);
                     }
                 });
-                const ok3 = Reflect.defineProperty(p, "px", { value: 7, configurable: true });
+                const ok3 = Reflect.defineProperty(p, "px", {
+                    get value() { pTrapReads++; return 7; },
+                    configurable: true,
+                });
 
                 function RegularFn() {}
                 const cd = Object.getOwnPropertyDescriptor(RegularFn.prototype, "constructor");
@@ -1173,8 +1267,10 @@ mod fast_path_tests {
 
                 [
                     ok1, target.propA, descReads, keyToStrings,
+                    okTa, ta[0], taDescReads,
+                    okNoTrap, pNoTrap.a, pNoTrapReads,
                     ok2,
-                    ok3, trapCalls, trapKey, p.px,
+                    ok3, trapCalls, trapKey, p.px, pTrapReads,
                     cd.value === RegularFn, cd.writable, cd.enumerable, cd.configurable,
                     genHasCtor,
                 ].join("|");
@@ -1185,9 +1281,27 @@ mod fast_path_tests {
             let out = vm.run_module(ibc).unwrap();
             assert_eq!(
                 vm.format_value(out),
-                "true|123|1|1|false|true|1|px|7|true|true|false|true|false",
+                "true|123|1|1|true|42|1|true|9|1|false|true|1|px|7|1|true|true|false|true|false",
                 "gc_stress={gc_stress}"
             );
         }
+    }
+
+    #[cfg(feature = "jit")]
+    #[test]
+    fn jit_threshold_one_first_run_sets_vm_ptr_before_compile() {
+        let mut vm = Vm::new(VmConfig::default()).unwrap();
+        assert!(vm.state.vm_ptr.is_null());
+        let seen = Rc::new(RefCell::new(0usize));
+        let seen_c = seen.clone();
+        vm.jit_compile_hook = Some(Box::new(move |_vm, _mod_id, _fn_id| {
+            *seen_c.borrow_mut() += 1;
+            None
+        }));
+        vm.jit_hotness_threshold = 1;
+        let ibc = compile_source("40 + 2;", &CompileOptions::default()).unwrap();
+        let out = vm.run_module(ibc).unwrap();
+        assert_eq!(out.as_f64(), Some(42.0));
+        assert_eq!(*seen.borrow(), 1);
     }
 }

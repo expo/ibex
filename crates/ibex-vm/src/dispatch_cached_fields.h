@@ -1247,7 +1247,6 @@ typedef struct {
 #ifdef IBEX_FAST_NUMERIC_STEPS
     uintptr_t skipped_loops[8];
     uint8_t retry_count[8];
-    uint8_t skipped_mask;
 #endif
 } DispatchCache;
 #endif

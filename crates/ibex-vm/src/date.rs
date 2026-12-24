@@ -151,9 +151,8 @@ fn local_to_utc(env: &HostEnv, wall: f64) -> f64 {
     wall - (i64::from(env.tz_offset_minutes) * MS_PER_MINUTE) as f64
 }
 
-/// `date.getTime()` called from Rust. Kept out of line because nested host calls repeat their
-/// caller's frame, and debug builds give each of these temporaries its own stack slot.
-/// Fast path for `Date.prototype.getTime()` and `Date.parse(asciiInlineStr)` from `Vm::call_value`.
+/// Fast path for `Date.prototype.getTime()` and `Date.parse(asciiInlineStr)` called from
+/// `Vm::try_call_value_fast` (which stays `#[inline(never)]` to keep `call_value_inner` small).
 #[inline]
 pub(crate) fn try_fast_date_call(
     vm: &mut Vm,

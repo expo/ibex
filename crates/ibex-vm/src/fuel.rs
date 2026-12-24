@@ -150,7 +150,7 @@ impl Vm {
 
     /// Check that a full exchange would have told C nothing new.
     #[cfg(debug_assertions)]
-    fn assert_state_synced(&mut self) {
+    pub(crate) fn assert_state_synced(&mut self) {
         use crate::abi::VmState;
         // Setting up a realm ends with an exchange, before any code can run.
         if self.modules.is_empty() {
