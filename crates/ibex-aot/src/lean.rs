@@ -548,7 +548,7 @@ impl Lean<'_> {
     }
 
     /// Names in `regs` before instruction `i`, plus the live context, as spill and reload code.
-    /// @ref LLP 0024#245-stack-traces — the position goes on top of them.
+    /// @ref LLP 0024#245-stack-traces — the position follows the closure, before temporary spills.
     fn around_names(&self, i: usize, names: BTreeSet<usize>, ctx: [bool; 2]) -> Around {
         let mut locals: Vec<String> = names.into_iter().filter(|&w| self.slot[w].is_none() && self.again[w].is_none()).map(|w| self.name(w)).collect();
         for which in [CL, TV] {
@@ -556,10 +556,10 @@ impl Lean<'_> {
         }
         let mut a = Around { spill: String::new(), top: format!("S + {}", self.nslots + locals.len() + 1), reload: String::new() };
         for (k, l) in locals.iter().enumerate() {
-            let _ = write!(a.spill, "S[{}].v = {l}; ", self.nslots + k);
-            let _ = write!(a.reload, "{l} = S[{}].v; ", self.nslots + k);
+            let _ = write!(a.spill, "S[{}].v = {l}; ", self.nslots + 1 + k);
+            let _ = write!(a.reload, "{l} = S[{}].v; ", self.nslots + 1 + k);
         }
-        let _ = write!(a.spill, "S[{}].v = LN_MARK({}u, 0u); ", self.nslots + locals.len(), self.code + self.fa.insts[i].pc);
+        let _ = write!(a.spill, "S[{}].v = LN_MARK({}u, 0u); ", self.nslots, self.code + self.fa.insts[i].pc);
         a
     }
     fn across(&self, i: usize) -> Around { self.around_names(i, across(self.fa, &self.webs, i), self.ctx_after(i)) }
@@ -1044,7 +1044,7 @@ fn function(prep: &PreparedModule<'_>, prefix: &str, fa: &FuncAnalysis, lean: &B
     let mut slot = vec![None; webs.regs.len()];
     // The slot of the rest array is not a register.
     let mut by_reg: BTreeMap<usize, usize> = (0..extra).map(|k| (if k + 5 == params && rest(fa).is_some() { 256 } else { k + 4 }, k)).collect();
-    let mut ctx_live = [false; 2];
+    let mut receiver_live = false;
     let mut calls = false;
     for i in (0..fa.insts.len()).filter(|&i| is_call(fa.insts[i].op)) {
         calls = true;
@@ -1053,15 +1053,16 @@ fn function(prep: &PreparedModule<'_>, prefix: &str, fa: &FuncAnalysis, lean: &B
             let next = by_reg.len();
             slot[web] = Some(*by_reg.entry(usize::from(webs.regs[web])).or_insert(next));
         }
-        let after = ctx_after(fa, &ctx, i);
-        ctx_live = [ctx_live[0] | after[0], ctx_live[1] | after[1]];
+        receiver_live |= ctx_after(fa, &ctx, i)[TV];
     }
     let mut nslots = by_reg.len();
     let mut ctx_slot = [None; 2];
-    for which in [CL, TV] {
-        if ctx_live[which] { ctx_slot[which] = Some(nslots); nslots += 1; }
-    }
+    if receiver_live { ctx_slot[TV] = Some(nslots); nslots += 1; }
     let rest_slot = rest(fa).map_or(0, |_| (params - 1).checked_sub(4).unwrap_or_else(|| { nslots += 1; nslots - 1 }));
+    // @ref LLP 0024#245-stack-traces — even a dead closure can be a stack cutoff.
+    // Keep it adjacent to the position regardless of the spill count at the next call.
+    ctx_slot[CL] = Some(nslots);
+    nslots += 1;
     let runs = runs(fa, &webs);
     let (groups, group) = groups(fa, &webs, &runs);
     let (before, after) = facts(fa, &webs, &group, &runs.values().flat_map(|run| run.puts.iter().copied()).collect());

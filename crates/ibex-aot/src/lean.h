@@ -47,8 +47,8 @@ LN_IN uint32_t ln_ret(VmState *vm, uint64_t v) {
 }
 #define UNP(v) unpack_sv(vm->cage_base, (v))
 #define ENTER() (vm->lean_sp = &top->v)
-/* A root slot that says where a function is, or which frame has entered this unit. `compact_frames` in
- * `stack_trace.rs` reads them. No value looks like this, and the collector skips it. */
+/* A position follows the current closure root. An entry instead names the physical frame.
+ * `compact_frames` reads both. The collector skips marks and updates the closure. */
 #define LN_MARK(n, entry) (((n) * 2u + (entry) + 32u) << 3 | STAG_IMMEDIATE)
 
 LN_COLD uint32_t ln_overflow(VmState *vm, LRoot *top) { ENTER(); (void)ibex_slow_stack_overflow(vm); return SV_EMPTY; }

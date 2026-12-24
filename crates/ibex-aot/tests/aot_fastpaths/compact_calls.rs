@@ -152,6 +152,17 @@ function trace(skip) { const o = {}; Error.captureStackTrace(o, skip); return o.
 function traced() { return trace(trace) + trace(traced) + trace(middle) + trace(); }
 function deep(n) { return n === 0 ? new Error("deep").stack : deep(n - 1) + ""; }
 print(traced(), deep(3), deep(100));
+// Same bytecode, distinct closures. A skip target can also be absent from the stack.
+function make(label) {
+    return function relay(next, cut) {
+        if (next) return next(null, cut);
+        const o = { label };
+        Error.captureStackTrace(o, cut);
+        return o.stack;
+    };
+}
+const a = make("outer"), b = make("inner");
+print(a(b, a), a(b, b), a(b, make("absent")), b(a, b), a(a, a));
 "#));
 }
 
