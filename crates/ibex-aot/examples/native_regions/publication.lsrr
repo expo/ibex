@@ -1,0 +1,90 @@
+// @ref LLP 0037.000.001#27-keep-an-ordinary-continuation — slots, never heap facts.
+// A bit in dirty means the ordinary frame cannot supply this live value.
+record Boundary:
+	owner, first, second, flags: u32
+	live, defs: u32[8]
+
+record Publication:
+	dirty: u32[8]
+
+const RESET = 1
+const BRIDGE = 2
+const CUT = 4
+
+// Before an opaque operation publish the complete live set. On its
+// normal edge even the new result must be considered local again.
+// A dead slot might have been reused, so lack of liveness is a kill.
+fn owed(flags: u32, live: u32, dirty: u32, defs: u32, needed: u32) -> u32:
+	if (flags & CUT) != 0: return needed
+	let pending = 0 if (flags & BRIDGE) != 0 else dirty
+	return needed & (pending | defs | (live ^ 0xffffffff))
+
+fn initialize_slots(rows: Boundary[], edit out: Publication[]) -> bool:
+	let n = rows.len
+	if n < 2 or n > 1048576 or out.len != n: return false
+	let zero = rows[0]
+	if zero.owner != 0 or zero.flags != 0 or zero.first != 0 or zero.second != 0: return false
+	for w in 0..<8:
+		if zero.live[w] != 0 or zero.defs[w] != 0: return false
+	clear(edit out)
+	// Use one temporary bit for the existence of a forward predecessor.
+	// Demand a reset at the head of even a disconnected cycle.
+	for i in 1..<n:
+		let r = rows[i]
+		if r.owner == 0 or r.owner >= n or r.flags >= 6 or r.first >= n or r.second >= n: return false
+		if (r.flags & BRIDGE) != 0 and (r.first != i + 1 or r.second != 0): return false
+		if r.first == 0 and r.second != 0: return false
+		if r.first != 0 and rows[r.first].owner != r.owner: return false
+		if r.second != 0 and rows[r.second].owner != r.owner: return false
+		if r.first > i: out[r.first].dirty[0] = 1
+		if r.second > i: out[r.second].dirty[0] = 1
+		if (r.flags & RESET) != 0:
+			for w in 0..<8: out[i].dirty[w] = r.live[w]
+		else:
+			if out[i].dirty[0] == 0: return false
+			out[i].dirty[0] = 0
+	return true
+
+// Union the obligations of both arms and of every trip around a loop.
+// Each bit propagates independently. Discard the table on exhaustion.
+pub fn publications(rows: Boundary[], edit out: Publication[]) -> bool:
+	let n = rows.len
+	if n < 2 or n != out.len: return false
+	if not initialize_slots(rows, edit out): return false
+	for pass_no in 0..<n:
+		if pass_no >= 128: return false
+		var changed = false
+		for i in 1..<n:
+			let r = rows[i]
+			for arm in 0..<2:
+				let j = r.first if arm == 0 else r.second
+				if j >= n: return false
+				if j != 0:
+					for w in 0..<8:
+						let add = owed(r.flags, r.live[w], out[i].dirty[w], r.defs[w], rows[j].live[w])
+						let old = out[j].dirty[w]
+						if (old | add) != old:
+							out[j].dirty[w] = old | add
+							changed = true
+		if not changed: return true
+	return false
+
+law publication_covers_inputs(live: u32, dirty: u32, current: u32):
+	if (live & (current | dirty)) == live:
+		assert ((current | (live & dirty)) & live) == live
+
+law clean_after_bridge(live: u32, dirty: u32, defs: u32, needed: u32):
+	let clean = without(needed, owed(BRIDGE, live, dirty, defs, needed))
+	assert (clean & live) == clean
+	assert (clean & defs) == 0
+	assert owed(BRIDGE, live, dirty, defs, needed) == owed(BRIDGE, live, 0, defs, needed)
+
+law clean_without_publication(live: u32, dirty: u32, defs: u32, needed: u32):
+	let clean = without(needed, owed(0, live, dirty, defs, needed))
+	assert (clean & live) == clean
+	assert (clean & (defs | dirty)) == 0
+	assert owed(CUT, live, dirty, defs, needed) == needed
+
+law clean_on_both_arms(needed: u32, left: u32, right: u32):
+	let clean = without(needed, left | right)
+	assert clean == (without(needed, left) & without(needed, right))
