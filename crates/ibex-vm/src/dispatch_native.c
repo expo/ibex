@@ -576,7 +576,7 @@ IBEX_NATIVE_BODY int ibex_try_call_native_body IBEX_NATIVE_PARAMETERS {
                         if (__builtin_expect(vm->nursery_ptr + sz <= vm->nursery_end, 1)) {
                             uint32_t off = vm->nursery_ptr; vm->nursery_ptr = off + sz;
                             uint8_t *dst = cage + off;
-                            uint64_t hdr0 = (uint64_t)CELL_STRING_INLINE | ((uint64_t)tot << 32);
+                            uint64_t hdr0 = (uint64_t)(CELL_STRING_INLINE | (smeta & FLAG_STR_ASCII)) | ((uint64_t)tot << 32);
                             uint64_t hdr1 = (uint64_t)tot << 32;
                             memcpy(dst, &hdr0, 8); memcpy(dst + 8, &hdr1, 8);
                             if (slen == 1u) memset(dst + 16, sdata[0], tot);
