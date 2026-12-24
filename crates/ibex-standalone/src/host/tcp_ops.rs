@@ -21,6 +21,7 @@ use tokio::net::{TcpSocket, TcpStream, lookup_host};
 
 mod listener;
 mod mailbox;
+mod transport;
 pub(super) use mailbox::InTransit;
 use mailbox::Mailbox;
 #[cfg(unix)]
@@ -55,6 +56,7 @@ pub(super) const OPS: &[(&str, u16)] = &[
 ];
 
 const CHUNK: usize = 64 * 1024;
+// Sockets waiting for JavaScript to see them. Open connections have no limit.
 const MAX_ACCEPTED: usize = 1024;
 
 pub struct TcpEvent(u64);
@@ -292,7 +294,7 @@ async fn accept(tx: Mailbox, listener: BoundListener) -> io::Result<()> {
             .acquire_owned()
             .await
             .map_err(|_| io::ErrorKind::Interrupted)?;
-        let stream = listener.accept().await?;
+        let stream = listener.accept().await;
         tx.send(Notice::Accept(stream, slot))?;
     }
 }
@@ -442,75 +444,6 @@ impl Transport {
             return Err(io::ErrorKind::Unsupported.into());
         }
         Ok(Self::Tcp(Arc::new(options.open().await?)))
-    }
-}
-
-impl AsyncRead for Transport {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        loop {
-            let result = match &*self {
-                Self::Tcp(s) => {
-                    ready!(s.poll_read_ready(cx))?;
-                    s.try_read_buf(buf)
-                }
-                #[cfg(unix)]
-                Self::Unix(s) => {
-                    ready!(s.poll_read_ready(cx))?;
-                    s.try_read_buf(buf)
-                }
-            };
-            match result {
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
-                result => return Poll::Ready(result.map(|_| ())),
-            }
-        }
-    }
-}
-
-impl AsyncWrite for Transport {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        loop {
-            let result = match &*self {
-                Self::Tcp(s) => {
-                    ready!(s.poll_write_ready(cx))?;
-                    s.try_write(buf)
-                }
-                #[cfg(unix)]
-                Self::Unix(s) => {
-                    ready!(s.poll_write_ready(cx))?;
-                    s.try_write(buf)
-                }
-            };
-            match result {
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
-                result => return Poll::Ready(result),
-            }
-        }
-    }
-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Poll::Ready(Ok(()))
-    }
-    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let socket = match &*self {
-            Self::Tcp(s) => SockRef::from(&**s),
-            #[cfg(unix)]
-            Self::Unix(s) => SockRef::from(&**s),
-        };
-        // @ref LLP 0019.003#51-duplex-tcp — a peer may fully disconnect after
-        // EOF, before the automatic write half-close. Node finishes normally
-        // on ENOTCONN here. Keep errors from actual writes observable.
-        Poll::Ready(match socket.shutdown(Shutdown::Write) {
-            Err(e) if e.kind() == io::ErrorKind::NotConnected => Ok(()),
-            result => result,
-        })
     }
 }
 
@@ -914,13 +847,12 @@ fn adopt_stream(
     addresses(vm, id, local, remote.as_socket())
 }
 
-fn accepted(stream: Transport, slot: OwnedSemaphorePermit) -> u64 {
+fn accepted(stream: Transport) -> u64 {
     let (requests, rx) = mpsc::channel(2);
     let task = Task::register(Some(requests), Some(stream.clone()), None);
     let id = task.id;
     let tx = task.tx.clone();
     task.spawn("read", async move {
-        let _slot = slot;
         transfer(tx, stream, rx).await
     });
     id
@@ -1008,6 +940,8 @@ pub(super) fn error_value(vm: &mut Vm, syscall: &str, err: &io::Error) -> Value 
         _ if err.raw_os_error() == Some(libc::EAFNOSUPPORT) => "EAFNOSUPPORT",
         #[cfg(unix)]
         _ if err.raw_os_error() == Some(libc::ENOBUFS) => "ENOBUFS",
+        #[cfg(unix)]
+        _ if err.raw_os_error() == Some(libc::EMFILE) => "EMFILE",
         io::ErrorKind::Unsupported => "ENOTSUP",
         io::ErrorKind::PermissionDenied => "EACCES",
         io::ErrorKind::AddrInUse => "EADDRINUSE",
@@ -1374,11 +1308,12 @@ pub(super) fn deliver(host: &CliHostHandle, vm: &mut Vm, event: TcpEvent) -> Res
             return Ok(());
         }
         Notice::Accept(stream, slot) => {
+            drop(slot);
             let Ok(endpoints) = stream.endpoints() else {
                 return Ok(());
             };
             let (local, peer) = endpoints.unzip();
-            let child = accepted(stream, slot);
+            let child = accepted(stream);
             (
                 "accept",
                 addresses(vm, child, local, peer).map_err(|_| VmError::OutOfMemory)?,

@@ -1085,7 +1085,7 @@ export function init(host, handle) {
         host.tcpClose(info.id, false);
         return;
       }
-      if (!this.listening || this._connections >= this.maxConnections) {
+      if (!this.listening || this.maxConnections != null && this._connections >= this.maxConnections) {
         host.tcpClose(info.id, false);
         this.emit("drop", {localAddress:info.address, localPort:info.port,
           localFamily:family(info.address),remoteAddress:info.remoteAddress,
@@ -1141,6 +1141,7 @@ export function init(host, handle) {
   // @ref LLP 0019.003#44-child-processes — an exported socket no
   // longer services reads or holds a local server connection open.
   const serverHandles = new WeakMap();
+  handle._ctx.netFamily = family;
   handle._ctx.netTransfer = {
     serverHandles,
     // @ref LLP 0019.003#45-worker-threads — only an attached, unused TCP

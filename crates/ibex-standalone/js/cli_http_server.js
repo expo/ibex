@@ -1049,6 +1049,10 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
     _disconnected(socket) {
       connections.delete(socket._connectionId);
       finishReading(socket);
+      if (socket._countedBy !== this) return;
+      socket._countedBy = null;
+      this._connections--;
+      ctx.clusterServers?.get(this)?.capacity(false);
     }
     // @ref LLP 0019.003#5-http-server — a partially parsed request is
     // busy even before the VM sees a request event. Ask the transport.
@@ -1100,10 +1104,22 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
           const count = headerCount(this), size = this.maxHeaderSize || 16384;
           const Socket = tls ? tls.Socket : HttpSocket;
           if (incoming?.destroyed) { host.httpSrvCloseConnection(cid); return; }
+          if (!incoming && this.maxConnections != null && this._connections >= this.maxConnections) {
+            host.httpSrvCloseConnection(cid);
+            const [localAddress, localPort, remoteAddress, remotePort] = endpoints;
+            this.emit("drop", {localAddress, localPort, localFamily:ctx.netFamily(localAddress),
+              remoteAddress, remotePort, remoteFamily:ctx.netFamily(remoteAddress)});
+            ctx.clusterServers?.get(this)?.counted();
+            return null;
+          }
           const socket = incoming || new Socket(this, cid, ...endpoints);
           if (incoming) {
             Object.setPrototypeOf(socket, Socket.prototype);
             socket._initHttp(this, cid, ...endpoints);
+          } else {
+            socket._countedBy = this;
+            this._connections++;
+            ctx.clusterServers?.get(this)?.counted();
           }
           connections.set(cid, socket);
           if (replay) replay(cid);

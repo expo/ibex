@@ -21,6 +21,8 @@ pub use ipc::capture_parent_channel;
 mod child_ops;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod os_ops;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub use os_ops::raise_file_limit;
 #[cfg(feature = "workers")]
 mod workers;
 #[cfg(feature = "workers")]
