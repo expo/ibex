@@ -17,6 +17,9 @@ extern int ibex_try_object_create_proto_fast(VmState *vm, uint8_t *cage, uint64_
 extern int ibex_try_regexp_attrs_exec_fast(VmState *vm, uint8_t *cage, uint8_t *re, uint32_t str_off, const uint8_t *sdata, uint32_t slen, uint32_t rli, uint64_t *out_res);
 extern int ibex_try_array_splice_fast(VmState *vm, uint8_t *cage, uint64_t slow_this, const uint64_t *slow_args, uint32_t slow_argc, uint64_t *out_res);
 extern int ibex_try_string_ctor_f64_fast(VmState *vm, uint8_t *cage, uint64_t a0, uint64_t *out_res);
+#ifdef IBEX_JIT
+extern int ibex_try_jit_decimal_fast(VmState *vm, uint8_t *cage, uint64_t a0, uint64_t *out_res);
+#endif
 extern int ibex_try_array_from_fast(VmState *vm, uint8_t *cage, uint64_t slow_this, const uint64_t *slow_args, uint32_t slow_argc, uint64_t *out_res);
 extern int ibex_try_str_starts_ends_with_fast(VmState *vm, uint8_t *cage, uint64_t slow_this, const uint64_t *slow_args, uint32_t bid_argc, uint64_t *out_res);
 extern int ibex_try_string_at_fast(VmState *vm, uint8_t *cage, uint64_t slow_this, const uint64_t *slow_args, uint32_t slow_argc, uint64_t *out_res);
@@ -1094,6 +1097,8 @@ IBEX_NATIVE_BODY int ibex_try_call_native_body IBEX_NATIVE_PARAMETERS {
                 vm->concat_keys[0] = vm->concat_keys[1] = 0ull;
                 return 1;
             }
+#else
+            if (slow_argc <= 1u && ibex_try_jit_decimal_fast(vm, cage, slow_this, out_res)) return 1;
 #endif
         }
     } break; default: break; }
