@@ -42,7 +42,40 @@ pub(crate) struct Parser {
     pub(crate) pos: usize,
     flags: u32,
     pub(crate) num_captures: usize, // starts at 1 (group 0 is whole match)
+    /// Groups with the same name are next to each other.
     pub(crate) named_groups: Vec<(String, usize)>,
+    /// Names that a group at `pos` cannot use: those outside other alternatives.
+    names_in_scope: Vec<String>,
+    named_refs: NamedRefs,
+}
+
+/// What `\k` means. Only a pattern without named groups and the `u` or `v` flag can match a `k`.
+#[derive(PartialEq)]
+enum NamedRefs {
+    Unseen,
+    Seen,
+    Literal,
+}
+
+/// Parse a whole pattern.
+pub(crate) fn parse_pattern(source: &str, flags: u32) -> Result<(Parser, Ast), String> {
+    let parse = |named_refs| {
+        let mut parser = Parser { named_refs, ..Parser::new(source, flags) };
+        let mut ast = parser.parse_disjunction();
+        if ast.is_ok() && parser.pos != parser.units.len() {
+            ast = Err("Unmatched ')' in RegExp".into());
+        }
+        (parser, ast)
+    };
+    let (mut parser, mut ast) = parse(NamedRefs::Unseen);
+    if parser.named_refs == NamedRefs::Seen && parser.named_groups.is_empty() && !parser.unicode() {
+        let (literal, literal_ast) = parse(NamedRefs::Literal);
+        // A group can follow a reference that is not valid.
+        if literal.named_groups.is_empty() {
+            (parser, ast) = (literal, literal_ast);
+        }
+    }
+    ast.map(|ast| (parser, ast))
 }
 
 impl Parser {
@@ -53,6 +86,8 @@ impl Parser {
             flags,
             num_captures: 1,
             named_groups: Vec::new(),
+            names_in_scope: Vec::new(),
+            named_refs: NamedRefs::Unseen,
         }
     }
 
@@ -99,11 +134,15 @@ impl Parser {
     }
 
     pub(crate) fn parse_disjunction(&mut self) -> Result<Ast, String> {
+        let outside = self.names_in_scope.len();
+        let mut elsewhere = Vec::new();
         let mut alts = vec![self.parse_alternative()?];
         while self.peek() == Some(b'|' as u16) {
             self.pos += 1;
+            elsewhere.extend(self.names_in_scope.drain(outside..));
             alts.push(self.parse_alternative()?);
         }
+        self.names_in_scope.append(&mut elsewhere);
         if alts.len() == 1 {
             Ok(alts.pop().unwrap())
         } else {
@@ -239,7 +278,7 @@ impl Parser {
                             }
                             let idx = self.num_captures;
                             self.num_captures += 1;
-                            self.named_groups.push((name, idx));
+                            self.add_named_group(name, idx)?;
                             let inner = self.parse_disjunction()?;
                             self.expect(b')')?;
                             return Ok(Ast::Group {
@@ -263,6 +302,18 @@ impl Parser {
             index: Some(idx),
             inner: Box::new(inner),
         })
+    }
+
+    // @ref LLP 0003#2 — alternatives can use the same group name.
+    fn add_named_group(&mut self, name: String, idx: usize) -> Result<(), String> {
+        if self.names_in_scope.contains(&name) {
+            return Err("Duplicate RegExp group name".into());
+        }
+        self.names_in_scope.push(name.clone());
+        let last = self.named_groups.iter().rposition(|(n, _)| *n == name);
+        let at = last.map_or(self.named_groups.len(), |last| last + 1);
+        self.named_groups.insert(at, (name, idx));
+        Ok(())
     }
 
     fn parse_group_name(&mut self) -> Result<String, String> {
@@ -446,8 +497,9 @@ impl Parser {
                     Ok(Ast::Lit(c))
                 }
             }
-            c if c == b'k' as u16 && self.peek() == Some(b'<' as u16) => {
-                self.pos += 1;
+            c if c == b'k' as u16 && self.named_refs != NamedRefs::Literal => {
+                self.named_refs = NamedRefs::Seen;
+                self.expect(b'<')?;
                 let name = self.parse_group_name()?;
                 Ok(Ast::NamedBackref(name))
             }

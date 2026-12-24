@@ -377,14 +377,14 @@ fn build_match_array(
         let gobj = alloc_object_with_proto(vm, HeapPtr32::NULL, compiled.named_groups.len().min(16) as u16)
             .map_err(|_| vm.make_range_error("Out of memory"))?;
         let g_slot = vm.push_root(Value::from_object(gobj));
-        for (gname, gidx) in &compiled.named_groups {
+        for group in compiled.named_groups.chunk_by(|a, b| a.0 == b.0) {
             let s_cur = vm.root_at(saved).as_ptr().unwrap();
-            let gval = match m.captures.get(*gidx).copied().flatten() {
+            let gval = match group.iter().find_map(|&(_, i)| m.captures.get(i).copied().flatten()) {
                 Some((s, e)) => slice_heap_string(vm, s_cur, s, e)?,
                 None => Value::UNDEFINED,
             };
             let g_live = vm.root_at(g_slot).as_ptr().unwrap();
-            let ga = vm.roots.atoms.intern(gname);
+            let ga = vm.roots.atoms.intern(&group[0].0);
             put_own_prop_unchecked(vm, g_live, ga, gval)
                 .map_err(|_| vm.make_range_error("Out of memory"))?;
         }
@@ -425,8 +425,8 @@ fn build_match_array(
             let ig = alloc_object_with_proto(vm, HeapPtr32::NULL, compiled.named_groups.len().min(16) as u16)
                 .map_err(|_| vm.make_range_error("Out of memory"))?;
             let ig_slot = vm.push_root(Value::from_object(ig));
-            for (gname, gidx) in &compiled.named_groups {
-                let gv = match m.captures.get(*gidx).copied().flatten() {
+            for group in compiled.named_groups.chunk_by(|a, b| a.0 == b.0) {
+                let gv = match group.iter().find_map(|&(_, i)| m.captures.get(i).copied().flatten()) {
                     Some((s, e)) => {
                         let pair = alloc_array(vm, 2, ElementsKind::PackedDouble)
                             .map_err(|_| vm.make_range_error("Out of memory"))?;
@@ -441,7 +441,7 @@ fn build_match_array(
                     }
                     None => Value::UNDEFINED,
                 };
-                let ga = vm.roots.atoms.intern(gname);
+                let ga = vm.roots.atoms.intern(&group[0].0);
                 let ig_live = vm.root_at(ig_slot).as_ptr().unwrap();
                 put_own_prop_unchecked(vm, ig_live, ga, gv)
                     .map_err(|_| vm.make_range_error("Out of memory"))?;
@@ -1217,8 +1217,8 @@ pub(crate) fn expand_replacement_latin1_flat(
                     && let Some(rel) = template[i + 2..].iter().position(|&b| b == b'>')
                 {
                     if let Ok(gname) = core::str::from_utf8(&template[i + 2..i + 2 + rel])
-                        && let Some(&(_, gidx)) = compiled.named_groups.iter().find(|(n, _)| n == gname)
-                        && let Some((s, e)) = flat.capture(mi, gidx)
+                        && let Some((s, e)) = compiled.named_groups.iter()
+                            .filter(|(n, _)| n == gname).find_map(|&(_, i)| flat.capture(mi, i))
                     {
                         out.extend_from_slice(&full[s..e]);
                     }
@@ -1318,8 +1318,8 @@ fn expand_replacement_utf16_flat(
                     && let Some(rel) = template[i + 2..].iter().position(|&b| b == b'>')
                 {
                     if let Ok(gname) = core::str::from_utf8(&template[i + 2..i + 2 + rel])
-                        && let Some(&(_, gidx)) = compiled.named_groups.iter().find(|(n, _)| n == gname)
-                        && let Some((s, e)) = flat.capture(mi, gidx)
+                        && let Some((s, e)) = compiled.named_groups.iter()
+                            .filter(|(n, _)| n == gname).find_map(|&(_, i)| flat.capture(mi, i))
                     {
                         out.extend_from_slice(&full_le[s * 2..e * 2]);
                     }
