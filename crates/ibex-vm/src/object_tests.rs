@@ -1313,6 +1313,38 @@ fn freezing_dense_and_sparse_arrays_preserves_descriptors_and_trap_entry() {
     "#;
     check_cached_calls(src, 24.0, true);
 }
+
+#[test]
+fn warm_element_writes_follow_changes_to_prototype_arrays() {
+    let src = r#"
+        let sets = 0;
+        const far = [
+            Object.freeze([1]), Object.create(null, { 0: { value: 1 } }),
+            { set 0(v) { sets++; } },
+        ];
+        const changes = [
+            p => Object.freeze(p), p => { delete p[0]; }, p => { p.length = 0; },
+            p => Array.prototype.pop.call(p),
+        ];
+        function run(proto, change, key) {
+            let own = 0, thrown = 0;
+            for (let i = 0; i < 12; i++) {
+                if (i === 6) change(proto);
+                const o = Object.create(proto);
+                try { o[key] = i; } catch (e) { thrown += Number(e instanceof TypeError); }
+                own += Number(Object.hasOwn(o, key));
+            }
+            return own * 100 + thrown;
+        }
+        let answer = 0;
+        for (const key of [0, "0"]) for (const next of far) for (const change of changes)
+            answer += run(Object.setPrototypeOf([7], next), change, key);
+        globalThis.answer = answer * 1000 + sets;
+    "#;
+    // Six own writes, then six that throw, or call the setter after a removal.
+    check_cached_calls(src, (24.0 * 600.0 + 18.0 * 6.0) * 1000.0 + 36.0, false);
+}
+
 // @ref LLP 0037.000#211 — a shared deletion arms one collection.
 // A live set above the floor must not force GC at every allocation.
 #[cfg(feature = "aot-small-dict")]
