@@ -10,7 +10,7 @@ static_assert(sizeof(Op) == 29*4 && sizeof(Catch) == 2*4 && sizeof(Plan) == 21*4
 int main(void) {
     // Little-endian version, counts, input digest.
     uint32_t header[16];
-    if (fread(header, sizeof(header), 1, stdin) != 1 || header[0] != 0x05525849) return 1;
+    if (fread(header, sizeof(header), 1, stdin) != 1 || header[0] != 0x06525849) return 1;
     size_t n = header[1], h = header[2], f = header[3];
     size_t a = header[4], v = header[5], l = header[6], p = header[7];
     if (!n || n > 1048576 || h > 1048576 || !f || f > n ||

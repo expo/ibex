@@ -27,6 +27,14 @@ pub(super) struct Checks {
     pub external: usize,
     pub after: usize,
     pub resumed: usize,
+    pub loop_checks: usize,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Entry {
+    Parameter(u32),
+    Result(u32),
+    Backedge,
 }
 
 // Count abstentions in the denominator. At most one observation in
@@ -74,7 +82,7 @@ pub(super) fn assumptions(
 
 pub(super) fn verify(
     links: &[[u32; 2]],
-    calls: &[(usize, u32)],
+    entries: &[(usize, Entry)],
     slots: &[[u32; 3]],
     needed: &[u32],
     functions: usize,
@@ -96,43 +104,48 @@ pub(super) fn verify(
             returns[dst as usize] = true;
         }
     }
-    let mut calls = calls.iter().peekable();
+    let mut entries = entries.iter().peekable();
     for (i, (&[src, dst], row)) in links.iter().zip(proposed).enumerate() {
+        let entry = entries
+            .next_if(|&&(edge, _)| edge == i)
+            .map(|&(_, kind)| kind);
+        let allowed = slots[dst as usize][2];
+        let external = if entry.is_some() && allowed != ANY {
+            allowed
+        } else {
+            0
+        };
         let mut expected = 0;
-        let mut external = 0;
-        if let Some(&&(edge, site)) = calls.peek()
-            && edge == i
-        {
-            calls.next();
-            // Either end of an ordinary call can break the chain. A
-            // returned value must satisfy even an inferred union before
-            // the caller can use the name of the call's definition.
-            let allowed = slots[dst as usize][2];
-            if allowed != ANY {
-                external = allowed;
-            }
-            if site & 1 == 0 {
+        match entry {
+            Some(Entry::Parameter(site)) => {
                 checks.external += usize::from(external != 0);
                 if requires(src, dst) {
+                    expected = site << 1;
                     checks.before += 1;
-                    expected = site;
-                }
-            } else {
-                checks.resumed += usize::from(external != 0);
-                if returns[src as usize] {
-                    checks.after += 1;
-                    expected = site;
                 }
             }
-        } else if dst as usize > functions && needed[dst as usize] != 0 {
-            return Err("unchecked branch into specialized parameter".into());
+            Some(Entry::Result(site)) => {
+                checks.resumed += usize::from(external != 0);
+                if returns[src as usize] {
+                    expected = (site << 1) | 1;
+                    checks.after += 1;
+                }
+            }
+            other => {
+                if dst as usize > functions && needed[dst as usize] != 0 {
+                    return Err("unchecked branch into specialized parameter".into());
+                }
+                if matches!(other, Some(Entry::Backedge)) {
+                    checks.loop_checks += usize::from(external != 0);
+                }
+            }
         }
         if *row != [src, dst, expected, external] {
             return Err(format!("bad SSA transfer or check phase at edge {i}"));
         }
     }
-    if calls.next().is_some() {
-        return Err("missing call transfers".into());
+    if entries.next().is_some() {
+        return Err("missing entry transfers".into());
     }
     Ok(checks)
 }

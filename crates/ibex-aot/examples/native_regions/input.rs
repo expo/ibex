@@ -135,7 +135,7 @@ impl Input {
     pub fn encode(&self, ibc: &[u8]) -> Vec<u8> {
         let mut bytes = Vec::new();
         let counts = [
-            0x05525849,
+            0x06525849,
             self.ops.len(),
             self.handlers.len(),
             self.functions,

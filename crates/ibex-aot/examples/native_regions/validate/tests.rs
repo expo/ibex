@@ -478,3 +478,69 @@ fn method_uses_the_resolved_callee_and_invalidates_prior_reads() {
         worker(&unsafe_lookup, false);
     }
 }
+
+#[test]
+#[ignore = "requires the compiled Laser S worker in IBEX_LASER_PLANNER"]
+fn check_only_live_values_on_external_loop_entry() {
+    use ibex_aot::pgo_feedback::ValueFeedback as V;
+    for live in [false, true] {
+        let read = if live { "if (x === b) return x;" } else { "" };
+        let ibc = compile_source(
+            &format!(
+                "function choose(n, b) {{
+            let x = 1;
+            while (n) {{
+                {read}
+                x = b ? true : 2;
+                n = n - 1;
+            }}
+            return x;
+         }}"
+            ),
+            &CompileOptions {
+                is_script: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let view = ibex_bc::verify_module_header(&ibc).unwrap();
+        let program = Program::analyze(&view, None).unwrap();
+        let input = Input::from_program(&program, None).unwrap();
+        let request = input.encode(&ibc);
+        let mut bytes = worker(&request, true);
+        let check = |plan: &[u8]| validate(&program, &input, &request, plan);
+        let stats = check(&bytes).unwrap();
+        assert_eq!((stats.backedges, stats.predicted), (1, 0));
+        let start = bytes.len() - 16 * input.graph.links;
+        let masks: Vec<_> = (start + 12..bytes.len())
+            .step_by(16)
+            .filter(|&i| bytes[i..i + 4] != [0; 4])
+            .collect();
+        if !live {
+            // The value is overwritten before the next read in the body.
+            assert!(masks.is_empty());
+            assert_eq!(stats.graph.checks.loop_checks, 0);
+            continue;
+        }
+        assert!(!masks.is_empty());
+        assert_eq!(stats.graph.checks.loop_checks, masks.len());
+        let union = u32::from(V::NUMBER | V::BOOL).to_le_bytes();
+        let at = *masks.iter().find(|&&i| bytes[i..i + 4] == union).unwrap();
+        // A linked loop needs no extra check. A fresh entry can hold either
+        // value, so check the union after a split.
+        assert_eq!(bytes[at - 4..at], [0; 4]);
+        for wrong in [
+            0,
+            u32::from(V::NUMBER),
+            u32::from(V::BOOL),
+            crate::schema::ANY,
+        ] {
+            bytes[at..at + 4].copy_from_slice(&wrong.to_le_bytes());
+            assert!(check(&bytes).is_err());
+        }
+        bytes[at..at + 4].copy_from_slice(&union);
+        assert!(check(&bytes).is_ok());
+        bytes[at - 4..at].copy_from_slice(&1u32.to_le_bytes());
+        assert!(check(&bytes).is_err());
+    }
+}

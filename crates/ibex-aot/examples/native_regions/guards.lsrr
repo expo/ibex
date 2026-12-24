@@ -64,11 +64,12 @@ fn schedule(slots: Binding[], edit links: Link[], edit after: u32[]) -> bool:
 			return false
 	for i in 0..<links.len:
 		let l = links[i]
-		if l.check == 0: continue
+		if l.check == 0 and l.external == 0: continue
 		if l.dst >= slots.len: return false
-		// A normal return from outside the chain also needs a full
-		// check, even for a class inferred from all compiled returns.
+		// Ordinary entry, a returned call and a fresh loop entry must
+		// establish even an inferred union. A linked loop carries it.
 		links[i].external = external_mask(slots[l.dst].forms)
+		if l.check == 0: continue
 		if (l.check & 1) != 0:
 			if l.src < 2 or l.src > after.len: return false
 			if after[l.src - 1] == 0: links[i].check = 0

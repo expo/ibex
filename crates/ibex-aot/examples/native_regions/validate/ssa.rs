@@ -1,6 +1,7 @@
 //! @ref LLP 0037.000.001#compile-connected-regions — validate names, effects, transfers and form unions.
+//! @ref LLP 0037.000.001#16-enter-at-a-taken-loop-edge — fresh entry at a charged backward jump.
 //! Reconstruct names from Ibex3's Flow. Never use a worker word as an index.
-use super::contracts;
+use super::contracts::{self, Entry};
 use super::{CallSite, DecodedOp, Flow, Input, Program, VecDeque};
 use crate::schema::{ANY, UNDEFINED};
 use ibex_aot::program::flow::{Origin, Value};
@@ -26,7 +27,7 @@ pub(super) struct Reference<'a> {
     rest: &'a [u32],
     params: Vec<u32>,
     results: Vec<u32>,
-    calls: Vec<(usize, u32)>,
+    entries: Vec<(usize, Entry)>,
 }
 
 impl<'a> Reference<'a> {
@@ -67,7 +68,7 @@ impl<'a> Reference<'a> {
             links: Vec::with_capacity(input.graph.links),
             params: vec![],
             results: vec![],
-            calls: vec![],
+            entries: vec![],
         })
     }
 
@@ -178,20 +179,31 @@ impl<'a> Reference<'a> {
                             .transpose()?
                             .unwrap_or(1);
                         let param = self.starts[op.callee - 1] + k as u32;
-                        self.calls.push((self.links.len(), (index as u32) << 1));
+                        self.entries
+                            .push((self.links.len(), Entry::Parameter(index as u32)));
                         self.links.push([arg, param]);
                         self.params.push(param);
                     }
                     let dst = name(step.output(call.dst).ok_or("missing SSA call result")?)?;
-                    self.calls
-                        .push((self.links.len(), ((index as u32) << 1) | 1));
+                    self.entries
+                        .push((self.links.len(), Entry::Result(index as u32)));
                     self.links.push([target.fn_id + 2, dst]);
                     self.results.push(dst);
                 }
                 if i + 1 == block.range.end {
                     for edge in &block.successors {
                         let first = offsets[f.pc_to_idx[&edge.target]][0];
+                        // Use the independently verified fuel edge. A handler cannot
+                        // be entered with an ordinary frame alone.
+                        let reopen = edge.charge
+                            && !f
+                                .handlers
+                                .iter()
+                                .any(|h| h.handler_pc as usize == edge.target);
                         for (k, &(_, v)) in edge.arguments.iter().enumerate() {
+                            if reopen {
+                                self.entries.push((self.links.len(), Entry::Backedge));
+                            }
                             self.links.push([name(v)?, first + k as u32]);
                         }
                     }
@@ -212,7 +224,7 @@ impl<'a> Reference<'a> {
         solve(&mut self.slots, &self.links, &needed);
         let checks = contracts::verify(
             &self.links,
-            &self.calls,
+            &self.entries,
             &self.slots,
             &needed,
             self.input.functions,

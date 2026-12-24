@@ -1,4 +1,5 @@
 // @ref LLP 0037.000.001#compile-connected-regions — guarded value flow over verified bytecode.
+// @ref LLP 0037.000.001#16-enter-at-a-taken-loop-edge — fresh entry at a charged backward jump.
 // Stable names are offsets in a flat array, scoped to one request.
 // Slots 0 and 1 stand for unknown and missing arguments respectively.
 // Function f has result slot f + 1. Copies refer to their source name.
@@ -140,6 +141,11 @@ fn connect(i: u32, n: Node, entry: Node, params: u32, args: u32[], result: u32, 
 	if n.defs >= slots.len or n.limit != n.defs + 1: return false
 	return link(result, slots[n.defs].name, (i << 1) | 1, edit links, edit count)
 
+// Only the target of a taken, charged edge into an ordinary block
+// admits a fresh frame. A catch requires its own exception state.
+fn loop_entry(at: u32, target: u32, leader: u32) -> bool:
+	return target != 0 and target <= at and leader == 1
+
 fn wire(ops: Op[], sites: Site[], args: u32[], entries: u32[], nodes: Node[], slots: Binding[], edit links: Link[]) -> bool:
 	if ops.len == 0 or sites.len != ops.len or nodes.len != ops.len: return false
 	var value: u32[256]
@@ -170,7 +176,13 @@ fn wire(ops: Op[], sites: Site[], args: u32[], entries: u32[], nodes: Node[], sl
 			if j == 0 or j >= nodes.len: return false
 			if not connect(i, n, nodes[j], sites[j].params, args[s.first..<s.limit], op.callee + 1, value, slots, edit links, edit count): return false
 		if not bind(slots[n.defs..<n.limit], edit value): return false
+		let first = count
 		if not transfer(nodes[op.first], s, true, value, old, slots, edit links, edit count): return false
+		if loop_entry(i, op.first, nodes[op.first].leader):
+			// Mark just the taken edge. Schedule replaces this flag with
+			// the target's full class mask after both solves.
+			if count > links.len: return false
+			for j in first..<count: links[j].external = 1
 		if not transfer(nodes[op.second], s, false, value, old, slots, edit links, edit count): return false
 	return count == links.len
 
@@ -211,3 +223,9 @@ law both_types(a: u32, b: u32, take: bool):
 	let incoming = a if take else b
 	assert (incoming & seen) == incoming
 	assert widen(b, a) == seen and widen(a, a) == a
+
+law taken_loop(at: u32, target: u32, leader: u32):
+	if loop_entry(at, target, leader):
+		assert target > 0 and target <= at and leader == 1
+	if target > 0 and target <= at:
+		assert loop_entry(at, target, 1)
