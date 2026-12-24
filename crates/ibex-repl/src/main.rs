@@ -62,6 +62,7 @@ fn repl_help() -> &'static str {
        .reload [specifier]      Invalidate cached module(s) so next import reloads from disk\n\
        .bytecode <expr>         Compile snippet and print .ibc bytecode summary\n\
        .fuel [n|off]            Show fuel spent or set per-evaluation fuel budget\n\
+       .time [on|off]           Show or set if each value has its run time (on in a terminal)\n\
        .stats                   Show heap & GC statistics\n\
        .heap                    Show detailed heap memory & GC pause breakdown\n\
        .profile <expr>          Evaluate expression and report wall time, fuel, and GC delta\n\
@@ -191,6 +192,22 @@ fn default_history_path() -> Option<PathBuf> {
     env::var_os("HOME").map(|h| PathBuf::from(h).join(".ibex3_history"))
 }
 
+/// Evaluate an input of the session and print its value, with the run time if `show_time` is set.
+fn eval_and_print(repl: &mut Repl, input: &str, show_time: bool) {
+    let mut outcome = repl.eval(input);
+    if let EvalOutcome::Value { formatted, .. } = &mut outcome
+        && show_time
+    {
+        let time = format!("({:.3} ms)", repl.run_time.as_secs_f64() * 1000.0);
+        if repl.config.color {
+            formatted.push_str(&format!(" \x1b[90m{time}\x1b[0m"));
+        } else {
+            formatted.push_str(&format!(" {time}"));
+        }
+    }
+    print_eval_outcome(outcome, true);
+}
+
 fn print_eval_outcome(outcome: EvalOutcome, always_print_undef: bool) -> bool {
     match outcome {
         EvalOutcome::Empty => true,
@@ -231,6 +248,7 @@ fn handle_dot_command(
     repl: &mut Repl,
     editor: &mut LineEditor,
     session_inputs: &[String],
+    show_time: &mut bool,
 ) -> Option<bool> {
     let trimmed = line.trim();
     if !trimmed.starts_with('.') {
@@ -323,6 +341,18 @@ fn handle_dot_command(
             } else {
                 eprintln!("Usage: .fuel [number|off]");
             }
+        }
+        ".time" => {
+            match arg {
+                "" => {}
+                "on" => *show_time = true,
+                "off" => *show_time = false,
+                _ => {
+                    eprintln!("Usage: .time [on|off]");
+                    return Some(true);
+                }
+            }
+            println!("Run time: {}", if *show_time { "on" } else { "off" });
         }
         ".stats" => {
             let gs = repl.vm.heap_stats();
@@ -489,6 +519,7 @@ fn main() {
 
     let mut buffer = String::new();
     let mut session_inputs: Vec<String> = Vec::new();
+    let mut show_time = editor.is_tty();
 
     loop {
         let prompt = if buffer.is_empty() {
@@ -523,7 +554,7 @@ fn main() {
             ReadLineResult::Eof => {
                 if !buffer.is_empty() {
                     let pending = std::mem::take(&mut buffer);
-                    print_eval_outcome(repl.eval(&pending), true);
+                    eval_and_print(&mut repl, &pending, show_time);
                 }
                 break;
             }
@@ -542,9 +573,13 @@ fn main() {
             }
             ReadLineResult::Line(line) => {
                 if buffer.is_empty() {
-                    if let Some(keep_running) =
-                        handle_dot_command(&line, &mut repl, &mut editor, &session_inputs)
-                    {
+                    if let Some(keep_running) = handle_dot_command(
+                        &line,
+                        &mut repl,
+                        &mut editor,
+                        &session_inputs,
+                        &mut show_time,
+                    ) {
                         if !keep_running {
                             break;
                         }
@@ -566,8 +601,7 @@ fn main() {
                 let input = std::mem::take(&mut buffer);
                 editor.history.push(&input);
                 session_inputs.push(input.clone());
-                let outcome = repl.eval(&input);
-                print_eval_outcome(outcome, true);
+                eval_and_print(&mut repl, &input, show_time);
             }
         }
     }

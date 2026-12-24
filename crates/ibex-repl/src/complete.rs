@@ -23,16 +23,19 @@ pub const DOT_COMMANDS: &[&str] = &[
     ".clear",
     ".exit",
     ".fuel",
+    ".heap",
     ".help",
     ".imports",
     ".load",
     ".mode",
+    ".profile",
     ".quit",
     ".reload",
     ".reset",
     ".save",
     ".snapshot",
     ".stats",
+    ".time",
 ];
 
 const JS_TS_KEYWORDS: &[&str] = &[
