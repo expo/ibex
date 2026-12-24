@@ -615,7 +615,7 @@ fn llp0015_verus_and_lean_proof_lockstep_parity() {
                 568 => argc == 1,
                 570 => argc == 1,
                 571 => argc == 3,
-                572 => argc == 2 || argc == 3,
+                572 => (1..=3).contains(&argc),
                 574 | 575 => argc == 2,
                 // Classic-script environment operations and shared ESM linkage.
                 586 | 587 | 590 | 592 | 594 | 595 => argc == 1,

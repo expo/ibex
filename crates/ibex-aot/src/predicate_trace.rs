@@ -10,6 +10,19 @@ use std::{collections::BTreeMap, fmt::Write};
 mod rank;
 mod recursive;
 
+// @ref LLP 0037.000#326 — the guest and its prebuilt VM must agree on the weak cache.
+// Android defines __linux__ too. Apple's default lives in dispatch_cell_layout.h.
+const RELATIVE_ABI: &str = "\
+#if !defined(IBEX_JIT) && ((defined(__linux__) && !defined(__ANDROID__) && defined(__x86_64__)) || (defined(__ANDROID__) && defined(__aarch64__)))\n\
+#define IBEX_AOT_RELATIVE 1\n\
+#endif\n";
+
+pub(crate) fn emit_relative_abi(out: &mut String) {
+    if std::env::var("IBEX_AOT_IBEX4_RELATIVE").as_deref() == Ok("1") {
+        out.push_str(RELATIVE_ABI);
+    }
+}
+
 fn ordinary(f: &FuncAnalysis) -> bool {
     f.start == Start::Entry
         && f.handlers.is_empty()
@@ -371,4 +384,60 @@ static __attribute__((noinline)) uint32_t predicate_{id}(VmState *vm,CallFrame*f
 "#).unwrap();
     writeln!(out,"    {{uint32_t spent=predicate_{id}(vm,fp,budget,r0,out_ret);if(spent){{budget-=spent;SAVE_BUDGET();return DISPATCH_OK;}}}}").unwrap();
     Some(())
+}
+
+#[test]
+#[ignore = "requires Clang with cross-target preprocessing"]
+fn relative_cache_matches_guest_target() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    for (target, optional, default) in [
+        ("aarch64-linux-android26", true, false),
+        ("x86_64-linux-android26", false, false),
+        ("armv7a-linux-androideabi26", false, false),
+        ("x86_64-unknown-linux-gnu", true, false),
+        ("aarch64-unknown-linux-gnu", false, false),
+        ("arm64-apple-ios16", false, true),
+        ("arm64-apple-macos13", false, true),
+        ("x86_64-apple-macos13", false, false),
+    ] {
+        for (request, jit) in [(false, false), (true, false), (true, true), (false, true)] {
+            let mut clang = Command::new("clang")
+                .args([
+                    "-target",
+                    target,
+                    "-ffreestanding",
+                    "-E",
+                    "-dM",
+                    "-x",
+                    "c",
+                    "-",
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut input = clang.stdin.take().unwrap();
+            if jit {
+                writeln!(input, "#define IBEX_JIT 1").unwrap();
+            }
+            if request {
+                input.write_all(RELATIVE_ABI.as_bytes()).unwrap();
+            }
+            input
+                .write_all(crate::DISPATCH_CELL_LAYOUT_H.as_bytes())
+                .unwrap();
+            drop(input);
+            let output = clang.wait_with_output().unwrap();
+            assert!(output.status.success(), "{target}");
+            let macros = String::from_utf8(output.stdout).unwrap();
+            let enabled = macros.lines().any(|l| l == "#define IBEX_RELATIVE_PROOF 1");
+            assert_eq!(
+                enabled,
+                !jit && (default || request && optional),
+                "{target}, request={request}, jit={jit}"
+            );
+        }
+    }
 }

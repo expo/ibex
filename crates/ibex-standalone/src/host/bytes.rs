@@ -5,6 +5,7 @@ use ibex_heap::{CellHeader, CellKind, EPT_KIND_BUFFER, TypedArrayCell, TypedArra
 use ibex_value::{HeapPtr32, Value};
 use ibex_vm::{
     Vm,
+    string::is_all_ascii,
     typed_array::{
         alloc_typed_array, alloc_typed_array_view, is_typed_array_detached,
         typed_array_effective_byte_len,
@@ -675,7 +676,9 @@ impl Text {
 
     fn finish(self, vm: &mut Vm) -> Result<Value, Value> {
         match self {
-            Self::Ascii(data) => vm.alloc_ascii_owned(data),
+            // SAFETY: every constructor of this variant checks its bytes or
+            // produces only ASCII.
+            Self::Ascii(data) => unsafe { vm.alloc_pure_ascii_owned(data) },
             Self::Wide(data) => vm.alloc_utf16_raw(data),
         }
         .map(Value::from_string)
@@ -684,11 +687,29 @@ impl Text {
 }
 
 pub(super) fn file_text(vm: &mut Vm, data: Vec<u8>) -> Result<Value, Value> {
-    if data.is_ascii() {
+    if is_all_ascii(&data) {
         Text::Ascii(data).finish(vm)
     } else {
         Text::wide(&data).finish(vm)
     }
+}
+
+/// Copy `data` if it is all ASCII. Checking each block just before copying it
+/// reads a large buffer from memory once instead of twice.
+fn ascii_copy(data: &[u8]) -> Option<Vec<u8>> {
+    let first = data.len().min(16 * 1024);
+    if !is_all_ascii(&data[..first]) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(data.len());
+    out.extend_from_slice(&data[..first]);
+    for block in data[first..].chunks(16 * 1024) {
+        if !is_all_ascii(block) {
+            return None;
+        }
+        out.extend_from_slice(block);
+    }
+    Some(out)
 }
 
 fn hex(data: &[u8]) -> Text {
@@ -750,8 +771,7 @@ pub(super) fn encode(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
     let len = data.len();
     // The result owns its bytes before charging fuel or allocating on the heap.
     let text = match mode.as_f64() {
-        Some(0.0) if data.is_ascii() => Text::Ascii(data.to_vec()),
-        Some(0.0) => Text::wide(data),
+        Some(0.0) => ascii_copy(data).map_or_else(|| Text::wide(data), Text::Ascii),
         Some(1.0) => hex(data),
         Some(2.0) => Text::Ascii(base64_simd::STANDARD.encode_to_string(data).into_bytes()),
         Some(3.0) => Text::Ascii(
@@ -759,8 +779,7 @@ pub(super) fn encode(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
                 .encode_to_string(data)
                 .into_bytes(),
         ),
-        Some(4.0) if data.is_ascii() => Text::Ascii(data.to_vec()),
-        Some(4.0) => Text::Wide(widen(data)),
+        Some(4.0) => ascii_copy(data).map_or_else(|| Text::Wide(widen(data)), Text::Ascii),
         Some(5.0) => Text::Ascii(data.iter().map(|b| b & 127).collect()),
         // Drop the odd trailing byte without replacing unpaired surrogates.
         Some(6.0) => Text::Wide(data[..len & !1].to_vec()),

@@ -85,20 +85,35 @@ pub(super) fn normalize(vm: &mut Vm, receiver: Value, args: &[Value]) -> Result<
     let mut scope = vm.root_scope();
     let form = scope.root(args.first().copied().unwrap_or(Value::UNDEFINED));
     let text = to_primitive(scope.vm(), receiver, PrimHint::String)?;
-    let source = value_to_utf16_units(scope.vm(), text)?;
+    let text = if text.is_string() {
+        text
+    } else {
+        let units = value_to_utf16_units(scope.vm(), text)?;
+        Value::from_string(alloc_utf16_units(scope.vm(), &units)?)
+    };
+    let text = scope.root(text);
     let form = scope.get(form);
-    let vm = scope.vm();
     let name = if form.is_undefined() {
         "NFC".to_owned()
     } else {
-        to_string_val(vm, form)?
+        to_string_val(scope.vm(), form)?
     };
+    let text = scope.get(text);
+    let vm = scope.vm();
     if !matches!(name.as_str(), "NFC" | "NFD" | "NFKC" | "NFKD") {
         return Err(
             vm.make_range_error("The normalization form should be one of NFC, NFD, NFKC, NFKD.")
         );
     }
 
+    // SAFETY: read a live string before anything can collect it.
+    let (raw, wide, _, _) =
+        unsafe { ibex_vm::string::string_parts(&vm.heap, text.as_ptr().unwrap()) };
+    // No form changes ASCII, and NFC changes no Latin-1 character.
+    if !wide && (name == "NFC" || ibex_vm::string::is_all_ascii(raw)) {
+        return Ok(text);
+    }
+    let source = value_to_utf16_units(vm, text)?;
     // Unpaired surrogates survive verbatim and separate normalization runs.
     let mut result = Vec::with_capacity(source.len());
     let mut chars = char::decode_utf16(source).peekable();

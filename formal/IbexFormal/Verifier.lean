@@ -668,7 +668,7 @@ def isAllowedCallBuiltin (bid argc : Nat) : Bool :=
   | 568 => argc == 1
   | 570 => argc == 1
   | 571 => argc == 3
-  | 572 => argc == 2 || argc == 3
+  | 572 => argc == 1 || argc == 2 || argc == 3
   | 574 => argc == 2
   | 575 => argc == 2
   | 586 | 587 | 590 | 592 | 594 | 595 => argc == 1
