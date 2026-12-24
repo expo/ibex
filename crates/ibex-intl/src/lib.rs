@@ -27,6 +27,9 @@ pub use list_format::{
 };
 mod plural_rules;
 pub use plural_rules::{PluralRulesOptions, PluralSelector, ResolvedPluralRulesOptions};
+mod supported_locales;
+use supported_locales::parse_supported;
+pub use supported_locales::supported_locales;
 
 /// Error kind raised by ECMA-402 option resolution (`RangeError` vs `TypeError`).
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -79,12 +82,12 @@ pub fn get_canonical_locales(tags: &[String]) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
-/// Resolve the first representable locale, falling back to the realm default and then en-US.
+/// Resolve the first supported locale, falling back to the realm default and then en-US.
 pub fn resolve_locale(
     requested: &[String],
     default_locale: &str,
 ) -> Result<(Locale, String), String> {
-    let supported = |tag: String| tag.parse::<Locale>().ok().map(|loc| (loc, tag));
+    let supported = |tag: String| parse_supported(&tag).map(|loc| (loc, tag));
     Ok(get_canonical_locales(requested)?
         .into_iter()
         .find_map(supported)

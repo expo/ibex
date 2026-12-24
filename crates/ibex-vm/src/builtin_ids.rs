@@ -311,6 +311,8 @@ pub enum BuiltinId {
     #[cfg(feature = "intl")]
     IntlListFormatResolvedOptions = 388,
     #[cfg(feature = "intl")]
+    IntlSupportedLocalesOf = 389,
+    #[cfg(feature = "intl")]
     IntlGetCanonicalLocales = 390,
     #[cfg(feature = "intl")]
     IntlNumberFormatCtor = 391,
@@ -821,6 +823,8 @@ impl BuiltinId {
             387 => Self::IntlListFormatFormatToParts,
             #[cfg(feature = "intl")]
             388 => Self::IntlListFormatResolvedOptions,
+            #[cfg(feature = "intl")]
+            389 => Self::IntlSupportedLocalesOf,
             #[cfg(feature = "intl")]
             390 => Self::IntlGetCanonicalLocales,
             #[cfg(feature = "intl")]
@@ -1351,7 +1355,9 @@ impl BuiltinId {
             Self::DateSetHours | Self::DateSetUtcHours => 4,
             Self::DateCtor | Self::DateUtc => 7,
             #[cfg(feature = "intl")]
-            Self::IntlListFormatFormat
+            Self::IntlGetCanonicalLocales
+            | Self::IntlSupportedLocalesOf
+            | Self::IntlListFormatFormat
             | Self::IntlListFormatFormatToParts
             | Self::IntlPluralRulesSelect => 1,
             _ => 0,
