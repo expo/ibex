@@ -1,12 +1,11 @@
 name: Mobile Size
 
 # Reports Ibex's size on phones. It does not block: rules/RULES.md allows five blocking checks.
-# Pull requests report Android. Pushes to main report iOS, so that pull requests do not wait for
-# the few macOS runners.
+# Pull requests report Android. iOS is reported once a day, because there are few macOS runners.
 on:
   pull_request:
     branches: [main]
-    paths: &paths
+    paths:
       - "crates/**"
       - "Cargo.toml"
       - "Cargo.lock"
@@ -14,35 +13,45 @@ on:
       - "bench/mobile-size/**"
       - "scripts/mobile-size.sh"
       - ".github/workflows/mobile-size.yml"
-  push:
-    branches: [main]
-    paths: *paths
+  schedule:
+    - cron: "30 5 * * *"
+  workflow_dispatch:
 
 permissions:
+  actions: read
   contents: read
 
 concurrency:
-  group: mobile-size-${{ github.event_name == 'push' && github.sha || github.ref }}
+  group: mobile-size-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   size:
-    name: Size (${{ github.event_name == 'push' && 'ios' || 'android' }})
-    runs-on: ${{ github.event_name == 'push' && 'macos-latest' || 'ubuntu-latest' }}
+    name: Size (${{ github.event_name == 'pull_request' && 'android' || 'ios' }})
+    runs-on: ${{ github.event_name == 'pull_request' && 'ubuntu-latest' || 'macos-latest' }}
     env:
-      PLATFORM: ${{ github.event_name == 'push' && 'ios' || 'android' }}
+      PLATFORM: ${{ github.event_name == 'pull_request' && 'android' || 'ios' }}
     steps:
-      # The first parent is the base of a pull request's merge, or main before the push.
       - uses: actions/checkout@v4
         with:
           fetch-depth: 2
       - uses: dtolnay/rust-toolchain@1.99.1
         with:
-          targets: ${{ github.event_name == 'push' && 'aarch64-apple-ios' || 'aarch64-linux-android' }}
+          targets: ${{ github.event_name == 'pull_request' && 'aarch64-linux-android' || 'aarch64-apple-ios' }}
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: ". -> target/mobile-size/${{ env.PLATFORM }}"
-      - name: Measure this change and its base
+      # A pull request's base is the first parent of its merge. The daily run's base is the commit
+      # that the last successful daily run measured, so a cancelled run leaves no gap.
+      - name: Measure this revision and its base
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -o pipefail
-          scripts/mobile-size.sh "$PLATFORM" HEAD^1 | tee -a "$GITHUB_STEP_SUMMARY"
+          base=HEAD^1
+          if [[ "$PLATFORM" == ios ]]; then
+            base="$(gh run list --workflow mobile-size.yml --event schedule --status success \
+              --limit 1 --json headSha --jq '.[].headSha')"
+            [[ -z "$base" ]] || git fetch --quiet --depth=1 origin "$base"
+          fi
+          scripts/mobile-size.sh "$PLATFORM" "$base" | tee -a "$GITHUB_STEP_SUMMARY"

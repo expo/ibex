@@ -1,0 +1,110 @@
+// @ref LLP 0037.000.001#22-measure-arm64-value-transfers — standalone experiment.
+// Callers supply live roots with checked classes. These functions only check word bits.
+// Discard the output on false, including any prefix already written. No safepoints.
+use planner
+
+// Wrapping subtraction checks both ends of the tagged offset range.
+fn object_word(raw: u64) -> bool:
+	return raw -% 0xfffe000000000002 <= 0xfffffffd
+
+fn nullable_object(raw: u64) -> bool:
+	return object_word(raw) or raw == 0xfff9800000000000 or raw == 0xfffa000000000000
+
+// Called after nullable_object. Keep payloads zero and one for undefined and null.
+fn nullable_payload(raw: u64) -> u32:
+	if object_word(raw): return u32(raw & 0xffffffff)
+	if raw == 0xfffa000000000000: return 1
+	return 0
+
+law same_reference(raw: u64):
+	assert nullable_object(raw) == encodable(OBJECT_OFFSET, raw)
+	if nullable_object(raw):
+		let saved = u64(nullable_payload(raw))
+		assert saved == pack_value(OBJECT_OFFSET, raw)
+		assert restore_value(OBJECT_OFFSET, saved) == raw
+
+pub fn save_nullable_objects(words: u64[], edit payloads: u32[]) -> bool:
+	ships no check, no call, 13 a turn
+	if words.len != payloads.len: return false
+	for i in 0..<words.len:
+		let x = words[i]
+		if not nullable_object(x): return false
+		payloads[i] = nullable_payload(x)
+	return true
+
+pub fn resume_nullable_objects(payloads: u32[], edit words: u64[]) -> bool:
+	ships no check, no call, 9 a turn
+	if words.len != payloads.len: return false
+	for i in 0..<payloads.len:
+		words[i] = restore_value(OBJECT_OFFSET, u64(payloads[i]))
+	return true
+
+law object_offset_only(raw: u64):
+	assert object_word(raw) == (encodable(OBJECT_OFFSET, raw) and raw != 0xfff9800000000000 and raw != 0xfffa000000000000)
+	if object_word(raw):
+		let word = raw & 0xffffffff
+		assert word >= 2
+		assert pack_value(OBJECT_OFFSET, raw) == word
+		assert raw == (word | 0xfffe000000000000)
+
+law relocated_offset(word: u32):
+	if word >= 2:
+		let raw = u64(word) | 0xfffe000000000000
+		assert restore_value(OBJECT_OFFSET, u64(word)) == raw
+		assert object_word(raw)
+
+// The narrow path rejects both sentinels, even after relocation.
+pub fn save_objects(words: u64[], edit payloads: u32[]) -> bool:
+	ships no check, no call, 9 a turn
+	if words.len != payloads.len: return false
+	for i in 0..<words.len:
+		let x = words[i]
+		if not object_word(x): return false
+		payloads[i] = u32(x & 0xffffffff)
+	return true
+
+pub fn resume_objects(payloads: u32[], edit words: u64[]) -> bool:
+	ships no check, no call, 9 a turn
+	if words.len != payloads.len: return false
+	for i in 0..<payloads.len:
+		let offset = payloads[i]
+		if offset < 2: return false
+		words[i] = pointer_tag(OBJECT_OFFSET) | u64(offset)
+	return true
+
+// One call for nonconsecutive live values. Positions refer to an immutable
+// recovery layout. Source words and result storage must be disjoint.
+fn follows(next: u32, previous: u32, size: u32) -> bool:
+	return next >= previous and next < size
+
+law advance_slot(next: u32, previous: u32, size: u32):
+	if follows(next, previous, size):
+		assert next < size
+		assert next +% 1 > previous
+		assert next +% 1 <= size
+
+pub fn gather_objects(words: u64[], positions: u8[], edit payloads: u32[]) -> bool:
+	ships no check, no call, 12 a turn
+	if positions.len != payloads.len: return false
+	var lower: u32 = 0
+	for i in 0..<positions.len:
+		let j = u32(positions[i])
+		if not follows(j, lower, words.len): return false
+		lower = j + 1
+		let x = words[j]
+		if not object_word(x): return false
+		payloads[i] = u32(x & 0xffffffff)
+	return true
+
+pub fn scatter_objects(payloads: u32[], positions: u8[], edit words: u64[]) -> bool:
+	ships no check, no call, 12 a turn
+	if positions.len != payloads.len: return false
+	var lower: u32 = 0
+	for i in 0..<positions.len:
+		let j = u32(positions[i])
+		if not follows(j, lower, words.len): return false
+		lower = j + 1
+		let offset = payloads[i]
+		if offset < 2: return false
+		words[j] = pointer_tag(OBJECT_OFFSET) | u64(offset)
+	return true

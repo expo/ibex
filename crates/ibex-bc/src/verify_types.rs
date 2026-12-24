@@ -96,9 +96,26 @@ pub(super) fn verify_heap_operands(
         }
         return Ok(UpvalDemands::default());
     }
+    ANALYZE_SCRATCH.with(|cell| {
+        if let Ok(mut borrowed) = cell.try_borrow_mut() {
+            let guard = AnalyzeScratchGuard(&mut borrowed);
+            verify_heap_operands_with_scratch(module, func_id, decoded, cache, guard.0)
+        } else {
+            let mut local = AnalyzeScratch::default();
+            verify_heap_operands_with_scratch(module, func_id, decoded, cache, &mut local)
+        }
+    })
+}
+
+fn verify_heap_operands_with_scratch(
+    module: &ModuleView<'_>,
+    func_id: u32,
+    decoded: &DecodedFunction,
+    cache: Option<&mut VerifyCache>,
+    scratch: &mut AnalyzeScratch,
+) -> Result<UpvalDemands, VerifyError> {
     let mut child_demands: HashMap<u32, UpvalDemands> = HashMap::new();
     let mut newly_converged: Vec<(u32, UpvalDemands, bool)> = Vec::new();
-    let mut scratch = AnalyzeScratch::default();
     if !decoded.closure_targets.is_empty() {
         // Discover reachable uncached closure targets that declare upvalues and compute their
         // upvalue-kind demands to a monotone fixpoint using a bottom-up dependency worklist.
@@ -175,8 +192,9 @@ pub(super) fn verify_heap_operands(
                     && cache.is_some()
                     && d.closure_targets.iter().all(|target| {
                         target_decoded.get(target).is_some_and(|(_, complete)| *complete)
+                            || cache.as_deref().is_some_and(|c| c.verified_child(*target))
                     });
-                let cur = match analyze_fn_types(module, id, d, &child_demands, ready, &mut scratch) {
+                let cur = match analyze_fn_types(module, id, d, &child_demands, ready, scratch) {
                     Ok(demands) => {
                         if ready && let Some((_, complete)) = target_decoded.get_mut(&id) {
                             *complete = true;
@@ -185,7 +203,7 @@ pub(super) fn verify_heap_operands(
                     }
                     // Delay incomplete-closure diagnostics until first entry, as before.
                     Err(error) if ready && error.kind == "inst.closure_uninit" => {
-                        analyze_fn_types(module, id, d, &child_demands, false, &mut scratch)?
+                        analyze_fn_types(module, id, d, &child_demands, false, scratch)?
                     }
                     Err(error) => return Err(error),
                 };
@@ -218,7 +236,7 @@ pub(super) fn verify_heap_operands(
         }
     }
 
-    let my_demands = analyze_fn_types(module, func_id, decoded, &child_demands, true, &mut scratch)?;
+    let my_demands = analyze_fn_types(module, func_id, decoded, &child_demands, true, scratch)?;
     if let Some(c) = cache {
         for (tid, d, complete) in newly_converged {
             c.set(tid, d, complete);
@@ -238,6 +256,62 @@ struct AnalyzeScratch {
     in_worklist: Vec<bool>,
     worklist: VecDeque<usize>,
     state_regs: Vec<RegType>,
+    initial: Vec<Option<InitialType>>,
+}
+
+const ANALYZE_SLOTS_CAP_LIMIT: usize = 4096;
+const ANALYZE_SMALL_CAP_LIMIT: usize = 512;
+
+impl AnalyzeScratch {
+    fn trim(&mut self) {
+        self.leader_states.slots.clear();
+        if self.leader_states.slots.capacity() > ANALYZE_SLOTS_CAP_LIMIT {
+            self.leader_states.slots = Vec::new();
+        }
+        self.leader_states.offsets.clear();
+        if self.leader_states.offsets.capacity() > ANALYZE_SMALL_CAP_LIMIT {
+            self.leader_states.offsets = Vec::new();
+        }
+        self.leader_states.next = 0;
+        self.leader_states.leaders = 0;
+        self.leader_masks.clear();
+        if self.leader_masks.capacity() > ANALYZE_SMALL_CAP_LIMIT {
+            self.leader_masks = Vec::new();
+        }
+        self.leader_visited.clear();
+        if self.leader_visited.capacity() > ANALYZE_SMALL_CAP_LIMIT {
+            self.leader_visited = Vec::new();
+        }
+        self.in_worklist.clear();
+        if self.in_worklist.capacity() > ANALYZE_SMALL_CAP_LIMIT {
+            self.in_worklist = Vec::new();
+        }
+        self.worklist.clear();
+        if self.worklist.capacity() > ANALYZE_SMALL_CAP_LIMIT {
+            self.worklist = VecDeque::new();
+        }
+        self.state_regs.clear();
+        if self.state_regs.capacity() > ANALYZE_SMALL_CAP_LIMIT {
+            self.state_regs = Vec::new();
+        }
+        self.initial.clear();
+        if self.initial.capacity() > ANALYZE_SMALL_CAP_LIMIT {
+            self.initial = Vec::new();
+        }
+    }
+}
+
+struct AnalyzeScratchGuard<'a>(&'a mut AnalyzeScratch);
+
+impl Drop for AnalyzeScratchGuard<'_> {
+    fn drop(&mut self) {
+        self.0.trim();
+    }
+}
+
+std::thread_local! {
+    static ANALYZE_SCRATCH: std::cell::RefCell<AnalyzeScratch> =
+        std::cell::RefCell::new(AnalyzeScratch::default());
 }
 
 // @ref LLP 0007.012#2.3 — allocate a block-entry column only when a
@@ -308,14 +382,27 @@ impl InitialType {
 struct RegState<'a> {
     regs: &'a mut [RegType],
     masks: RegMasks,
-    initial: [Option<InitialType>; 256],
+    initial: &'a mut [Option<InitialType>],
 }
 
 impl<'a> RegState<'a> {
-    fn reset(buf: &'a mut Vec<RegType>, nr: usize) -> Self {
+    fn reset(
+        buf: &'a mut Vec<RegType>,
+        initial_buf: &'a mut Vec<Option<InitialType>>,
+        nr: usize,
+        single_block: bool,
+    ) -> Self {
         buf.clear();
         buf.resize(nr, RegType::Any);
-        Self { regs: buf.as_mut_slice(), masks: RegMasks::default(), initial: [None; 256] }
+        initial_buf.clear();
+        if !single_block {
+            initial_buf.resize(nr, None);
+        }
+        Self {
+            regs: buf.as_mut_slice(),
+            masks: RegMasks::default(),
+            initial: initial_buf.as_mut_slice(),
+        }
     }
     #[inline(always)]
     fn get(&self, r: usize) -> &RegType { &self.regs[r] }
@@ -326,6 +413,9 @@ impl<'a> RegState<'a> {
             return;
         }
         self.regs[r] = ty;
+        if self.initial.is_empty() {
+            return;
+        }
         let bit = 1u64 << (r & 63);
         let word = r >> 6;
         self.masks.remembered[word] &= !bit;
@@ -532,7 +622,7 @@ fn analyze_fn_types(
     }
     worklist.push_back(0usize);
     let mut my_demands = UpvalDemands::default();
-    let mut state = RegState::reset(&mut scratch.state_regs, nr);
+    let mut state = RegState::reset(&mut scratch.state_regs, &mut scratch.initial, nr, single_block);
 
     let join_into = |target_idx: usize,
                      incoming: &RegState,
@@ -1119,7 +1209,7 @@ fn analyze_fn_types(
             }
             if falls_through && idx + 1 < n_insts {
                 let next_idx = idx + 1;
-                if decoded.leader_id[next_idx] != u32::MAX {
+                if !single_block && decoded.leader_id[next_idx] != u32::MAX {
                     join_into(
                         next_idx,
                         &state,

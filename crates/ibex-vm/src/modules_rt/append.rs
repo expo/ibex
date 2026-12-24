@@ -281,7 +281,11 @@ pub(super) fn classify(f: &crate::abi::FuncExecMeta, code: &[u8]) -> Option<(u8,
         };
         return Some((crate::abi::aot_kind::APPEND_LEAF, u32::from(leaf.capture) | result << 8));
     }
-    if f.num_ics == 0 || !code.contains(&(Opcode::CallThis1 as u8)) {
+    if f.num_ics == 0
+        || !code.contains(&(Opcode::CallThis1 as u8))
+        || !code.contains(&(Opcode::GetLength as u8))
+        || !code.contains(&(Opcode::GetByVal as u8))
+    {
         return None;
     }
     let mut pc = 0;

@@ -920,7 +920,7 @@ pub(crate) fn is_space_cp(cp: u32) -> bool {
 // Recursive-descent ES2024 RegExp parser -> AST -> Bytecode compiler
 // =============================================================================
 
-use crate::regexp_parse::{Ast, Parser};
+use crate::regexp_parse::{Ast, parse_pattern};
 
 struct Compiler {
     flags: u32,
@@ -961,8 +961,12 @@ impl Compiler {
             Ast::WordBoundary(neg) => ops.push(Op::WordBoundary(*neg)),
             Ast::Backref(n) => ops.push(Op::Backref(*n as u16)),
             Ast::NamedBackref(name) => {
-                if let Some(&(_, idx)) = self.named_groups.iter().find(|(n, _)| n == name) {
-                    ops.push(Op::Backref(idx as u16));
+                // At most one of these groups took part. The others match the empty string.
+                let start = ops.len();
+                let groups = self.named_groups.iter().filter(|(n, _)| n == name);
+                ops.extend(groups.map(|&(_, idx)| Op::Backref(idx as u16)));
+                if ops.len() == start {
+                    self.error = Some("Unknown group name in RegExp".into());
                 }
             }
             Ast::Seq(items) => {
@@ -1366,11 +1370,7 @@ fn extract_first_ascii_mask(ast: &Ast, icase: bool, unicode: bool) -> Option<([u
 
 /// Compile a JS RegExp pattern and flag bitmask into a `CompiledRegExp`.
 pub fn compile_regexp(source: &str, flags: u32) -> Result<CompiledRegExp, String> {
-    let mut parser = Parser::new(source, flags);
-    let ast = parser.parse_disjunction()?;
-    if parser.pos != parser.units.len() {
-        return Err("Unmatched ')' in RegExp".into());
-    }
+    let (parser, ast) = parse_pattern(source, flags)?;
     if (flags & FLAG_U) != 0 {
         validate_unicode_backrefs(&ast, parser.num_captures)?;
     }
