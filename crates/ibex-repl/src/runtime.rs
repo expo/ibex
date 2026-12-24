@@ -8,7 +8,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use ibex_compile::{CompileOptions, ImportKind, compile_source, compile_with_resolver};
+use ibex_compile::{
+    CompileOptions, ImportKind, ModuleFormat, compile_source, compile_with_resolver,
+};
 use ibex_heap::{CellHeader, CellKind, PromiseCell};
 use ibex_value::Value;
 use ibex_vm::promise::{
@@ -29,6 +31,7 @@ const OP_CLEAR_TIMEOUT: u16 = 2;
 const OP_SET_INTERVAL: u16 = 3;
 const OP_CLEAR_INTERVAL: u16 = 4;
 const OP_QUEUE_MICROTASK: u16 = 5;
+const OP_REQUIRE: u16 = 6;
 const MAX_ACTIVE_TIMERS: usize = 10_000;
 
 fn repl_native_mod_id(vm: &mut Vm) -> u16 {
@@ -287,6 +290,7 @@ impl Repl {
             ("setInterval", OP_SET_INTERVAL, true),
             ("clearInterval", OP_CLEAR_INTERVAL, true),
             ("queueMicrotask", OP_QUEUE_MICROTASK, true),
+            ("require", OP_REQUIRE, false),
         ];
 
         for &(name, op_id, enumerable) in defs {
@@ -801,6 +805,7 @@ fn repl_native_dispatch(
         OP_SET_INTERVAL => native_set_timer(vm, args, true),
         OP_CLEAR_INTERVAL => native_clear_timer(vm, args),
         OP_QUEUE_MICROTASK => native_queue_microtask(vm, args),
+        OP_REQUIRE => native_repl_require(vm, args),
         _ => Err(vm.make_type_error("unknown REPL host op")),
     }
 }
@@ -829,27 +834,65 @@ fn make_resolved_promise(vm: &mut Vm, value: Value) -> Result<Value, Value> {
 }
 
 fn native_repl_import(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
-    let spec_val = args.first().copied().unwrap_or(Value::UNDEFINED);
-    let spec = vm.format_value(spec_val);
+    let loaded = resolve_module(vm, args, ImportKind::Esm)
+        .and_then(|(resolver, path)| load_module(vm, resolver, path));
+    match loaded {
+        Ok(module) if is_promise(vm, module) => Ok(module),
+        Ok(namespace) => make_resolved_promise(vm, namespace),
+        Err(reason) => make_rejected_promise(vm, reason),
+    }
+}
 
-    let Some(cwd) = with_active_host(|h| h.borrow().cwd.clone()) else {
-        let err = vm.make_type_error("REPL module loader is not active");
-        return make_rejected_promise(vm, err);
-    };
-
-    let mut resolver = FsModuleResolver::new(cwd);
-    let canonical = match resolver.resolve_path(&spec, None, ImportKind::Esm) {
-        Ok(p) => p,
-        Err(e) => {
-            let err = vm.make_error_with_proto(
-                vm.roots.intrinsics.error_proto,
-                "Error",
-                &format!("Cannot find module '{spec}': {e}"),
-            );
-            return make_rejected_promise(vm, err);
+/// `require(specifier)`: `module.exports` of a CommonJS or JSON module, or the namespace of an ES
+/// module. It shares the module cache with `import`.
+fn native_repl_require(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
+    let (resolver, path) = resolve_module(vm, args, ImportKind::CjsRequire)?;
+    let is_esm = resolver.format(&path) == Some(ModuleFormat::Esm);
+    let module = load_module(vm, resolver, path)?;
+    let namespace = match inspect_promise(vm, module) {
+        None => module,
+        Some(PromiseState::Fulfilled(namespace)) => namespace,
+        Some(PromiseState::Rejected(reason)) => return Err(reason),
+        Some(PromiseState::Pending) => {
+            return Err(vm.make_type_error(
+                "require() cannot load a module that waits in top-level await. Use `await import(...)`",
+            ));
         }
     };
+    if is_esm {
+        return Ok(namespace);
+    }
+    let default = vm.roots.atoms.intern("default");
+    Ok(ibex_vm::object::get_prop_by_atom(vm, namespace, default))
+}
 
+fn resolve_module(
+    vm: &mut Vm,
+    args: &[Value],
+    kind: ImportKind,
+) -> Result<(FsModuleResolver, PathBuf), Value> {
+    let spec_val = args.first().copied().unwrap_or(Value::UNDEFINED);
+    let spec = vm.format_value(spec_val);
+    let Some(cwd) = with_active_host(|h| h.borrow().cwd.clone()) else {
+        return Err(vm.make_type_error("REPL module loader is not active"));
+    };
+    let resolver = FsModuleResolver::new(cwd);
+    match resolver.resolve_path(&spec, None, kind) {
+        Ok(path) => Ok((resolver, path)),
+        Err(e) => Err(vm.make_error_with_proto(
+            vm.roots.intrinsics.error_proto,
+            "Error",
+            &format!("Cannot find module '{spec}': {e}"),
+        )),
+    }
+}
+
+/// Run a module, or take it from the cache. Returns its namespace, or a promise for it.
+fn load_module(
+    vm: &mut Vm,
+    mut resolver: FsModuleResolver,
+    canonical: PathBuf,
+) -> Result<Value, Value> {
     // Check cache first (evicting any previously rejected pending promise).
     let cached_val = with_active_host(|h| {
         let h = h.borrow();
@@ -876,7 +919,7 @@ fn native_repl_import(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
                 return Ok(val);
             }
         } else {
-            return make_resolved_promise(vm, val);
+            return Ok(val);
         }
     }
 
@@ -899,10 +942,7 @@ fn native_repl_import(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
 
     let ibc = match compile_with_resolver(&entry_str, &mut resolver, &opts) {
         Ok(bytes) => bytes,
-        Err(e) => {
-            let err = vm.make_syntax_error(&e.to_string());
-            return make_rejected_promise(vm, err);
-        }
+        Err(e) => return Err(vm.make_syntax_error(&e.to_string())),
     };
 
     match vm.run_module(ibc) {
@@ -918,7 +958,7 @@ fn native_repl_import(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
                                 is_promise: false,
                             },
                         );
-                        make_resolved_promise(vm, ns)
+                        Ok(ns)
                     }
                     Some(PromiseState::Rejected(_)) => {
                         // Do not cache rejected modules.
@@ -945,24 +985,20 @@ fn native_repl_import(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
                         is_promise: false,
                     },
                 );
-                make_resolved_promise(vm, result_val)
+                Ok(result_val)
             }
         }
         Err(VmError::Thrown(fallback)) => {
-            let exc = if !vm.roots.pending_exception.is_undefined() {
-                vm.roots.pending_exception
+            if !vm.roots.pending_exception.is_undefined() {
+                Err(vm.roots.pending_exception)
             } else {
-                vm.make_error_with_proto(vm.roots.intrinsics.error_proto, "Error", &fallback)
-            };
-            make_rejected_promise(vm, exc)
+                let proto = vm.roots.intrinsics.error_proto;
+                Err(vm.make_error_with_proto(proto, "Error", &fallback))
+            }
         }
         Err(other) => {
-            let err = vm.make_error_with_proto(
-                vm.roots.intrinsics.error_proto,
-                "Error",
-                &other.to_string(),
-            );
-            make_rejected_promise(vm, err)
+            let proto = vm.roots.intrinsics.error_proto;
+            Err(vm.make_error_with_proto(proto, "Error", &other.to_string()))
         }
     }
 }
