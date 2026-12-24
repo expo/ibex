@@ -452,7 +452,7 @@ fn validate_snapshot_image(
                 .kind()
                 .ok_or_else(|| VmError::Verify("unknown IBS0 CellKind".into()))?;
             let flags = hdr.flags();
-            // Bit 12 is FLAG_DATAVIEW on ObjectCell, FLAG_NF_BOUND_PTR on NativeFn, C-adopted sentinel on Promise, and FLAG_HOST_ARENA on StringExternal/ArrayBuffer.
+            // Bit 12 is FLAG_DATAVIEW on ObjectCell, FLAG_NF_BOUND_PTR on NativeFn, C-adopted sentinel on Promise, FLAG_PROXY_HOST on Proxy (rejected on save and restore), and FLAG_HOST_ARENA on StringExternal/ArrayBuffer.
             if (flags & (FLAG_FORWARDED | FLAG_REMEMBERED)) != 0
                 || ((flags & FLAG_HOST_ARENA) != 0
                     && !matches!(kind, CellKind::Object | CellKind::Promise | CellKind::NativeFn))

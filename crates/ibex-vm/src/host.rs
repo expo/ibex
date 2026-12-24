@@ -530,6 +530,46 @@ pub(crate) struct ExternalNativeEntry {
     pub(crate) func: ExternalNativeFn,
 }
 
+/// Native host-object property hooks invoked directly for unrevoked `ProxyCell`s carrying
+/// `FLAG_PROXY_HOST`.
+///
+/// # GC and semantics contract
+/// - Callers pass `proxy_ptr`, `value`, and `receiver` as unrooted copies. Any hook that
+///   allocates on the GC heap or re-enters JS must root them before allocating and reload the
+///   relocated pointers afterward.
+/// - Hooks bypass ES2024 Proxy post-trap invariant checks (intended for host objects backed by
+///   native state).
+/// - When the proxy sits on a prototype chain, `receiver` may differ from `proxy_ptr`.
+/// - Hook calls enforce the same pre/post deadline, interrupt-abort, OOM, and root-balance checks
+///   as [`Vm::dispatch_native`], and intentionally do not emit `ProfilerSink` `on_native_enter` /
+///   `on_native_exit` events (they represent property operations rather than function calls).
+#[derive(Copy, Clone)]
+pub struct NativeProxyHooks {
+    pub get: fn(&mut Vm, ibex_value::HeapPtr32, u32, Value) -> Result<Value, Value>,
+    pub set: fn(&mut Vm, ibex_value::HeapPtr32, u32, Value, Value) -> Result<bool, Value>,
+}
+
+/// Per-VM host extension hooks.
+///
+/// In-place `Vm::reset_from_template` preserves `fast_ctx` and `native_proxy_hooks`, whereas
+/// `Vm::from_template` starts with `VmHostExt::default()` (flagged proxies fall back to their JS
+/// traps until hooks are re-installed). Because template reset clears `host_roots` and replaces
+/// the heap image, any host-root handles or heap offsets cached behind `fast_ctx` are stale after
+/// a reset and must be refreshed by the embedder.
+pub struct VmHostExt {
+    pub fast_ctx: *mut core::ffi::c_void,
+    pub native_proxy_hooks: Option<NativeProxyHooks>,
+}
+
+impl Default for VmHostExt {
+    fn default() -> Self {
+        Self {
+            fast_ctx: core::ptr::null_mut(),
+            native_proxy_hooks: None,
+        }
+    }
+}
+
 /// Register a stateless external native dispatcher function on `vm` and return its `u16` module ID.
 /// Idempotent: registering the same function pointer again returns its existing ID.
 pub fn register_external_native(vm: &mut Vm, f: ExternalNativeFn) -> u16 {
@@ -574,6 +614,38 @@ pub fn register_named_external_native(vm: &mut Vm, name: &'static str, f: Extern
         func: f,
     });
     id as u16
+}
+
+pub(crate) fn call_external_native_rooted(
+    vm: &mut Vm,
+    func: ExternalNativeFn,
+    this_val: Value,
+    raw_args: &[Value],
+    op_id: u16,
+) -> Result<Value, Value> {
+    let mut scope = vm.root_scope();
+    let (h_this, h_args) = (scope.root(this_val), scope.root_slice(raw_args));
+    let (live_this, n) = (scope.get(h_this), raw_args.len());
+    let mut stack_args = [Value::UNDEFINED; 8];
+    let mut heap_args: Option<crate::root::VmScratch<Value>> = None;
+    let live_args: &[Value] = if n <= 8 {
+        for (i, slot) in stack_args.iter_mut().enumerate().take(n) {
+            *slot = scope.slice_get(h_args, i);
+        }
+        &stack_args[..n]
+    } else {
+        let Ok(s) = scope.try_slice_to_scratch(h_args) else {
+            scope.vm().state.status = crate::abi::DISPATCH_OOM;
+            return Err(Value::UNDEFINED);
+        };
+        heap_args = Some(s);
+        heap_args.as_ref().unwrap().as_slice()
+    };
+    let r = func(scope.vm(), live_this, live_args, op_id);
+    if let Some(s) = heap_args {
+        s.release(&mut scope.vm().heap);
+    }
+    r
 }
 
 pub(crate) fn lookup_external_native(vm: &Vm, mod_id: usize) -> Option<ExternalNativeFn> {
@@ -701,6 +773,12 @@ pub fn alloc_external_native_method(
 }
 
 impl Vm {
+    /// Whether any construct call is active. Lets a native skip [`Self::take_external_new_target`].
+    #[inline(always)]
+    pub fn has_construct_targets(&self) -> bool {
+        !self.construct_targets.is_empty()
+    }
+
     /// Consume `new.target` when invoked via `new` or `Reflect.construct` on an external native
     /// constructor (`None` when invoked as an ordinary function call).
     pub fn take_external_new_target(&mut self) -> Option<Value> {
@@ -1327,25 +1405,6 @@ impl Vm {
         }
     }
 
-    #[cold]
-    #[inline(never)]
-    fn handle_dispatch_native_root_imbalance(
-        &mut self,
-        bid: crate::builtins::BuiltinId,
-        before: usize,
-        after: usize,
-    ) {
-        if (cfg!(debug_assertions) || self.heap.gc_stress) && !self.memory_exhausted() {
-            assert_eq!(
-                after, before,
-                "dispatch_native({bid:?}) leaked GC roots (before={before}, after={after})"
-            );
-        }
-        if after > before {
-            self.roots.handles.truncate(before);
-        }
-    }
-
     /// Unified native builtin dispatch routing `Math.random`, `console.*` / `print`, and
     /// `CapTable`-backed `HostCap`s while enforcing wall-clock deadlines and `AtomTable` caps.
     pub(crate) fn dispatch_native(
@@ -1404,26 +1463,7 @@ impl Vm {
                 self, bid, name_str, this_val, args, bound_cap,
             ),
         };
-        if self.heap.is_poisoned()
-            || self.roots.atoms.is_oom()
-            || self.sync_atom_aux_bytes().is_err()
-        {
-            self.state.status = crate::abi::DISPATCH_OOM;
-            let root_depth_after = self.roots.handles.len();
-            if root_depth_after > root_depth_before {
-                self.roots.handles.truncate(root_depth_before);
-            }
-            return Err(Value::UNDEFINED);
-        }
-        let root_depth_after = self.roots.handles.len();
-        if root_depth_after != root_depth_before {
-            self.handle_dispatch_native_root_imbalance(bid, root_depth_before, root_depth_after);
-        }
-        if self.check_deadline() || self.check_interrupt_abort() {
-            self.mark_budget_exceeded();
-            return Err(Value::UNDEFINED);
-        }
-        res
+        self.finish_native_call(bid, root_depth_before, res)
     }
 
     /// Delete an own property from `globalThis` (returns `true` if deleted or absent).

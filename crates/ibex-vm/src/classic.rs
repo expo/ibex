@@ -48,6 +48,39 @@ fn lexical(vm: &Vm, atom: u32) -> Option<(HeapPtr32, PropDesc)> {
     Some((env, own(vm, env, atom)?))
 }
 
+pub(crate) fn sloppy_set_fast(
+    vm: &mut Vm,
+    receiver: Value,
+    key: Value,
+    value: Value,
+) -> Result<(), Value> {
+    if receiver.is_object() && key.is_string() {
+        let ptr = receiver.as_ptr().unwrap();
+        let atom = unsafe {
+            vm.roots
+                .atoms
+                .intern_heap_string(&vm.heap, key.as_ptr().unwrap())
+        };
+        if vm.roots.atoms.is_oom() {
+            return Err(vm.make_range_error("Out of memory"));
+        }
+        if let Some(hooks) = crate::proxy::host_proxy_hooks(vm, ptr) {
+            let _ = crate::proxy::call_host_set(vm, hooks, ptr, atom, value, receiver)?;
+            return Ok(());
+        }
+        object::set_property(vm, receiver, atom, value, None, false)?;
+        return Ok(());
+    }
+    let mut scope = vm.root_scope();
+    let h_recv = scope.root(receiver);
+    let h_val = scope.root(value);
+    let atom = crate::es2024_wave2::to_property_key_atom(scope.vm(), key)?;
+    let recv_live = scope.get(h_recv);
+    let val_live = scope.get(h_val);
+    object::set_property(scope.vm(), recv_live, atom, val_live, None, false)?;
+    Ok(())
+}
+
 // GlobalDeclarationInstantiation validates the complete declaration list
 // before installing any bindings. No getter or guest code runs here.
 fn declare(vm: &mut Vm, source: Value) -> Result<Value, Value> {
@@ -111,13 +144,7 @@ fn declare(vm: &mut Vm, source: Value) -> Result<Value, Value> {
 pub(crate) fn dispatch(vm: &mut Vm, id: BuiltinId, args: &[Value]) -> Result<Value, Value> {
     use BuiltinId::*;
     if let (SloppySet, &[receiver, key, value]) = (id, args) {
-        let mut scope = vm.root_scope();
-        let receiver = scope.root(receiver);
-        let value = scope.root(value);
-        let atom = crate::es2024_wave2::to_property_key_atom(scope.vm(), key)?;
-        let receiver = scope.get(receiver);
-        let value = scope.get(value);
-        object::set_property(scope.vm(), receiver, atom, value, None, false)?;
+        sloppy_set_fast(vm, receiver, key, value)?;
         return Ok(Value::UNDEFINED);
     }
     let Some(&key) = args.first().filter(|v| v.is_string()) else {

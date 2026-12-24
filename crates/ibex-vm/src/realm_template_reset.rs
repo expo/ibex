@@ -610,6 +610,7 @@ impl Vm {
                 ephemeral_pic_dirty,
                 subsystems: _subsystems_preserved,
                 host_seam_registry,
+                host_ext: _host_ext_preserved,
                 #[cfg(feature = "jit")]
                 jit_compile_hook: _jit_compile_preserved,
                 #[cfg(feature = "jit")]

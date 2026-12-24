@@ -234,7 +234,8 @@ L_call_setter_slow: {
     NEXT_AT(slow_ret_ip);
 }
 L_call_proxy_get_slow: {
-    if (!ibex_try_push_proxy_get_frame(vm, cage, fp, ics, slow_ret_ip, slow_dst,
+    if ((rd_u32(cage + (uint32_t)slow_this) & FLAG_PROXY_HOST) != 0u ||
+        !ibex_try_push_proxy_get_frame(vm, cage, fp, ics, slow_ret_ip, slow_dst,
             (uint8_t)slow_argc, slow_this, slow_callee)) {
         /* Nonnegative identifiers are module string indices. */
         int32_t name = *ip == OP_GET_BY_ID ? (int32_t)rd_u16(ip + 3)
@@ -306,15 +307,17 @@ L_finish_continuation: {
     NEXT_AT(next);
 }
 L_call_proxy_set_slow: {
-    uint32_t _tb = budget;
-    int pk = ibex_try_proxy_set_fast(vm, cage, fp, slow_ret_ip, slow_this, slow_callee, slow_abuf[0], &_tb);
-    budget = _tb;
-    cage = vm->cage_base;
-    if (__builtin_expect(pk == 1, 1)) {
-        NEXT_AT(slow_ret_ip);
-    } else if (pk == 2) {
-        if (vm->status == DISPATCH_THROW) HANDLE_THROW(vm->exception);
-        return vm->status;
+    if ((rd_u32(cage + (uint32_t)slow_this) & FLAG_PROXY_HOST) == 0u) {
+        uint32_t _tb = budget;
+        int pk = ibex_try_proxy_set_fast(vm, cage, fp, slow_ret_ip, slow_this, slow_callee, slow_abuf[0], &_tb);
+        budget = _tb;
+        cage = vm->cage_base;
+        if (__builtin_expect(pk == 1, 1)) {
+            NEXT_AT(slow_ret_ip);
+        } else if (pk == 2) {
+            if (vm->status == DISPATCH_THROW) HANDLE_THROW(vm->exception);
+            return vm->status;
+        }
     }
     PREP_SLOW(); vm->fuel_budget_left = budget;
     int32_t pserr = (*ip == OP_PUT_BY_ID)
@@ -485,8 +488,13 @@ L_call_native_slow: {
                     regs[slow_dst] = out; NEXT_AT(slow_ret_ip);
                 }
                 break;
-            case BID_INVOKE_EXTERNAL_NATIVE:
-                break;
+            case BID_INVOKE_EXTERNAL_NATIVE: {
+                PREP_SLOW(); vm->fuel_budget_left = budget;
+                uint64_t res = ibex_slow_call_external_native(
+                    vm, slow_callee, slow_this, slow_args, slow_argc);
+                budget = vm->fuel_budget_left; CHECK_SLOW_STATUS();
+                regs[slow_dst] = res; NEXT_AT(slow_ret_ip);
+            }
             /* @ref LLP 0007.019#2.5 — direct native builtin selection */
             case BID_OBJECT_KEYS:
             case BID_ARRAY_PUSH: {

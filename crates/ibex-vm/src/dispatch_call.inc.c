@@ -799,6 +799,16 @@ L_enter_construct: ;
                 regs[dst] = gpr;
                 NEXT_AT(ip + OP_LEN_CALL_BUILTIN);
             }
+        } else if (bid == BID_SLOPPY_SET && argc == 3u) {
+            PREP_SLOW(); vm->fuel_budget_left = budget;
+            int32_t sserr = ibex_slow_sloppy_set(vm, regs[base], regs[base + 1], regs[base + 2]);
+            cage = vm->cage_base; budget = vm->fuel_budget_left;
+            if (__builtin_expect(sserr != 0, 0)) {
+                if (vm->status == DISPATCH_THROW) HANDLE_THROW(vm->exception);
+                return vm->status;
+            }
+            regs[dst] = ETAG_UNDEFINED;
+            NEXT_AT(ip + OP_LEN_CALL_BUILTIN);
         } else if (bid == BID_AWAIT_PROMISE_THEN && argc == 3u) {
             uint64_t awr;
             if (ibex_try_await_promise_pending_fast(vm, cage, &regs[base], argc, &awr)) {
