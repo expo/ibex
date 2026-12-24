@@ -1,0 +1,4 @@
+module IbexJSICore {
+  header "ibex_jsi.h"
+  export *
+}

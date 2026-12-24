@@ -1,0 +1,664 @@
+use ibex_bc::{Emitter, FuncBuild, ModuleBuilder, Opcode};
+use ibex_jsi::error::{
+    IBEX_JSI_ERR_JS, IBEX_JSI_ERR_NATIVE, IBEX_JSI_NUMBER, IBEX_JSI_OK, IbexJsiError, IbexJsiValue,
+    ibex_jsi_error_free,
+};
+use ibex_jsi::handles::IbexJsiHandle;
+use ibex_jsi::host_bridge::{
+    IbexJsiHandlePushFn, ibex_jsi_host_function_create, ibex_jsi_host_object_create,
+    ibex_jsi_object_get_host_data, ibex_jsi_object_is_host,
+};
+use ibex_jsi::objects::{
+    ibex_jsi_array_buffer_create_mutable, ibex_jsi_native_state_get, ibex_jsi_native_state_has,
+    ibex_jsi_native_state_set, ibex_jsi_object_create,
+};
+use ibex_jsi::values::ibex_jsi_propname_from_ascii;
+use ibex_jsi::{
+    ibex_jsi_eval, ibex_jsi_eval_prepared, ibex_jsi_prepare, ibex_jsi_prepared_free,
+    ibex_jsi_release_handles_batch, ibex_jsi_runtime_clone_sink, ibex_jsi_runtime_collect_garbage,
+    ibex_jsi_runtime_create, ibex_jsi_runtime_destroy, ibex_jsi_sink_free,
+    ibex_jsi_sink_release_handle,
+};
+use std::ffi::c_void;
+use std::ptr;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+unsafe extern "C" fn noop_fn(
+    _user: *mut c_void,
+    _this: IbexJsiValue,
+    _args: *const IbexJsiValue,
+    _count: usize,
+    out: *mut IbexJsiValue,
+    _err: *mut IbexJsiError,
+) {
+    unsafe { *out = IbexJsiValue::UNDEFINED };
+}
+
+unsafe extern "C" fn ho_get_42(
+    _user: *mut c_void,
+    _prop: IbexJsiHandle,
+    _prop_atom: u32,
+    out: *mut IbexJsiValue,
+    _err: *mut IbexJsiError,
+) {
+    unsafe { *out = IbexJsiValue::from_number(42.0) };
+}
+
+unsafe extern "C" fn ho_set_noop(
+    _user: *mut c_void,
+    _prop: IbexJsiHandle,
+    _prop_atom: u32,
+    _val: IbexJsiValue,
+    _err: *mut IbexJsiError,
+) {
+}
+
+unsafe extern "C" fn ho_keys_noop(
+    _user: *mut c_void,
+    _ctx: *mut c_void,
+    _push: IbexJsiHandlePushFn,
+    _err: *mut IbexJsiError,
+) {
+}
+
+unsafe extern "C" fn count_destroy(p: *mut c_void) {
+    let counter = unsafe { &*(p as *const AtomicUsize) };
+    counter.fetch_add(1, Ordering::SeqCst);
+}
+
+#[test]
+fn host_objects_exceed_4096_released_and_live() {
+    let drops = AtomicUsize::new(0);
+    let counter_ptr = (&drops as *const AtomicUsize).cast_mut().cast::<c_void>();
+
+    unsafe {
+        let rt = ibex_jsi_runtime_create(0);
+        assert!(!rt.is_null());
+        let sink = ibex_jsi_runtime_clone_sink(rt);
+        let mut err = IbexJsiError::EMPTY;
+
+        // 1. 12,000 short-lived HostObjects released immediately via sink (well past 4,096).
+        const RELEASED_COUNT: usize = 12_000;
+        for i in 0..RELEASED_COUNT {
+            let mut h = 0;
+            let st = ibex_jsi_host_object_create(
+                rt,
+                counter_ptr,
+                Some(ho_get_42),
+                Some(ho_set_noop),
+                Some(ho_keys_noop),
+                Some(count_destroy),
+                &mut h,
+                &mut err,
+            );
+            assert_eq!(st, IBEX_JSI_OK, "host_object_create failed at iteration {i}");
+            ibex_jsi_sink_release_handle(sink, h);
+        }
+        // Geometric weak sweep must have reclaimed dead HostObjects during the loop.
+        assert!(
+            drops.load(Ordering::SeqCst) >= 4_096,
+            "expected dead HostObjects to be reclaimed during loop, got {} drops",
+            drops.load(Ordering::SeqCst)
+        );
+        ibex_jsi_runtime_collect_garbage(rt);
+        assert_eq!(drops.load(Ordering::SeqCst), RELEASED_COUNT);
+
+        // 2. 6,000 simultaneously live HostObjects (well past 4,096).
+        const LIVE_COUNT: usize = 6_000;
+        let mut live = Vec::with_capacity(LIVE_COUNT);
+        for i in 0..LIVE_COUNT {
+            let mut h = 0;
+            let st = ibex_jsi_host_object_create(
+                rt,
+                counter_ptr,
+                Some(ho_get_42),
+                Some(ho_set_noop),
+                Some(ho_keys_noop),
+                Some(count_destroy),
+                &mut h,
+                &mut err,
+            );
+            assert_eq!(st, IBEX_JSI_OK, "live host_object_create failed at {i}");
+            live.push(h);
+        }
+        for &h in &[live[0], live[LIVE_COUNT / 2], live[LIVE_COUNT - 1]] {
+            assert!(ibex_jsi_object_is_host(rt, h));
+            assert_eq!(ibex_jsi_object_get_host_data(rt, h), counter_ptr);
+        }
+        ibex_jsi_release_handles_batch(rt, live.as_ptr(), live.len());
+        ibex_jsi_error_free(&mut err);
+        ibex_jsi_runtime_destroy(rt);
+        ibex_jsi_sink_free(sink);
+    }
+
+    assert_eq!(drops.load(Ordering::SeqCst), 12_000 + 6_000);
+}
+
+#[test]
+fn native_states_exceed_4096_released_and_live() {
+    let drops = AtomicUsize::new(0);
+    let counter_ptr = (&drops as *const AtomicUsize).cast_mut().cast::<c_void>();
+
+    unsafe {
+        let rt = ibex_jsi_runtime_create(0);
+        assert!(!rt.is_null());
+        let sink = ibex_jsi_runtime_clone_sink(rt);
+        let mut err = IbexJsiError::EMPTY;
+
+        // 1. 12,000 short-lived objects + NativeState released immediately via sink.
+        const RELEASED_COUNT: usize = 12_000;
+        for i in 0..RELEASED_COUNT {
+            let mut obj_h = 0;
+            assert_eq!(
+                ibex_jsi_object_create(rt, &mut obj_h, &mut err),
+                IBEX_JSI_OK,
+                "object_create failed at {i}"
+            );
+            assert_eq!(
+                ibex_jsi_native_state_set(rt, obj_h, counter_ptr, Some(count_destroy), &mut err),
+                IBEX_JSI_OK,
+                "native_state_set failed at {i}"
+            );
+            ibex_jsi_sink_release_handle(sink, obj_h);
+        }
+        assert!(
+            drops.load(Ordering::SeqCst) >= 4_096,
+            "expected dead NativeStates to be reclaimed during loop, got {} drops",
+            drops.load(Ordering::SeqCst)
+        );
+        ibex_jsi_runtime_collect_garbage(rt);
+        assert_eq!(drops.load(Ordering::SeqCst), RELEASED_COUNT);
+
+        // 2. 6,000 simultaneously live objects with NativeState.
+        const LIVE_COUNT: usize = 6_000;
+        let mut live = Vec::with_capacity(LIVE_COUNT);
+        for i in 0..LIVE_COUNT {
+            let mut obj_h = 0;
+            assert_eq!(ibex_jsi_object_create(rt, &mut obj_h, &mut err), IBEX_JSI_OK);
+            assert_eq!(
+                ibex_jsi_native_state_set(rt, obj_h, counter_ptr, Some(count_destroy), &mut err),
+                IBEX_JSI_OK,
+                "live native_state_set failed at {i}"
+            );
+            live.push(obj_h);
+        }
+        for &h in &[live[0], live[LIVE_COUNT / 2], live[LIVE_COUNT - 1]] {
+            assert!(ibex_jsi_native_state_has(rt, h));
+            assert_eq!(ibex_jsi_native_state_get(rt, h), counter_ptr);
+        }
+        // Replacing with null destroys old state while keeping hasNativeState == true (JSI spec).
+        let before_null = drops.load(Ordering::SeqCst);
+        assert_eq!(
+            ibex_jsi_native_state_set(rt, live[0], ptr::null_mut(), None, &mut err),
+            IBEX_JSI_OK
+        );
+        assert_eq!(drops.load(Ordering::SeqCst), before_null + 1);
+        assert!(ibex_jsi_native_state_has(rt, live[0]));
+        assert!(ibex_jsi_native_state_get(rt, live[0]).is_null());
+
+        ibex_jsi_release_handles_batch(rt, live.as_ptr(), live.len());
+        ibex_jsi_error_free(&mut err);
+        ibex_jsi_runtime_destroy(rt);
+        ibex_jsi_sink_free(sink);
+    }
+
+    assert_eq!(drops.load(Ordering::SeqCst), 12_000 + 6_000);
+}
+
+#[test]
+fn host_functions_reclaimed_past_4096() {
+    let drops = AtomicUsize::new(0);
+    let counter_ptr = (&drops as *const AtomicUsize).cast_mut().cast::<c_void>();
+
+    unsafe {
+        let rt = ibex_jsi_runtime_create(0);
+        assert!(!rt.is_null());
+        let sink = ibex_jsi_runtime_clone_sink(rt);
+        let mut err = IbexJsiError::EMPTY;
+        let mut name_h = 0;
+        assert_eq!(
+            ibex_jsi_propname_from_ascii(rt, c"f".as_ptr(), 1, &mut name_h, &mut err),
+            IBEX_JSI_OK
+        );
+
+        const COUNT: usize = 10_000;
+        for i in 0..COUNT {
+            let mut fn_h = 0;
+            let st = ibex_jsi_host_function_create(
+                rt,
+                name_h,
+                0,
+                counter_ptr,
+                Some(noop_fn),
+                Some(count_destroy),
+                &mut fn_h,
+                &mut err,
+            );
+            assert_eq!(st, IBEX_JSI_OK, "host_function_create failed at {i}");
+            ibex_jsi_sink_release_handle(sink, fn_h);
+        }
+        assert!(
+            drops.load(Ordering::SeqCst) >= 4_096,
+            "expected HostFunctions to be reclaimed during loop, got {}",
+            drops.load(Ordering::SeqCst)
+        );
+        ibex_jsi_sink_release_handle(sink, name_h);
+        ibex_jsi_error_free(&mut err);
+        ibex_jsi_runtime_destroy(rt);
+        ibex_jsi_sink_free(sink);
+    }
+
+    assert_eq!(drops.load(Ordering::SeqCst), 10_000);
+}
+
+#[test]
+fn failed_creation_never_invokes_destroy_fn() {
+    let drops = AtomicUsize::new(0);
+    let counter_ptr = (&drops as *const AtomicUsize).cast_mut().cast::<c_void>();
+
+    unsafe {
+        let rt = ibex_jsi_runtime_create(0);
+        assert!(!rt.is_null());
+        let sink = ibex_jsi_runtime_clone_sink(rt);
+        let mut err = IbexJsiError::EMPTY;
+
+        // 1. native_state_set on invalid handle and on HostObject must NOT call destroy_fn.
+        assert_eq!(
+            ibex_jsi_native_state_set(rt, 0, counter_ptr, Some(count_destroy), &mut err),
+            IBEX_JSI_ERR_NATIVE
+        );
+        ibex_jsi_error_free(&mut err);
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+
+        let mut ho_h = 0;
+        assert_eq!(
+            ibex_jsi_host_object_create(
+                rt,
+                ptr::null_mut(),
+                Some(ho_get_42),
+                Some(ho_set_noop),
+                Some(ho_keys_noop),
+                None,
+                &mut ho_h,
+                &mut err,
+            ),
+            IBEX_JSI_OK
+        );
+        assert_eq!(
+            ibex_jsi_native_state_set(rt, ho_h, counter_ptr, Some(count_destroy), &mut err),
+            IBEX_JSI_ERR_JS
+        );
+        if err.js_error.kind >= ibex_jsi::error::IBEX_JSI_SYMBOL {
+            ibex_jsi_sink_release_handle(sink, err.js_error.data.handle);
+        }
+        ibex_jsi_error_free(&mut err);
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+
+        // 2. Exhaust CapTable ceiling on purpose and verify failed attach_host_data leaves
+        // caller owning state_ptr (no double-free when C++ frees on error).
+        (*rt).vm_mut().set_max_caps(2);
+        let mut o1 = 0;
+        let mut o2 = 0;
+        let mut o3 = 0;
+        assert_eq!(ibex_jsi_object_create(rt, &mut o1, &mut err), IBEX_JSI_OK);
+        assert_eq!(ibex_jsi_object_create(rt, &mut o2, &mut err), IBEX_JSI_OK);
+        assert_eq!(ibex_jsi_object_create(rt, &mut o3, &mut err), IBEX_JSI_OK);
+        assert_eq!(
+            ibex_jsi_native_state_set(rt, o1, ptr::null_mut(), None, &mut err),
+            IBEX_JSI_OK
+        );
+        assert_eq!(
+            ibex_jsi_native_state_set(rt, o2, ptr::null_mut(), None, &mut err),
+            IBEX_JSI_OK
+        );
+        assert_eq!(
+            ibex_jsi_native_state_set(rt, o3, counter_ptr, Some(count_destroy), &mut err),
+            IBEX_JSI_ERR_NATIVE
+        );
+        ibex_jsi_error_free(&mut err);
+        assert_eq!(
+            drops.load(Ordering::SeqCst),
+            0,
+            "failed native_state_set must NOT invoke destroy_fn"
+        );
+
+        // 3. Invalid-arg failures for host_object_create, host_function_create, array_buffer.
+        assert_eq!(
+            ibex_jsi_host_object_create(
+                rt,
+                counter_ptr,
+                None,
+                Some(ho_set_noop),
+                Some(ho_keys_noop),
+                Some(count_destroy),
+                &mut ho_h,
+                &mut err,
+            ),
+            IBEX_JSI_ERR_NATIVE
+        );
+        ibex_jsi_error_free(&mut err);
+        assert_eq!(
+            ibex_jsi_host_function_create(
+                rt,
+                0,
+                0,
+                counter_ptr,
+                None,
+                Some(count_destroy),
+                &mut o1,
+                &mut err,
+            ),
+            IBEX_JSI_ERR_NATIVE
+        );
+        ibex_jsi_error_free(&mut err);
+        let mut ab_h = 0;
+        assert_eq!(
+            ibex_jsi_array_buffer_create_mutable(
+                rt,
+                ptr::null_mut(),
+                16,
+                counter_ptr,
+                Some(count_destroy),
+                &mut ab_h,
+                &mut err,
+            ),
+            IBEX_JSI_ERR_NATIVE
+        );
+        ibex_jsi_error_free(&mut err);
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+
+        // 4. Poisoned heap OOM failures for host_object_create and host_function_create must
+        // NEVER invoke destroy_fn (including after runtime teardown).
+        (*rt).vm_mut().heap.poison();
+        let mut bad_h = 0;
+        assert_ne!(
+            ibex_jsi_host_object_create(
+                rt,
+                counter_ptr,
+                Some(ho_get_42),
+                Some(ho_set_noop),
+                Some(ho_keys_noop),
+                Some(count_destroy),
+                &mut bad_h,
+                &mut err,
+            ),
+            IBEX_JSI_OK
+        );
+        ibex_jsi_error_free(&mut err);
+        assert_ne!(
+            ibex_jsi_host_function_create(
+                rt,
+                0,
+                0,
+                counter_ptr,
+                Some(noop_fn),
+                Some(count_destroy),
+                &mut bad_h,
+                &mut err,
+            ),
+            IBEX_JSI_OK
+        );
+        ibex_jsi_error_free(&mut err);
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+
+        for h in [ho_h, o1, o2, o3] {
+            ibex_jsi_sink_release_handle(sink, h);
+        }
+        ibex_jsi_runtime_destroy(rt);
+        ibex_jsi_sink_free(sink);
+    }
+
+    assert_eq!(
+        drops.load(Ordering::SeqCst),
+        0,
+        "delayed destroy_fn fired during teardown after failed creation"
+    );
+}
+
+#[test]
+fn prepared_ibc_runs_repeatedly_and_across_runtimes() {
+    let mut mb = ModuleBuilder::new();
+    let name = mb.intern_string("main");
+    let mut em = Emitter::new();
+    em.emit_u8_i32(Opcode::LoadI32, 0, 99);
+    em.emit_u8(Opcode::Ret, 0);
+    let fid = mb.add_function(FuncBuild {
+        name_str: name,
+        num_regs: 2,
+        num_params: 0,
+        num_ics: 0,
+        num_upvalues: 0,
+        flags: 0,
+        code: em.finish(),
+        handlers: vec![],
+    });
+    mb.set_entry(fid as u32);
+    let ibc = mb.finish();
+
+    unsafe {
+        let rt1 = ibex_jsi_runtime_create(0);
+        let rt2 = ibex_jsi_runtime_create(0);
+        assert!(!rt1.is_null() && !rt2.is_null());
+        let mut err = IbexJsiError::EMPTY;
+        let mut out = IbexJsiValue::UNDEFINED;
+
+        let prep = ibex_jsi_prepare(rt1, ibc.as_ptr(), ibc.len(), ptr::null(), 0, &mut err);
+        assert!(!prep.is_null());
+
+        for _ in 0..5 {
+            assert_eq!(ibex_jsi_eval_prepared(rt1, prep, &mut out, &mut err), IBEX_JSI_OK);
+            assert_eq!(out.kind, IBEX_JSI_NUMBER);
+            assert_eq!(out.data.number, 99.0);
+        }
+        assert_eq!(ibex_jsi_eval_prepared(rt2, prep, &mut out, &mut err), IBEX_JSI_OK);
+        assert_eq!(out.kind, IBEX_JSI_NUMBER);
+        assert_eq!(out.data.number, 99.0);
+
+        // Direct eval of precompiled .ibc also works without the compiler feature.
+        assert_eq!(
+            ibex_jsi_eval(rt1, ibc.as_ptr(), ibc.len(), ptr::null(), 0, &mut out, &mut err),
+            IBEX_JSI_OK
+        );
+        assert_eq!(out.data.number, 99.0);
+
+        #[cfg(not(feature = "compiler"))]
+        {
+            let src = b"1 + 1";
+            assert_eq!(
+                ibex_jsi_eval(rt1, src.as_ptr(), src.len(), ptr::null(), 0, &mut out, &mut err),
+                IBEX_JSI_ERR_NATIVE
+            );
+            ibex_jsi_error_free(&mut err);
+        }
+
+        ibex_jsi_prepared_free(prep);
+        ibex_jsi_error_free(&mut err);
+        ibex_jsi_runtime_destroy(rt1);
+        ibex_jsi_runtime_destroy(rt2);
+    }
+}
+
+#[cfg(feature = "compiler")]
+unsafe fn eval_handle(
+    rt: *mut ibex_jsi::handles::IbexJsiRuntime,
+    src: &str,
+) -> IbexJsiHandle {
+    let mut out = IbexJsiValue::UNDEFINED;
+    let mut err = IbexJsiError::EMPTY;
+    let st = unsafe {
+        ibex_jsi_eval(
+            rt,
+            src.as_ptr(),
+            src.len(),
+            ptr::null(),
+            0,
+            &mut out,
+            &mut err,
+        )
+    };
+    assert_eq!(st, IBEX_JSI_OK, "eval failed for: {src}");
+    assert_eq!(out.kind, ibex_jsi::error::IBEX_JSI_OBJECT);
+    unsafe { out.data.handle }
+}
+
+#[cfg(feature = "compiler")]
+unsafe fn clear_js_err(
+    sink: *mut ibex_jsi::handles::IbexJsiHandleSink,
+    err: &mut IbexJsiError,
+) {
+    if err.js_error.kind >= ibex_jsi::error::IBEX_JSI_SYMBOL {
+        unsafe { ibex_jsi_sink_release_handle(sink, err.js_error.data.handle) };
+    }
+    unsafe { ibex_jsi_error_free(err) };
+}
+
+#[cfg(feature = "compiler")]
+#[test]
+fn array_push_and_set_enforce_freeze_seal_non_extensible_and_readonly_length() {
+    use ibex_jsi::objects::{
+        ibex_jsi_array_get, ibex_jsi_array_push, ibex_jsi_array_set, ibex_jsi_array_size,
+    };
+
+    unsafe {
+        let rt = ibex_jsi_runtime_create(0);
+        let sink = ibex_jsi_runtime_clone_sink(rt);
+        let mut err = IbexJsiError::EMPTY;
+        let push_elem = [IbexJsiValue::from_number(3.0)];
+
+        let cases = [
+            ("frozen", "globalThis.__a = Object.freeze([1, 2]); globalThis.__a", false),
+            ("sealed", "globalThis.__a = Object.seal([1, 2]); globalThis.__a", true),
+            (
+                "non-extensible",
+                "globalThis.__a = Object.preventExtensions([1, 2]); globalThis.__a",
+                true,
+            ),
+            (
+                "readonly-length",
+                "globalThis.__a = [1, 2]; Object.defineProperty(globalThis.__a, 'length', { writable: false }); globalThis.__a",
+                true,
+            ),
+        ];
+
+        for (label, expr, existing_writable) in cases {
+            let arr_h = eval_handle(rt, expr);
+            let mut out_len = 999usize;
+
+            // Pushing a new element MUST throw JS TypeError and leave length == 2.
+            let st = ibex_jsi_array_push(
+                rt,
+                arr_h,
+                push_elem.as_ptr(),
+                push_elem.len(),
+                &mut out_len,
+                &mut err,
+            );
+            assert_eq!(st, IBEX_JSI_ERR_JS, "{label}: push(3) should throw TypeError");
+            clear_js_err(sink, &mut err);
+
+            let mut cur_len = 0usize;
+            assert_eq!(ibex_jsi_array_size(rt, arr_h, &mut cur_len, &mut err), IBEX_JSI_OK);
+            assert_eq!(cur_len, 2, "{label}: length changed after rejected push");
+
+            // Appending via array_set(arr, 2, 3) MUST also throw JS TypeError.
+            let st_append =
+                ibex_jsi_array_set(rt, arr_h, 2, IbexJsiValue::from_number(3.0), &mut err);
+            assert_eq!(
+                st_append, IBEX_JSI_ERR_JS,
+                "{label}: array_set(2, 3) should throw TypeError"
+            );
+            clear_js_err(sink, &mut err);
+            assert_eq!(ibex_jsi_array_size(rt, arr_h, &mut cur_len, &mut err), IBEX_JSI_OK);
+            assert_eq!(cur_len, 2, "{label}: length changed after rejected array_set");
+
+            // 0-arg push on readonly-length / frozen array MUST also throw (Set(O, "length", 2)).
+            if label == "frozen" || label == "readonly-length" {
+                let st0 = ibex_jsi_array_push(rt, arr_h, ptr::null(), 0, &mut out_len, &mut err);
+                assert_eq!(
+                    st0, IBEX_JSI_ERR_JS,
+                    "{label}: 0-arg push() should throw on non-writable length"
+                );
+                clear_js_err(sink, &mut err);
+            }
+
+            // Writing an existing element (index 0): rejected on frozen, allowed otherwise.
+            let st_existing =
+                ibex_jsi_array_set(rt, arr_h, 0, IbexJsiValue::from_number(99.0), &mut err);
+            if existing_writable {
+                assert_eq!(
+                    st_existing, IBEX_JSI_OK,
+                    "{label}: array_set(0, 99) should succeed"
+                );
+                let mut got = IbexJsiValue::UNDEFINED;
+                assert_eq!(ibex_jsi_array_get(rt, arr_h, 0, &mut got, &mut err), IBEX_JSI_OK);
+                assert_eq!(got.data.number, 99.0);
+            } else {
+                assert_eq!(
+                    st_existing, IBEX_JSI_ERR_JS,
+                    "{label}: array_set(0, 99) should throw TypeError"
+                );
+                clear_js_err(sink, &mut err);
+            }
+
+            ibex_jsi_sink_release_handle(sink, arr_h);
+        }
+
+        ibex_jsi_runtime_destroy(rt);
+        ibex_jsi_sink_free(sink);
+    }
+}
+
+#[cfg(feature = "compiler")]
+#[test]
+fn native_state_rejected_on_frozen_object_preserving_existing_state() {
+    unsafe {
+        let rt = ibex_jsi_runtime_create(0);
+        let sink = ibex_jsi_runtime_clone_sink(rt);
+        let mut err = IbexJsiError::EMPTY;
+
+        // 1. Fresh frozen object rejects setNativeState without invoking destroy_fn.
+        let frozen_h = eval_handle(rt, "Object.freeze({})");
+        let drops = Box::into_raw(Box::new(AtomicUsize::new(0)));
+        let st = ibex_jsi_native_state_set(rt, frozen_h, drops.cast(), Some(count_destroy), &mut err);
+        assert_eq!(st, IBEX_JSI_ERR_JS);
+        clear_js_err(sink, &mut err);
+        assert_eq!((*drops).load(Ordering::SeqCst), 0);
+        assert!(!ibex_jsi_native_state_has(rt, frozen_h));
+        ibex_jsi_sink_release_handle(sink, frozen_h);
+        drop(Box::from_raw(drops));
+
+        // 2. Object with existing native state frozen afterward rejects replace & unset and keeps original.
+        let obj_h = eval_handle(rt, "globalThis.__frozenNs = {}; globalThis.__frozenNs");
+        let orig = Box::into_raw(Box::new(AtomicUsize::new(0)));
+        let repl = Box::into_raw(Box::new(AtomicUsize::new(0)));
+        assert_eq!(
+            ibex_jsi_native_state_set(rt, obj_h, orig.cast(), Some(count_destroy), &mut err),
+            IBEX_JSI_OK
+        );
+        let freeze_ret = eval_handle(rt, "Object.freeze(globalThis.__frozenNs)");
+        ibex_jsi_sink_release_handle(sink, freeze_ret);
+
+        assert_eq!(
+            ibex_jsi_native_state_set(rt, obj_h, repl.cast(), Some(count_destroy), &mut err),
+            IBEX_JSI_ERR_JS
+        );
+        clear_js_err(sink, &mut err);
+        assert_eq!((*repl).load(Ordering::SeqCst), 0);
+        assert_eq!(ibex_jsi_native_state_get(rt, obj_h), orig.cast());
+
+        assert_eq!(
+            ibex_jsi_native_state_set(rt, obj_h, ptr::null_mut(), None, &mut err),
+            IBEX_JSI_ERR_JS
+        );
+        clear_js_err(sink, &mut err);
+        assert!(ibex_jsi_native_state_has(rt, obj_h));
+        assert_eq!(ibex_jsi_native_state_get(rt, obj_h), orig.cast());
+
+        ibex_jsi_sink_release_handle(sink, obj_h);
+        drop(Box::from_raw(repl));
+        ibex_jsi_runtime_destroy(rt);
+        assert_eq!((*orig).load(Ordering::SeqCst), 1);
+        drop(Box::from_raw(orig));
+        ibex_jsi_sink_free(sink);
+    }
+}
