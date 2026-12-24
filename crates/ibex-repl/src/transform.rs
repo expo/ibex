@@ -15,6 +15,8 @@ use oxc_ast::ast::*;
 use oxc_parser::Parser;
 use oxc_span::{GetSpan, SourceType};
 
+use crate::scan::is_open;
+
 /// Language / parser syntax mode for the REPL.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 pub enum SyntaxMode {
@@ -96,10 +98,7 @@ pub fn is_incomplete(source: &str, mode: SyntaxMode) -> bool {
         }
     }
 
-    // Quick lexical check for unclosed quotes, template literals, block comments, brackets, or
-    // explicit line-continuation backslash. It also counts the brackets in a regular expression,
-    // so it runs only for an input that does not parse.
-    if has_unclosed_delimiters(source) {
+    if is_open(source) {
         return true;
     }
 
@@ -119,135 +118,6 @@ pub fn is_incomplete(source: &str, mode: SyntaxMode) -> bool {
         }
     }
     false
-}
-
-/// Lightweight JS/TS lexer check for unclosed brackets/braces/parens, strings, template literals,
-/// block comments, or trailing `\` line continuation.
-fn has_unclosed_delimiters(source: &str) -> bool {
-    let bytes = source.as_bytes();
-    let mut i = 0usize;
-    let mut depth_paren = 0i32;
-    let mut depth_bracket = 0i32;
-    let mut depth_brace = 0i32;
-    // Stack of template-expression brace depths so `${ { a: 1 } }` tracks template resume cleanly.
-    let mut template_brace_stack: Vec<i32> = Vec::new();
-    let mut in_template = false;
-
-    while i < bytes.len() {
-        let b = bytes[i];
-        if in_template {
-            match b {
-                b'\\' => {
-                    i += 2;
-                    continue;
-                }
-                b'`' => {
-                    in_template = false;
-                    i += 1;
-                    continue;
-                }
-                b'$' if i + 1 < bytes.len() && bytes[i + 1] == b'{' => {
-                    in_template = false;
-                    template_brace_stack.push(depth_brace);
-                    depth_brace += 1;
-                    i += 2;
-                    continue;
-                }
-                _ => {
-                    i += 1;
-                    continue;
-                }
-            }
-        }
-
-        match b {
-            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'/' => {
-                i += 2;
-                while i < bytes.len() && bytes[i] != b'\n' {
-                    i += 1;
-                }
-            }
-            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
-                i += 2;
-                let mut closed = false;
-                while i + 1 < bytes.len() {
-                    if bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                        i += 2;
-                        closed = true;
-                        break;
-                    }
-                    i += 1;
-                }
-                if !closed {
-                    return true;
-                }
-            }
-            b'\'' | b'"' => {
-                let quote = b;
-                i += 1;
-                let mut closed = false;
-                while i < bytes.len() {
-                    let c = bytes[i];
-                    if c == b'\\' {
-                        i += 2;
-                        continue;
-                    }
-                    if c == b'\n' {
-                        // Unterminated single/double quoted string on a line is a real syntax
-                        // error, not valid multi-line continuation (unless escaped with `\`).
-                        return false;
-                    }
-                    if c == quote {
-                        i += 1;
-                        closed = true;
-                        break;
-                    }
-                    i += 1;
-                }
-                if !closed {
-                    // Wait only if the line ends with a backslash continuation.
-                    return source.ends_with('\\');
-                }
-            }
-            b'`' => {
-                in_template = true;
-                i += 1;
-            }
-            b'(' => {
-                depth_paren += 1;
-                i += 1;
-            }
-            b')' => {
-                depth_paren -= 1;
-                i += 1;
-            }
-            b'[' => {
-                depth_bracket += 1;
-                i += 1;
-            }
-            b']' => {
-                depth_bracket -= 1;
-                i += 1;
-            }
-            b'{' => {
-                depth_brace += 1;
-                i += 1;
-            }
-            b'}' => {
-                depth_brace -= 1;
-                if template_brace_stack.last().copied() == Some(depth_brace) {
-                    template_brace_stack.pop();
-                    in_template = true;
-                }
-                i += 1;
-            }
-            _ => {
-                i += 1;
-            }
-        }
-    }
-
-    in_template || depth_paren > 0 || depth_bracket > 0 || depth_brace > 0
 }
 
 fn looks_like_object_literal(trimmed: &str) -> bool {
