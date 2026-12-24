@@ -6,6 +6,7 @@ use ssa
 use guards
 use values
 use budget
+use capacity
 
 record Op:
 	owner, pc, first, second, handlers, limit: u32

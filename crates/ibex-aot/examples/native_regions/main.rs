@@ -1,6 +1,7 @@
 //! Offline Laser S optimizer and recovery experiment. No plan enters the VM.
 //! @ref LLP 0037.000.001#use-laser-s-for-the-optimizer-and-recovery-planner — run and validate separately.
 mod budget;
+mod capacity;
 mod input;
 mod profile;
 mod schema;
@@ -15,14 +16,18 @@ use validate::{output_size, validate};
 
 fn run() -> Result<(), String> {
     let mut args: Vec<_> = std::env::args_os().skip(1).collect();
+    let capacity = args.first().is_some_and(|arg| arg == "--capacity");
     let demand = args.first().is_some_and(|arg| arg == "--demand");
-    if demand {
+    if demand || capacity {
         args.remove(0);
     }
-    let pricing = args.len() == 7 && (args[0] == "price" || args[0] == "choose");
-    if !pricing && (!(2..=5).contains(&args.len()) || (args[0] != "emit" && args[0] != "verify")) {
+    let max_args = if capacity { 3 } else { 5 };
+    let planning =
+        (2..=max_args).contains(&args.len()) && (args[0] == "emit" || args[0] == "verify");
+    let pricing = !capacity && args.len() == 7 && (args[0] == "price" || args[0] == "choose");
+    if !planning && !pricing {
         return Err(
-            "usage: native_regions [--demand] (emit|verify) MODULE.ibc [PROFILE.pgo [CALLS [VALUES]]]\n       native_regions [--demand] (price|choose) MODULE.ibc PROFILE.pgo CALLS VALUES BASE_REPLY FULL_REPLY".into(),
+            "usage: native_regions [--demand] (emit|verify) MODULE.ibc [PROFILE.pgo [CALLS [VALUES]]]\n       native_regions --capacity (emit|verify) MODULE.ibc [PROFILE.pgo]\n       native_regions [--demand] (price|choose) MODULE.ibc PROFILE.pgo CALLS VALUES BASE_REPLY FULL_REPLY".into(),
         );
     }
     let ibc = std::fs::read(&args[1]).map_err(|e| e.to_string())?;
@@ -43,6 +48,9 @@ fn run() -> Result<(), String> {
     // observations to speculate on the results of local operations.
     let hints = profile.as_ref().filter(|_| !demand);
     let mut input = Input::from_program(&program, hints)?;
+    if capacity {
+        return capacity::run(&program, &input, &ibc, args[0] == "emit");
+    }
     input.demand = demand;
     let mut sites = if pricing {
         vec![0u64; input.ops.len()]
