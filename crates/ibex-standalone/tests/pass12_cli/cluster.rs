@@ -465,6 +465,45 @@ if (cluster.isPrimary) {
     );
 }
 
+// Hold every connection open. A full HTTP worker must pass new ones on.
+#[cfg(feature = "net")]
+#[test]
+fn full_http_workers_leave_connections_to_others() {
+    run(
+        "httplimit.cjs",
+        r#"
+const assert = require("node:assert/strict"), cluster = require("node:cluster");
+const http = require("node:http"), net = require("node:net");
+if (cluster.isPrimary) {
+  let up = 0;
+  cluster.on("listening", async (worker, {port}) => {
+    if (++up < 4) return;
+    const owners = {}, clients = [];
+    for (let i = 0; i < 100; i++) await new Promise((done, fail) => {
+      const c = net.connect(port,"127.0.0.1",() => c.write("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n"));
+      clients.push(c);
+      c.on("error",fail).on("close",() => fail(new Error("closed " + i)));
+      c.once("data",data => {
+        const [, id] = /worker (\d)/.exec(data);
+        owners[id] = (owners[id] ?? 0) + 1;
+        done();
+      });
+    });
+    assert.deepEqual(owners,{2:1,3:3,4:96});
+    console.log("limited");
+    process.exit();
+  });
+  for (const LIMIT of [0,1,3,""]) cluster.fork({LIMIT});
+} else {
+  const s = http.createServer((req,res) => res.end("worker " + cluster.worker.id));
+  if (process.env.LIMIT) s.maxConnections = Number(process.env.LIMIT);
+  s.listen(0,"127.0.0.1");
+}
+"#,
+        "limited\n",
+    );
+}
+
 #[cfg(feature = "net")]
 #[test]
 fn socket_to_http_restores_prefix_and_original_socket() {

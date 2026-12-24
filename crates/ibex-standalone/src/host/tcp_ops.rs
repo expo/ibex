@@ -56,6 +56,7 @@ pub(super) const OPS: &[(&str, u16)] = &[
 ];
 
 const CHUNK: usize = 64 * 1024;
+// Sockets waiting for JavaScript to see them. Open connections have no limit.
 const MAX_ACCEPTED: usize = 1024;
 
 pub struct TcpEvent(u64);
@@ -293,7 +294,7 @@ async fn accept(tx: Mailbox, listener: BoundListener) -> io::Result<()> {
             .acquire_owned()
             .await
             .map_err(|_| io::ErrorKind::Interrupted)?;
-        let stream = listener.accept().await?;
+        let stream = listener.accept().await;
         tx.send(Notice::Accept(stream, slot))?;
     }
 }
@@ -846,13 +847,12 @@ fn adopt_stream(
     addresses(vm, id, local, remote.as_socket())
 }
 
-fn accepted(stream: Transport, slot: OwnedSemaphorePermit) -> u64 {
+fn accepted(stream: Transport) -> u64 {
     let (requests, rx) = mpsc::channel(2);
     let task = Task::register(Some(requests), Some(stream.clone()), None);
     let id = task.id;
     let tx = task.tx.clone();
     task.spawn("read", async move {
-        let _slot = slot;
         transfer(tx, stream, rx).await
     });
     id
@@ -940,6 +940,8 @@ pub(super) fn error_value(vm: &mut Vm, syscall: &str, err: &io::Error) -> Value 
         _ if err.raw_os_error() == Some(libc::EAFNOSUPPORT) => "EAFNOSUPPORT",
         #[cfg(unix)]
         _ if err.raw_os_error() == Some(libc::ENOBUFS) => "ENOBUFS",
+        #[cfg(unix)]
+        _ if err.raw_os_error() == Some(libc::EMFILE) => "EMFILE",
         io::ErrorKind::Unsupported => "ENOTSUP",
         io::ErrorKind::PermissionDenied => "EACCES",
         io::ErrorKind::AddrInUse => "EADDRINUSE",
@@ -1306,11 +1308,12 @@ pub(super) fn deliver(host: &CliHostHandle, vm: &mut Vm, event: TcpEvent) -> Res
             return Ok(());
         }
         Notice::Accept(stream, slot) => {
+            drop(slot);
             let Ok(endpoints) = stream.endpoints() else {
                 return Ok(());
             };
             let (local, peer) = endpoints.unzip();
-            let child = accepted(stream, slot);
+            let child = accepted(stream);
             (
                 "accept",
                 addresses(vm, child, local, peer).map_err(|_| VmError::OutOfMemory)?,

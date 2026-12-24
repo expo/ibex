@@ -1379,6 +1379,8 @@ fn execute_build(opts: BuildOpts, restricted: bool) -> i32 {
 }
 
 fn main() {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    ibex_standalone::cli_host::raise_file_limit();
     let mut raw_cli: Vec<String> = env::args().skip(1).collect();
     let launch = caps::Launch::parse(&mut raw_cli).unwrap_or_else(|e| {
         eprintln!("ibex: {e}");

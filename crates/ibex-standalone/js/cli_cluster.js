@@ -3,6 +3,7 @@
 export function init(host, handle) {
   const ctx = handle._ctx;
   const {proc, modules, EventEmitter} = ctx;
+  const {setTimeout, clearTimeout} = globalThis;
   const cluster = new EventEmitter();
   const command = "NODE_CLUSTER";
   function send(peer, act, fields = {}, socket, cb) {
@@ -277,8 +278,10 @@ export function init(host, handle) {
         const accepted = !!entry?.server.listening && socket.accept(id);
         if (!accepted) socket.close();
         // Do not advertise another slot until net.Server has counted
-        // this socket. HTTP has its own concurrent connection budget.
+        // this socket. HTTP can lose one during a TLS handshake, so it
+        // answers at once and reserves a place.
         if (accepted && entry.tcp) entry.inFlight = true;
+        else if (accepted && entry.server.maxConnections != null) entry.reserve();
         else send(proc,"ack",{id,key,accepted});
       }
     });
@@ -294,23 +297,42 @@ export function init(host, handle) {
       const key = base + ":" + index;
       const id = ++serial;
       // @ref LLP 0019.003#44-child-processes — HTTP inherits net.Server
-      // but only the TCP driver calls capacity after accepting a socket.
-      const entry = {server, release, capacity, tcp:transport === "tcp", udp:options.udp};
+      // but only the TCP driver delays its answer until it has counted a socket.
+      const entry = {server, release, capacity, reserve, counted, tcp:transport === "tcp", udp:options.udp};
       listeners.set(server,entry);
       servers.set(id,entry);
       function release() {
         if (!servers.delete(id)) return;
         listeners.delete(server);
+        clearTimeout(expiry);
         slots.delete(index);
         if (!slots.size) indexes.delete(base);
         server.off("listening", bound);
         server.off("close", release);
         if (proc.connected) send(proc,"close",{id,key});
       }
+      let reserved = 0, expiry;
+      function full() {
+        return !options.udp && !server.dropMaxConnection && server.maxConnections != null &&
+          server._connections + reserved >= server.maxConnections;
+      }
+      // A socket that closes before the server sees it never gets counted.
+      function reserve() {
+        reserved++;
+        clearTimeout(expiry);
+        expiry = setTimeout(() => { reserved = 0; capacity(false); },1000);
+        expiry.unref();
+        send(proc,"ack",{id,key,accepted:true,busy:entry.busy = full()});
+      }
+      function counted() {
+        if (!reserved) return;
+        if (!--reserved) clearTimeout(expiry);
+        capacity(false);
+      }
       function capacity(accepted) {
         if (!server.listening || !proc.connected || entry.direct) return;
         if (entry.inFlight && !accepted) return;
-        const busy = entry.tcp && !server.dropMaxConnection && server._connections >= server.maxConnections;
+        const busy = full();
         if (entry.inFlight || entry.busy !== busy) send(proc,"ack",{id,key,accepted:true,busy});
         entry.inFlight = false;
         entry.busy = busy;
