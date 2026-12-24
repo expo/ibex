@@ -234,8 +234,7 @@ impl Bits {
         let cap = vm
             .modules
             .get(module as usize)?
-            .ics_storage
-            .get(id as usize)?
+            .ics(id)?
             .get(ic as usize)?
             .entries[0]
             .aux_u32;

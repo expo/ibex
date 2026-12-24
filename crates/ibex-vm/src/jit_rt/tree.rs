@@ -123,9 +123,9 @@ fn build(
     };
     let leaf = shape(templates as u16)?;
     let parent = shape((templates >> 16) as u16)?;
-    let array = (templates >> 32) as u16 as usize;
-    let t = m.arr_tmpls.get(array)?;
-    let data = m.arr_tmpl_doubles.get(array)?;
+    let array = (templates >> 32) as u16;
+    let t = m.arr_tmpls.get(array as usize)?;
+    let data = m.arr_tmpl_doubles.get(&array)?;
     if t.ready != 1 || !(1..=16).contains(&data.len()) || t.elem_count as usize != data.len() {
         return None;
     }

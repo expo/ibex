@@ -698,13 +698,13 @@ mod tests {
             vm.select_alternate_methods();
             let module = &vm.modules[0];
             let (id, _) = module.funcs.iter().enumerate().find(|(_, f)| f.pad0 == kind).unwrap();
-            let f = &module.func_metas[id];
-            let code = module.view().function_code(f).unwrap();
-            assert!(classify(f, code).is_some());
+            let f = module.function_meta(id).unwrap();
+            let code = module.view().function_code(&f).unwrap();
+            assert!(classify(&f, code).is_some());
             for &(offset, value) in edits {
                 let mut bad = code.to_vec();
                 bad[offset] = value;
-                assert!(classify(f, &bad).is_none(), "kind {kind}, byte {offset}");
+                assert!(classify(&f, &bad).is_none(), "kind {kind}, byte {offset}");
             }
         };
         check(INDEXED, &[(3, 4), (8, 1), (11, 0), (15, 1), (17, 2)]);

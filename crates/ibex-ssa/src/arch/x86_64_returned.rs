@@ -129,8 +129,8 @@ pub(crate) fn select(vm: &Vm, module: u32, h: &HirFunction) -> Option<Plan> {
         if obj != returned || !matches!(h.inst(obj).op, HirOp::BlockParam { .. }) {
             continue;
         }
-        let key = *m.mod_str_atoms.get(atom as usize)?;
-        let pic = m.ics_storage.get(h.fn_id as usize)?.get(ic as usize)?;
+        let key = m.mod_str_atom(atom as usize)?;
+        let pic = m.ics(h.fn_id)?.get(ic as usize)?;
         let mut cases = Vec::new();
         let mut proto = None;
         for e in pic.entries {

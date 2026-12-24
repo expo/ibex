@@ -10,8 +10,7 @@ pub(crate) fn method_id(vm: &Vm, module: u32, id: u32, recv: u8, ic: u8) -> Opti
     let pic = vm
         .modules
         .get(module as usize)?
-        .ics_storage
-        .get(id as usize)?
+        .ics(id)?
         .get(ic as usize)?;
     let IcHint::MonoOwnInline { shape_id, slot } = classify_live_pic(
         vm,

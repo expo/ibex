@@ -180,7 +180,7 @@ fn factory_admission_skips_an_unconditional_exit_before_construction() {
     check_stepped(source, true, 2.5, 3.5, None, |vm| {
         // The rest parameter currently lowers to a cold exit at entry.
         let m = &vm.modules[0];
-        let id = m.func_metas.iter().position(|f| {
+        let id = m.function_metas().position(|f| {
             m.view().string_to_rust(f.name_str).as_deref() == Some("transform")
         }).unwrap();
         assert!(m.jit_fns[id].is_none());

@@ -65,9 +65,8 @@ pub(super) struct Method {
 
 impl Sample<'_> {
     fn field(&self, atom: u16) -> Option<u8> {
-        let key = *self.vm.modules[self.module as usize]
-            .mod_str_atoms
-            .get(atom as usize)?;
+        let key = self.vm.modules[self.module as usize]
+            .mod_str_atom(atom as usize)?;
         let prop = self.vm.shapes.lookup(self.shape, key)?;
         (key != u32::MAX && prop.attrs == ibex_vm::shape::PROP_DEFAULT && prop.slot < 3)
             .then_some(prop.slot as u8)
@@ -76,7 +75,7 @@ impl Sample<'_> {
     pub(super) fn method(&self, atom: u16, arity: u16) -> Option<Method> {
         let vm = self.vm;
         let m = vm.modules.get(self.module as usize)?;
-        let key = *m.mod_str_atoms.get(atom as usize)?;
+        let key = m.mod_str_atom(atom as usize)?;
         if key == u32::MAX || vm.shapes.lookup(self.shape, key).is_some() {
             return None;
         }

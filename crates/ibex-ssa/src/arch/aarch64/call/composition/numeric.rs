@@ -116,7 +116,7 @@ pub(super) fn select(vm: &Vm, module: u32, h: &HirFunction, inst: &HirInst) -> O
         else {
             return None;
         };
-        let key = *m.mod_str_atoms.get(atom as usize)?;
+        let key = m.mod_str_atom(atom as usize)?;
         let prop = vm.shapes.lookup(sample.shape, key)?;
         if a != base + 2 + i as u8
             || key == u32::MAX

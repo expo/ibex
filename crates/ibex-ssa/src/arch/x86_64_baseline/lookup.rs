@@ -35,7 +35,7 @@ struct Reader {
 // Both return the same live data field without executing user code.
 fn reader(vm: &Vm, module: u32, id: u32, ic: u8) -> Option<Reader> {
     let m = vm.modules.get(module as usize)?;
-    let pic = m.ics_storage.get(id as usize)?.get(ic as usize)?;
+    let pic = m.ics(id)?.get(ic as usize)?;
     let hint = classify_live_pic(
         vm,
         pic,

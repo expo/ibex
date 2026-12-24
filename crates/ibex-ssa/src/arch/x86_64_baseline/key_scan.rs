@@ -433,7 +433,7 @@ pub(super) fn emit(
         Op::NewArrayWithBuffer { dst, tid } => {
             let template = m.arr_tmpls.get(tid as usize)?;
             if scan == Some(Scan::Records) && template.ready == 1 && template.elem_count > 0 {
-                let items = m.arr_tmpl_doubles.get(tid as usize)?;
+                let items = m.arr_tmpl_double(tid)?;
                 project::numeric_array(a, items, miss)?;
                 a.mov_mr64(REGS, offset(dst), SCR0);
                 return Some(());

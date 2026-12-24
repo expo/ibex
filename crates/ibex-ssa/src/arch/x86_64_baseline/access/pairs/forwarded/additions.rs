@@ -125,7 +125,7 @@ fn group(vm: &Vm, module: u32, h: &HirFunction, ids: &[InstId]) -> Option<Group>
         _ => return None,
     };
     let m = vm.modules.get(module as usize)?;
-    let pics = m.ics_storage.get(h.fn_id as usize)?;
+    let pics = m.ics(h.fn_id)?;
     // No instruction outside the adjacent group can contribute a shape
     // fact. In particular a call can expose the receiver or change a setter.
     let write = |i| {
@@ -138,7 +138,7 @@ fn group(vm: &Vm, module: u32, h: &HirFunction, ids: &[InstId]) -> Option<Group>
         else {
             return None;
         };
-        let key = *m.mod_str_atoms.get(atom as usize)?;
+        let key = m.mod_str_atom(atom as usize)?;
         let e = pics.get(ic as usize)?.entries[0];
         if receiver != obj || e.slot >= 12 {
             return None;

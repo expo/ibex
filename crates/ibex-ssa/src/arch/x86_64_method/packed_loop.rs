@@ -27,7 +27,7 @@ pub(crate) fn add(
     let Some(m) = vm.modules.get(module as usize) else {
         return;
     };
-    let Some(pics) = m.ics_storage.get(hir.fn_id as usize) else {
+    let Some(pics) = m.ics(hir.fn_id) else {
         return;
     };
     let view = m.view();
@@ -70,7 +70,7 @@ pub(crate) fn add(
         if !caller_matches(hir, inst, decoded) {
             continue;
         }
-        let Some(&key) = m.mod_str_atoms.get(atom as usize) else {
+        let Some(key) = m.mod_str_atom(atom as usize) else {
             continue;
         };
         let start = plans.len();

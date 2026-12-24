@@ -73,7 +73,7 @@ impl Site {
 
 pub(super) fn receiver_field(vm: &Vm, module: u32, shape: u32, atom: u16) -> Option<ObjectSlot> {
     let m = vm.modules.get(module as usize)?;
-    let key = *m.mod_str_atoms.get(atom as usize)?;
+    let key = m.mod_str_atom(atom as usize)?;
     if key == u32::MAX {
         return None;
     }
@@ -86,7 +86,7 @@ pub(super) fn receiver_field(vm: &Vm, module: u32, shape: u32, atom: u16) -> Opt
 
 fn method_for_shape(vm: &Vm, module: u32, id: u32, ic: u8, shape: u32) -> Option<u32> {
     let m = vm.modules.get(module as usize)?;
-    let pic = m.ics_storage.get(id as usize)?.get(ic as usize)?;
+    let pic = m.ics(id)?.get(ic as usize)?;
     let mut one = Pic4::default();
     one.entries[0] = *pic.entries.iter().find(|p| p.shape_id == shape)?;
     let IcHint::ProtoJsMethod { fn_id, .. } = classify_live_pic(
@@ -444,7 +444,7 @@ pub(crate) fn select(
         return None;
     }
     let epoch = vm.shapes.proto_mutation_epoch;
-    let pics = m.ics_storage.get(hir.fn_id as usize)?;
+    let pics = m.ics(hir.fn_id)?;
     let repeated = !indexed && !hir.insts.iter().any(|i| matches!(i.op, HirOp::FuelCheck { .. })) && {
         let v = m.view();
         let bytes = v.function_code(&v.function_meta(hir.fn_id)?)?;
@@ -1054,7 +1054,7 @@ pub(super) mod tests {
                                     assert!(
                                         super::guarded_call(
                                             &ops,
-                                            &vm.modules[module as usize].ics_storage[id as usize]
+                                            vm.modules[module as usize].ics(id).unwrap()
                                         )
                                         .is_some()
                                     );
@@ -1076,7 +1076,7 @@ pub(super) mod tests {
             fuel.push(vm.fuel_spent());
             if expect_fast {
                 let m = &vm.modules[0];
-                assert!(m.func_metas.iter().enumerate().any(|(i, meta)| {
+                assert!(m.function_metas().enumerate().any(|(i, meta)| {
                     m.view().string_to_rust(meta.name_str).as_deref() == Some(name)
                         && m.jit_fns[i].is_some()
                 }));

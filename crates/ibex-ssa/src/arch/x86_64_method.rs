@@ -60,7 +60,7 @@ pub(crate) fn select(
     let Some(m) = vm.modules.get(module as usize) else {
         return plans;
     };
-    let Some(pics) = m.ics_storage.get(hir.fn_id as usize) else {
+    let Some(pics) = m.ics(hir.fn_id) else {
         return plans;
     };
     let loaded = std::env::var_os("IBEX_JIT_NO_LOADED_METHOD").is_none();
@@ -295,7 +295,7 @@ pub(crate) fn select_forward(
     }
     let branch = crate::arch::forward::Branch::decode(&code)?;
     let crate::arch::forward::Branch { left, right, field, site, equal, constant, out, post, .. } = branch;
-    let pics = m.ics_storage.get(p.id as usize)?;
+    let pics = m.ics(p.id)?;
     let lookup = |ic: u8| {
         let pic = pics.get(ic as usize)?;
         classify_live_pic(vm, pic, vm.shapes.proto_epoch & 0x00ff_ffff, p.epoch)

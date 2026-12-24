@@ -558,7 +558,7 @@ fn introspect_prelude_module_exports(vm: &Vm, mod_val: Value) -> Vec<PreludeExpo
                         let arity = vm
                             .modules
                             .get(c.module_id as usize)
-                            .and_then(|m| m.func_metas.get(c.header.extra as usize))
+                            .and_then(|m| m.function_meta(c.header.extra as usize))
                             .map(|f| f.num_params as u32);
                         (true, arity)
                     }

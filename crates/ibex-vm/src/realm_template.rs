@@ -16,7 +16,6 @@ use crate::regexp::RegExpCache;
 use crate::shape::ShapeTable;
 use crate::string::AtomTable;
 use crate::vm::{BoundCallback, Intrinsics, Vm, VmError, WellKnownAtoms};
-use ibex_bc::FunctionMeta;
 use ibex_heap::{
     CellKind, ClosureCell, NativeFnCell, ObjectCell, PromiseCell, RegExpCell, SlotVisitor,
     SmallValueArrayCell, UpvalCell, WeakRefCell,
@@ -61,8 +60,7 @@ fn template_content_id(
 
 #[derive(Clone)]
 pub(super) struct ModuleTemplate {
-    bytes: Arc<[u8]>,
-    func_metas: Arc<[FunctionMeta]>,
+    bytes: crate::modules_rt::ModuleBytes,
     consts: Arc<[f64]>,
     header: ibex_bc::IbcHeader,
     mod_str_atoms: Vec<u32>,
@@ -70,7 +68,7 @@ pub(super) struct ModuleTemplate {
     obj_tmpls_meta: Vec<(u32, u16, u16, u32, u32)>,
     /// `(elem_count, cap, da_bytes, ready)`
     arr_tmpls_meta: Vec<(u32, u32, u32, u32)>,
-    arr_tmpl_doubles: Vec<Arc<[f64]>>,
+    arr_tmpl_doubles: std::collections::HashMap<u16, Arc<[f64]>>,
     /// Verified bytecode start byte offset within `bytes` (`None` if not yet verified).
     verified_code_offsets: Vec<Option<usize>>,
     /// Captured AOT function pointers (`Copy + Send + Sync`, pointing into static `.text`).
@@ -83,7 +81,8 @@ pub(super) struct ModuleTemplate {
     preverified: bool,
     declared_caps: HashSet<(String, String)>,
     mod_strings: Vec<HeapPtr32>,
-    obj_tmpl_slots: Vec<Box<[SmallValue]>>,
+    mod_strings_live: Vec<u32>,
+    obj_tmpl_slots: std::collections::HashMap<u16, Box<[SmallValue]>>,
 }
 
 /// Reusable, immutable snapshot of a compacted intrinsic (or module-warmed) realm for
@@ -226,7 +225,7 @@ pub(super) fn verify_host_caps(
             _ => false,
         })
         || vm.roots.obj_tmpl_slots.iter().any(|mod_slots| {
-            mod_slots.iter().any(|boxed| {
+            mod_slots.values().any(|boxed| {
                 boxed
                     .iter()
                     .any(|sv| sv.unpack_inline().is_ok_and(|v| v.is_host_cap()))
@@ -420,7 +419,7 @@ impl Vm {
             if str_count == 0 || str_count > 4096 {
                 continue;
             }
-            let mod_bytes = Arc::clone(&self.modules[mid].bytes);
+            let mod_bytes = self.modules[mid].bytes.clone();
             let header = self.modules[mid].header;
             let view = ibex_bc::ModuleView {
                 bytes: &mod_bytes,
@@ -439,11 +438,11 @@ impl Vm {
                     }
                     warmed = true;
                 }
-                if self.modules[mid].mod_str_atoms[idx] == u32::MAX {
+                if self.modules[mid].mod_str_atom(idx).is_none() {
                     if !se.is_two_byte && se.raw.len() <= 128 && se.raw.is_ascii() {
                         if let Ok(s) = core::str::from_utf8(se.raw) {
                             if let Ok(atom) = self.roots.atoms.try_intern(&mut self.heap, s) {
-                                self.modules[mid].mod_str_atoms[idx] = atom;
+                                self.modules[mid].set_mod_str_atom(idx, atom);
                                 warmed = true;
                             } else {
                                 return warmed;
@@ -458,7 +457,7 @@ impl Vm {
                             .map(|&c| u16::from_le_bytes(c))
                             .collect();
                         if let Ok(atom) = self.roots.atoms.try_intern_utf16(&mut self.heap, &units) {
-                            self.modules[mid].mod_str_atoms[idx] = atom;
+                            self.modules[mid].set_mod_str_atom(idx, atom);
                             warmed = true;
                         } else {
                             return warmed;
@@ -685,9 +684,8 @@ impl Vm {
                     .collect();
                 let aot_fns = m.funcs.iter().map(|f| f.aot_fn).collect();
                 ModuleTemplate {
-                    bytes: Arc::clone(&m.bytes),
+                    bytes: m.bytes.clone(),
                     header: m.header,
-                    func_metas: Arc::clone(&m.func_metas),
                     consts: Arc::clone(&m.consts),
                     mod_str_atoms: m.mod_str_atoms.clone(),
                     obj_tmpls_meta,
@@ -701,6 +699,7 @@ impl Vm {
                     preverified: m.preverified,
                     declared_caps: m.declared_caps.clone(),
                     mod_strings: self.roots.mod_strings[mid].clone(),
+                    mod_strings_live: self.roots.mod_strings_live.get(mid).cloned().unwrap_or_default(),
                     obj_tmpl_slots: self.roots.obj_tmpl_slots[mid].clone(),
                 }
             })

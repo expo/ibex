@@ -136,7 +136,7 @@ fn predict(
             Global::sample(
                 vm,
                 vm.state.global_obj,
-                *m.mod_str_atoms.get(atom as usize)?,
+                m.mod_str_atom(atom as usize)?,
             )?
             .1
         }
@@ -162,7 +162,7 @@ fn predict(
             )
         }
         HirOp::GetById { obj, atom, .. } => {
-            Global::sample(vm, owner(obj)?, *m.mod_str_atoms.get(atom as usize)?)?.1
+            Global::sample(vm, owner(obj)?, m.mod_str_atom(atom as usize)?)?.1
         }
         _ => return None,
     })
@@ -312,7 +312,7 @@ impl<'a> Sample<'a> {
                 _ => return None,
             };
             let m = vm.modules.get(module as usize)?;
-            let (step, value) = Global::sample(vm, owner, *m.mod_str_atoms.get(atom as usize)?)?;
+            let (step, value) = Global::sample(vm, owner, m.mod_str_atom(atom as usize)?)?;
             keys.push(atom);
             path[i] = Some(step);
             if let Some(cl) = forward::closure(vm, module, value) {
@@ -416,7 +416,7 @@ impl Nested {
             .ok()?;
         // The initializer verifier established one global and up to
         // three named reads. Sample their slots without retaining pointers.
-        let ics = m.ics_storage.get(w.target as usize)?;
+        let ics = m.ics(w.target)?;
         let ic = u8::try_from(ics.len().checked_sub(1)?).ok()?;
         let mut path = [None; 4];
         let mut owner = vm.state.global_obj;
@@ -427,7 +427,7 @@ impl Nested {
                 Op::GetById { atom, ic, .. } if index != 0 && usize::from(ic) == index => atom,
                 _ => return None,
             };
-            let (field, value) = Global::sample(vm, owner, *m.mod_str_atoms.get(atom as usize)?)?;
+            let (field, value) = Global::sample(vm, owner, m.mod_str_atom(atom as usize)?)?;
             *step = Some(field);
             owner = value.as_ptr().filter(|_| value.is_object())?;
             target = Some(value);

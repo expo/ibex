@@ -96,7 +96,7 @@ pub(in super::super) fn select(
         if !ibex_bc::decode::distinct_inline_caches(bytes, &decode_all(bytes).ok()?) {
             return None;
         }
-        let pic = m.ics_storage.get(h.fn_id as usize)?.get(ic as usize)?;
+        let pic = m.ics(h.fn_id)?.get(ic as usize)?;
         for entry in pic.entries {
             if entry.shape_id == 0 {
                 break;

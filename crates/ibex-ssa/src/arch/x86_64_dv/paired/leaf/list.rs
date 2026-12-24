@@ -86,7 +86,7 @@ pub(in super::super) fn feedback(
         if snap.ic_hints.contains_key(&ic) {
             continue;
         }
-        let key = *m.mod_str_atoms.get(atom as usize)?;
+        let key = m.mod_str_atom(atom as usize)?;
         if key == u32::MAX || !vm.shapes.is_valid_id(shape_id) || vm.shapes.is_dict(shape_id) {
             return None;
         }

@@ -20,11 +20,7 @@ pub(super) unsafe extern "C" fn run(
 }
 
 fn own_data(vm: &Vm, frame: &CallFrame, obj: Value, id: u16) -> Option<Value> {
-    let atoms = &vm.modules.get(frame.module_id() as usize)?.mod_str_atoms;
-    let atom = *atoms.get(usize::from(id))?;
-    if atom == u32::MAX {
-        return None;
-    }
+    let atom = vm.modules.get(frame.module_id() as usize)?.mod_str_atom(usize::from(id))?;
     if obj.is_object()
         && obj.as_ptr() == Some(vm.roots.intrinsics.global_obj)
         && crate::classic::has_lexical(vm, atom)

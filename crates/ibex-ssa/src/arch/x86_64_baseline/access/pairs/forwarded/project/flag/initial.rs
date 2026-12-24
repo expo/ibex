@@ -56,7 +56,7 @@ pub(super) fn select(
     cfg: &crate::CompileConfig,
 ) -> Option<Initial> {
     let m = vm.modules.get(module as usize)?;
-    let pic = m.ics_storage.get(id as usize)?.get(ic as usize)?;
+    let pic = m.ics(id)?.get(ic as usize)?;
     for &entry in &pic.entries {
         if entry.shape_id == 0 {
             break;
@@ -200,7 +200,7 @@ fn trace(vm: &Vm, h: &HirFunction, flag: &Flag, callee: Method) -> Option<Initia
                 }
                 HirOp::GetById { obj: owner, ic, .. } if method.is_none() && !entered => {
                     let target =
-                        Method::sample(vm, m.ics_storage.get(h.fn_id as usize)?.get(ic as usize)?)?;
+                        Method::sample(vm, m.ics(h.fn_id)?.get(ic as usize)?)?;
                     let f = m.funcs.get(target.id as usize)?;
                     if f.aot_fn.is_some()
                         || f.flags != 0

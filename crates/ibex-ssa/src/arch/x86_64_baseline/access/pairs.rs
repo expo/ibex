@@ -59,7 +59,7 @@ enum Kind {
 
 pub(super) fn global_value(vm: &Vm, module: u32, atom: u16) -> Option<ibex_value::Value> {
     let m = vm.modules.get(module as usize)?;
-    global_by_key(vm, *m.mod_str_atoms.get(atom as usize)?)
+    global_by_key(vm, m.mod_str_atom(atom as usize)?)
 }
 
 pub(in crate::arch) fn global_closure_id(vm: &Vm, module: u32, key: u32) -> Option<u32> {

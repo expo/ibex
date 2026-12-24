@@ -38,7 +38,7 @@ pub(crate) fn emit(vm: &Vm, module: u32, id: u32, code: &[DecodedInst]) -> Optio
         return None;
     }
     let hint = |f: u32, ic: u8| {
-        let pic = m.ics_storage.get(f as usize)?.get(ic as usize)?;
+        let pic = m.ics(f)?.get(ic as usize)?;
         classify_live_pic(
             vm,
             pic,
@@ -58,10 +58,7 @@ pub(crate) fn emit(vm: &Vm, module: u32, id: u32, code: &[DecodedInst]) -> Optio
         return None;
     };
     let key = |n: u16| {
-        m.mod_str_atoms
-            .get(n as usize)
-            .copied()
-            .filter(|&k| k != u32::MAX)
+        m.mod_str_atom(n as usize)
     };
     if vm.shapes.is_proto(shape)
         || vm.shapes.is_frozen(shape)
@@ -73,8 +70,7 @@ pub(crate) fn emit(vm: &Vm, module: u32, id: u32, code: &[DecodedInst]) -> Optio
     // and check the actual immediate prototype and method at each invocation.
     let method = |caller: u32, ic: u8, name: u16, expected: u32| {
         let pic = m
-            .ics_storage
-            .get(caller as usize)?
+            .ics(caller)?
             .get(ic as usize)?
             .entries[0];
         let k = key(name)?;

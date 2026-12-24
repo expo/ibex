@@ -967,7 +967,7 @@ pub(crate) fn type_predicates(
             && let Some(code) = view.function_code(&meta)
             && let Ok(ins) = decode_all(code)
             && let Some((sid, _)) = type_predicate(&view, &ins)
-            && !vm.roots.mod_strings[module as usize][sid as usize].is_null()
+            && !vm.roots.mod_strings()[module as usize][sid as usize].is_null()
             && std::env::var_os("IBEX_JIT_NO_ARM_TYPE_LEAF").is_none()
         {
             hints.insert((pair[1].pc + pair[1].len) as u32, id);

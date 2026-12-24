@@ -158,11 +158,10 @@ impl Writer<'_, '_> {
             return None;
         }
         if receiver(object) {
-            let key = *vm
+            let key = vm
                 .modules
                 .get(self.t.module as usize)?
-                .mod_str_atoms
-                .get(atom as usize)?;
+                .mod_str_atom(atom as usize)?;
             if key == u32::MAX || vm.shapes.lookup(store.shape, key).is_some() {
                 return None;
             }
@@ -319,7 +318,7 @@ mod tests {
         install_runtime_jit(&mut vm, Default::default(), 4);
         vm.run_module(bc).unwrap();
         let m = &vm.modules[0];
-        let id = m.func_metas.iter().position(|meta| {
+        let id = m.function_metas().position(|meta| {
             m.view().string_to_rust(meta.name_str).as_deref() == Some("write")
         }).unwrap();
         (m.jit_fns[id].is_some(), m.funcs[id].pad0 == PRIMITIVE_WRITER,

@@ -241,8 +241,7 @@ fn emit(
     let pics = vm
         .modules
         .get(module as usize)?
-        .ics_storage
-        .get(id as usize)?;
+        .ics(id)?;
     let meta = view.function_meta(id)?;
     if !ibex_bc::decode::distinct_inline_caches(view.function_code(&meta)?, code) {
         return None;

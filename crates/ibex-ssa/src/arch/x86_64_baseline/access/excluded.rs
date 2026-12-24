@@ -118,7 +118,7 @@ impl Predicate {
             return None;
         }
         let m = vm.modules.get(module as usize)?;
-        let pic = m.ics_storage.get(id as usize)?.get(ic as usize)?;
+        let pic = m.ics(id)?.get(ic as usize)?;
         let mut one = ibex_vm::abi::Pic4::default();
         one.entries[0] = pic.entries[0];
         let IcHint::ProtoJsMethod {

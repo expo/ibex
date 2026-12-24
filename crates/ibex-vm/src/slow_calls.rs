@@ -1013,9 +1013,8 @@ unsafe fn construct(
                 .get(cl_mod)
                 .and_then(|m| {
                     let view = m.view();
-                    m.func_metas
-                        .get(cl_fn_id)
-                        .and_then(|meta| view.function_code(meta))
+                    m.function_meta(cl_fn_id)
+                        .and_then(|meta| view.function_code(&meta))
                         .map(estimate_ctor_inline_cap)
                 })
                 .unwrap_or(0)

@@ -172,7 +172,7 @@ impl Mismatch {
             }
             let out = edge(&code, fields + 2, target)?;
             returns_false(&code, out)?;
-            let pics = m.ics_storage.get(id as usize)?;
+            let pics = m.ics(id)?;
             let lookup = |ic: u8| {
                 classify_live_pic(
                     vm,
@@ -299,7 +299,7 @@ impl Mismatch {
                 (global, atom, u32::from(capacity) + u32::from(constructor)),
                 (shape, key_atom, u32::from(key)),
             ] {
-                let key = *m.mod_str_atoms.get(k as usize)?;
+                let key = m.mod_str_atom(k as usize)?;
                 let prop = vm.shapes.lookup(s, key)?;
                 if key == u32::MAX
                     || prop.slot != slot

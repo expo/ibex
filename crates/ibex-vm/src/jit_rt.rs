@@ -53,11 +53,11 @@ pub fn fixed_intrinsic_slot(
         BuiltinId::FunctionCall | BuiltinId::FunctionApply => vm.state.function_proto,
         _ => return false,
     };
-    let Some(&key) = vm.modules.get(module as usize)
-        .and_then(|m| m.mod_str_atoms.get(atom as usize)) else {
+    let Some(key) = vm.modules.get(module as usize)
+        .and_then(|m| m.mod_str_atom(atom as usize)) else {
         return false;
     };
-    if holder.is_null() || key == u32::MAX {
+    if holder.is_null() {
         return false;
     }
     // SAFETY: this holder is a live intrinsic root. Check its inline capacity

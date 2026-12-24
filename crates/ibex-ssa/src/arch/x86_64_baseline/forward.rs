@@ -41,8 +41,7 @@ impl ObjectSlot {
         let pic = vm
             .modules
             .get(module as usize)?
-            .ics_storage
-            .get(id as usize)?
+            .ics(id)?
             .get(ic as usize)?;
         classify_live_pic(
             vm,
@@ -67,8 +66,7 @@ impl ObjectSlot {
         let pic = vm
             .modules
             .get(module as usize)?
-            .ics_storage
-            .get(id as usize)?
+            .ics(id)?
             .get(ic as usize)?;
         let e = pic.entries[0];
         let (holder, synth) = match bid {
@@ -1165,8 +1163,7 @@ pub(super) fn method(
     let pic = vm
         .modules
         .get(module as usize)?
-        .ics_storage
-        .get(caller as usize)?
+        .ics(caller)?
         .get(ic as usize)?;
     let IcHint::ProtoJsMethod { fn_id, .. } = classify_live_pic(
         vm,

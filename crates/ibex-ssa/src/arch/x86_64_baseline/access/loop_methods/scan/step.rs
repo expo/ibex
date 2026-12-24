@@ -61,7 +61,7 @@ pub(in super::super) fn attach(vm: &Vm, module: u32, h: &HirFunction, sites: &mu
             continue;
         };
         let Some(pic) =
-            vm.modules[module as usize].ics_storage[h.fn_id as usize].get(lookup as usize)
+            vm.modules[module as usize].ics(h.fn_id).and_then(|p| p.get(lookup as usize))
         else {
             continue;
         };

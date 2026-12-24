@@ -405,7 +405,7 @@ impl Vm {
     pub fn invalidate_all_pics(&mut self) {
         self.state.invalidate_relative_getter();
         for m in &mut self.modules {
-            for fn_ics in &mut m.ics_storage {
+            for fn_ics in m.ics_storage.values_mut() {
                 fn_ics.fill(Pic4::default());
             }
         }

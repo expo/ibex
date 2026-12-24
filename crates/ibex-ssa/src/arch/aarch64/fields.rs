@@ -829,7 +829,7 @@ impl BitUpdate {
         {
             return None;
         }
-        let caches = m.ics_storage.get(target as usize)?;
+        let caches = m.ics(target)?;
         let capacity = caches.get(binding as usize)?.entries[0].aux_u32;
         Some(Self {
             pc,

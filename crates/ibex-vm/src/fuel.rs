@@ -642,10 +642,25 @@ impl Vm {
         entry_argument: Option<usize>,
         init: impl FnOnce(&mut crate::modules_rt::LoadedModule),
     ) -> Result<RunOutcome, VmError> {
+        self.run_module_bytes_stepped_with(
+            crate::modules_rt::ModuleBytes::from(ibc_bytes),
+            checkpoint,
+            entry_argument,
+            init,
+        )
+    }
+
+    pub(crate) fn run_module_bytes_stepped_with(
+        &mut self,
+        ibc_bytes: crate::modules_rt::ModuleBytes,
+        checkpoint: bool,
+        entry_argument: Option<usize>,
+        init: impl FnOnce(&mut crate::modules_rt::LoadedModule),
+    ) -> Result<RunOutcome, VmError> {
         let (reentrant, prev_mod) = self.prepare_run_module();
-        let mod_id = self.load_module_id(ibc_bytes)?;
+        let mod_id = self.load_module_bytes_id(ibc_bytes)?;
         init(&mut self.modules[mod_id as usize]);
-        self.exec_loaded_module_stepped(mod_id,prev_mod,reentrant,checkpoint,entry_argument)
+        self.exec_loaded_module_stepped(mod_id, prev_mod, reentrant, checkpoint, entry_argument)
     }
 
     /// Load and execute a pre-verified [`crate::VerifiedModule`] with resumable fuel stepping,

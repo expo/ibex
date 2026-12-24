@@ -28,7 +28,7 @@ impl Global {
     // feedback slot limit. This path addresses the backing store directly.
     pub(super) fn hint(vm: &Vm, module: u32, id: u32, ic: u8) -> Option<Self> {
         let m = vm.modules.get(module as usize)?;
-        let pic = m.ics_storage.get(id as usize)?.get(ic as usize)?;
+        let pic = m.ics(id)?.get(ic as usize)?;
         let entry = pic.entries[0];
         if entry.kind_epoch & 0xff != ibex_vm::abi::PIC_OWN_OVERFLOW {
             return ObjectSlot::own(vm, module, id, ic).map(Self::Inline);
@@ -80,7 +80,7 @@ impl Global {
         // Require an own data slot for this atom, even if a different
         // instruction contributed the feedback for this cache index.
         let m = vm.modules.get(module as usize)?;
-        let key = *m.mod_str_atoms.get(atom as usize)?;
+        let key = m.mod_str_atom(atom as usize)?;
         if key == u32::MAX {
             return None;
         }
@@ -457,7 +457,7 @@ fn describe(vm: &Vm, module: u32, id: u32, code: &[DecodedInst], first: ObjectSl
                     let module = vm.modules.get(module as usize)?;
                     let arm = |ins: &DecodedInst| match ins.op {
                         Op::GetById { obj, dst, atom, .. } if obj == this && dst == out => {
-                            let key = *module.mod_str_atoms.get(atom as usize)?;
+                            let key = module.mod_str_atom(atom as usize)?;
                             if key == u32::MAX {
                                 return None;
                             }
@@ -1045,8 +1045,7 @@ mod tests {
         vm.run_module(code).unwrap();
         let m = &vm.modules[0];
         let id = m
-            .func_metas
-            .iter()
+            .function_metas()
             .position(|meta| m.view().string_to_rust(meta.name_str).as_deref() == Some("size"))
             .unwrap();
         assert!(m.jit_fns[id].is_some());

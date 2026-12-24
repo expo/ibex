@@ -377,7 +377,7 @@ pub(super) fn compile(
             Op::GetById { dst, obj, ic, atom } => {
                 if direct
                     && let Some(slot) = forward::ObjectSlot::own(vm, module, id, ic)
-                    && let Some(&key) = vm.modules[module as usize].mod_str_atoms.get(atom as usize)
+                    && let Some(key) = vm.modules[module as usize].mod_str_atom(atom as usize)
                     && key != u32::MAX
                     && let Some(prop) = vm.shapes.lookup(slot.shape, key)
                     && prop.slot == u32::from(slot.slot)

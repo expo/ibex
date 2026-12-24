@@ -274,7 +274,7 @@ fn field_return(vm: &Vm, module: u32, id: u32, bytes: &[u8]) -> Option<FieldRetu
         else {
             return None;
         };
-        let pic = m.ics_storage.get(id as usize)?.get(ic as usize)?;
+        let pic = m.ics(id)?.get(ic as usize)?;
         let IcHint::MonoOwnInline { shape_id, slot } = classify_live_pic(
             vm,
             pic,
@@ -284,7 +284,7 @@ fn field_return(vm: &Vm, module: u32, id: u32, bytes: &[u8]) -> Option<FieldRetu
         else {
             return None;
         };
-        let key = *m.mod_str_atoms.get(atom as usize)?;
+        let key = m.mod_str_atom(atom as usize)?;
         let prop = vm.shapes.lookup(shape_id, key)?;
         (key != u32::MAX
             && prop.slot == u32::from(slot)
@@ -369,7 +369,7 @@ fn lookup_shape(vm: &Vm, module: u32, id: u32, bytes: &[u8]) -> Option<Lookup> {
         return None;
     }
     let m = vm.modules.get(module as usize)?;
-    let pic = m.ics_storage.get(id as usize)?.get(ic as usize)?;
+    let pic = m.ics(id)?.get(ic as usize)?;
     let IcHint::MonoOwnInline { shape_id, slot: 0 } = classify_live_pic(
         vm,
         pic,
@@ -380,7 +380,7 @@ fn lookup_shape(vm: &Vm, module: u32, id: u32, bytes: &[u8]) -> Option<Lookup> {
         return None;
     };
     for (field, slot) in [(name, 0), (tail, 1)] {
-        let key = *m.mod_str_atoms.get(field as usize)?;
+        let key = m.mod_str_atom(field as usize)?;
         let prop = vm.shapes.lookup(shape_id, key)?;
         if key == u32::MAX || prop.slot != slot || prop.attrs & ibex_vm::shape::PROP_ACCESSOR != 0 {
             return None;

@@ -62,7 +62,7 @@ pub(crate) fn select(
         return None;
     }
     let m = vm.modules.get(module as usize)?;
-    let pics = m.ics_storage.get(h.fn_id as usize)?;
+    let pics = m.ics(h.fn_id)?;
     for inst in h.insts.iter().filter(|i| !i.dead) {
         let HirOp::CallProp { ic, ref args, .. } = inst.op else {
             continue;
@@ -132,7 +132,7 @@ fn assignments(vm: &Vm, method: Method) -> Option<Vec<Assignment>> {
         let Op::PutById { atom, .. } = region.last()?.op else {
             return None;
         };
-        let key = *m.mod_str_atoms.get(atom as usize)?;
+        let key = m.mod_str_atom(atom as usize)?;
         let prop = vm.shapes.lookup(method.shape, key)?;
         let slot = u16::try_from(prop.slot).ok()?;
         if key == u32::MAX

@@ -50,16 +50,19 @@ impl Vm {
             verify_function_cached(&view, fn_id, &mut m.verify_cache)
                 .map_err(|e| VmError::Verify(e.to_string()))?;
         }
+        let meta = view
+            .function_meta(fn_id)
+            .ok_or_else(|| VmError::Verify(format!("missing meta for fn#{fn_id}")))?;
         let code = view
-            .function_code(&m.func_metas[idx])
+            .function_code(&meta)
             .ok_or_else(|| VmError::Verify("code out of bounds".into()))?;
         let ptr = code.as_ptr();
-        if m.ics_storage[idx].is_empty() {
-            let mut ics = vec![Pic4::default(); (m.func_metas[idx].num_ics as usize).max(1)].into_boxed_slice();
+        if !m.ics_storage.contains_key(&fn_id) {
+            let mut ics = vec![Pic4::default(); (meta.num_ics as usize).max(1)].into_boxed_slice();
             m.funcs[idx].ics = ics.as_mut_ptr();
-            m.ics_storage[idx] = ics;
+            m.ics_storage.insert(fn_id, ics);
         }
-        let classify = m.func_metas[idx].exc_count == 0;
+        let classify = meta.exc_count == 0;
         #[cfg(feature = "jit")]
         let classify = classify && self.jit_compile_hook.is_some();
         if classify && m.funcs[idx].num_ics == 0 {
@@ -72,7 +75,7 @@ impl Vm {
         #[cfg(all(not(feature = "jit"), target_arch = "aarch64"))]
         {
             let f = &mut m.funcs[idx];
-            let handlers = m.func_metas[idx].exc_count;
+            let handlers = meta.exc_count;
             if f.pad0 == 0 {
                 crate::rest_index::classify(f, code, handlers);
             }
@@ -83,11 +86,11 @@ impl Vm {
             }
         }
         #[cfg(all(not(feature = "jit"), target_arch = "aarch64", target_vendor = "apple"))]
-        if m.func_metas[idx].exc_count == 0 && m.funcs[idx].pad0 == 0 && m.funcs[idx].aot_fn.is_none() {
+        if meta.exc_count == 0 && m.funcs[idx].pad0 == 0 && m.funcs[idx].aot_fn.is_none() {
             let f = &mut m.funcs[idx];
             if super::limit::limit_guard(f, code) {
                 f.pad0 = super::limit::LIMIT_GUARD;
-            } else if let Some((kind, data)) = verified_method(&m.func_metas[idx], f, code) {
+            } else if let Some((kind, data)) = verified_method(&meta, f, code) {
                 f.pad0 = kind;
                 f.pad1 = data;
             }
@@ -110,12 +113,15 @@ impl Vm {
             return Err(format!("fn_id {fn_id} out of bounds"));
         }
         let view = ModuleView { bytes: &m.bytes, header: m.header };
+        let meta = view
+            .function_meta(fn_id)
+            .ok_or_else(|| format!("missing meta for fn#{fn_id}"))?;
         let code =
-            view.function_code(&m.func_metas[idx]).ok_or_else(|| format!("fn#{fn_id} code out of bounds"))?;
-        if m.ics_storage[idx].is_empty() {
-            let mut ics = vec![Pic4::default(); (m.func_metas[idx].num_ics as usize).max(1)].into_boxed_slice();
+            view.function_code(&meta).ok_or_else(|| format!("fn#{fn_id} code out of bounds"))?;
+        if !m.ics_storage.contains_key(&fn_id) {
+            let mut ics = vec![Pic4::default(); (meta.num_ics as usize).max(1)].into_boxed_slice();
             m.funcs[idx].ics = ics.as_mut_ptr();
-            m.ics_storage[idx] = ics;
+            m.ics_storage.insert(fn_id, ics);
         }
         // @ref LLP 0037.000#42 — classify verified code, never bind captured values.
         // @ref LLP 0037.000#139 — classify only compiled entries here.
@@ -123,11 +129,11 @@ impl Vm {
             all(not(feature = "jit"), target_arch = "aarch64", target_vendor = "apple"),
             ibex_checked_methods,
         ))]
-        if m.func_metas[idx].exc_count == 0 && m.funcs[idx].pad0 == 0 {
+        if meta.exc_count == 0 && m.funcs[idx].pad0 == 0 {
             // @ref LLP 0037.000#45 — the compiled caller needs the same cursor proof.
             if super::limit::limit_guard(&m.funcs[idx], code) {
                 m.funcs[idx].pad0 = super::limit::LIMIT_GUARD;
-            } else if let Some((kind, data)) = super::leaf::classify(&m.func_metas[idx], code)
+            } else if let Some((kind, data)) = super::leaf::classify(&meta, code)
             {
                 m.funcs[idx].pad0 = kind;
                 m.funcs[idx].pad1 = data;
@@ -135,14 +141,14 @@ impl Vm {
         }
         // @ref LLP 0004#rest-forwarding — bind only in a free metadata slot.
         #[cfg(all(not(feature = "jit"), target_arch = "aarch64"))]
-        crate::rest_index::bind(&mut m.funcs[idx], code, m.func_metas[idx].exc_count);
+        crate::rest_index::bind(&mut m.funcs[idx], code, meta.exc_count);
         // @ref LLP 0037.000#219 — the proof is for this compiled entry.
         // A later host binding clears it before installing the replacement.
         #[cfg(all(feature = "aot-jobs", not(any(feature = "jit", feature = "aot-census"))))]
         {
             let f = &mut m.funcs[idx];
             crate::promise::classify_native_forward(f, code);
-            if f.pad0 == 0 && f.num_ics == 0 && m.func_metas[idx].exc_count == 0 {
+            if f.pad0 == 0 && f.num_ics == 0 && meta.exc_count == 0 {
                 await_executor::classify(f, code);
                 if f.pad0 == await_executor::AWAIT_EXECUTOR {
                     f.pad0 = crate::abi::aot_kind::AOT_AWAIT_EXECUTOR;
@@ -172,10 +178,12 @@ impl Vm {
     // shortcut takes priority. The tests also run normal selection unchanged.
     pub(super) fn select_alternate_methods(&mut self) {
         let m = self.current_module_mut().unwrap();
-        for (i, meta) in m.func_metas.iter().enumerate() {
+        let nf = m.num_functions();
+        for i in 0..nf {
+            let meta = m.function_meta(i).unwrap();
             if meta.exc_count == 0 {
-                let code = m.view().function_code(meta).unwrap();
-                if let Some((kind, data)) = verified_method(meta, &m.funcs[i], code) {
+                let code = m.view().function_code(&meta).unwrap();
+                if let Some((kind, data)) = verified_method(&meta, &m.funcs[i], code) {
                     m.funcs[i].pad0 = kind;
                     m.funcs[i].pad1 = data;
                 }

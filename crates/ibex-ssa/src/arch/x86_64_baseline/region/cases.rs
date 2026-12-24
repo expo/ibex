@@ -26,7 +26,7 @@ struct Chain {
 // its string. These roots can move during GC, but only a template reset
 // can make them lazy again. Reset invalidates the affected entries.
 fn select(vm: &Vm, module: u32, view: &ModuleView<'_>, code: &[DecodedInst]) -> Option<Chain> {
-    let strings = vm.roots.mod_strings.get(module as usize)?;
+    let strings = vm.roots.mod_strings().get(module as usize)?;
     let mut best = None;
     let mut i = 2;
     while i + 2 < code.len() {
@@ -137,7 +137,7 @@ pub(super) fn compile(
         && target > code[2].pc
         && !vm
             .roots
-            .mod_strings
+            .mod_strings()
             .get(module as usize)?
             .get(sid as usize)?
             .is_null()

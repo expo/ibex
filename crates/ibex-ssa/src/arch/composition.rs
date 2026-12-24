@@ -98,7 +98,7 @@ impl<G: Copy> Sample<'_, G> {
     fn method(&self, atom: u16) -> Option<(Method, u16)> {
         let (vm, module) = (self.vm, self.module);
         let m = vm.modules.get(module as usize)?;
-        let key = *m.mod_str_atoms.get(atom as usize)?;
+        let key = m.mod_str_atom(atom as usize)?;
         let prop = vm.shapes.lookup(self.proto_shape, key)?;
         if key == u32::MAX
             || prop.attrs & ibex_vm::shape::PROP_ACCESSOR != 0
@@ -195,7 +195,7 @@ impl<G: Copy> Sample<'_, G> {
                         Input::Path(i) if keys.get(i) == Some(&atom) => Input::Path(i + 1),
                         Input::Path(i)
                             if i == keys.len()
-                                && *m.mod_str_atoms.get(atom as usize)? == vm.wk.prototype =>
+                                && m.mod_str_atom(atom as usize)? == vm.wk.prototype =>
                         {
                             Input::Prototype
                         }
@@ -327,7 +327,7 @@ pub(super) fn operation(
         let Op::GetById { atom, obj: 0, .. } = body.get(j * width)?.op else {
             return None;
         };
-        let key = *m.mod_str_atoms.get(atom as usize)?;
+        let key = m.mod_str_atom(atom as usize)?;
         let prop = vm.shapes.lookup(shape, key)?;
         if key == u32::MAX || prop.slot != j as u32 || prop.attrs != ibex_vm::shape::PROP_DEFAULT {
             return None;

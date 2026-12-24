@@ -345,10 +345,7 @@ fn check_method(
     if !module.unread_native_call(frame.fn_id, pc, argc) {
         return None;
     }
-    let name = *module.mod_str_atoms.get(usize::from(atom))?;
-    if name == u32::MAX {
-        return None;
-    }
+    let name = module.mod_str_atom(usize::from(atom))?;
     let FastOwnProp::Data { val, .. } = fast_own_prop_desc(vm, Value::from_object(proto), name)
     else {
         return None;

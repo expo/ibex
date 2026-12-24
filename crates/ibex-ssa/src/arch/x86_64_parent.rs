@@ -180,7 +180,7 @@ fn emit(vm: &Vm, caller: u32, input: u32, forward: u64, target: u32) -> Option<V
     {
         return None;
     }
-    let code = |id: u32| decode_all(m.view().function_code(m.func_metas.get(id as usize)?)?).ok();
+    let code = |id: u32| decode_all(m.view().function_code(&m.function_meta(id as usize)?)?).ok();
     let setup = code(caller)?;
     let [prefix @ .., call, ret] = setup.as_slice() else {
         return None;
@@ -227,7 +227,7 @@ fn emit(vm: &Vm, caller: u32, input: u32, forward: u64, target: u32) -> Option<V
         return None;
     }
     let direct_arg = *args.get(a1 as usize)?;
-    let pics = |id: u32| m.ics_storage.get(id as usize);
+    let pics = |id: u32| m.ics(id);
     let kind = PicEntry::pack_kind_epoch(PIC_ADD_INLINE, v.proto_epoch);
     let add = pics(inner.id)?
         .first()?

@@ -107,7 +107,7 @@ impl Forward {
                 return None;
             }
             id.checked_mul(SIZE_FUNC_EXEC_META as u32)?;
-            let pics = m.ics_storage.get(id as usize)?;
+            let pics = m.ics(id)?;
             pics.get(site as usize)?;
             let lookup = |ic: u8| {
                 classify_live_pic(

@@ -68,7 +68,7 @@ pub(super) fn select<'a>(
             Op::LoadStr { dst, sid } if sid <= i32::MAX as u32 / 4 => (dst, Kind::String),
             Op::NewArrayWithBuffer { dst, tid } => {
                 let t = module.arr_tmpls.get(tid as usize)?;
-                let items = module.arr_tmpl_doubles.get(tid as usize)?;
+                let items = module.arr_tmpl_double(tid)?;
                 if t.ready != 1 || t.elem_count == 0 || !(1..=16).contains(&items.len()) {
                     return None;
                 }
@@ -170,7 +170,7 @@ impl Base<'_> {
             let (dst, string) = match d.op {
                 Op::LoadStr { .. } | Op::Add { .. } => (string_input(a, &d.op, retry)?, true),
                 Op::NewArrayWithBuffer { dst, tid } => {
-                    project::numeric_array(a, &self.module.arr_tmpl_doubles[tid as usize], retry)?;
+                    project::numeric_array(a, self.module.arr_tmpl_double(tid).unwrap(), retry)?;
                     (dst, false)
                 }
                 Op::NewObjectWithBuffer { tid, .. } => {

@@ -61,8 +61,7 @@ fn stack(vm: &Vm, module: u32, id: u32, ic: u8) -> Option<Stack> {
     let pics = vm
         .modules
         .get(module as usize)?
-        .ics_storage
-        .get(id as usize)?;
+        .ics(id)?;
     let method = pics.get(ic as usize)?;
     let (length_entry, hint) = crate::snapshot::length_hint_for_receiver(vm, method)?;
     let IcHint::ProtoJsGetter {
@@ -192,8 +191,7 @@ pub(in super::super) fn getter(
     let method = vm
         .modules
         .get(module as usize)?
-        .ics_storage
-        .get(id as usize)?
+        .ics(id)?
         .get(ic as usize)?;
     let (entry, hint) = crate::snapshot::length_hint_for_receiver(vm, method)?;
     let IcHint::ProtoJsGetter {

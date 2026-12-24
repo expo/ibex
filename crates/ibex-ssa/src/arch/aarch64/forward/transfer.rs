@@ -189,8 +189,7 @@ impl Transfer {
                 continue;
             }
             let Some(pics) = m
-                .ics_storage
-                .get(h.fn_id as usize)
+                .ics(h.fn_id)
                 .and_then(|row| row.get(*ic as usize))
             else {
                 continue;
@@ -231,7 +230,7 @@ impl Transfer {
                 let PutById { ic: put, .. } = write.op else {
                     return None;
                 };
-                let row = m.ics_storage.get(id as usize)?;
+                let row = m.ics(id)?;
                 let MonoOwnInline {
                     shape_id: shape,
                     slot,

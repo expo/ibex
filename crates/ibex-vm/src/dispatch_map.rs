@@ -119,7 +119,11 @@ impl Vm {
         }
         words.resize(count, 0);
         words[size + 1] = (count - size - 2) * size_of::<usize>();
-        let bodies = m.func_metas.iter().map(|f| (f.code_off, f.code_len));
+        let view = m.view();
+        let bodies = (0..m.num_functions()).map(|i| {
+            let f = view.function_meta(i as u32).unwrap();
+            (f.code_off, f.code_len)
+        });
         if !disjoint_bodies(&mut words[1..=size], bodies) {
             self.heap.release_aux(bytes);
             return None;
@@ -178,16 +182,13 @@ pub(crate) unsafe extern "C" fn ibex_frozen_method(
     if !vm.locked_down || vm.active_module != vm.state.cur_module_id {
         return 0;
     }
-    let Some(&key) = vm
+    let Some(key) = vm
         .modules
         .get(vm.active_module as usize)
-        .and_then(|m| m.mod_str_atoms.get(sid as usize))
+        .and_then(|m| m.mod_str_atom(sid as usize))
     else {
         return 0;
     };
-    if key == u32::MAX {
-        return 0;
-    }
     // Primitive strings and dense arrays have own length and indexed keys
     // even with no property storage. Exclude all such spellings, plus size.
     let name = vm.roots.atoms.get_str(key);
@@ -804,7 +805,7 @@ mod active_tests {
                 let DispatchMap::Live(words) = &module.dispatch_map else {
                     panic!("missing map")
                 };
-                let site = 1 + module.func_metas[0].code_off as usize + start;
+                let site = 1 + module.function_meta(0).unwrap().code_off as usize + start;
                 let info = words[site + 1];
                 let resume = if step { ret } else { add };
                 assert_eq!((info >> 16) & 0xffff, resume - start);

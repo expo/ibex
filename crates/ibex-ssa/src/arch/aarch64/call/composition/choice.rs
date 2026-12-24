@@ -49,7 +49,7 @@ fn select(vm: &Vm, module: u32, h: &HirFunction, i: &HirInst) -> Option<Site> {
     let (_, atom) = forward::selector(&view.function_meta(outer)?, &body)?;
     let props = forward::closure(vm, module, receiver).map(|c| c.props);
     let owner = props.or_else(|| receiver.as_ptr())?;
-    let (method, func) = Global::sample(vm, owner, *m.mod_str_atoms.get(atom as usize)?)?;
+    let (method, func) = Global::sample(vm, owner, m.mod_str_atom(atom as usize)?)?;
     let inner = forward::closure(vm, module, func)?.header.extra;
     let (regs, x, y, cmp) = forward::compare_fields(vm, module, inner)?;
     let cond = match cmp {
@@ -60,7 +60,7 @@ fn select(vm: &Vm, module: u32, h: &HirFunction, i: &HirInst) -> Option<Site> {
         _ => return None,
     };
     let key = |ic: u8| {
-        let pic = m.ics_storage.get(inner as usize)?.get(ic as usize)?;
+        let pic = m.ics(inner)?.get(ic as usize)?;
         let IcHint::MonoOwnInline { shape_id, slot } = classify_live_pic(
             vm,
             pic,

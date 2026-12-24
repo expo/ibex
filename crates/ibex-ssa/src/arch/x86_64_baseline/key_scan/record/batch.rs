@@ -121,7 +121,7 @@ impl Batch {
             let (dst, kind) = match input.op {
                 Op::LoadStr { dst, .. } | Op::Add { dst, .. } => (dst, Kind::String),
                 Op::NewArrayWithBuffer { dst, tid } => {
-                    let numbers = &base.module.arr_tmpl_doubles[tid as usize];
+                    let numbers = base.module.arr_tmpl_double(tid).unwrap();
                     let mut words = numbers
                         .iter()
                         .copied()

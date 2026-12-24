@@ -70,7 +70,7 @@ pub(super) fn compile(
         let field = forward::ObjectSlot::own(vm, module, id, ic)?;
         let prop = vm
             .shapes
-            .lookup(group.shape, *m.mod_str_atoms.get(atom as usize)?)?;
+            .lookup(group.shape, m.mod_str_atom(atom as usize)?)?;
         if field.shape != group.shape
             || prop.slot != u32::from(field.slot)
             || prop.attrs != ibex_vm::shape::PROP_DEFAULT
@@ -358,8 +358,7 @@ fn linked(
     // The marker may also be read on unrelated objects. Predict the shape
     // using the payload read, then resolve both named properties on it.
     let (marker, mut value) = m
-        .ics_storage
-        .get(id as usize)?
+        .ics(id)?
         .get(ic as usize)?
         .entries
         .iter()
@@ -371,7 +370,7 @@ fn linked(
             let data = |atom: u16| {
                 let p = vm
                     .shapes
-                    .lookup(shape, *m.mod_str_atoms.get(atom as usize)?)?;
+                    .lookup(shape, m.mod_str_atom(atom as usize)?)?;
                 if p.attrs != ibex_vm::shape::PROP_DEFAULT {
                     return None;
                 }
@@ -397,7 +396,7 @@ fn linked(
     let store = forward::ObjectSlot::own(vm, module, id, ic)?;
     let prop = vm
         .shapes
-        .lookup(shape, *m.mod_str_atoms.get(atom as usize)?)?;
+        .lookup(shape, m.mod_str_atom(atom as usize)?)?;
     if [up, node, null, key, right, x, y, dst].contains(&0)
         || up == node
         || [node, up].contains(&null)

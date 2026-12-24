@@ -98,6 +98,8 @@ pub struct Heap {
     pub(crate) old_reserved: u32,
     #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
     moderate_survival: bool,
+    old_compact_floor: u32,
+    old_compact_target: u32,
     adaptive_nursery: bool,
     low_survival: u8,
     direct: gc_direct::Direct,
@@ -241,6 +243,8 @@ impl Heap {
             old_reserved: 0,
             #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
             moderate_survival: false,
+            old_compact_floor: 0,
+            old_compact_target: 0,
             adaptive_nursery: false,
             low_survival: 0,
             direct: Default::default(),
@@ -770,17 +774,6 @@ impl Heap {
         Ok(())
     }
 
-    /// @ref LLP 0029#3.5 — bound physical growth between compactions on large JIT heaps.
-    /// Use the actual live set on both fresh and restored heaps. A zero target opts out.
-    #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
-    pub fn enable_old_growth_gc(&mut self) {
-        if self.old_space_size > GROWTH_FLOOR && !self.cage.is_hardened_va() {
-            let live = self.old_ptr - self.active_old_start();
-            self.old_gc_target = GROWTH_FLOOR.max(live.saturating_mul(2));
-            self.old_reserved = 0;
-        }
-    }
-
     /// Allocate `size` bytes with automatic minor/major GC and hard byte-cap enforcement.
     ///
     /// Small cells (up to a quarter of the initial nursery) bump-allocate in the young nursery.
@@ -800,9 +793,12 @@ impl Heap {
             return Err(OutOfMemory);
         }
 
-        // Large in-cage GC cells (e.g. 8K–100K element arrays) allocate directly in old gen.
+        // Large in-cage GC cells (e.g. 8K-100K element arrays) allocate directly in old gen.
         if aligned > self.nursery_cell_limit() {
+            let old_compact_due =
+                self.old_compact_target != 0 && self.active_old_used() >= self.old_compact_target;
             if !self.gc_stress
+                && !old_compact_due
                 && self.charged_bytes().saturating_add(aligned) <= self.max_heap_bytes
                 && let Some(p) = self.alloc_old_raw(aligned)
             {
@@ -830,6 +826,10 @@ impl Heap {
             && self.old_ptr - self.active_old_start() >= self.old_gc_target;
         #[cfg(not(all(feature = "jit", target_os = "linux", target_arch = "x86_64")))]
         let compact = false;
+        let compact = compact
+            || (self.old_compact_target != 0
+                && !self.gc_stress
+                && self.active_old_used() >= self.old_compact_target);
         if !compact {
             self.collect_minor(roots)?;
             if (self.nursery_ptr as usize) + aligned <= (self.nursery_end as usize)

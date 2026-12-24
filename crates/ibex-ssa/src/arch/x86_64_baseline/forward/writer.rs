@@ -249,8 +249,7 @@ impl Writer<'_, '_> {
         let pic =
             t.vm.modules
                 .get(t.module as usize)?
-                .ics_storage
-                .get(id as usize)?
+                .ics(id)?
                 .get(ic as usize)?;
         let hint = classify_live_pic(
             t.vm,

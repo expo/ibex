@@ -359,7 +359,7 @@ impl Vm {
                 continue;
             }
             writeln!(writer, "fn {fn_id}")?;
-            let Some(pics) = module.ics_storage.get(fn_id) else {
+            let Some(pics) = module.ics_storage.get(&(fn_id as u32)) else {
                 continue;
             };
             for (slot, pic) in pics.iter().enumerate() {
@@ -442,8 +442,7 @@ impl Vm {
             .and_then(|v| v.debug_source_file())
             .unwrap_or_default();
         let raw_name = module
-            .func_metas
-            .get(raw.fn_id as usize)
+            .function_meta(raw.fn_id as usize)
             .and_then(|meta| view.as_ref().and_then(|v| v.string_to_rust(meta.name_str)))
             .unwrap_or_default();
         let fn_name = match raw_name.as_str() {
@@ -1056,7 +1055,7 @@ impl Vm {
             }
         }
         for (mi, tmpls) in self.roots.obj_tmpl_slots.iter().enumerate() {
-            for (ti, tmpl) in tmpls.iter().enumerate() {
+            for (&ti, tmpl) in tmpls {
                 for (si, sv) in tmpl.iter().enumerate() {
                     if let Some(p) = sv.as_ptr() {
                         emit(
@@ -1462,7 +1461,7 @@ fn resolve_frame_pc(
 ) -> Option<u32> {
     let idx = fn_id as usize;
     let fm = module.funcs.get(idx)?;
-    let meta = module.func_metas.get(idx)?;
+    let meta = module.function_meta(idx)?;
     let code_base = fm.code;
     let code_len = meta.code_len as usize;
     if code_base.is_null() || code_len == 0 {

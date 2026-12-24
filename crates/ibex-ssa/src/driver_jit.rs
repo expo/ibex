@@ -386,7 +386,7 @@ fn install_engine(vm: &mut Vm, mut engine: JitEngine, threshold: Option<u16>) {
                 return None;
             }
             if length_feedback && !recompiling {
-                length = crate::snapshot::length_hint(vm, &insts, m.ics_storage.get(fn_id as usize)?);
+                length = crate::snapshot::length_hint(vm, &insts, m.ics(fn_id)?);
             }
             force_ssa = length.is_some();
             // @ref LLP 0032.002#2.2 — sample the backedge before compiling the result-fed loop.
@@ -400,7 +400,7 @@ fn install_engine(vm: &mut Vm, mut engine: JitEngine, threshold: Option<u16>) {
                     vm.modules[mod_id as usize].jit_hotness[fn_id as usize] = 512;
                     return None;
                 }
-                let pics = m.ics_storage.get(fn_id as usize)?;
+                let pics = m.ics(fn_id)?;
                 force_ssa |= sites.iter().all(|&ic| pics.get(ic as usize)
                     .is_some_and(|pic| pic.entries[0].shape_id != 0));
             }
@@ -458,7 +458,7 @@ fn install_engine(vm: &mut Vm, mut engine: JitEngine, threshold: Option<u16>) {
             if baseline_enabled && !force_ssa && meta.exc_count == 0
                 && m.jit_despec_pcs.get(fn_id as usize)?.is_empty()
                 && let Some(delay) = crate::arch::x86_64_baseline::access::loop_methods::candidate(
-                    m.ics_storage.get(fn_id as usize)?, code, &insts, try_ssa,
+                    m.ics(fn_id)?, code, &insts, try_ssa,
                 )
             {
                 if delay != 0 && threshold.is_none() && env_max_fn.is_none()
@@ -478,7 +478,7 @@ fn install_engine(vm: &mut Vm, mut engine: JitEngine, threshold: Option<u16>) {
                 && m.jit_despec_pcs.get(fn_id as usize)?.is_empty()
             {
                 use crate::build_cfg::rebuild;
-                let pics = m.ics_storage.get(fn_id as usize)?;
+                let pics = m.ics(fn_id)?;
                 let delay = if meta.exc_count == 0
                     && crate::arch::x86_64_baseline::access::loop_methods::sample_more(&insts, pics)
                 {
@@ -806,7 +806,7 @@ fn install_engine(vm: &mut Vm, mut engine: JitEngine, threshold: Option<u16>) {
                 && vm.modules.get(mod_id as usize).is_some_and(|m| {
                     let id = fn_id as usize;
                     matches!(m.jit_hotness.get(id), Some(2..=31))
-                        && m.func_metas.get(id).is_some_and(|meta| {
+                        && m.function_meta(id).is_some_and(|meta| {
                             meta.exc_count != 0 && meta.code_len <= crate::osr::MAX_OSR_CODE_BYTES
                         })
                 });
@@ -987,7 +987,7 @@ mod tests {
         vm.run_module(code).unwrap();
         assert_eq!(vm.get_global("answer"), Value::from_f64(170640.0));
         let m = &vm.modules[0];
-        assert!(m.func_metas.iter().enumerate().any(|(i, meta)| {
+        assert!(m.function_metas().enumerate().any(|(i, meta)| {
             m.jit_fns[i].is_some()
                 && m.view().string_to_rust(meta.name_str).as_deref() == Some("pass")
         }));
@@ -1035,7 +1035,7 @@ mod tests {
                 assert!(matches!(vm.run_module(code.clone()), Err(ibex_vm::VmError::Thrown(_))));
                 if jit {
                     let m = &vm.modules[0];
-                    assert!(m.func_metas.iter().enumerate().any(|(i, meta)| {
+                    assert!(m.function_metas().enumerate().any(|(i, meta)| {
                         m.jit_fns[i].is_some()
                             && m.view().string_to_rust(meta.name_str).as_deref() == Some("scan")
                     }));
@@ -1097,7 +1097,7 @@ mod tests {
                     assert!(matches!(result, RunOutcome::Completed(_)));
                     if jit && step == u64::MAX {
                         let m = &vm.modules[0];
-                        assert!(m.func_metas.iter().enumerate().any(|(i, meta)| {
+                        assert!(m.function_metas().enumerate().any(|(i, meta)| {
                             m.jit_fns[i].is_some()
                                 && m.view().string_to_rust(meta.name_str).as_deref() == Some("read")
                         }));
@@ -1470,7 +1470,7 @@ globalThis.result = caller(100);"#;
         assert_eq!(vm.format_value(actual), expected);
         assert_eq!(vm.fuel_spent(), interp.fuel_spent());
         let m = &vm.modules[0];
-        assert!(m.func_metas.iter().enumerate().any(|(i, meta)| {
+        assert!(m.function_metas().enumerate().any(|(i, meta)| {
             m.jit_fns[i].is_some()
                 && m.view().string_to_rust(meta.name_str).as_deref() == Some("caller")
         }));

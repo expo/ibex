@@ -151,11 +151,10 @@ fn select(
             return None;
         };
         let property = ObjectSlot::own(vm, module, id, ic)?;
-        let key = *vm
+        let key = vm
             .modules
             .get(module as usize)?
-            .mod_str_atoms
-            .get(atom as usize)?;
+            .mod_str_atom(atom as usize)?;
         let desc = vm.shapes.lookup(property.shape, key)?;
         (desc.slot == u32::from(property.slot) && desc.attrs & ibex_vm::shape::PROP_ACCESSOR == 0)
             .then_some(property)
@@ -591,7 +590,7 @@ fn counted(
     }
     let m = vm.modules.get(module as usize)?;
     let v = m.view();
-    let pic = m.ics_storage.get(id as usize)?.get(ic as usize)?;
+    let pic = m.ics(id)?.get(ic as usize)?;
     let IcHint::ProtoJsMethod {
         fn_id,
         recv_shape_id,
@@ -610,7 +609,7 @@ fn counted(
     let store = ObjectSlot::own(vm, module, id, put)?;
     let desc = vm
         .shapes
-        .lookup(counter.shape, *m.mod_str_atoms.get(key as usize)?)?;
+        .lookup(counter.shape, m.mod_str_atom(key as usize)?)?;
     if counter.shape != recv_shape_id
         || counter.shape != store.shape
         || counter.slot != store.slot
@@ -1176,12 +1175,11 @@ mod tests {
         let m = &vm.modules[0];
         let view = m.view();
         let parse = m
-            .func_metas
-            .iter()
+            .function_metas()
             .position(|meta| {
                 caller::candidate(
-                    meta,
-                    &decode_all(view.function_code(meta).unwrap()).unwrap(),
+                    &meta,
+                    &decode_all(view.function_code(&meta).unwrap()).unwrap(),
                 )
             })
             .unwrap();

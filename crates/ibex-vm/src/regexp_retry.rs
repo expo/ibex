@@ -121,7 +121,7 @@ fn direct(vm: &Vm, receiver: Value, args: &[Value], builtin: BuiltinId) -> bool 
         let Some(key) = vm.roots.atoms.lookup(name) else {
             return false;
         };
-        if module.mod_str_atoms.get(usize::from(atom)) != Some(&key) {
+        if module.mod_str_atom(usize::from(atom)) != Some(key) {
             return false;
         }
         let FastOwnProp::Data {

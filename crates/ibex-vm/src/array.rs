@@ -1443,7 +1443,7 @@ pub(crate) fn resolve_fast_closure(vm: &mut Vm, cb: Value) -> Option<(u32, u32, 
     let fn_flags = vm
         .modules
         .get(mod_id as usize)
-        .and_then(|m| m.func_metas.get(fn_id as usize))
+        .and_then(|m| m.funcs.get(fn_id as usize))
         .map_or(0, |fm| fm.flags);
     if (fn_flags & ibex_bc::FUNC_FLAG_CLASS_CTOR) != 0 {
         return None;

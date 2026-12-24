@@ -184,7 +184,7 @@ impl Trace<'_, '_> {
         let global = ObjectSlot::own(self.vm, self.module, id, global_ic)?;
         // Feedback can be shared. Validate the bytecode key for both reads.
         let module = self.vm.modules.get(self.module as usize)?;
-        let key = *module.mod_str_atoms.get(global_atom as usize)?;
+        let key = module.mod_str_atom(global_atom as usize)?;
         if key == u32::MAX {
             return None;
         }

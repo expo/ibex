@@ -126,7 +126,7 @@ pub(crate) fn select(
         }
         // Forward::select already checked the wrapper function and cache
         // indices. Each distinct child layout gets its own pair of roots.
-        let entries = m.ics_storage[p.id as usize][usize::from(p.site)].entries;
+        let entries = m.ics(p.id).unwrap()[usize::from(p.site)].entries;
         for entry in entries {
             if entry.shape_id == 0 {
                 continue;

@@ -138,7 +138,7 @@ pub(super) fn projection(
     let m = vm.modules.get(module as usize)?;
     let property = vm
         .shapes
-        .lookup(slot.shape, *m.mod_str_atoms.get(atom as usize)?)?;
+        .lookup(slot.shape, m.mod_str_atom(atom as usize)?)?;
     if property.slot != u32::from(slot.slot) || property.attrs & ibex_vm::shape::PROP_ACCESSOR != 0
     {
         return None;

@@ -510,6 +510,7 @@ pub use host::{
 pub use ibex_heap::HeapStats;
 pub use inspect_fmt::{InspectFormatOptions, format_console_args, format_inspect, summarize_value_shape};
 pub use interrupt::{InterruptHandle, InterruptKind, PauseReason};
+pub use modules_rt::{ModuleBytes, WeakModuleBytes};
 pub use realm_template::RealmTemplate;
 pub use verified_module::VerifiedModule;
 pub use root::{Handle, HandleSlice, RootScope};

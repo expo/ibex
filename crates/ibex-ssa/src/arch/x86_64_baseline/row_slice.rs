@@ -25,7 +25,7 @@ fn slice_epoch(vm: &Vm, module: u32, id: u32, op: Op) -> Option<u32> {
     if m.view().string_to_rust(u32::from(atom))?.as_str() != "slice" {
         return None;
     }
-    let pic = m.ics_storage.get(id as usize)?.get(ic as usize)?;
+    let pic = m.ics(id)?.get(ic as usize)?;
     let hint = classify_live_pic(
         vm,
         pic,

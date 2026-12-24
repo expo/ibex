@@ -151,7 +151,7 @@ fn check(
         return None;
     };
     let (regs, body) = verified_leaf(vm, module, fn_id)?;
-    let entry = m.ics_storage.get(id as usize)?.get(ic as usize)?.entries[0];
+    let entry = m.ics(id)?.get(ic as usize)?.entries[0];
     let holder = ibex_value::HeapPtr32::try_new(entry.aux_u32)?;
     let pair = ibex_vm::object::read_own_slot(vm, holder, entry.slot);
     let getter = ibex_vm::descriptor::read_accessor_pair(vm, pair).0;

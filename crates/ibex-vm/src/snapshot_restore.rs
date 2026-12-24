@@ -505,6 +505,7 @@ pub fn restore_snapshot_with_caps(
             let mid = vm.load_module_id(mod_bytes.to_vec())? as usize;
             vm.roots.mod_strings[mid] = mod_strings;
         }
+        vm.roots.rebuild_mod_strings_live();
         vm.activate_module(active_module);
     }
 
