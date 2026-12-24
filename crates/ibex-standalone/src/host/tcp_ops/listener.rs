@@ -4,6 +4,7 @@
 use super::Transport;
 use std::io;
 use std::sync::Arc;
+use std::time::Duration;
 
 pub(in crate::host) enum BoundListener {
     Tcp(std::net::TcpListener),
@@ -33,8 +34,28 @@ impl BoundListener {
     }
 }
 
+fn is_peer_error(e: &io::Error) -> bool {
+    use io::ErrorKind::*;
+    matches!(e.kind(), ConnectionAborted | ConnectionReset | ConnectionRefused | Interrupted)
+}
+
 impl Listener {
-    pub(in crate::host) async fn accept(&mut self) -> io::Result<Transport> {
+    /// The next connection. One that a peer has already dropped is skipped. Without
+    /// a free file descriptor, clients wait in the backlog until one closes.
+    pub(in crate::host) async fn accept(&mut self) -> Transport {
+        loop {
+            match self.try_accept().await {
+                Ok(stream) => return stream,
+                // A socket from the cluster's parent fails on its own account.
+                #[cfg(unix)]
+                Err(_) if matches!(self, Self::Cluster(_)) => {}
+                Err(e) if is_peer_error(&e) => {}
+                Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+            }
+        }
+    }
+
+    async fn try_accept(&mut self) -> io::Result<Transport> {
         match self {
             Self::Tcp(s) => Ok(Transport::Tcp(Arc::new(s.accept().await?.0))),
             #[cfg(unix)]
