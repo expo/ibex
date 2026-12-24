@@ -8,6 +8,7 @@ use ibex_value::Value;
 use ibex_vm::host::HostRootSlot;
 use ibex_vm::{HostRoot, Vm};
 use std::cell::{Cell, RefCell, UnsafeCell};
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem::{offset_of, size_of};
 use std::ptr;
@@ -168,20 +169,40 @@ impl IbexJsiHandleSink {
     }
 }
 
+/// Mask for the 31-bit generation packed into non-slab handles (bit 63 is `SLAB_HANDLE_BIT`).
+pub const HANDLE_GEN_MASK: u32 = 0x7FFF_FFFF;
+
 #[inline]
 pub fn pack_root(root: HostRoot) -> IbexJsiHandle {
-    ((root.generation as u64) << 32) | (root.index as u64 + 1)
+    (((root.generation & HANDLE_GEN_MASK) as u64) << 32) | (root.index as u64 + 1)
 }
 
 #[inline]
-pub fn unpack_root(handle: IbexJsiHandle) -> Option<HostRoot> {
+pub fn unpack_root_parts(handle: IbexJsiHandle) -> Option<(u32, u32)> {
     let idx = ((handle & 0xFFFF_FFFF) as u32).checked_sub(1)?;
-    let generation = (handle >> 32) as u32;
-    Some(HostRoot {
-        index: idx,
-        generation,
-        turn_id: 0,
-    })
+    let gen31 = ((handle >> 32) as u32) & HANDLE_GEN_MASK;
+    Some((idx, gen31))
+}
+
+#[inline]
+fn unpin_handle_in_vm(vm: &mut Vm, handle: IbexJsiHandle) {
+    if (handle & SLAB_HANDLE_BIT) != 0 {
+        return;
+    }
+    if let Some((idx, gen31)) = unpack_root_parts(handle)
+        && let Some(full_gen) = vm
+            .roots
+            .host_roots
+            .get(idx as usize)
+            .filter(|s| s.live && (s.generation & HANDLE_GEN_MASK) == gen31)
+            .map(|s| s.generation)
+    {
+        vm.unpin_host_root(HostRoot {
+            index: idx,
+            generation: full_gen,
+            turn_id: 0,
+        });
+    }
 }
 
 pub const WEAK_SWEEP_MIN_THRESHOLD: usize = 4096;
@@ -265,7 +286,10 @@ pub struct IbexJsiRuntime {
     pub error_obj_shape: Cell<u32>,
     pub host_obj_handler: RefCell<Option<HostRoot>>,
     pub fallback_native_states: RefCell<Vec<FallbackNativeState>>,
-    pub native_buffers: RefCell<Vec<NativeBufferRecord>>,
+    pub fallback_native_index: RefCell<HashMap<u32, usize>>,
+    pub fallback_native_index_gc: Cell<u64>,
+    pub native_buffers_by_ext: RefCell<HashMap<u32, NativeBufferRecord>>,
+    pub native_buffers_empty: RefCell<Vec<NativeBufferRecord>>,
     pub last_major_gc: Cell<u64>,
     pub last_native_buf_gc: Cell<u64>,
     pub live_weak_resources: Cell<usize>,
@@ -331,7 +355,9 @@ impl IbexJsiRuntime {
             return;
         }
         self.last_native_buf_gc.set(gc_gen);
-        if self.native_buffers.borrow().is_empty() {
+        if self.native_buffers_by_ext.borrow().is_empty()
+            && self.native_buffers_empty.borrow().is_empty()
+        {
             return;
         }
         self.sweep_dead_native_buffers_by_token_cold();
@@ -343,11 +369,21 @@ impl IbexJsiRuntime {
         let mut dead_roots = Vec::new();
         let mut dead_guards = Vec::new();
         {
-            let mut list = self.native_buffers.borrow_mut();
+            let mut by_ext = self.native_buffers_by_ext.borrow_mut();
+            let dead_keys: Vec<u32> = by_ext
+                .iter()
+                .filter_map(|(&k, rec)| (rec.token.strong_count() == 0).then_some(k))
+                .collect();
+            for k in dead_keys {
+                if let Some(item) = by_ext.remove(&k) {
+                    dead_guards.push(item.guard);
+                }
+            }
+        }
+        let removed_empty = {
+            let mut list = self.native_buffers_empty.borrow_mut();
             let mut i = 0;
             while i < list.len() {
-                // Non-empty native buffers are tracked purely by `token` (owned by `ExternalBacking::Native`),
-                // so minor GC sweeps dead nursery ArrayBuffers without any WeakRef keeping them alive.
                 let is_dead = match &list[i].weak_ab {
                     None => list[i].token.strong_count() == 0,
                     Some(weak_root) => {
@@ -369,17 +405,43 @@ impl IbexJsiRuntime {
                     i += 1;
                 }
             }
-        }
+            dead_roots.len()
+        };
         if !dead_roots.is_empty() {
-            let removed = dead_roots.len();
             let vm = self.vm_mut();
             for r in dead_roots {
                 vm.unpin_host_root(r);
             }
             self.live_weak_resources
-                .set(self.live_weak_resources.get().saturating_sub(removed));
+                .set(self.live_weak_resources.get().saturating_sub(removed_empty));
         }
         drop(dead_guards);
+    }
+
+    /// O(1) amortized lookup into `fallback_native_states` using a GC-generation-tagged pointer index.
+    pub fn find_fallback_native_state(&self, val: Value) -> Option<usize> {
+        let ptr = val.as_ptr()?;
+        let list = self.fallback_native_states.borrow();
+        if list.is_empty() {
+            return None;
+        }
+        let vm = self.vm_ref();
+        let gc_gen = vm.heap.minor_gcs.wrapping_add(vm.heap.major_gcs);
+        let mut idx_map = self.fallback_native_index.borrow_mut();
+        if self.fallback_native_index_gc.get() != gc_gen {
+            idx_map.clear();
+            for (i, entry) in list.iter().enumerate() {
+                if let Some(target) = vm
+                    .read_host_root(&entry.weak)
+                    .and_then(|w| vm.deref_weak_ref(w))
+                    && let Some(tp) = target.as_ptr()
+                {
+                    idx_map.insert(tp.raw(), i);
+                }
+            }
+            self.fallback_native_index_gc.set(gc_gen);
+        }
+        idx_map.get(&ptr.raw()).copied()
     }
 
     #[cold]
@@ -390,11 +452,7 @@ impl IbexJsiRuntime {
         if !pending.is_empty() {
             let vm = self.vm_mut();
             for &handle in pending.iter() {
-                if (handle & SLAB_HANDLE_BIT) == 0
-                    && let Some(root) = unpack_root(handle)
-                {
-                    vm.unpin_host_root(root);
-                }
+                unpin_handle_in_vm(vm, handle);
             }
             pending.clear();
         }
@@ -404,11 +462,7 @@ impl IbexJsiRuntime {
     pub fn release_handles_batch(&self, handles: &[IbexJsiHandle]) {
         let vm = self.vm_mut();
         for &handle in handles {
-            if (handle & SLAB_HANDLE_BIT) == 0
-                && let Some(root) = unpack_root(handle)
-            {
-                vm.unpin_host_root(root);
-            }
+            unpin_handle_in_vm(vm, handle);
         }
         if vm.heap.major_gcs != self.last_major_gc.get() {
             self.maybe_sweep_weak_resources(false);
@@ -599,6 +653,10 @@ impl IbexJsiRuntime {
             }
             list.len()
         };
+        if !dead_roots.is_empty() {
+            self.fallback_native_index_gc.set(u64::MAX);
+            self.fallback_native_index.borrow_mut().clear();
+        }
         let vm = self.vm_mut();
         for r in dead_roots {
             vm.unpin_host_root(r);
@@ -610,10 +668,22 @@ impl IbexJsiRuntime {
     fn sweep_dead_native_buffers(&self) -> usize {
         let mut dead_roots = Vec::new();
         let mut dead_guards = Vec::new();
+        {
+            let mut by_ext = self.native_buffers_by_ext.borrow_mut();
+            let dead_keys: Vec<u32> = by_ext
+                .iter()
+                .filter_map(|(&k, rec)| (rec.token.strong_count() == 0).then_some(k))
+                .collect();
+            for k in dead_keys {
+                if let Some(item) = by_ext.remove(&k) {
+                    dead_guards.push(item.guard);
+                }
+            }
+        }
         let mut surviving_weak = 0usize;
         {
             let vm = self.vm_ref();
-            let mut list = self.native_buffers.borrow_mut();
+            let mut list = self.native_buffers_empty.borrow_mut();
             let mut i = 0;
             while i < list.len() {
                 let alive = match &list[i].weak_ab {
@@ -773,18 +843,18 @@ impl IbexJsiRuntime {
             }
             return None;
         }
-        let root = unpack_root(handle)?;
-        self.vm_ref().read_host_root(&root)
+        let (idx, gen31) = unpack_root_parts(handle)?;
+        let slot = self.vm_ref().roots.host_roots.get(idx as usize)?;
+        if slot.live && (slot.generation & HANDLE_GEN_MASK) == gen31 {
+            Some(slot.value)
+        } else {
+            None
+        }
     }
 
     #[inline]
     pub fn release_handle_immediate(&self, handle: IbexJsiHandle) {
-        if (handle & SLAB_HANDLE_BIT) != 0 {
-            return;
-        }
-        if let Some(root) = unpack_root(handle) {
-            self.vm_mut().unpin_host_root(root);
-        }
+        unpin_handle_in_vm(self.vm_mut(), handle);
     }
 
     #[inline]

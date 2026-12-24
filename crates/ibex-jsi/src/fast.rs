@@ -16,7 +16,12 @@ use ibex_heap::{
     SmallValueArrayCell, StringExternalCell, StringInlineCell, TypedArrayCell, TypedArrayKind,
     object_size,
 };
-use ibex_value::{HeapPtr32, SmallValue, Value};
+use ibex_value::{
+    CANONICAL_NAN_BITS, ETAG_BOOL, ETAG_EMPTY, ETAG_MASK, ETAG_NULL, ETAG_SYMBOL, ETAG_UNDEFINED,
+    FIRST_PTR_BITS, FIRST_TAG_BITS, HeapPtr32, PTAG_BIGINT, PTAG_CELL, PTAG_MASK, PTAG_OBJECT,
+    PTAG_STRING, SMI_MAX, SMI_MIN, STAG_BIGINT, STAG_BOXED_DOUBLE, STAG_CELL, STAG_IMMEDIATE,
+    STAG_MASK, STAG_OBJECT, STAG_SMI, STAG_STRING, STAG_SYM_OR_CAP, SmallValue, Value,
+};
 use ibex_vm::abi::{INSTANCEOF_CACHE_LEN, PIC_ADD_INLINE, PIC_ADD_OVERFLOW, Pic4};
 use ibex_vm::array::{alloc_array_filled_undefined, array_get, array_has, array_len, array_push_slice, array_set};
 use ibex_vm::bigint::{BigIntVal, alloc_bigint};
@@ -55,16 +60,20 @@ const _: () = {
     assert!(offset_of!(ArrayCell, proto) == 8);
     assert!(offset_of!(ArrayCell, storage) == 12);
     assert!(offset_of!(ArrayCell, props) == 16);
+    assert!(offset_of!(ArrayCell, shape_id) == 20);
 
     assert!(size_of::<StringInlineCell>() == 16);
     assert!(offset_of!(StringInlineCell, hash) == 8);
     assert!(offset_of!(StringInlineCell, byte_len) == 12);
 
     assert!(size_of::<StringExternalCell>() == 32);
+    assert!(offset_of!(StringExternalCell, hash) == 8);
+    assert!(offset_of!(StringExternalCell, ext_id) == 12);
     assert!(offset_of!(StringExternalCell, ept_handle) == 16);
     assert!(offset_of!(StringExternalCell, byte_len) == 24);
 
     assert!(size_of::<ibex_heap::StringSliceCell>() == 24);
+    assert!(offset_of!(ibex_heap::StringSliceCell, hash) == 8);
     assert!(offset_of!(ibex_heap::StringSliceCell, byte_offset) == 12);
     assert!(offset_of!(ibex_heap::StringSliceCell, byte_len) == 16);
     assert!(offset_of!(ibex_heap::StringSliceCell, parent) == 20);
@@ -72,11 +81,15 @@ const _: () = {
 
     assert!(size_of::<PromiseCell>() == 24);
     assert!(offset_of!(PromiseCell, proto) == 8);
+    assert!(offset_of!(PromiseCell, result) == 12);
+    assert!(offset_of!(PromiseCell, reactions) == 16);
     assert!(offset_of!(PromiseCell, props) == 20);
 
     assert!(size_of::<ArrayBufferCell>() == 32);
+    assert!(offset_of!(ArrayBufferCell, ext_id) == 8);
     assert!(offset_of!(ArrayBufferCell, proto) == 12);
     assert!(offset_of!(ArrayBufferCell, ept_handle) == 16);
+    assert!(offset_of!(ArrayBufferCell, props) == 24);
 
     assert!(size_of::<TypedArrayCell>() == 40);
     assert!(offset_of!(TypedArrayCell, buffer) == 8);
@@ -84,16 +97,20 @@ const _: () = {
     assert!(offset_of!(TypedArrayCell, byte_len) == 16);
     assert!(offset_of!(TypedArrayCell, proto) == 20);
     assert!(offset_of!(TypedArrayCell, ept_handle) == 24);
+    assert!(offset_of!(TypedArrayCell, props) == 32);
 
     assert!(size_of::<BigIntCell>() == 24);
     assert!(offset_of!(BigIntCell, inline_i64) == 8);
+    assert!(offset_of!(BigIntCell, ept_handle) == 16);
 
     assert!(offset_of!(ProxyCell, target) == 8);
     assert!(offset_of!(NativeFnCell, proto) == 8);
     assert!(offset_of!(NativeFnCell, bound_cap) == 12);
-    assert!(offset_of!(PromiseCell, proto) == 8);
+    assert!(size_of::<CollectionCell>() == 32);
     assert!(offset_of!(CollectionCell, proto) == 8);
+    assert!(offset_of!(CollectionCell, entries) == 12);
     assert!(offset_of!(CollectionCell, props) == 16);
+    assert!(offset_of!(CollectionCell, hash_table) == 24);
     assert!(offset_of!(RegExpCell, proto) == 8);
     assert!(size_of::<HostRootSlot>() == 24);
     assert!(offset_of!(HostRootSlot, value) == 0);
@@ -144,11 +161,76 @@ const _: () = {
     assert!(EPT_GEN_SHIFT == 23);
     assert!(EPT_GEN_MASK == 0xff);
 
+    assert!(CANONICAL_NAN_BITS == 0x7ff8_0000_0000_0000);
+    assert!(FIRST_TAG_BITS == 0xfff9_0000_0000_0000);
+    assert!(ETAG_EMPTY == 0xfff9_0000_0000_0000);
+    assert!(ETAG_UNDEFINED == 0xfff9_8000_0000_0000);
+    assert!(ETAG_NULL == 0xfffa_0000_0000_0000);
+    assert!(ETAG_BOOL == 0xfffa_8000_0000_0000);
+    assert!(ETAG_SYMBOL == 0xfffb_0000_0000_0000);
+    assert!(ETAG_MASK == 0xffff_8000_0000_0000);
+    assert!(PTAG_STRING == 0xfffc_0000_0000_0000);
+    assert!(PTAG_BIGINT == 0xfffd_0000_0000_0000);
+    assert!(PTAG_OBJECT == 0xfffe_0000_0000_0000);
+    assert!(PTAG_CELL == 0xffff_0000_0000_0000);
+    assert!(PTAG_MASK == 0xffff_0000_0000_0000);
+    assert!(FIRST_PTR_BITS == PTAG_STRING);
+
+    assert!(STAG_MASK == 0x7);
+    assert!(STAG_OBJECT == 0);
+    assert!(STAG_STRING == 1);
+    assert!(STAG_BIGINT == 2);
+    assert!(STAG_BOXED_DOUBLE == 3);
+    assert!(STAG_SMI == 4);
+    assert!(STAG_CELL == 5);
+    assert!(STAG_SYM_OR_CAP == 6);
+    assert!(STAG_IMMEDIATE == 7);
+    assert!(SMI_MIN == -268_435_456);
+    assert!(SMI_MAX == 268_435_455);
+
     assert!(SmallValue::EMPTY.0 == 0x07);
     assert!(SmallValue::UNDEFINED.0 == 0x0f);
     assert!(SmallValue::NULL.0 == 0x17);
     assert!(SmallValue::FALSE.0 == 0x1f);
     assert!(SmallValue::TRUE.0 == 0x27);
+
+    const P: usize = size_of::<*const u8>();
+    assert!(size_of::<IbexJsiFastView>() == 31 * P + 16);
+    assert!(offset_of!(IbexJsiFastView, host_roots_ptr) == 0);
+    assert!(offset_of!(IbexJsiFastView, host_roots_len) == P);
+    assert!(offset_of!(IbexJsiFastView, host_root_stride) == 2 * P);
+    assert!(offset_of!(IbexJsiFastView, host_root_val_offset) == 3 * P);
+    assert!(offset_of!(IbexJsiFastView, cage_base_ptr) == 4 * P);
+    assert!(offset_of!(IbexJsiFastView, nursery_start_ptr) == 5 * P);
+    assert!(offset_of!(IbexJsiFastView, nursery_end_ptr) == 6 * P);
+    assert!(offset_of!(IbexJsiFastView, nursery_ptr_ptr) == 7 * P);
+    assert!(offset_of!(IbexJsiFastView, heap_nursery_ptr_ptr) == 8 * P);
+    assert!(offset_of!(IbexJsiFastView, state_nursery_end_ptr) == 9 * P);
+    assert!(offset_of!(IbexJsiFastView, gc_stress_ptr) == 10 * P);
+    assert!(offset_of!(IbexJsiFastView, object_proto_ptr) == 11 * P);
+    assert!(offset_of!(IbexJsiFastView, array_proto_ptr) == 12 * P);
+    assert!(offset_of!(IbexJsiFastView, promise_proto_ptr) == 13 * P);
+    assert!(offset_of!(IbexJsiFastView, proto_epoch_ptr) == 14 * P);
+    assert!(offset_of!(IbexJsiFastView, cached_proto_ptr_ptr) == 15 * P);
+    assert!(offset_of!(IbexJsiFastView, cached_proto_shape_ptr) == 16 * P);
+    assert!(offset_of!(IbexJsiFastView, cached_proto_gc_ptr) == 17 * P);
+    assert!(offset_of!(IbexJsiFastView, minor_gcs_ptr) == 18 * P);
+    assert!(offset_of!(IbexJsiFastView, major_gcs_ptr) == 19 * P);
+    assert!(offset_of!(IbexJsiFastView, ept_entries_ptr) == 20 * P);
+    assert!(offset_of!(IbexJsiFastView, ept_len_ptr) == 21 * P);
+    assert!(offset_of!(IbexJsiFastView, c_microtasks_len_ptr) == 22 * P);
+    assert!(offset_of!(IbexJsiFastView, rust_microtasks_len_ptr) == 23 * P);
+    assert!(offset_of!(IbexJsiFastView, global_obj_ptr) == 24 * P);
+    assert!(offset_of!(IbexJsiFastView, active_vm_ptr) == 25 * P);
+    assert!(offset_of!(IbexJsiFastView, cb_depth_ptr) == 26 * P);
+    assert!(offset_of!(IbexJsiFastView, heap_oom_ptr) == 27 * P);
+    assert!(offset_of!(IbexJsiFastView, heap_corrupt_ptr) == 28 * P);
+    assert!(offset_of!(IbexJsiFastView, atoms_oom_ptr) == 29 * P);
+    assert!(offset_of!(IbexJsiFastView, remembered_overflow_ptr) == 30 * P);
+    assert!(offset_of!(IbexJsiFastView, default_obj_shape) == 31 * P);
+    assert!(offset_of!(IbexJsiFastView, then_encoded_atom) == 31 * P + 4);
+    assert!(offset_of!(IbexJsiFastView, global_slot_idx) == 31 * P + 8);
+    assert!(offset_of!(IbexJsiFastView, _pad) == 31 * P + 12);
 };
 
 #[inline(always)]
@@ -208,8 +290,12 @@ fn try_bump_inline_bigint(vm: &mut Vm, i: i64) -> Option<HeapPtr32> {
     Some(ptr)
 }
 
+/// Returns `true` iff `ptr` is a plain mutable `ArrayCell` that can bypass full ES property
+/// lookup: not frozen, no auxiliary `props` object (so extensible, writable `length`, and no
+/// per-index non-writable/accessor descriptors), and optionally an unmodified standard prototype
+/// chain (needed when adding new indices).
 #[inline]
-fn is_fast_mutable_array_raw(vm: &Vm, ptr: HeapPtr32, check_proto_chain: bool) -> bool {
+pub(crate) fn is_fast_mutable_array(vm: &Vm, ptr: HeapPtr32, check_proto_chain: bool) -> bool {
     let raw = vm.heap.ptr_to_raw(ptr);
     let hdr = unsafe { *raw.cast::<CellHeader>() };
     if hdr.kind() != Some(CellKind::Array) || hdr.is_frozen_cell() {
@@ -309,9 +395,6 @@ pub unsafe extern "C" fn ibex_jsi_fast_object_create_with_proto(
     err: *mut IbexJsiError,
 ) -> u32 {
     let rt = unsafe { &*rt };
-    if rt.sink.has_pending() {
-        rt.drain_released_handles();
-    }
     let proto_val = Value(proto_raw);
     let proto_ptr = if proto_val.is_null() {
         HeapPtr32::NULL
@@ -533,7 +616,7 @@ pub unsafe extern "C" fn ibex_jsi_fast_array_push_raw(
     };
     if let Some(ptr) = arr_val.as_ptr().filter(|_| arr_val.is_object()) {
         let vm = rt.vm_ref();
-        if is_fast_mutable_array_raw(vm, ptr, true)
+        if is_fast_mutable_array(vm, ptr, true)
             && (array_len(vm, ptr) as u64).saturating_add(count as u64) <= u32::MAX as u64
         {
             return match array_push_slice(rt.vm_mut(), ptr, vals) {
@@ -574,10 +657,10 @@ pub unsafe extern "C" fn ibex_jsi_fast_array_set_raw(
     let elem = Value(val_raw);
     if let Some(ptr) = arr_val.as_ptr().filter(|_| arr_val.is_object()) {
         let vm = rt.vm_ref();
-        if idx < u32::MAX as usize && is_fast_mutable_array_raw(vm, ptr, false) {
+        if idx < u32::MAX as usize && is_fast_mutable_array(vm, ptr, false) {
             let cur_len = array_len(vm, ptr);
             let adding = idx >= cur_len || !array_has(vm, ptr, idx);
-            if idx <= cur_len && (!adding || is_fast_mutable_array_raw(vm, ptr, true)) {
+            if idx <= cur_len && (!adding || is_fast_mutable_array(vm, ptr, true)) {
                 return match array_set(rt.vm_mut(), ptr, idx, elem) {
                     Ok(()) => IBEX_JSI_OK,
                     Err(_) => unsafe { set_native_error(err, "Out of memory in array_set") },

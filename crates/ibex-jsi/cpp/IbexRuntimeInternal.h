@@ -44,9 +44,8 @@ class IbexInstrumentation final : public Instrumentation {
  public:
   IbexInstrumentation(
       IbexJsiRuntime* rt,
-      HandlePool* pool,
-      const IbexJsiFastView* fv)
-      : rt_(rt), pool_(pool), fv_(fv) {}
+      HandlePool* pool)
+      : rt_(rt), pool_(pool) {}
 
   std::string getRecordedGCStats() override {
     return "";
@@ -58,8 +57,8 @@ class IbexInstrumentation final : public Instrumentation {
 
   void collectGarbage(std::string) override {
     if (rt_ != nullptr) {
-      if (pool_ != nullptr && pool_->isOwnerThread()) {
-        pool_->drainRemoteDropsOnOwner();
+      if (pool_ != nullptr) {
+        pool_->drainRemoteDropsOnJsThread();
       }
       ibex_jsi_runtime_collect_garbage(rt_);
     }
@@ -99,7 +98,6 @@ class IbexInstrumentation final : public Instrumentation {
  private:
   IbexJsiRuntime* rt_;
   HandlePool* pool_;
-  const IbexJsiFastView* fv_;
 };
 
 struct HostFunctionBox {
@@ -155,6 +153,10 @@ class IbexRuntime final : public Runtime {
   ICast* castInterface(const UUID& interfaceUUID) override;
 
   Instrumentation& instrumentation() override;
+
+  bool isHandlePoolBoundToCurrentThread() const noexcept {
+    return pool_ != nullptr && pool_->isOwnerThread();
+  }
 
   Value evaluateJavaScript(
       const std::shared_ptr<const Buffer>& buffer,
@@ -468,10 +470,8 @@ class IbexRuntime final : public Runtime {
 
   __attribute__((always_inline)) void flushRetired() {
     if (__builtin_expect(
-            pool_->remoteDropCount_.load(std::memory_order_relaxed) != 0 &&
-                pool_->isOwnerThread(),
-            0)) {
-      pool_->drainRemoteDropsOnOwner();
+            pool_->remoteDropCount_.load(std::memory_order_relaxed) != 0, 0)) {
+      pool_->drainRemoteDropsOnJsThread();
     }
   }
 

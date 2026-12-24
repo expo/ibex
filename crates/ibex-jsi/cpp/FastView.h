@@ -2,6 +2,7 @@
 
 #include "ibex_jsi.h"
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 
@@ -205,6 +206,116 @@ struct EptEntry {
   uint32_t byte_len;
   uint32_t tag_flags;
 };
+
+// Compile-time layout assertions mirrored verbatim in `crates/ibex-jsi/src/fast.rs`.
+static_assert(sizeof(CellHeader) == 8, "CellHeader size mismatch");
+static_assert(offsetof(CellHeader, meta) == 0, "CellHeader::meta offset mismatch");
+static_assert(offsetof(CellHeader, extra) == 4, "CellHeader::extra offset mismatch");
+
+static_assert(sizeof(ObjectCell) == 16, "ObjectCell size mismatch");
+static_assert(offsetof(ObjectCell, overflow) == 8, "ObjectCell::overflow offset mismatch");
+static_assert(offsetof(ObjectCell, proto) == 12, "ObjectCell::proto offset mismatch");
+
+static_assert(sizeof(SmallValueArrayCell) == 16, "SmallValueArrayCell size mismatch");
+static_assert(offsetof(SmallValueArrayCell, len) == 8, "SmallValueArrayCell::len offset mismatch");
+
+static_assert(sizeof(DoubleArrayCell) == 16, "DoubleArrayCell size mismatch");
+static_assert(offsetof(DoubleArrayCell, len) == 8, "DoubleArrayCell::len offset mismatch");
+
+static_assert(sizeof(ArrayCell) == 24, "ArrayCell size mismatch");
+static_assert(offsetof(ArrayCell, proto) == 8, "ArrayCell::proto offset mismatch");
+static_assert(offsetof(ArrayCell, storage) == 12, "ArrayCell::storage offset mismatch");
+static_assert(offsetof(ArrayCell, props) == 16, "ArrayCell::props offset mismatch");
+static_assert(offsetof(ArrayCell, shape_id) == 20, "ArrayCell::shape_id offset mismatch");
+
+static_assert(sizeof(StringInlineCell) == 16, "StringInlineCell size mismatch");
+static_assert(offsetof(StringInlineCell, hash) == 8, "StringInlineCell::hash offset mismatch");
+static_assert(offsetof(StringInlineCell, byte_len) == 12, "StringInlineCell::byte_len offset mismatch");
+
+static_assert(sizeof(StringExternalCell) == 32, "StringExternalCell size mismatch");
+static_assert(offsetof(StringExternalCell, hash) == 8, "StringExternalCell::hash offset mismatch");
+static_assert(offsetof(StringExternalCell, ext_id) == 12, "StringExternalCell::ext_id offset mismatch");
+static_assert(offsetof(StringExternalCell, ept_handle) == 16, "StringExternalCell::ept_handle offset mismatch");
+static_assert(offsetof(StringExternalCell, byte_len) == 24, "StringExternalCell::byte_len offset mismatch");
+
+static_assert(sizeof(StringSliceCell) == 24, "StringSliceCell size mismatch");
+static_assert(offsetof(StringSliceCell, hash) == 8, "StringSliceCell::hash offset mismatch");
+static_assert(offsetof(StringSliceCell, byte_offset) == 12, "StringSliceCell::byte_offset offset mismatch");
+static_assert(offsetof(StringSliceCell, byte_len) == 16, "StringSliceCell::byte_len offset mismatch");
+static_assert(offsetof(StringSliceCell, parent) == 20, "StringSliceCell::parent offset mismatch");
+
+static_assert(sizeof(CollectionCell) == 32, "CollectionCell size mismatch");
+static_assert(offsetof(CollectionCell, proto) == 8, "CollectionCell::proto offset mismatch");
+static_assert(offsetof(CollectionCell, entries) == 12, "CollectionCell::entries offset mismatch");
+static_assert(offsetof(CollectionCell, props) == 16, "CollectionCell::props offset mismatch");
+static_assert(offsetof(CollectionCell, hash_table) == 24, "CollectionCell::hash_table offset mismatch");
+
+static_assert(sizeof(PromiseCell) == 24, "PromiseCell size mismatch");
+static_assert(offsetof(PromiseCell, proto) == 8, "PromiseCell::proto offset mismatch");
+static_assert(offsetof(PromiseCell, result) == 12, "PromiseCell::result offset mismatch");
+static_assert(offsetof(PromiseCell, reactions) == 16, "PromiseCell::reactions offset mismatch");
+static_assert(offsetof(PromiseCell, props) == 20, "PromiseCell::props offset mismatch");
+
+static_assert(sizeof(ArrayBufferCell) == 32, "ArrayBufferCell size mismatch");
+static_assert(offsetof(ArrayBufferCell, ext_id) == 8, "ArrayBufferCell::ext_id offset mismatch");
+static_assert(offsetof(ArrayBufferCell, proto) == 12, "ArrayBufferCell::proto offset mismatch");
+static_assert(offsetof(ArrayBufferCell, ept_handle) == 16, "ArrayBufferCell::ept_handle offset mismatch");
+static_assert(offsetof(ArrayBufferCell, props) == 24, "ArrayBufferCell::props offset mismatch");
+
+static_assert(sizeof(TypedArrayCell) == 40, "TypedArrayCell size mismatch");
+static_assert(offsetof(TypedArrayCell, buffer) == 8, "TypedArrayCell::buffer offset mismatch");
+static_assert(offsetof(TypedArrayCell, byte_offset) == 12, "TypedArrayCell::byte_offset offset mismatch");
+static_assert(offsetof(TypedArrayCell, byte_len) == 16, "TypedArrayCell::byte_len offset mismatch");
+static_assert(offsetof(TypedArrayCell, proto) == 20, "TypedArrayCell::proto offset mismatch");
+static_assert(offsetof(TypedArrayCell, ept_handle) == 24, "TypedArrayCell::ept_handle offset mismatch");
+static_assert(offsetof(TypedArrayCell, props) == 32, "TypedArrayCell::props offset mismatch");
+
+static_assert(sizeof(BigIntCell) == 24, "BigIntCell size mismatch");
+static_assert(offsetof(BigIntCell, inline_i64) == 8, "BigIntCell::inline_i64 offset mismatch");
+static_assert(offsetof(BigIntCell, ept_handle) == 16, "BigIntCell::ept_handle offset mismatch");
+
+static_assert(sizeof(EptEntry) == sizeof(void*) + 8, "EptEntry size mismatch");
+static_assert(offsetof(EptEntry, ptr) == 0, "EptEntry::ptr offset mismatch");
+static_assert(offsetof(EptEntry, byte_len) == sizeof(void*), "EptEntry::byte_len offset mismatch");
+static_assert(offsetof(EptEntry, tag_flags) == sizeof(void*) + 4, "EptEntry::tag_flags offset mismatch");
+
+static constexpr size_t kPtr = sizeof(void*);
+static_assert(sizeof(IbexJsiFastView) == 31 * kPtr + 16, "IbexJsiFastView size mismatch");
+static_assert(offsetof(IbexJsiFastView, host_roots_ptr) == 0 * kPtr);
+static_assert(offsetof(IbexJsiFastView, host_roots_len) == 1 * kPtr);
+static_assert(offsetof(IbexJsiFastView, host_root_stride) == 2 * kPtr);
+static_assert(offsetof(IbexJsiFastView, host_root_val_offset) == 3 * kPtr);
+static_assert(offsetof(IbexJsiFastView, cage_base_ptr) == 4 * kPtr);
+static_assert(offsetof(IbexJsiFastView, nursery_start_ptr) == 5 * kPtr);
+static_assert(offsetof(IbexJsiFastView, nursery_end_ptr) == 6 * kPtr);
+static_assert(offsetof(IbexJsiFastView, nursery_ptr_ptr) == 7 * kPtr);
+static_assert(offsetof(IbexJsiFastView, heap_nursery_ptr_ptr) == 8 * kPtr);
+static_assert(offsetof(IbexJsiFastView, state_nursery_end_ptr) == 9 * kPtr);
+static_assert(offsetof(IbexJsiFastView, gc_stress_ptr) == 10 * kPtr);
+static_assert(offsetof(IbexJsiFastView, object_proto_ptr) == 11 * kPtr);
+static_assert(offsetof(IbexJsiFastView, array_proto_ptr) == 12 * kPtr);
+static_assert(offsetof(IbexJsiFastView, promise_proto_ptr) == 13 * kPtr);
+static_assert(offsetof(IbexJsiFastView, proto_epoch_ptr) == 14 * kPtr);
+static_assert(offsetof(IbexJsiFastView, cached_proto_ptr_ptr) == 15 * kPtr);
+static_assert(offsetof(IbexJsiFastView, cached_proto_shape_ptr) == 16 * kPtr);
+static_assert(offsetof(IbexJsiFastView, cached_proto_gc_ptr) == 17 * kPtr);
+static_assert(offsetof(IbexJsiFastView, minor_gcs_ptr) == 18 * kPtr);
+static_assert(offsetof(IbexJsiFastView, major_gcs_ptr) == 19 * kPtr);
+static_assert(offsetof(IbexJsiFastView, ept_entries_ptr) == 20 * kPtr);
+static_assert(offsetof(IbexJsiFastView, ept_len_ptr) == 21 * kPtr);
+static_assert(offsetof(IbexJsiFastView, c_microtasks_len_ptr) == 22 * kPtr);
+static_assert(offsetof(IbexJsiFastView, rust_microtasks_len_ptr) == 23 * kPtr);
+static_assert(offsetof(IbexJsiFastView, global_obj_ptr) == 24 * kPtr);
+static_assert(offsetof(IbexJsiFastView, active_vm_ptr) == 25 * kPtr);
+static_assert(offsetof(IbexJsiFastView, cb_depth_ptr) == 26 * kPtr);
+static_assert(offsetof(IbexJsiFastView, heap_oom_ptr) == 27 * kPtr);
+static_assert(offsetof(IbexJsiFastView, heap_corrupt_ptr) == 28 * kPtr);
+static_assert(offsetof(IbexJsiFastView, atoms_oom_ptr) == 29 * kPtr);
+static_assert(offsetof(IbexJsiFastView, remembered_overflow_ptr) == 30 * kPtr);
+static_assert(offsetof(IbexJsiFastView, default_obj_shape) == 31 * kPtr + 0);
+static_assert(offsetof(IbexJsiFastView, then_encoded_atom) == 31 * kPtr + 4);
+static_assert(offsetof(IbexJsiFastView, global_slot_idx) == 31 * kPtr + 8);
+static_assert(offsetof(IbexJsiFastView, _pad) == 31 * kPtr + 12);
 
 static constexpr size_t kHostRootStride = 24u;
 

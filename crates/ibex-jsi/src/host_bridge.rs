@@ -925,16 +925,27 @@ pub unsafe extern "C" fn ibex_jsi_fast_create_error_raw(
 ) -> u32 {
     let rt = unsafe { &*rt };
     let vm = rt.vm_mut();
-    let msg_val = Value(msg_raw);
-    let (name, proto) = match error_kind {
-        0 => ("Error", vm.roots.intrinsics.error_proto),
-        1 => ("EvalError", lookup_global_error_proto(vm, "EvalError")),
-        2 => ("RangeError", vm.roots.intrinsics.range_error_proto),
-        3 => ("ReferenceError", vm.roots.intrinsics.reference_error_proto),
-        4 => ("SyntaxError", vm.roots.intrinsics.syntax_error_proto),
-        5 => ("TypeError", vm.roots.intrinsics.type_error_proto),
-        6 => ("URIError", lookup_global_error_proto(vm, "URIError")),
-        _ => ("Error", vm.roots.intrinsics.error_proto),
+    let (name, proto, msg_val) = match error_kind {
+        0 => ("Error", vm.roots.intrinsics.error_proto, Value(msg_raw)),
+        1 => {
+            let saved = vm.push_root(Value(msg_raw));
+            let proto = lookup_global_error_proto(vm, "EvalError");
+            let msg_val = vm.root_at(saved);
+            vm.pop_roots(saved);
+            ("EvalError", proto, msg_val)
+        }
+        2 => ("RangeError", vm.roots.intrinsics.range_error_proto, Value(msg_raw)),
+        3 => ("ReferenceError", vm.roots.intrinsics.reference_error_proto, Value(msg_raw)),
+        4 => ("SyntaxError", vm.roots.intrinsics.syntax_error_proto, Value(msg_raw)),
+        5 => ("TypeError", vm.roots.intrinsics.type_error_proto, Value(msg_raw)),
+        6 => {
+            let saved = vm.push_root(Value(msg_raw));
+            let proto = lookup_global_error_proto(vm, "URIError");
+            let msg_val = vm.root_at(saved);
+            vm.pop_roots(saved);
+            ("URIError", proto, msg_val)
+        }
+        _ => ("Error", vm.roots.intrinsics.error_proto, Value(msg_raw)),
     };
     if vm.roots.active_frames == 0
         && msg_val.is_string()

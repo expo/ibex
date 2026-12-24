@@ -15,12 +15,15 @@ IbexRuntime::IbexRuntime(const IbexRuntimeConfig& config) {
   pool_ = new HandlePool(rt_);
   IbexJsiHandle globalH = ibex_jsi_global(rt_);
   uint64_t globalRaw = ibex_jsi_take_handle_raw(rt_, globalH);
-  globalPv_ = acquireHandleNodeNoGc();
+  // Allocate globalPv_ as a shared node without binding ownerThreadTag_ so constructing the
+  // runtime on a factory thread leaves HandlePool unbound until the first JS-thread call.
+  globalPv_ = pool_->takeSharedNode();
   globalPv_->rawValue = globalRaw;
+  pool_->setGlobalNode(globalPv_);
   pool_->borrowedGlobalNode()->rawValue = globalRaw;
   borrowedGlobalValue_ = Value(make<Object>(pool_->borrowedGlobalNode()));
   fastExtModId_ = ibex_jsi_set_fast_ext_call(rt_, &IbexRuntime::fastExtCall, this);
-  instrumentation_ = std::make_unique<IbexInstrumentation>(rt_, pool_, fv_);
+  instrumentation_ = std::make_unique<IbexInstrumentation>(rt_, pool_);
 }
 
 IbexRuntime::~IbexRuntime() {
@@ -118,12 +121,12 @@ void IbexRuntime::queueMicrotask(const Function& callback) {
 }
 
 bool IbexRuntime::drainMicrotasks(int maxMicrotasksHint) {
+  flushRetired();
   if (__builtin_expect(
           *fv_->c_microtasks_len_ptr == 0 && *fv_->rust_microtasks_len_ptr == 0,
           1)) {
     return true;
   }
-  flushRetired();
   bool drained = true;
   IbexJsiError err{};
   uint32_t st =
@@ -1086,8 +1089,11 @@ Value IbexRuntime::createErrorKind(uint32_t kind, const String& msg) {
 }
 
 __attribute__((noinline)) IbexPointerValue* IbexRuntime::acquireHandleNodeCold() {
+  pool_->drainRemoteDropsOnJsThread();
+  if (!pool_->isOwnerThread()) {
+    pool_->tryBindOrRebindOwner();
+  }
   if (pool_->isOwnerThread()) {
-    pool_->drainRemoteDropsOnOwner();
     if (pool_->ownerFree_ != nullptr) {
       IbexPointerValue* pv = pool_->ownerFree_;
       pool_->ownerFree_ = pv->nextFree;
@@ -1110,6 +1116,14 @@ IbexPointerValue* IbexRuntime::wrapExistingHandle(IbexJsiHandle handle, uint32_t
 }
 
 __attribute__((noinline)) Runtime::PointerValue* IbexRuntime::clonePtrSlow(IbexPointerValue* ipv) {
+  if (!pool_->isOwnerThread()) {
+    pool_->drainRemoteDropsOnJsThread();
+    if (pool_->tryBindOrRebindOwner() &&
+        ipv->ownerTag.load(std::memory_order_relaxed) == detail::currentThreadTag()) {
+      ++ipv->ownerRefs;
+      return ipv;
+    }
+  }
   IbexPointerValue* copy = acquireHandleNodeNoGc();
   copy->rawValue = ipv->rawValue;
   copy->cachedAtom = ipv->cachedAtom;

@@ -95,11 +95,16 @@ struct HandlePool {
   static constexpr size_t kCbGlobalSlot = kCbMaxDepth * kCbSlotsPerFrame;
   static constexpr size_t kCbBorrowedCount = kCbGlobalSlot + 1;
 
-  const void* ownerThreadTag_;
+  const void* ownerThreadTag_{nullptr};
   IbexJsiRuntime* rt_;
+  IbexPointerValue* globalPv_{nullptr};
 
   __attribute__((always_inline)) bool isOwnerThread() const noexcept {
-    return currentThreadTag() == ownerThreadTag_;
+    return ownerThreadTag_ != nullptr && currentThreadTag() == ownerThreadTag_;
+  }
+
+  void setGlobalNode(IbexPointerValue* pv) noexcept {
+    globalPv_ = pv;
   }
 
   std::atomic<size_t> remoteDropCount_{0};
@@ -129,8 +134,7 @@ struct HandlePool {
   size_t detachedRemainingRefs_{0};
   bool runtimeAlive_{true};
 
-  explicit HandlePool(IbexJsiRuntime* rt)
-      : ownerThreadTag_(currentThreadTag()), rt_(rt) {
+  explicit HandlePool(IbexJsiRuntime* rt) : rt_(rt) {
     remoteDrops_.reserve(64);
     drainScratch_.reserve(64);
 
@@ -150,18 +154,78 @@ struct HandlePool {
           : 0;
     }
 
-    // Seed ownerFree_ with the initial 256-node owned slab so the first acquire hits immediately.
+    // Seed sharedFree_ with the initial 256-node slab; ownerThreadTag_ binds lazily on the first
+    // JS-thread call so runtimes constructed on one thread (e.g. RCTInstance _start) and executed
+    // on another (jsMessageThread) bind cleanly to the JS thread.
     growSlabLocked();
-    IbexPointerValue* head = sharedFree_;
-    sharedFree_ = nullptr;
-    while (head != nullptr) {
-      IbexPointerValue* next = head->nextFree;
-      head->ownerTag.store(ownerThreadTag_, std::memory_order_relaxed);
-      head->ownerRefs = 0;
-      head->nextFree = ownerFree_;
-      ownerFree_ = head;
-      head = next;
+  }
+
+  // Binds the pool to the calling JS thread on first use, or safely rebinds from a previous
+  // thread once no external live handles remain on that previous thread (only `globalPv_`).
+  // Must only be called from the serialized JS thread.
+  __attribute__((noinline)) bool tryBindOrRebindOwner() noexcept {
+    const void* cur = currentThreadTag();
+    lock();
+    if (ownerThreadTag_ == cur) {
+      unlock();
+      return true;
     }
+    if (ownerThreadTag_ == nullptr) {
+      ownerThreadTag_ = cur;
+      IbexPointerValue* head = sharedFree_;
+      sharedFree_ = nullptr;
+      while (head != nullptr) {
+        IbexPointerValue* next = head->nextFree;
+        head->ownerTag.store(cur, std::memory_order_relaxed);
+        head->ownerRefs = 0;
+        head->nextFree = ownerFree_;
+        ownerFree_ = head;
+        head = next;
+      }
+      if (globalPv_ != nullptr &&
+          globalPv_->ownerTag.load(std::memory_order_relaxed) == nullptr) {
+        globalPv_->ownerTag.store(cur, std::memory_order_relaxed);
+        globalPv_->ownerRefs = 1;
+        if (sharedRefBalance_ > 0) {
+          --sharedRefBalance_;
+        }
+      }
+      unlock();
+      return true;
+    }
+    // Rebind from an earlier thread only when no remote drops are queued and no external handle
+    // from the old owner thread is still live (otherwise the old thread could race in invalidate()).
+    if (!remoteDrops_.empty()) {
+      unlock();
+      return false;
+    }
+    const void* oldOwner = ownerThreadTag_;
+    for (const auto& slab : slabs_) {
+      for (size_t i = 0; i < kSlabSize; ++i) {
+        const IbexPointerValue* pv = &slab[i];
+        if (pv->ownerTag.load(std::memory_order_relaxed) == oldOwner) {
+          if (pv == globalPv_) {
+            if (pv->ownerRefs != 1) {
+              unlock();
+              return false;
+            }
+          } else if (pv->ownerRefs != 0) {
+            unlock();
+            return false;
+          }
+        }
+      }
+    }
+    ownerThreadTag_ = cur;
+    for (const auto& slab : slabs_) {
+      for (size_t i = 0; i < kSlabSize; ++i) {
+        if (slab[i].ownerTag.load(std::memory_order_relaxed) == oldOwner) {
+          slab[i].ownerTag.store(cur, std::memory_order_relaxed);
+        }
+      }
+    }
+    unlock();
+    return true;
   }
 
   __attribute__((always_inline)) IbexPointerValue* borrowedGlobalNode() noexcept {
@@ -251,10 +315,11 @@ struct HandlePool {
     ownerFree_ = pv;
   }
 
-  __attribute__((noinline)) void drainRemoteDropsOnOwner() noexcept {
+  __attribute__((noinline)) void drainRemoteDropsOnJsThread() noexcept {
     if (__builtin_expect(remoteDropCount_.load(std::memory_order_acquire) == 0, 1)) {
       return;
     }
+    const void* cur = currentThreadTag();
     drainScratch_.clear();
     lock();
     if (!remoteDrops_.empty()) {
@@ -262,10 +327,60 @@ struct HandlePool {
       remoteDropCount_.store(0, std::memory_order_release);
     }
     unlock();
+    if (drainScratch_.empty()) {
+      return;
+    }
+    size_t sharedFreed = 0;
+    IbexPointerValue* sharedHead = nullptr;
+    IbexPointerValue* sharedTail = nullptr;
+    size_t requeueCount = 0;
     for (IbexPointerValue* pv : drainScratch_) {
-      if (--pv->ownerRefs == 0) {
-        recycleOnOwner(pv);
+      const void* tag = pv->ownerTag.load(std::memory_order_relaxed);
+      if (tag == cur) {
+        if (--pv->ownerRefs == 0) {
+          recycleOnOwner(pv);
+        }
+      } else if (tag == nullptr) {
+        // Safe to clear rawValue here: running on the JS thread (never concurrent with GC), and
+        // shared nodes have a single ref so no other thread can access `pv` after drop.
+        pv->rawValue = fast::kEtagUndefined;
+        pv->cachedAtom = 0;
+        pv->icShapeId = 0;
+        pv->icSlotInfo = 0;
+        pv->icAddFromShape = 0;
+        pv->icAddToShape = 0;
+        pv->icAddSlot = 0;
+        pv->icAddEpoch = 0;
+        pv->ownerRefs = 0;
+        pv->atomCacheIdx = IbexPointerValue::kNoAtomCache;
+        pv->nextFree = sharedHead;
+        sharedHead = pv;
+        if (sharedTail == nullptr) {
+          sharedTail = pv;
+        }
+        ++sharedFreed;
+      } else {
+        drainScratch_[requeueCount++] = pv;
       }
+    }
+    if (sharedFreed > 0 || requeueCount > 0) {
+      lock();
+      if (sharedFreed > 0) {
+        sharedTail->nextFree = sharedFree_;
+        sharedFree_ = sharedHead;
+        if (sharedRefBalance_ >= sharedFreed) {
+          sharedRefBalance_ -= sharedFreed;
+        } else {
+          sharedRefBalance_ = 0;
+        }
+      }
+      if (requeueCount > 0) {
+        for (size_t i = 0; i < requeueCount; ++i) {
+          remoteDrops_.push_back(drainScratch_[i]);
+        }
+        remoteDropCount_.store(remoteDrops_.size(), std::memory_order_release);
+      }
+      unlock();
     }
     drainScratch_.clear();
   }
@@ -284,28 +399,11 @@ struct HandlePool {
       }
       return;
     }
-    if (pv->ownerTag.load(std::memory_order_relaxed) != nullptr) {
-      remoteDrops_.push_back(pv);
-      remoteDropCount_.fetch_add(1, std::memory_order_release);
-      unlock();
-      return;
-    }
-    pv->rawValue = fast::kEtagUndefined;
-    pv->cachedAtom = 0;
-    pv->icShapeId = 0;
-    pv->icSlotInfo = 0;
-    pv->icAddFromShape = 0;
-    pv->icAddToShape = 0;
-    pv->icAddSlot = 0;
-    pv->icAddEpoch = 0;
-    pv->ownerRefs = 0;
-    pv->atomCacheIdx = IbexPointerValue::kNoAtomCache;
-    pv->ownerTag.store(nullptr, std::memory_order_relaxed);
-    pv->nextFree = sharedFree_;
-    sharedFree_ = pv;
-    if (sharedRefBalance_ > 0) {
-      --sharedRefBalance_;
-    }
+    // Never write `pv->rawValue` or recycle off the JS thread while the runtime is alive:
+    // the GC scans and rewrites registered slab slots without holding `lock_`. Queue every
+    // cold release (both owner and shared nodes) so the JS thread clears and recycles it.
+    remoteDrops_.push_back(pv);
+    remoteDropCount_.fetch_add(1, std::memory_order_release);
     unlock();
   }
 

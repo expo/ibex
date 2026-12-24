@@ -6,7 +6,7 @@ use crate::host_bridge::IbexJsiDestroyFn;
 use crate::values::atom_to_js_value;
 use ibex_heap::{
     ArrayBufferCell, ArrayCell, CellHeader, CellKind, FLAG_AB_RESIZABLE, FLAG_AB_SHARED,
-    FLAG_HOST_ARENA, ObjectCell, TypedArrayCell, TypedArrayKind,
+    FLAG_HOST_ARENA, TypedArrayCell, TypedArrayKind,
 };
 use ibex_value::{HeapPtr32, Value};
 use ibex_vm::array::{
@@ -720,12 +720,10 @@ pub unsafe extern "C" fn ibex_jsi_native_state_has(
     if vm.host_data::<NativeStateBox>(val).is_some() {
         return true;
     }
-    let list = rt.fallback_native_states.borrow();
-    list.iter().any(|entry| {
-        vm.read_host_root(&entry.weak)
-            .and_then(|w| vm.deref_weak_ref(w))
-            .is_some_and(|t| t == val)
-    })
+    if cell_kind(vm, val) == Some(CellKind::Object) {
+        return false;
+    }
+    rt.find_fallback_native_state(val).is_some()
 }
 
 #[unsafe(no_mangle)]
@@ -747,15 +745,11 @@ pub unsafe extern "C" fn ibex_jsi_native_state_get(
     if let Some((slot, _)) = vm.host_data::<NativeStateBox>(val) {
         return slot.guard.borrow().ptr;
     }
-    let list = rt.fallback_native_states.borrow();
-    for entry in list.iter() {
-        if vm
-            .read_host_root(&entry.weak)
-            .and_then(|w| vm.deref_weak_ref(w))
-            .is_some_and(|t| t == val)
-        {
-            return entry.guard.ptr;
-        }
+    if cell_kind(vm, val) == Some(CellKind::Object) {
+        return ptr::null_mut();
+    }
+    if let Some(idx) = rt.find_fallback_native_state(val) {
+        return rt.fallback_native_states.borrow()[idx].guard.ptr;
     }
     ptr::null_mut()
 }
@@ -814,18 +808,11 @@ pub unsafe extern "C" fn ibex_jsi_native_state_set(
         return unsafe { set_native_error(err, "Failed to install NativeState") };
     }
     // Non-plain objects (Function, Array, TypedArray, ArrayBuffer, etc.): track via WeakRef.
-    {
-        let mut list = rt.fallback_native_states.borrow_mut();
-        for entry in list.iter_mut() {
-            if vm
-                .read_host_root(&entry.weak)
-                .and_then(|w| vm.deref_weak_ref(w))
-                .is_some_and(|t| t == val)
-            {
-                entry.guard.replace(state_ptr, destroy_fn);
-                return IBEX_JSI_OK;
-            }
-        }
+    if let Some(idx) = rt.find_fallback_native_state(val) {
+        rt.fallback_native_states.borrow_mut()[idx]
+            .guard
+            .replace(state_ptr, destroy_fn);
+        return IBEX_JSI_OK;
     }
     let Ok(weak_val) = rt.vm_mut().alloc_weak_ref(val) else {
         return unsafe {
@@ -833,12 +820,26 @@ pub unsafe extern "C" fn ibex_jsi_native_state_set(
         };
     };
     let weak_root = rt.pin_root_sync(weak_val);
-    rt.fallback_native_states
-        .borrow_mut()
-        .push(FallbackNativeState {
+    let new_idx = {
+        let mut list = rt.fallback_native_states.borrow_mut();
+        let idx = list.len();
+        list.push(FallbackNativeState {
             weak: weak_root,
             guard: CppOwnerGuard::new(state_ptr, destroy_fn),
         });
+        idx
+    };
+    let gc_gen = {
+        let vm = rt.vm_ref();
+        vm.heap.minor_gcs.wrapping_add(vm.heap.major_gcs)
+    };
+    if rt.fallback_native_index_gc.get() == gc_gen
+        && let Some(live_ptr) = rt.read_handle(obj).and_then(|v| v.as_ptr())
+    {
+        rt.fallback_native_index
+            .borrow_mut()
+            .insert(live_ptr.raw(), new_idx);
+    }
     rt.on_weak_resource_added();
     IBEX_JSI_OK
 }
@@ -936,38 +937,7 @@ pub unsafe extern "C" fn ibex_jsi_array_get(
     }
 }
 
-/// Returns `true` iff `ptr` is a plain mutable `ArrayCell` that can bypass full ES property
-/// lookup: not frozen, no auxiliary `props` object (so extensible, writable `length`, and no
-/// per-index non-writable/accessor descriptors), and optionally an unmodified standard prototype
-/// chain (needed when adding new indices).
-#[inline]
-fn is_fast_mutable_array(vm: &Vm, ptr: HeapPtr32, check_proto_chain: bool) -> bool {
-    let raw = vm.heap.ptr_to_raw(ptr);
-    let hdr = unsafe { *raw.cast::<CellHeader>() };
-    if hdr.kind() != Some(CellKind::Array) || hdr.is_frozen_cell() {
-        return false;
-    }
-    let cell = unsafe { &*raw.cast::<ArrayCell>() };
-    if !cell.props.is_null() {
-        return false;
-    }
-    if check_proto_chain {
-        let ap = vm.roots.intrinsics.array_proto;
-        let op = vm.roots.intrinsics.object_proto;
-        if cell.proto != ap {
-            return false;
-        }
-        let ap_obj = unsafe { &*(vm.heap.ptr_to_raw(ap) as *const ObjectCell) };
-        if ap_obj.proto != op || vm.shapes.has_accessor(ap_obj.header.extra) {
-            return false;
-        }
-        let op_obj = unsafe { &*(vm.heap.ptr_to_raw(op) as *const ObjectCell) };
-        if !op_obj.proto.is_null() || vm.shapes.has_accessor(op_obj.header.extra) {
-            return false;
-        }
-    }
-    true
-}
+use crate::fast::is_fast_mutable_array;
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ibex_jsi_array_set(
@@ -1107,12 +1077,14 @@ fn create_mutable_array_buffer_raw(
             return Err(unsafe { set_native_error(err, "Out of memory tracking ArrayBuffer") });
         };
         let weak_root = rt.pin_root_sync(weak_val);
-        rt.native_buffers.borrow_mut().push(NativeBufferRecord {
-            ext_id: u32::MAX,
-            weak_ab: Some(weak_root),
-            token: std::sync::Weak::new(),
-            guard: CppOwnerGuard::new(owner_ptr, destroy_fn),
-        });
+        rt.native_buffers_empty
+            .borrow_mut()
+            .push(NativeBufferRecord {
+                ext_id: u32::MAX,
+                weak_ab: Some(weak_root),
+                token: std::sync::Weak::new(),
+                guard: CppOwnerGuard::new(owner_ptr, destroy_fn),
+            });
         rt.on_weak_resource_added();
         let live_val = rt.vm_ref().root_at(saved);
         rt.vm_mut().pop_roots(saved);
@@ -1128,12 +1100,16 @@ fn create_mutable_array_buffer_raw(
         (*(rt.vm_ref().heap.ptr_to_raw(ab_ptr) as *const ArrayBufferCell)).ext_id
     };
     rt.sweep_dead_native_buffers_if_gc();
-    rt.native_buffers.borrow_mut().push(NativeBufferRecord {
+    let old = rt.native_buffers_by_ext.borrow_mut().insert(
         ext_id,
-        weak_ab: None,
-        token,
-        guard: CppOwnerGuard::new(owner_ptr, destroy_fn),
-    });
+        NativeBufferRecord {
+            ext_id,
+            weak_ab: None,
+            token,
+            guard: CppOwnerGuard::new(owner_ptr, destroy_fn),
+        },
+    );
+    drop(old);
     Ok(Value::from_object(ab_ptr))
 }
 
@@ -1275,18 +1251,22 @@ pub unsafe extern "C" fn ibex_jsi_array_buffer_get_mutable_owner(
     let Some(ab_cell) = array_buffer_cell(vm, val) else {
         return ptr::null_mut();
     };
-    let ab_ext_id = ab_cell.ext_id;
-    let ab_has_ext = ab_cell.ept_handle != 0;
-    let list = rt.native_buffers.borrow();
+    if ab_cell.ept_handle != 0 {
+        return rt
+            .native_buffers_by_ext
+            .borrow()
+            .get(&ab_cell.ext_id)
+            .filter(|rec| rec.token.strong_count() > 0)
+            .map_or(ptr::null_mut(), |rec| rec.guard.ptr);
+    }
+    let list = rt.native_buffers_empty.borrow();
     for rec in list.iter() {
-        let matched = match &rec.weak_ab {
-            None => ab_has_ext && rec.ext_id == ab_ext_id && rec.token.strong_count() > 0,
-            Some(weak_root) => vm
+        if let Some(weak_root) = &rec.weak_ab
+            && vm
                 .read_host_root(weak_root)
                 .and_then(|w| vm.deref_weak_ref(w))
-                .is_some_and(|t| t == val),
-        };
-        if matched {
+                .is_some_and(|t| t == val)
+        {
             return rec.guard.ptr;
         }
     }

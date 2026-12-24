@@ -787,7 +787,7 @@ void IbexRuntime::setValueAtIndexImpl(const Array& arr, size_t i, const Value& v
       if (ek == fast::kElemPackedDouble && value.isNumber()) {
         auto* da = reinterpret_cast<fast::DoubleArrayCell*>(base + cell->storage);
         if (__builtin_expect(i < da->len, 1)) {
-          double d = value.getNumber();
+          uint64_t d = fast::packDoubleRaw(value.getNumber());
           std::memcpy(
               base + cell->storage + sizeof(fast::DoubleArrayCell) + i * sizeof(double),
               &d,
@@ -875,7 +875,8 @@ size_t IbexRuntime::push(const Array& arr, const Value* elements, size_t count) 
                 auto* dst = reinterpret_cast<double*>(
                     base + cell->storage + sizeof(fast::DoubleArrayCell)) + curLen;
                 for (size_t i = 0; i < count; ++i) {
-                  dst[i] = elements[i].getNumber();
+                  const uint64_t bits = fast::packDoubleRaw(elements[i].getNumber());
+                  std::memcpy(&dst[i], &bits, sizeof(bits));
                 }
                 da->len = newLen;
                 cell->header.extra = newLen;
@@ -902,7 +903,8 @@ size_t IbexRuntime::push(const Array& arr, const Value* elements, size_t count) 
                         curLen * sizeof(double));
                   }
                   for (size_t i = 0; i < count; ++i) {
-                    dst[curLen + i] = elements[i].getNumber();
+                    const uint64_t bits = fast::packDoubleRaw(elements[i].getNumber());
+                    std::memcpy(&dst[curLen + i], &bits, sizeof(bits));
                   }
                   cell->storage = newOff;
                   cell->header.extra = newLen;

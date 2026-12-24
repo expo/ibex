@@ -662,3 +662,191 @@ fn native_state_rejected_on_frozen_object_preserving_existing_state() {
         ibex_jsi_sink_free(sink);
     }
 }
+
+#[test]
+fn host_root_generation_high_bit_never_collides_with_slab_bit() {
+    use ibex_jsi::handles::{SLAB_HANDLE_BIT, pack_root};
+
+    unsafe {
+        let rt = ibex_jsi_runtime_create(0);
+        let rt_ref = &*rt;
+        let mut err = IbexJsiError::EMPTY;
+        let mut obj = 0u64;
+        assert_eq!(ibex_jsi_object_create(rt, &mut obj, &mut err), IBEX_JSI_OK);
+        let h_idx = ((obj & 0xFFFF_FFFF) as usize) - 1;
+        // Simulate a slot whose HostRootSlot::generation has wrapped into bit 31 (1 << 31).
+        let root_high = {
+            let vm = rt_ref.vm_mut();
+            vm.roots.host_roots[h_idx].generation = 1u32 << 31;
+            ibex_vm::HostRoot {
+                index: h_idx as u32,
+                generation: 1u32 << 31,
+                turn_id: 0,
+            }
+        };
+        let packed = pack_root(root_high);
+        assert_eq!(packed & SLAB_HANDLE_BIT, 0, "packed handle must never set SLAB_HANDLE_BIT");
+        assert!(rt_ref.read_handle(packed).is_some(), "read_handle must resolve generation >= 2^31");
+        rt_ref.release_handle_immediate(packed);
+        assert!(rt_ref.read_handle(packed).is_none(), "released handle must no longer resolve");
+        ibex_jsi_runtime_destroy(rt);
+    }
+}
+
+#[cfg(feature = "compiler")]
+#[test]
+fn non_canonical_nan_in_packed_double_array_stays_canonical_across_map_and_sort() {
+    use ibex_jsi::objects::{ibex_jsi_array_push, ibex_jsi_array_set};
+
+    unsafe {
+        let rt = ibex_jsi_runtime_create(0);
+        let sink = ibex_jsi_runtime_clone_sink(rt);
+        let mut err = IbexJsiError::EMPTY;
+
+        // Crafted signaling/tagged NaN payload matching an Ibex PTAG_OBJECT pointer (0xfffe...).
+        let forged_nan = f64::from_bits(0xfffe_0000_0000_0008u64);
+        let arr_h = eval_handle(rt, "globalThis.__nanArr = [1.5, 2.5]; globalThis.__nanArr");
+        assert_eq!(
+            ibex_jsi_array_set(rt, arr_h, 0, IbexJsiValue::from_number(forged_nan), &mut err),
+            IBEX_JSI_OK
+        );
+        let push_vals = [IbexJsiValue::from_number(forged_nan)];
+        let mut out_len = 0usize;
+        assert_eq!(
+            ibex_jsi_array_push(rt, arr_h, push_vals.as_ptr(), 1, &mut out_len, &mut err),
+            IBEX_JSI_OK
+        );
+        assert_eq!(out_len, 3);
+
+        let check_src = r#"
+            const types = globalThis.__nanArr.map(x => typeof x + ':' + Number.isNaN(x));
+            const sorted = globalThis.__nanArr.slice().sort();
+            const ok = types[0] === 'number:true'
+                && types[1] === 'number:false'
+                && types[2] === 'number:true'
+                && sorted.length === 3
+                && typeof sorted[0] === 'number'
+                && typeof sorted[1] === 'number'
+                && typeof sorted[2] === 'number';
+            if (!ok) throw new Error('unexpected types: ' + JSON.stringify(types));
+            ({})
+        "#;
+        let ok_h = eval_handle(rt, check_src);
+        ibex_jsi_sink_release_handle(sink, ok_h);
+        ibex_jsi_sink_release_handle(sink, arr_h);
+        ibex_jsi_runtime_destroy(rt);
+        ibex_jsi_sink_free(sink);
+    }
+}
+
+#[cfg(feature = "compiler")]
+#[test]
+fn fast_create_error_roots_message_across_global_getter_gc() {
+    use ibex_jsi::fast::ibex_jsi_fast_string_from_utf8;
+    use ibex_jsi::host_bridge::ibex_jsi_fast_create_error_raw;
+
+    unsafe {
+        let rt = ibex_jsi_runtime_create(0);
+        let sink = ibex_jsi_runtime_clone_sink(rt);
+        let mut err = IbexJsiError::EMPTY;
+
+        // Install a getter on globalThis.URIError that allocates heavily to force nursery GC.
+        let setup = r#"
+            const OrigURI = globalThis.URIError;
+            Object.defineProperty(globalThis, 'URIError', {
+                configurable: true,
+                get() {
+                    let s = '';
+                    for (let i = 0; i < 500; i++) s = { x: i, y: 'alloc_' + i };
+                    return OrigURI;
+                }
+            });
+            ({})
+        "#;
+        let setup_h = eval_handle(rt, setup);
+        ibex_jsi_sink_release_handle(sink, setup_h);
+
+        let msg = b"uri_error_message_survives_gc";
+        let mut msg_raw = 0u64;
+        assert_eq!(
+            ibex_jsi_fast_string_from_utf8(rt, msg.as_ptr(), msg.len(), &mut msg_raw, &mut err),
+            IBEX_JSI_OK
+        );
+        let mut out_raw = 0u64;
+        assert_eq!(
+            ibex_jsi_fast_create_error_raw(rt, 6, msg_raw, &mut out_raw, &mut err),
+            IBEX_JSI_OK
+        );
+        // Pin out_raw and check its message property matches verbatim.
+        let err_h = (&*rt).pin_value(ibex_value::Value(out_raw));
+        let mut prop_h = 0u64;
+        let name = b"message";
+        assert_eq!(
+            ibex_jsi_propname_from_ascii(rt, name.as_ptr().cast(), name.len(), &mut prop_h, &mut err),
+            IBEX_JSI_OK
+        );
+        let mut got = IbexJsiValue::UNDEFINED;
+        assert_eq!(
+            ibex_jsi::objects::ibex_jsi_object_get_prop(rt, err_h, prop_h, &mut got, &mut err),
+            IBEX_JSI_OK
+        );
+        assert_eq!(got.kind, ibex_jsi::error::IBEX_JSI_STRING);
+        let got_bytes = ibex_jsi::values::ibex_jsi_string_utf8(rt, got.data.handle);
+        let slice = std::slice::from_raw_parts(got_bytes.data, got_bytes.len);
+        assert_eq!(slice, msg);
+        ibex_jsi::error::ibex_jsi_bytes_free(got_bytes);
+
+        ibex_jsi_sink_release_handle(sink, got.data.handle);
+        ibex_jsi_sink_release_handle(sink, prop_h);
+        ibex_jsi_sink_release_handle(sink, err_h);
+        ibex_jsi_runtime_destroy(rt);
+        ibex_jsi_sink_free(sink);
+    }
+}
+
+#[cfg(feature = "compiler")]
+#[test]
+fn fallback_native_state_lookup_and_replace_on_non_plain_objects() {
+    unsafe {
+        let rt = ibex_jsi_runtime_create(0);
+        let sink = ibex_jsi_runtime_clone_sink(rt);
+        let mut err = IbexJsiError::EMPTY;
+
+        let drops = AtomicUsize::new(0);
+        let counter_ptr = (&drops as *const AtomicUsize).cast_mut().cast::<c_void>();
+
+        let mut fns = Vec::new();
+        for i in 0..64 {
+            let h = eval_handle(rt, &format!("(function f{i}() {{ return {i}; }})"));
+            assert!(!ibex_jsi_native_state_has(rt, h));
+            assert_eq!(
+                ibex_jsi_native_state_set(rt, h, counter_ptr, Some(count_destroy), &mut err),
+                IBEX_JSI_OK
+            );
+            assert!(ibex_jsi_native_state_has(rt, h));
+            assert_eq!(ibex_jsi_native_state_get(rt, h), counter_ptr);
+            fns.push(h);
+        }
+
+        // Force a major GC to move cells and exercise lazy index rebuild.
+        ibex_jsi_runtime_collect_garbage(rt);
+        for &h in &fns {
+            assert!(ibex_jsi_native_state_has(rt, h));
+            assert_eq!(ibex_jsi_native_state_get(rt, h), counter_ptr);
+        }
+
+        // Plain object miss returns false immediately without hitting fallback entries.
+        let mut plain_h = 0u64;
+        assert_eq!(ibex_jsi_object_create(rt, &mut plain_h, &mut err), IBEX_JSI_OK);
+        assert!(!ibex_jsi_native_state_has(rt, plain_h));
+        assert!(ibex_jsi_native_state_get(rt, plain_h).is_null());
+        ibex_jsi_sink_release_handle(sink, plain_h);
+
+        for h in fns {
+            ibex_jsi_sink_release_handle(sink, h);
+        }
+        ibex_jsi_runtime_destroy(rt);
+        assert_eq!(drops.load(Ordering::SeqCst), 64);
+        ibex_jsi_sink_free(sink);
+    }
+}

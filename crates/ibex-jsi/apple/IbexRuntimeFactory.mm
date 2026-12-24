@@ -22,10 +22,14 @@ class RCTIbexInstance final : public JSRuntimeFactory {
       facebook::ibex::IbexRuntimeConfig cfg;
       cfg.maxHeapBytes = maxHeapBytes_;
       auto runtime = facebook::ibex::makeIbexRuntime(cfg);
-      auto errorProto = runtime->global()
-                            .getPropertyAsObject(*runtime, "Error")
-                            .getPropertyAsObject(*runtime, "prototype");
-      errorProto.setProperty(*runtime, "jsEngine", "ibex");
+      // Keep the setup handles scoped so zero external handles remain on the factory thread when
+      // returning; HandlePool then rebinds lazily to jsMessageThread on the first JS-thread call.
+      {
+        auto errorProto = runtime->global()
+                              .getPropertyAsObject(*runtime, "Error")
+                              .getPropertyAsObject(*runtime, "prototype");
+        errorProto.setProperty(*runtime, "jsEngine", "ibex");
+      }
       return std::make_unique<JSIRuntimeHolder>(std::move(runtime));
     } catch (...) {
       return nullptr;
