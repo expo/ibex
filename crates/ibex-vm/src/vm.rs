@@ -1064,20 +1064,13 @@ impl Vm {
     /// GC-safe external payload allocation synchronized with `VmState` (syncs `fp` and `nursery_ptr`!).
     ///
     /// @ref LLP 0015#41-t1b-in-cage-attacker-sandbox-model-primary-host-boundary — returns `(ext_id, ept_handle)`
+    #[inline]
     pub fn alloc_external_gc(
         &mut self,
         data: Box<[u8]>,
         kind: u32,
     ) -> Result<(u32, u32), OutOfMemory> {
-        self.sync_heap_from_state();
-        let (prev_minor, prev_major) = (self.heap.minor_gcs, self.heap.major_gcs);
-        let res = self
-            .heap
-            .alloc_external_gc(data, kind, &mut self.roots)
-            .inspect_err(|_| self.state.nursery_ptr = self.heap.nursery_ptr)?;
-        self.after_gc_caches(prev_minor, prev_major);
-        self.sync_state_from_heap();
-        Ok(res)
+        self.alloc_external_gc_fast(data, kind)
     }
 
     /// Fallible, cap-checked atom interning charged to `Heap::charge_aux`.
@@ -1295,8 +1288,12 @@ impl Vm {
         let (prev_minor, prev_major) = (self.heap.minor_gcs, self.heap.major_gcs);
         let ptr = alloc_utf16_raw_bytes(&mut self.heap, raw_bytes, &mut self.roots)
             .inspect_err(|_| self.state.nursery_ptr = self.heap.nursery_ptr)?;
-        self.after_gc_caches(prev_minor, prev_major);
-        self.sync_state_from_heap();
+        if self.heap.minor_gcs != prev_minor || self.heap.major_gcs != prev_major {
+            self.after_gc_caches(prev_minor, prev_major);
+            self.sync_state_from_heap();
+        } else {
+            self.sync_state_after_external_no_gc();
+        }
         Ok(ptr)
     }
 

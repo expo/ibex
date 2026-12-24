@@ -1053,8 +1053,8 @@ impl Heap {
                 }
             }
             young.clear();
-            if young.capacity() > 256 {
-                young.shrink_to(256);
+            if young.capacity() > 4096 {
+                young.shrink_to(4096);
             }
             self.young_externals_swap = young;
         }

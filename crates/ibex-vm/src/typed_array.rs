@@ -97,19 +97,39 @@ fn alloc_empty_ab_cell(vm: &mut Vm) -> Result<HeapPtr32, OutOfMemory> {
     Ok(ptr)
 }
 
+/// Prepare external headroom BEFORE allocating the `ArrayBufferCell` so any minor GC
+/// runs before the cell is born and does not prematurely promote it out of the nursery.
+fn prepare_external_for_ab(vm: &mut Vm, byte_len: usize) -> Result<(), OutOfMemory> {
+    vm.heap.nursery_ptr = vm.state.nursery_ptr;
+    if vm.heap.can_alloc_external_no_gc(byte_len) {
+        return Ok(());
+    }
+    vm.sync_heap_from_state();
+    let (minor, major) = (vm.heap.minor_gcs, vm.heap.major_gcs);
+    let res = vm.heap.prepare_external(byte_len, &mut vm.roots);
+    if vm.heap.minor_gcs != minor || vm.heap.major_gcs != major {
+        vm.after_gc_caches(minor, major);
+        vm.sync_state_from_heap();
+    } else {
+        vm.state.nursery_ptr = vm.heap.nursery_ptr;
+    }
+    res
+}
+
 /// Allocate an `ArrayBufferCell` adopting an existing caller-owned `Box<[u8]>` with zero copies.
 ///
 /// @ref LLP 0007#23-framebuffer--ringslab--single-writer-ping-pong-numeric--command-arena — zero-copy buffer adoption
 pub fn alloc_array_buffer_from_box(vm: &mut Vm, data: Box<[u8]>) -> Result<HeapPtr32, OutOfMemory> {
     let byte_len = data.len();
-    if vm.heap.is_poisoned() || byte_len > vm.heap.max_heap_bytes {
+    if vm.heap.is_poisoned() || byte_len > u32::MAX as usize || byte_len > vm.heap.max_heap_bytes {
         vm.heap.latch_oom();
         return Err(OutOfMemory);
     }
+    prepare_external_for_ab(vm, byte_len)?;
     let ptr = alloc_empty_ab_cell(vm)?;
     let mut scope = vm.root_scope();
     let h_ab = scope.root(Value::from_object(ptr));
-    let (ext_id, ept_handle) = scope.vm().alloc_external_gc(data, EPT_KIND_BUFFER)?;
+    let (ext_id, ept_handle) = scope.vm().alloc_external_gc_fast(data, EPT_KIND_BUFFER)?;
     let live_ptr = scope.get_ptr(h_ab);
     attach_array_buffer(scope.vm(), live_ptr, ext_id, ept_handle, byte_len);
     Ok(live_ptr)
@@ -128,6 +148,10 @@ pub unsafe fn alloc_native_array_buffer(
     ptr: *mut u8,
     len: usize,
 ) -> Result<(HeapPtr32, std::sync::Weak<usize>), OutOfMemory> {
+    if ptr.is_null() || len > u32::MAX as usize || len > vm.heap.max_heap_bytes {
+        return Err(OutOfMemory);
+    }
+    prepare_external_for_ab(vm, len)?;
     let ab = alloc_empty_ab_cell(vm)?;
     let mut scope = vm.root_scope();
     let root = scope.root(Value::from_object(ab));
@@ -135,8 +159,12 @@ pub unsafe fn alloc_native_array_buffer(
     v.sync_heap_from_state();
     let (minor, major) = (v.heap.minor_gcs, v.heap.major_gcs);
     let res = unsafe { v.heap.alloc_native_external_gc(ptr, len, EPT_KIND_BUFFER, &mut v.roots) };
-    v.after_gc_caches(minor, major);
-    v.sync_state_from_heap();
+    if v.heap.minor_gcs != minor || v.heap.major_gcs != major {
+        v.after_gc_caches(minor, major);
+        v.sync_state_from_heap();
+    } else {
+        v.sync_state_after_external_no_gc();
+    }
     let (id, handle, token) = res?;
     let live = scope.get_ptr(root);
     attach_array_buffer(scope.vm(), live, id, handle, len);
@@ -357,6 +385,77 @@ pub fn alloc_typed_array(
 ) -> Result<HeapPtr32, OutOfMemory> {
     let elem_size = typed_array_elem_size(kind);
     let byte_len = elem_len.checked_mul(elem_size).ok_or(OutOfMemory)?;
+    const AB_SZ: u32 = core::mem::size_of::<ArrayBufferCell>() as u32;
+    const TA_SZ: u32 = core::mem::size_of::<TypedArrayCell>() as u32;
+    const PAIR_SZ: u32 = AB_SZ + TA_SZ;
+    const {
+        assert!(AB_SZ.is_multiple_of(8));
+        assert!(TA_SZ.is_multiple_of(8));
+    }
+    if byte_len <= u32::MAX as usize
+        && elem_len <= u32::MAX as usize
+        && byte_len <= vm.heap.max_heap_bytes
+        && vm.can_nursery_bump()
+    {
+        let off = vm.state.nursery_ptr;
+        let next = off.wrapping_add(PAIR_SZ);
+        if next >= off && next <= vm.state.nursery_end {
+            vm.heap.nursery_ptr = off;
+            let room = vm.heap.max_heap_bytes.saturating_sub(vm.heap.charged_bytes());
+            if (PAIR_SZ as usize).saturating_add(byte_len) <= room
+                && vm.heap.can_alloc_external_no_gc(byte_len)
+            {
+                let data = vec![0u8; byte_len].into_boxed_slice();
+                if let Ok((ext_id, ept_handle)) = vm.heap.alloc_external(data, EPT_KIND_BUFFER) {
+                    let ab_ptr = HeapPtr32::new(off);
+                    let ta_ptr = HeapPtr32::new(off + AB_SZ);
+                    let ab_proto = vm.roots.intrinsics.array_buffer_proto;
+                    let ta_proto = proto_for_kind(vm, kind);
+                    vm.state.nursery_ptr = next;
+                    vm.heap.nursery_ptr = next;
+                    unsafe {
+                        let base = vm.state.cage_base;
+                        *(base.add(off as usize) as *mut ArrayBufferCell) = ArrayBufferCell {
+                            header: CellHeader::new(
+                                CellKind::ArrayBuffer,
+                                FLAG_EXTERNAL,
+                                1,
+                                byte_len as u32,
+                            ),
+                            ext_id,
+                            proto: ab_proto,
+                            ept_handle,
+                            ept_pad: 0,
+                            props: HeapPtr32::NULL,
+                            pad: 0,
+                        };
+                        *(base.add((off + AB_SZ) as usize) as *mut TypedArrayCell) =
+                            TypedArrayCell {
+                                header: CellHeader::new(
+                                    CellKind::TypedArray,
+                                    0,
+                                    kind as u16,
+                                    elem_len as u32,
+                                ),
+                                buffer: ab_ptr,
+                                byte_offset: 0,
+                                byte_len: byte_len as u32,
+                                proto: ta_proto,
+                                ept_handle,
+                                ept_pad: 0,
+                                props: HeapPtr32::NULL,
+                                pad: 0,
+                            };
+                    }
+                    if vm.heap.is_nursery(ab_ptr) {
+                        vm.heap.register_young_external(ext_id);
+                    }
+                    vm.sync_state_after_external_no_gc();
+                    return Ok(ta_ptr);
+                }
+            }
+        }
+    }
     let ab = alloc_array_buffer(vm, byte_len)?;
     alloc_typed_array_view(vm, kind, ab, 0, elem_len)
 }
@@ -893,3 +992,139 @@ pub use crate::typed_array_methods::{
     AB_OP_DETACHED, AB_OP_MAX_BYTE_LENGTH, AB_OP_RESIZABLE, AB_OP_RESIZE, AB_OP_TRANSFER,
     AB_OP_TRANSFER_FIXED, builtin_array_buffer_proto_op,
 };
+
+#[cfg(test)]
+mod fast_alloc_tests {
+    use super::*;
+    use crate::vm::VmConfig;
+    use ibex_compile::{CompileOptions, compile_source};
+
+    #[test]
+    fn fused_typed_array_nursery_alloc_and_minor_gc_sweep() {
+        for gc_stress in [false, true] {
+            let mut vm = Vm::new(VmConfig::default()).unwrap();
+            vm.heap.gc_stress = gc_stress;
+            vm.state.gc_stress = u32::from(gc_stress);
+
+            let ta_ptr = alloc_typed_array(&mut vm, TypedArrayKind::Uint8, 64).unwrap();
+            let ta = unsafe { &*(vm.heap.ptr_to_raw(ta_ptr) as *const TypedArrayCell) };
+            let ab_ptr = ta.buffer;
+            let ab = unsafe { &*(vm.heap.ptr_to_raw(ab_ptr) as *const ArrayBufferCell) };
+
+            assert_eq!(ta.byte_offset, 0);
+            assert_eq!(ta.byte_len, 64);
+            assert_eq!(ta.header.extra, 64);
+            assert_eq!(ab.header.aux(), 1);
+            assert_eq!(ab.header.extra, 64);
+            assert_eq!(ta.ept_handle, ab.ept_handle);
+            if !gc_stress {
+                // Fused fast path places TypedArrayCell immediately after ArrayBufferCell in nursery.
+                assert!(vm.heap.is_nursery(ab_ptr));
+                assert!(vm.heap.is_nursery(ta_ptr));
+                assert_eq!(
+                    ta_ptr.raw(),
+                    ab_ptr.raw() + core::mem::size_of::<ArrayBufferCell>() as u32
+                );
+            }
+
+            // Zero-length TypedArray and multi-byte element kinds work identically.
+            let empty_ta = alloc_typed_array(&mut vm, TypedArrayKind::Float64, 0).unwrap();
+            let empty_cell = unsafe { &*(vm.heap.ptr_to_raw(empty_ta) as *const TypedArrayCell) };
+            assert_eq!(empty_cell.byte_len, 0);
+            assert_eq!(empty_cell.header.extra, 0);
+
+            // Overflowing byte_len returns OutOfMemory cleanly without panicking.
+            assert!(alloc_typed_array(&mut vm, TypedArrayKind::Float64, usize::MAX / 4).is_err());
+
+            // Unreachable fused TypedArrays are swept by minor GC without needing major GC.
+            if !gc_stress {
+                let major_before = vm.heap.major_gcs;
+                let ibc = compile_source(
+                    "let sum = 0; for (let i = 0; i < 600; i++) { const u = new Uint8Array(1024); u[0] = i & 255; sum += u[0]; } sum;",
+                    &CompileOptions::default(),
+                )
+                .unwrap();
+                let res = vm.run_module(ibc).unwrap();
+                assert!(res.as_f64().unwrap() > 0.0);
+                assert_eq!(vm.heap.major_gcs, major_before, "young TypedArrays should sweep in minor GC");
+            }
+        }
+    }
+
+    #[test]
+    fn prepare_external_for_ab_keeps_new_buffer_in_nursery_and_enforces_oom_cap() {
+        let mut vm = Vm::new(VmConfig {
+            max_heap_bytes: 2 * 1024 * 1024,
+            ..VmConfig::default()
+        })
+        .unwrap();
+        vm.heap.gc_stress = false;
+        vm.state.gc_stress = 0;
+
+        // Allocate many short-lived 64 KiB ArrayBuffers to cross external GC thresholds.
+        // prepare_external_for_ab runs minor GC BEFORE creating the new ArrayBufferCell,
+        // so the newly returned buffer remains in the nursery instead of promoting immediately.
+        let mut last_ab = HeapPtr32::NULL;
+        for _ in 0..40 {
+            last_ab = alloc_array_buffer_from_box(&mut vm, vec![0u8; 64 * 1024].into_boxed_slice())
+                .unwrap();
+            assert!(
+                vm.heap.is_nursery(last_ab),
+                "new ArrayBufferCell should be born in nursery after prepare_external_for_ab"
+            );
+        }
+        assert!(!last_ab.is_null());
+        assert!(vm.heap.minor_gcs > 0, "expected minor GC reclamation of dead young buffers");
+
+        // Requesting a buffer larger than max_heap_bytes fails with OutOfMemory.
+        assert!(alloc_typed_array(&mut vm, TypedArrayKind::Uint8, 4 * 1024 * 1024).is_err());
+        assert!(vm.heap.is_oom_latched());
+    }
+
+    #[test]
+    fn alloc_utf16_raw_no_gc_keeps_state_synced() {
+        let mut vm = Vm::new(VmConfig::default()).unwrap();
+        vm.heap.gc_stress = false;
+        vm.state.gc_stress = 0;
+
+        // Allocate a >16 KiB UTF-16 external string without triggering GC and verify readback
+        // and that subsequent nursery bump allocation passes debug assert_state_synced().
+        let units: Vec<u8> = (0..10_000u16)
+            .flat_map(|i| (0x3042u16 + (i % 32)).to_le_bytes())
+            .collect();
+        let s = vm.alloc_utf16_raw(units).unwrap();
+        let r = vm.push_root(Value::from_string(s));
+        let _extra = vm.alloc_gc(32).unwrap();
+        let live_s = vm.root_at(r).as_ptr().unwrap();
+        let text = vm.read_heap_string(live_s).unwrap();
+        assert_eq!(text.chars().count(), 10_000);
+        vm.pop_roots(r);
+    }
+
+    #[cfg(feature = "native-buffers")]
+    #[test]
+    fn alloc_native_array_buffer_validates_args_and_prepares_headroom() {
+        let mut vm = Vm::new(VmConfig {
+            max_heap_bytes: 2 * 1024 * 1024,
+            ..VmConfig::default()
+        })
+        .unwrap();
+        vm.heap.gc_stress = false;
+        vm.state.gc_stress = 0;
+
+        // Null pointer and oversized length fail without latching heap OOM.
+        let mut backing = vec![7u8; 1024];
+        assert!(unsafe { alloc_native_array_buffer(&mut vm, core::ptr::null_mut(), 16) }.is_err());
+        assert!(
+            unsafe { alloc_native_array_buffer(&mut vm, backing.as_mut_ptr(), 4 * 1024 * 1024) }
+                .is_err()
+        );
+        assert!(!vm.heap.is_oom_latched());
+
+        let (ab, token) =
+            unsafe { alloc_native_array_buffer(&mut vm, backing.as_mut_ptr(), backing.len()) }
+                .unwrap();
+        assert!(vm.heap.is_nursery(ab));
+        assert!(token.strong_count() == 1);
+    }
+}

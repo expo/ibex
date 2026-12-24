@@ -253,7 +253,32 @@ impl Heap {
         }
     }
 
-    fn prepare_external(
+    #[inline]
+    fn external_high_water(&self) -> usize {
+        self.external_gc_bytes
+            .saturating_add(self.external_gc_slack)
+            .min(self.max_heap_bytes / 2)
+    }
+
+    #[inline]
+    fn external_needs_gc(&self, len: usize, high_water: usize) -> bool {
+        let over_cap = self.charged_bytes().saturating_add(len) > self.max_heap_bytes;
+        let over_hw = self.external_bytes > 0
+            && self.external_bytes.saturating_add(len) > high_water;
+        let over_slots =
+            self.external_free.is_empty() && self.externals.len() >= self.external_gc_threshold;
+        over_cap || over_hw || over_slots
+    }
+
+    /// Whether an external payload of `len` bytes can be registered without triggering a GC.
+    #[inline]
+    pub fn can_alloc_external_no_gc(&self, len: usize) -> bool {
+        !self.is_poisoned() && !self.external_needs_gc(len, self.external_high_water())
+    }
+
+    /// Reclaim dead external buffers (minor GC first, then major GC if needed) so an upcoming
+    /// external allocation of `len` bytes has headroom without promoting newly created cells.
+    pub fn prepare_external(
         &mut self,
         len: usize,
         roots: &mut dyn RootVisitor,
@@ -261,29 +286,15 @@ impl Heap {
         if self.is_poisoned() {
             return Err(OutOfMemory);
         }
-        let high_water = self
-            .external_gc_bytes
-            .saturating_add(self.external_gc_slack)
-            .min(self.max_heap_bytes / 2);
-        let over_cap = self.charged_bytes().saturating_add(len) > self.max_heap_bytes;
-        let over_hw = self.external_bytes > 0
-            && self.external_bytes.saturating_add(len) > high_water;
-        let over_slots =
-            self.external_free.is_empty() && self.externals.len() >= self.external_gc_threshold;
-        if over_cap || over_hw || over_slots {
+        let high_water = self.external_high_water();
+        if self.external_needs_gc(len, high_water) {
             // Fast generational sweep first: when young external payloads exist, run a cheap
             // minor GC (O(nursery), <0.3 ms) to sweep dead nursery ArrayBuffers / HTTP chunks
             // without paying a multi-millisecond full-old-gen major GC! Fall back to major GC
             // only if the threshold or cap is still exceeded after minor reclamation.
             if !self.young_externals.is_empty() && !self.remembered_overflow {
                 self.collect_minor(roots)?;
-                let still_over = self.charged_bytes().saturating_add(len)
-                    > self.max_heap_bytes
-                    || (self.external_bytes > 0
-                        && self.external_bytes.saturating_add(len) > high_water)
-                    || (self.external_free.is_empty()
-                        && self.externals.len() >= self.external_gc_threshold);
-                if still_over {
+                if self.external_needs_gc(len, high_water) {
                     self.collect_major(roots)?;
                 }
             } else {
