@@ -223,26 +223,117 @@ impl Vm {
                 out.extend_from_slice(raw);
                 return;
             }
-            out.reserve(raw.len() + (raw.len() >> 2));
-            for &b in raw {
-                if b < 0x80 {
-                    out.push(b);
-                } else {
-                    out.push(0xC0 | (b >> 6));
-                    out.push(0x80 | (b & 0x3F));
-                }
-            }
+            write_latin1_to_utf8(raw, out);
             return;
         }
-        let chunks = raw.as_chunks::<2>().0;
-        out.reserve(chunks.len() + (chunks.len() >> 1));
-        let mut tmp = [0u8; 4];
-        let iter = chunks.iter().map(|&c| u16::from_le_bytes(c));
-        for decoded in char::decode_utf16(iter) {
-            let ch = decoded.unwrap_or(char::REPLACEMENT_CHARACTER);
-            out.extend_from_slice(ch.encode_utf8(&mut tmp).as_bytes());
+        write_utf16_to_utf8(raw, out);
+    }
+}
+
+#[inline(never)]
+fn write_latin1_to_utf8(raw: &[u8], out: &mut Vec<u8>) {
+    let mut non_ascii = 0usize;
+    let (u64_chunks, tail) = raw.as_chunks::<8>();
+    for &c in u64_chunks {
+        non_ascii += (u64::from_ne_bytes(c) & 0x8080_8080_8080_8080).count_ones() as usize;
+    }
+    for &b in tail {
+        non_ascii += usize::from(b >= 0x80);
+    }
+    if non_ascii == 0 {
+        out.extend_from_slice(raw);
+        return;
+    }
+    let needed = raw
+        .len()
+        .checked_add(non_ascii)
+        .expect("UTF-8 byte length overflow");
+    let old_len = out.len();
+    if old_len == 0 {
+        out.reserve_exact(needed);
+    } else {
+        out.reserve(needed);
+    }
+    // SAFETY: `out` has at least `needed == raw.len() + non_ascii` spare bytes. Each byte
+    // `< 0x80` writes 1 byte and each byte `>= 0x80` writes 2 bytes, so total written length
+    // equals `needed` exactly.
+    unsafe {
+        let base = out.as_mut_ptr().add(old_len);
+        let mut dst = base;
+        for &c in u64_chunks {
+            let w = u64::from_ne_bytes(c);
+            if (w & 0x8080_8080_8080_8080) == 0 {
+                core::ptr::write_unaligned(dst as *mut u64, w);
+                dst = dst.add(8);
+            } else {
+                for b in c {
+                    if b < 0x80 {
+                        *dst = b;
+                        dst = dst.add(1);
+                    } else {
+                        *dst = 0xC0 | (b >> 6);
+                        *dst.add(1) = 0x80 | (b & 0x3F);
+                        dst = dst.add(2);
+                    }
+                }
+            }
+        }
+        for &b in tail {
+            if b < 0x80 {
+                *dst = b;
+                dst = dst.add(1);
+            } else {
+                *dst = 0xC0 | (b >> 6);
+                *dst.add(1) = 0x80 | (b & 0x3F);
+                dst = dst.add(2);
+            }
+        }
+        debug_assert_eq!(dst.offset_from(base) as usize, needed);
+        out.set_len(old_len + needed);
+    }
+}
+
+#[inline(never)]
+fn write_utf16_to_utf8(raw: &[u8], out: &mut Vec<u8>) {
+    let chunks = raw.as_chunks::<2>().0;
+    let mut buf = core::mem::take(out);
+    buf.reserve(chunks.len() + (chunks.len() >> 1));
+    let mut i = 0;
+    while i < chunks.len() {
+        let u = u16::from_le_bytes(chunks[i]);
+        if u < 0x80 {
+            buf.push(u as u8);
+            i += 1;
+        } else if u < 0x800 {
+            buf.push((0xC0 | (u >> 6)) as u8);
+            buf.push((0x80 | (u & 0x3F)) as u8);
+            i += 1;
+        } else if (0xD800..=0xDBFF).contains(&u) {
+            if i + 1 < chunks.len() {
+                let u2 = u16::from_le_bytes(chunks[i + 1]);
+                if (0xDC00..=0xDFFF).contains(&u2) {
+                    let cp = 0x10000 + (((u as u32) - 0xD800) << 10) + ((u2 as u32) - 0xDC00);
+                    buf.push((0xF0 | (cp >> 18)) as u8);
+                    buf.push((0x80 | ((cp >> 12) & 0x3F)) as u8);
+                    buf.push((0x80 | ((cp >> 6) & 0x3F)) as u8);
+                    buf.push((0x80 | (cp & 0x3F)) as u8);
+                    i += 2;
+                    continue;
+                }
+            }
+            buf.extend_from_slice(&[0xEF, 0xBF, 0xBD]);
+            i += 1;
+        } else if (0xDC00..=0xDFFF).contains(&u) {
+            buf.extend_from_slice(&[0xEF, 0xBF, 0xBD]);
+            i += 1;
+        } else {
+            buf.push((0xE0 | (u >> 12)) as u8);
+            buf.push((0x80 | ((u >> 6) & 0x3F)) as u8);
+            buf.push((0x80 | (u & 0x3F)) as u8);
+            i += 1;
         }
     }
+    *out = buf;
 }
 
 #[cfg(test)]
@@ -347,7 +438,7 @@ mod ascii_flag_and_atom_cache_tests {
             const extAscii = "0123456789abcdef".repeat(1200);
             const sliceAscii = extAscii.slice(5, 25);
             const latin1 = "caf" + String.fromCharCode(0xe9);
-            const utf16 = "hi\u2603\uD83D\uDE00\uD800";
+            const utf16 = "hi\u0080\u07FF\u0800\u2603\uFFFF\uD83D\uDE00\uDBFF\uDFFF\uD800x\uDC00\uD800";
             [inlineAscii, extAscii, sliceAscii, latin1, utf16];
             "#,
             &CompileOptions::default(),
@@ -361,12 +452,22 @@ mod ascii_flag_and_atom_cache_tests {
             (1, "0123456789abcdef".repeat(1200)),
             (2, "0123456789abcdef".repeat(1200)[5..25].to_owned()),
             (3, "caf\u{00e9}".to_owned()),
-            (4, "hi\u{2603}\u{1F600}\u{FFFD}".to_owned()),
+            (
+                4,
+                "hi\u{0080}\u{07FF}\u{0800}\u{2603}\u{FFFF}\u{1F600}\u{10FFFF}\u{FFFD}x\u{FFFD}\u{FFFD}"
+                    .to_owned(),
+            ),
         ] {
             let p = crate::array::array_get(&vm, arr_ptr, idx).as_ptr().unwrap();
             buf.clear();
             unsafe { vm.write_heap_string_utf8_bytes(p, &mut buf) };
             assert_eq!(buf, expected.as_bytes(), "mismatch at idx {idx}");
+            // Verify appending to a non-empty buffer preserves prefix bytes on every path.
+            buf.clear();
+            buf.extend_from_slice(b"pre:");
+            unsafe { vm.write_heap_string_utf8_bytes(p, &mut buf) };
+            assert_eq!(&buf[..4], b"pre:");
+            assert_eq!(&buf[4..], expected.as_bytes(), "append mismatch at idx {idx}");
         }
 
         // Unflagged ASCII inline string falls back to is_all_ascii scan and matches.
@@ -375,6 +476,19 @@ mod ascii_flag_and_atom_cache_tests {
         buf.clear();
         unsafe { vm.write_heap_string_utf8_bytes(unflagged, &mut buf) };
         assert_eq!(buf, b"plain_ascii");
+
+        // Multi-chunk 1-byte Latin-1 covering 8-byte ASCII fast copy, mixed chunk, and tail bytes.
+        let latin1_chunks = vm
+            .alloc_ascii(b"01234567caf\xe90123456789ab\xe9z")
+            .unwrap();
+        assert_eq!(str_flags(&vm, latin1_chunks) & FLAG_STR_ASCII, 0);
+        buf.clear();
+        unsafe { vm.write_heap_string_utf8_bytes(latin1_chunks, &mut buf) };
+        assert_eq!(buf, "01234567caf\u{00e9}0123456789ab\u{00e9}z".as_bytes());
+        buf.clear();
+        buf.extend_from_slice(b"pre:");
+        unsafe { vm.write_heap_string_utf8_bytes(latin1_chunks, &mut buf) };
+        assert_eq!(buf, "pre:01234567caf\u{00e9}0123456789ab\u{00e9}z".as_bytes());
 
         // T1b containment check: forging FLAG_STR_ASCII on a Latin-1 cell copies raw bytes
         // into Vec<u8> without constructing a Rust &str (no UB, no panic).
