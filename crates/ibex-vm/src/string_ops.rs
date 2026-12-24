@@ -1020,39 +1020,37 @@ pub fn string_to_upper(vm: &mut Vm, this_val: Value) -> Result<Value, Value> {
     if this_val.is_string() {
         let ptr = this_val.as_ptr().unwrap();
         let (raw, is_two_byte, _, _) = unsafe { string_parts(&vm.heap, ptr) };
-        if !is_two_byte {
-            if crate::string::is_all_ascii(raw) {
-                // Without an early exit, so that the compiler can use vectors.
-                let has_lower = raw.iter().fold(false, |found, b| found | b.is_ascii_lowercase());
-                if !has_lower {
-                    return Ok(this_val);
-                }
-                let len = raw.len();
-                if len <= LARGE_PAYLOAD_THRESHOLD.saturating_sub(32) {
-                    let saved = vm.push_root(this_val);
-                    let dst_ptr = vm.alloc_gc(string_inline_size(len)).map_err(|_| {
-                        vm.pop_roots(saved);
-                        vm.make_range_error("oom")
-                    })?;
-                    let src_ptr = vm.root_at(saved).as_ptr().unwrap();
+        if !is_two_byte && crate::string::is_all_ascii(raw) {
+            // Without an early exit, so that the compiler can use vectors.
+            let has_lower = raw.iter().fold(false, |found, b| found | b.is_ascii_lowercase());
+            if !has_lower {
+                return Ok(this_val);
+            }
+            let len = raw.len();
+            if len <= LARGE_PAYLOAD_THRESHOLD.saturating_sub(32) {
+                let saved = vm.push_root(this_val);
+                let dst_ptr = vm.alloc_gc(string_inline_size(len)).map_err(|_| {
                     vm.pop_roots(saved);
-                    let (src_raw, _, _, _) = unsafe { string_parts(&vm.heap, src_ptr) };
-                    unsafe {
-                        let dst_raw = vm.heap.ptr_to_raw(dst_ptr);
-                        let cell = dst_raw as *mut StringInlineCell;
-                        (*cell).header = CellHeader::new(CellKind::StringInline, 0, 0, len as u32);
-                        (*cell).byte_len = len as u32;
-                        let out = core::slice::from_raw_parts_mut(
-                            dst_raw.add(core::mem::size_of::<StringInlineCell>()),
-                            len,
-                        );
-                        for (d, &s) in out.iter_mut().zip(src_raw.iter()) {
-                            *d = s.to_ascii_uppercase();
-                        }
-                        (*cell).hash = if len <= 128 { fnv1a_bytes(out) } else { 0 };
+                    vm.make_range_error("oom")
+                })?;
+                let src_ptr = vm.root_at(saved).as_ptr().unwrap();
+                vm.pop_roots(saved);
+                let (src_raw, _, _, _) = unsafe { string_parts(&vm.heap, src_ptr) };
+                unsafe {
+                    let dst_raw = vm.heap.ptr_to_raw(dst_ptr);
+                    let cell = dst_raw as *mut StringInlineCell;
+                    (*cell).header = CellHeader::new(CellKind::StringInline, 0, 0, len as u32);
+                    (*cell).byte_len = len as u32;
+                    let out = core::slice::from_raw_parts_mut(
+                        dst_raw.add(core::mem::size_of::<StringInlineCell>()),
+                        len,
+                    );
+                    for (d, &s) in out.iter_mut().zip(src_raw.iter()) {
+                        *d = s.to_ascii_uppercase();
                     }
-                    return Ok(Value::from_string(dst_ptr));
+                    (*cell).hash = if len <= 128 { fnv1a_bytes(out) } else { 0 };
                 }
+                return Ok(Value::from_string(dst_ptr));
             }
         }
     }
