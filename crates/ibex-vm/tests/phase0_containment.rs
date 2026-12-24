@@ -1142,9 +1142,15 @@ fn cap_table_auto_gc_works_in_active_js_promises_ctor_fast_caps_and_geometric_th
         assert!(ctor_vm.mint_fast_host_cap("fastCap", |x: f64| x + 1.0).is_ok());
     }
 
-    // 4. Geometric gc_threshold sweeps unreachable caps even when max_caps > DEFAULT_MAX_CAPS.
+    // 4a. Unreachable young (nursery) caps are reclaimed by minor GC without triggering a major GC,
+    //     while live promoted caps survive minor GC intact.
     let mut geo_vm = Vm::new(VmConfig::default()).unwrap();
     geo_vm.set_max_caps(10_000);
+    let (live_cap_val, live_cap_slot) = geo_vm
+        .mint_host_cap("survivor", Box::new(|_, _, _| Ok(Value::from_f64(42.0))))
+        .unwrap();
+    let r_survivor = geo_vm.push_root(live_cap_val);
+    let before_minor = geo_vm.heap.minor_gcs;
     let before_major = geo_vm.heap.major_gcs;
     for _ in 0..4_200 {
         geo_vm
@@ -1152,13 +1158,59 @@ fn cap_table_auto_gc_works_in_active_js_promises_ctor_fast_caps_and_geometric_th
             .unwrap();
     }
     assert!(
-        geo_vm.heap.major_gcs > before_major,
-        "geometric gc_threshold should trigger a major GC above DEFAULT_MAX_CAPS"
+        geo_vm.heap.minor_gcs > before_minor,
+        "young cap threshold should trigger minor GC above DEFAULT_MAX_CAPS"
+    );
+    assert_eq!(
+        geo_vm.heap.major_gcs, before_major,
+        "dead nursery caps should not require a major GC"
     );
     assert!(
         geo_vm.cap_live_count() < 1_000,
-        "dead caps should be reclaimed (live={})",
+        "dead nursery caps should be reclaimed (live={})",
         geo_vm.cap_live_count()
+    );
+    assert!(geo_vm.is_cap_valid(live_cap_slot), "promoted live cap must stay valid after minor GC");
+    let survivor_val = geo_vm.root_at(r_survivor);
+    assert_eq!(
+        geo_vm.call_value(survivor_val, Value::UNDEFINED, &[]).unwrap().as_f64(),
+        Some(42.0)
+    );
+    geo_vm.pop_roots(r_survivor);
+
+    // 4b. Tenured (old-space) dead caps trigger geometric gc_threshold major GC above DEFAULT_MAX_CAPS.
+    let mut tenured_vm = Vm::new(VmConfig::default()).unwrap();
+    tenured_vm.set_max_caps(10_000);
+    let arr_ptr = ibex_vm::object::alloc_array(
+        &mut tenured_vm,
+        4_000,
+        ibex_heap::ElementsKind::PackedValues,
+    )
+    .unwrap();
+    let r_arr = tenured_vm.push_root(Value::from_object(arr_ptr));
+    for _ in 0..4_000 {
+        let (cap_v, _) = tenured_vm
+            .mint_host_cap("tenured", Box::new(|_, _, _| Ok(Value::UNDEFINED)))
+            .unwrap();
+        let arr = tenured_vm.root_at(r_arr).as_ptr().unwrap();
+        ibex_vm::object::array_push(&mut tenured_vm, arr, cap_v).unwrap();
+    }
+    tenured_vm.collect_minor().unwrap();
+    tenured_vm.pop_roots(r_arr);
+    let before_tenured_major = tenured_vm.heap.major_gcs;
+    for _ in 0..200 {
+        tenured_vm
+            .mint_host_cap("trigger", Box::new(|_, _, _| Ok(Value::UNDEFINED)))
+            .unwrap();
+    }
+    assert!(
+        tenured_vm.heap.major_gcs > before_tenured_major,
+        "geometric gc_threshold should trigger a major GC for tenured caps above DEFAULT_MAX_CAPS"
+    );
+    assert!(
+        tenured_vm.cap_live_count() < 1_000,
+        "dead tenured caps should be reclaimed (live={})",
+        tenured_vm.cap_live_count()
     );
 }
 
