@@ -143,14 +143,11 @@ pub(crate) fn slice_heap_string(vm: &mut Vm, str_ptr: HeapPtr32, start: usize, e
         }
         return Ok(Value::from_string(dst_ptr));
     }
-    let slice_bytes = unsafe {
-        let (r, tb, _, _) = string_parts(&vm.heap, str_ptr);
-        if !tb { r[s..e].to_vec() } else { r[s * 2..e * 2].to_vec() }
-    };
-    let ptr = if !is_two_byte {
-        vm.alloc_ascii_fast(&slice_bytes)
+    let ptr = if is_two_byte {
+        vm.alloc_wide_slice(str_ptr, s..e)
     } else {
-        vm.alloc_utf16_raw(slice_bytes)
+        let bytes = unsafe { string_parts(&vm.heap, str_ptr).0[s..e].to_vec() };
+        vm.alloc_ascii_fast(&bytes)
     }
     .map_err(|_| vm.make_range_error("Out of memory"))?;
     Ok(Value::from_string(ptr))
