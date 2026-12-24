@@ -646,6 +646,7 @@ impl Vm {
                 obj_tmpl_slots: _obj_tmpl_slots_restored,
                 pending_exception,
                 microtasks,
+                rust_microtasks_len,
                 c_microtasks,
                 bound_callbacks: _bound_cbs_restored,
                 bound_preset_bytes: _bound_preset_restored,
@@ -658,6 +659,8 @@ impl Vm {
                 host_roots,
                 host_root_free,
                 live_host_roots,
+                ext_root_slabs,
+                next_ext_root_slab_id: _,
                 cap_table,
                 empty_str: _empty_str_restored,
                 ascii_chars: _ascii_chars_restored,
@@ -695,6 +698,7 @@ impl Vm {
             }
             *pending_exception = Value::UNDEFINED;
             microtasks.clear();
+            *rust_microtasks_len = 0;
             if microtasks.capacity() > 256 {
                 microtasks.shrink_to(64);
             }
@@ -725,6 +729,7 @@ impl Vm {
             host_roots.clear();
             host_root_free.clear();
             *live_host_roots = 0;
+            ext_root_slabs.clear();
             cap_table.clear();
 
             if std::sync::Arc::strong_count(abort_hooks) != 1 || !abort_hooks.is_pristine() {
@@ -854,6 +859,10 @@ impl Vm {
         self.state.fuel_budget_left = 0;
         self.state.fuel_remaining_u64 = u64::MAX;
         self.state.fuel_remaining = u32::MAX;
+        self.state.fast_ext_fn = None;
+        self.state.fast_ext_ctx = core::ptr::null_mut();
+        self.state.fast_ext_mod_id = u32::MAX;
+        self.state.fast_ext_guards = 0;
         if !self.modules.is_empty() {
             self.activate_module(tmpl.active_module);
         } else {

@@ -122,11 +122,7 @@ typedef struct {
     uint32_t alloc_bytes, ready;
 } ObjTmplEntry;
 
-typedef struct {
-    const double *doubles;
-    uint32_t elem_count, cap, da_bytes;
-    uint32_t ready;
-} ArrTmplEntry;
+typedef struct { const double *doubles; uint32_t elem_count, cap, da_bytes, ready; } ArrTmplEntry;
 
 struct CallFrame {
     const uint8_t *saved_ip;
@@ -140,13 +136,11 @@ struct CallFrame {
     uint32_t argc, mod_id;
 };
 
-typedef struct {
-    uint32_t brand_shape, target_shape, slot, new_shape;
-} PrivBrandEntry;
-
+typedef struct { uint32_t brand_shape, target_shape, slot, new_shape; } PrivBrandEntry;
 typedef struct { uint64_t target, this_arg, arg0, arg1; uint32_t tag, pad; } BoundFnFast;
 typedef struct { uint64_t callback, arg; uint32_t child, pad; } CMicrotaskJob;
 typedef struct { uint32_t rhs_props_shape, proto_epoch; uint16_t proto_slot, flags; uint32_t rhs_proto; } InstanceOfEntry;
+typedef uint64_t (*IbexFastExtFn)(void *ctx, VmState *vm, uint32_t bound_cap, uint64_t this_raw, const uint64_t *args, uint32_t argc, int32_t *out_status);
 
 #if defined(IBEX_JIT) && !defined(IBEX_DISPATCH_JIT_CACHE_H)
 #  include "dispatch_jit_cache.h"
@@ -309,6 +303,9 @@ struct VmState {
 #ifdef IBEX_WANT_DIRECT_DISPATCH
     struct { uintptr_t start, len, bias; } dispatch_window;
 #endif
+    IbexFastExtFn fast_ext_fn;
+    void *fast_ext_ctx;
+    uint32_t fast_ext_guards, fast_ext_mod_id;
 };
 #if defined(IBEX_JIT) && defined(__x86_64__) && (defined(__unix__) || defined(__APPLE__))
 _Static_assert(offsetof(VmState, forward_proofs) == offsetof(VmState, forward_proof_generation) + 4, "ForwardProof table alignment");
@@ -339,6 +336,7 @@ _Static_assert(offsetof(FuncExecMeta, aot_fn) == 24, "FuncExecMeta aot_fn offset
 _Static_assert(sizeof(ObjTmplEntry) == 24, "ObjTmplEntry size mismatch");
 _Static_assert(sizeof(ArrTmplEntry) == 24, "ArrTmplEntry size mismatch");
 _Static_assert(sizeof(CallFrame) == 64, "CallFrame size mismatch");
+_Static_assert(offsetof(VmState, vm_ptr) == 0, "VmState vm_ptr offset mismatch");
 _Static_assert(offsetof(VmState, aot_depth) == 292, "VmState aot_depth offset mismatch");
 _Static_assert(offsetof(VmState, cur_module_id) == 296, "VmState cur_module_id offset mismatch");
 #endif

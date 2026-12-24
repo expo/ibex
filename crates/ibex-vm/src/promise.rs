@@ -642,6 +642,7 @@ pub(crate) fn drain_microtasks_stepped(
                 vm.activate_module(module);
             }
             vm.sync_state_from_heap();
+            vm.refresh_fast_ext_guards();
             vm.state.vm_ptr = (vm as *mut Vm) as *mut core::ffi::c_void;
             let base_fp = vm.roots.frames.as_mut_ptr();
             let base_regs = vm.roots.reg_stack.as_mut_ptr() as *mut u64;
@@ -701,6 +702,7 @@ pub(crate) fn drain_microtasks_stepped(
         }
         vm.charge_fuel(1)?;
         let job = vm.roots.microtasks.pop_front().unwrap();
+        vm.roots.rust_microtasks_len = vm.roots.microtasks.len() as u32;
         let mut scope = vm.root_scope();
         let h_cb = scope.root(job.callback);
         let h_arg = scope.root(job.arg);

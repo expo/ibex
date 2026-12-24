@@ -996,6 +996,12 @@ impl AtomTable {
         self.oom
     }
 
+    /// Raw pointer to the sticky atom-table OOM flag for zero-overhead host embedder checks.
+    #[inline]
+    pub fn oom_ptr(&self) -> *const bool {
+        &raw const self.oom
+    }
+
     #[inline]
     pub fn set_limit(&mut self, max_bytes: usize) {
         self.max_bytes = max_bytes;

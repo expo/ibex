@@ -470,9 +470,12 @@ pub fn save_snapshot_with_prelude_caps(
                 .into(),
         ));
     }
-    if vm.roots.live_host_roots > 0 || !vm.abort_hooks.is_empty() {
+    if vm.roots.live_host_roots > 0
+        || !vm.roots.ext_root_slabs.is_empty()
+        || !vm.abort_hooks.is_empty()
+    {
         return Err(VmError::Verify(
-            "cannot save IBS0 snapshot with live HostRoot or AbortSignal hook handles".into(),
+            "cannot save IBS0 snapshot with live HostRoot, external root slab, or AbortSignal hook handles".into(),
         ));
     }
     if vm.roots.active_frames > 0
