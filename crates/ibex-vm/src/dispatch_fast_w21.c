@@ -505,7 +505,7 @@ static __attribute__((noinline)) int try_array_sort_ascii_default(VmState *vm, u
 
 /*
  * Pure-C stable insertion + bottom-up merge sort trampoline for `sort` and `toSorted`.
- * Eliminates Rust<->C FFI per comparison on dense `PackedDouble`/`PackedSmi` arrays (`len <= 4096`).
+ * Eliminates Rust<->C FFI per comparison on dense `PackedDouble`/`PackedSmi` arrays (`len <= 65536`).
  * Returns: 0 = bail before running comparator, 1 = completed, 2 = threw/OOM/budget.
  */
 int ibex_try_array_sort_fast(
@@ -528,30 +528,29 @@ int ibex_try_array_sort_fast(
     uint32_t ameta = (uint32_t)ahdr, alen = (uint32_t)(ahdr >> 32);
     uint32_t ek = ameta >> 16;
     if (__builtin_expect((ameta & (0xffu | FLAG_FROZEN | FLAG_ARRAY_HAS_INDEX_PROPS)) != CELL_ARRAY
-        || ek > 1u || alen > 4096u, 0)) return 0;
+        || ek > 1u || alen > 65536u, 0)) return 0;
     uint32_t aprops; memcpy(&aprops, ao + 16, 4);
     if (__builtin_expect(aprops != 0u, 0)) return 0;
 
-    /* @ref LLP 0019.003#34-array-sorting — `toSorted` sorts a copy. Leave a bail's copy for the collector. */
-    if (nbid == BID_ARRAY_TO_SORTED) {
-        uint32_t from; memcpy(&from, ao + 12, 4);
-        if (alen <= 1u || from == 0u) return 0;
-        uint32_t from_len; memcpy(&from_len, cage + from + 8, 4);
-        if (alen > from_len) return 0;
-        uint32_t st, copy = ek == 0u ? alloc_nursery_dbl_arr(vm, cage, alen, &st) : alloc_nursery_sv_arr(vm, cage, alen, &st);
-        if (copy == 0u) return 0;
-        memcpy(cage + st + 16, cage + from + 16, (size_t)alen * (ek == 0u ? 8u : 4u));
-        arr_v = PTAG_OBJECT | (uint64_t)copy;
-        ao = cage + copy;
-    }
-
     if (argc == 0u || args[0] == ETAG_UNDEFINED) {
-        if (alen <= 1u) { *out_res = arr_v; return 1; }
-        if (ek != 1u) return 0;
+        if (alen <= 1u) {
+            if (nbid == BID_ARRAY_TO_SORTED) return 0;
+            *out_res = arr_v;
+            return 1;
+        }
+        if (ek != 1u || alen >= 1024u) return 0;
         uint32_t st_off; memcpy(&st_off, ao + 12, 4);
         if (st_off == 0u) return 0;
         uint32_t st_len; memcpy(&st_len, cage + st_off + 8, 4);
         if (alen > st_len) return 0;
+        /* @ref LLP 0019.003#34-array-sorting — `toSorted` sorts a copy. Leave a bail's copy for the collector. */
+        if (nbid == BID_ARRAY_TO_SORTED) {
+            uint32_t copy_st, copy = alloc_nursery_sv_arr(vm, cage, alen, &copy_st);
+            if (copy == 0u) return 0;
+            memcpy(cage + copy_st + 16, cage + st_off + 16, (size_t)alen * 4u);
+            arr_v = PTAG_OBJECT | (uint64_t)copy;
+            st_off = copy_st;
+        }
         return try_array_sort_ascii_default(vm, cage, arr_v, alen, st_off, out_res);
     }
 
@@ -562,6 +561,7 @@ int ibex_try_array_sort_fast(
     uint64_t cl_hdr; memcpy(&cl_hdr, cage + cmp_off, 8);
     uint8_t ckind = (uint8_t)cl_hdr;
     if (alen <= 1u) {
+        if (nbid == BID_ARRAY_TO_SORTED) return 0;
         if (ckind == CELL_CLOSURE || ckind == CELL_NATIVE_FN) {
             *out_res = arr_v;
             return 1;
@@ -582,11 +582,25 @@ int ibex_try_array_sort_fast(
     uint32_t st_len; memcpy(&st_len, cage + st_off + 8, 4);
     if (__builtin_expect(alen > st_len, 0)) return 0;
 
+    /* @ref LLP 0019.003#34-array-sorting — `toSorted` sorts a copy. Leave a bail's copy for the collector. */
+    if (nbid == BID_ARRAY_TO_SORTED) {
+        uint32_t copy_st, copy = ek == 0u
+            ? alloc_nursery_dbl_arr(vm, cage, alen, &copy_st)
+            : alloc_nursery_sv_arr(vm, cage, alen, &copy_st);
+        if (copy == 0u) return 0;
+        memcpy(cage + copy_st + 16, cage + st_off + 16, (size_t)alen * (ek == 0u ? 8u : 4u));
+        arr_v = PTAG_OBJECT | (uint64_t)copy;
+        st_off = copy_st;
+    }
+
     /* Zero-bytecode specialized C sort for `(a, b) => a - b` and `(a, b) => a.p - b.p`. */
-    /* @ref LLP 0037.000#115 — the specialized helper commits its writes
-     * immediately. Use the metered path for a complete traversal block. */
-    if (alen < 1024u && ibex_try_array_sort_specialized_fast(vm, cage, cfm, ek, alen, st_off, arr_v, out_res)) {
-        return 1;
+    /* @ref LLP 0037.000#115 — charge every full 1024-element traversal block after the last
+     * possible bailout and before committing writes, matching the metered path. */
+    int spec = ibex_try_array_sort_specialized_fast(
+        vm, cage, fp, ret_ip, cfm, ek, alen, st_off, arr_v, io_budget, out_res
+    );
+    if (spec != 0) {
+        return spec;
     }
 
     /* Pre-scan for holes or `undefined` (ES2024 sorts undefineds to end without calling cmp). */
