@@ -26,9 +26,33 @@ process.on('uncaughtException', e => log.push(['uncaught', e.message]));
 a.run('t', () => { queueMicrotask(() => { throw new Error('boom'); }); queueMicrotask(() => log.push(['after', a.getStore()])); });
 await wait(); log.push(['restored', a.getStore()]);
 // a rejection keeps its context
-process.on('unhandledRejection', e => log.push(['rejected', e.message, a.getStore()]));
+process.on('unhandledRejection', e => typeof e === 'string' ? see(e) : log.push(['rejected', e.message, a.getStore()]));
 a.run('r', () => queueMicrotask(() => { Promise.reject(new Error('rej')); }));
 await wait();
+// a returned promise is adopted in the context that returned it
+a.run('ret', () => {
+  const p = Promise.resolve(1), same = async v => v;
+  same(p); new Promise(r => r(p));
+  Object.defineProperty(p, 'constructor', { get() { log.push(['adopt', a.getStore()]); return Promise; } });
+  same(Promise.reject(new Error('returned')));
+});
+await wait();
+// a job settles its promise in the context of the `then` or the `resolve` that queued it
+const seen = [], see = name => { seen.push(`${name}:${a.getStore()}`); };
+const late = reason => { let reject; const p = new Promise((_, r) => { reject = r; }); setTimeout(() => a.run('late', reject, reason)); return p; };
+const settle = {
+  through: () => { Promise.reject('through').then(() => {}).then(() => {}); late('throughLate').finally(() => {}); },
+  thrown: () => { Promise.resolve().then(() => { throw 'thrown'; }); },
+  returned: () => { Promise.resolve().then(() => late('returned')); },
+  adopted: () => { new Promise(r => r(late('adopted'))); (async () => late('adoptedAsync'))(); },
+  thenable: () => { Promise.resolve().then(() => ({ then(r) { see('then'); r(); } })); },
+  getter: () => { Promise.resolve().then(() => ({ get then() { see('getter'); a.enterWith('leak'); } })); },
+  proxy: () => { Promise.resolve().then(() => new Proxy([], { get() { see('proxy'); } })); },
+  deep: () => { const m = new Map(); Object.defineProperty(m, 'then', { get() { see('deep'); throw 'deepThrow'; } }); Promise.resolve().then(() => m); },
+};
+for (const name in settle) { a.run(name, settle[name]); await wait(); }
+see('outside');
+log.push(['settled', ...seen]);
 // argument errors leave the context usable
 a.run('v', () => { try { queueMicrotask(5); } catch (e) { log.push([e.code, a.getStore()]); } Promise.resolve().then(() => log.push(['then', a.getStore()])); });
 await wait();
@@ -51,6 +75,11 @@ const expected = [
   ["after","t"],
   ["restored",null],
   ["rejected","rej","r"],
+  ["adopt","ret"],
+  ["adopt","ret"],
+  ["rejected","returned","ret"],
+  ["settled","through:through","throughLate:through","thrown:thrown","returned:returned","adopted:adopted","adoptedAsync:adopted",
+    "then:thenable","getter:getter","proxy:proxy","deep:deep","deepThrow:deep","outside:undefined"],
   ["ERR_INVALID_ARG_TYPE","v"],
   ["then","v"],
   ["hooks",true,true,true,"b","a"],

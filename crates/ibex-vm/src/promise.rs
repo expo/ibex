@@ -17,52 +17,12 @@ use ibex_heap::{
 };
 use ibex_value::{HeapPtr32, SmallValue, Value};
 
-// @ref LLP 0019.003#43-async-context — a host can opt into registration-time
-// binding. The atom is an index, never a heap pointer. The realm owns the
-// current dispatcher and ordinary BoundFn callbacks keep older ones alive.
+mod context;
+use context::{async_context, bind_to, keep_context, kept_context, read_then};
 #[cfg(feature = "host-async-context")]
-pub fn set_async_context(vm: &mut Vm, dispatch: Value) -> Result<(), OutOfMemory> {
-    let atom = vm.roots.atoms.intern_internal("\0@asyncContext");
-    let global = vm.roots.intrinsics.global_obj;
-    crate::object::put_own_prop_with_attrs(vm, global, atom, dispatch, crate::shape::PROP_WRITABLE)?;
-    vm.state.async_context_atom = if dispatch.is_undefined() { 0 } else { atom };
-    Ok(())
-}
-
-/// Replace a dispatcher already in place, without allocating. False leaves
-/// everything to [`set_async_context`].
+use context::bind_context;
 #[cfg(feature = "host-async-context")]
-pub fn replace_async_context(vm: &mut Vm, dispatch: Value) -> bool {
-    let (atom, global) = (vm.state.async_context_atom, vm.roots.intrinsics.global_obj);
-    if atom == 0 || !dispatch.is_object() {
-        return false;
-    }
-    // SAFETY: the realm's global is always a live object cell.
-    let shape = unsafe { (*(vm.heap.ptr_to_raw(global) as *const CellHeader)).extra };
-    let Some(slot) = vm.shapes.lookup(shape, atom) else { return false };
-    slot.attrs == crate::shape::PROP_WRITABLE
-        && crate::object::write_own_slot(vm, global, slot.slot, dispatch).is_ok()
-}
-
-#[cfg(feature = "host-async-context")]
-fn bind_context(vm: &mut Vm, callback: Value) -> Result<Value, OutOfMemory> {
-    if callback.is_undefined() {
-        return Ok(callback);
-    }
-    let mut scope = vm.root_scope();
-    let cb = scope.root(callback);
-    let bound = alloc_native_fn(scope.vm(), BuiltinId::BoundCallback as u32, "", u32::MAX)?;
-    let callback = scope.get(cb);
-    let vm = scope.vm();
-    let global = Value::from_object(vm.roots.intrinsics.global_obj);
-    let target = get_prop_by_atom(vm, global, vm.state.async_context_atom);
-    vm.attach_bound_callback(bound, BoundCallback::BoundFn {
-        target,
-        this_arg: Value::UNDEFINED,
-        preset_args: vec![callback],
-    });
-    Ok(Value::from_object(bound))
-}
+pub use context::{replace_async_context, set_async_context};
 
 const FAILURE_HANDLER: &str = "\0@microtaskFailure";
 
@@ -142,7 +102,7 @@ fn report_failure(vm: &mut Vm, error: Value) -> Result<bool, OutOfMemory> {
     Ok(true)
 }
 
-/// Already fulfilled await, thenable resolution and queueMicrotask register
+/// Already fulfilled await and queueMicrotask register
 /// and enqueue at once. Settlement of pending reactions must never rebind.
 #[inline]
 pub(crate) fn enqueue_callback(vm: &mut Vm, job: MicrotaskJob) -> Result<(), OutOfMemory> {
@@ -272,13 +232,14 @@ pub fn settle_promise(
         (scope.get_ptr(h_p), scope.get(h_val), sv)
     };
 
-    let reactions_ptr = unsafe {
+    let (reactions_ptr, context) = unsafe {
         let cell = vm.heap.ptr_to_raw(p_live) as *mut PromiseCell;
+        let context = (*cell).result;
         (*cell).header = CellHeader::new(CellKind::Promise, (*cell).header.flags() | 0x2000, state, 0);
         (*cell).result = sv;
         let r = (*cell).reactions;
         (*cell).reactions = HeapPtr32::NULL;
-        r
+        (r, context)
     };
     if !vm.heap.is_nursery(p_live) {
         vm.heap.write_barrier_sv(p_live, sv);
@@ -310,7 +271,7 @@ pub fn settle_promise(
             i += 3;
         }
     } else if state == PROMISE_REJECTED {
-        vm.record_unhandled_rejection(p_live)?;
+        vm.record_unhandled_rejection(p_live, vm.unpack_small_value(context))?;
     }
     Ok(())
 }
@@ -330,6 +291,7 @@ pub fn resolve_promise(vm: &mut Vm, promise: HeapPtr32, val: Value) -> Result<()
         if crate::promise_es2024::is_plain_promise_cell(vm, val)
             && crate::object_fast::is_promise_then_clean(vm)
         {
+            keep_context(vm, promise);
             return vm.enqueue_microtask(MicrotaskJob {
                 callback: val,
                 arg: Value::UNDEFINED,
@@ -344,8 +306,10 @@ pub fn resolve_promise(vm: &mut Vm, promise: HeapPtr32, val: Value) -> Result<()
         let mut scope = vm.root_scope();
         let h_p = scope.root(Value::from_object(promise));
         let h_val = scope.root(val);
-        let then_atom = scope.vm_ref().wk.then;
-        let then_fn = get_prop_by_atom(scope.vm(), val, then_atom);
+        let then_fn = read_then(scope.vm(), promise, val).unwrap_or_else(|error| {
+            scope.vm().record_throw(error);
+            Value::UNDEFINED
+        });
         if scope.vm_ref().state.status == DISPATCH_THROW {
             let exc = scope.vm_ref().state.exception;
             clear_throw_status(scope.vm());
@@ -356,7 +320,7 @@ pub fn resolve_promise(vm: &mut Vm, promise: HeapPtr32, val: Value) -> Result<()
             let p_live = scope.get_ptr(h_p);
             let v_live = scope.get(h_val);
             let callback = thenable_job(scope.vm(), p_live, v_live, then_fn)?;
-            enqueue_callback(scope.vm(), MicrotaskJob {
+            scope.vm().enqueue_microtask(MicrotaskJob {
                 callback,
                 arg: Value::UNDEFINED,
                 child: HeapPtr32::NULL,
@@ -372,7 +336,7 @@ pub fn resolve_promise(vm: &mut Vm, promise: HeapPtr32, val: Value) -> Result<()
     settle_promise(vm, promise, PROMISE_FULFILLED, val)
 }
 
-/// Make the function that runs `PromiseResolveThenableJob` for `promise`.
+/// Make the function that runs `PromiseResolveThenableJob` for `promise` in its async context.
 fn thenable_job(
     vm: &mut Vm,
     promise: HeapPtr32,
@@ -380,6 +344,7 @@ fn thenable_job(
     then_fn: Value,
 ) -> Result<Value, OutOfMemory> {
     let mut scope = vm.root_scope();
+    let h_promise = scope.root(Value::from_object(promise));
     let h_val = scope.root(thenable);
     let h_then = scope.root(then_fn);
     let (res_fn, rej_fn) = make_resolver_pair(scope.vm(), promise)?;
@@ -394,7 +359,13 @@ fn thenable_job(
         preset_args: vec![scope.get(h_then), scope.get(h_res), scope.get(h_rej)],
     };
     scope.vm().attach_bound_callback(job_fn, bound);
-    Ok(Value::from_object(job_fn))
+    let promise = scope.get_ptr(h_promise);
+    let kept = kept_context(scope.vm_ref(), promise);
+    let context = kept.unwrap_or_else(|| async_context(scope.vm()));
+    if context.is_undefined() {
+        return Ok(Value::from_object(job_fn));
+    }
+    bind_to(scope.vm(), context, Value::from_object(job_fn))
 }
 
 /// Whether the job that adopts `inner` can attach a reaction directly. Other code can have
@@ -466,6 +437,10 @@ pub fn perform_promise_then(
             let callback = scope.get(handle);
             let bound = bind_context(scope.vm(), callback)?;
             scope.set(handle, bound);
+        }
+        if let Some(child) = h_child {
+            let child = scope.get_ptr(child);
+            keep_context(scope.vm(), child);
         }
     }
 

@@ -57,9 +57,13 @@ impl Vm {
         self.sync_kernel_aux_bytes()
     }
 
-    pub(super) fn queue_rejection(&mut self, promise: HeapPtr32) -> Result<(), OutOfMemory> {
-        let context = if self.state.async_context_atom == 0 {
-            Value::UNDEFINED
+    pub(super) fn queue_rejection(
+        &mut self,
+        promise: HeapPtr32,
+        context: Value,
+    ) -> Result<(), OutOfMemory> {
+        let context = if self.state.async_context_atom == 0 || !context.is_undefined() {
+            context
         } else {
             let global = Value::from_object(self.roots.intrinsics.global_obj);
             read_data_prop_inert(self, global, self.state.async_context_atom)
