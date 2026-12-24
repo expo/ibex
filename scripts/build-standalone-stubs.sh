@@ -8,6 +8,8 @@
 #                       to strip DWARF/gimli backtrace machinery and unwind tables (~25–30% savings).
 #   IBEX_LLD_PACK=0     Disable auto-detected Linux `lld` `--icf=safe -z pack-relative-relocs`.
 #   IBEX_TRIM_SQLITE=0  Keep full default SQLite extensions (FTS3/FTS5/RTREE/DBSTAT/SOUNDEX/STAT4).
+#   IBEX_PGO=1          Build `ibex` with `scripts/build-pgo.sh --standalone` (about four times
+#                       as long). The size-optimized stubs are unchanged.
 #   --aot-rt-only       Build only `target/release-size/libibex_aot_rt.a` (`ibex3c --aot-size`).
 set -euo pipefail
 
@@ -137,7 +139,13 @@ cp "${OUT_DIR}/libibex_standalone_aot_rt.a" target/release-size/libibex_standalo
 cp target/release-size/libibex_standalone_aot_rt-sqlite.a target/release-size/libibex_standalone_aot_rt.a
 
 echo "Building ibex (release, full in-process features: net,sqlite)..."
-cargo build --release -p ibex-standalone --features builder,web-fetch,zlib,crypto,net,sqlite --bin ibex
+if [[ "${IBEX_PGO:-0}" == "1" ]]; then
+  "$(dirname "$0")/build-pgo.sh" --standalone
+  mkdir -p target/release
+  cp target/pgo-release/ibex target/release/ibex
+else
+  cargo build --release -p ibex-standalone --features builder,web-fetch,zlib,crypto,net,sqlite --bin ibex
+fi
 
 echo ""
 echo "Built standalone artifacts:"
