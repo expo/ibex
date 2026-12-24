@@ -6,10 +6,10 @@
 use crate::builtins::BuiltinId;
 use crate::host::HostEnv;
 use crate::object::{alloc_object_with_proto, put_own_prop_unchecked, read_own_slot};
-use crate::shape::PROP_ACCESSOR;
+use crate::shape::{PROP_ACCESSOR, PROP_DEFAULT};
 use crate::vm::Vm;
-use ibex_heap::{CellHeader, CellKind};
-use ibex_value::Value;
+use ibex_heap::{BoxedDoubleCell, CellHeader, CellKind, ObjectCell, object_size};
+use ibex_value::{HeapPtr32, SmallValue, Value};
 
 const MS_PER_SECOND: i64 = 1_000;
 const MS_PER_MINUTE: i64 = 60_000;
@@ -151,6 +151,24 @@ fn local_to_utc(env: &HostEnv, wall: f64) -> f64 {
     wall - (i64::from(env.tz_offset_minutes) * MS_PER_MINUTE) as f64
 }
 
+/// `date.getTime()` called from Rust. Kept out of line because nested host calls repeat their
+/// caller's frame, and debug builds give each of these temporaries its own stack slot.
+#[inline(never)]
+pub(crate) fn try_get_time(vm: &mut Vm, callee: Value, this_val: Value) -> Option<Value> {
+    if vm.profiler.is_some() {
+        return None;
+    }
+    let hdr = unsafe { *(vm.heap.ptr_to_raw(callee.as_ptr()?) as *const CellHeader) };
+    if hdr.kind() != Some(CellKind::NativeFn)
+        || hdr.extra != BuiltinId::DateGetTime as u32
+        || vm.check_deadline()
+        || vm.check_interrupt_abort()
+    {
+        return None;
+    }
+    read_own_date_ms(vm, this_val).map(Value::from_f64)
+}
+
 /// Read a receiver's OWN `[[DateValue]]` internal slot (`\0@date_ms`) without consulting its
 /// prototype chain (ES2024 §21.4.4 `thisTimeValue`).
 pub fn read_own_date_ms(vm: &Vm, val: Value) -> Option<f64> {
@@ -162,7 +180,15 @@ pub fn read_own_date_ms(vm: &Vm, val: Value) -> Option<f64> {
     if hdr.kind() != Some(CellKind::Object) {
         return None;
     }
-    let a_ms = vm.roots.atoms.lookup_internal("\0@date_ms")?;
+    if vm.date_obj_shape != 0 && hdr.extra == vm.date_obj_shape {
+        let v = read_own_slot(vm, ptr, 0);
+        return if v.is_number() {
+            Some(v.as_f64().unwrap_or(f64::NAN))
+        } else {
+            None
+        };
+    }
+    let a_ms = vm.wk.date_ms;
     let desc = vm.shapes.lookup(hdr.extra, a_ms)?;
     if (desc.attrs & PROP_ACCESSOR) != 0 {
         return None;
@@ -181,7 +207,7 @@ fn read_date_ms(vm: &mut Vm, this: Value) -> Result<f64, Value> {
 fn write_date_ms(vm: &mut Vm, this: Value, ms: f64) -> Result<Value, Value> {
     let clipped = time_clip(ms);
     let r = vm.push_root(this);
-    let a_ms = vm.roots.atoms.intern_internal("\0@date_ms");
+    let a_ms = vm.wk.date_ms;
     let ptr = vm.root_at(r).as_ptr().unwrap();
     put_own_prop_unchecked(vm, ptr, a_ms, Value::from_f64(clipped))
         .map_err(|_| vm.make_range_error("Out of memory"))?;
@@ -604,36 +630,117 @@ pub fn construct_date_obj(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
         vm.host_env.clock.now_ms() as f64
     } else if args.len() == 1 {
         let a0 = args[0];
-        let mut scope = vm.root_scope();
-        let h_a0 = scope.root(a0);
-        if a0.is_object() {
-            if let Some(existing_ms) = read_own_date_ms(scope.vm_ref(), a0) {
-                time_clip(existing_ms)
-            } else {
-                let v = scope.get(h_a0);
-                let prim =
-                    crate::coerce::to_primitive(scope.vm(), v, crate::coerce::PrimHint::Default)?;
-                if prim.is_string() {
-                    let s = crate::coerce::to_string_val(scope.vm(), prim)?;
-                    parse_date_string(&s, &scope.vm_ref().host_env)
-                } else {
-                    time_clip(crate::coerce::to_number(scope.vm(), prim)?)
-                }
-            }
-        } else if a0.is_string() {
-            let s = crate::coerce::to_string_val(scope.vm(), a0)?;
-            parse_date_string(&s, &scope.vm_ref().host_env)
+        if a0.is_number() {
+            time_clip(a0.as_f64_unchecked())
         } else {
-            time_clip(crate::coerce::to_number(scope.vm(), a0)?)
+            let mut scope = vm.root_scope();
+            let h_a0 = scope.root(a0);
+            if a0.is_object() {
+                if let Some(existing_ms) = read_own_date_ms(scope.vm_ref(), a0) {
+                    time_clip(existing_ms)
+                } else {
+                    let v = scope.get(h_a0);
+                    let prim = crate::coerce::to_primitive(
+                        scope.vm(),
+                        v,
+                        crate::coerce::PrimHint::Default,
+                    )?;
+                    if prim.is_string() {
+                        let s = crate::coerce::to_string_val(scope.vm(), prim)?;
+                        parse_date_string(&s, &scope.vm_ref().host_env)
+                    } else {
+                        time_clip(crate::coerce::to_number(scope.vm(), prim)?)
+                    }
+                }
+            } else if a0.is_string() {
+                let s = crate::coerce::to_string_val(scope.vm(), a0)?;
+                parse_date_string(&s, &scope.vm_ref().host_env)
+            } else {
+                time_clip(crate::coerce::to_number(scope.vm(), a0)?)
+            }
         }
     } else {
         eval_date_args(vm, args, false)?
     };
+    let a_ms = vm.wk.date_ms;
     let dp = vm.roots.intrinsics.date_proto;
+    crate::object::mark_as_prototype_chain(vm, dp);
+    let date_shape = if vm.date_obj_shape != 0 {
+        vm.date_obj_shape
+    } else {
+        let root = crate::object::root_shape_for_proto(vm, dp);
+        if let Some((sh, slot)) = vm.shapes.transition_add(root, a_ms, PROP_DEFAULT)
+            && slot == 0
+        {
+            vm.date_obj_shape = sh;
+            sh
+        } else {
+            0
+        }
+    };
+    if date_shape != 0 && vm.can_nursery_bump() {
+        let ms_val = Value::from_f64(ms);
+        let obj_sz = object_size(2) as u32;
+        match SmallValue::try_pack_inline(ms_val) {
+            Ok(sv) => {
+                let off = vm.state.nursery_ptr;
+                if let Some(next) = off.checked_add(obj_sz)
+                    && next <= vm.state.nursery_end
+                {
+                    vm.state.nursery_ptr = next;
+                    vm.heap.nursery_ptr = next;
+                    unsafe {
+                        let obj_raw = vm.state.cage_base.add(off as usize);
+                        let cell = obj_raw as *mut ObjectCell;
+                        (*cell).header = CellHeader::new(CellKind::Object, 0, 2, date_shape);
+                        (*cell).overflow = HeapPtr32::NULL;
+                        (*cell).proto = dp;
+                        let slots = obj_raw.add(core::mem::size_of::<ObjectCell>())
+                            as *mut SmallValue;
+                        *slots = sv;
+                        *slots.add(1) = SmallValue::EMPTY;
+                    }
+                    return Ok(Value::from_object(HeapPtr32::new(off)));
+                }
+            }
+            Err(n) => {
+                let bd_sz = core::mem::size_of::<BoxedDoubleCell>() as u32;
+                let off = vm.state.nursery_ptr;
+                if let Some(obj_off) = off.checked_add(bd_sz)
+                    && let Some(next) = obj_off.checked_add(obj_sz)
+                    && next <= vm.state.nursery_end
+                {
+                    vm.state.nursery_ptr = next;
+                    vm.heap.nursery_ptr = next;
+                    let bd_ptr = HeapPtr32::new(off);
+                    let sv = SmallValue::from_boxed_double(bd_ptr);
+                    unsafe {
+                        let base = vm.state.cage_base;
+                        let bd = base.add(off as usize) as *mut BoxedDoubleCell;
+                        (*bd).header = CellHeader::new(CellKind::BoxedDouble, 0, 0, 0);
+                        (*bd).value = if n.is_nan() {
+                            f64::from_bits(ibex_value::CANONICAL_NAN_BITS)
+                        } else {
+                            n
+                        };
+                        let obj_raw = base.add(obj_off as usize);
+                        let cell = obj_raw as *mut ObjectCell;
+                        (*cell).header = CellHeader::new(CellKind::Object, 0, 2, date_shape);
+                        (*cell).overflow = HeapPtr32::NULL;
+                        (*cell).proto = dp;
+                        let slots = obj_raw.add(core::mem::size_of::<ObjectCell>())
+                            as *mut SmallValue;
+                        *slots = sv;
+                        *slots.add(1) = SmallValue::EMPTY;
+                    }
+                    return Ok(Value::from_object(HeapPtr32::new(obj_off)));
+                }
+            }
+        }
+    }
     let obj =
         alloc_object_with_proto(vm, dp, 2).map_err(|_| vm.make_range_error("Out of memory"))?;
     let r = vm.push_root(Value::from_object(obj));
-    let a_ms = vm.roots.atoms.intern_internal("\0@date_ms");
     put_own_prop_unchecked(
         vm,
         vm.root_at(r).as_ptr().unwrap(),
@@ -981,5 +1088,237 @@ pub(crate) fn dispatch_date_and_locale(
             crate::array_generic::builtin_array_to_locale_string(vm, this)
         }
         _ => Err(vm.make_type_error("unsupported date/locale builtin")),
+    }
+}
+
+#[cfg(test)]
+mod fast_date_and_instanceof_tests {
+    use super::*;
+    use crate::VmConfig;
+    use ibex_compile::{CompileOptions, compile_source};
+
+    fn new_unlocked_vm(gc_stress: bool) -> Vm {
+        let mut vm = Vm::new(VmConfig {
+            lockdown: false,
+            ..VmConfig::default()
+        })
+        .expect("vm");
+        vm.heap.gc_stress = gc_stress;
+        vm.state.gc_stress = u32::from(gc_stress);
+        vm
+    }
+
+    fn run_unlocked(src: &str, gc_stress: bool) -> (Vm, Value) {
+        let ibc = compile_source(src, &CompileOptions::default()).expect("compile");
+        let mut vm = new_unlocked_vm(gc_stress);
+        vm.run_module(ibc).expect("run");
+        let a = vm.roots.atoms.intern("__out");
+        let g = Value::from_object(vm.roots.intrinsics.global_obj);
+        let res = crate::object::get_prop_by_atom(&mut vm, g, a);
+        (vm, res)
+    }
+
+    #[test]
+    fn date_shape_does_not_collide_with_object_proto_or_skip_proto_mark() {
+        for gc_stress in [false, true] {
+            let (_vm, v) = run_unlocked(
+                r#"
+                const get = (o) => o.getTime;
+                const fake = Object.setPrototypeOf(new Date(0), Object.prototype);
+                const r0 = get(fake);
+                const r1 = get(fake);
+                const r2 = get(new Date(1));
+
+                const readFmt = (d) => d.fmt;
+                const d = new Date(0);
+                const f0 = readFmt(d);
+                const f1 = readFmt(d);
+                Date.prototype.fmt = 42;
+                const f2 = readFmt(d);
+
+                globalThis.__out = (r0 === undefined && r1 === undefined && typeof r2 === "function"
+                    && f0 === undefined && f1 === undefined && f2 === 42) ? 1 : 0;
+                "#,
+                gc_stress,
+            );
+            assert_eq!(v.as_f64(), Some(1.0), "gc_stress={gc_stress}");
+        }
+    }
+
+    #[test]
+    fn fast_date_survives_minor_gc_and_handles_subclasses_and_errors() {
+        for gc_stress in [false, true] {
+            let mut vm = new_unlocked_vm(gc_stress);
+            let date_ctor = Value::from_object(vm.roots.intrinsics.date_obj);
+            let get_time = {
+                let dp = Value::from_object(vm.roots.intrinsics.date_proto);
+                let a = vm.roots.atoms.intern("getTime");
+                crate::object::get_prop_by_atom(&mut vm, dp, a)
+            };
+
+            let r_gt = vm.push_root(get_time);
+            let d_smi =
+                crate::es2024_wave2::construct_value(&mut vm, date_ctor, &[Value::from_f64(12345.0)])
+                    .expect("smi date");
+            let r_smi = vm.push_root(d_smi);
+            let date_ctor = Value::from_object(vm.roots.intrinsics.date_obj);
+            let d_box = crate::es2024_wave2::construct_value(
+                &mut vm,
+                date_ctor,
+                &[Value::from_f64(1_700_000_000_000.0)],
+            )
+            .expect("boxed date");
+            let r_box = vm.push_root(d_box);
+            let date_ctor = Value::from_object(vm.roots.intrinsics.date_obj);
+            let d_nan =
+                crate::es2024_wave2::construct_value(&mut vm, date_ctor, &[Value::NAN])
+                    .expect("nan date");
+            let r_nan = vm.push_root(d_nan);
+
+            // Force minor GC to evacuate young Date + BoxedDouble cells.
+            vm.collect_minor().expect("minor gc");
+
+            let gt = vm.root_at(r_gt);
+            let smi = vm.root_at(r_smi);
+            assert_eq!(
+                vm.call_value(gt, smi, &[]).expect("getTime smi").as_f64(),
+                Some(12345.0)
+            );
+            let gt = vm.root_at(r_gt);
+            let boxed = vm.root_at(r_box);
+            assert_eq!(
+                vm.call_value(gt, boxed, &[]).expect("getTime box").as_f64(),
+                Some(1_700_000_000_000.0)
+            );
+            let gt = vm.root_at(r_gt);
+            let nan = vm.root_at(r_nan);
+            assert!(
+                vm.call_value(gt, nan, &[])
+                    .expect("getTime nan")
+                    .as_f64()
+                    .is_some_and(f64::is_nan)
+            );
+
+            // Calling Date.prototype.getTime on a non-Date throws TypeError.
+            let op = vm.roots.intrinsics.object_proto;
+            let plain = alloc_object_with_proto(&mut vm, op, 0).expect("plain");
+            let gt = vm.root_at(r_gt);
+            assert!(vm.call_value(gt, Value::from_object(plain), &[]).is_err());
+            vm.pop_roots(r_gt);
+
+            // Subclass Date and JS getTime.
+            let ibc = compile_source(
+                r#"
+                class MyDate extends Date {
+                    extra() { return this.getTime() + 1; }
+                }
+                const sub = new MyDate(987654321000);
+                let threw = false;
+                try { Date.prototype.getTime.call({}); } catch (e) { threw = e instanceof TypeError; }
+                globalThis.__out = (sub instanceof MyDate && sub instanceof Date
+                    && sub.extra() === 987654321001 && threw) ? 1 : 0;
+                "#,
+                &CompileOptions::default(),
+            )
+            .expect("compile");
+            vm.run_module(ibc).expect("run");
+            let a = vm.roots.atoms.intern("__out");
+            let g = Value::from_object(vm.roots.intrinsics.global_obj);
+            assert_eq!(crate::object::get_prop_by_atom(&mut vm, g, a).as_f64(), Some(1.0));
+        }
+    }
+
+    #[test]
+    fn fast_date_and_get_time_respect_expired_deadline_and_template_reset() {
+        let mut tmpl_vm = new_unlocked_vm(false);
+        let date_ctor = Value::from_object(tmpl_vm.roots.intrinsics.date_obj);
+        let d0 = crate::es2024_wave2::construct_value(&mut tmpl_vm, date_ctor, &[Value::from_f64(500.0)])
+            .expect("pre-template date");
+        assert_eq!(read_own_date_ms(&tmpl_vm, d0), Some(500.0));
+
+        let tmpl = tmpl_vm.capture_realm_template().expect("capture template");
+        let mut vm = new_unlocked_vm(false);
+        vm.reset_from_template(&tmpl).expect("reset template");
+        assert_eq!(vm.date_obj_shape, 0);
+
+        let date_ctor = Value::from_object(vm.roots.intrinsics.date_obj);
+        let d1 = crate::es2024_wave2::construct_value(&mut vm, date_ctor, &[Value::from_f64(777.0)])
+            .expect("post-template date");
+        let r_d1 = vm.push_root(d1);
+        assert_eq!(read_own_date_ms(&vm, d1), Some(777.0));
+        assert_ne!(vm.date_obj_shape, 0);
+
+        // Expired deadline must stop both Date construction and Date.prototype.getTime.
+        vm.set_deadline(Some(std::time::Instant::now() - std::time::Duration::from_secs(1)));
+        let date_ctor = Value::from_object(vm.roots.intrinsics.date_obj);
+        assert!(crate::es2024_wave2::construct_value(&mut vm, date_ctor, &[Value::from_f64(1.0)]).is_err());
+        assert_eq!(vm.state.status, crate::abi::DISPATCH_BUDGET);
+
+        let dp = Value::from_object(vm.roots.intrinsics.date_proto);
+        let a_gt = vm.roots.atoms.intern("getTime");
+        let gt = crate::object::get_prop_by_atom(&mut vm, dp, a_gt);
+        let d1_live = vm.root_at(r_d1);
+        assert!(vm.call_value(gt, d1_live, &[]).is_err());
+        vm.pop_roots(r_d1);
+    }
+
+    #[test]
+    fn cached_es2024_instanceof_handles_async_proxy_and_mutations() {
+        let (mut vm, _) = run_unlocked(
+            r#"
+            globalThis.AF = async function() {};
+            globalThis.AsyncFunction = Object.getPrototypeOf(AF).constructor;
+            globalThis.GF = function*() {};
+            globalThis.GenFunction = Object.getPrototypeOf(GF).constructor;
+            globalThis.C = function() {};
+            globalThis.inst = new C();
+            globalThis.proxied = Object.create(new Proxy({}, {
+                getPrototypeOf() { return C.prototype; }
+            }));
+            "#,
+            false,
+        );
+        let get_g = |vm: &mut Vm, name: &str| {
+            let a = vm.roots.atoms.intern(name);
+            let g = Value::from_object(vm.roots.intrinsics.global_obj);
+            crate::object::get_prop_by_atom(vm, g, a)
+        };
+
+        // Call repeatedly so the second and third calls hit the instanceof cache.
+        for _ in 0..3 {
+            let af = get_g(&mut vm, "AF");
+            let async_fn_ctor = get_g(&mut vm, "AsyncFunction");
+            assert!(crate::object_es2024::es2024_instanceof(&mut vm, af, async_fn_ctor).unwrap());
+            let gf = get_g(&mut vm, "GF");
+            let gen_fn_ctor = get_g(&mut vm, "GenFunction");
+            assert!(crate::object_es2024::es2024_instanceof(&mut vm, gf, gen_fn_ctor).unwrap());
+            let inst = get_g(&mut vm, "inst");
+            let c = get_g(&mut vm, "C");
+            assert!(crate::object_es2024::es2024_instanceof(&mut vm, inst, c).unwrap());
+            let proxied = get_g(&mut vm, "proxied");
+            let c = get_g(&mut vm, "C");
+            assert!(crate::object_es2024::es2024_instanceof(&mut vm, proxied, c).unwrap());
+        }
+
+        // Mutating C.prototype and installing Symbol.hasInstance must invalidate the cache.
+        let ibc = compile_source(
+            "C.prototype = {};",
+            &CompileOptions::default(),
+        )
+        .expect("compile");
+        vm.run_module(ibc).expect("mutate C.prototype");
+        let c = get_g(&mut vm, "C");
+        let inst = get_g(&mut vm, "inst");
+        assert!(!crate::object_es2024::es2024_instanceof(&mut vm, inst, c).unwrap());
+
+        let ibc2 = compile_source(
+            "Object.defineProperty(C, Symbol.hasInstance, { value() { return true; } });",
+            &CompileOptions::default(),
+        )
+        .expect("compile");
+        vm.run_module(ibc2).expect("define hasInstance");
+        let c = get_g(&mut vm, "C");
+        let inst = get_g(&mut vm, "inst");
+        assert!(crate::object_es2024::es2024_instanceof(&mut vm, inst, c).unwrap());
     }
 }

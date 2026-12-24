@@ -59,6 +59,7 @@ pub struct WellKnownAtoms {
     pub next: u32,
     pub done: u32,
     pub return_: u32,
+    pub date_ms: u32,
 }
 
 impl WellKnownAtoms {
@@ -86,6 +87,7 @@ impl WellKnownAtoms {
             next: atoms.intern("next"),
             done: atoms.intern("done"),
             return_: atoms.intern("return"),
+            date_ms: atoms.intern_internal("\0@date_ms"),
         }
     }
 }
@@ -243,6 +245,7 @@ pub struct Vm {
     pub(crate) iter_obj_shape: u32,
     pub(crate) iter_result_shape: u32,
     pub(crate) match_props_shape: u32,
+    pub(crate) date_obj_shape: u32,
     pub(crate) fast_array_iter_epoch: u32,
     pub(crate) for_in_obj_proto_epoch: u32,
     pub(crate) for_in_obj_proto_clean: bool,
@@ -645,6 +648,7 @@ impl Vm {
             iter_obj_shape: 0,
             iter_result_shape: 0,
             match_props_shape: 0,
+            date_obj_shape: 0,
             fast_array_iter_epoch: 0,
             for_in_obj_proto_epoch: u32::MAX,
             for_in_obj_proto_clean: false,

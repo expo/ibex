@@ -255,6 +255,9 @@ pub fn es2024_instanceof(vm: &mut Vm, lhs: Value, rhs: Value) -> Result<bool, Va
     if !rhs.is_object() {
         return Err(vm.make_type_error("Right-hand side of 'instanceof' is not an object"));
     }
+    if let Some(hit) = crate::fast_paths_w18::try_cached_instanceof(vm, lhs, rhs) {
+        return Ok(hit);
+    }
     let mut scope = vm.root_scope();
     let h_lhs = scope.root(lhs);
     let h_rhs = scope.root(rhs);
