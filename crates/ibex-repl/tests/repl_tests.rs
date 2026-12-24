@@ -337,6 +337,8 @@ fn multiline_incompleteness_detection() {
     assert!(!is_incomplete("function foo(x: number) { return x; }", ts));
     assert!(!is_incomplete("const s = `hello ${1 + 2}`", ts));
     assert!(!is_incomplete("const a = [1, 2];", ts));
+    assert!(!is_incomplete("'a(b'.replace(/\\(/, '`')", ts));
+    assert!(!is_incomplete("text.split(/[`{]/)", ts));
     // Real mid-line syntax error should NOT hang waiting for more lines
     assert!(!is_incomplete("const = 1;", ts));
 }

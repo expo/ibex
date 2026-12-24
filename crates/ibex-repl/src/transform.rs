@@ -77,12 +77,6 @@ pub fn is_incomplete(source: &str, mode: SyntaxMode) -> bool {
         return false;
     }
 
-    // Quick lexical check for unclosed quotes, template literals, block comments, brackets, or
-    // explicit line-continuation backslash.
-    if has_unclosed_delimiters(source) {
-        return true;
-    }
-
     let source_type = mode.oxc_source_type();
     // If it parses cleanly as-is (or as a parenthesized object literal), it is complete!
     let alloc = Allocator::default();
@@ -100,6 +94,13 @@ pub fn is_incomplete(source: &str, mode: SyntaxMode) -> bool {
         {
             return false;
         }
+    }
+
+    // Quick lexical check for unclosed quotes, template literals, block comments, brackets, or
+    // explicit line-continuation backslash. It also counts the brackets in a regular expression,
+    // so it runs only for an input that does not parse.
+    if has_unclosed_delimiters(source) {
+        return true;
     }
 
     // Inspect Oxc parser diagnostics: if a diagnostic points at EOF or explicitly mentions
