@@ -13,6 +13,9 @@ pub(super) fn classify(f: &FuncExecMeta, code: &[u8]) -> Option<(u8, u32)> {
         || f.num_ics == 0
         || code.len() > u16::MAX as usize
         || !code.contains(&(Opcode::CallThis1 as u8))
+        || !code.contains(&(Opcode::LoadZero as u8))
+        || !code.contains(&(Opcode::GetByVal as u8))
+        || !code.contains(&(Opcode::AddI8N as u8))
         || !(code.contains(&(Opcode::JLeN8 as u8)) || code.contains(&(Opcode::JLeN as u8)))
     {
         return None;
