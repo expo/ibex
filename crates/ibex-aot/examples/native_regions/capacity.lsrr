@@ -1,0 +1,113 @@
+// @ref LLP 0037.000.001#5-recover-exactly-once — check room, debit only an executed prefix.
+// A forward region ends on an observer, miss, throw or taken backedge.
+// The child is the entry operation of a guarded, ordinary guest call.
+record Step:
+	kind, first, second, child, regs: u32
+
+record Room:
+	ticks, frames, slots, normal: u32
+
+// Saturation means reject the region, never grant that much credit.
+const LIMIT = 1073741824
+
+fn cap_add(a: u32, b: u32) -> u32:
+	if a >= LIMIT or b >= LIMIT: return LIMIT
+	if a >= LIMIT - b: return LIMIT
+	return a + b
+
+fn larger(a: u32, b: u32) -> u32:
+	return a if a > b else b
+
+fn stop_room() -> Room:
+	return Room(ticks: 0, frames: 0, slots: 0, normal: 0)
+
+fn join_room(a: Room, b: Room) -> Room:
+	return Room(ticks: larger(a.ticks, b.ticks), frames: larger(a.frames, b.frames), slots: larger(a.slots, b.slots), normal: larger(a.normal, b.normal))
+
+// normal is one plus the maximum cost of returning to the caller.
+// Zero means no successful return. Siblings reuse frames but add ticks.
+fn nest_room(child: Room, after: Room, regs: u32) -> Room:
+	var x = Room(ticks: cap_add(1, child.ticks), frames: cap_add(1, child.frames), slots: cap_add(regs, child.slots), normal: 0)
+	if child.normal != 0:
+		x.ticks = larger(x.ticks, cap_add(child.normal, after.ticks))
+		x.frames = larger(x.frames, after.frames)
+		x.slots = larger(x.slots, after.slots)
+		if after.normal != 0: x.normal = cap_add(child.normal, after.normal)
+	return x
+
+fn edge_room(i: u32, next: u32, row: u32, table: Room[]) -> Room:
+	if next == 0: return stop_room()
+	if next <= i: return Room(ticks: 1, frames: 0, slots: 0, normal: 0)
+	if row >= table.len or next >= table.len - row:
+		return Room(ticks: LIMIT, frames: LIMIT, slots: LIMIT, normal: 0)
+	return table[row + next]
+
+// Cutting the call depth makes recursive groups finite. At depth zero
+// the next call leaves before dispatch. A nonreturning child terminates
+// this region too. Never drop its cost or run its normal continuation.
+pub fn capacity(steps: Step[], levels: u32, edit table: Room[]) -> bool:
+	let n = steps.len
+	if n < 2 or n > 1048576 or levels == 0 or levels > 8: return false
+	if table.len != n * levels: return false
+	for level in 0..<levels:
+		let row = level * n
+		if row >= table.len: return false
+		table[row] = stop_room()
+		for offset in 1..<n:
+			let i = n - offset
+			if i >= n or i >= table.len - row: return false
+			let s = steps[i]
+			if s.first >= n or s.second >= n or s.child >= n or s.kind > 3: return false
+			var x = stop_room()
+			if s.kind == 1:
+				let a = edge_room(i, s.first, row, table)
+				let b = edge_room(i, s.second, row, table)
+				x = join_room(a, b)
+			if s.kind == 2:
+				x.normal = 1
+			if s.kind == 3:
+				if s.child == 0 or s.second != 0 or s.first <= i or s.regs > 256: return false
+				if level != 0:
+					if row < n or row - n + s.child >= table.len: return false
+					let child = table[row - n + s.child]
+					let after = edge_room(i, s.first, row, table)
+					x = nest_room(child, after, s.regs)
+			table[row + i] = x
+	return true
+
+law exact_prefix(grant: u32, before: u32, inside: u32, bound: u32):
+	if bound < LIMIT and grant > bound and cap_add(before, inside) <= bound:
+		assert grant > before
+		assert grant - before > inside
+		assert grant - before - inside == grant - (before + inside)
+
+law shared_capacity(a: u32, b: u32, room: u32):
+	if room >= larger(a, b):
+		assert room >= a
+		assert room >= b
+
+law normal_suffix(grant: u32, inside: u32, normal: u32, spent: u32, tail: u32):
+	var child: Room
+	child.ticks = inside
+	child.normal = normal
+	var after: Room
+	after.ticks = tail
+	let room = nest_room(child, after, 0)
+	if room.ticks < LIMIT and grant > room.ticks:
+		assert grant > 1 and grant - 1 > inside
+		if spent < normal:
+			assert grant - 1 > spent
+			assert grant - 1 - spent > tail
+
+law child_exit(ticks: u32, slots: u32, regs: u32, suffix: u32):
+	var child: Room
+	child.ticks = ticks
+	child.slots = slots
+	var after: Room
+	after.ticks = suffix
+	after.slots = suffix
+	after.normal = suffix
+	let room = nest_room(child, after, regs)
+	assert room.normal == 0
+	assert room.ticks == cap_add(1, ticks)
+	assert room.slots == cap_add(regs, slots)

@@ -32,10 +32,32 @@ static int price(const uint32_t header[17]) {
     return status;
 }
 
+// @ref LLP 0037.000.001#5-recover-exactly-once — bounded guest depth, including recursion.
+static int space(const uint32_t header[17]) {
+    static_assert(sizeof(Step) == 5*4 && sizeof(Room) == 4*4, "unexpected capacity layout");
+    size_t n = header[1], levels = header[2];
+    if (n < 2 || n > 1048576 || !levels || levels > 8) return 1;
+    for (size_t i = 3; i < 9; ++i) if (header[i]) return 1;
+    Step *steps = calloc(n, sizeof(*steps));
+    Room *table = calloc(n * levels, sizeof(*table));
+    int status = 1;
+    if (steps && table &&
+        fread(steps, sizeof(*steps), n, stdin) == n &&
+        fgetc(stdin) == EOF && !ferror(stdin) &&
+        capacity(steps, n, levels, table, n * levels) &&
+        fwrite(header, sizeof(*header), 17, stdout) == 17 &&
+        fwrite(table, sizeof(*table), n * levels, stdout) == n * levels &&
+        !fflush(stdout)) status = 0;
+    free(table);
+    free(steps);
+    return status;
+}
+
 int main(void) {
     // Little-endian version, counts, input digest.
     uint32_t header[17];
     if (fread(header, sizeof(header), 1, stdin) != 1) return 1;
+    if (header[0] == 0x01535849) return space(header);
     if (header[0] == 0x01465849) return price(header);
     int demand = header[0] == 0x08525849;
     if (!demand && header[0] != 0x07525849) return 1;
