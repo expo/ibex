@@ -1160,6 +1160,10 @@ Object.defineProperty(a,"key",{get(){console.log("called");throw 7}})
 for(let i=0;i<3;i++) try{read(h)}catch(err){console.log("threw",err)}
 Object.defineProperty(e,"key",{set(v){throw "write"}})
 console.log("empty",read(e),read(e))
+function fresh(o){return o.key}
+let deep={key:42}
+for(let i=0;i<70;i++) deep=Object.create(deep)
+console.log("deep",read(deep),fresh(deep))
 "#,
     )
     .unwrap();
@@ -1184,6 +1188,7 @@ console.log("empty",read(e),read(e))
             "changed 2 9",
             "called\nthrew 7\ncalled\nthrew 7\ncalled\nthrew 7",
             "empty undefined undefined",
+            "deep 42 42",
         ] {
             assert!(log.contains(line), "{log}");
         }

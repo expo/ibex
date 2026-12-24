@@ -590,3 +590,28 @@ fn deleted_entries_keep_the_first_live_key() {
     );
     assert_selected_fuel_parity(&ibc, &[b"first", b"read"], &[(&[], "128 129 true undefined")]);
 }
+
+// @ref LLP 0024#242-property-access — a cold method site must not reuse another site's paid walk.
+#[test]
+fn prototype_walk_keeps_the_first_lookup_at_each_site() {
+    let ibc = compile_js(
+        r#"
+        let hits = 0, calls = 0;
+        function each(o) { return o.f(3); }
+        function fresh(o) { return o.f(4); }
+        function visit() {
+            for (let i = 0; i < 6; i++) {
+                let p = { f(v) { return v; } };
+                p["key" + i] = i;
+                each(p);
+            }
+            let o = { f(v) { calls++; return v; }, get boom() { hits++; throw "seen"; } };
+            for (let i = 0; i < 135; i++) o = Object.create(o);
+            let sum = each(o) + fresh(o);
+            try { sum += o.boom; } catch (e) { print(e, sum, hits, calls); }
+        }
+        visit();
+        "#,
+    );
+    assert_selected_fuel_parity(&ibc, &[b"each", b"fresh", b"visit"], &[(&[], "seen 7 1 2")]);
+}

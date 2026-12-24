@@ -73,18 +73,26 @@ for (const inline of [true, false]) {
 /// @ref LLP 0024#242-property-access — a long prototype chain costs fuel at each site, and `x++` keeps -0.
 #[test]
 fn aot_compact_calls_charge_long_prototype_chains_ubsan() {
-    // One lookup here costs up to 192, and a smaller grant never gets past it.
     super::in_op::check_parity_stepped("compact_chains", &large(r#"
 function deep(o, n) { for (let i = 0; i < n; i++) o = Object.create(o); return o; }
 function a(o) { return o.x; } function b(o) { return o.x; }
 function c(o) { return o.m(); } function d(o) { return o.m(); }
 function e(o) { return o.none; } function f(o) { return o.none; }
 function inc(x) { return x++; }
+function fresh(o) { return o.x; }
+// Fill both sites on shallow shapes. Only the first and the cold third site
+// pay for the walk below, even when b has always seen a shared hit.
+for (let i = 0; i < 6; i++) {
+    let o = {x:i}; o["key" + i] = i;
+    a(o); b(o);
+}
+const long = deep({x:42}, 135);
+print(a(long), b(long), fresh(long));
 let sum = 0;
 const objects = [1, 3, 63, 64, 65, 66, 130, 200].map(n => deep({ x: n, m() { return 2; } }, n));
 for (let i = 0; i < 5; i++) for (const o of objects) sum += a(o) + b(o) + c(o) + d(o) + (e(o) === f(o) ? 1 : 0);
 print(sum, Object.is(inc(-0), -0), Object.is(inc("-0"), -0));
-"#), "200");
+"#), "1");
 }
 
 /// @ref LLP 0024#242-property-access — built-in iterators have one shape and different prototypes.
