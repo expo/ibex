@@ -1309,3 +1309,187 @@ pub fn array_last_index_of(vm: &mut Vm, this_val: Value, args: &[Value]) -> Resu
     }
     Ok(Value::from_f64(-1.0))
 }
+
+/// Bulk-append `vals` onto a mutable `ArrayCell`, preserving `PackedDouble` when pushing all
+/// numbers and growing storage at most once for the whole batch.
+///
+/// Caller must pass a mutable `CellKind::Array` pointer.
+pub fn array_push_slice(vm: &mut Vm, mut arr_ptr: HeapPtr32, vals: &[Value]) -> Result<usize, ibex_heap::OutOfMemory> {
+    use ibex_heap::{ArrayCell, CellHeader, CellKind, DoubleArrayCell, ElementsKind, SmallValueArrayCell, double_array_size, sv_array_size};
+    use ibex_value::SmallValue;
+
+    let (kind, cur_len, st_ptr, props_null) = unsafe {
+        let arr = &*(vm.heap.ptr_to_raw(arr_ptr) as *const ArrayCell);
+        let valid = arr.header.kind() == Some(CellKind::Array) && !arr.header.is_frozen_cell();
+        debug_assert!(valid, "array_push_slice requires a mutable ArrayCell");
+        if !valid {
+            return Ok(crate::array::array_len(vm, arr_ptr));
+        }
+        (arr.header.aux(), arr.header.extra as usize, arr.storage, arr.props.is_null())
+    };
+    if vals.is_empty() {
+        return Ok(cur_len);
+    }
+    let Some(new_len) = cur_len.checked_add(vals.len()) else {
+        return Err(ibex_heap::OutOfMemory);
+    };
+    if props_null && new_len <= crate::array::MAX_DENSE_ARRAY_CAP {
+        if kind == (ElementsKind::PackedDouble as u16) {
+            let (da_len, cap_now) = if st_ptr.is_null() {
+                (0, 0)
+            } else {
+                unsafe {
+                    let da = &*(vm.heap.ptr_to_raw(st_ptr) as *const DoubleArrayCell);
+                    (da.len as usize, da.header.extra as usize)
+                }
+            };
+            if da_len == cur_len && vals.iter().all(|v| v.is_number()) {
+                if st_ptr.is_null() || new_len > cap_now {
+                    let saved = vm.push_root(Value::from_object(arr_ptr));
+                    let new_cap = new_len.next_power_of_two().max(4) as u32;
+                    let new_st = vm.alloc_gc(double_array_size(new_cap)).inspect_err(|_| vm.pop_roots(saved))?;
+                    arr_ptr = vm.root_at(saved).as_ptr().unwrap();
+                    vm.pop_roots(saved);
+                    unsafe {
+                        let old_st = (*(vm.heap.ptr_to_raw(arr_ptr) as *const ArrayCell)).storage;
+                        let dst_raw = vm.heap.ptr_to_raw(new_st);
+                        let dst = dst_raw as *mut DoubleArrayCell;
+                        (*dst).header = CellHeader::new(CellKind::DoubleArray, 0, 0, new_cap);
+                        (*dst).pad = 0;
+                        (*dst).len = cur_len as u32;
+                        if !old_st.is_null() && cur_len > 0 {
+                            let src_raw = vm.heap.ptr_to_raw(old_st);
+                            core::ptr::copy_nonoverlapping(
+                                src_raw.add(core::mem::size_of::<DoubleArrayCell>()) as *const f64,
+                                dst_raw.add(core::mem::size_of::<DoubleArrayCell>()) as *mut f64,
+                                cur_len,
+                            );
+                        }
+                        (*(vm.heap.ptr_to_raw(arr_ptr) as *mut ArrayCell)).storage = new_st;
+                    }
+                    vm.heap.write_barrier_ptr(arr_ptr, new_st);
+                }
+                unsafe {
+                    let arr = &mut *(vm.heap.ptr_to_raw(arr_ptr) as *mut ArrayCell);
+                    let st_raw = vm.heap.ptr_to_raw(arr.storage);
+                    let da = &mut *(st_raw as *mut DoubleArrayCell);
+                    let dst = st_raw.add(core::mem::size_of::<DoubleArrayCell>()) as *mut f64;
+                    for (i, &v) in vals.iter().enumerate() {
+                        *dst.add(cur_len + i) = v.as_f64_unchecked();
+                    }
+                    da.len = new_len as u32;
+                    arr.header.extra = new_len as u32;
+                }
+                return Ok(new_len);
+            }
+        }
+        let is_sv_kind = kind == (ElementsKind::PackedValues as u16)
+            || kind == (ElementsKind::HoleyValues as u16);
+        let empty_double = kind == (ElementsKind::PackedDouble as u16) && cur_len == 0;
+        if is_sv_kind || empty_double {
+            let all_inline = vals.iter().all(|v| SmallValue::try_pack_inline(*v).is_ok());
+            let (sva_len, cap_now) = if !is_sv_kind || st_ptr.is_null() {
+                (0, 0)
+            } else {
+                unsafe {
+                    let sva = &*(vm.heap.ptr_to_raw(st_ptr) as *const SmallValueArrayCell);
+                    (sva.len as usize, sva.header.extra as usize)
+                }
+            };
+            if sva_len == cur_len {
+                if all_inline && is_sv_kind && !st_ptr.is_null() && new_len <= cap_now {
+                    let old_storage = !vm.heap.is_nursery(st_ptr);
+                    let mut needs_remember = false;
+                    unsafe {
+                        let arr = &mut *(vm.heap.ptr_to_raw(arr_ptr) as *mut ArrayCell);
+                        let st_raw = vm.heap.ptr_to_raw(st_ptr);
+                        let sva = &mut *(st_raw as *mut SmallValueArrayCell);
+                        let elems = st_raw.add(core::mem::size_of::<SmallValueArrayCell>()) as *mut SmallValue;
+                        for (i, &v) in vals.iter().enumerate() {
+                            let sv = SmallValue::try_pack_inline(v).unwrap_unchecked();
+                            *elems.add(cur_len + i) = sv;
+                            if old_storage && sv.is_pointer() && sv.as_ptr().is_some_and(|p| vm.heap.is_nursery(p)) {
+                                needs_remember = true;
+                            }
+                        }
+                        sva.len = new_len as u32;
+                        arr.header.extra = new_len as u32;
+                    }
+                    if needs_remember {
+                        vm.heap.remember_container(st_ptr);
+                    }
+                    return Ok(new_len);
+                }
+                if all_inline || empty_double || st_ptr.is_null() || new_len > cap_now {
+                    let mut scope = vm.root_scope();
+                    let (h_arr, h_vals) = (scope.root(Value::from_object(arr_ptr)), scope.root_slice(vals));
+                    let new_cap = new_len.next_power_of_two().max(4) as u32;
+                    let new_st = scope.vm().alloc_gc(sv_array_size(new_cap))?;
+                    let arr_live = scope.get_ptr(h_arr);
+                    unsafe {
+                        let old_st = (*(scope.vm_ref().heap.ptr_to_raw(arr_live) as *const ArrayCell)).storage;
+                        let dst_raw = scope.vm_ref().heap.ptr_to_raw(new_st);
+                        let dst = dst_raw as *mut SmallValueArrayCell;
+                        (*dst).header = CellHeader::new(CellKind::SmallValueArray, 0, 0, new_cap);
+                        (*dst).len = if all_inline { new_len as u32 } else { cur_len as u32 };
+                        (*dst).pad = 0;
+                        let elems = dst_raw.add(core::mem::size_of::<SmallValueArrayCell>()) as *mut SmallValue;
+                        if is_sv_kind && !old_st.is_null() && cur_len > 0 {
+                            let src = scope.vm_ref().heap.ptr_to_raw(old_st).add(core::mem::size_of::<SmallValueArrayCell>()) as *const SmallValue;
+                            core::ptr::copy_nonoverlapping(src, elems, cur_len);
+                        }
+                        let fill_from = if all_inline {
+                            for i in 0..vals.len() {
+                                *elems.add(cur_len + i) = SmallValue::try_pack_inline(scope.slice_get(h_vals, i)).unwrap_unchecked();
+                            }
+                            new_len
+                        } else {
+                            cur_len
+                        };
+                        core::slice::from_raw_parts_mut(elems.add(fill_from), new_cap as usize - fill_from).fill(SmallValue::EMPTY);
+                    }
+                    let st_live = if all_inline {
+                        new_st
+                    } else {
+                        let h_st = scope.root(Value::from_cell(new_st));
+                        if !scope.vm_ref().heap.is_nursery(new_st) { scope.vm().heap.remember_container(new_st); }
+                        for i in 0..vals.len() {
+                            let val = scope.slice_get(h_vals, i);
+                            let sv = scope.vm().pack_small_value(val)?;
+                            let st_now = scope.get_ptr(h_st);
+                            unsafe {
+                                let dst_raw = scope.vm_ref().heap.ptr_to_raw(st_now);
+                                *(dst_raw.add(core::mem::size_of::<SmallValueArrayCell>()) as *mut SmallValue).add(cur_len + i) = sv;
+                                (*(dst_raw as *mut SmallValueArrayCell)).len = (cur_len + i + 1) as u32;
+                            }
+                            scope.vm().heap.write_barrier_sv(st_now, sv);
+                        }
+                        scope.get_ptr(h_st)
+                    };
+                    let arr_live = scope.get_ptr(h_arr);
+                    unsafe {
+                        let arr = &mut *(scope.vm_ref().heap.ptr_to_raw(arr_live) as *mut ArrayCell);
+                        if empty_double {
+                            arr.header = CellHeader::new(CellKind::Array, arr.header.flags(), ElementsKind::PackedValues as u16, new_len as u32);
+                        } else {
+                            arr.header.extra = new_len as u32;
+                        }
+                        arr.storage = st_live;
+                    }
+                    scope.vm().heap.write_barrier_ptr(arr_live, st_live);
+                    if !scope.vm_ref().heap.is_nursery(st_live) { scope.vm().heap.remember_container(st_live); }
+                    return Ok(new_len);
+                }
+            }
+        }
+    }
+    let mut scope = vm.root_scope();
+    let h_arr = scope.root(Value::from_object(arr_ptr));
+    let h_vals = scope.root_slice(vals);
+    for i in 0..scope.slice_len(h_vals) {
+        let p = scope.get_ptr(h_arr);
+        let v = scope.slice_get(h_vals, i);
+        crate::array::array_push(scope.vm(), p, v)?;
+    }
+    Ok(crate::array::array_len(scope.vm_ref(), scope.get_ptr(h_arr)))
+}

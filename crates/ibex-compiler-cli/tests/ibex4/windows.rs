@@ -477,3 +477,59 @@ console.log("changed",box.walk(3,two))
     });
     fs::remove_dir_all(dir).unwrap();
 }
+
+// @ref LLP 0037.000#96 — check that the cursor advances only over runs
+// whose last row overwrites the preceding writes. Keep the real iterator.
+#[test]
+#[ignore = "links a diagnostic runtime and compares every budget"]
+fn linked_rejections() {
+    let scan = include_str!("../../../ibex-vm/src/modules_rt/edit_rows/band/scan.js")
+        .split_once("const seen")
+        .unwrap()
+        .0;
+    let source = [
+        scan,
+        r#"
+const keys = new Map(), rows = new Uint8Array(16), log = []
+for (const key of ['x','y','z','gone','q','r','s','a','ab','']) keys.set(key,1)
+keys.delete('gone')
+for (let i=0; i<4; ++i) rows[i]=rows[i*4]=i
+let mutate=false
+function visit(key, row) {
+    log.push(key+row)
+    if (mutate && key==='a') { keys.delete('ab'); keys.set('t',1) }
+}
+for (let pass=0; pass<3; ++pass) {
+    mutate=pass===2
+    const it=keys.keys()
+    scan('abc',rows,0,it,1,4,'',visit)
+    console.log(rows.join(''),it.next().done)
+}
+keys.set({length:1, get 0(){throw 57}},1)
+try { scan('abc',rows,0,keys.keys(),1,4,'',visit) }
+catch(e) { console.log(e,log.join(','),rows.join('')) }
+const wrap = new Uint8Array(8)
+wrap.fill(255)
+const other = new Map()
+other.set('x',1); other.set('y',1)
+scan('abc',wrap,3,other.keys(),1,4,'',function(k){console.log(k,wrap.join(','))})
+"#,
+    ]
+    .concat();
+    link_and_compare(
+        &workspace("linked-rejections"),
+        "check-rejections",
+        &source,
+        |log| {
+            assert_eq!(
+                log.trim(),
+                "0123100020003000 true\n\
+                 0123100020003000 true\n\
+                 0123110020003000 true\n\
+                 57 a2,ab3,empty1,a2,ab3,empty1,a2,empty1,a2,empty1 0123110020003000\n\
+                 x 255,255,255,255,255,0,1,2\n\
+                 y 255,255,255,255,255,0,1,2"
+            );
+        },
+    );
+}

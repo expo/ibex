@@ -375,8 +375,14 @@ fn scan_live_cells_for_snapshot(
             | CellKind::TypedArray
             | CellKind::BigInt
             | CellKind::Map
-            | CellKind::Set
-            | CellKind::Proxy => {}
+            | CellKind::Set => {}
+            CellKind::Proxy => {
+                if (hdr.flags() & ibex_heap::FLAG_PROXY_HOST) != 0 {
+                    err = Some(VmError::Verify(
+                        "cannot save IBS0 snapshot containing live host-hooked Proxy".into(),
+                    ));
+                }
+            }
             CellKind::WeakMap | CellKind::WeakSet => weak_collections.push(ptr),
             CellKind::WeakRef => {
                 let wr = unsafe { &*(p as *const WeakRefCell) };

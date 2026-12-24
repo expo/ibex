@@ -99,4 +99,15 @@ impl Vm {
     pub fn run_verified_module(&mut self, module: &crate::VerifiedModule) -> Result<Value, VmError> {
         self.run_module_once(|vm| vm.run_verified_module_stepped(module))
     }
+
+    /// Load and execute a pre-verified [`crate::VerifiedModule`] with caller-controlled
+    /// microtask checkpointing (pass `checkpoint = false` for JSI hosts that drain microtasks
+    /// explicitly via `drainMicrotasks`).
+    pub fn run_verified_script(
+        &mut self,
+        module: &crate::VerifiedModule,
+        checkpoint: bool,
+    ) -> Result<Value, VmError> {
+        self.run_module_once(|vm| vm.run_verified_module_stepped_with(module, checkpoint))
+    }
 }

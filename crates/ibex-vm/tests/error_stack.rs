@@ -741,3 +741,25 @@ console.log('Base.protoLeak=' + protoKeys.length);
     .join("\n");
     assert_eq!(out, expected);
 }
+
+/// `for...in`, `Object.keys`, spread and `JSON.stringify` do not see what the engine puts on an error.
+#[test]
+fn engine_errors_have_no_enumerable_properties() {
+    let ibc = compile_named("keys.js", r#"
+const caught = f => { try { f(); } catch (e) { return e; } };
+const seen = [() => null.x, () => missing, () => [].reduce(() => 1), () => { throw new Error("made"); }].map(caught).map(e => {
+  let names = Object.keys(e).length;
+  for (const name in e) names++;
+  const own = Object.getOwnPropertyDescriptor(e, "message");
+  const kept = [own.enumerable, own.writable, own.configurable, "stack" in e, e.message !== ""];
+  e.code = 1;
+  return [names, JSON.stringify(e), Object.keys({ ...e }), ...kept].join();
+});
+const target = {};
+Error.captureStackTrace(target);
+seen.push(Object.keys(target).length + typeof target.stack);
+console.log(seen.join("\n"));
+"#);
+    let line = "0,{\"code\":1},code,false,true,true,true,true\n";
+    assert_eq!(run_capture(&ibc), line.repeat(4) + "0string");
+}

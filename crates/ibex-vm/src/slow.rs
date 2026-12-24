@@ -1039,6 +1039,37 @@ pub unsafe extern "C" fn ibex_slow_put_by_id_dispatch(
         vm.state.status = DISPATCH_OOM;
         return 1;
     };
+    if let Some(proxy_ptr) = Value(obj_raw).as_ptr().filter(|_| Value(obj_raw).is_object())
+        && let Some(hooks) = crate::proxy::host_proxy_hooks(vm, proxy_ptr)
+    {
+        let res = crate::proxy::call_host_set(vm, hooks, proxy_ptr, atom, Value(val_raw), Value(obj_raw));
+        if vm.heap.remembered_overflow {
+            vm.state.nursery_end = vm.state.nursery_ptr;
+        }
+        return match res {
+            Ok(true) => i32::from(vm.end_turn_if_spent()),
+            Ok(false) => {
+                if vm.end_turn_if_spent() {
+                    return 1;
+                }
+                #[cfg(feature = "host-source-text")]
+                let strict = !source_put::sloppy(vm);
+                #[cfg(not(feature = "host-source-text"))]
+                let strict = true;
+                if strict {
+                    let exc = vm.make_type_error("'set' on proxy: trap returned falsish");
+                    vm.record_throw(exc);
+                    1
+                } else {
+                    0
+                }
+            }
+            Err(exc) => {
+                vm.record_throw(exc);
+                1
+            }
+        };
+    }
     vm.slow_stats.record_put_by_id(atom);
     #[cfg(feature = "host-source-text")]
     let strict = match source_put::by_id(vm, Value(obj_raw), atom, Value(val_raw)) {

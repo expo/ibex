@@ -289,6 +289,7 @@ pub struct Vm {
     /// Per-VM opaque storage for descriptor-driven native SEAM C leaves (`LLP 0020.027 §3.2`).
     /// @ref LLP 0020.027#32-single-audited-dispatcher-cratesibex-seamsrcc_leafrs — per-VM leaf registry
     pub host_seam_registry: Option<Box<dyn core::any::Any>>,
+    pub host_ext: crate::host::VmHostExt,
     /// Opt-in runtime JIT compile callback (`0 B` when `jit` feature is disabled, `LLP 0029` §3.5).
     #[cfg(feature = "jit")]
     pub jit_compile_hook: Option<crate::jit_rt::JitCompileHook>,
@@ -681,6 +682,7 @@ impl Vm {
             ephemeral_pic_dirty: false,
             subsystems,
             host_seam_registry: None,
+            host_ext: crate::host::VmHostExt::default(),
             #[cfg(feature = "jit")]
             jit_compile_hook: None,
             #[cfg(feature = "jit")]

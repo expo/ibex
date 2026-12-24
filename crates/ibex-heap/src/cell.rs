@@ -96,6 +96,9 @@ pub const FLAG_DATAVIEW: u32 = 1 << 12;
 /// `HeapPtr32` (currently used by direct Promise resolve/reject functions pointing at their
 /// `PromiseCell`, avoiding `BoundCallback` side-table growth and major GC churn).
 pub const FLAG_NF_BOUND_PTR: u32 = 1 << 12;
+/// On `CellKind::Proxy`, bit 12 marks a host-owned proxy whose `[[Get]]` and `[[Set]]`
+/// dispatch directly to `Vm::host_ext.native_proxy_hooks`.
+pub const FLAG_PROXY_HOST: u32 = 1 << 12;
 
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
