@@ -837,15 +837,20 @@ fn cap_table_revocation_frozen_cell_gc_reclamation_and_snapshot_refusal() {
     let (c1, h1) = vm
         .mint_host_cap("c1", Box::new(|_, _, _| Ok(Value::from_f64(1.0))))
         .unwrap();
+    let r1 = vm.push_root(c1); // A minor GC can sweep a cap that nothing holds.
     let (c2, h2) = vm
         .mint_host_cap("c2", Box::new(|_, _, _| Ok(Value::from_f64(2.0))))
         .unwrap();
+    let r2 = vm.push_root(c2);
     assert!(vm.is_cap_valid(h1) && vm.is_cap_valid(h2));
     let ep1 = vm.revoke_all_caps();
     assert!(ep1 > ep0);
     assert!(!vm.is_cap_valid(h1) && !vm.is_cap_valid(h2));
-    assert!(vm.call_value(c1, Value::UNDEFINED, &[]).is_err());
-    assert!(vm.call_value(c2, Value::UNDEFINED, &[]).is_err());
+    for root in [r1, r2] {
+        let cap = vm.root_at(root);
+        assert!(vm.call_value(cap, Value::UNDEFINED, &[]).is_err());
+    }
+    vm.pop_roots(r1);
 
     // GC sweep reclamation: create & drop 1,000 HostCaps, run major GC -> live_count() == 0!
     let mut gc_vm = Vm::new(VmConfig::default()).unwrap();
