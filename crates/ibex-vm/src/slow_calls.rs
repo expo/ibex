@@ -349,7 +349,6 @@ unsafe fn call_native(
     }
     // @ref LLP 0003#7 — project only an unbound intrinsic with a primitive
     // subject. On any miss keep the original call, arguments and cursor.
-    #[cfg(not(feature = "jit"))]
     if argc == 2
         && !args_ptr.is_null()
         && Value(this_raw).is_string()

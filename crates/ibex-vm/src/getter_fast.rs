@@ -61,7 +61,6 @@ fn read_closure_upval(vm: &Vm, cl_ptr: HeapPtr32, cl_hdr: CellHeader, uv_idx: u8
 
 // @ref LLP 0001#8 — preserve the native reentry limit and register bounds
 // of enter_closure_inner before substituting a non-observable read.
-#[cfg(not(feature = "jit"))]
 pub(crate) struct Projection<'a> {
     ptr: HeapPtr32,
     header: CellHeader,
@@ -70,7 +69,6 @@ pub(crate) struct Projection<'a> {
     // Valid only within this read-only replacement, before any allocation.
     receiver: Option<(HeapPtr32, u32, usize)>,
 }
-#[cfg(not(feature = "jit"))]
 pub(crate) fn projectable(vm: &Vm, closure: Value, argc: usize) -> Option<Projection<'_>> {
     if !closure.is_object() {
         return None;
@@ -109,6 +107,9 @@ pub(crate) fn projectable(vm: &Vm, closure: Value, argc: usize) -> Option<Projec
     }
     // SAFETY: verified closure code is valid for the lifetime of the module.
     let code = unsafe { core::slice::from_raw_parts(func.code, meta.code_len as usize) };
+    if !only_reads(code) {
+        return None;
+    }
     Some(Projection {
         ptr,
         header: hdr,
@@ -117,7 +118,21 @@ pub(crate) fn projectable(vm: &Vm, closure: Value, argc: usize) -> Option<Projec
     })
 }
 
-#[cfg(not(feature = "jit"))]
+/// Decline other callback bodies before the matcher runs. `Projection::read` accepts the same operations.
+fn only_reads(mut ops: &[u8]) -> bool {
+    loop {
+        let size = match ops.first().and_then(|op| Opcode::from_u8(*op)) {
+            Some(Opcode::Ret) => return ops.len() == 2,
+            Some(Opcode::Mov | Opcode::GetUpval | Opcode::LoadCell) => 3,
+            Some(Opcode::GetByVal) => 4,
+            Some(Opcode::GetById8) => 5,
+            _ => return false,
+        };
+        let Some(rest) = ops.get(size..) else { return false };
+        ops = rest;
+    }
+}
+
 fn data_slot(vm: &Vm, shape: u32, atom: u32) -> Option<u32> {
     if atom == u32::MAX || vm.roots.atoms.is_hidden_atom(atom) {
         return None;
@@ -128,7 +143,6 @@ fn data_slot(vm: &Vm, shape: u32, atom: u32) -> Option<u32> {
 
 // @ref LLP 0003#2 — cache a stable own data slot for a public, non-index
 // key. Check the shape and epoch on every hit. Always reload the value.
-#[cfg(not(feature = "jit"))]
 fn own_bytes(vm: &Vm, obj: HeapPtr32, shape: u32, key: &[u8]) -> Option<Value> {
     use crate::abi::ByteSlot;
     let use_slot = if let [c] = key
@@ -168,7 +182,6 @@ fn own_bytes(vm: &Vm, obj: HeapPtr32, shape: u32, key: &[u8]) -> Option<Value> {
 
 // @ref LLP 0003#7 — use the same verified bytecode and current captures.
 // Argument spans are valid as property keys only, never as fabricated Values.
-#[cfg(not(feature = "jit"))]
 impl Projection<'_> {
     pub(crate) fn read(
         &mut self,
@@ -864,7 +877,6 @@ mod tests {
         assert!(try_invoke_getter_fast(&mut vm, getter).is_none());
     }
 
-    #[cfg(not(feature = "jit"))]
     #[test]
     fn projected_replacement_rechecks_captures_and_falls_back_before_effects() {
         let source = r#"
