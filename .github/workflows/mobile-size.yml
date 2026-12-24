@@ -1,10 +1,12 @@
 name: Mobile Size
 
 # Reports Ibex's size on phones. It does not block: rules/RULES.md allows five blocking checks.
+# Pull requests report Android. Pushes to main report iOS, so that pull requests do not wait for
+# the few macOS runners.
 on:
   pull_request:
     branches: [main]
-    paths:
+    paths: &paths
       - "crates/**"
       - "Cargo.toml"
       - "Cargo.lock"
@@ -12,40 +14,35 @@ on:
       - "bench/mobile-size/**"
       - "scripts/mobile-size.sh"
       - ".github/workflows/mobile-size.yml"
+  push:
+    branches: [main]
+    paths: *paths
 
 permissions:
   contents: read
 
 concurrency:
-  group: mobile-size-${{ github.ref }}
+  group: mobile-size-${{ github.event_name == 'push' && github.sha || github.ref }}
   cancel-in-progress: true
 
 jobs:
   size:
-    name: Size (${{ matrix.platform }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - platform: android
-            os: ubuntu-latest
-            target: aarch64-linux-android
-          - platform: ios
-            os: macos-latest
-            target: aarch64-apple-ios
+    name: Size (${{ github.event_name == 'push' && 'ios' || 'android' }})
+    runs-on: ${{ github.event_name == 'push' && 'macos-latest' || 'ubuntu-latest' }}
+    env:
+      PLATFORM: ${{ github.event_name == 'push' && 'ios' || 'android' }}
     steps:
-      # The checkout is the PR merged into its base, so its first parent is the base.
+      # The first parent is the base of a pull request's merge, or main before the push.
       - uses: actions/checkout@v4
         with:
           fetch-depth: 2
       - uses: dtolnay/rust-toolchain@1.99.1
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ github.event_name == 'push' && 'aarch64-apple-ios' || 'aarch64-linux-android' }}
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: ". -> target/mobile-size/${{ matrix.platform }}"
+          workspaces: ". -> target/mobile-size/${{ env.PLATFORM }}"
       - name: Measure this change and its base
         run: |
           set -o pipefail
-          scripts/mobile-size.sh ${{ matrix.platform }} HEAD^1 | tee -a "$GITHUB_STEP_SUMMARY"
+          scripts/mobile-size.sh "$PLATFORM" HEAD^1 | tee -a "$GITHUB_STEP_SUMMARY"
