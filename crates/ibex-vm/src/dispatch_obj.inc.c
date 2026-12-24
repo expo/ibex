@@ -68,10 +68,12 @@
         else words[2] += UINT64_C(1) << 32;
         goto L_general_wide;
     }
-    /* @ref LLP 0001#8 — charge the getter's entry tick. */
+    /* @ref LLP 0001#8 — charge the getter's entry tick. A spent budget says nothing
+     * about the site, so take the general path once without giving this one up. */
     L_wide_export: {
         uintptr_t *words = dispatch_words(jt, ip);
-        if (budget > 1u && known_export_read(vm, cage, fp, regs, ip, ics[ip[5]].entries, words)) {
+        if (__builtin_expect(budget <= 1u, 0)) goto L_general_wide;
+        if (known_export_read(vm, cage, fp, regs, ip, ics[ip[5]].entries, words)) {
             --budget;
             NEXT_AT(ip + OP_LEN_GET_BY_ID);
         }
@@ -154,7 +156,8 @@
     READ_WAY(PIC_PROTO_OVERFLOW)
 #undef READ_WAY
     L_read_export: {
-        if (budget <= 1u || !known_export_read(vm, cage, fp, regs, ip, ics[ip[4]].entries, dispatch_words(jt, ip)))
+        if (__builtin_expect(budget <= 1u, 0)) goto L_canonical_read;
+        if (!known_export_read(vm, cage, fp, regs, ip, ics[ip[4]].entries, dispatch_words(jt, ip)))
             goto L_training_read;
         --budget;
         NEXT_AT(ip + OP_LEN_GET_BY_ID8);
