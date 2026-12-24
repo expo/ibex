@@ -9,7 +9,7 @@ use crate::object;
 use crate::shape::PROP_NON_ENUM;
 use crate::vm::Vm;
 use ibex_bc::ModuleView;
-use ibex_value::{HeapPtr32, Value};
+use ibex_value::{HeapPtr32, SmallValue, Value};
 use std::fmt::Write;
 
 const MAX_STACK_FRAMES: usize = 64;
@@ -59,17 +59,25 @@ pub(crate) fn capture_error(vm: &mut Vm, target: Value) -> Result<bool, Value> {
     Ok(true)
 }
 
-/// Where compact AOT code is, innermost first: the frame that entered it and the position of each
-/// function, counted in bytes of code from the first function of the module.
-/// @ref LLP 0024#245-stack-traces — `LN_MARK` in `lean.h` writes these between the root slots
-fn compact_frames(vm: &Vm) -> Vec<(usize, Vec<u32>)> {
-    let used = (vm.state.lean_sp as usize - vm.state.lean_base as usize) / size_of::<u32>();
+struct CompactSite {
+    position: u32,
+    closure: Value,
+}
+
+/// Compact calls, innermost first, grouped by the physical frame that entered the unit.
+/// @ref LLP 0024#245-stack-traces — `LN_MARK` records a position just after its closure root.
+fn compact_frames(vm: &Vm) -> Vec<(usize, Vec<CompactSite>)> {
+    let roots = vm.roots.compact_roots(&vm.state);
     let mut found = Vec::new();
     let mut positions = Vec::new();
-    for slot in vm.roots.lean_roots[..used].iter().rev().filter(|&&slot| slot & 7 == 7 && slot >> 3 >= 32) {
+    for (i, &slot) in roots.iter().enumerate().rev() {
+        if slot & 7 != ibex_value::STAG_IMMEDIATE || slot >> 3 < 32 {
+            continue;
+        }
         let mark = (slot >> 3) - 32;
         if mark & 1 == 0 {
-            positions.push(mark >> 1);
+            let closure = SmallValue(roots[i - 1]).unpack_inline().unwrap_or(Value::UNDEFINED);
+            positions.push(CompactSite { position: mark >> 1, closure });
         } else {
             found.push(((mark >> 1) as usize, std::mem::take(&mut positions)));
         }
@@ -77,10 +85,11 @@ fn compact_frames(vm: &Vm) -> Vec<(usize, Vec<u32>)> {
     found
 }
 
-/// The function and the offset in its code at a position of [`compact_frames`].
-fn compact_position(module: &crate::vm::LoadedModule, mut at: u32) -> Option<(u32, Option<u32>)> {
+/// Each position is a byte offset from the start of the module's function bodies.
+fn compact_position(module: &crate::vm::LoadedModule, site: &CompactSite) -> Option<(u32, Option<u32>, Value)> {
+    let mut at = site.position;
     for (id, meta) in module.func_metas.iter().enumerate() {
-        if at < meta.code_len { return Some((id as u32, Some(at))); }
+        if at < meta.code_len { return Some((id as u32, Some(at), site.closure)); }
         at -= meta.code_len;
     }
     None
@@ -120,11 +129,6 @@ pub fn format_stack_trace(
     let mut emitted = 0usize;
     let mut cached_views: Vec<(usize, ModuleView<'_>)> = Vec::new();
     let mut compact = compact_frames(vm).into_iter().peekable();
-    // Compact code does not keep the closure of a frame, so any closure of the function ends the skipping.
-    let skipped_fn = skip_until_closure.and_then(|v| v.as_ptr()).and_then(|p| {
-        let hdr = unsafe { *vm.heap.ptr_to_raw(p).cast::<ibex_heap::CellHeader>() };
-        (hdr.kind() == Some(ibex_heap::CellKind::Closure)).then_some(hdr.extra)
-    });
 
     'frames: loop {
         let frame = unsafe { &*cur_fp };
@@ -143,11 +147,11 @@ pub fn format_stack_trace(
         let is_compact = !positions.is_empty();
         // An array builtin roots its values in a copy of the frame that entered compact code.
         let holder = compact.peek().is_some_and(|&(entry, _)| entry + 1 == depth) && unsafe { &*cur_fp.sub(1) }.closure == frame.closure;
-        let framed = (!is_compact && !holder).then(|| (frame.fn_id, resolve_frame_pc(module, frame.fn_id, frame_ip, is_innermost)));
+        let framed = (!is_compact && !holder).then(|| (frame.fn_id, resolve_frame_pc(module, frame.fn_id, frame_ip, is_innermost), frame.closure));
 
-        for (fn_id, pc) in positions.iter().filter_map(|&at| compact_position(module, at)).chain(framed) {
+        for (fn_id, pc, closure) in positions.iter().filter_map(|site| compact_position(module, site)).chain(framed) {
             if skipping {
-                skipping = if is_compact { Some(fn_id) != skipped_fn } else { Some(frame.closure) != skip_until_closure };
+                skipping = Some(closure) != skip_until_closure;
                 is_innermost = false;
                 continue;
             }
