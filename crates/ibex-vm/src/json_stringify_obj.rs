@@ -837,7 +837,7 @@ pub(super) fn stringify_object_fast(
             res
         }
         Some(CellKind::Closure | CellKind::NativeFn) => Ok(false),
-        Some(CellKind::Proxy) => {
+        _ => {
             if crate::proxy::is_callable(vm, val) {
                 return Ok(false);
             }
@@ -877,30 +877,44 @@ pub(super) fn stringify_object_fast(
                     Ok(true)
                 } else {
                     let p_v = scope.get_local(h_p).value();
-                    let ka = crate::es2024_ops::builtin_object_keys_proxy(scope.vm(), p_v, 0)?;
+                    let ka = crate::descriptor::builtin_object_keys_values_entries(scope.vm(), p_v, 0)?;
                     let h_keys = scope.root(ka);
+                    // A typed array lists its elements first. Do not intern their indices.
+                    let elements = if hdr.kind() == Some(CellKind::TypedArray) {
+                        let ta = unsafe {
+                            &*(scope.vm_ref().heap.ptr_to_raw(scope.get_ptr(h_p)) as *const ibex_heap::TypedArrayCell)
+                        };
+                        crate::typed_array::typed_array_effective_len(scope.vm_ref(), ta)
+                    } else {
+                        0
+                    };
                     let klen = crate::array::array_len(scope.vm_ref(), scope.get_ptr(h_keys));
                     out.push(b'{');
                     let mut first = true;
                     for i in 0..klen {
-                        let kv =
-                            crate::array::array_get(scope.vm_ref(), scope.get_ptr(h_keys), i);
-                        if !kv.is_string() {
-                            continue;
-                        }
-                        let atom = {
-                            let vm_m = scope.vm();
-                            unsafe { vm_m.roots.atoms.intern_heap_string(&vm_m.heap, kv.as_ptr().unwrap()) }
-                        };
-                        let p_v = scope.get_local(h_p).value();
-                        let v = crate::object::get_prop_result(scope.vm(), p_v, atom, None)?;
                         let prefix_len = out.len();
                         if !first {
                             out.push(b',');
                         }
-                        write_escaped_atom(scope.vm_ref(), atom, out, &mut ctx.all_ascii);
+                        let (key, v) = if i < elements {
+                            out.push(b'"');
+                            write_i64(out, i as i64);
+                            out.push(b'"');
+                            let ptr = scope.get_ptr(h_p);
+                            (KeyArg::Index(i), scope.vm().ta_get_val(ptr, i)?)
+                        } else {
+                            let kv =
+                                crate::array::array_get(scope.vm_ref(), scope.get_ptr(h_keys), i);
+                            let atom = {
+                                let vm_m = scope.vm();
+                                unsafe { vm_m.roots.atoms.intern_heap_string(&vm_m.heap, kv.as_ptr().unwrap()) }
+                            };
+                            write_escaped_atom(scope.vm_ref(), atom, out, &mut ctx.all_ascii);
+                            let p_v = scope.get_local(h_p).value();
+                            (KeyArg::Atom(atom), crate::object::get_prop_result(scope.vm(), p_v, atom, None)?)
+                        };
                         out.push(b':');
-                        if stringify_val_fast(scope.vm(), v, KeyArg::Atom(atom), out, ctx)? {
+                        if stringify_val_fast(scope.vm(), v, key, out, ctx)? {
                             first = false;
                         } else {
                             out.truncate(prefix_len);
@@ -912,10 +926,6 @@ pub(super) fn stringify_object_fast(
             })();
             ctx.visiting.pop();
             res
-        }
-        _ => {
-            out.extend_from_slice(b"{}");
-            Ok(true)
         }
     }
 }
@@ -1079,6 +1089,9 @@ pub(super) fn stringify_prop_general(
             }
         } else {
             let cur_live = scope.get_local(h_cur).value();
+            let hdr_live = unsafe {
+                *(scope.vm_ref().heap.ptr_to_raw(cur_live.as_ptr().unwrap()) as *const CellHeader)
+            };
             match ctx.rep {
                 JsonReplacer::AllowList(list) => {
                     for &a in list.as_slice() {
@@ -1086,9 +1099,10 @@ pub(super) fn stringify_prop_general(
                             .map_err(|_| scope.vm().make_range_error("out of memory"))?;
                     }
                 }
-                _ if crate::proxy::is_proxy(scope.vm_ref(), cur_live) => {
-                    let ka =
-                        crate::es2024_ops::builtin_object_keys_proxy(scope.vm(), cur_live, 0)?;
+                _ if hdr_live.kind() != Some(CellKind::Object) => {
+                    let ka = crate::descriptor::builtin_object_keys_values_entries(
+                        scope.vm(), cur_live, 0,
+                    )?;
                     let h_ka = scope.root(ka);
                     let klen = crate::array::array_len(scope.vm_ref(), scope.get_ptr(h_ka));
                     for i in 0..klen {
@@ -1104,22 +1118,16 @@ pub(super) fn stringify_prop_general(
                     }
                 }
                 _ => {
-                    let ptr_live = cur_live.as_ptr().unwrap();
-                    let hdr_live = unsafe {
-                        *(scope.vm_ref().heap.ptr_to_raw(ptr_live) as *const CellHeader)
-                    };
-                    if hdr_live.kind() == Some(CellKind::Object) {
-                        let ordered = crate::descriptor::order_own_prop_keys(
-                            &scope.vm_ref().roots.atoms,
-                            scope.vm_ref().shapes.own_keys_in_order(hdr_live.extra),
-                        );
-                        for (a, d) in ordered {
-                            if (d.attrs & PROP_ENUMERABLE) != 0
-                                && !scope.vm_ref().roots.atoms.is_hidden_atom(a)
-                            {
-                                keys.try_push(&mut scope.vm().heap, a)
-                                    .map_err(|_| scope.vm().make_range_error("out of memory"))?;
-                            }
+                    let ordered = crate::descriptor::order_own_prop_keys(
+                        &scope.vm_ref().roots.atoms,
+                        scope.vm_ref().shapes.own_keys_in_order(hdr_live.extra),
+                    );
+                    for (a, d) in ordered {
+                        if (d.attrs & PROP_ENUMERABLE) != 0
+                            && !scope.vm_ref().roots.atoms.is_hidden_atom(a)
+                        {
+                            keys.try_push(&mut scope.vm().heap, a)
+                                .map_err(|_| scope.vm().make_range_error("out of memory"))?;
                         }
                     }
                 }

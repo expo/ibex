@@ -461,3 +461,18 @@ fn gc_stress_call_arguments_at_block_boundaries() {
         "1234567890 1234567800 1234567000 1234560000 1234500000 1234000000 1230000000 1:23456789"
     );
 }
+
+#[test]
+fn gc_stress_typed_array_from_keeps_earlier_elements() {
+    let out = eval_gc_stress(
+        r#"
+        const source = { length: 6 };
+        for (let i = 0; i < 6; i++) Object.defineProperty(source, i, { get() { return { n: i + 1 }; } });
+        const numbers = Uint8Array.from(source, o => o.n);
+        const bigints = new BigInt64Array([3n, 1n, 2n]);
+        bigints[Symbol.iterator] = undefined;
+        globalThis.__out = numbers.join() + " " + BigInt64Array.from(bigints).join();
+        "#,
+    );
+    assert_eq!(out, "1,2,3,4,5,6 3,1,2");
+}

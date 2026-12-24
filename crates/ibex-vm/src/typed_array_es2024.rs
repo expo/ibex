@@ -374,13 +374,14 @@ pub fn builtin_typed_array_from_es2024(
         let h_obj = scope.root(obj);
         let len = crate::array_generic::to_length(scope.vm(), obj)?;
         let n = len.min(10_000_000) as usize;
+        // Reading one element can collect the ones before it.
         let mut out = Vec::with_capacity(n.min(256));
         for i in 0..n {
             let ov = scope.get(h_obj);
             let elem = crate::array_generic::elem_get(scope.vm(), ov, i as u64)?;
-            out.push(elem);
+            out.push(scope.root(elem));
         }
-        out
+        out.into_iter().map(|h| scope.get(h)).collect()
     };
     let h_items = scope.root_slice(&items);
     let len = scope.slice_len(h_items);
