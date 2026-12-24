@@ -11,6 +11,10 @@ pub const FLAG_MARKED: u32 = 1 << 9;
 ///
 /// @ref LLP 0006.005#phase-0-prerequisites-two-live-lockdown-gaps-in-ibex3-fix-first — header FLAG_FROZEN
 pub const FLAG_FROZEN: u32 = 1 << 9;
+/// On `CellKind::StringInline` / `CellKind::StringExternal`, bit 9 guarantees every 1-byte
+/// code unit is pure 7-bit ASCII (`< 0x80`), allowing UTF-8/JSI bridges to skip scanning.
+/// (Shares unused live bit 9 on string cells and is legal in IBS0 snapshots.)
+pub const FLAG_STR_ASCII: u32 = 1 << 9;
 pub const FLAG_TWO_BYTE: u32 = 1 << 10;
 /// Object/callable/array cell has an immutable `[[Prototype]]` slot (`setPrototypeOf` forbidden).
 /// (Bit 10 is `FLAG_TWO_BYTE` on string cells only; unused on object-family cells.)

@@ -1244,37 +1244,20 @@ impl Vm {
         Ok(ptr)
     }
 
-    /// Fast nursery-first ASCII string allocation with deferred hash (`hash = 0`),
-    /// avoiding per-byte FNV-1a hashing in `JSON.parse` / `JSON.stringify` / `concat`.
+    /// Fast nursery-first 1-byte string allocation with deferred hash (`hash = 0`).
     #[inline]
     pub fn alloc_ascii_fast(&mut self, bytes: &[u8]) -> Result<HeapPtr32, OutOfMemory> {
-        let len = bytes.len();
-        if self.can_nursery_bump()
-            && len <= ibex_heap::LARGE_PAYLOAD_THRESHOLD.saturating_sub(32)
-        {
-            let sz = ibex_heap::string_inline_size(len) as u32;
-            let next = self.state.nursery_ptr.wrapping_add(sz);
-            if next <= self.state.nursery_end {
-                let off = self.state.nursery_ptr;
-                self.state.nursery_ptr = next;
-                self.heap.nursery_ptr = next;
-                let ptr = HeapPtr32::new(off);
-                unsafe {
-                    let raw = self.state.cage_base.add(off as usize);
-                    let cell = raw as *mut ibex_heap::StringInlineCell;
-                    (*cell).header = CellHeader::new(CellKind::StringInline, 0, 0, len as u32);
-                    (*cell).hash = 0;
-                    (*cell).byte_len = len as u32;
-                    core::ptr::copy_nonoverlapping(
-                        bytes.as_ptr(),
-                        raw.add(core::mem::size_of::<ibex_heap::StringInlineCell>()),
-                        len,
-                    );
-                }
-                return Ok(ptr);
-            }
-        }
-        self.alloc_ascii(bytes)
+        unsafe { self.alloc_1byte_fast(bytes, 0) }
+    }
+
+    /// Fast nursery-first pure 7-bit ASCII (`< 0x80`) string allocation stamped with `FLAG_STR_ASCII`.
+    ///
+    /// # Safety
+    /// Every byte in `bytes` must be pure 7-bit ASCII (`< 0x80`). Stamping `FLAG_STR_ASCII` on
+    /// non-ASCII bytes violates the UTF-8 invariant relied upon by `AtomTable::intern_heap_string`.
+    #[inline]
+    pub unsafe fn alloc_pure_ascii_fast(&mut self, bytes: &[u8]) -> Result<HeapPtr32, OutOfMemory> {
+        unsafe { self.alloc_1byte_fast(bytes, ibex_heap::FLAG_STR_ASCII) }
     }
 
     pub fn alloc_ascii_owned(&mut self, bytes: Vec<u8>) -> Result<HeapPtr32, OutOfMemory> {

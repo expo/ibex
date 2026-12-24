@@ -188,6 +188,7 @@ _Static_assert(sizeof(IbexRelativeProof) == 24 * sizeof(uint32_t), "VmState rela
 #define CELL_PROXY          21u
 #define CELL_STRING_SLICE   23u
 #define FLAG_FROZEN         (1u << 9)
+#define FLAG_STR_ASCII      (1u << 9)
 #define FLAG_OBJ_NON_CONFIG (1u << 11)
 #define FLAG_EXTERNAL       (1u << 11)
 #define FLAG_HOST_ARENA     (1u << 12)

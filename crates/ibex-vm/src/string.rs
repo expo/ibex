@@ -463,24 +463,22 @@ pub(crate) fn with_string_storage<T>(
 }
 
 /// Allocate a 1-byte ASCII/Latin-1 string taking ownership of `bytes` (zero-copy for external strings >16 KiB!).
-pub fn alloc_ascii_owned(
-    heap: &mut Heap,
-    bytes: Vec<u8>,
-    roots: &mut dyn RootVisitor,
-) -> Result<HeapPtr32, OutOfMemory> {
+pub fn alloc_ascii_owned(heap: &mut Heap, bytes: Vec<u8>, roots: &mut dyn RootVisitor) -> Result<HeapPtr32, OutOfMemory> {
     let len = bytes.len();
     if len <= LARGE_PAYLOAD_THRESHOLD.saturating_sub(32) {
         return alloc_ascii_string(heap, &bytes, roots);
     }
-    alloc_external_string_cell(heap, bytes.into_boxed_slice(), 0, len, len, 0, roots)
+    let flags = if is_all_ascii(&bytes) { ibex_heap::FLAG_STR_ASCII } else { 0 };
+    alloc_external_string_cell(heap, bytes.into_boxed_slice(), flags, len, len, 0, roots)
 }
 
-/// Allocate a 1-byte ASCII/Latin-1 string on the heap (inline if <= 16 KiB, external if > 16 KiB).
-pub fn alloc_ascii_string(
-    heap: &mut Heap,
-    bytes: &[u8],
-    roots: &mut dyn RootVisitor,
-) -> Result<HeapPtr32, OutOfMemory> {
+/// Allocate a 1-byte string on the heap with explicit header flags (`0` or `FLAG_STR_ASCII`).
+///
+/// # Safety
+/// If `FLAG_STR_ASCII` is set in `flags`, every byte in `bytes` must be pure 7-bit ASCII (`< 0x80`).
+pub(crate) unsafe fn alloc_1byte_string_with_flags(heap: &mut Heap, bytes: &[u8], flags: u32, roots: &mut dyn RootVisitor) -> Result<HeapPtr32, OutOfMemory> {
+    debug_assert!((flags & !ibex_heap::FLAG_STR_ASCII) == 0);
+    debug_assert!((flags & ibex_heap::FLAG_STR_ASCII) == 0 || is_all_ascii(bytes));
     let len = bytes.len();
     let hash = if len <= 128 { fnv1a_bytes(bytes) } else { 0 };
     if len <= LARGE_PAYLOAD_THRESHOLD.saturating_sub(32) {
@@ -489,37 +487,27 @@ pub fn alloc_ascii_string(
         unsafe {
             let raw = heap.ptr_to_raw(ptr);
             let cell = raw as *mut StringInlineCell;
-            (*cell).header = CellHeader::new(CellKind::StringInline, 0, 0, len as u32);
+            (*cell).header = CellHeader::new(CellKind::StringInline, flags, 0, len as u32);
             (*cell).hash = hash;
             (*cell).byte_len = len as u32;
-            core::ptr::copy_nonoverlapping(
-                bytes.as_ptr(),
-                raw.add(core::mem::size_of::<StringInlineCell>()),
-                len,
-            );
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), raw.add(core::mem::size_of::<StringInlineCell>()), len);
         }
         Ok(ptr)
     } else {
-        alloc_external_string_cell(
-            heap,
-            bytes.to_vec().into_boxed_slice(),
-            0,
-            len,
-            len,
-            hash,
-            roots,
-        )
+        alloc_external_string_cell(heap, bytes.to_vec().into_boxed_slice(), flags, len, len, hash, roots)
     }
 }
 
+/// Allocate a 1-byte ASCII/Latin-1 string on the heap (inline if <= 16 KiB, external if > 16 KiB).
+pub fn alloc_ascii_string(heap: &mut Heap, bytes: &[u8], roots: &mut dyn RootVisitor) -> Result<HeapPtr32, OutOfMemory> {
+    let flags = if is_all_ascii(bytes) { ibex_heap::FLAG_STR_ASCII } else { 0 };
+    unsafe { alloc_1byte_string_with_flags(heap, bytes, flags, roots) }
+}
+
 /// Allocate a Rust `&str` as either 1-byte ASCII or 2-byte UTF-16 string on the heap.
-pub fn alloc_rust_string(
-    heap: &mut Heap,
-    s: &str,
-    roots: &mut dyn RootVisitor,
-) -> Result<HeapPtr32, OutOfMemory> {
+pub fn alloc_rust_string(heap: &mut Heap, s: &str, roots: &mut dyn RootVisitor) -> Result<HeapPtr32, OutOfMemory> {
     if is_all_ascii(s.as_bytes()) {
-        return alloc_ascii_string(heap, s.as_bytes(), roots);
+        return unsafe { alloc_1byte_string_with_flags(heap, s.as_bytes(), ibex_heap::FLAG_STR_ASCII, roots) };
     }
     // Count surrogate pairs as two units to avoid resizing when boxing the payload.
     let units = s.chars().count() + s.bytes().filter(|&b| b >= 0xf0).count();
@@ -742,6 +730,8 @@ pub struct AtomTable {
     pub(crate) max_bytes: usize,
     /// Sticky OOM latch set if an infallible `intern()` call hits `max_bytes`.
     pub(crate) oom: bool,
+    /// Single-entry `(gc_epoch, ptr_raw, atom)` cache for repeated `intern_heap_string` lookups.
+    pub(crate) last_heap_str: (u64, u32, u32),
 }
 
 impl AtomTable {
@@ -771,6 +761,7 @@ impl AtomTable {
             charged_bytes: 0,
             max_bytes: 0,
             oom: false,
+            last_heap_str: (u64::MAX, 0, 0),
         }
     }
 
@@ -1131,27 +1122,34 @@ impl AtomTable {
         Ok(id)
     }
 
+    #[inline]
+    pub(crate) fn clear_heap_str_cache(&mut self) { self.last_heap_str = (u64::MAX, 0, 0); }
+
     /// Losslessly intern any heap string cell (`1-byte` ASCII/Latin-1 or `2-byte` UTF-16 with surrogates).
     ///
     /// # Safety
     /// `ptr` must point to a valid string cell inside `heap`.
     pub unsafe fn intern_heap_string(&mut self, heap: &Heap, ptr: HeapPtr32) -> u32 {
-        let (raw, is_two_byte, _, _) = unsafe { string_parts(heap, ptr) };
-        if !is_two_byte {
-            if is_all_ascii(raw) {
-                let s = unsafe { core::str::from_utf8_unchecked(raw) };
-                return self.intern(s);
-            }
-            let s: String = raw.iter().map(|&b| b as char).collect();
-            return self.intern(&s);
+        let gc_epoch = heap.minor_gcs.wrapping_add(heap.major_gcs);
+        let hdr = unsafe { *(heap.ptr_to_raw(ptr) as *const CellHeader) };
+        let is_inline = hdr.kind() == Some(CellKind::StringInline);
+        if is_inline && self.last_heap_str.0 == gc_epoch && self.last_heap_str.1 == ptr.raw() && gc_epoch != u64::MAX {
+            return self.last_heap_str.2;
         }
-        let units: Vec<u16> = raw
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|&c| u16::from_le_bytes(c))
-            .collect();
-        self.intern_utf16(&units)
+        let (raw, is_two_byte, _, _) = unsafe { string_parts(heap, ptr) };
+        let atom = if !is_two_byte {
+            if (hdr.flags() & ibex_heap::FLAG_STR_ASCII) != 0 || is_all_ascii(raw) {
+                self.intern(unsafe { core::str::from_utf8_unchecked(raw) })
+            } else {
+                let s: String = raw.iter().map(|&b| b as char).collect();
+                self.intern(&s)
+            }
+        } else {
+            let units: Vec<u16> = raw.as_chunks::<2>().0.iter().map(|&c| u16::from_le_bytes(c)).collect();
+            self.intern_utf16(&units)
+        };
+        if is_inline && !self.oom { self.last_heap_str = (gc_epoch, ptr.raw(), atom); }
+        atom
     }
 
     #[inline]
@@ -1197,6 +1195,7 @@ impl AtomTable {
         self.allocated_bytes = tmpl.allocated_bytes;
         self.charged_bytes = 0;
         self.oom = false;
+        self.last_heap_str = (u64::MAX, 0, 0);
     }
 }
 

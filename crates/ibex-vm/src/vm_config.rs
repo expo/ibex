@@ -675,3 +675,217 @@ unsafe extern "C" {
 pub fn laser_arith_dispatch_active() -> bool {
     unsafe { ibex_vm_laser_arith_dispatch_active() != 0 }
 }
+
+impl crate::vm::Vm {
+    #[inline]
+    pub(crate) unsafe fn alloc_1byte_fast(
+        &mut self,
+        bytes: &[u8],
+        flags: u32,
+    ) -> Result<HeapPtr32, ibex_heap::OutOfMemory> {
+        debug_assert!((flags & !ibex_heap::FLAG_STR_ASCII) == 0);
+        debug_assert!((flags & ibex_heap::FLAG_STR_ASCII) == 0 || crate::string::is_all_ascii(bytes));
+        let len = bytes.len();
+        if self.can_nursery_bump()
+            && len <= ibex_heap::LARGE_PAYLOAD_THRESHOLD.saturating_sub(32)
+        {
+            let sz = ibex_heap::string_inline_size(len) as u32;
+            let next = self.state.nursery_ptr.wrapping_add(sz);
+            if next <= self.state.nursery_end {
+                let off = self.state.nursery_ptr;
+                self.state.nursery_ptr = next;
+                self.heap.nursery_ptr = next;
+                let ptr = HeapPtr32::new(off);
+                unsafe {
+                    let raw = self.state.cage_base.add(off as usize);
+                    let cell = raw as *mut ibex_heap::StringInlineCell;
+                    (*cell).header = ibex_heap::CellHeader::new(
+                        ibex_heap::CellKind::StringInline,
+                        flags,
+                        0,
+                        len as u32,
+                    );
+                    (*cell).hash = 0;
+                    (*cell).byte_len = len as u32;
+                    core::ptr::copy_nonoverlapping(
+                        bytes.as_ptr(),
+                        raw.add(core::mem::size_of::<ibex_heap::StringInlineCell>()),
+                        len,
+                    );
+                }
+                return Ok(ptr);
+            }
+        }
+        self.sync_heap_from_state();
+        let (prev_minor, prev_major) = (self.heap.minor_gcs, self.heap.major_gcs);
+        let ptr = unsafe {
+            crate::string::alloc_1byte_string_with_flags(
+                &mut self.heap,
+                bytes,
+                flags,
+                &mut self.roots,
+            )
+        }
+        .inspect_err(|_| self.state.nursery_ptr = self.heap.nursery_ptr)?;
+        self.after_gc_caches(prev_minor, prev_major);
+        self.sync_state_from_heap();
+        Ok(ptr)
+    }
+}
+
+#[cfg(test)]
+mod ascii_flag_and_atom_cache_tests {
+    use crate::vm::{Vm, VmConfig};
+    use ibex_compile::{CompileOptions, compile_source};
+    use ibex_heap::{CellHeader, FLAG_STR_ASCII, FLAG_TWO_BYTE};
+    use ibex_value::Value;
+
+    fn str_flags(vm: &Vm, ptr: ibex_value::HeapPtr32) -> u32 {
+        unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const CellHeader)).flags() }
+    }
+
+    #[test]
+    fn flag_str_ascii_stamping_and_concat_propagation() {
+        for gc_stress in [false, true] {
+            let mut vm = Vm::new(VmConfig::default()).unwrap();
+            vm.heap.gc_stress = gc_stress;
+            vm.state.gc_stress = u32::from(gc_stress);
+
+            // Pure ASCII inline and external strings get FLAG_STR_ASCII.
+            let s_ascii = vm.alloc_str("hello_ascii").unwrap();
+            assert_ne!(str_flags(&vm, s_ascii) & FLAG_STR_ASCII, 0);
+
+            let big_ascii = "a".repeat(20_000);
+            let s_big_ascii = vm.alloc_ascii_owned(big_ascii.into_bytes()).unwrap();
+            assert_ne!(str_flags(&vm, s_big_ascii) & FLAG_STR_ASCII, 0);
+
+            // Latin-1 with high bytes (>= 0x80) and UTF-16 must NOT get FLAG_STR_ASCII.
+            let s_latin1 = vm.alloc_ascii(b"caf\xe9").unwrap();
+            assert_eq!(str_flags(&vm, s_latin1) & FLAG_STR_ASCII, 0);
+
+            let big_latin1 = vec![0xe9u8; 20_000];
+            let s_big_latin1 = vm.alloc_ascii_owned(big_latin1).unwrap();
+            assert_eq!(str_flags(&vm, s_big_latin1) & FLAG_STR_ASCII, 0);
+
+            let s_utf16 = vm.alloc_str("hi\u{2603}").unwrap();
+            assert_ne!(str_flags(&vm, s_utf16) & FLAG_TWO_BYTE, 0);
+            assert_eq!(str_flags(&vm, s_utf16) & FLAG_STR_ASCII, 0);
+
+            // JS concat propagates FLAG_STR_ASCII iff both operands are ASCII (short <= 64 and medium > 64).
+            let ibc = compile_source(
+                r#"
+                const a = "abc";
+                const b = "def";
+                const shortAscii = a + b;
+                const medA = "x".repeat(40);
+                const medB = "y".repeat(40);
+                const medAscii = medA + medB;
+                const mixed = "abc" + String.fromCharCode(0xe9);
+                const repAsciiShort = "ab".repeat(12);
+                const repAsciiLong = "ab".repeat(300);
+                const repLatin1 = String.fromCharCode(0xe9).repeat(300);
+                [shortAscii, medAscii, mixed, repAsciiShort, repAsciiLong, repLatin1];
+                "#,
+                &CompileOptions::default(),
+            )
+            .unwrap();
+            let arr = vm.run_module(ibc).unwrap();
+            let arr_ptr = arr.as_ptr().unwrap();
+            let get_i = |vm: &Vm, i: usize| -> ibex_value::HeapPtr32 {
+                crate::array::array_get(vm, arr_ptr, i).as_ptr().unwrap()
+            };
+            let p_short = get_i(&vm, 0);
+            let p_med = get_i(&vm, 1);
+            let p_mixed = get_i(&vm, 2);
+            let p_rep_s = get_i(&vm, 3);
+            let p_rep_l = get_i(&vm, 4);
+            let p_rep_lat = get_i(&vm, 5);
+            if !gc_stress {
+                assert_ne!(str_flags(&vm, p_short) & FLAG_STR_ASCII, 0, "short concat C fast path");
+                assert_ne!(str_flags(&vm, p_med) & FLAG_STR_ASCII, 0, "med concat C fast path");
+                assert_ne!(str_flags(&vm, p_rep_s) & FLAG_STR_ASCII, 0, "short ascii repeat C fast path");
+            }
+            assert_eq!(vm.format_value(Value::from_string(p_short)), "abcdef");
+            assert_eq!(vm.format_value(Value::from_string(p_med)).len(), 80);
+            assert_eq!(str_flags(&vm, p_mixed) & FLAG_STR_ASCII, 0, "mixed concat gc_stress={gc_stress}");
+            assert_ne!(str_flags(&vm, p_rep_l) & FLAG_STR_ASCII, 0, "long ascii repeat gc_stress={gc_stress}");
+            assert_eq!(str_flags(&vm, p_rep_lat) & FLAG_STR_ASCII, 0, "latin1 repeat gc_stress={gc_stress}");
+        }
+    }
+
+    #[test]
+    fn intern_heap_string_cache_invalidates_across_gc_and_template_reset() {
+        let mut vm = Vm::new(VmConfig::default()).unwrap();
+        vm.heap.gc_stress = false;
+        vm.state.gc_stress = 0;
+
+        let s1 = vm.alloc_str("cached_key_one").unwrap();
+        let r1 = vm.push_root(Value::from_string(s1));
+        let a1 = unsafe { vm.roots.atoms.intern_heap_string(&vm.heap, s1) };
+        let epoch0 = vm.heap.minor_gcs.wrapping_add(vm.heap.major_gcs);
+        assert_eq!(vm.roots.atoms.last_heap_str, (epoch0, s1.raw(), a1));
+        // Repeated lookup hits the cache and returns the same atom.
+        let a1_hit = unsafe { vm.roots.atoms.intern_heap_string(&vm.heap, s1) };
+        assert_eq!(a1_hit, a1);
+
+        // Minor GC bumps gc_epoch and relocates s1; cache misses and re-populates.
+        vm.sync_heap_from_state();
+        vm.heap.collect_minor(&mut vm.roots).unwrap();
+        vm.sync_state_from_heap();
+        let s1_reloc = vm.root_at(r1).as_ptr().unwrap();
+        let a1_after_gc = unsafe { vm.roots.atoms.intern_heap_string(&vm.heap, s1_reloc) };
+        assert_eq!(a1_after_gc, a1);
+        let epoch1 = vm.heap.minor_gcs.wrapping_add(vm.heap.major_gcs);
+        assert_ne!(epoch1, epoch0);
+        assert_eq!(vm.roots.atoms.last_heap_str, (epoch1, s1_reloc.raw(), a1));
+        vm.pop_roots(r1);
+
+        // Template capture clears the template's cache and reset clears the VM's cache.
+        let tmpl = vm.capture_realm_template().unwrap();
+        vm.reset_from_template(&tmpl).unwrap();
+        assert_eq!(vm.roots.atoms.last_heap_str, (u64::MAX, 0, 0));
+
+        // Interning a different string at a fresh nursery slot must never return a stale atom.
+        let s2 = vm.alloc_str("different_key_two").unwrap();
+        let a2 = unsafe { vm.roots.atoms.intern_heap_string(&vm.heap, s2) };
+        assert_ne!(a2, a1);
+        assert_eq!(vm.roots.atoms.get_str(a2), "different_key_two");
+    }
+
+    #[test]
+    fn snapshot_validate_rejects_forged_flag_str_ascii() {
+        let mut vm = Vm::new(VmConfig { lockdown: false, ..VmConfig::default() }).unwrap();
+        let ibc = compile_source(
+            r#"
+            globalThis.__latin1 = String.fromCharCode(0xe9, 0xe8, 0xe0, 0xfc);
+            globalThis.__utf16 = "hi\u2603!";
+            globalThis.__extLatin1 = String.fromCharCode(0xe9).repeat(20000);
+            globalThis.__slice = ("0123456789abcdef".repeat(200)).slice(10, 200);
+            "#,
+            &CompileOptions::default(),
+        )
+        .unwrap();
+        vm.run_module(ibc).unwrap();
+
+        // Clean snapshot round-trips (including legitimate FLAG_STR_ASCII cells).
+        let clean = vm.save_snapshot().unwrap();
+        let cap = 64 * 1024 * 1024;
+        assert!(Vm::from_snapshot(&clean, cap).is_ok());
+
+        for name in ["__latin1", "__utf16", "__extLatin1", "__slice"] {
+            let mut bad_vm = Vm::from_snapshot(&clean, cap).unwrap();
+            let g = Value::from_object(bad_vm.roots.intrinsics.global_obj);
+            let atom = bad_vm.roots.atoms.intern(name);
+            let p = crate::object::get_prop_by_atom(&mut bad_vm, g, atom)
+                .as_ptr()
+                .unwrap();
+            unsafe {
+                let hdr = bad_vm.heap.ptr_to_raw(p) as *mut CellHeader;
+                (*hdr).meta |= FLAG_STR_ASCII;
+            }
+            let forged = bad_vm.save_snapshot().unwrap();
+            let res = Vm::from_snapshot(&forged, cap);
+            assert!(res.is_err(), "forged FLAG_STR_ASCII on {name} must fail snapshot restore");
+        }
+    }
+}
