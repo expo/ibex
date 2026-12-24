@@ -18,11 +18,11 @@ use ibex_heap::{
 use ibex_value::{HeapPtr32, SmallValue, Value};
 
 mod context;
-use context::{async_context, bind_to, keep_context, kept_context, read_then};
+use context::{async_context, bind_to, keep_context, read_then, release_context, take_left_context};
 #[cfg(feature = "host-async-context")]
 use context::bind_context;
 #[cfg(feature = "host-async-context")]
-pub use context::{replace_async_context, set_async_context};
+pub use context::{leave_async_context, replace_async_context, set_async_context};
 
 const FAILURE_HANDLER: &str = "\0@microtaskFailure";
 
@@ -360,7 +360,7 @@ fn thenable_job(
     };
     scope.vm().attach_bound_callback(job_fn, bound);
     let promise = scope.get_ptr(h_promise);
-    let kept = kept_context(scope.vm_ref(), promise);
+    let kept = release_context(scope.vm(), promise);
     let context = kept.unwrap_or_else(|| async_context(scope.vm()));
     if context.is_undefined() {
         return Ok(Value::from_object(job_fn));
@@ -788,10 +788,13 @@ pub(crate) fn drain_microtasks_stepped(
                 if allow_pause {
                     scope.vm().nested_rust_depth += 1;
                 }
+                take_left_context(scope.vm(), None);
                 let res = scope.vm().call_value(cb, Value::UNDEFINED, &[arg]);
                 if allow_pause {
                     scope.vm().nested_rust_depth -= 1;
                 }
+                let child_live = h_child.map(|h| scope.get_ptr(h));
+                take_left_context(scope.vm(), child_live);
                 if scope.vm_ref().overdraw_exceeded || scope.vm_ref().state.status == DISPATCH_BUDGET {
                     scope.vm().state.status = DISPATCH_OK;
                     scope.vm().overdraw_exceeded = false;

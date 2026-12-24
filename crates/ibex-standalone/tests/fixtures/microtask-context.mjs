@@ -37,7 +37,7 @@ a.run('ret', () => {
   same(Promise.reject(new Error('returned')));
 });
 await wait();
-// a job settles its promise in the context of the `then` or the `resolve` that queued it
+// a job settles its promise in its own context, that of the `then` or the `resolve` that queued it
 const seen = [], see = name => { seen.push(`${name}:${a.getStore()}`); };
 const late = reason => { let reject; const p = new Promise((_, r) => { reject = r; }); setTimeout(() => a.run('late', reject, reason)); return p; };
 const settle = {
@@ -49,6 +49,24 @@ const settle = {
   getter: () => { Promise.resolve().then(() => ({ get then() { see('getter'); a.enterWith('leak'); } })); },
   proxy: () => { Promise.resolve().then(() => new Proxy([], { get() { see('proxy'); } })); },
   deep: () => { const m = new Map(); Object.defineProperty(m, 'then', { get() { see('deep'); throw 'deepThrow'; } }); Promise.resolve().then(() => m); },
+  // The promise settles in the context at the end of the callback.
+  entered: () => { Promise.resolve().then(() => { a.enterWith('in'); throw 'enteredThrow'; }); },
+  enteredReturn: () => { Promise.resolve().then(() => { a.enterWith('in'); return Promise.reject('enteredReturn'); }); },
+  enteredThen: () => { Promise.resolve().then(() => { a.enterWith('in'); return { get then() { see('enteredGetter'); a.enterWith('get'); return () => { see('enteredThen'); throw 'enteredThenThrow'; }; } }; }); },
+  scoped: () => { Promise.resolve().then(() => { a.run('in', () => {}); new AsyncResource('X').runInAsyncScope(() => a.enterWith('in')); throw 'scoped'; }); },
+  // A thenable can settle it in another context.
+  foreign: () => { Promise.resolve().then(() => ({ then(_, no) { a.run('in', no, 'foreign'); } })); },
+  foreignLate: () => { Promise.resolve().then(() => ({ then(yes) { Promise.resolve().then(() => a.run('late', yes, { get then() { see('foreignGetter'); throw 'foreignLate'; } })); } })); },
+  // A report that changes the context does not affect the next job.
+  report: () => {
+    process.once('unhandledRejection', () => {
+      const o = {};
+      a.run('next', () => { Promise.resolve(o).then(); });
+      Object.defineProperty(o, 'then', { get() { throw 'afterReport'; } });
+      a.enterWith('stale');
+    });
+    Promise.reject('report');
+  },
 };
 for (const name in settle) { a.run(name, settle[name]); await wait(); }
 see('outside');
@@ -79,7 +97,9 @@ const expected = [
   ["adopt","ret"],
   ["rejected","returned","ret"],
   ["settled","through:through","throughLate:through","thrown:thrown","returned:returned","adopted:adopted","adoptedAsync:adopted",
-    "then:thenable","getter:getter","proxy:proxy","deep:deep","deepThrow:deep","outside:undefined"],
+    "then:thenable","getter:getter","proxy:proxy","deep:deep","deepThrow:deep",
+    "enteredThrow:in","enteredReturn:in","enteredGetter:in","enteredThen:get","enteredThenThrow:get","scoped:scoped",
+    "foreign:in","foreignGetter:late","foreignLate:late","report:report","afterReport:next","outside:undefined"],
   ["ERR_INVALID_ARG_TYPE","v"],
   ["then","v"],
   ["hooks",true,true,true,"b","a"],

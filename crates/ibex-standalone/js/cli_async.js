@@ -49,7 +49,7 @@ export function init(host, handle) {
   function activate(frame) {
     // A Promise reaction holds this closure from registration until delivery.
     // Recreate the VM's private reference on snapshot restore as well.
-    frame.dispatch ||= (fn, ...args) => invoke(frame, fn, undefined, args);
+    frame.dispatch ||= (fn, ...args) => runJob(frame, fn, args);
     setContext(frame.dispatch);
     current = frame;
   }
@@ -73,6 +73,20 @@ export function init(host, handle) {
       if (!hostEvent || !domains.listening?.()) throw err;
       ctx.uncaught(err);
     } finally { if (current !== saved) activate(saved); }
+  }
+  // The VM and the host call this for promise jobs, reads of `then`, rejection
+  // reports and native callbacks. As in `run`, avoid Reflect.apply.
+  function runJob(frame, fn, args) {
+    const saved = current;
+    if (saved !== frame) activate(frame);
+    try {
+      domains.resume?.(saved);
+      return args.length === 1 ? fn(args[0]) : fn(...args);
+    } finally {
+      // After an enterWith, the promise of the job settles in the new frame.
+      if (current !== frame) host.asyncContext(current.dispatch,true);
+      if (current !== saved) activate(saved);
+    }
   }
   function validate(fn, name = "fn") {
     if (typeof fn !== "function")

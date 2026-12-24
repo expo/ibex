@@ -671,6 +671,8 @@ impl Vm {
                 unhandled_rejections,
                 #[cfg(feature = "host-async-context")]
                 rejection_events,
+                #[cfg(feature = "host-async-context")]
+                left_context,
                 last_throw_exc,
                 template_cache: _template_cache_cleared,
                 template_cache_bytes: _template_cache_bytes_cleared,
@@ -708,6 +710,7 @@ impl Vm {
             #[cfg(feature = "host-async-context")]
             {
                 *rejection_events = None;
+                *left_context = Value::UNDEFINED;
             }
             *unhandled_rejections_overflow = 0;
             console_state.clear();

@@ -101,6 +101,9 @@ pub struct VmRoots {
     pub unhandled_rejections: Vec<HeapPtr32>,
     #[cfg(feature = "host-async-context")]
     pub(crate) rejection_events: Option<Box<crate::diagnostics::RejectionEvents>>,
+    /// See [`crate::promise::leave_async_context`].
+    #[cfg(feature = "host-async-context")]
+    pub(crate) left_context: Value,
     /// GC-traced realm-side ES2024 tagged-template object cache keyed by `(loaded_mod_id, site_key)`.
     /// Unreachable from JS so packages cannot collide or poison each other's template arrays.
     pub template_cache: std::collections::HashMap<(u32, String), Value>,
@@ -543,6 +546,8 @@ impl Vm {
                 unhandled_rejections: Vec::new(),
                 #[cfg(feature = "host-async-context")]
                 rejection_events: None,
+                #[cfg(feature = "host-async-context")]
+                left_context: Value::UNDEFINED,
                 template_cache: std::collections::HashMap::new(),
                 template_cache_bytes: 0,
                 live_object_shapes: Vec::new(),

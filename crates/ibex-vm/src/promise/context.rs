@@ -36,6 +36,26 @@ pub fn replace_async_context(vm: &mut Vm, dispatch: Value) -> bool {
         && crate::object::write_own_slot(vm, global, slot.slot, dispatch).is_ok()
 }
 
+/// A dispatcher calls this before it restores the previous context, if its callback replaced
+/// the context. The promise that the job settles then keeps `dispatch`, the replacement.
+/// Dispatchers also run callbacks that are not jobs, so a job first drops what those left.
+#[cfg(feature = "host-async-context")]
+pub fn leave_async_context(vm: &mut Vm, dispatch: Value) {
+    vm.roots.left_context = dispatch;
+}
+
+/// Give the context from [`leave_async_context`] to `promise`, which the callback settles.
+pub(super) fn take_left_context(vm: &mut Vm, promise: Option<HeapPtr32>) {
+    #[cfg(feature = "host-async-context")]
+    {
+        let left = core::mem::replace(&mut vm.roots.left_context, Value::UNDEFINED);
+        if let (Some(context), Some(promise)) = (left.as_ptr(), promise) {
+            store_context(vm, promise, SmallValue::from_object(context));
+        }
+    }
+    let _ = (vm, promise);
+}
+
 /// The dispatcher of the current async context, or `undefined` without one.
 pub(super) fn async_context(vm: &mut Vm) -> Value {
     #[cfg(feature = "host-async-context")]
@@ -69,7 +89,7 @@ pub(super) fn bind_to(vm: &mut Vm, context: Value, callback: Value) -> Result<Va
     Ok(Value::from_object(bound))
 }
 
-/// The async context that [`keep_context`] stored in a pending `promise`.
+/// The async context that [`store_context`] put in a pending `promise`.
 pub(super) fn kept_context(vm: &Vm, promise: HeapPtr32) -> Option<Value> {
     // SAFETY: the callers hold a live promise.
     let cell = unsafe { &*(vm.heap.ptr_to_raw(promise) as *const PromiseCell) };
@@ -82,9 +102,23 @@ pub(super) fn keep_context(vm: &mut Vm, promise: HeapPtr32) {
     if kept_context(vm, promise).is_none()
         && let Some(context) = async_context(vm).as_ptr()
     {
-        let context = SmallValue::from_object(context);
-        // SAFETY: as above. Nothing allocates after the caller's last read of `promise`.
-        unsafe { (*(vm.heap.ptr_to_raw(promise) as *mut PromiseCell)).result = context };
+        store_context(vm, promise, SmallValue::from_object(context));
+    }
+}
+
+/// Remove the kept context of `promise`. Resolver functions settle it from now on, and they
+/// run in a context of their own.
+pub(super) fn release_context(vm: &mut Vm, promise: HeapPtr32) -> Option<Value> {
+    let context = kept_context(vm, promise)?;
+    store_context(vm, promise, SmallValue::UNDEFINED);
+    Some(context)
+}
+
+fn store_context(vm: &mut Vm, promise: HeapPtr32, context: SmallValue) {
+    // SAFETY: the callers hold a live promise, and nothing here allocates.
+    let cell = unsafe { &mut *(vm.heap.ptr_to_raw(promise) as *mut PromiseCell) };
+    if cell.header.aux() == PROMISE_PENDING {
+        cell.result = context;
         vm.heap.write_barrier_sv(promise, context);
     }
 }
@@ -119,11 +153,16 @@ pub(super) fn read_then(vm: &mut Vm, promise: HeapPtr32, val: Value) -> Result<V
     };
     let mut scope = vm.root_scope();
     let (context, val) = (scope.root(context), scope.root(val));
+    let promise = scope.root(Value::from_object(promise));
     let key = crate::proxy::key_val_from_atom(scope.vm(), then)?;
     let key = scope.root(key);
     let get = alloc_native_fn(scope.vm(), BuiltinId::ReflectGet as u32, "", 2)
         .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
     let args = [Value::from_object(get), scope.get(val), scope.get(key)];
     let context = scope.get(context);
-    scope.vm().call_value(context, Value::UNDEFINED, &args)
+    take_left_context(scope.vm(), None);
+    let then = scope.vm().call_value(context, Value::UNDEFINED, &args);
+    let promise = scope.get_ptr(promise);
+    take_left_context(scope.vm(), Some(promise));
+    then
 }
