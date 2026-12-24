@@ -498,7 +498,7 @@ pub fn json_stringify_full(
             }
             if buf.len() <= ibex_heap::LARGE_PAYLOAD_THRESHOLD.saturating_sub(32) {
                 let ptr = if all_ascii || crate::string::is_all_ascii(&buf) {
-                    scope.vm().alloc_ascii_fast(&buf)
+                    unsafe { scope.vm().alloc_pure_ascii_fast(&buf) }
                 } else {
                     let s = String::from_utf8_lossy(&buf);
                     scope.vm().alloc_str(&s)
@@ -552,7 +552,11 @@ pub fn json_stringify_full(
         return Ok(Value::from_string(ptr));
     }
     let ptr = if all_ascii || crate::string::is_all_ascii(&buf) {
-        scope.vm().alloc_ascii_owned(buf)
+        unsafe {
+            scope
+                .vm()
+                .alloc_1byte_owned_with_flags(buf, ibex_heap::FLAG_STR_ASCII)
+        }
     } else {
         let s = String::from_utf8_lossy(&buf);
         scope.vm().alloc_str(&s)
