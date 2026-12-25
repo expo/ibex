@@ -55,6 +55,17 @@ const source = (list, opts) => new Readable({ ...opts, read() { this.push(list.l
   assert.equal(u.read(), null);
   assert.equal(u.read(0), null);
 }
+{ // A pipe can start at any tick after the end, also just before the close event.
+  for (let n = 0; n < 6; n++) for (const connect of [pipeline, (s, d) => ended(s.pipe(d))]) {
+    const s = source([]), sink = new PassThrough();
+    sink.resume();
+    await new Promise((resolve, reject) => {
+      const start = left => left ? process.nextTick(start, left - 1) : connect(s, sink).then(resolve, reject);
+      s.on('end', () => start(n)).resume();
+    });
+    assert.ok(sink.readableEnded);
+  }
+}
 { // Sizes, high water marks and the values push() returns.
   const s = new Readable({ highWaterMark: 4, read() {} });
   assert.deepEqual([s.push('ab'), s.push('cd'), s.push('')], [true, false, false]);

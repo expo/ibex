@@ -806,6 +806,103 @@ server.listen(0,'127.0.0.1',async()=>{
     );
 }
 
+// @ref LLP 0019.003#5-http-server — an ignored empty request ends without
+// events only while neither message is watched.
+#[test]
+fn ignored_empty_request_ends_quietly_until_watched() {
+    check_http_client(
+        "quiet_request",
+        r#"
+import assert from "node:assert/strict";
+import http from "node:http";
+import {PassThrough} from "node:stream";
+import {once} from "node:events";
+import {setTimeout as sleep} from "node:timers/promises";
+const guard = setTimeout(() => { throw Error("request stalled"); }, 30000);
+const watch = (req, log) => {
+  for (const name of ["end", "close"]) req.on(name, () => log.push(name));
+};
+const flags = req => [req.complete, req.readableEnded, req.destroyed, req.closed, req.readable, req.aborted, req.errored];
+const done = [true, true, true, true, false, false, null];
+const cases = {
+  ignored: [(req, res) => res.end("x"), []],
+  headers: [(req, res) => { res.setHeader("X-None", []); res.end("x"); }, []],
+  before: [(req, res, log) => { watch(req, log); res.end("x"); }, ["end", "close"]],
+  after: [(req, res, log) => { res.end("x"); watch(req, log); }, ["end", "close"]],
+  finish: [(req, res, log) => { res.on("finish", () => watch(req, log)); res.end("x"); }, ["end", "close"]],
+  close: [(req, res, log) => { res.on("close", () => watch(req, log)); res.end("x"); }, ["end", "close"]],
+  tick: [(req, res, log) => { res.end("x"); process.nextTick(() => watch(req, log)); }, ["end", "close"]],
+  // As in Node, a listener this late still gets the close event.
+  late: [(req, res, log) => {
+    res.end("x");
+    process.nextTick(() => process.nextTick(() => watch(req, log)));
+  }, ["close"]],
+  // A pipe that starts between the quiet end and close still finishes.
+  latePipe: [(req, res, log) => {
+    res.end("x");
+    process.nextTick(() => process.nextTick(() => {
+      req.pipe(new PassThrough()).on("finish", () => log.push("finish")).resume();
+    }));
+  }, ["finish"]],
+  patched: [(req, res, log) => {
+    const {emit} = req;
+    req.emit = function (name, ...args) {
+      if (name === "end" || name === "close") log.push(name);
+      return emit.call(this, name, ...args);
+    };
+    res.end("x");
+  }, ["end", "close"]],
+  promise: [async (req, res, log) => {
+    res.end("x");
+    await 0;
+    assert.deepEqual(flags(req), done);
+    for await (const chunk of req) log.push(chunk);
+  }, []],
+};
+const seen = {};
+const server = http.createServer((req, res) => {
+  const name = req.url.slice(1), log = [];
+  seen[name] = {req, res, log, parser:req.socket.parser};
+  cases[name][0](req, res, log);
+}).listen(0, "127.0.0.1");
+await once(server, "listening");
+const agent = new http.Agent({keepAlive:true, maxSockets:1});
+for (const name of Object.keys(cases)) {
+  const [res] = await once(http.get({port:server.address().port, host:"127.0.0.1", path:"/" + name, agent}), "response");
+  let text = "";
+  for await (const chunk of res) text += chunk;
+  assert.equal(text, "x", name);
+  assert.equal(res.headers["x-none"], undefined);
+  assert.equal(typeof res.headers.date, "string", name);
+  await sleep(20);
+  const {req, res:reply, log, parser} = seen[name];
+  assert.deepEqual(log, cases[name][1], name);
+  assert.deepEqual(flags(req), done, name);
+  assert.equal(req.signal.aborted, false);
+  assert.ok(reply.writableFinished && reply.closed, name);
+  assert.equal(parser.incoming, null, name);
+}
+// A method replaced on the prototype still runs for an ignored request.
+for (const name of ["resume", "read", "emit"]) {
+  const proto = http.IncomingMessage.prototype, own = Object.getOwnPropertyDescriptor(proto, name);
+  const original = proto[name];
+  let calls = 0;
+  proto[name] = function (...args) { if (this.url === "/ignored") calls++; return original.apply(this, args); };
+  const [res] = await once(http.get({port:server.address().port, host:"127.0.0.1", path:"/ignored", agent}), "response");
+  for await (const chunk of res);
+  await sleep(20);
+  if (own) Object.defineProperty(proto, name, own); else delete proto[name];
+  assert.ok(calls > 0, name);
+}
+agent.destroy();
+await new Promise(resolve => server.close(resolve));
+clearTimeout(guard);
+console.log("ok");
+"#,
+        "ok\n",
+    );
+}
+
 // @ref LLP 0019.003#5-http-server — framing and fields belong to one reply.
 #[test]
 fn pooled_response_fields_do_not_leak_across_custom_replies() {
@@ -1182,4 +1279,119 @@ console.log("ok");
         .unwrap();
     assert!(out.status.success(), "{out:?}");
     assert_eq!(String::from_utf8(out.stdout).unwrap(), "ok\n");
+}
+
+// @ref LLP 0019.003#5-http-server — requests from one read are handled in
+// one turn, whatever the timing of the network thread.
+#[test]
+fn requests_that_arrive_together_share_a_turn() {
+    check_http_client(
+        "together.cjs",
+        r#"const assert = require('node:assert/strict');
+const http = require('node:http');
+const net = require('node:net');
+const paths = Array.from({length:10},(_,i)=>'/'+i);
+let ticks = 0;
+const seen = [];
+const server = http.createServer((req,res)=>{
+  // No tick runs between the handlers, so none of them can close the
+  // connection before the others have started.
+  seen.push([req.url,ticks]);
+  process.nextTick(()=>{ticks++;res.end(req.url)});
+});
+server.listen(0,'127.0.0.1',()=>{
+  const socket = net.connect(server.address().port,'127.0.0.1');
+  let text = '';
+  socket.setEncoding('latin1').on('data',chunk=>{
+    text += chunk;
+    if (!text.endsWith('/9')) return;
+    assert.deepEqual(seen,paths.map(path=>[path,0]));
+    assert.deepEqual(text.match(/\/\d$|\/\d(?=HTTP)/g),paths);
+    socket.destroy();
+    server.close(()=>console.log('ok'));
+  });
+  socket.write(paths.map(path=>'GET '+path+' HTTP/1.1\r\nHost: localhost\r\n\r\n').join(''));
+});"#,
+        "ok\n",
+    );
+}
+
+// @ref LLP 0019.003#5-http-server — an early reply lets the client send
+// more requests. They must not overtake the end of the upload.
+#[test]
+fn upload_ends_before_the_next_request() {
+    check_http_client(
+        "upload_order.cjs",
+        r#"const assert = require('node:assert/strict');
+const http = require('node:http');
+const net = require('node:net');
+setTimeout(()=>process.exit(2),20000);
+const spin = ms => { const end = performance.now()+ms; while (performance.now()<end); };
+let log, upload;
+const server = http.createServer({highWaterMark:1},(req,res)=>{
+  if (req.method==='POST') {
+    upload = req;
+    req.on('end',()=>{
+      assert.equal(req.complete,true);
+      assert.deepEqual(req.trailers,{'x-sum':'1'});
+      log.push('end');
+    });
+    req.on('close',()=>log.push('close'));
+    if (req.url==='/resume') req.resume();
+    if (req.url==='/pause') return req.once('data',()=>{req.pause();res.end('ok')});
+  } else log.push(req.url);
+  res.end('ok');
+});
+const get = path => 'GET '+path+' HTTP/1.1\r\nHost: localhost\r\n\r\n';
+const cases = [
+  // Fewer and more frames than the server reads ahead of the application.
+  ['/ignore',12,''],['/ignore',100,''],['/resume',12,''],['/resume',100,''],
+  // Two frames for the handler. The others fill the read-ahead window.
+  ['/pause',66,''],
+  // The server does not read ahead for these.
+  ['/resume',12,'Expect: 100-continue\r\n'],
+  ['/resume',12,'Connection: Upgrade\r\nUpgrade: x\r\n'],
+];
+const post = (path,frames,head) => 'POST '+path+' HTTP/1.1\r\nHost: localhost\r\n'+head+
+  'Transfer-Encoding: chunked\r\n\r\n'+'1\r\nx\r\n'.repeat(frames)+'0\r\nX-Sum: 1\r\n\r\n';
+const paused = [];
+const run = async () => {
+  for (const [path,frames,head] of cases) for (let i=0;i<20;i++) {
+    log = [];
+    await new Promise((resolve,reject)=>{
+      const socket = net.connect(server.address().port,'127.0.0.1');
+      let text = '', sent = false;
+      socket.on('error',reject);
+      socket.on('data',chunk=>{
+        text += chunk;
+        const replies = text.split('HTTP/1.1 200').length-1;
+        if (replies && !sent) {
+          sent = true;
+          socket.write(get('/next')+get('/last'));
+          // The next request waits for the VM before the reader continues.
+          if (path==='/pause') spin(5),upload.resume();
+        }
+        if (replies===3) socket.destroy(),resolve();
+      });
+      socket.write(post(path,frames,head));
+    });
+    assert.deepEqual(log,['end','close','/next','/last'],paused.length+path+frames+head);
+  }
+};
+server.listen(0,'127.0.0.1',async()=>{
+  await run();
+  // Paused uploads take the half of the budget that is for reading ahead.
+  // The server charges at least 4 KiB for each of their frames.
+  while (paused.length<80) await new Promise((resolve,reject)=>{
+    const socket = net.connect(server.address().port,'127.0.0.1');
+    paused.push(socket);
+    socket.on('error',reject).once('data',resolve);
+    socket.write(post('/pause',100,''));
+  });
+  await run();
+  console.log('ok');
+  process.exit();
+});"#,
+        "ok\n",
+    );
 }

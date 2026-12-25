@@ -20,6 +20,3 @@ ibex-compile = { path = "../ibex-compile", optional = true }
 ibex-heap = { path = "../ibex-heap" }
 ibex-value = { path = "../ibex-value" }
 ibex-vm = { path = "../ibex-vm", features = ["host-native-state", "host-source-text", "native-buffers"] }
-
-[target.'cfg(unix)'.dependencies]
-libc = "0.2"

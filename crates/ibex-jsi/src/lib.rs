@@ -27,10 +27,8 @@ use ibex_value::{HeapPtr32, Value};
 use ibex_vm::modules_rt::{HeaderVerifiedModule, ModuleBytes};
 use ibex_vm::vm::MicrotaskJob;
 use ibex_vm::{Vm, VmConfig};
-use std::cell::{Cell, RefCell, UnsafeCell};
 use std::ffi::{c_char, c_void};
 use std::ptr;
-use std::rc::Rc;
 use std::sync::Arc;
 
 /// Immutable pre-verified `.ibc` module(s) backing `jsi::PreparedJavaScript`.
@@ -365,43 +363,7 @@ pub unsafe extern "C" fn ibex_jsi_runtime_create(max_heap_bytes: usize) -> *mut 
         return ptr::null_mut();
     }
 
-    let boxed = Box::new(IbexJsiRuntime {
-        vm: UnsafeCell::new(vm),
-        active_vm: Cell::new(ptr::null_mut()),
-        fast_view: UnsafeCell::new(crate::handles::IbexJsiFastView::EMPTY),
-        cached_proto_ptr: Cell::new(0),
-        cached_proto_shape: Cell::new(0),
-        cached_proto_gc: Cell::new(u64::MAX),
-        cb_root_handles: UnsafeCell::new(Vec::new()),
-        cb_slab_base: Cell::new(ptr::null_mut()),
-        cb_slab_count: Cell::new(0),
-        cb_slab_stride: Cell::new(0),
-        cb_depth: Cell::new(0),
-        native_entry_depth: Cell::new(0),
-        sink: IbexJsiHandleSink::new(),
-        drain_buf: RefCell::new(Vec::with_capacity(64)),
-        host_fn_buckets: UnsafeCell::new(Vec::new()),
-        host_obj_slots: UnsafeCell::new(Vec::new()),
-        host_obj_free: RefCell::new(Vec::new()),
-        host_obj_atom: Cell::new(0),
-        error_brand_atom: Cell::new(error_brand_atom),
-        error_name_atom: Cell::new(error_name_atom),
-        error_obj_shape: Cell::new(0),
-        host_obj_handler: RefCell::new(None),
-        fallback_native_states: RefCell::new(Vec::new()),
-        fallback_native_state_count: Cell::new(0),
-        fallback_native_index: RefCell::new(std::collections::HashMap::new()),
-        fallback_native_index_gc: Cell::new(u64::MAX),
-        fast_native_states: Rc::new(UnsafeCell::new(Vec::new())),
-        fast_native_states_ptr: Cell::new(ptr::null()),
-        fast_native_states_len: Cell::new(0),
-        native_buffers_by_ext: RefCell::new(std::collections::HashMap::new()),
-        native_buffers_empty: RefCell::new(Vec::new()),
-        last_major_gc: Cell::new(0),
-        last_native_buf_gc: Cell::new(0),
-        live_weak_resources: Cell::new(0),
-        weak_sweep_threshold: Cell::new(crate::handles::WEAK_SWEEP_MIN_THRESHOLD),
-    });
+    let boxed = Box::new(IbexJsiRuntime::new(vm, error_brand_atom, error_name_atom));
 
     let raw = Box::into_raw(boxed);
     unsafe {
@@ -410,6 +372,8 @@ pub unsafe extern "C" fn ibex_jsi_runtime_create(max_heap_bytes: usize) -> *mut 
         vm_mut.host_ext.native_proxy_hooks = Some(ibex_vm::host::NativeProxyHooks {
             get: host_bridge::fast_host_object_get,
             set: host_bridge::fast_host_object_set,
+            has: Some(host_bridge::fast_host_object_has),
+            own_prop_enumerable: Some(host_bridge::fast_host_object_own_enumerable),
         });
         vm_mut.host_native_state = Some(Box::new(RuntimeBackref(raw as *const IbexJsiRuntime)));
 
@@ -514,13 +478,12 @@ pub unsafe extern "C" fn ibex_jsi_runtime_collect_garbage(rt: *mut IbexJsiRuntim
         return;
     }
     let rt = unsafe { &*rt };
+    if rt.in_gc.get() || rt.in_weak_sweep.get() {
+        return;
+    }
     rt.drain_released_handles();
-    if rt.vm_mut().clear_weak_refs().is_ok() {
-        rt.sweep_weak_resources_after_gc();
-    } else {
-        let _ = rt.vm_mut().collect_major();
-        rt.last_major_gc.set(rt.vm_ref().heap.major_gcs);
-        rt.sweep_dead_native_buffers_if_gc();
+    if !rt.run_weak_sweep_gc() {
+        let _ = rt.collect_major_safepoint_guarded();
     }
 }
 
@@ -603,7 +566,11 @@ unsafe fn eval_chunks(
             Err(vm_err) => return unsafe { set_vm_error(rt, err, vm_err) },
         }
     }
-    unsafe { *out = rt.box_value(last_val) };
+    let boxed = rt.box_value(last_val);
+    if rt.weak_sweep_due() {
+        rt.maybe_sweep_weak_resources(false);
+    }
+    unsafe { *out = boxed };
     IBEX_JSI_OK
 }
 
@@ -801,7 +768,11 @@ pub unsafe extern "C" fn ibex_jsi_eval_prepared(
             Err(vm_err) => return unsafe { set_vm_error(rt, err, vm_err) },
         }
     }
-    unsafe { *out = rt.box_value(last_val) };
+    let boxed = rt.box_value(last_val);
+    if rt.weak_sweep_due() {
+        rt.maybe_sweep_weak_resources(false);
+    }
+    unsafe { *out = boxed };
     IBEX_JSI_OK
 }
 

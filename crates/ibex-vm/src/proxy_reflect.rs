@@ -149,7 +149,6 @@ pub fn proxy_keys_values_entries_within(
     let out = alloc_array(scope.vm(), klen.clamp(4, 64), ElementsKind::PackedValues)
         .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
     let h_out = scope.root(Value::from_object(out));
-    let a_enum = scope.vm().roots.atoms.intern("enumerable");
     for i in 0..klen {
         let key = array_get(scope.vm_ref(), scope.get_ptr(h_keys), i);
         if !key.is_string() {
@@ -158,12 +157,7 @@ pub fn proxy_keys_values_entries_within(
         let h_k = scope.root(key);
         let atom = crate::es2024_wave2::to_property_key_atom(scope.vm(), key)?;
         let pv = scope.get(h_p);
-        let desc = proxy_get_own_prop_desc(scope.vm(), pv.as_ptr().unwrap(), atom)?;
-        if !desc.is_object() {
-            continue;
-        }
-        let is_en = crate::object::get_prop_result(scope.vm(), desc, a_enum, None)?;
-        if !unsafe { crate::string::value_to_bool(scope.vm_ref().heap.cage_base(), is_en) } {
+        if super::proxy_own_prop_enumerable(scope.vm(), pv.as_ptr().unwrap(), atom)? != Some(true) {
             continue;
         }
         let item = if mode == 0 {

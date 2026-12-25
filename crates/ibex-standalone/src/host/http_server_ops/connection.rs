@@ -168,6 +168,53 @@ impl State {
 }
 
 impl HttpConnection {
+    // @ref LLP 0019.003#5-http-server — hold a request while the parser
+    // still has input from the same read, then deliver them together.
+    // Otherwise the first handlers can close the connection before this
+    // thread has dispatched the rest.
+    pub(super) fn request(
+        &self,
+        event: HttpServerEvent,
+        more: bool,
+        tx: &std::sync::mpsc::Sender<HostEvent>,
+    ) -> bool {
+        let mut held = self.held.lock().unwrap();
+        if !more && held.is_empty() {
+            return tx.send(HostEvent::HttpServer(event)).is_ok();
+        }
+        held.push(event);
+        drop(held);
+        more || self.release(tx)
+    }
+
+    pub(super) fn release(&self, tx: &std::sync::mpsc::Sender<HostEvent>) -> bool {
+        let mut held = self.held.lock().unwrap();
+        let event = match held.len() {
+            0 => return true,
+            1 => held.remove(0),
+            _ => HttpServerEvent::Requests(std::mem::take(&mut held)),
+        };
+        tx.send(HostEvent::HttpServer(event)).is_ok()
+    }
+
+    // Poll Hyper and never leave a request held at the end of the poll.
+    // Hyper returns after starting the first handler. Poll it once more to
+    // read ahead through the input that it already has.
+    fn drive<'a, F: Future + Unpin>(
+        &'a self,
+        conn: &'a mut F,
+        tx: &'a std::sync::mpsc::Sender<HostEvent>,
+    ) -> impl Future<Output = F::Output> + 'a {
+        std::future::poll_fn(move |cx| {
+            let mut result = Pin::new(&mut *conn).poll(cx);
+            if result.is_pending() && !self.held.lock().unwrap().is_empty() {
+                result = Pin::new(&mut *conn).poll(cx);
+            }
+            self.release(tx);
+            result
+        })
+    }
+
     // @ref LLP 0019.003#5-http-server — wake the same task that owns
     // Hyper's response writer. Keep the abort notification independent.
     pub(super) fn drain(&self) {
@@ -580,6 +627,8 @@ impl Listener {
             exhausted: AtomicBool::new(false),
             state: watch::channel(State::new()).0,
             upgrade: Mutex::new(None),
+            upload: Default::default(),
+            held: Mutex::default(),
             close: tokio::sync::Notify::new(),
         });
         let dispatch = tokio::select! {
@@ -662,7 +711,7 @@ impl Listener {
             let svc = service_fn(|req| pipeline::Pipeline::serve(&pipeline, req));
             let mut conn = builder.serve_connection(TokioIo::new(io), svc);
             let action = tokio::select! {
-                result = &mut conn => {
+                result = c.drive(&mut conn, &tx) => {
                     if result.is_ok() && c.exhausted.swap(false,Ordering::AcqRel) {
                         Action::Exhausted
                     } else { Action::Close }
@@ -675,7 +724,7 @@ impl Listener {
                     // reach the peer. Never wait for another frame.
                     use futures_util::FutureExt;
                     if c.state.borrow().phase == Phase::Responding {
-                        let _ = (&mut conn).now_or_never();
+                        let _ = c.drive(&mut conn, &tx).now_or_never();
                     }
                     Action::Close
                 },
@@ -736,7 +785,7 @@ impl Listener {
                 }
                 Action::Drain => {
                     Pin::new(&mut conn).graceful_shutdown();
-                    tokio::select! { _ = &mut stopped => {}, _ = &mut conn => {}, _ = c.close.notified() => {} }
+                    tokio::select! { _ = &mut stopped => {}, _ = c.drive(&mut conn, &tx) => {}, _ = c.close.notified() => {} }
                 }
                 Action::Timeout => {
                     let mut io = conn.into_parts().io.into_inner().io;

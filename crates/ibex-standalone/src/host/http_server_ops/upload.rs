@@ -35,6 +35,8 @@ struct Input {
 pub struct Slot {
     ahead: Mutex<Ahead>,
     demand: tokio::sync::Notify,
+    // The upload task has published the end, failed or been cancelled.
+    done: tokio::sync::Notify,
 }
 
 #[derive(Default)]
@@ -45,6 +47,8 @@ struct Ahead {
     wanted: bool,
     // An event telling the VM to take parts is in its queue.
     notified: bool,
+    // Hyper has decoded the whole body, because the next request has started.
+    complete: bool,
     // The network thread needs a wakeup before it can continue.
     parked: bool,
     finish: Option<Finish>,
@@ -94,6 +98,10 @@ pub(super) fn channel(
 }
 
 impl Reader {
+    pub fn slot(&self) -> std::sync::Weak<Slot> {
+        Arc::downgrade(&self.slot)
+    }
+
     pub fn pull(&self) {
         let mut ahead = self.slot.ahead.lock().unwrap();
         ahead.wanted = true;
@@ -103,8 +111,14 @@ impl Reader {
             if wake {
                 self.slot.demand.notify_one();
             }
-        } else {
-            let _ = self.slot.notify(&mut ahead, self.id, &self.tx);
+        } else if let Some(event) = self.slot.event(&mut ahead, self.id) {
+            // Once the end is ready, later requests on this connection can
+            // already be queued. The few parts left arrived before them.
+            if ahead.finish.is_some() {
+                EVENT_LOOP.with_borrow(|el| el.run_early(event));
+            } else {
+                let _ = self.tx.send(event);
+            }
         }
     }
 }
@@ -115,30 +129,39 @@ impl Ahead {
     }
 }
 
+impl Drop for Input {
+    fn drop(&mut self) {
+        self.slot.done.notify_one();
+    }
+}
+
 impl Slot {
+    // @ref LLP 0019.003#5-http-server — Hyper can parse the next request,
+    // and more after it, before the upload task runs again. Let that task
+    // publish the end first. Hyper has passed on the whole body, and none of
+    // the waits in that task outlast `complete`, so this cannot block.
+    pub(super) async fn complete(&self) {
+        self.ahead.lock().unwrap().complete = true;
+        self.demand.notify_one();
+        self.done.notified().await;
+    }
+
     // The parts stay here until the VM handles the event, so that it can
     // take those that arrive in the meantime as well. The event keeps them
     // alive if the connection breaks first.
-    fn notify(
-        self: &Arc<Self>,
-        ahead: &mut Ahead,
-        id: u64,
-        tx: &Sender<HostEvent>,
-    ) -> Result<(), StatusCode> {
+    fn event(self: &Arc<Self>, ahead: &mut Ahead, id: u64) -> Option<HostEvent> {
         if std::mem::replace(&mut ahead.notified, true) {
-            return Ok(());
+            return None;
         }
         let slot = self.clone();
-        tx.send(HostEvent::HttpServer(HttpServerEvent::Upload { id, slot }))
-            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+        Some(HostEvent::HttpServer(HttpServerEvent::Upload { id, slot }))
     }
 
-    // Wait for a read that finds no part ready, or for room to read ahead.
-    async fn admit(&self, window: usize) {
+    async fn until(&self, ready: impl Fn(&Ahead) -> bool) {
         loop {
             {
                 let mut ahead = self.ahead.lock().unwrap();
-                if ahead.starved() || ahead.bytes < window && ahead.parts.len() < READ_AHEAD_PARTS {
+                if ready(&ahead) {
                     return;
                 }
                 ahead.parked = true;
@@ -147,8 +170,10 @@ impl Slot {
         }
     }
 
+    // Wait for a read that finds no part ready. The rest of a complete body
+    // needs no read.
     async fn demanded(&self) {
-        self.admit(0).await;
+        self.until(|ahead| ahead.complete || ahead.starved()).await;
     }
 
     // `finish` accompanies the end of the body.
@@ -165,8 +190,9 @@ impl Slot {
             ahead.bytes += data.len();
         }
         ahead.parts.push_back(part);
-        if ahead.wanted {
-            self.notify(&mut ahead, id, tx)?;
+        if ahead.wanted && let Some(event) = self.event(&mut ahead, id) {
+            tx.send(event)
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         }
         // The application is already waiting for this end. Stop the
         // request deadline now, even if the VM thread is busy.
@@ -221,8 +247,11 @@ pub(super) fn rejected(status: StatusCode) -> hyper::Response<HyperRespBody> {
     )
 }
 
-async fn reserve(cfg: &ServerConfig, units: usize) -> Result<OwnedSemaphorePermit, StatusCode> {
-    cfg.body_budget
+async fn reserve(
+    budget: &Arc<Semaphore>,
+    units: usize,
+) -> Result<OwnedSemaphorePermit, StatusCode> {
+    budget
         .clone()
         .acquire_many_owned(units as u32)
         .await
@@ -258,7 +287,7 @@ pub(super) async fn collect(
                 }
                 let units = len.div_ceil(BODY_BUDGET_UNIT);
                 if units > charged {
-                    permits.push(reserve(cfg, units - charged).await?);
+                    permits.push(reserve(&cfg.body_budget, units - charged).await?);
                     charged = units;
                 }
                 bytes.extend_from_slice(&data);
@@ -319,7 +348,13 @@ impl Input {
         conn: &HttpConnection,
         id: u64,
     ) -> Result<Option<hyper::body::Frame<Bytes>>, StatusCode> {
-        self.slot.admit(self.window).await;
+        self.slot
+            .until(|ahead| {
+                ahead.complete
+                    || ahead.starved()
+                    || ahead.bytes < self.window && ahead.parts.len() < READ_AHEAD_PARTS
+            })
+            .await;
         if hyper::body::Body::is_end_stream(body) {
             return Ok(None);
         }
@@ -343,17 +378,23 @@ impl Input {
 
     async fn charge(
         &self,
-        cfg: &ServerConfig,
+        budget: &Arc<Semaphore>,
         len: usize,
     ) -> Result<OwnedSemaphorePermit, StatusCode> {
         let units = len.div_ceil(BODY_BUDGET_UNIT);
-        if cfg.body_budget.available_permits() > READ_AHEAD_RESERVE + units
-            && let Ok(permit) = cfg.body_budget.clone().try_acquire_many_owned(units as u32)
+        if budget.available_permits() > READ_AHEAD_RESERVE + units
+            && let Ok(permit) = budget.clone().try_acquire_many_owned(units as u32)
         {
             return Ok(permit);
         }
         self.slot.demanded().await;
-        reserve(cfg, units).await
+        // What is left of a complete body is in memory already. Pass it on
+        // without using the half of the budget that is kept for reads.
+        tokio::select! {
+            biased;
+            _ = self.slot.until(|ahead| ahead.complete) => reserve(budget, 0).await,
+            permit = reserve(budget, units) => permit,
+        }
     }
 
     fn trailers(&self, trailers: &http::HeaderMap) -> Vec<(String, String)> {
@@ -386,7 +427,7 @@ impl Input {
         while let Some(frame) = self.next(&mut body, conn, id).await? {
             match frame.into_data() {
                 Ok(data) => {
-                    let permit = self.charge(cfg, data.len()).await?;
+                    let permit = self.charge(&cfg.body_budget, data.len()).await?;
                     self.slot.put(id, tx, Part::Data(data, permit), None)?;
                 }
                 Err(frame) => {
@@ -536,4 +577,72 @@ fn deliver_part(vm: &mut Vm, root: usize, id: u64, part: Part) -> Result<bool, V
         .call_value(callback, Value::UNDEFINED, &args)
         .map_err(|exc| VmError::Thrown(scope.vm().format_value(exc)))?;
     Ok(room == Value::TRUE)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures_util::FutureExt;
+
+    fn input() -> Input {
+        Input {
+            capture: None,
+            slot: Default::default(),
+            window: READ_AHEAD,
+        }
+    }
+
+    // @ref LLP 0019.003#5-http-server — frames that nobody has read stay out
+    // of the half of the budget that is kept for reads.
+    #[tokio::test]
+    async fn unread_frames_leave_the_reserve_alone() {
+        let input = input();
+        let budget = Arc::new(Semaphore::new(READ_AHEAD_RESERVE));
+        assert!(input.charge(&budget, 1).now_or_never().is_none());
+        // The next request has started, so the rest of this body passes.
+        assert!(input.slot.complete().now_or_never().is_none());
+        let permit = input.charge(&budget, 1).now_or_never().unwrap().unwrap();
+        assert_eq!(permit.num_permits(), 0);
+        assert_eq!(budget.available_permits(), READ_AHEAD_RESERVE);
+    }
+
+    // @ref LLP 0019.003#5-http-server — a wakeup from the VM thread is in a
+    // queue that Tokio checks last. The next request still waits for the end.
+    #[tokio::test]
+    async fn next_request_waits_for_the_end() {
+        let input = input();
+        let slot = input.slot.clone();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let permit = reserve(&Arc::new(Semaphore::new(1)), 1).await.unwrap();
+        let part = Part::Data(Bytes::from_static(b"x"), permit);
+        slot.put(1, &tx, part, None).unwrap();
+        tokio::spawn(async move {
+            input.slot.until(|ahead| ahead.complete).await;
+            input.slot.put(1, &tx, Part::End(Vec::new()), None).unwrap();
+        });
+        tokio::task::yield_now().await;
+        let vm = slot.clone();
+        std::thread::spawn(move || drop(vm.take())).join().unwrap();
+        let next = tokio::spawn(async move {
+            slot.complete().await;
+            matches!(slot.take(), Some(Part::End(_)))
+        });
+        assert!(next.await.unwrap());
+    }
+
+    // A read that waits for the budget must not hold the next request. The
+    // upload task then stops without an end, as after a failure.
+    #[tokio::test]
+    async fn next_request_does_not_wait_for_the_budget() {
+        let input = input();
+        let slot = input.slot.clone();
+        slot.ahead.lock().unwrap().wanted = true;
+        let task = tokio::spawn(async move {
+            let budget = Arc::new(Semaphore::new(0));
+            input.charge(&budget, 1).await.unwrap().num_permits()
+        });
+        tokio::task::yield_now().await;
+        slot.complete().await;
+        assert_eq!(task.await.unwrap(), 0);
+    }
 }
