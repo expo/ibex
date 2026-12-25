@@ -974,3 +974,180 @@ console.log("ok");
         "ok\n",
     );
 }
+
+// @ref LLP 0019.003#5-http-server — the frames that are ready share a turn
+// of the event loop, up to the stream's high water mark.
+#[test]
+fn ready_upload_frames_share_a_turn() {
+    check_http_client(
+        "upload_turns.mjs",
+        r#"
+import assert from "node:assert/strict";
+import http from "node:http";
+import net from "node:net";
+import {once} from "node:events";
+const guard = setTimeout(() => { throw Error("upload stalled"); }, 30000);
+const spin = ms => { const end = performance.now() + ms; while (performance.now() < end); };
+const count = 100;
+const server = http.createServer({highWaterMark:8}, (req, res) => {
+  if (req.url === "/idle") {
+    // Nothing reads. Taking ready frames stops at the high water mark.
+    let settled = 0;
+    const check = setInterval(() => {
+      assert(req.readableLength <= 8, String(req.readableLength));
+      if (req.readableLength < 8 || ++settled < 5) return;
+      clearInterval(check);
+      let text = "";
+      req.setEncoding("latin1").on("data", s => { text += s; });
+      req.on("end", () => res.end(text + req.trailers.last));
+    }, 20);
+    return;
+  }
+  // Each delivery is slow, so the next frames wait together. Ticks run
+  // between deliveries, not between the frames of one delivery.
+  let turns = 0, text = "", open = false;
+  req.on("data", chunk => {
+    text += chunk.toString("latin1");
+    if (open) return;
+    open = true;
+    process.nextTick(() => { open = false; turns++; spin(20); });
+  });
+  req.on("end", () => {
+    assert(turns < count / 2, `${turns} turns`);
+    res.end(text + req.trailers.last);
+  });
+  spin(200);
+});
+server.listen(0, "127.0.0.1");
+await once(server, "listening");
+const letters = Array.from({length:count}, (_, i) => String.fromCharCode(97 + i % 26));
+for (const path of ["/busy", "/idle"]) {
+  const peer = net.connect({port:server.address().port, host:"127.0.0.1"}).setEncoding("utf8");
+  let text = "";
+  peer.on("data", chunk => { text += chunk; });
+  peer.write(`POST ${path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n`
+    + letters.map(c => `1\r\n${c}\r\n`).join("") + "0\r\nLast: !\r\n\r\n");
+  await once(peer, "end");
+  peer.destroy();
+  assert(text.endsWith("\r\n\r\n" + letters.join("") + "!"), path + text);
+}
+await new Promise(resolve => server.close(resolve));
+clearTimeout(guard);
+console.log("ok");
+"#,
+        "ok\n",
+    );
+}
+
+// @ref LLP 0019.003#5-http-server — many uploads cannot delay timers.
+#[test]
+fn upload_bursts_are_bounded() {
+    check_http_client(
+        "upload_bursts.mjs",
+        r#"
+import assert from "node:assert/strict";
+import http from "node:http";
+import net from "node:net";
+import {once} from "node:events";
+const guard = setTimeout(() => { throw Error("upload stalled"); }, 30000);
+const spin = ms => { const end = performance.now() + ms; while (performance.now() < end); };
+const listen = async handler => {
+  const server = http.createServer(handler).listen(0, "127.0.0.1");
+  await once(server, "listening");
+  return server;
+};
+const head = "POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n";
+
+// Every frame takes 0.1 ms, so a turn has time for a few of them and one
+// more event, whatever the number of clients.
+let frames = 0, most = 0, open = true;
+const turn = () => { most = Math.max(most, frames); frames = 0; if (open) setImmediate(turn); };
+const server = await listen((req, res) => {
+  req.on("data", () => { frames++; spin(0.1); }).on("end", () => res.end());
+});
+turn();
+await Promise.all(Array.from({length:16}, async () => {
+  const peer = net.connect(server.address().port, "127.0.0.1");
+  peer.write(head + "1\r\nx\r\n".repeat(200) + "0\r\n\r\n");
+  await once(peer, "data");
+  peer.destroy();
+}));
+open = false;
+assert(most <= 80, `${most} frames in one turn`);
+await new Promise(resolve => server.close(resolve));
+
+clearTimeout(guard);
+console.log("ok");
+"#,
+        "ok\n",
+    );
+}
+
+// @ref LLP 0019.003#5-http-server — a reset does not lose the frames that
+// were ready. Workers require the source loader.
+#[cfg(feature = "workers")]
+#[test]
+fn ready_upload_frames_survive_a_reset() {
+    use super::{Command, TempDir, ibex_bin};
+    let dir = TempDir::new("upload_reset");
+    let path = dir.path().join("reset.mjs");
+    std::fs::write(
+        &path,
+        r#"
+import assert from "node:assert/strict";
+import http from "node:http";
+import net from "node:net";
+import {once} from "node:events";
+import {Worker} from "node:worker_threads";
+const guard = setTimeout(() => { throw Error("upload stalled"); }, 30000);
+const spin = ms => { const end = performance.now() + ms; while (performance.now() < end); };
+const listen = async handler => {
+  const server = http.createServer(handler).listen(0, "127.0.0.1");
+  await once(server, "listening");
+  return server;
+};
+const head = "POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n";
+
+// The body arrives and the connection breaks while the reader waits and
+// the VM is busy. The reader still gets what arrived.
+const flags = new Int32Array(new SharedArrayBuffer(4));
+const received = Promise.withResolvers();
+const server = await listen(req => {
+  let text = "";
+  req.setEncoding("latin1").on("data", s => { text += s; });
+  req.on("error", () => {}).on("close", () => received.resolve([text, req.complete]));
+  setTimeout(() => {
+    Atomics.store(flags, 0, 1);
+    Atomics.notify(flags, 0);
+    Atomics.wait(flags, 0, 1, 20000);
+    spin(100);
+  }, 50);
+});
+const worker = new Worker(`
+  const {workerData:{flags, port, head}} = require("node:worker_threads");
+  const peer = require("node:net").connect(port, "127.0.0.1", () => {
+    peer.write(head, () => {
+      Atomics.wait(flags, 0, 0, 20000);
+      peer.write("5\\r\\nhello\\r\\n0\\r\\n\\r\\n");
+      setTimeout(() => {
+        peer.resetAndDestroy();
+        setTimeout(() => { Atomics.store(flags, 0, 2); Atomics.notify(flags, 0); }, 100);
+      }, 500);
+    });
+  });
+`, {eval:true, workerData:{flags, port:server.address().port, head}});
+assert.deepEqual(await received.promise, ["hello", true]);
+await worker.terminate();
+await new Promise(resolve => server.close(resolve));
+clearTimeout(guard);
+console.log("ok");
+"#,
+    )
+    .unwrap();
+    let out = crate::compat::trusted(Command::new(ibex_bin()))
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), "ok\n");
+}

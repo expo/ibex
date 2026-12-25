@@ -250,12 +250,21 @@ impl CliHostHandle {
             // 3. Bound each burst so continuously ready sockets cannot starve timers.
             // Pull one event at a time so each chunk/message runs its microtask handler
             // (and releases short-lived external buffers) before allocating the next chunk.
+            let burst = Instant::now();
             for _ in 0..64 {
                 let Some(ev) = EVENT_LOOP.with(|el| el.borrow().try_recv_event()) else {
                     break;
                 };
                 progressed = true;
+                // One upload event can carry many frames, so also limit its time.
+                #[cfg(feature = "net")]
+                let bulk = matches!(ev, HostEvent::HttpServer(http_server_ops::HttpServerEvent::Upload { .. }));
+                #[cfg(not(feature = "net"))]
+                let bulk = false;
                 self.dispatch_turn(vm, ev)?;
+                if bulk && burst.elapsed() >= Duration::from_millis(1) {
+                    break;
+                }
             }
 
             #[cfg(all(feature = "node-api", any(target_os = "macos", target_os = "linux")))]
