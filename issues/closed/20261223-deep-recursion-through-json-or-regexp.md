@@ -1,6 +1,7 @@
 # Deep recursion through JSON or RegExp aborts ibex3
 
-**Status:** Open
+**Status:** Closed
+**Resolution:** The VM now tests the native stack itself on every entry from native code to script, including the C callback loops, so every host gets the RangeError. crates/ibex-vm/tests/native_stack.rs covers 1 MiB and 16 MiB stacks.
 **Systems:** VM
 **Author:** Claude
 **Date:** 2026-12-23

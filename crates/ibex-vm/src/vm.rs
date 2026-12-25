@@ -157,10 +157,6 @@ pub struct Vm {
     /// A separate, opt-in compiler for global-scope Function bodies.
     pub function_compiler: Option<FunctionCompilerFn>,
     pub eval_compiler: Option<EvalCompilerFn>,
-    /// Trusted source hosts may check the calling thread's native stack
-    /// before continuing deeply nested calls.
-    #[cfg(feature = "host-source-text")]
-    pub spread_stack_available: Option<fn() -> bool>,
     /// Optional opt-in profiler sink (LLP 0005.004); `None` by default with zero hot-path overhead.
     pub profiler: Option<Box<dyn crate::inspect_hooks::ProfilerSink>>,
     // @ref LLP 0037.000#33 — recording calls alone must not disable fast getters.
@@ -433,6 +429,7 @@ impl Vm {
             jit_root_sp: core::ptr::null_mut(), jit_root_end: core::ptr::null_mut(),
             lean_sp: core::ptr::null_mut(), lean_base: core::ptr::null_mut(), lean_end: core::ptr::null_mut(),
             lean_limit: 0, lean_owner: core::ptr::null(), lean_deep_chain: 0,
+            native_low: 0, native_reserve: 0,
             jit_helpers: crate::jit_rt::initial_helper_table(),
             jit_stubs: core::ptr::null(),
             #[cfg(feature = "jit")]
@@ -583,8 +580,6 @@ impl Vm {
             runtime_profile: crate::modules_rt::RuntimeProfile::default(),
             capability_resolver: None,
             function_compiler: None,
-            #[cfg(feature = "host-source-text")]
-            spread_stack_available: None,
             eval_compiler: None,
             profiler: None,
             #[cfg(feature = "pgo-calls")]

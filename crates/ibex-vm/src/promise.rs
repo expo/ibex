@@ -661,6 +661,7 @@ pub(crate) fn drain_microtasks_stepped(
             vm.state.vm_ptr = (vm as *mut Vm) as *mut core::ffi::c_void;
             let base_fp = vm.roots.frames.as_mut_ptr();
             let base_regs = vm.roots.reg_stack.as_mut_ptr() as *mut u64;
+            vm.watch_native_stack();
             let (prev_entry_fp, prev_fp, prev_ip) =
                 (vm.state.entry_fp, vm.state.fp, vm.state.cur_ip);
             vm.roots.active_frames = 1;

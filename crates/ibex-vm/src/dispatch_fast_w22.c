@@ -6,6 +6,7 @@
  *   2. Extended RegExp & String C fast paths.
  */
 #include "dispatch_abi.h"
+#include "dispatch_native_stack.h"
 #include "dispatch_fast_inline.h"
 #include <string.h>
 #if defined(IBEX_JIT) && defined(__SSE2__)
@@ -54,7 +55,7 @@ int ibex_try_construct_promise_fast(
         || (efm->aot_fn != NULL && vm->aot_depth >= IBEX_AOT_MAX_DEPTH), 0)) return 0;
 
     uint32_t enregs = (efm->num_regs > 2u) ? (uint32_t)efm->num_regs : 2u;
-    if (__builtin_expect(fp + 2 >= vm->frames_end
+    if (__builtin_expect(fp + 2 >= vm->frames_end || ibex_native_stack_low(vm)
         || (size_t)(vm->reg_stack_end - (fp->regs + fp->num_regs)) < 4u + (size_t)enregs, 0)) return 0;
 
     uint32_t budget = *io_budget;
@@ -1113,7 +1114,7 @@ int ibex_try_iter_next_closure_fast(
     uint16_t cnregs = cfm->num_regs;
     CallFrame *cfp = fp + 1;
     uint64_t *cregs = fp->regs + fp->num_regs;
-    if (__builtin_expect(cfp >= vm->frames_end
+    if (__builtin_expect(cfp >= vm->frames_end || ibex_native_stack_low(vm)
         || (size_t)(vm->reg_stack_end - cregs) < (size_t)cnregs, 0)) return 0;
 
     if (cnregs > 0u) fill_undef_regs(cregs, 0u, cnregs);

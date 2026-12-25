@@ -290,7 +290,7 @@ struct VmState {
 #if defined(IBEX_JIT) || defined(__aarch64__)
     struct { uint64_t numbers[2]; uint32_t strings[2]; } decimals;
 #endif
-    uint32_t *lean_sp, *lean_base, *lean_end; uintptr_t lean_limit; const void *lean_owner; uint32_t lean_deep_chain;
+    uint32_t *lean_sp, *lean_base, *lean_end; uintptr_t lean_limit; const void *lean_owner; uint32_t lean_deep_chain; uintptr_t native_low, native_reserve;
 #ifdef IBEX_HOST_ASYNC_CONTEXT
     uint32_t async_context_atom;
 #endif

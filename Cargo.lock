@@ -1408,6 +1408,7 @@ dependencies = [
  "ibex-intl",
  "ibex-value",
  "icu_properties",
+ "libc",
  "unicode-normalization",
  "zmij_ecma",
 ]
