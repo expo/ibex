@@ -6,6 +6,7 @@
 
 #![allow(clippy::missing_safety_doc)]
 
+mod base64;
 pub mod error;
 pub mod fast;
 pub mod handles;
@@ -13,6 +14,7 @@ pub mod host_bridge;
 pub mod host_object;
 pub mod native_state;
 pub mod objects;
+pub mod prewarm;
 pub mod values;
 
 use crate::error::{
@@ -140,146 +142,6 @@ fn read_source_url(ptr: *const c_char, len: usize) -> String {
     String::from_utf8_lossy(slice).into_owned()
 }
 
-fn value_to_utf16_units(vm: &mut Vm, val: Value) -> Result<Vec<u16>, Value> {
-    if val.is_string()
-        && let Some(p) = val.as_ptr()
-    {
-        return Ok(unsafe { ibex_vm::string::heap_string_to_utf16_units(&vm.heap, p) });
-    }
-    let s = ibex_vm::coerce::to_string_val(vm, val)?;
-    Ok(s.encode_utf16().collect())
-}
-
-fn base64_encode(bytes: &[u8]) -> Vec<u8> {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = Vec::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
-        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
-        let n = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((n >> 18) & 63) as usize]);
-        out.push(TABLE[((n >> 12) & 63) as usize]);
-        out.push(if chunk.len() > 1 {
-            TABLE[((n >> 6) & 63) as usize]
-        } else {
-            b'='
-        });
-        out.push(if chunk.len() > 2 {
-            TABLE[(n & 63) as usize]
-        } else {
-            b'='
-        });
-    }
-    out
-}
-
-fn base64_decode_whatwg(units: &[u16]) -> Result<Vec<u8>, ()> {
-    let mut clean: Vec<u8> = Vec::with_capacity(units.len());
-    for &u in units {
-        match u {
-            0x09 | 0x0A | 0x0C | 0x0D | 0x20 => continue,
-            0x00..=0x7F => clean.push(u as u8),
-            _ => return Err(()),
-        }
-    }
-    if clean.len().is_multiple_of(4) {
-        if clean.ends_with(b"==") {
-            clean.truncate(clean.len() - 2);
-        } else if clean.ends_with(b"=") {
-            clean.truncate(clean.len() - 1);
-        }
-    }
-    if clean.len() % 4 == 1 {
-        return Err(());
-    }
-    let mut out = Vec::with_capacity((clean.len() * 3) / 4);
-    let mut buf: u32 = 0;
-    let mut bits: u32 = 0;
-    for b in clean {
-        let v: u32 = match b {
-            b'A'..=b'Z' => (b - b'A') as u32,
-            b'a'..=b'z' => (b - b'a' + 26) as u32,
-            b'0'..=b'9' => (b - b'0' + 52) as u32,
-            b'+' => 62,
-            b'/' => 63,
-            _ => return Err(()),
-        };
-        buf = (buf << 6) | v;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push(((buf >> bits) & 0xFF) as u8);
-        }
-    }
-    Ok(out)
-}
-
-fn base64_global_dispatch(
-    vm: &mut Vm,
-    _this: Value,
-    args: &[Value],
-    op_id: u16,
-) -> Result<Value, Value> {
-    match op_id {
-        0 => {
-            if args.is_empty() {
-                return Err(vm.make_type_error("atob requires 1 argument"));
-            }
-            let units = value_to_utf16_units(vm, args[0])?;
-            let bytes = base64_decode_whatwg(&units).map_err(|()| {
-                vm.make_error_with_proto(
-                    vm.roots.intrinsics.error_proto,
-                    "InvalidCharacterError",
-                    "The string to be decoded is not correctly encoded.",
-                )
-            })?;
-            let sp = vm
-                .alloc_ascii(&bytes)
-                .map_err(|_| vm.make_range_error("Out of memory"))?;
-            Ok(Value::from_string(sp))
-        }
-        1 => {
-            if args.is_empty() {
-                return Err(vm.make_type_error("btoa requires 1 argument"));
-            }
-            let units = value_to_utf16_units(vm, args[0])?;
-            let mut bytes = Vec::with_capacity(units.len());
-            for u in units {
-                if u > 0xFF {
-                    return Err(vm.make_error_with_proto(
-                        vm.roots.intrinsics.error_proto,
-                        "InvalidCharacterError",
-                        "The string to be encoded contains characters outside of the Latin1 range.",
-                    ));
-                }
-                bytes.push(u as u8);
-            }
-            let encoded = base64_encode(&bytes);
-            let sp = vm
-                .alloc_ascii(&encoded)
-                .map_err(|_| vm.make_range_error("Out of memory"))?;
-            Ok(Value::from_string(sp))
-        }
-        _ => Ok(Value::UNDEFINED),
-    }
-}
-
-fn install_base64_globals(vm: &mut Vm) -> Result<(), ()> {
-    let mod_id = ibex_vm::host::register_external_native(vm, base64_global_dispatch);
-    for (name, op_id) in [("atob", 0u16), ("btoa", 1u16)] {
-        let mut scope = vm.root_scope();
-        let fn_ptr = ibex_vm::host::alloc_external_native_fn(scope.vm(), name, mod_id, op_id)
-            .map_err(|_| ())?;
-        let h_fn = scope.root(Value::from_object(fn_ptr));
-        let atom = scope.vm().roots.atoms.intern(name);
-        let global = scope.vm_ref().roots.intrinsics.global_obj;
-        let fv = scope.get(h_fn);
-        ibex_vm::object::put_own_prop_unchecked(scope.vm(), global, atom, fv).map_err(|_| ())?;
-    }
-    Ok(())
-}
-
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ibex_jsi_runtime_create(max_heap_bytes: usize) -> *mut IbexJsiRuntime {
     let cfg = VmConfig {
@@ -289,6 +151,8 @@ pub unsafe extern "C" fn ibex_jsi_runtime_create(max_heap_bytes: usize) -> *mut 
         // direct-threading maps dirty ~6 MiB of 16 KiB pages at startup; keep mobile
         // JSI runtimes on ordinary dispatch (`LLP 0001` §3.4, `LLP 0038`).
         max_dispatch_map_bytes: 0,
+        classify_shortcuts: false,
+        lazy_intrinsics: true,
         max_heap_bytes: if max_heap_bytes > 0 {
             max_heap_bytes
         } else {
@@ -359,7 +223,7 @@ pub unsafe extern "C" fn ibex_jsi_runtime_create(max_heap_bytes: usize) -> *mut 
         });
     }
 
-    if install_base64_globals(&mut vm).is_err() {
+    if base64::install_base64_globals(&mut vm).is_err() {
         return ptr::null_mut();
     }
 
@@ -556,6 +420,9 @@ unsafe fn eval_chunks(
     out: *mut IbexJsiValue,
     err: *mut IbexJsiError,
 ) -> u32 {
+    if chunks.len() > 1 {
+        return unsafe { crate::prewarm::eval_chunks_pipelined(rt, chunks, out, err) };
+    }
     let mut last_val = Value::UNDEFINED;
     for ibc in chunks {
         match rt
@@ -594,6 +461,9 @@ pub unsafe extern "C" fn ibex_jsi_eval(
     } else {
         unsafe { std::slice::from_raw_parts(data, len) }
     };
+    if let Some(job) = crate::prewarm::try_take_matching(bytes) {
+        return unsafe { crate::prewarm::eval_prewarm_job(rt, job, out, err) };
+    }
     let url = read_source_url(source_url, source_url_len);
     let chunks = match compile_or_validate_ibc_chunks(bytes, &url) {
         Ok(chunks) => chunks,
@@ -637,6 +507,10 @@ pub unsafe extern "C" fn ibex_jsi_eval_buffer(
     }
     let rt = unsafe { &*rt };
     rt.drain_released_handles();
+    if let Some(job) = crate::prewarm::try_take_matching(&root) {
+        drop(root);
+        return unsafe { crate::prewarm::eval_prewarm_job(rt, job, out, err) };
+    }
     let url = read_source_url(source_url, source_url_len);
     let chunks = match compile_or_validate_module_bytes(root, &url) {
         Ok(chunks) => chunks,
@@ -655,17 +529,13 @@ unsafe fn prepare_chunks(
     chunks: Vec<HeaderVerifiedModule>,
     err: *mut IbexJsiError,
 ) -> *mut IbexJsiPreparedScript {
-    let mut modules = Vec::with_capacity(chunks.len());
-    for ibc in chunks {
-        match ibex_vm::VerifiedModule::from_header_verified(ibc) {
-            Ok(module) => modules.push(module),
-            Err(e) => {
-                unsafe { set_native_error(err, &e.to_string()) };
-                return ptr::null_mut();
-            }
+    match crate::prewarm::verify_chunks_parallel(chunks) {
+        Ok(modules) => Box::into_raw(Box::new(IbexJsiPreparedScript { modules })),
+        Err(msg) => {
+            unsafe { set_native_error(err, &msg) };
+            ptr::null_mut()
         }
     }
-    Box::into_raw(Box::new(IbexJsiPreparedScript { modules }))
 }
 
 #[unsafe(no_mangle)]

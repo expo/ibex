@@ -1,6 +1,9 @@
 #import "IbexRuntimeFactory.h"
 
 #include "ibex/IbexRuntime.h"
+#include "ibex_jsi.h"
+
+#include <cstring>
 
 #include <cxxreact/MessageQueueThread.h>
 #include <jsi/jsi.h>
@@ -60,6 +63,13 @@ JSRuntimeFactoryRef jsrt_create_ibex_factory(void) {
 JSRuntimeFactoryRef jsrt_create_ibex_factory_with_heap_limit(size_t max_heap_bytes) {
   return reinterpret_cast<JSRuntimeFactoryRef>(
       new facebook::react::RCTIbexInstance(max_heap_bytes));
+}
+
+void jsrt_prewarm_ibex_bundle_path(const char* file_path) {
+  if (file_path == nullptr || file_path[0] == '\0') {
+    return;
+  }
+  ibex_jsi_prewarm_file(file_path, std::strlen(file_path));
 }
 
 } // extern "C"
