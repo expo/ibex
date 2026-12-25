@@ -95,6 +95,10 @@ The [shared test helper](../crates/ibex-aot/tests/util/runtime.rs) accepts
 `IBEX_AOT_RT_LIB` only in suites that permit an explicit runtime. The PIC
 and object suites always build their own.
 
+Each test process links through its own hard link to that library. Cargo
+removes and restores the file on every build, even with nothing to compile,
+and some tests start their own binary, which builds again while others link.
+
 ## Settled Decisions (Post Blind Panel)
 
 All three blind reviewers (Claude, Gemini, Codex `gpt-6.2-astra`) converged on the same core architecture and surfaced six P0 invariants that bind the implementation:
