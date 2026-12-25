@@ -662,8 +662,25 @@ fn get_prop_result_with_getter(
     let hdr = unsafe { *(raw as *const CellHeader) };
     match hdr.kind() {
         Some(CellKind::Object) => {
-            let shape_id = hdr.extra;
-            if let Some(desc) = vm.shapes.lookup(shape_id, atom) {
+            let mut ptr = ptr;
+            let mut raw = raw;
+            let mut hdr = hdr;
+            let mut shape_id = hdr.extra;
+            let mut own_desc = vm.shapes.lookup(shape_id, atom);
+            if own_desc.is_none()
+                && ptr == vm.roots.intrinsics.global_obj
+                && vm.lazy_globals_mask != 0
+                && vm.try_resolve_lazy_global(atom)
+                    .map_err(|_| vm.make_range_error("Out of memory"))?
+            {
+                ptr = vm.roots.intrinsics.global_obj;
+                raw = vm.heap.ptr_to_raw(ptr);
+                hdr = unsafe { *(raw as *const CellHeader) };
+                shape_id = hdr.extra;
+                own_desc = vm.shapes.lookup(shape_id, atom);
+            }
+            if let Some(desc) = own_desc {
+                let receiver = Value::from_object(ptr);
                 if (desc.attrs & PROP_ACCESSOR) != 0 {
                     let slot_val = read_own_slot(vm, ptr, desc.slot);
                     if crate::es2024_wave2::try_record_getter_pic(vm, shape_id, None, desc.slot, slot_val, pic, getter) {
@@ -682,6 +699,7 @@ fn get_prop_result_with_getter(
                 }
                 return Ok(read_own_slot(vm, ptr, desc.slot));
             }
+            let receiver = Value::from_object(ptr);
             let pic = match crate::es2024_ops::boxed_string_key(vm, receiver, atom) {
                 Some((Some(s), idx)) => return crate::es2024_ops::boxed_string_get_index(vm, s, idx),
                 Some((None, _)) => None,
@@ -933,7 +951,7 @@ pub(crate) fn lookup_proto_chain(
 
 fn lookup_proto_with_getter(
     vm: &mut Vm,
-    receiver: Value,
+    mut receiver: Value,
     mut cur: HeapPtr32,
     atom: u32,
     pic: Option<&mut Pic4>,
@@ -955,11 +973,30 @@ fn lookup_proto_with_getter(
             vm.state.lean_deep_chain = 1;
             hops = 0;
         }
-        let raw = vm.heap.ptr_to_raw(cur);
-        let hdr = unsafe { *(raw as *const CellHeader) };
+        let mut raw = vm.heap.ptr_to_raw(cur);
+        let mut hdr = unsafe { *(raw as *const CellHeader) };
         if hdr.kind() == Some(CellKind::Object) {
-            let sh = hdr.extra;
-            if let Some(desc) = vm.shapes.lookup(sh, atom) {
+            let mut sh = hdr.extra;
+            let mut own_desc = vm.shapes.lookup(sh, atom);
+            if own_desc.is_none()
+                && cur == vm.roots.intrinsics.global_obj
+                && vm.lazy_globals_mask != 0
+            {
+                let saved = vm.push_root(receiver);
+                let resolved = vm
+                    .try_resolve_lazy_global(atom)
+                    .map_err(|_| vm.make_range_error("Out of memory"));
+                receiver = vm.root_at(saved);
+                vm.pop_roots(saved);
+                if resolved? {
+                    cur = vm.roots.intrinsics.global_obj;
+                    raw = vm.heap.ptr_to_raw(cur);
+                    hdr = unsafe { *(raw as *const CellHeader) };
+                    sh = hdr.extra;
+                    own_desc = vm.shapes.lookup(sh, atom);
+                }
+            }
+            if let Some(desc) = own_desc {
                 if (desc.attrs & PROP_ACCESSOR) != 0 {
                     let slot_val = read_own_slot(vm, cur, desc.slot);
                     if all_objects {
@@ -1095,6 +1132,13 @@ pub fn delete_prop_by_atom(vm: &mut Vm, receiver: Value, atom: u32) -> bool {
     let obj_ptr = match hdr.kind() {
         Some(CellKind::Object) => {
             if crate::es2024_ops::boxed_string_atom(vm, receiver, atom).is_some() { return false; }
+            if ptr == vm.roots.intrinsics.global_obj
+                && vm.lazy_globals_mask != 0
+                && vm.shapes.lookup(hdr.extra, atom).is_none()
+                && vm.suppress_lazy_global(atom)
+            {
+                return true;
+            }
             ptr
         }
         Some(CellKind::TypedArray) => {

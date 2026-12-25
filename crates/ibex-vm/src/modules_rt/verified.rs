@@ -67,37 +67,39 @@ impl Vm {
                 f.ics = m.ic_arena.alloc(meta.num_ics as usize);
             }
         }
-        let classify = meta.exc_count == 0;
-        #[cfg(feature = "jit")]
-        let classify = classify && self.jit_compile_hook.is_some();
-        if classify && m.funcs[idx].num_ics == 0 {
-            await_executor::classify(&mut m.funcs[idx], code);
-        }
-        #[cfg(feature = "jit")]
-        if classify && m.funcs[idx].num_ics != 0 {
-            initializer::classify(&mut m.funcs[idx], code, self.heap.max_heap_bytes);
-        }
-        #[cfg(all(not(feature = "jit"), target_arch = "aarch64"))]
-        {
-            let f = &mut m.funcs[idx];
-            let handlers = meta.exc_count;
-            if f.pad0 == 0 {
-                crate::rest_index::classify(f, code, handlers);
+        if self.classify_shortcuts {
+            let classify = meta.exc_count == 0;
+            #[cfg(feature = "jit")]
+            let classify = classify && self.jit_compile_hook.is_some();
+            if classify && m.funcs[idx].num_ics == 0 {
+                await_executor::classify(&mut m.funcs[idx], code);
             }
-            crate::record_diff::classify(f, code, handlers);
-            #[cfg(any(target_os = "macos", target_os = "ios", target_os = "android"))]
-            if f.pad0 == 0 {
-                interpreter::classify(f, code, &view, classify, fn_id);
+            #[cfg(feature = "jit")]
+            if classify && m.funcs[idx].num_ics != 0 {
+                initializer::classify(&mut m.funcs[idx], code, self.heap.max_heap_bytes);
             }
-        }
-        #[cfg(all(not(feature = "jit"), target_arch = "aarch64", target_vendor = "apple"))]
-        if meta.exc_count == 0 && m.funcs[idx].pad0 == 0 && m.funcs[idx].aot_fn.is_none() {
-            let f = &mut m.funcs[idx];
-            if super::limit::limit_guard(f, code) {
-                f.pad0 = super::limit::LIMIT_GUARD;
-            } else if let Some((kind, data)) = verified_method(&meta, f, code) {
-                f.pad0 = kind;
-                f.pad1 = data;
+            #[cfg(all(not(feature = "jit"), target_arch = "aarch64"))]
+            {
+                let f = &mut m.funcs[idx];
+                let handlers = meta.exc_count;
+                if f.pad0 == 0 {
+                    crate::rest_index::classify(f, code, handlers);
+                }
+                crate::record_diff::classify(f, code, handlers);
+                #[cfg(any(target_os = "macos", target_os = "ios", target_os = "android"))]
+                if f.pad0 == 0 {
+                    interpreter::classify(f, code, &view, classify, fn_id);
+                }
+            }
+            #[cfg(all(not(feature = "jit"), target_arch = "aarch64", target_vendor = "apple"))]
+            if meta.exc_count == 0 && m.funcs[idx].pad0 == 0 && m.funcs[idx].aot_fn.is_none() {
+                let f = &mut m.funcs[idx];
+                if super::limit::limit_guard(f, code) {
+                    f.pad0 = super::limit::LIMIT_GUARD;
+                } else if let Some((kind, data)) = verified_method(&meta, f, code) {
+                    f.pad0 = kind;
+                    f.pad1 = data;
+                }
             }
         }
         #[cfg(ibex_direct_dispatch)]

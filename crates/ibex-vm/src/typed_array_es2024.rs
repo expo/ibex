@@ -43,6 +43,11 @@ pub fn valid_ta_index(vm: &Vm, ta_ptr: HeapPtr32, n: f64) -> Option<usize> {
 
 /// Look up the intrinsic TypedArray constructor function for `kind` (never touches `globalThis`).
 pub fn default_ta_ctor(vm: &mut Vm, kind: TypedArrayKind) -> Value {
+    if let Some(slot) = crate::typed_array::extra_ta_slot(kind)
+        && vm.roots.intrinsics.extra_ta_ctors[slot].is_null()
+    {
+        let _ = crate::subsystems_init::ensure_extra_ta_slot(vm, slot);
+    }
     let intr = &vm.roots.intrinsics;
     let ptr = match kind {
         TypedArrayKind::Uint8 => intr.uint8_array_ctor,

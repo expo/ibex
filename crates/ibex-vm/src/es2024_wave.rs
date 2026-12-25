@@ -1422,28 +1422,9 @@ pub(crate) fn init_wave_intrinsics(vm: &mut Vm) -> Result<(), ibex_heap::OutOfMe
         def_attrs_oom(vm, vm.root_at(r_t).as_ptr().unwrap(), &sym_tag_k, Value::from_string(tag_s), false, false, true)?;
         vm.pop_roots(r_t);
     }
-    // Reflect[Symbol.toStringTag] = "Reflect" & DataView.prototype[Symbol.toStringTag] = "DataView"
-    let g = Value::from_object(vm.roots.intrinsics.global_obj);
-    let a_reflect = vm.roots.atoms.intern("Reflect");
-    let refl_v = get_prop_by_atom(vm, g, a_reflect);
-    if refl_v.is_object() {
-        let r_t = vm.push_root(refl_v);
-        let tag_s = vm.alloc_ascii(b"Reflect")?;
-        def_attrs_oom(vm, vm.root_at(r_t).as_ptr().unwrap(), &sym_tag_k, Value::from_string(tag_s), false, false, true)?;
-        vm.pop_roots(r_t);
-    }
-    let g = Value::from_object(vm.roots.intrinsics.global_obj);
-    let a_dv = vm.roots.atoms.intern("DataView");
-    let dv_v = get_prop_by_atom(vm, g, a_dv);
-    if dv_v.is_object() {
-        let dvp_v = get_prop_by_atom(vm, dv_v, vm.wk.prototype);
-        if dvp_v.is_object() {
-            let r_t = vm.push_root(dvp_v);
-            let tag_s = vm.alloc_ascii(b"DataView")?;
-            def_attrs_oom(vm, vm.root_at(r_t).as_ptr().unwrap(), &sym_tag_k, Value::from_string(tag_s), false, false, true)?;
-            vm.pop_roots(r_t);
-        }
-    }
+    // Reflect[Symbol.toStringTag] and DataView.prototype[Symbol.toStringTag] are installed
+    // when those lazy globals materialize (`lazy_globals::init_reflect_intrinsic`,
+    // `dataview::init_dataview_intrinsics`).
     // ES2024 primitive wrapper prototypes carry default [[NumberData]]/[[BooleanData]]/[[StringData]]
     let a_pv = vm.roots.atoms.intern_internal(crate::es2024_ops::PRIM_VALUE_KEY);
     let np = vm.roots.intrinsics.number_proto;

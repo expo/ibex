@@ -141,6 +141,7 @@ pub fn read_own_prop_value(
 // ============================================================================
 
 pub fn freeze_object(vm: &mut Vm, ptr: HeapPtr32) {
+    let ptr = crate::lazy_globals::materialize_if_global(vm, ptr);
     let raw = vm.heap.ptr_to_raw(ptr);
     let hdr = unsafe { *(raw as *const CellHeader) };
     unsafe { (*(raw as *mut CellHeader)).meta |= FLAG_FROZEN; }
@@ -173,6 +174,7 @@ pub fn freeze_object(vm: &mut Vm, ptr: HeapPtr32) {
 }
 
 pub(crate) fn apply_integrity_flags(vm: &mut Vm, ptr: HeapPtr32, set_flags: u16, clear_attrs: u8) {
+    let ptr = crate::lazy_globals::materialize_if_global(vm, ptr);
     let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
     let target = if hdr.kind() == Some(CellKind::Object) {
         ptr
@@ -867,6 +869,8 @@ pub(crate) fn define_property_parsed(
         }
     };
     let target_r = vm.push_root(Value::from_object(target_ptr));
+    if let Err(e) = crate::lazy_globals::prepare_define_on_global(vm, target_r, atom, &pd) { vm.pop_roots(saved); return Err(e); }
+    let target_ptr = vm.root_at(target_r).as_ptr().unwrap();
     let shape_id = unsafe { (*(vm.heap.ptr_to_raw(target_ptr) as *const ObjectCell)).header.extra };
     let cur_opt = vm.shapes.lookup(shape_id, atom);
 
@@ -1131,7 +1135,7 @@ pub fn builtin_get_own_property_descriptor(
     let ptr = scope.get_ptr(h_obj);
     let hdr = unsafe { *(scope.vm_ref().heap.ptr_to_raw(ptr) as *const CellHeader) };
     let props_ptr = match hdr.kind() {
-        Some(CellKind::Object) => ptr,
+        Some(CellKind::Object) => crate::lazy_globals::resolve_if_global(scope.vm(), ptr, atom)?,
         Some(CellKind::Array) => {
             if atom == scope.vm_ref().wk.length {
                 let w = crate::object_es2024::is_array_length_writable(scope.vm_ref(), ptr);
@@ -1460,6 +1464,7 @@ pub fn has_own_property(vm: &mut Vm, target: Value, key: Value) -> bool {
     match hdr.kind() {
         Some(CellKind::Object) => {
             vm.shapes.lookup(hdr.extra, atom).is_some()
+                || (ptr == vm.roots.intrinsics.global_obj && vm.has_pending_lazy_global(atom))
                 || crate::es2024_ops::boxed_string_atom(vm, target, atom).is_some()
         }
         Some(CellKind::Array) => atom == vm.wk.length || aux_has(vm, ptr),

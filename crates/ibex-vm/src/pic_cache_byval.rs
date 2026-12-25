@@ -40,6 +40,11 @@ pub fn collect_own_property_names_impl(vm: &Vm, target: Value) -> Vec<OwnPropKey
                     out.push(OwnPropKey::Atom(atom));
                 }
             }
+            if ptr == vm.roots.intrinsics.global_obj && vm.lazy_globals_mask != 0 {
+                for name in vm.pending_lazy_global_names() {
+                    out.push(OwnPropKey::Str(name.to_owned()));
+                }
+            }
         }
         Some(CellKind::Array) => {
             let len = crate::array::array_len(vm, ptr);
@@ -469,9 +474,13 @@ pub(crate) fn try_reflect_get_fast_and_cache(
         return Some(Err(vm.make_range_error("Out of memory")));
     }
     if target == recv {
+        let gc_before = vm.heap.minor_gcs.wrapping_add(vm.heap.major_gcs);
         let mut tmp = crate::abi::Pic4::default();
         let res = crate::object::get_prop_result(vm, target, atom, Some(&mut tmp));
-        if res.is_ok() && vm.shapes.proto_epoch == epoch_before {
+        if res.is_ok()
+            && vm.shapes.proto_epoch == epoch_before
+            && vm.heap.minor_gcs.wrapping_add(vm.heap.major_gcs) == gc_before
+        {
             record_by_val_get_from_pic(vm, ptr, sh, key_ptr, atom, tmp.entries[0]);
         }
         return Some(res);
@@ -489,6 +498,9 @@ pub(crate) fn try_reflect_get_fast_and_cache(
             record_by_val_get(vm, sh, key_ptr, (crate::abi::PIC_OWN_INLINE << 24) | desc.slot, 0);
         }
         return Some(Ok(val));
+    }
+    if ptr == vm.roots.intrinsics.global_obj && vm.has_pending_lazy_global(atom) {
+        return None;
     }
     let is_dict = vm.shapes.is_dict(sh);
     let mut cur = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ObjectCell)).proto };
@@ -525,6 +537,9 @@ pub(crate) fn try_reflect_get_fast_and_cache(
                 record_by_val_get(vm, sh, key_ptr, (pk << 24) | desc.slot, cur.raw());
             }
             return Some(Ok(val));
+        }
+        if cur == vm.roots.intrinsics.global_obj && vm.has_pending_lazy_global(atom) {
+            return None;
         }
         cur = unsafe { (*(vm.heap.ptr_to_raw(cur) as *const ObjectCell)).proto };
     }

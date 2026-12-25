@@ -600,46 +600,70 @@ fn init_typed_array_subsys(vm: &mut Vm) -> Result<(), OutOfMemory> {
     }
     let v = Value::from_object(vm.roots.intrinsics.array_buffer_ctor);
     def_non_enum_val(vm, vm.roots.intrinsics.global_obj, "ArrayBuffer", v)?;
-
-    for (ta_slot, (n, id, bpe)) in [
-        ("Int8Array", BuiltinId::Int8ArrayCtor, 1.0f64),
-        ("Uint8ClampedArray", BuiltinId::Uint8ClampedArrayCtor, 1.0),
-        ("Int16Array", BuiltinId::Int16ArrayCtor, 2.0),
-        ("Uint16Array", BuiltinId::Uint16ArrayCtor, 2.0),
-        ("Uint32Array", BuiltinId::Uint32ArrayCtor, 4.0),
-        ("Float32Array", BuiltinId::Float32ArrayCtor, 4.0),
-        ("BigInt64Array", BuiltinId::BigInt64ArrayCtor, 8.0),
-        ("BigUint64Array", BuiltinId::BigUint64ArrayCtor, 8.0),
-        ("Float16Array", BuiltinId::Float16ArrayCtor, 2.0),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let ctor = alloc_native_fn(vm, id as u32, n, 0)?;
-        let saved = vm.push_root(Value::from_object(ctor));
-        let _ = crate::object::set_prototype_of(vm, ctor, vm.root_at(r_ta_ctor).as_ptr().unwrap());
-        let tap = vm.root_at(r_ta_proto).as_ptr().unwrap();
-        let proto = alloc_object_with_proto(vm, tap, 4)?;
-        let r_proto = vm.push_root(Value::from_object(proto));
-        let c_live = vm.root_at(saved).as_ptr().unwrap();
-        let p_live = vm.root_at(r_proto).as_ptr().unwrap();
-        def_prop_attrs(vm, c_live, "prototype", Value::from_object(p_live), false, false, false)?;
-        let c_live = vm.root_at(saved);
-        let p_live = vm.root_at(r_proto).as_ptr().unwrap();
-        def_non_enum_val(vm, p_live, "constructor", c_live)?;
-        let p_live = vm.root_at(r_proto).as_ptr().unwrap();
-        def_prop_attrs(vm, p_live, "BYTES_PER_ELEMENT", Value::from_f64(bpe), false, false, false)?;
-        let c_live = vm.root_at(saved).as_ptr().unwrap();
-        def_prop_attrs(vm, c_live, "BYTES_PER_ELEMENT", Value::from_f64(bpe), false, false, false)?;
-        vm.roots.intrinsics.extra_ta_protos[ta_slot] = vm.root_at(r_proto).as_ptr().unwrap();
-        vm.roots.intrinsics.extra_ta_ctors[ta_slot] = vm.root_at(saved).as_ptr().unwrap();
-        let c_live = vm.root_at(saved);
-        vm.pop_roots(saved);
-        def_non_enum_val(vm, vm.roots.intrinsics.global_obj, n, c_live)?;
-    }
     vm.pop_roots(r_ta_proto);
-    crate::dataview::init_dataview_intrinsics(vm)?;
     Ok(())
+}
+
+const EXTRA_TA_SPECS: [(&str, BuiltinId, f64); 9] = [
+    ("Int8Array", BuiltinId::Int8ArrayCtor, 1.0),
+    ("Uint8ClampedArray", BuiltinId::Uint8ClampedArrayCtor, 1.0),
+    ("Int16Array", BuiltinId::Int16ArrayCtor, 2.0),
+    ("Uint16Array", BuiltinId::Uint16ArrayCtor, 2.0),
+    ("Uint32Array", BuiltinId::Uint32ArrayCtor, 4.0),
+    ("Float32Array", BuiltinId::Float32ArrayCtor, 4.0),
+    ("BigInt64Array", BuiltinId::BigInt64ArrayCtor, 8.0),
+    ("BigUint64Array", BuiltinId::BigUint64ArrayCtor, 8.0),
+    ("Float16Array", BuiltinId::Float16ArrayCtor, 2.0),
+];
+
+/// Ensure `extra_ta_protos[slot]` and `extra_ta_ctors[slot]` are allocated without touching `globalThis`.
+pub(crate) fn ensure_extra_ta_slot(vm: &mut Vm, slot: usize) -> Result<HeapPtr32, OutOfMemory> {
+    let existing = vm.roots.intrinsics.extra_ta_ctors[slot];
+    if !existing.is_null() {
+        return Ok(existing);
+    }
+    let (n, id, bpe) = EXTRA_TA_SPECS[slot];
+    let ta_ctor = crate::object::prototype_of(vm, Value::from_object(vm.roots.intrinsics.uint8_array_ctor));
+    let ta_proto = crate::object::prototype_of(vm, Value::from_object(vm.roots.intrinsics.uint8_array_proto));
+    let r_ta_ctor = vm.push_root(Value::from_object(ta_ctor));
+    let r_ta_proto = vm.push_root(Value::from_object(ta_proto));
+    let ctor = alloc_native_fn(vm, id as u32, n, 0)?;
+    let saved = vm.push_root(Value::from_object(ctor));
+    let _ = crate::object::set_prototype_of(vm, ctor, vm.root_at(r_ta_ctor).as_ptr().unwrap());
+    let tap = vm.root_at(r_ta_proto).as_ptr().unwrap();
+    let proto = alloc_object_with_proto(vm, tap, 4)?;
+    let r_proto = vm.push_root(Value::from_object(proto));
+    let c_live = vm.root_at(saved).as_ptr().unwrap();
+    let p_live = vm.root_at(r_proto).as_ptr().unwrap();
+    def_prop_attrs(vm, c_live, "prototype", Value::from_object(p_live), false, false, false)?;
+    let c_live = vm.root_at(saved);
+    let p_live = vm.root_at(r_proto).as_ptr().unwrap();
+    def_non_enum_val(vm, p_live, "constructor", c_live)?;
+    let p_live = vm.root_at(r_proto).as_ptr().unwrap();
+    def_prop_attrs(vm, p_live, "BYTES_PER_ELEMENT", Value::from_f64(bpe), false, false, false)?;
+    let c_live = vm.root_at(saved).as_ptr().unwrap();
+    def_prop_attrs(vm, c_live, "BYTES_PER_ELEMENT", Value::from_f64(bpe), false, false, false)?;
+    let p_ptr = vm.root_at(r_proto).as_ptr().unwrap();
+    let c_ptr = vm.root_at(saved).as_ptr().unwrap();
+    crate::object::mark_as_prototype_chain(vm, p_ptr);
+    vm.roots.intrinsics.extra_ta_protos[slot] = p_ptr;
+    vm.roots.intrinsics.extra_ta_ctors[slot] = c_ptr;
+    vm.pop_roots(r_ta_ctor);
+    Ok(c_ptr)
+}
+
+fn init_typed_array_lazy(vm: &mut Vm, id: u8) -> Result<(), OutOfMemory> {
+    if id == 9 {
+        return crate::dataview::init_dataview_intrinsics(vm);
+    }
+    let slot = id as usize;
+    let ctor = ensure_extra_ta_slot(vm, slot)?;
+    def_non_enum_val(
+        vm,
+        vm.roots.intrinsics.global_obj,
+        EXTRA_TA_SPECS[slot].0,
+        Value::from_object(ctor),
+    )
 }
 
 fn call_typed_array_subsys(
@@ -901,6 +925,7 @@ pub static TYPED_ARRAY_HOOKS: TypedArrayHooks = TypedArrayHooks {
     is_dataview: crate::dataview::is_dataview,
     clone_ta: clone_typed_array_subsys,
     clone_dataview: clone_dataview_subsys,
+    init_lazy: init_typed_array_lazy,
 };
 
 // ---------------------------------------------------------------------------
@@ -914,8 +939,6 @@ fn init_collections_subsys(vm: &mut Vm) -> Result<(), OutOfMemory> {
     vm.roots.intrinsics.set_proto = alloc_object_with_proto(vm, op, 20)?;
     let op = vm.roots.intrinsics.object_proto;
     vm.roots.intrinsics.weakmap_proto = alloc_object_with_proto(vm, op, 8)?;
-    let op = vm.roots.intrinsics.object_proto;
-    vm.roots.intrinsics.weakset_proto = alloc_object_with_proto(vm, op, 8)?;
     let op = vm.roots.intrinsics.object_proto;
     vm.roots.intrinsics.weakref_proto = alloc_object_with_proto(vm, op, 4)?;
 
@@ -997,17 +1020,6 @@ fn init_collections_subsys(vm: &mut Vm) -> Result<(), OutOfMemory> {
     let wmp = vm.roots.intrinsics.weakmap_proto;
     def_prop_attrs(vm, vm.roots.intrinsics.weakmap_ctor, "prototype", Value::from_object(wmp), false, false, false)?;
 
-    for (n, id) in [
-        ("add", BuiltinId::WeakSetAdd),
-        ("has", BuiltinId::WeakSetHas),
-        ("delete", BuiltinId::WeakSetDelete),
-    ] {
-        def_method(vm, vm.roots.intrinsics.weakset_proto, n, id)?;
-    }
-    vm.roots.intrinsics.weakset_ctor = alloc_native_fn(vm, BuiltinId::WeakSetCtor as u32, "WeakSet", 0)?;
-    let wsp = vm.roots.intrinsics.weakset_proto;
-    def_prop_attrs(vm, vm.roots.intrinsics.weakset_ctor, "prototype", Value::from_object(wsp), false, false, false)?;
-
     def_method(vm, vm.roots.intrinsics.weakref_proto, "deref", BuiltinId::WeakRefDeref)?;
     vm.roots.intrinsics.weakref_ctor = alloc_native_fn(vm, BuiltinId::WeakRefCtor as u32, "WeakRef", 0)?;
     let wrp = vm.roots.intrinsics.weakref_proto;
@@ -1017,7 +1029,6 @@ fn init_collections_subsys(vm: &mut Vm) -> Result<(), OutOfMemory> {
         ("Map", vm.roots.intrinsics.map_ctor),
         ("Set", vm.roots.intrinsics.set_ctor),
         ("WeakMap", vm.roots.intrinsics.weakmap_ctor),
-        ("WeakSet", vm.roots.intrinsics.weakset_ctor),
         ("WeakRef", vm.roots.intrinsics.weakref_ctor),
     ] {
         def_non_enum_val(vm, vm.roots.intrinsics.global_obj, name, Value::from_object(c))?;

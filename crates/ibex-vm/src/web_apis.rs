@@ -7,8 +7,14 @@
 //! side table.
 
 pub(crate) mod finalizers;
-mod legacy;
+mod install;
+pub(crate) mod legacy;
 pub mod normalize;
+
+pub(crate) use install::{
+    install_finalization_registry, install_headers, install_text_decoder, install_text_encoder,
+    install_url, install_url_search_params,
+};
 
 use crate::builtin_ids::BuiltinId;
 use crate::coerce::to_string_val;
@@ -108,184 +114,16 @@ fn def_wa_method(
     put_own_prop_with_attrs(vm, t_live, atom, Value::from_object(fn_ptr), attrs)
 }
 
-fn install_class(
-    vm: &mut Vm,
-    name: &str,
-    ctor_cap: u32,
-    methods: &[(&str, u32)],
-    static_methods: &[(&str, u32)],
-    iter_cap: Option<u32>,
-) -> Result<HeapPtr32, OutOfMemory> {
-    // The methods of a web class are enumerable, and those of an ECMAScript class are not.
-    let attrs = if ctor_cap == finalizers::FIRST { PROP_NON_ENUM } else { PROP_DEFAULT };
-    let op = vm.roots.intrinsics.object_proto;
-    let proto = alloc_object_with_proto(vm, op, (methods.len() + 4) as u16)?;
-    let r_proto = vm.push_root(Value::from_object(proto));
-
-    for &(m_name, cap) in methods {
-        let p = vm.root_at(r_proto).as_ptr().unwrap();
-        def_wa_method(vm, p, m_name, cap, attrs)?;
-    }
-    if let Some(ic) = iter_cap {
-        let fn_ptr = alloc_native_fn(vm, BuiltinId::WebApi as u32, "[Symbol.iterator]", ic)?;
-        let a_iter = vm.roots.atoms.intern_symbol(SYM_ITERATOR);
-        let p = vm.root_at(r_proto).as_ptr().unwrap();
-        put_own_prop_with_attrs(vm, p, a_iter, Value::from_object(fn_ptr), PROP_NON_ENUM)?;
-    }
-    let tag_s = vm.alloc_ascii(name.as_bytes())?;
-    let a_tag = vm.roots.atoms.intern_symbol(SYM_TO_STRING_TAG);
-    put_own_prop_with_attrs(
-        vm,
-        vm.root_at(r_proto).as_ptr().unwrap(),
-        a_tag,
-        Value::from_string(tag_s),
-        PROP_CONFIGURABLE,
-    )?;
-
-    let ctor = alloc_native_fn(vm, BuiltinId::WebApi as u32, name, ctor_cap)?;
-    let r_ctor = vm.push_root(Value::from_object(ctor));
-    for &(s_name, cap) in static_methods {
-        let c = vm.root_at(r_ctor).as_ptr().unwrap();
-        def_wa_method(vm, c, s_name, cap, attrs)?;
-    }
-    let a_proto = vm.wk.prototype;
-    let a_ctor = vm.roots.atoms.intern("constructor");
-    let p_val = vm.root_at(r_proto);
-    put_own_prop_with_attrs(vm, vm.root_at(r_ctor).as_ptr().unwrap(), a_proto, p_val, 0)?;
-    let c_val = vm.root_at(r_ctor);
-    let p_live = vm.root_at(r_proto).as_ptr().unwrap();
-    put_own_prop_with_attrs(vm, p_live, a_ctor, c_val, PROP_NON_ENUM)?;
-
-    let a_name = vm.roots.atoms.intern(name);
-    let g = vm.roots.intrinsics.global_obj;
-    let c_val = vm.root_at(r_ctor);
-    put_own_prop_unchecked(vm, g, a_name, c_val)?;
-    let proto = vm.root_at(r_proto).as_ptr().unwrap();
-    vm.pop_roots(r_proto);
-    Ok(proto)
-}
-
-/// Register `TextEncoder`, `TextDecoder`, `URLSearchParams`, `URL`, and `Headers` on `globalThis`.
+/// Register `TextEncoder`, `TextDecoder`, `URLSearchParams`, `URL`, `Headers`, and
+/// `FinalizationRegistry` on `globalThis` (eager path).
 pub fn init_web_api_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
     legacy::install(vm)?;
-    let protos = alloc_array(vm, 7, ElementsKind::PackedValues)?;
-    let r_protos = vm.push_root(Value::from_object(protos));
-    let tag = Value::from_i32(PROTOS_RECORD);
-    array_push(vm, vm.root_at(r_protos).as_ptr().unwrap(), tag)?;
-    let keep = |vm: &mut Vm, proto: HeapPtr32| {
-        let protos = vm.root_at(r_protos).as_ptr().unwrap();
-        array_push(vm, protos, Value::from_object(proto)).map(drop)
-    };
-    let proto = install_class(
-        vm,
-        "TextEncoder",
-        WA_TEXT_ENCODER_CTOR,
-        &[
-            ("encode", WA_TEXT_ENCODER_ENCODE),
-            ("encodeInto", WA_TEXT_ENCODER_ENCODE_INTO),
-        ],
-        &[],
-        None,
-    )?;
-    keep(vm, proto)?;
-    let proto = install_class(
-        vm,
-        "TextDecoder",
-        WA_TEXT_DECODER_CTOR,
-        &[("decode", WA_TEXT_DECODER_DECODE)],
-        &[],
-        None,
-    )?;
-    keep(vm, proto)?;
-    let proto = install_class(
-        vm,
-        "URLSearchParams",
-        WA_USP_CTOR,
-        &[
-            ("append", WA_USP_APPEND),
-            ("delete", WA_USP_DELETE),
-            ("get", WA_USP_GET),
-            ("getAll", WA_USP_GET_ALL),
-            ("has", WA_USP_HAS),
-            ("set", WA_USP_SET),
-            ("sort", WA_USP_SORT),
-            ("toString", WA_USP_TO_STRING),
-            ("entries", WA_USP_ENTRIES),
-            ("keys", WA_USP_KEYS),
-            ("values", WA_USP_VALUES),
-            ("forEach", WA_USP_FOR_EACH),
-        ],
-        &[],
-        Some(WA_USP_ENTRIES),
-    )?;
-    keep(vm, proto)?;
-    let r_usp = vm.push_root(Value::from_object(proto));
-    let getter = alloc_native_fn(vm, BuiltinId::WebApi as u32, "get size", WA_USP_GET_SIZE)?;
-    let pair =
-        crate::descriptor::alloc_accessor_pair(vm, Value::from_object(getter), Value::UNDEFINED)?;
-    let a_size = vm.roots.atoms.intern("size");
-    let attrs = crate::shape::PROP_ACCESSOR
-        | crate::shape::PROP_CONFIGURABLE
-        | crate::shape::PROP_ENUMERABLE;
-    let usp_proto = vm.root_at(r_usp).as_ptr().unwrap();
-    vm.pop_roots(r_usp);
-    let shape_id = unsafe {
-        (*(vm.heap.ptr_to_raw(usp_proto) as *const ibex_heap::ObjectCell))
-            .header
-            .extra
-    };
-    if let Some((next_shape, slot)) = vm.shapes.transition_add(shape_id, a_size, attrs) {
-        let r_p = vm.push_root(Value::from_object(usp_proto));
-        let r_v = vm.push_root(pair);
-        let live_p = vm.root_at(r_p).as_ptr().unwrap();
-        let live_v = vm.root_at(r_v);
-        if let Err(e) = crate::object::write_own_slot(vm, live_p, slot, live_v) {
-            vm.pop_roots(r_p);
-            return Err(e);
-        }
-        let live_p = vm.root_at(r_p).as_ptr().unwrap();
-        vm.pop_roots(r_p);
-        unsafe {
-            (*(vm.heap.ptr_to_raw(live_p) as *mut ibex_heap::ObjectCell))
-                .header
-                .extra = next_shape;
-        }
-    }
-    let proto = install_class(
-        vm,
-        "URL",
-        WA_URL_CTOR,
-        &[("toString", WA_URL_TO_STRING), ("toJSON", WA_URL_TO_STRING)],
-        &[("canParse", WA_URL_CAN_PARSE)],
-        None,
-    )?;
-    keep(vm, proto)?;
-    let proto = install_class(
-        vm,
-        "Headers",
-        WA_HEADERS_CTOR,
-        &[
-            ("append", WA_HEADERS_APPEND),
-            ("delete", WA_HEADERS_DELETE),
-            ("get", WA_HEADERS_GET),
-            ("has", WA_HEADERS_HAS),
-            ("set", WA_HEADERS_SET),
-            ("getSetCookie", WA_HEADERS_GET_SET_COOKIE),
-            ("entries", WA_HEADERS_ENTRIES),
-            ("keys", WA_HEADERS_KEYS),
-            ("values", WA_HEADERS_VALUES),
-            ("forEach", WA_HEADERS_FOR_EACH),
-        ],
-        &[],
-        Some(WA_HEADERS_ENTRIES),
-    )?;
-    keep(vm, proto)?;
-    let finalizers = finalizers::install(vm)?;
-    keep(vm, finalizers)?;
-    let global = Value::from_object(vm.roots.intrinsics.global_obj);
-    let protos = vm.root_at(r_protos);
-    vm.pop_roots(r_protos);
-    set_host_record(vm, global, protos)
+    install_text_encoder(vm)?;
+    install_text_decoder(vm)?;
+    install_url_search_params(vm)?;
+    install_url(vm)?;
+    install_headers(vm)?;
+    install_finalization_registry(vm)
 }
 
 /// The record of tag `tag` stored under `key` in `VmRoots::host_slots`, if there is one.

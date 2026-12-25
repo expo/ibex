@@ -40,6 +40,7 @@ pub fn has_prop_by_atom_impl(vm: &Vm, receiver: Value, atom: u32) -> bool {
         match hdr.kind() {
             Some(CellKind::Object) => {
                 if vm.shapes.lookup(hdr.extra, atom).is_some()
+                    || (cur == vm.roots.intrinsics.global_obj && vm.has_pending_lazy_global(atom))
                     || crate::es2024_ops::boxed_string_atom(vm, Value::from_object(cur), atom)
                         .is_some()
                 {
@@ -145,6 +146,7 @@ pub fn has_prop_result(vm: &mut Vm, obj: Value, atom: u32) -> Result<bool, Value
             Some(CellKind::Proxy) => return proxy_has(vm, cur, atom),
             Some(CellKind::Object) => {
                 if vm.shapes.lookup(hdr.extra, atom).is_some()
+                    || (cur == vm.roots.intrinsics.global_obj && vm.has_pending_lazy_global(atom))
                     || crate::es2024_ops::boxed_string_atom(vm, Value::from_object(cur), atom)
                         .is_some()
                 {

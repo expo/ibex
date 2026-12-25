@@ -51,6 +51,34 @@ pub const fn typed_array_kind_from_u16(aux: u16) -> Option<TypedArrayKind> {
 }
 
 #[inline]
+pub(crate) fn extra_ta_slot(kind: TypedArrayKind) -> Option<usize> {
+    match kind {
+        TypedArrayKind::Int8 => Some(0),
+        TypedArrayKind::Uint8Clamped => Some(1),
+        TypedArrayKind::Int16 => Some(2),
+        TypedArrayKind::Uint16 => Some(3),
+        TypedArrayKind::Uint32 => Some(4),
+        TypedArrayKind::Float32 => Some(5),
+        TypedArrayKind::BigInt64 => Some(6),
+        TypedArrayKind::BigUint64 => Some(7),
+        TypedArrayKind::Float16 => Some(8),
+        TypedArrayKind::Uint8 | TypedArrayKind::Int32 | TypedArrayKind::Float64 => None,
+    }
+}
+
+#[inline]
+pub(crate) fn ensure_proto_for_kind(vm: &mut Vm, kind: TypedArrayKind) -> Result<HeapPtr32, OutOfMemory> {
+    let p = proto_for_kind(vm, kind);
+    if !p.is_null() {
+        return Ok(p);
+    }
+    if let Some(slot) = extra_ta_slot(kind) {
+        let _ = crate::subsystems_init::ensure_extra_ta_slot(vm, slot)?;
+    }
+    Ok(proto_for_kind(vm, kind))
+}
+
+#[inline]
 pub(crate) fn proto_for_kind(vm: &Vm, kind: TypedArrayKind) -> HeapPtr32 {
     let intr = &vm.roots.intrinsics;
     match kind {
@@ -363,6 +391,10 @@ pub fn alloc_typed_array_view_with_auto(
     let elem_size = typed_array_elem_size(kind);
     let byte_len = elem_len.checked_mul(elem_size).ok_or(OutOfMemory)?;
     let saved = vm.push_root(Value::from_object(ab_ptr));
+    if let Err(e) = ensure_proto_for_kind(vm, kind) {
+        vm.pop_roots(saved);
+        return Err(e);
+    }
     let ta = vm.alloc_gc(core::mem::size_of::<TypedArrayCell>()).inspect_err(|_| vm.pop_roots(saved))?;
     let ab_live = vm.root_at(saved).as_ptr().unwrap();
     let proto = proto_for_kind(vm, kind);
@@ -401,6 +433,7 @@ pub fn alloc_typed_array(
     kind: TypedArrayKind,
     elem_len: usize,
 ) -> Result<HeapPtr32, OutOfMemory> {
+    let _ = ensure_proto_for_kind(vm, kind)?;
     let elem_size = typed_array_elem_size(kind);
     let byte_len = elem_len.checked_mul(elem_size).ok_or(OutOfMemory)?;
     const AB_SZ: u32 = core::mem::size_of::<ArrayBufferCell>() as u32;
