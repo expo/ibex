@@ -171,18 +171,11 @@ fn find_exc_func_stream_off(
     Some((stream_off, rel))
 }
 
-pub(crate) fn decode_func_handlers_into(
-    bytes: &[u8],
-    hdr: &IbcHeader,
-    func_id: u32,
+fn decode_handlers_from_stream(
+    stream: &[u8],
+    rel: usize,
     out: &mut Vec<ExceptionHandler>,
 ) -> Option<()> {
-    out.clear();
-    let Some((stream_off, rel)) = find_exc_func_stream_off(bytes, hdr, func_id) else {
-        return Some(());
-    };
-    let stream_len = rd_u32(bytes, hdr.exc_off as usize + 4) as usize;
-    let stream = bytes.get(stream_off..stream_off.checked_add(stream_len)?)?;
     let mut pos = rel;
     let count = decode_uleb(stream, &mut pos)? as usize;
     out.reserve(count.min(64));
@@ -200,6 +193,111 @@ pub(crate) fn decode_func_handlers_into(
         });
     }
     Some(())
+}
+
+/// Reverse sequential cursor over a Stage-1-verified strictly-sorted exception directory.
+/// When queried in strictly descending `func_id` order during whole-module verification,
+/// resolves per-function handlers in O(1) amortized instead of O(log N) binary search.
+pub(crate) struct ExcDirCursor<'a> {
+    bytes: &'a [u8],
+    dir_off: usize,
+    stream: &'a [u8],
+    pos: usize,
+    next_fid: u32,
+}
+
+impl<'a> ExcDirCursor<'a> {
+    pub(crate) fn new(bytes: &'a [u8], hdr: &IbcHeader) -> Option<Self> {
+        if hdr.num_exc == 0 {
+            return Some(Self {
+                bytes,
+                dir_off: 0,
+                stream: &[],
+                pos: 0,
+                next_fid: u32::MAX,
+            });
+        }
+        let base = hdr.exc_off as usize;
+        let ehdr = bytes.get(base..base.checked_add(8)?)?;
+        let num_exc_funcs = rd_u32(ehdr, 0) as usize;
+        let stream_len = rd_u32(ehdr, 4) as usize;
+        let dir_off = base.checked_add(8)?;
+        let stream_off = dir_off.checked_add(num_exc_funcs.checked_mul(8)?)?;
+        let stream_end = stream_off.checked_add(stream_len)?;
+        let stream = bytes.get(stream_off..stream_end)?;
+        let next_fid = if num_exc_funcs == 0 {
+            u32::MAX
+        } else {
+            rd_u32(bytes, dir_off + (num_exc_funcs - 1) * 8)
+        };
+        Some(Self {
+            bytes,
+            dir_off,
+            stream,
+            pos: num_exc_funcs,
+            next_fid,
+        })
+    }
+
+    /// Decode handlers for `func_id` (strictly descending order). Returns `None` if the directory
+    /// is unsorted or out of sync so the caller can fail closed or fall back.
+    #[inline]
+    pub(crate) fn decode_desc_into(
+        &mut self,
+        func_id: u32,
+        out: &mut Vec<ExceptionHandler>,
+    ) -> Option<()> {
+        out.clear();
+        if self.pos == 0 || self.next_fid < func_id {
+            return Some(());
+        }
+        if self.next_fid > func_id {
+            return None;
+        }
+        let idx = self.pos - 1;
+        let rel = rd_u32(self.bytes, self.dir_off + idx * 8 + 4) as usize;
+        self.pos = idx;
+        self.next_fid = if idx == 0 {
+            u32::MAX
+        } else {
+            rd_u32(self.bytes, self.dir_off + (idx - 1) * 8)
+        };
+        decode_handlers_from_stream(self.stream, rel, out)
+    }
+
+    /// Advance past `func_id` when its verification was already satisfied via `verified_child`.
+    #[inline]
+    pub(crate) fn skip_desc(&mut self, func_id: u32) -> bool {
+        if self.pos == 0 || self.next_fid < func_id {
+            return true;
+        }
+        if self.next_fid > func_id {
+            return false;
+        }
+        let idx = self.pos - 1;
+        self.pos = idx;
+        self.next_fid = if idx == 0 {
+            u32::MAX
+        } else {
+            rd_u32(self.bytes, self.dir_off + (idx - 1) * 8)
+        };
+        true
+    }
+}
+
+pub(crate) fn decode_func_handlers_into(
+    bytes: &[u8],
+    hdr: &IbcHeader,
+    func_id: u32,
+    out: &mut Vec<ExceptionHandler>,
+) -> Option<()> {
+    out.clear();
+    let Some((stream_off, rel)) = find_exc_func_stream_off(bytes, hdr, func_id) else {
+        return Some(());
+    };
+    let stream_len = rd_u32(bytes, hdr.exc_off as usize + 4) as usize;
+    let stream = bytes.get(stream_off..stream_off.checked_add(stream_len)?)?;
+    decode_handlers_from_stream(stream, rel, out)
 }
 
 pub(crate) fn decode_func_handlers(

@@ -350,3 +350,237 @@ fn verify_cache_compact_and_wide_upvalue_demands_roundtrip() {
     assert_eq!(cache.get(2), Some(hi));
     assert!(cache.verified_child(2));
 }
+
+#[test]
+fn fast_pass1_and_pass4_meta_match_opcode_specs() {
+    use super::super::verify_specs::{
+        F1_NEEDS_TYPES, F1_PUT_OWN_BY_SLOT, F1_SPECIAL, F1_TERMINATOR, FAST_PASS1, LIM_ARR_TMPL,
+        LIM_CONST, LIM_IC, LIM_NONE, LIM_OBJ_TMPL, LIM_REG, LIM_STR, LIM_UPVAL, PASS4_META,
+        SPEC_NEEDS_TYPES,
+    };
+    use crate::spec::{OperandKind, spec_for_byte};
+
+    for byte in 0..=255u8 {
+        let fs = FAST_PASS1[byte as usize];
+        let p4 = PASS4_META[byte as usize];
+        let Some(spec) = spec_for_byte(byte) else {
+            assert_eq!(fs.byte_len, 0, "invalid byte {byte:#04x}");
+            assert_ne!(fs.flags & F1_SPECIAL, 0);
+            assert_eq!(p4.byte_len, 0);
+            continue;
+        };
+        let plan = verify_spec(byte).unwrap();
+        assert_eq!(fs.byte_len, spec.byte_len);
+        assert_eq!(p4.byte_len, spec.byte_len);
+        assert_eq!(p4.op, spec.op);
+        assert_eq!((fs.flags & F1_TERMINATOR) != 0, spec.op.is_terminator());
+        assert_eq!(
+            (fs.flags & F1_NEEDS_TYPES) != 0,
+            (plan.flags & SPEC_NEEDS_TYPES) != 0
+        );
+        assert_eq!(
+            (fs.flags & F1_PUT_OWN_BY_SLOT) != 0,
+            spec.op == Opcode::PutOwnBySlot
+        );
+        if (fs.flags & F1_SPECIAL) == 0 {
+            assert!(spec.byte_len <= 6);
+            let u16_off = fs.offs & 7;
+            let u8_off = (fs.offs >> 4) & 7;
+            for opnd in spec.operands {
+                let expected = match opnd.kind {
+                    OperandKind::U8
+                    | OperandKind::I8
+                    | OperandKind::U16
+                    | OperandKind::I16
+                    | OperandKind::I32 => continue,
+                    OperandKind::RegDst
+                    | OperandKind::RegSrc
+                    | OperandKind::RegInOut
+                    | OperandKind::RegCell
+                    | OperandKind::RegClosure => (1u8, LIM_REG),
+                    OperandKind::StrU8 | OperandKind::AtomU8 => (1, LIM_STR),
+                    OperandKind::IcU8 => (1, LIM_IC),
+                    OperandKind::UpvalU8 => (1, LIM_UPVAL),
+                    OperandKind::ObjTmplU8 => (1, LIM_OBJ_TMPL),
+                    OperandKind::ArrTmplU8 => (1, LIM_ARR_TMPL),
+                    OperandKind::ConstU16 => (2, LIM_CONST),
+                    OperandKind::StrU16 | OperandKind::AtomU16 => (2, LIM_STR),
+                    OperandKind::ObjTmplU16 => (2, LIM_OBJ_TMPL),
+                    OperandKind::ArrTmplU16 => (2, LIM_ARR_TMPL),
+                    other => panic!("unexpected special operand {other:?} in fast opcode {:?}", spec.op),
+                };
+                if expected.0 == 1 {
+                    let got = match opnd.byte_offset {
+                        1 => fs.lim1,
+                        2 => fs.lim2,
+                        3 => fs.lim3,
+                        off if off == u8_off => fs.u8_lim,
+                        off => panic!("unmapped u8 operand at off {off} for {:?}", spec.op),
+                    };
+                    assert_eq!(got, expected.1, "opcode {:?} off {}", spec.op, opnd.byte_offset);
+                } else {
+                    assert_eq!(u16_off, opnd.byte_offset, "opcode {:?}", spec.op);
+                    assert_eq!(fs.u16_lim, expected.1, "opcode {:?}", spec.op);
+                    assert_ne!(fs.u16_lim, LIM_NONE);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn verify_module_all_matches_forward_on_dag_cycles_wide_upvals_and_wide_regs() {
+    // 1. Valid module combining:
+    //    - fn 0 (entry, >64 regs, multi-block join, creates closures for fn 1, fn 2, fn 3)
+    //    - fn 1 & fn 2 (mutually recursive closures, exercising non-DAG fallback)
+    //    - fn 3 (35 upvalues, exercising `TAG_WIDE` closure and wide `VerifyCache` demands)
+    //    - fn 4 (leaf with `PutOwnBySlot` and exception handler)
+    let mut e0 = Emitter::new();
+    e0.emit_u8(Opcode::LoadZero, 0);
+    e0.emit_u8_u8(Opcode::NewCell, 1, 0);
+    e0.emit_u8_u8(Opcode::NewCell, 66, 0); // >64 register index exercises wide RegMasks
+    // Conditional branch to create a multi-block >64-register CFG join
+    let (j_start, j_patch) = e0.emit_jcond1(Opcode::JFalse, 0);
+    e0.emit_u8_u8(Opcode::Mov, 67, 66);
+    let (end_start, end_patch) = e0.emit_jmp(Opcode::Jmp);
+    let else_pc = e0.pos();
+    e0.patch_i16(j_start, j_patch, else_pc);
+    e0.emit_u8_u8(Opcode::Mov, 67, 1);
+    let merge_pc = e0.pos();
+    e0.patch_i16(end_start, end_patch, merge_pc);
+    e0.emit_u8_u8(Opcode::LoadCell, 2, 67);
+    // Mutual cycle closures fn 1 and fn 2
+    e0.emit_u8_u16_u8(Opcode::NewClosure1, 3, 1, 1);
+    e0.emit_u8_u16_u8(Opcode::NewClosure1, 4, 2, 1);
+    // Wide 35-upvalue closure fn 3 (upval 34 demanded as cell, upval 0 demanded as value)
+    e0.emit_u8_u16_u8(Opcode::NewClosure, 5, 3, 35);
+    e0.emit_u8_u8_u8(Opcode::SetClosureUpval, 5, 0, 2);
+    e0.emit_u8_u8_u8(Opcode::SetClosureUpval, 5, 34, 1);
+    e0.emit_u8(Opcode::Ret, 5);
+
+    // fn 1: captures cell uv0 and references fn 2 (higher fn_id)
+    let mut e1 = Emitter::new();
+    e1.emit_u8_u8(Opcode::GetUpval, 0, 0);
+    e1.emit_u8_u16_u8(Opcode::NewClosure1, 1, 2, 0);
+    e1.emit_u8_u8(Opcode::LoadCell, 2, 0);
+    e1.emit_u8(Opcode::Ret, 1);
+
+    // fn 2: captures cell uv0 and references fn 1 (lower fn_id, forming a cycle)
+    let mut e2 = Emitter::new();
+    e2.emit_u8_u8(Opcode::GetUpval, 0, 0);
+    e2.emit_u8_u16_u8(Opcode::NewClosure1, 1, 1, 0);
+    e2.emit_u8(Opcode::Ret, 1);
+
+    // fn 3: 35 upvalues; uv0 used as JS value, uv34 used as cell
+    let mut e3 = Emitter::new();
+    e3.emit_u8_u8(Opcode::GetUpval, 0, 0);
+    e3.emit_u8_u8(Opcode::GetUpval, 1, 34);
+    e3.emit_u8_u8(Opcode::LoadCell, 2, 1);
+    e3.emit_u8_u8_u8(Opcode::Add, 3, 0, 2);
+    e3.emit_u8(Opcode::Ret, 3);
+
+    // fn 4: PutOwnBySlot + exception handler
+    let mut e4 = Emitter::new();
+    let try_start = e4.pos() as u32;
+    e4.emit_u8_u8(Opcode::NewObject, 0, 1);
+    e4.emit_u8(Opcode::LoadOne, 1);
+    e4.emit_u8_u8_u8(Opcode::PutOwnBySlot, 0, 0, 1);
+    let try_end = e4.pos() as u32;
+    e4.emit_u8(Opcode::Ret, 0);
+    let handler_pc = e4.pos() as u32;
+    e4.emit_u8(Opcode::Ret, 2);
+
+    let mut b = ModuleBuilder::new();
+    let n0 = b.intern_string("entry");
+    let n1 = b.intern_string("cycA");
+    let n2 = b.intern_string("cycB");
+    let n3 = b.intern_string("wideUv");
+    let n4 = b.intern_string("objExc");
+    let f0 = u32::from(b.add_function(fn_build(n0, 70, 0, e0.finish())));
+    b.add_function(fn_build(n1, 4, 1, e1.finish()));
+    b.add_function(fn_build(n2, 3, 1, e2.finish()));
+    b.add_function(fn_build(n3, 4, 35, e3.finish()));
+    b.add_function(FuncBuild {
+        name_str: n4,
+        num_regs: 3,
+        num_params: 0,
+        num_ics: 0,
+        num_upvalues: 0,
+        flags: 0,
+        code: e4.finish(),
+        handlers: vec![ExceptionHandler {
+            try_start,
+            try_end,
+            handler_pc,
+            exc_reg: 2,
+            pad: 0,
+        }],
+    });
+    b.set_entry(f0);
+    let bytes = b.finish();
+    let view = verify_module_header(&bytes).unwrap();
+    verify_module_all(&view).unwrap();
+    let mut cache = VerifyCache::new(5);
+    for id in 0..5 {
+        verify_function_cached(&view, id, &mut cache).unwrap();
+    }
+}
+
+#[test]
+fn verify_module_all_preserves_forward_first_error_and_cleared_exc_flag() {
+    // Multi-error module: fn 0 has `inst.reg`, fn 1 has `inst.cell_escape`.
+    // Even though `verify_module_all` walks in reverse fn_id order, it must replay
+    // forward and report fn 0's `inst.reg` error.
+    let mut bad0 = Emitter::new();
+    bad0.emit_u8(Opcode::Ret, 5); // reg 5 >= num_regs 2
+
+    let mut bad1 = Emitter::new();
+    bad1.emit_u8(Opcode::LoadZero, 0);
+    bad1.emit_u8_u8(Opcode::NewCell, 1, 0);
+    bad1.emit_u8(Opcode::Ret, 1); // cell escape
+
+    let mut b = ModuleBuilder::new();
+    let n0 = b.intern_string("bad0");
+    let n1 = b.intern_string("bad1");
+    let f0 = u32::from(b.add_function(fn_build(n0, 2, 0, bad0.finish())));
+    b.add_function(fn_build(n1, 2, 0, bad1.finish()));
+    b.set_entry(f0);
+    let bytes = b.finish();
+    let view = verify_module_header(&bytes).unwrap();
+    let err_all = verify_module_all(&view).unwrap_err();
+    let err_fwd = verify_function(&view, 0).unwrap_err();
+    assert_eq!(err_all.kind, "inst.reg");
+    assert_eq!(err_all, err_fwd);
+
+    // Cleared `has_exc` flag bit with invalid handler must also fail under `verify_module_all`.
+    let mut e = Emitter::new();
+    let hidden = [Opcode::LoadOne as u8, 1, Opcode::Ret as u8, 1];
+    e.emit_u8_i32(Opcode::LoadI32, 0, i32::from_le_bytes(hidden));
+    e.emit_u8(Opcode::Throw, 0);
+    let code = e.finish();
+    let end = code.len() as u32;
+    let mut mb = ModuleBuilder::new();
+    let name = mb.intern_string("main");
+    let id = mb.add_function(FuncBuild {
+        name_str: name,
+        num_regs: 2,
+        num_params: 0,
+        num_ics: 0,
+        num_upvalues: 0,
+        flags: 0,
+        code,
+        handlers: vec![ExceptionHandler {
+            try_start: 0,
+            try_end: end,
+            handler_pc: 2,
+            exc_reg: 0,
+            pad: 0,
+        }],
+    });
+    mb.set_entry(u32::from(id));
+    let mut exc_bytes = mb.finish();
+    let funcs_off = verify_module_header(&exc_bytes).unwrap().header.funcs_off as usize;
+    exc_bytes[funcs_off + 3] &= !0x40;
+    let exc_view = verify_module_header(&exc_bytes).unwrap();
+    assert_eq!(verify_module_all(&exc_view).unwrap_err().kind, "func.exc");
+}
