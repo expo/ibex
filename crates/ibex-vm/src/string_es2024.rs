@@ -669,6 +669,23 @@ fn alloc_latin1_with(
     .map_err(|_| vm.make_range_error("oom"))
 }
 
+/// Repeat `pattern` over `out`. Each copy doubles the filled part, so a
+/// short pattern does not cost one copy per repetition.
+fn fill_pattern(out: &mut [u8], pattern: &[u8]) {
+    if let [byte] = pattern {
+        return out.fill(*byte);
+    }
+    let mut done = pattern.len().min(out.len());
+    out[..done].copy_from_slice(&pattern[..done]);
+    while done < out.len() {
+        // `done` is a whole number of patterns until the last copy.
+        let n = done.min(out.len() - done);
+        let (filled, rest) = out.split_at_mut(done);
+        rest[..n].copy_from_slice(&filled[..n]);
+        done += n;
+    }
+}
+
 /// ES2024 §22.1.3.15/16 `String.prototype.padStart` / `padEnd` (UTF-16 code unit length).
 pub fn builtin_string_pad(
     vm: &mut Vm,
@@ -700,9 +717,7 @@ pub fn builtin_string_pad(
             };
             text.copy_from_slice(latin1(heap, this_val).unwrap());
             let pad = latin1(heap, fill).unwrap_or(b" ");
-            for part in padding.chunks_mut(pad.len()) {
-                part.copy_from_slice(&pad[..part.len()]);
-            }
+            fill_pattern(padding, pad);
         });
     }
     let mut scope = vm.root_scope();
