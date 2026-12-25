@@ -320,8 +320,8 @@ impl HttpConnection {
             if s.upload_eof {
                 let _ = tx.send(HostEvent::HttpServer(HttpServerEvent::PeerEnd { id: self.id }));
             }
-            // This often runs on the VM thread. A complete upload only
-            // cancels a deadline, and `wait` checks that when it fires.
+            // A complete upload only cancels a deadline, and `wait` checks
+            // that when it fires.
             s.upload_eof
         });
     }

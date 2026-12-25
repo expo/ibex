@@ -228,7 +228,10 @@ export function init(host, handle, web) {
       destroy(err,done) {
         if (input) input.removeListener("readable",pull).removeListener("end",end);
         function close(error) {
-          if (input && !input.destroyed && !input.readableEnded) input.destroy(error);
+          if (input && !input.destroyed && !input.readableEnded) {
+            input._detachUpload?.();
+            input.destroy(error);
+          }
           if (output && !output.destroyed && !output.writableFinished) output.destroy(error);
           done(error);
         }
@@ -379,7 +382,10 @@ export function init(host, handle, web) {
     const result = joinStreams(input,output,job.promise,(err,close) => {
       if (settled) return close(err);
       if (!err && (!head.readableEnded || !tail.writableFinished)) err = aborted();
-      for (const stage of stages) stage.destroy(err);
+      for (const stage of stages) {
+        if (!stage.destroyed && !stage.readableEnded) stage._detachUpload?.();
+        stage.destroy(err);
+      }
       // The source can have asynchronous cleanup. Report its failure
       // before notifying the caller waiting on the outer stream.
       job.promise.then(() => close(err),cause => close(err || cause));
@@ -677,6 +683,7 @@ export function init(host, handle, web) {
         ended = true;
         source.off("data",data).off("end",end);
         // Keep the error listener through _destroy, even without a public close.
+        source._detachUpload?.();
         source.destroy(reason);
       }
     },strategy);

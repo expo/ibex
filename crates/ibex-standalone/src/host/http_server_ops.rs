@@ -784,7 +784,8 @@ async fn handle_hyper_request(
         _dispatch_permit: dispatch_permit,
     };
     let sent = match &connection {
-        Some(conn) => conn.request(event, more, &event_tx),
+        // The events of an upload can follow in the same poll.
+        Some(conn) => conn.request(event, more && !streaming, &event_tx),
         None => event_tx.send(HostEvent::HttpServer(event)).is_ok(),
     };
     if !sent {
