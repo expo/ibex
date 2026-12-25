@@ -830,51 +830,6 @@ static inline int inline_by_val_put_apply(
     return 0;
 }
 
-static inline int inline_mega_put_key(
-    VmState *vm,
-    uint8_t *cage,
-    uint32_t obj_off,
-    uint8_t *obj,
-    uint32_t meta,
-    uint32_t sh,
-    uint32_t mkey,
-    uint64_t vv
-) {
-    const MegaGetEntry *mp = &vm->mega_put[((sh * 2654435761u) ^ (mkey * 40503u)) & 1023u];
-    if (__builtin_expect(mp->shape_id != sh || mp->mod_key != mkey, 0)) return 0;
-    uint32_t kind = mp->kind_epoch & 0xffu, sl = mp->slot, icap = meta >> 16, sv;
-    if (kind == PIC_OWN_INLINE || kind == PIC_OWN_OVERFLOW) {
-        uint32_t rsl = (kind == PIC_OWN_INLINE) ? sl : (mp->aux_u32 + sl);
-        if (!try_pack_sv_fast(vm, cage, vv, &sv)) return 0;
-        if (rsl < icap) {
-            memcpy(obj + 16 + (size_t)rsl * 4u, &sv, 4);
-            check_write_barrier(vm, cage, obj_off, sv);
-            return 1;
-        }
-        uint32_t ov_off; memcpy(&ov_off, obj + 8, 4);
-        if (ov_off != 0u) {
-            uint32_t ov_len; memcpy(&ov_len, cage + ov_off + 8, 4);
-            if ((rsl - icap) < ov_len) {
-                memcpy(cage + ov_off + 16 + (size_t)(rsl - icap) * 4u, &sv, 4);
-                check_write_barrier(vm, cage, ov_off, sv);
-                return 1;
-            }
-        }
-    } else if (kind == PIC_ADD_INLINE && sl < icap
-        && (mp->kind_epoch >> 8) == (vm->proto_epoch & 0x00ffffffu)) {
-        if (!try_pack_sv_fast(vm, cage, vv, &sv)) return 0;
-        uint32_t nsh = mp->aux_u32;
-        memcpy(obj + 16 + (size_t)sl * 4u, &sv, 4);
-        memcpy(obj + 4, &nsh, 4);
-        check_write_barrier(vm, cage, obj_off, sv);
-        return 1;
-    } else if (kind == PIC_ADD_OVERFLOW
-        && (mp->kind_epoch >> 8) == (vm->proto_epoch & 0x00ffffffu)) {
-        return ibex_try_put_add_overflow(vm, cage, obj_off, obj, icap, sl, mp->aux_u32, vv);
-    }
-    return 0;
-}
-
 /* Format signed 32-bit integer into ASCII buffer (up to 11 bytes), returning byte length. */
 static inline uint32_t inline_fmt_i32_ascii(int32_t v, uint8_t buf[12]) {
     uint8_t tmp[12];

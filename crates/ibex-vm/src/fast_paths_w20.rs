@@ -913,7 +913,7 @@ mod tests {
             vm.clear_dirty_caches();
             let shape = 41;
             let other = shape + 128;
-            // Direct-mapped puts can occupy the odd slot of a pair.
+            // Puts can occupy either slot of a pair.
             let idx = 960 + pos;
             vm.note_lookup_write(16, shape, idx);
             vm.caches.mega_put[idx].shape_id = shape;
