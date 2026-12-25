@@ -1,0 +1,33 @@
+{
+  "publishPrebuilds": false,
+  "products": [
+    {
+      "name": "IbexJSI",
+      "podName": "IbexJSI",
+      "sourceOnly": true,
+      "platforms": [
+        "iOS(\"16.4\")"
+      ],
+      "externalDependencies": [
+        "React",
+        "ReactNativeDependencies"
+      ],
+      "targets": [
+        {
+          "type": "cpp",
+          "name": "IbexJSI",
+          "dependencies": [
+            "IbexJSICore",
+            "React",
+            "ReactNativeDependencies"
+          ],
+          "includeDirectories": [
+            "include",
+            "cpp/include",
+            "apple/include"
+          ]
+        }
+      ]
+    }
+  ]
+}
