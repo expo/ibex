@@ -126,7 +126,6 @@ pub enum HttpServerEvent {
     },
     Upload {
         id: u64,
-        part: upload::Part,
     },
     ChunkAck {
         promise_id: u64,
@@ -1424,9 +1423,9 @@ pub fn handle_http_server_event(
                     connection_id, req_id, error)?;
             }
         }
-        HttpServerEvent::Upload { id, part } => {
+        HttpServerEvent::Upload { id } => {
             if let Some(root) = server_handle_root {
-                upload::deliver(vm, root, id, part)?;
+                upload::deliver(vm, root, id)?;
             }
         }
         HttpServerEvent::ChunkAck { promise_id, ok } => {

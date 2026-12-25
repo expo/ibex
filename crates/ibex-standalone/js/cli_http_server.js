@@ -194,14 +194,17 @@ export function init(host, handle) {
     }
   }
 
+  // Return true to receive another ready part in the same turn.
   function onHttpUpload(id, part) {
     const state = activeReqs.get(id);
-    if (!state || state.closed) return;
-    state.receive(part);
+    if (!state || state.closed) return false;
+    const room = state.receive(part);
     if (state.upload.complete) {
       if (state.finished) activeReqs.delete(id);
       else if (state.upload.upgrade) finishReq(id, state);
+      return false;
     }
+    return room && !state.closed;
   }
 
   function onHttpClientClosed(reqId) {
@@ -722,16 +725,17 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
     this._cancelBody = undefined;
   }
 
-  // @ref LLP 0019.003#5-http-server — each _read delivers one more Hyper
-  // frame. Pausing or reaching the high water mark stops the next pull,
-  // and the network thread then stops within its read-ahead window.
+  // @ref LLP 0019.003#5-http-server — each _read delivers the Hyper
+  // frames that are ready, up to the high water mark. Pausing or reaching
+  // that mark stops the next pull, and the network thread then stops
+  // within its read-ahead window.
   function startUpload(req, state, id) {
     state.upload = req;
     req._uploadId = id;
     const receive = part => {
       if ((state.discarding || req._dumped) && !Array.isArray(part)) {
         host.httpSrvRead(id);
-        return;
+        return true;
       }
       req.socket?._touch();
       if (Array.isArray(part)) {
@@ -740,11 +744,14 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
         req._addHeaderLines(part, true);
         req._cancelBody = undefined;
         req.push(null);
-      } else if (!req.push(Buffer.from(part.buffer, part.byteOffset, part.byteLength)) &&
-          !req.destroyed && !req.upgrade && req.socket && !req.socket.isPaused()) {
+        return false;
+      }
+      if (req.push(Buffer.from(part.buffer, part.byteOffset, part.byteLength))) return !req.destroyed;
+      if (!req.destroyed && !req.upgrade && req.socket && !req.socket.isPaused()) {
         state.paused = true;
         req.socket.pause();
       }
+      return false;
     };
     // Network callbacks inherit the server's context. A reader requesting
     // the next frame from inside middleware must not rebind the socket.

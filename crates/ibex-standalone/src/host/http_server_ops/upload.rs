@@ -7,7 +7,7 @@ use std::sync::mpsc::Sender;
 // Read this far ahead of the application, so that most reads need no
 // network turn. Half the listener's budget stays free for real demand.
 const READ_AHEAD: usize = 64 * 1024;
-const READ_AHEAD_PARTS: usize = 16;
+const READ_AHEAD_PARTS: usize = 64;
 const READ_AHEAD_RESERVE: usize = MAX_GLOBAL_BODY_PERMITS / 2;
 
 pub(super) struct Reader {
@@ -41,8 +41,10 @@ struct Slot {
 struct Ahead {
     parts: VecDeque<Part>,
     bytes: usize,
-    // The VM asked for a part and none was ready.
+    // The VM asked for a part and has not taken one since.
     wanted: bool,
+    // An event telling the VM to take parts is in its queue.
+    notified: bool,
     // The network thread needs a wakeup before it can continue.
     parked: bool,
     finish: Option<Finish>,
@@ -94,24 +96,32 @@ pub(super) fn channel(
 impl Reader {
     pub fn pull(&self) {
         let mut ahead = self.slot.ahead.lock().unwrap();
-        let part = ahead.parts.pop_front();
-        ahead.wanted = part.is_none();
-        let mut finish = None;
-        if let Some(part) = part {
-            match &part {
-                Part::Data(data, _) => ahead.bytes -= data.len(),
-                Part::End(_) => finish = ahead.finish.take(),
+        ahead.wanted = true;
+        if ahead.parts.is_empty() {
+            let wake = std::mem::take(&mut ahead.parked);
+            drop(ahead);
+            if wake {
+                self.slot.demand.notify_one();
             }
-            let _ = self
-                .tx
-                .send(HostEvent::HttpServer(HttpServerEvent::Upload { id: self.id, part }));
+        } else {
+            let _ = ahead.notify(self.id, &self.tx);
         }
-        let wake = std::mem::take(&mut ahead.parked);
-        drop(ahead);
-        drop(finish);
-        if wake {
-            self.slot.demand.notify_one();
+    }
+}
+
+impl Ahead {
+    fn starved(&self) -> bool {
+        self.wanted && self.parts.is_empty()
+    }
+
+    // The parts stay here until the VM handles the event, so that it can
+    // take those that arrive in the meantime as well.
+    fn notify(&mut self, id: u64, tx: &Sender<HostEvent>) -> Result<(), StatusCode> {
+        if std::mem::replace(&mut self.notified, true) {
+            return Ok(());
         }
+        tx.send(HostEvent::HttpServer(HttpServerEvent::Upload { id }))
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
     }
 }
 
@@ -121,7 +131,7 @@ impl Slot {
         loop {
             {
                 let mut ahead = self.ahead.lock().unwrap();
-                if ahead.wanted || ahead.bytes < window && ahead.parts.len() < READ_AHEAD_PARTS {
+                if ahead.starved() || ahead.bytes < window && ahead.parts.len() < READ_AHEAD_PARTS {
                     return;
                 }
                 ahead.parked = true;
@@ -143,18 +153,47 @@ impl Slot {
         finish: Option<Finish>,
     ) -> Result<(), StatusCode> {
         let mut ahead = self.ahead.lock().unwrap();
-        if std::mem::take(&mut ahead.wanted) {
-            drop(ahead);
-            return tx
-                .send(HostEvent::HttpServer(HttpServerEvent::Upload { id, part }))
-                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE);
-        }
+        let starved = ahead.starved();
         if let Part::Data(data, _) = &part {
             ahead.bytes += data.len();
         }
         ahead.parts.push_back(part);
-        ahead.finish = finish;
+        if ahead.wanted {
+            ahead.notify(id, tx)?;
+        }
+        // The application is already waiting for this end. Stop the
+        // request deadline now, even if the VM thread is busy.
+        if !starved {
+            ahead.finish = finish;
+        }
         Ok(())
+    }
+
+    // The VM is handling the event. Return how many parts it may take. The
+    // network thread can add more meanwhile, and those wait for another
+    // event so that a fast peer cannot hold up the event loop.
+    fn ready(&self) -> usize {
+        let mut ahead = self.ahead.lock().unwrap();
+        ahead.notified = false;
+        if ahead.wanted { ahead.parts.len() } else { 0 }
+    }
+
+    fn take(&self) -> Option<Part> {
+        let mut ahead = self.ahead.lock().unwrap();
+        let part = ahead.parts.pop_front()?;
+        ahead.wanted = false;
+        let mut finish = None;
+        match &part {
+            Part::Data(data, _) => ahead.bytes -= data.len(),
+            Part::End(_) => finish = ahead.finish.take(),
+        }
+        let wake = std::mem::take(&mut ahead.parked);
+        drop(ahead);
+        drop(finish);
+        if wake {
+            self.demand.notify_one();
+        }
+        Some(part)
     }
 }
 
@@ -431,7 +470,29 @@ impl PendingReqChannels {
     }
 }
 
-pub(super) fn deliver(vm: &mut Vm, root: usize, id: u64, part: Part) -> Result<(), VmError> {
+// @ref LLP 0019.003#5-http-server — hand over every ready part in one turn
+// of the event loop, as long as the stream has room.
+pub(super) fn deliver(vm: &mut Vm, root: usize, id: u64) -> Result<(), VmError> {
+    let slot = shared_pending_map()
+        .lock()
+        .unwrap()
+        .get(&id)
+        .and_then(|p| p.upload.as_ref())
+        .map(|u| u.slot.clone());
+    let Some(slot) = slot else {
+        return Ok(());
+    };
+    for _ in 0..slot.ready() {
+        let Some(part) = slot.take() else { break };
+        if !deliver_part(vm, root, id, part)? {
+            break;
+        }
+    }
+    Ok(())
+}
+
+// Returns whether the stream has room for another part.
+fn deliver_part(vm: &mut Vm, root: usize, id: u64, part: Part) -> Result<bool, VmError> {
     let mut scope = vm.root_scope();
     let arg = match part {
         Part::Data(bytes, _permit) => crate::host::alloc_u8_array(scope.vm(), bytes.to_vec())
@@ -472,9 +533,9 @@ pub(super) fn deliver(vm: &mut Vm, root: usize, id: u64, part: Part) -> Result<(
     let atom = scope.vm().roots.atoms.intern("onHttpUpload");
     let callback = get_prop_by_atom(scope.vm(), obj, atom);
     let args = [Value::from_f64(id as f64), scope.get(key)];
-    scope
+    let room = scope
         .vm()
         .call_value(callback, Value::UNDEFINED, &args)
         .map_err(|exc| VmError::Thrown(scope.vm().format_value(exc)))?;
-    Ok(())
+    Ok(room == Value::TRUE)
 }

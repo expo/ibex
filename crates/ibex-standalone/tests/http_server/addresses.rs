@@ -974,3 +974,67 @@ console.log("ok");
         "ok\n",
     );
 }
+
+// @ref LLP 0019.003#5-http-server — the frames that are ready share a turn
+// of the event loop, up to the stream's high water mark.
+#[test]
+fn ready_upload_frames_share_a_turn() {
+    check_http_client(
+        "upload_turns.mjs",
+        r#"
+import assert from "node:assert/strict";
+import http from "node:http";
+import net from "node:net";
+import {once} from "node:events";
+const guard = setTimeout(() => { throw Error("upload stalled"); }, 30000);
+const spin = ms => { const end = performance.now() + ms; while (performance.now() < end); };
+const count = 100;
+const server = http.createServer({highWaterMark:8}, (req, res) => {
+  if (req.url === "/idle") {
+    // Nothing reads. Taking ready frames stops at the high water mark.
+    let settled = 0;
+    const check = setInterval(() => {
+      assert(req.readableLength <= 8, String(req.readableLength));
+      if (req.readableLength < 8 || ++settled < 5) return;
+      clearInterval(check);
+      let text = "";
+      req.setEncoding("latin1").on("data", s => { text += s; });
+      req.on("end", () => res.end(text + req.trailers.last));
+    }, 20);
+    return;
+  }
+  // Each delivery is slow, so the next frames wait together. Ticks run
+  // between deliveries, not between the frames of one delivery.
+  let turns = 0, text = "", open = false;
+  req.on("data", chunk => {
+    text += chunk.toString("latin1");
+    if (open) return;
+    open = true;
+    process.nextTick(() => { open = false; turns++; spin(20); });
+  });
+  req.on("end", () => {
+    assert(turns < count / 2, `${turns} turns`);
+    res.end(text + req.trailers.last);
+  });
+  spin(200);
+});
+server.listen(0, "127.0.0.1");
+await once(server, "listening");
+const letters = Array.from({length:count}, (_, i) => String.fromCharCode(97 + i % 26));
+for (const path of ["/busy", "/idle"]) {
+  const peer = net.connect({port:server.address().port, host:"127.0.0.1"}).setEncoding("utf8");
+  let text = "";
+  peer.on("data", chunk => { text += chunk; });
+  peer.write(`POST ${path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n`
+    + letters.map(c => `1\r\n${c}\r\n`).join("") + "0\r\nLast: !\r\n\r\n");
+  await once(peer, "end");
+  peer.destroy();
+  assert(text.endsWith("\r\n\r\n" + letters.join("") + "!"), path + text);
+}
+await new Promise(resolve => server.close(resolve));
+clearTimeout(guard);
+console.log("ok");
+"#,
+        "ok\n",
+    );
+}
