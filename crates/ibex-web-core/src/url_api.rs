@@ -7,14 +7,14 @@ use crate::url_parser::{
     serialize_urlencoded, slice_canonical_href, urlencoded_count, urlencoded_get, urlencoded_has,
     urlencoded_set,
 };
-use crate::{def_accessor, def_method, def_val};
+use crate::{def_accessor, def_method, def_val, link_class};
 use ibex_heap::{CellHeader, CellKind, ElementsKind};
 use ibex_value::Value;
 use ibex_vm::array::{alloc_array, array_push};
 use ibex_vm::collections::{SYM_ITERATOR, SYM_TO_STRING_TAG};
 use ibex_vm::object::{
     alloc_object_with_proto, get_prop_by_atom, mark_as_prototype_chain,
-    put_own_prop_unchecked, read_own_slot,
+    put_own_prop_unchecked, put_own_prop_with_attrs, read_own_slot,
 };
 use ibex_vm::shape::{PROP_CONFIGURABLE, PROP_WRITABLE};
 use ibex_vm::string::{heap_string_to_rust, string_parts};
@@ -97,22 +97,19 @@ pub fn install_url_api(vm: &mut Vm, mod_id: u16) -> Result<(), VmError> {
     let a_iter = vm.roots.atoms.intern_symbol(SYM_ITERATOR);
     let a_entries = vm.roots.atoms.intern("entries");
     let entries = get_prop_by_atom(vm, vm.root_at(r_uspp), a_entries);
-    ibex_vm::object::put_own_prop_with_attrs(
+    put_own_prop_with_attrs(
         vm, vm.root_at(r_uspp).as_ptr().unwrap(), a_iter, entries, PROP_WRITABLE | PROP_CONFIGURABLE,
     ).map_err(|_| VmError::OutOfMemory)?;
     params::install_iterator(vm, r_uspp, mod_id)?;
     def_accessor(vm, vm.root_at(r_uspp).as_ptr().unwrap(), "size", mod_id, Some(OP_USP_SIZE), None)?;
     let usp_tag = vm.alloc_ascii(b"URLSearchParams").map_err(|_| VmError::OutOfMemory)?;
-    put_own_prop_unchecked(vm, vm.root_at(r_uspp).as_ptr().unwrap(), a_tag, Value::from_string(usp_tag))
+    put_own_prop_with_attrs(vm, vm.root_at(r_uspp).as_ptr().unwrap(), a_tag, Value::from_string(usp_tag), PROP_CONFIGURABLE)
         .map_err(|_| VmError::OutOfMemory)?;
 
     let usp_ctor = alloc_external_native_fn(vm, "URLSearchParams", mod_id, OP_USP_CTOR)
         .map_err(|_| VmError::OutOfMemory)?;
     let r_uspc = vm.push_root(Value::from_object(usp_ctor));
-    let pv = vm.root_at(r_uspp);
-    def_val(vm, vm.root_at(r_uspc).as_ptr().unwrap(), "prototype", pv)?;
-    let cv = vm.root_at(r_uspc);
-    def_val(vm, vm.root_at(r_uspp).as_ptr().unwrap(), "constructor", cv)?;
+    link_class(vm, r_uspc, r_uspp)?;
     let cv = vm.root_at(r_uspc);
     def_val(vm, vm.roots.intrinsics.global_obj, "URLSearchParams", cv)?;
     // @ref LLP 0007.014#21-compact-shapetransitions-shallow-derive_with_attrs_cleared--pre-marked-web-prototypes-shapers-ibex-web-core — pre-mark prototype shape
@@ -141,7 +138,7 @@ pub fn install_url_api(vm: &mut Vm, mod_id: u16) -> Result<(), VmError> {
     def_method(vm, vm.root_at(r_urlp).as_ptr().unwrap(), "toString", mod_id, OP_URL_GET_HREF)?;
     def_method(vm, vm.root_at(r_urlp).as_ptr().unwrap(), "toJSON", mod_id, OP_URL_GET_HREF)?;
     let url_tag = vm.alloc_ascii(b"URL").map_err(|_| VmError::OutOfMemory)?;
-    put_own_prop_unchecked(vm, vm.root_at(r_urlp).as_ptr().unwrap(), a_tag, Value::from_string(url_tag))
+    put_own_prop_with_attrs(vm, vm.root_at(r_urlp).as_ptr().unwrap(), a_tag, Value::from_string(url_tag), PROP_CONFIGURABLE)
         .map_err(|_| VmError::OutOfMemory)?;
 
     let url_ctor =
@@ -149,10 +146,7 @@ pub fn install_url_api(vm: &mut Vm, mod_id: u16) -> Result<(), VmError> {
     let r_urlc = vm.push_root(Value::from_object(url_ctor));
     def_method(vm, vm.root_at(r_urlc).as_ptr().unwrap(), "canParse", mod_id, OP_URL_CAN_PARSE)?;
     def_method(vm, vm.root_at(r_urlc).as_ptr().unwrap(), "parse", mod_id, OP_URL_PARSE)?;
-    let pv = vm.root_at(r_urlp);
-    def_val(vm, vm.root_at(r_urlc).as_ptr().unwrap(), "prototype", pv)?;
-    let cv = vm.root_at(r_urlc);
-    def_val(vm, vm.root_at(r_urlp).as_ptr().unwrap(), "constructor", cv)?;
+    link_class(vm, r_urlc, r_urlp)?;
     let cv = vm.root_at(r_urlc);
     def_val(vm, vm.roots.intrinsics.global_obj, "URL", cv)?;
     mark_as_prototype_chain(vm, vm.root_at(r_urlp).as_ptr().unwrap());

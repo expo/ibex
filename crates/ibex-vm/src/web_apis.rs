@@ -16,8 +16,9 @@ use crate::collections::{SYM_ITERATOR, SYM_TO_STRING_TAG};
 use crate::dataview::try_dataview_parts;
 use crate::object::{
     alloc_array, alloc_native_fn, alloc_object_with_proto, array_get, array_len, array_push,
-    get_prop_result, put_own_prop_unchecked,
+    get_prop_result, put_own_prop_unchecked, put_own_prop_with_attrs,
 };
+use crate::shape::{PROP_CONFIGURABLE, PROP_DEFAULT, PROP_NON_ENUM};
 use crate::string::value_to_bool;
 use crate::typed_array::{
     alloc_array_buffer_from_box, alloc_typed_array_view, is_typed_array_detached,
@@ -92,13 +93,19 @@ const PROTO_URL: usize = 4;
 const PROTO_HEADERS: usize = 5;
 const PROTO_FINALIZERS: usize = 6;
 
-fn def_wa_method(vm: &mut Vm, target: HeapPtr32, name: &str, cap: u32) -> Result<(), OutOfMemory> {
+fn def_wa_method(
+    vm: &mut Vm,
+    target: HeapPtr32,
+    name: &str,
+    cap: u32,
+    attrs: u8,
+) -> Result<(), OutOfMemory> {
     let saved = vm.push_root(Value::from_object(target));
     let fn_ptr = alloc_native_fn(vm, BuiltinId::WebApi as u32, name, cap)?;
     let atom = vm.roots.atoms.intern(name);
     let t_live = vm.root_at(saved).as_ptr().unwrap();
     vm.pop_roots(saved);
-    put_own_prop_unchecked(vm, t_live, atom, Value::from_object(fn_ptr))
+    put_own_prop_with_attrs(vm, t_live, atom, Value::from_object(fn_ptr), attrs)
 }
 
 fn install_class(
@@ -109,41 +116,45 @@ fn install_class(
     static_methods: &[(&str, u32)],
     iter_cap: Option<u32>,
 ) -> Result<HeapPtr32, OutOfMemory> {
+    // The methods of a web class are enumerable, and those of an ECMAScript class are not.
+    let attrs = if ctor_cap == finalizers::FIRST { PROP_NON_ENUM } else { PROP_DEFAULT };
     let op = vm.roots.intrinsics.object_proto;
     let proto = alloc_object_with_proto(vm, op, (methods.len() + 4) as u16)?;
     let r_proto = vm.push_root(Value::from_object(proto));
 
     for &(m_name, cap) in methods {
         let p = vm.root_at(r_proto).as_ptr().unwrap();
-        def_wa_method(vm, p, m_name, cap)?;
+        def_wa_method(vm, p, m_name, cap, attrs)?;
     }
     if let Some(ic) = iter_cap {
         let fn_ptr = alloc_native_fn(vm, BuiltinId::WebApi as u32, "[Symbol.iterator]", ic)?;
         let a_iter = vm.roots.atoms.intern_symbol(SYM_ITERATOR);
         let p = vm.root_at(r_proto).as_ptr().unwrap();
-        put_own_prop_unchecked(vm, p, a_iter, Value::from_object(fn_ptr))?;
+        put_own_prop_with_attrs(vm, p, a_iter, Value::from_object(fn_ptr), PROP_NON_ENUM)?;
     }
     let tag_s = vm.alloc_ascii(name.as_bytes())?;
     let a_tag = vm.roots.atoms.intern_symbol(SYM_TO_STRING_TAG);
-    put_own_prop_unchecked(
+    put_own_prop_with_attrs(
         vm,
         vm.root_at(r_proto).as_ptr().unwrap(),
         a_tag,
         Value::from_string(tag_s),
+        PROP_CONFIGURABLE,
     )?;
 
     let ctor = alloc_native_fn(vm, BuiltinId::WebApi as u32, name, ctor_cap)?;
     let r_ctor = vm.push_root(Value::from_object(ctor));
     for &(s_name, cap) in static_methods {
         let c = vm.root_at(r_ctor).as_ptr().unwrap();
-        def_wa_method(vm, c, s_name, cap)?;
+        def_wa_method(vm, c, s_name, cap, attrs)?;
     }
     let a_proto = vm.wk.prototype;
     let a_ctor = vm.roots.atoms.intern("constructor");
     let p_val = vm.root_at(r_proto);
-    put_own_prop_unchecked(vm, vm.root_at(r_ctor).as_ptr().unwrap(), a_proto, p_val)?;
+    put_own_prop_with_attrs(vm, vm.root_at(r_ctor).as_ptr().unwrap(), a_proto, p_val, 0)?;
     let c_val = vm.root_at(r_ctor);
-    put_own_prop_unchecked(vm, vm.root_at(r_proto).as_ptr().unwrap(), a_ctor, c_val)?;
+    let p_live = vm.root_at(r_proto).as_ptr().unwrap();
+    put_own_prop_with_attrs(vm, p_live, a_ctor, c_val, PROP_NON_ENUM)?;
 
     let a_name = vm.roots.atoms.intern(name);
     let g = vm.roots.intrinsics.global_obj;

@@ -3,14 +3,15 @@
 //! @ref LLP 0006.002#1-ota-safe-modular-linking-only-pay-for-what-you-use — opt-in ibex-web-core TextEncoder/TextDecoder/atob/btoa
 
 use crate::dom_exception::make_dom_exception;
-use crate::{def_accessor, def_method, def_val};
+use crate::{def_accessor, def_method, def_val, link_class};
 use ibex_heap::{ArrayBufferCell, CellHeader, CellKind, TypedArrayCell, TypedArrayKind};
 use ibex_value::Value;
 use ibex_vm::collections::SYM_TO_STRING_TAG;
 use ibex_vm::object::{
     alloc_object_with_proto, get_prop_by_atom, get_prop_result, mark_as_prototype_chain,
-    put_own_prop_unchecked,
+    put_own_prop_unchecked, put_own_prop_with_attrs,
 };
+use ibex_vm::shape::PROP_CONFIGURABLE;
 use ibex_vm::string::{string_parts, value_to_bool};
 use ibex_vm::typed_array::{
     alloc_array_buffer_from_box, alloc_typed_array_view, is_typed_array_detached,
@@ -102,16 +103,13 @@ pub fn install_text_codec(vm: &mut Vm, mod_id: u16) -> Result<(), VmError> {
     def_method(vm, vm.root_at(r_tep).as_ptr().unwrap(), "encodeInto", mod_id, OP_TEXT_ENCODER_ENCODE_INTO)?;
     let tag = vm.alloc_ascii(b"TextEncoder").map_err(|_| VmError::OutOfMemory)?;
     let a_tag = vm.roots.atoms.intern_symbol(SYM_TO_STRING_TAG);
-    put_own_prop_unchecked(vm, vm.root_at(r_tep).as_ptr().unwrap(), a_tag, Value::from_string(tag))
+    put_own_prop_with_attrs(vm, vm.root_at(r_tep).as_ptr().unwrap(), a_tag, Value::from_string(tag), PROP_CONFIGURABLE)
         .map_err(|_| VmError::OutOfMemory)?;
 
     let te_ctor = alloc_external_native_fn(vm, "TextEncoder", mod_id, OP_TEXT_ENCODER_CTOR)
         .map_err(|_| VmError::OutOfMemory)?;
     let r_tec = vm.push_root(Value::from_object(te_ctor));
-    let pv = vm.root_at(r_tep);
-    def_val(vm, vm.root_at(r_tec).as_ptr().unwrap(), "prototype", pv)?;
-    let cv = vm.root_at(r_tec);
-    def_val(vm, vm.root_at(r_tep).as_ptr().unwrap(), "constructor", cv)?;
+    link_class(vm, r_tec, r_tep)?;
     let cv = vm.root_at(r_tec);
     def_val(vm, vm.roots.intrinsics.global_obj, "TextEncoder", cv)?;
     // @ref LLP 0007.014#21-compact-shapetransitions-shallow-derive_with_attrs_cleared--pre-marked-web-prototypes-shapers-ibex-web-core — pre-mark prototype shape
@@ -126,16 +124,13 @@ pub fn install_text_codec(vm: &mut Vm, mod_id: u16) -> Result<(), VmError> {
     def_accessor(vm, vm.root_at(r_tdp).as_ptr().unwrap(), "ignoreBOM", mod_id, Some(OP_TEXT_DECODER_IGNORE_BOM), None)?;
     def_method(vm, vm.root_at(r_tdp).as_ptr().unwrap(), "decode", mod_id, OP_TEXT_DECODER_DECODE)?;
     let tag = vm.alloc_ascii(b"TextDecoder").map_err(|_| VmError::OutOfMemory)?;
-    put_own_prop_unchecked(vm, vm.root_at(r_tdp).as_ptr().unwrap(), a_tag, Value::from_string(tag))
+    put_own_prop_with_attrs(vm, vm.root_at(r_tdp).as_ptr().unwrap(), a_tag, Value::from_string(tag), PROP_CONFIGURABLE)
         .map_err(|_| VmError::OutOfMemory)?;
 
     let td_ctor = alloc_external_native_fn(vm, "TextDecoder", mod_id, OP_TEXT_DECODER_CTOR)
         .map_err(|_| VmError::OutOfMemory)?;
     let r_tdc = vm.push_root(Value::from_object(td_ctor));
-    let pv = vm.root_at(r_tdp);
-    def_val(vm, vm.root_at(r_tdc).as_ptr().unwrap(), "prototype", pv)?;
-    let cv = vm.root_at(r_tdc);
-    def_val(vm, vm.root_at(r_tdp).as_ptr().unwrap(), "constructor", cv)?;
+    link_class(vm, r_tdc, r_tdp)?;
     let cv = vm.root_at(r_tdc);
     def_val(vm, vm.roots.intrinsics.global_obj, "TextDecoder", cv)?;
     mark_as_prototype_chain(vm, vm.root_at(r_tdp).as_ptr().unwrap());
