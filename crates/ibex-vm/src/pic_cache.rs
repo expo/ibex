@@ -915,26 +915,7 @@ pub(crate) fn arm_str_append_tip(
 
 #[inline]
 pub(crate) fn record_mega_put_impl(vm: &mut Vm, mod_str_id: u32, e: crate::abi::PicEntry) {
-    let kind = e.kind_epoch & 0xff;
-    if e.shape_id != 0
-        && e.shape_id < 0x8000_0000
-        && (kind == crate::abi::PIC_OWN_INLINE
-            || kind == crate::abi::PIC_OWN_OVERFLOW
-            || kind == crate::abi::PIC_ADD_INLINE
-            || kind == crate::abi::PIC_ADD_OVERFLOW)
-    {
-        let mkey = (vm.state.cur_module_id << 16) | mod_str_id;
-        let h = ((e.shape_id.wrapping_mul(2654435761)) ^ (mkey.wrapping_mul(40503))) & 1023;
-        vm.note_lookup_write(16, e.shape_id, h as usize);
-        vm.caches.mega_put[h as usize] = crate::abi::MegaGetEntry {
-            shape_id: e.shape_id,
-            mod_key: mkey,
-            aux_u32: e.aux_u32,
-            slot: e.slot,
-            kind_epoch: e.kind_epoch,
-            pad: 0,
-        };
-    }
+    crate::fast_paths::record_mega_put_key(vm, (vm.state.cur_module_id << 16) | mod_str_id, e);
 }
 
 // @ref LLP 0003#2-pure-rust-regexp-engine-cratesibex-vmsrcregexprs — 4-way set-associative regexp_ctor_cache

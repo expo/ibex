@@ -5,7 +5,7 @@
 //! - Dense `Array.prototype.{fill,map,filter,some,every,find,forEach,reduce,join}` & `ObjectRest`
 
 use crate::abi::{
-    ByValEntry, DISPATCH_OOM, MegaGetEntry, PIC_ABSENT, PIC_ADD_INLINE, PIC_OWN_INLINE,
+    ByValEntry, DISPATCH_OOM, MegaGetEntry, PIC_ABSENT, PIC_ADD_INLINE, PIC_ADD_OVERFLOW, PIC_OWN_INLINE,
     PIC_OWN_OVERFLOW, PIC_PROTO_INLINE, Pic4, PicEntry,
 };
 use crate::object::get_prop_with_ic;
@@ -20,18 +20,33 @@ use ibex_value::{HeapPtr32, Value};
 /// inserting unvalidated dict entries into `Pic4`.
 pub const PIC_DICT_SENTINEL_SHAPE: u32 = 0xFFFF_FFFE;
 
-/// Insert into `vm.mega_put` (1,024-entry direct-mapped, cleared on `proto_epoch` bump).
+/// Mirrors `mega_put_find` in C. The low bits alone let the shapes and symbols of a busy server collide.
+#[inline]
+pub(crate) fn mega_put_bucket(shape: u32, mkey: u32) -> usize {
+    let h = shape.wrapping_mul(2654435761) ^ mkey.wrapping_mul(40503);
+    ((h ^ (h >> 16)) & 1023) as usize
+}
+
+/// Insert into `vm.mega_put` (512 pairs, cleared on `proto_epoch` bump). A key lives in either way
+/// of its pair. Colliding stores that run in turn would otherwise evict each other for ever.
+/// @ref LLP 0007.017#23-dict-shape-getbyidputbyid-numeric-objnum-by_val--symbol-op_put_by_val-shapers-slowrs-pic_cachers-dispatch_objincc-dispatchc-emit_icrs — mirrors inline_mega_put_key
 #[inline]
 pub(crate) fn record_mega_put_key(vm: &mut Vm, mkey: u32, e: PicEntry) {
     let kind = e.kind_epoch & 0xff;
     if e.shape_id != 0
         && e.shape_id < 0x8000_0000
-        && (kind == PIC_OWN_INLINE || kind == PIC_OWN_OVERFLOW || kind == PIC_ADD_INLINE)
+        && matches!(kind, PIC_OWN_INLINE | PIC_OWN_OVERFLOW | PIC_ADD_INLINE | PIC_ADD_OVERFLOW)
     {
-        let h = (((e.shape_id.wrapping_mul(2654435761)) ^ (mkey.wrapping_mul(40503))) & 1023)
-            as usize;
+        let h = mega_put_bucket(e.shape_id, mkey);
         vm.note_lookup_write(16, e.shape_id, h);
-        vm.caches.mega_put[h] = MegaGetEntry {
+        let table = &mut vm.caches.mega_put;
+        let same = |o: &MegaGetEntry| o.shape_id == e.shape_id && o.mod_key == mkey;
+        if table[h].shape_id != 0 && !same(&table[h]) {
+            table[h ^ 1] = table[h];
+        } else if same(&table[h ^ 1]) {
+            table[h ^ 1] = MegaGetEntry::default();
+        }
+        table[h] = MegaGetEntry {
             shape_id: e.shape_id,
             mod_key: mkey,
             aux_u32: e.aux_u32,

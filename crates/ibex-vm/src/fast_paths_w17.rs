@@ -499,4 +499,85 @@ mod wave17_tests {
         let fe_we = crate::fast_paths::build_regexp_fast_entry_ext(&re_we);
         assert_eq!(fe_we.kind, 8, "RE_WORD_END ops={:?} subs={:?}", re_we.ops, re_we.sub_progs);
     }
+
+    #[test]
+    fn symbol_adds_past_the_inline_slots_are_cached_and_stay_correct() {
+        let src = r#"
+            const a = Symbol('a'), b = Symbol('b'), ro = Symbol('ro'), acc = Symbol('acc');
+            class Big {
+                constructor() {
+                    this.a = this.b = this.c = this.d = this.e = this.f = this.g = this.h = 1;
+                    this.i = this.j = this.k = this.l = this.m = this.n = this.o = this.p = 2;
+                }
+            }
+            function put(o, k, v) { o[k] = v; return o; }
+            let ok = true, sum = 0, held = [];
+            for (let i = 0; i < 200; i++) {
+                const o = put(put(new Big(), a, i), b, { i });
+                sum += o[a] + o[b].i;
+                ok = ok && o.p === 2 && Object.getOwnPropertySymbols(o).length === 2
+                    && Object.getOwnPropertySymbols(o)[0] === a && Object.keys(o).length === 16;
+                if (i % 10 === 0) held.push(o);
+            }
+            ok = ok && sum === 2 * 19900 && held.every((o, n) => o[a] === n * 10 && o[b].i === n * 10);
+
+            // Objects that must refuse the addition, with the cache warm.
+            const refused = (o, k) => {
+                try { (function () { 'use strict'; put(o, k, 1); o[k] = 1; })(); } catch (e) { return e instanceof TypeError && !Object.hasOwn(o, k); }
+                return !Object.hasOwn(o, k);
+            };
+            ok = ok && refused(Object.freeze(new Big()), a) && refused(Object.seal(new Big()), a)
+                && refused(Object.preventExtensions(new Big()), a);
+
+            // A setter and a read-only value that arrive on the prototype after the cache is warm.
+            for (let i = 0; i < 20; i++) { put(new Big(), acc, i); put(new Big(), ro, i); }
+            let seen = 0;
+            Object.defineProperty(Big.prototype, acc, { set(v) { seen += v; }, configurable: true });
+            Object.defineProperty(Big.prototype, ro, { value: 7, configurable: true });
+            for (let i = 0; i < 4; i++) {
+                const o = put(new Big(), acc, 5);
+                ok = ok && !Object.hasOwn(o, acc);
+                const r = new Big();
+                try { put(r, ro, 5); } catch (e) { ok = ok && e instanceof TypeError; }
+                ok = ok && !Object.hasOwn(r, ro) && r[ro] === 7;
+            }
+            ok = ok && seen === 20;
+            delete Big.prototype[acc];
+            ok = ok && Object.hasOwn(put(new Big(), acc, 1), acc);
+            globalThis.__out = ok ? 1 : 0;
+        "#;
+        for stress in [false, true] {
+            let out = run_vm(src, stress);
+            assert_eq!(out.as_f64(), Some(1.0), "gc_stress={stress}");
+        }
+    }
+
+    /// Three keys that take turns must not evict each other. These shapes and symbols shared one
+    /// slot in an HTTP server when the hash used only its low bits.
+    #[test]
+    fn put_cache_keeps_keys_that_take_turns() {
+        use crate::abi::{PIC_ADD_OVERFLOW, PicEntry};
+        use crate::fast_paths::{mega_put_bucket, record_mega_put_key};
+        let mut vm = Vm::new(VmConfig::default()).expect("vm");
+        let held = |vm: &Vm, shape: u32, key: u32| {
+            let h = mega_put_bucket(shape, key);
+            [h, h ^ 1].iter().filter(|&&i| vm.caches.mega_put[i].shape_id == shape && vm.caches.mega_put[i].mod_key == key).count()
+        };
+        let entry = |shape_id| PicEntry { shape_id, slot: 40, kind_epoch: PIC_ADD_OVERFLOW, ..PicEntry::default() };
+        let keys = [(7387, 0x8000_0017), (7431, 0x8000_0014), (7459, 0x8000_001f)];
+        for _ in 0..3 {
+            for (shape, key) in keys { record_mega_put_key(&mut vm, key, entry(shape)); }
+        }
+        assert!(keys.iter().all(|&(s, k)| held(&vm, s, k) == 1));
+        // Two keys of one pair both stay, and rewriting either never leaves a second copy.
+        let first = mega_put_bucket(9000, 1);
+        let other = (2..100_000).find(|&k| mega_put_bucket(9000, k) >> 1 == first >> 1).unwrap();
+        for key in [1, other, 1, other, other, 1] {
+            record_mega_put_key(&mut vm, key, entry(9000));
+            assert_eq!(held(&vm, 9000, key), 1);
+        }
+        assert_eq!((held(&vm, 9000, 1), held(&vm, 9000, other)), (1, 1));
+        vm.invalidate_dict_caches_for_shape(9000);
+        assert_eq!((held(&vm, 9000, 1), held(&vm, 9000, other)), (0, 0));
+    }
 }

@@ -13,6 +13,7 @@
  * @ref LLP 0031.000#assessment — per-tier inlining costs */
 #define IBEX_ARRAY_STORE_INLINE IBEX_ALWAYS_INLINE
 #include "dispatch_fast_inline.h"
+#include "dispatch_mega_put.h"
 #include "dispatch_ctor_inline.h"
 #include "ibex_isa_gen.h"
 #include <string.h>
@@ -469,8 +470,8 @@ int ibex_aot_cold_pic_put_poly(
         ke = e[3].kind_epoch; sl = e[3].slot; aux = e[3].aux_u32;
     } else if (e[3].shape_id != 0u) {
         uint32_t mkey = (vm->cur_module_id << 16) | atom_id;
-        const MegaGetEntry *mp = &vm->mega_put[((sh * 2654435761u) ^ (mkey * 40503u)) & 1023u];
-        if (mp->shape_id != sh || mp->mod_key != mkey) return 0;
+        const MegaGetEntry *mp = mega_put_find(vm, sh, mkey);
+        if (mp == NULL) return 0;
         ke = mp->kind_epoch; sl = mp->slot; aux = mp->aux_u32;
     } else {
         return 0;

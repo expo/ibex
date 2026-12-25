@@ -230,6 +230,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src/dispatch_ctor_inline.h");
     println!("cargo:rerun-if-changed=src/dispatch_method.inc.c");
     println!("cargo:rerun-if-changed=src/dispatch_mega.h");
+    println!("cargo:rerun-if-changed=src/dispatch_mega_put.h");
     println!("cargo:rerun-if-changed=src/dispatch_numeric_memo.h");
     println!("cargo:rerun-if-changed=src/dispatch_distance.h");
     println!("cargo:rerun-if-changed=src/dispatch_append.h");
