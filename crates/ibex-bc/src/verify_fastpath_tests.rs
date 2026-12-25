@@ -532,7 +532,7 @@ fn verify_module_all_matches_forward_on_dag_cycles_wide_upvals_and_wide_regs() {
 
 #[test]
 fn verify_module_all_preserves_forward_first_error_and_cleared_exc_flag() {
-    // Multi-error module: fn 0 has `inst.reg` (padded with 5 trailing RetUndef bytes so
+    // Multi-error module: fn 0 has `inst.reg` (padded with three `LoadZero` instructions so
     // `pc + 6 <= code_len` exercises `FAST_PASS1`), fn 1 has `inst.cell_escape`.
     // Even though `verify_module_all` walks in reverse fn_id order, it must replay
     // forward and report fn 0's `inst.reg` error.
@@ -672,14 +672,65 @@ fn verify_module_all_exc_cursor_skips_verified_child_and_mixed_handlers() {
         super::super::verify_module::ReverseOutcome::Verified
     );
     verify_module_all(&view).unwrap();
+
+    // Unsorted exception directory on a `ModuleView` bypassing Stage 1 (`[0, 2, 1]`):
+    // `decode_desc_into` hits `next_fid > func_id` on fn 0 and must yield `CursorFallback`
+    // (not `Rejected`), so `verify_module_all` falls back to forward verification without
+    // triggering the `debug_assert!(res.is_err())`.
+    let mut ub = ModuleBuilder::new();
+    for i in 0..3u32 {
+        let name = ub.intern_string(&format!("exc_fn_{i}"));
+        let mut e = Emitter::new();
+        let ts = e.pos() as u32;
+        e.emit_u8(Opcode::LoadOne, 0);
+        let te = e.pos() as u32;
+        e.emit_u8(Opcode::Ret, 0);
+        let hp = e.pos() as u32;
+        e.emit_u8(Opcode::Ret, 1);
+        ub.add_function(FuncBuild {
+            name_str: name,
+            num_regs: 2,
+            num_params: 0,
+            num_ics: 0,
+            num_upvalues: 0,
+            flags: 0,
+            code: e.finish(),
+            handlers: vec![ExceptionHandler {
+                try_start: ts,
+                try_end: te,
+                handler_pc: hp,
+                exc_reg: 1,
+                pad: 0,
+            }],
+        });
+    }
+    ub.set_entry(0);
+    let mut unsorted_bytes = ub.finish();
+    let hdr = verify_module_header(&unsorted_bytes).unwrap().header;
+    let dir_off = hdr.exc_off as usize + 8;
+    let mut e1_bytes = [0u8; 8];
+    let mut e2_bytes = [0u8; 8];
+    e1_bytes.copy_from_slice(&unsorted_bytes[dir_off + 8..dir_off + 16]);
+    e2_bytes.copy_from_slice(&unsorted_bytes[dir_off + 16..dir_off + 24]);
+    unsorted_bytes[dir_off + 8..dir_off + 16].copy_from_slice(&e2_bytes);
+    unsorted_bytes[dir_off + 16..dir_off + 24].copy_from_slice(&e1_bytes);
+    let unsorted_view = ModuleView {
+        header: hdr,
+        bytes: &unsorted_bytes,
+    };
+    assert_eq!(
+        super::super::verify_module::verify_module_all_reverse(&unsorted_view),
+        super::super::verify_module::ReverseOutcome::CursorFallback
+    );
+    verify_module_all(&unsorted_view).unwrap();
 }
 
 #[test]
 fn fast_reg_type_roundtrip_wide_dedup_and_verify_core_parity() {
     use super::super::verify_types::DemandMap;
-    use super::super::verify_types::state::{FastRegType, OperandChecks};
+    use super::super::verify_types::state::{FastRegType, OperandChecks, WideTypePool};
 
-    let mut wide = Vec::new();
+    let mut wide = WideTypePool::default();
     let mut m31 = UpvalMask::EMPTY;
     m31.set(31);
     let mut m32 = UpvalMask::EMPTY;
@@ -728,16 +779,12 @@ fn fast_reg_type_roundtrip_wide_dedup_and_verify_core_parity() {
     }
     assert_eq!(wide.len(), wide_len_after_first);
 
-    // Exhaustive `js` and `cell` parity against `verify_core` across boundary upvalues.
+    // Exhaustive `js` and `cell` parity against `verify_core` across boundary upvalues
+    // for both `enforce_complete = false` and `enforce_complete = true`.
     let mut cache = VerifyCache::new(4);
     let mut req_demands = UpvalDemands::EMPTY;
     req_demands.cell.set(0);
     cache.set(2, req_demands, true);
-    let checks = OperandChecks {
-        func_id: 0,
-        child_demands: DemandMap::with_cache(&cache),
-        enforce_complete: true,
-    };
     let check_types = [
         RegType::Any,
         RegType::Object,
@@ -762,55 +809,70 @@ fn fast_reg_type_roundtrip_wide_dedup_and_verify_core_parity() {
         UpvalDemands { cell: m31.bitor(m64).with_bit(0), value: UpvalMask::EMPTY },
         UpvalDemands { cell: UpvalMask::EMPTY, value: m31.bitor(m64).with_bit(0) },
     ];
-    for &rt in &check_types {
-        let fast = FastRegType::from_reg_type(rt, &mut wide);
-        for &init_d in &demand_states {
-            let mut d_fast = init_d;
-            let got_js = checks.js(0, fast, &wide, &mut d_fast);
-            let closure_init = match rt {
-                RegType::Closure { fn_id, cell_init, .. } => {
-                    super::super::verify_types::is_closure_initialized(
-                        fn_id,
-                        cell_init,
-                        checks.child_demands,
-                    )
+    for enforce_complete in [false, true] {
+        let checks = OperandChecks {
+            func_id: 0,
+            child_demands: DemandMap::with_cache(&cache),
+            enforce_complete,
+        };
+        for &rt in &check_types {
+            let fast = FastRegType::from_reg_type(rt, &mut wide);
+            for &init_d in &demand_states {
+                let mut d_fast = init_d;
+                let got_js = checks.js(0, fast, &wide, &mut d_fast);
+                let closure_init = match rt {
+                    RegType::Closure { fn_id, cell_init, .. } => {
+                        super::super::verify_types::is_closure_initialized(
+                            fn_id,
+                            cell_init,
+                            checks.child_demands,
+                        )
+                    }
+                    _ => true,
+                };
+                let core_js =
+                    check_js_val_operand_kind(rt, init_d.cell, enforce_complete, closure_init);
+                let mut d_core = init_d;
+                let expected_js_ok = match core_js {
+                    JsValCheckResult::Ok => true,
+                    JsValCheckResult::DemandUpvalValue(u) => {
+                        d_core.value.set(u);
+                        true
+                    }
+                    JsValCheckResult::DemandUpvalValues(m) => {
+                        d_core.value = d_core.value.bitor(m);
+                        true
+                    }
+                    _ => false,
+                };
+                assert_eq!(
+                    got_js.is_ok(),
+                    expected_js_ok,
+                    "js mismatch on {rt:?} (enforce_complete={enforce_complete})"
+                );
+                if expected_js_ok {
+                    assert_eq!(
+                        d_fast, d_core,
+                        "js demands mismatch on {rt:?} (enforce_complete={enforce_complete})"
+                    );
                 }
-                _ => true,
-            };
-            let core_js = check_js_val_operand_kind(rt, init_d.cell, true, closure_init);
-            let mut d_core = init_d;
-            let expected_js_ok = match core_js {
-                JsValCheckResult::Ok => true,
-                JsValCheckResult::DemandUpvalValue(u) => {
-                    d_core.value.set(u);
-                    true
-                }
-                JsValCheckResult::DemandUpvalValues(m) => {
-                    d_core.value = d_core.value.bitor(m);
-                    true
-                }
-                _ => false,
-            };
-            assert_eq!(got_js.is_ok(), expected_js_ok, "js mismatch on {rt:?}");
-            if expected_js_ok {
-                assert_eq!(d_fast, d_core, "js demands mismatch on {rt:?}");
-            }
 
-            let mut d_cell_fast = init_d;
-            let got_cell = checks.cell(0, fast, &wide, &mut d_cell_fast);
-            let core_cell = check_cell_operand_kind(rt, init_d.value);
-            let mut d_cell_core = init_d;
-            let expected_cell_ok = match core_cell {
-                CellCheckResult::OkCell => true,
-                CellCheckResult::DemandUpvalCell(u) => {
-                    d_cell_core.cell.set(u);
-                    true
+                let mut d_cell_fast = init_d;
+                let got_cell = checks.cell(0, fast, &wide, &mut d_cell_fast);
+                let core_cell = check_cell_operand_kind(rt, init_d.value);
+                let mut d_cell_core = init_d;
+                let expected_cell_ok = match core_cell {
+                    CellCheckResult::OkCell => true,
+                    CellCheckResult::DemandUpvalCell(u) => {
+                        d_cell_core.cell.set(u);
+                        true
+                    }
+                    _ => false,
+                };
+                assert_eq!(got_cell.is_ok(), expected_cell_ok, "cell mismatch on {rt:?}");
+                if expected_cell_ok {
+                    assert_eq!(d_cell_fast, d_cell_core, "cell demands mismatch on {rt:?}");
                 }
-                _ => false,
-            };
-            assert_eq!(got_cell.is_ok(), expected_cell_ok, "cell mismatch on {rt:?}");
-            if expected_cell_ok {
-                assert_eq!(d_cell_fast, d_cell_core, "cell demands mismatch on {rt:?}");
             }
         }
     }

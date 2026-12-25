@@ -69,7 +69,11 @@ pub(super) fn verify_module_all_reverse(module: &ModuleView<'_>) -> ReverseOutco
             &mut struct_scratch,
             Some(&mut exc_cursor),
         ) else {
-            return ReverseOutcome::Rejected;
+            return if exc_cursor.had_order_mismatch() {
+                ReverseOutcome::CursorFallback
+            } else {
+                ReverseOutcome::Rejected
+            };
         };
         if !meta.needs_type_analysis {
             if meta.num_upvalues > 0 {

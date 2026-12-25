@@ -204,6 +204,7 @@ pub(crate) struct ExcDirCursor<'a> {
     stream: &'a [u8],
     pos: usize,
     next_fid: u32,
+    order_mismatch: bool,
 }
 
 impl<'a> ExcDirCursor<'a> {
@@ -215,6 +216,7 @@ impl<'a> ExcDirCursor<'a> {
                 stream: &[],
                 pos: 0,
                 next_fid: u32::MAX,
+                order_mismatch: false,
             });
         }
         let base = hdr.exc_off as usize;
@@ -236,6 +238,7 @@ impl<'a> ExcDirCursor<'a> {
             stream,
             pos: num_exc_funcs,
             next_fid,
+            order_mismatch: false,
         })
     }
 
@@ -253,6 +256,7 @@ impl<'a> ExcDirCursor<'a> {
             return Some(());
         }
         if self.next_fid > func_id {
+            self.order_mismatch = true;
             return None;
         }
         let idx = self.pos - 1;
@@ -273,6 +277,7 @@ impl<'a> ExcDirCursor<'a> {
             return true;
         }
         if self.next_fid > func_id {
+            self.order_mismatch = true;
             return false;
         }
         let idx = self.pos - 1;
@@ -283,6 +288,12 @@ impl<'a> ExcDirCursor<'a> {
             rd_u32(self.bytes, self.dir_off + (idx - 1) * 8)
         };
         true
+    }
+
+    /// True if a prior `decode_desc_into` or `skip_desc` encountered an out-of-order directory entry.
+    #[inline]
+    pub(crate) fn had_order_mismatch(&self) -> bool {
+        self.order_mismatch
     }
 
     /// True once every directory entry has been consumed by descending `func_id` visits.
