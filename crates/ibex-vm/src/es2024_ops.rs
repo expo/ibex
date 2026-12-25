@@ -542,6 +542,13 @@ pub fn builtin_property_is_enumerable(
             vm.pop_roots(saved);
             return Ok(Value::from_bool(enumerable));
         }
+        if header.kind() == Some(CellKind::Proxy)
+            && let Some(opt) = crate::proxy::host_proxy_own_prop_enumerable(vm, ptr, atom)
+                .inspect_err(|_| vm.pop_roots(saved))?
+        {
+            vm.pop_roots(saved);
+            return Ok(Value::from_bool(opt == Some(true)));
+        }
     }
     let key_norm = if let Some(sid) = vm.roots.atoms.symbol_for_atom(atom) {
         Value::from_symbol(sid)
@@ -573,6 +580,9 @@ pub fn builtin_property_is_enumerable(
 /// `Object.keys / values / entries` when the target is a `Proxy` (`EnumerableOwnPropertyNames`).
 pub fn builtin_object_keys_proxy(vm: &mut Vm, proxy_val: Value, mode: u8) -> Result<Value, Value> {
     let p_ptr = proxy_val.as_ptr().unwrap();
+    if crate::proxy::host_proxy_has_own_enum_hook(vm, p_ptr) {
+        return crate::proxy::proxy_keys_values_entries_within(vm, proxy_val, mode, None);
+    }
     let (revoked, target, handler) = unsafe {
         let c = &*(vm.heap.ptr_to_raw(p_ptr) as *const ProxyCell);
         (c.header.extra, c.target, c.handler)

@@ -1147,7 +1147,7 @@ pub unsafe extern "C" fn ibex_jsi_fast_function_call_raw(
     };
     match rt.vm_mut().call_value(Value(func_raw), Value(this_raw), args) {
         Ok(v) => {
-            unsafe { *out_raw = v.raw() };
+            unsafe { *out_raw = rt.finish_raw_turn_value(v) };
             IBEX_JSI_OK
         }
         Err(js_err) => unsafe { set_js_error(rt, err, js_err) },
@@ -1255,7 +1255,7 @@ pub unsafe extern "C" fn ibex_jsi_fast_function_call_raw3(
     }
     match vm.call_value(callee, Value(this_raw), &buf[..n]) {
         Ok(v) => {
-            unsafe { *out_raw = v.raw() };
+            unsafe { *out_raw = rt.finish_raw_turn_value(v) };
             IBEX_JSI_OK
         }
         Err(js_err) => unsafe { set_js_error(rt, err, js_err) },
@@ -1279,7 +1279,7 @@ pub unsafe extern "C" fn ibex_jsi_fast_function_call_ctor_raw(
     };
     match construct_value(rt.vm_mut(), Value(func_raw), args) {
         Ok(v) => {
-            unsafe { *out_raw = v.raw() };
+            unsafe { *out_raw = rt.finish_raw_turn_value(v) };
             IBEX_JSI_OK
         }
         Err(js_err) => unsafe { set_js_error(rt, err, js_err) },

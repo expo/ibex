@@ -244,6 +244,8 @@ fn host_proxy_hooks_handle_named_computed_symbol_length_proto_strict_sloppy_and_
         vm.host_ext.native_proxy_hooks = Some(NativeProxyHooks {
             get: test_hook_get,
             set: test_hook_set,
+            has: None,
+            own_prop_enumerable: None,
         });
 
         install_host_proxy(&mut vm, "hp");
@@ -346,6 +348,8 @@ fn host_proxy_hooks_handle_named_computed_symbol_length_proto_strict_sloppy_and_
         vm.host_ext.native_proxy_hooks = Some(NativeProxyHooks {
             get: test_hook_get,
             set: test_hook_set,
+            has: None,
+            own_prop_enumerable: None,
         });
         let rev_setup = compile_source(
             "globalThis.__rev = Proxy.revocable({}, {});",
@@ -393,6 +397,8 @@ fn host_proxy_hooks_enforce_deadline_and_interrupt_abort() {
     vm.host_ext.native_proxy_hooks = Some(NativeProxyHooks {
         get: test_hook_get,
         set: test_hook_set,
+        has: None,
+        own_prop_enumerable: None,
     });
     install_host_proxy(&mut vm, "hp");
 
@@ -521,4 +527,181 @@ fn external_native_fast_path_respects_gc_stress_deadline_abort_profiler_and_oom(
         let oom_err = vm.run_module(oom_ibc).expect_err("atom OOM must abort turn");
         assert!(matches!(oom_err, crate::VmError::OutOfMemory), "got {oom_err:?}");
     }
+}
+
+fn test_hook_has(vm: &mut Vm, _proxy_ptr: HeapPtr32, atom: u32) -> Result<bool, Value> {
+    let state_ptr = vm.host_ext.fast_ctx as *const RefCell<ProxyState>;
+    let (present, hook_abort, hook_deadline) = {
+        let mut st = unsafe { (*state_ptr).borrow_mut() };
+        st.native_calls += 1;
+        (
+            st.values.contains_key(&atom),
+            st.hook_abort_on_call.clone(),
+            st.hook_deadline_on_call,
+        )
+    };
+    if let Some(h) = hook_abort {
+        h.request_abort();
+    }
+    if hook_deadline {
+        vm.set_deadline(Some(Instant::now() - std::time::Duration::from_secs(1)));
+    }
+    Ok(present)
+}
+
+fn test_hook_own_enum(
+    vm: &mut Vm,
+    _proxy_ptr: HeapPtr32,
+    atom: u32,
+) -> Result<Option<bool>, Value> {
+    let state_ptr = vm.host_ext.fast_ctx as *const RefCell<ProxyState>;
+    let hidden = vm.roots.atoms.lookup("hidden").unwrap_or(u32::MAX);
+    let (present, hook_abort, hook_deadline) = {
+        let mut st = unsafe { (*state_ptr).borrow_mut() };
+        st.native_calls += 1;
+        (
+            st.values.contains_key(&atom),
+            st.hook_abort_on_call.clone(),
+            st.hook_deadline_on_call,
+        )
+    };
+    if let Some(h) = hook_abort {
+        h.request_abort();
+    }
+    if hook_deadline {
+        vm.set_deadline(Some(Instant::now() - std::time::Duration::from_secs(1)));
+    }
+    if atom == hidden {
+        Ok(Some(false))
+    } else if present {
+        Ok(Some(true))
+    } else {
+        Ok(None)
+    }
+}
+
+#[test]
+fn host_proxy_has_and_own_prop_enumerable_hooks_avoid_get_and_respect_budget() {
+    let mut vm = new_vm(false);
+    let state = new_state();
+    vm.host_ext.fast_ctx = (&*state as *const RefCell<ProxyState>) as *mut core::ffi::c_void;
+    vm.host_ext.native_proxy_hooks = Some(NativeProxyHooks {
+        get: test_hook_get,
+        set: test_hook_set,
+        has: Some(test_hook_has),
+        own_prop_enumerable: Some(test_hook_own_enum),
+    });
+    let a_a = vm.roots.atoms.intern("a");
+    let a_b = vm.roots.atoms.intern("b");
+    let a_hidden = vm.roots.atoms.intern("hidden");
+    state.borrow_mut().values.insert(a_a, 10.0);
+    state.borrow_mut().values.insert(a_b, 20.0);
+    state.borrow_mut().values.insert(a_hidden, 30.0);
+
+    let setup = compile_source(
+        r#"
+        globalThis.hp = new Proxy({}, {
+            ownKeys() { return ['a', 'hidden', 'b']; },
+            getOwnPropertyDescriptor(t, k) {
+                return { value: this.get(t, k), writable: true, enumerable: true, configurable: true };
+            },
+            get() { return 999; },
+            set() { return true; },
+        });
+        "#,
+        &CompileOptions::default(),
+    )
+    .expect("compile setup");
+    vm.run_module(setup).expect("setup");
+    let g = Value::from_object(vm.roots.intrinsics.global_obj);
+    let a_hp = vm.roots.atoms.intern("hp");
+    let hp_ptr = crate::object::get_prop_by_atom(&mut vm, g, a_hp).as_ptr().unwrap();
+    mark_proxy_host(&mut vm, hp_ptr);
+
+    // Existence and key-only operations must not call hooks.get.
+    let probe = compile_source(
+        r#"
+        const keys = Object.keys(hp);
+        const forIn = [];
+        for (const k in hp) forIn.push(k);
+        const ok = keys.join(',') === 'a,b'
+            && forIn.join(',') === 'a,b'
+            && ('a' in hp) && !('missing' in hp)
+            && Object.hasOwn(hp, 'a') && Object.hasOwn(hp, 'hidden') && !Object.hasOwn(hp, 'missing')
+            && Object.prototype.hasOwnProperty.call(hp, 'a')
+            && Object.prototype.propertyIsEnumerable.call(hp, 'a')
+            && !Object.prototype.propertyIsEnumerable.call(hp, 'hidden')
+            && !Object.prototype.propertyIsEnumerable.call(hp, 'missing');
+        globalThis.__probeOk = ok ? 1 : 0;
+        "#,
+        &CompileOptions::default(),
+    )
+    .expect("compile probe");
+    vm.run_module(probe).expect("run probe");
+    let g = Value::from_object(vm.roots.intrinsics.global_obj);
+    let a_ok = vm.roots.atoms.intern("__probeOk");
+    assert_eq!(crate::object::get_prop_by_atom(&mut vm, g, a_ok).as_f64(), Some(1.0));
+    assert_eq!(state.borrow().reads, 0, "enumeration/existence must not call hooks.get");
+
+    // Value-reading operations must call hooks.get once per enumerable key.
+    let read_ops = compile_source(
+        r#"
+        const vals = Object.values(hp);
+        const ents = Object.entries(hp);
+        const assigned = Object.assign({}, hp);
+        const spread = { ...hp };
+        const { a: first, ...rest } = hp;
+        globalThis.__readOk = (vals.join(',') === '10,20'
+            && ents.length === 2 && ents[0][0] === 'a' && ents[1][1] === 20
+            && assigned.a === 10 && assigned.b === 20 && assigned.hidden === undefined
+            && spread.a === 10 && spread.b === 20 && spread.hidden === undefined
+            && first === 10 && rest.b === 20 && rest.a === undefined) ? 1 : 0;
+        "#,
+        &CompileOptions::default(),
+    )
+    .expect("compile read ops");
+    vm.run_module(read_ops).expect("run read ops");
+    let g = Value::from_object(vm.roots.intrinsics.global_obj);
+    let a_rok = vm.roots.atoms.intern("__readOk");
+    assert_eq!(crate::object::get_prop_by_atom(&mut vm, g, a_rok).as_f64(), Some(1.0));
+    // values(2) + entries(2) + assign(2) + spread(2) + destructure(1 for `a`, 1 for `...rest` `b`) = 10
+    assert_eq!(state.borrow().reads, 10, "each enumerable read op should invoke hooks.get once per key");
+
+    // Interrupt abort and deadline inside hooks.has and hooks.own_prop_enumerable stop loops immediately.
+    let has_loop = compile_source("for (let i = 0; i < 100; i++) void ('a' in hp);", &CompileOptions::default())
+        .expect("compile has loop");
+    let enum_loop = compile_source(
+        "for (let i = 0; i < 100; i++) Object.prototype.propertyIsEnumerable.call(hp, 'a');",
+        &CompileOptions::default(),
+    )
+    .expect("compile enum loop");
+
+    let handle = InterruptHandle::new();
+    vm.set_interrupt_handle(Some(handle.clone()));
+    state.borrow_mut().hook_abort_on_call = Some(handle.clone());
+    state.borrow_mut().native_calls = 0;
+    let err = vm.run_module(has_loop.clone()).expect_err("has abort");
+    assert!(matches!(err, crate::VmError::BudgetExceeded));
+    assert_eq!(state.borrow().native_calls, 1);
+
+    handle.clear();
+    state.borrow_mut().native_calls = 0;
+    let err = vm.run_module(enum_loop.clone()).expect_err("enum abort");
+    assert!(matches!(err, crate::VmError::BudgetExceeded));
+    assert_eq!(state.borrow().native_calls, 1);
+
+    handle.clear();
+    vm.set_interrupt_handle(None);
+    state.borrow_mut().hook_abort_on_call = None;
+    state.borrow_mut().hook_deadline_on_call = true;
+    state.borrow_mut().native_calls = 0;
+    let err = vm.run_module(has_loop).expect_err("has deadline");
+    assert!(matches!(err, crate::VmError::BudgetExceeded));
+    assert_eq!(state.borrow().native_calls, 1);
+
+    vm.set_deadline(None);
+    state.borrow_mut().native_calls = 0;
+    let err = vm.run_module(enum_loop).expect_err("enum deadline");
+    assert!(matches!(err, crate::VmError::BudgetExceeded));
+    assert_eq!(state.borrow().native_calls, 1);
 }

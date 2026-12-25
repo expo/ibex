@@ -8,9 +8,11 @@
 
 use crate::error::{IBEX_JSI_OK, IbexJsiError, set_js_error, set_native_error};
 use crate::handles::{
-    CppOwnerGuard, FallbackNativeState, FastNativeStateEntry, IbexJsiHandle, IbexJsiRuntime,
+    CppOwnerGuard, ExternalPressureRecord, FallbackNativeState, FastNativeStateEntry,
+    IbexJsiHandle, IbexJsiRuntime, MAX_OBJECT_EXTERNAL_BYTES, SweepGuard,
 };
-use crate::host_bridge::IbexJsiDestroyFn;
+use crate::host_bridge::{IbexJsiDestroyFn, find_host_fn_slot};
+use crate::host_object::read_host_obj_slot_id;
 use ibex_heap::{CellHeader, CellKind, NativeFnCell};
 use ibex_value::Value;
 use ibex_vm::Vm;
@@ -28,11 +30,19 @@ pub struct NativeStateBox {
     pub guard: RefCell<CppOwnerGuard>,
     pub cap_slot: Cell<u32>,
     pub cap_gen: Cell<u16>,
+    pub external_bytes: Cell<usize>,
+    pub plain_ext_bytes: Rc<Cell<usize>>,
+    pub in_gc: Rc<Cell<bool>>,
     pub fast_table: Rc<UnsafeCell<Vec<FastNativeStateEntry>>>,
 }
 
 impl Drop for NativeStateBox {
     fn drop(&mut self) {
+        let ext = self.external_bytes.replace(0);
+        if ext > 0 {
+            self.plain_ext_bytes
+                .set(self.plain_ext_bytes.get().saturating_sub(ext));
+        }
         let gen_tag = self.cap_gen.get();
         if gen_tag != 0 {
             let idx = self.cap_slot.get() as usize;
@@ -44,6 +54,15 @@ impl Drop for NativeStateBox {
                 entry.gen_tag = 0;
             }
         }
+        // Keep `in_gc` set while invoking the C++ destructor so any accidental re-entrant
+        // `setExternalMemoryPressure` or `collectGarbage` during VM allocation-driven minor/major
+        // GC returns before touching `&Vm` or starting a nested collection.
+        let _gc_guard = SweepGuard::enter(&self.in_gc);
+        let guard = std::mem::replace(
+            &mut *self.guard.borrow_mut(),
+            CppOwnerGuard::new(ptr::null_mut(), None),
+        );
+        drop(guard);
     }
 }
 
@@ -272,16 +291,24 @@ pub unsafe extern "C" fn ibex_jsi_native_state_set(
             guard: RefCell::new(CppOwnerGuard::new(ptr::null_mut(), None)),
             cap_slot: Cell::new(0),
             cap_gen: Cell::new(0),
+            external_bytes: Cell::new(0),
+            plain_ext_bytes: Rc::clone(&rt.live_plain_external_bytes),
+            in_gc: Rc::clone(&rt.in_gc),
             fast_table: Rc::clone(&rt.fast_native_states),
         };
         let relocated = match rt.vm_mut().attach_host_data(val, empty, Value::UNDEFINED) {
             Ok(v) => v,
             Err(e) => return unsafe { set_native_error(err, &e.to_string()) },
         };
+        let migrated = rt.take_external_pressure_record(relocated);
         let vm_after = rt.vm_ref();
         let cap_info = extract_host_data_cap(vm_after, relocated);
         if let Some((slot, _)) = vm_after.host_data::<NativeStateBox>(relocated) {
             *slot.guard.borrow_mut() = CppOwnerGuard::new(state_ptr, destroy_fn);
+            if migrated > 0 {
+                slot.external_bytes.set(migrated);
+                rt.adjust_plain_external_bytes(0, migrated);
+            }
             if let Some((cap_slot, cap_gen)) = cap_info {
                 slot.cap_slot.set(cap_slot);
                 slot.cap_gen.set(cap_gen);
@@ -309,16 +336,23 @@ pub unsafe extern "C" fn ibex_jsi_native_state_set(
         };
     };
     let weak_root = rt.pin_root_sync(weak_val);
+    let migrated = rt
+        .read_handle(obj)
+        .map_or(0, |live| rt.take_external_pressure_record(live));
     let new_idx = {
         let mut list = rt.fallback_native_states.borrow_mut();
         let idx = list.len();
         list.push(FallbackNativeState {
             weak: weak_root,
             guard: CppOwnerGuard::new(state_ptr, destroy_fn),
+            external_bytes: migrated,
         });
         rt.fallback_native_state_count.set(list.len());
         idx
     };
+    if migrated > 0 {
+        rt.adjust_weak_external_bytes(0, migrated);
+    }
     let gc_gen = {
         let vm = rt.vm_ref();
         vm.heap.minor_gcs.wrapping_add(vm.heap.major_gcs)
@@ -332,4 +366,157 @@ pub unsafe extern "C" fn ibex_jsi_native_state_set(
     }
     rt.on_weak_resource_added();
     IBEX_JSI_OK
+}
+
+/// Overwrite the advisory external memory pressure associated with `obj` and trigger reclamation
+/// when cumulative external bytes cross the runtime's geometric threshold.
+///
+/// @ref LLP 0038#4-gc-reclamation-and-finalization -- external memory pressure tracking
+pub(crate) fn set_external_memory_pressure(
+    rt: &IbexJsiRuntime,
+    obj: IbexJsiHandle,
+    amount: usize,
+) {
+    if rt.in_gc.get() {
+        return;
+    }
+    rt.drain_released_handles();
+    let Some(val) = rt.read_handle(obj) else {
+        return;
+    };
+    let Some(ptr) = val.as_ptr().filter(|_| val.is_object()) else {
+        return;
+    };
+    let amount = amount.min(MAX_OBJECT_EXTERNAL_BYTES);
+
+    // 1. HostObject slot.
+    if let Some(slot_id) = read_host_obj_slot_id(rt.vm_ref(), ptr) {
+        let updated = {
+            let slots = unsafe { &mut *rt.host_obj_slots.get() };
+            slots.get_mut(slot_id).and_then(|s| s.as_mut()).map(|slot| {
+                let old = slot.external_bytes;
+                slot.external_bytes = amount;
+                old
+            })
+        };
+        if let Some(old) = updated {
+            rt.adjust_weak_external_bytes(old, amount);
+            if amount > old {
+                rt.maybe_trigger_external_pressure_gc();
+            }
+            return;
+        }
+    }
+
+    // 2. HostFunction slot.
+    if let Some((b_idx, op_id)) = find_host_fn_slot(rt, val) {
+        let updated = {
+            let buckets = unsafe { &mut *rt.host_fn_buckets.get() };
+            buckets[b_idx].slots[op_id as usize]
+                .as_mut()
+                .map(|slot| {
+                    let old = slot.external_bytes;
+                    slot.external_bytes = amount;
+                    old
+                })
+        };
+        if let Some(old) = updated {
+            rt.adjust_weak_external_bytes(old, amount);
+            if amount > old {
+                rt.maybe_trigger_external_pressure_gc();
+            }
+            return;
+        }
+    }
+
+    // 3. Plain object with attached `NativeStateBox` (tracked in CapTable).
+    let plain_old = {
+        let vm = rt.vm_ref();
+        vm.host_data::<NativeStateBox>(val)
+            .map(|(slot, _)| slot.external_bytes.replace(amount))
+    };
+    if let Some(old) = plain_old {
+        rt.adjust_plain_external_bytes(old, amount);
+        if amount > old {
+            rt.maybe_trigger_external_pressure_gc();
+        }
+        return;
+    }
+
+    // 4. Non-plain object with fallback `NativeState`.
+    if let Some(idx) = rt.find_fallback_native_state(val) {
+        let old = {
+            let mut list = rt.fallback_native_states.borrow_mut();
+            let prev = list[idx].external_bytes;
+            list[idx].external_bytes = amount;
+            prev
+        };
+        rt.adjust_weak_external_bytes(old, amount);
+        if amount > old {
+            rt.maybe_trigger_external_pressure_gc();
+        }
+        return;
+    }
+
+    // 5. ArrayBuffer and TypedArray backing stores are already charged directly to
+    //    `Heap::external_bytes` (including native `MutableBuffer`s) and reclaimed on any minor or
+    //    major GC. Wrapping them in a standalone `WeakRef` here would pin their backing stores
+    //    until a between-turn `clear_weak_refs()` checkpoint.
+    if matches!(
+        cell_kind(rt.vm_ref(), val),
+        Some(CellKind::ArrayBuffer | CellKind::TypedArray)
+    ) {
+        return;
+    }
+
+    // 6. Any other JS object (including plain objects before `setNativeState`).
+    if let Some(idx) = rt.find_external_pressure_record(val) {
+        if amount == 0 {
+            let _ = rt.take_external_pressure_record(val);
+            return;
+        }
+        let old = {
+            let mut list = rt.external_pressure_records.borrow_mut();
+            let prev = list[idx].bytes;
+            list[idx].bytes = amount;
+            prev
+        };
+        rt.adjust_weak_external_bytes(old, amount);
+        if amount > old {
+            rt.maybe_trigger_external_pressure_gc();
+        }
+        return;
+    }
+
+    if amount == 0 {
+        return;
+    }
+    let Ok(weak_val) = rt.vm_mut().alloc_weak_ref(val) else {
+        return;
+    };
+    let weak_root = rt.pin_root_sync(weak_val);
+    let new_idx = {
+        let mut list = rt.external_pressure_records.borrow_mut();
+        let idx = list.len();
+        list.push(ExternalPressureRecord {
+            weak: weak_root,
+            bytes: amount,
+        });
+        idx
+    };
+    let gc_gen = {
+        let vm = rt.vm_ref();
+        vm.heap.minor_gcs.wrapping_add(vm.heap.major_gcs)
+    };
+    if rt.external_pressure_index_gc.get() == gc_gen
+        && let Some(live_ptr) = rt.read_handle(obj).and_then(|v| v.as_ptr())
+    {
+        rt.external_pressure_index
+            .borrow_mut()
+            .insert(live_ptr.raw(), new_idx);
+    }
+    rt.live_weak_resources
+        .set(rt.live_weak_resources.get().saturating_add(1));
+    rt.adjust_weak_external_bytes(0, amount);
+    rt.maybe_trigger_external_pressure_gc();
 }

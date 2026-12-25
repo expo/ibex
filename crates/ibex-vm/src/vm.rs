@@ -64,6 +64,7 @@ pub struct VmRoots {
     pub(crate) obj_tmpl_slots: Vec<std::collections::HashMap<u16, Box<[SmallValue]>>>,
     pub(crate) obj_tmpl_slots_young: Vec<(u32, u16)>,
     pub(crate) in_minor_gc: bool,
+    pub(crate) in_gc: bool,
     pub pending_exception: Value,
     pub(crate) last_throw_exc: Value,
     pub microtasks: VecDeque<MicrotaskJob>,
@@ -525,6 +526,7 @@ impl Vm {
                 obj_tmpl_slots: Vec::new(),
                 obj_tmpl_slots_young: Vec::new(),
                 in_minor_gc: false,
+                in_gc: false,
                 pending_exception: Value::UNDEFINED,
                 last_throw_exc: Value::UNDEFINED,
                 microtasks: VecDeque::new(),
@@ -1438,7 +1440,7 @@ impl Vm {
     /// Host-triggered compacting major GC between turns (without clearing `WeakRef`s).
     /// Refuses execution while a JS frame is active.
     pub fn collect_major(&mut self) -> Result<(), VmError> {
-        if self.is_module_paused_or_active() || self.state.pad0 != crate::fuel::TURN_IDLE {
+        if self.roots.in_gc || self.is_module_paused_or_active() || self.state.pad0 != crate::fuel::TURN_IDLE {
             return Err(VmError::Internal(
                 "cannot run explicit collect_major while JS execution is active".into(),
             ));
@@ -1463,7 +1465,7 @@ impl Vm {
     ///
     /// @ref LLP 0005.005#3-deterministic-weakref--always-on-minormajor-gc-pause-telemetry — Vm::clear_weak_refs()
     pub fn clear_weak_refs(&mut self) -> Result<usize, VmError> {
-        if self.is_module_paused_or_active()
+        if self.roots.in_gc || self.is_module_paused_or_active()
             || self.state.pad0 != crate::fuel::TURN_IDLE || self.has_pending_microtasks()
         {
             return Err(VmError::Internal(
