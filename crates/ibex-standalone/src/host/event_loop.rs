@@ -10,10 +10,8 @@
 //! - Rejects `--snapshot` (`IBS0`) capture whenever any live timer/stdin/child/net handle exists.
 
 #[cfg(feature = "net")]
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::cmp::Reverse;
-#[cfg(feature = "net")]
-use std::collections::VecDeque;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::io::{self, Read};
 pub use super::child_ops::ChildControl;
@@ -140,10 +138,6 @@ pub struct EventLoop {
     /// ones that have finished and are not subtracted yet.
     #[cfg(feature = "net")]
     in_flight_http_requests: Cell<usize>,
-    /// Events to run before those in `rx`, such as the last frames of an
-    /// upload before the next request on its connection.
-    #[cfg(feature = "net")]
-    early: RefCell<VecDeque<HostEvent>>,
     #[cfg(feature = "net")]
     pub(super) flushes: Arc<Flushes>,
 }
@@ -248,8 +242,6 @@ impl EventLoop {
             #[cfg(feature = "net")]
             in_flight_http_requests: Cell::new(0),
             #[cfg(feature = "net")]
-            early: Default::default(),
-            #[cfg(feature = "net")]
             flushes: Default::default(),
         }
     }
@@ -260,7 +252,6 @@ impl EventLoop {
             self.tcp.clear();
             self.udp.clear();
             self.http2.clear();
-            self.early.get_mut().clear();
         }
         self.shutdown_http_servers();
     }
@@ -540,20 +531,10 @@ impl EventLoop {
         Ok(())
     }
 
-    /// Run `event` before the queued ones. Callers bound how often they do this.
-    #[cfg(feature = "net")]
-    pub(super) fn run_early(&self, event: HostEvent) {
-        self.early.borrow_mut().push_back(event);
-    }
-
     /// Non-blocking pop of one queued `HostEvent`.
     pub fn try_recv_event(&self) -> Option<HostEvent> {
         #[cfg(windows)]
         if self.console.resized(){return Some(HostEvent::Signal("SIGWINCH"));}
-        #[cfg(feature = "net")]
-        if let Some(event) = self.early.borrow_mut().pop_front() {
-            return Some(event);
-        }
         #[cfg(feature = "net")]
         let finished = self.flushes.finished.load(Ordering::SeqCst);
         let event = self.rx.try_recv().ok();
@@ -584,10 +565,6 @@ impl EventLoop {
 
     /// Park up to `min(max_wait, next_timer_wait)` for the next `HostEvent`.
     pub fn wait_next_bounded(&mut self, max_wait: Duration) -> Option<HostEvent> {
-        #[cfg(feature = "net")]
-        if let Some(event) = self.early.get_mut().pop_front() {
-            return Some(event);
-        }
         #[cfg(feature = "workers")]
         let max_wait = super::workers::bound_wait(max_wait);
         let timeout = match self.next_timer_wait() {
