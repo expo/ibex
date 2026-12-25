@@ -1333,7 +1333,7 @@ pub(crate) fn try_exec(vm: &mut Vm, this: Value, input: Value, discard: bool) ->
         || vm.available_fuel() != u64::MAX
         || !vm.can_nursery_bump()
         || vm.deadline.is_some()
-        || vm.interrupt_handle().is_some()
+        || vm.interrupt_requested()
     {
         return None;
     }
