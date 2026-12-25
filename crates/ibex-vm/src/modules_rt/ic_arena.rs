@@ -11,29 +11,40 @@ use std::alloc::{Layout, alloc_zeroed, dealloc, handle_alloc_error};
 use std::cell::UnsafeCell;
 use std::ptr::NonNull;
 
-/// Allocate a zero-initialized `Box<[T]>` directly through `std::alloc::alloc_zeroed`.
+/// Fallibly allocate a zero-initialized `Box<[T]>` directly through `std::alloc::alloc_zeroed`.
 ///
 /// Unlike `vec![T::default(); len]` on custom structs, this calls `calloc` directly so OS
 /// allocators back large tables (`>= 128 KiB` on Darwin) with demand-zeroed pages instead of
-/// dirtying every page up front.
+/// dirtying every page up front. Returns `None` on layout overflow or allocator failure.
+///
+/// # Safety
+/// An all-zero bit pattern must be a valid initialized value of `T`.
+pub(crate) unsafe fn try_alloc_zeroed_boxed_slice<T>(len: usize) -> Option<Box<[T]>> {
+    debug_assert!(size_of::<T>() > 0);
+    if len == 0 {
+        return Some(Vec::new().into_boxed_slice());
+    }
+    let layout = Layout::array::<T>(len).ok()?;
+    // SAFETY: `size_of::<T>() > 0` and `len > 0`, so `layout.size() > 0`.
+    let raw = unsafe { alloc_zeroed(layout) };
+    if raw.is_null() {
+        return None;
+    }
+    let slice = core::ptr::slice_from_raw_parts_mut(raw.cast::<T>(), len);
+    // SAFETY: `raw` was allocated with the global allocator using `Layout::array::<T>(len)`
+    // and caller guarantees all-zero bytes are valid for `T`.
+    Some(unsafe { Box::from_raw(slice) })
+}
+
+/// Allocate a zero-initialized `Box<[T]>` directly through `std::alloc::alloc_zeroed`.
 ///
 /// # Safety
 /// An all-zero bit pattern must be a valid initialized value of `T`.
 pub(crate) unsafe fn alloc_zeroed_boxed_slice<T>(len: usize) -> Box<[T]> {
     debug_assert!(size_of::<T>() > 0);
-    if len == 0 {
-        return Vec::new().into_boxed_slice();
-    }
     let layout = Layout::array::<T>(len).expect("module table layout overflow");
-    // SAFETY: `size_of::<T>() > 0` and `len > 0`, so `layout.size() > 0`.
-    let raw = unsafe { alloc_zeroed(layout) };
-    if raw.is_null() {
-        handle_alloc_error(layout);
-    }
-    let slice = core::ptr::slice_from_raw_parts_mut(raw.cast::<T>(), len);
-    // SAFETY: `raw` was allocated with the global allocator using `Layout::array::<T>(len)`
-    // and caller guarantees all-zero bytes are valid for `T`.
-    unsafe { Box::from_raw(slice) }
+    // SAFETY: caller guarantees all-zero bytes are valid for `T`.
+    unsafe { try_alloc_zeroed_boxed_slice(len) }.unwrap_or_else(|| handle_alloc_error(layout))
 }
 
 /// Shared zeroed `Pic4` sentinel for verified functions with `num_ics == 0`.

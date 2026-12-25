@@ -100,6 +100,8 @@ impl Vm {
                 f.pad1 = data;
             }
         }
+        #[cfg(ibex_direct_dispatch)]
+        crate::dispatch_map::init_verified_function(m, meta.code_off, meta.code_len);
         m.funcs[idx].code = ptr;
         Ok(ptr)
     }
@@ -165,7 +167,10 @@ impl Vm {
                 }
             }
         }
-        m.funcs[idx].code = code.as_ptr();
+        let code_ptr = code.as_ptr();
+        #[cfg(ibex_direct_dispatch)]
+        crate::dispatch_map::init_verified_function(m, meta.code_off, meta.code_len);
+        m.funcs[idx].code = code_ptr;
         m.funcs[idx].aot_fn = Some(aot_fn);
         Ok(())
     }

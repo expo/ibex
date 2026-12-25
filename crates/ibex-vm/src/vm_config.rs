@@ -96,6 +96,12 @@ pub struct VmConfig {
     /// Minimum `bound_callbacks` count before `alloc_gc` proactively triggers major GC compaction
     /// (default `16_384`; raise for high-throughput async hosts that run explicit off-path GC).
     pub callback_gc_threshold: usize,
+    /// Maximum aggregate byte budget for ARM64 direct-threading dispatch maps across all modules
+    /// in the VM (default `8 MiB`; set to `0` to keep large mobile/JSI bundles on ordinary
+    /// dispatch without allocating 8x per-byte handler tables).
+    ///
+    /// @ref LLP 0001#3.4 — direct threading and bounded auxiliary storage.
+    pub max_dispatch_map_bytes: usize,
 }
 
 impl Default for VmConfig {
@@ -116,6 +122,7 @@ impl Default for VmConfig {
             external_natives: Vec::new(),
             hardened_va_cage: false,
             callback_gc_threshold: 16_384,
+            max_dispatch_map_bytes: 8 * 1024 * 1024,
         }
     }
 }

@@ -8,6 +8,7 @@
 _Static_assert(sizeof(uintptr_t) == 8 && OP_LEN_GET_BY_ID8 == 5, "direct map layout");
 
 extern uintptr_t *ibex_dispatch_map(VmState *, const uint8_t **, size_t *);
+extern void ibex_dispatch_map_init_verified(VmState *, uintptr_t targets, const uintptr_t *initial);
 static int32_t ibex_dispatch_ordinary(VmState *, const uint8_t *, uint64_t *,
                                       uint8_t *, Pic4 *, uint32_t);
 
@@ -21,13 +22,13 @@ static __attribute__((noinline)) uintptr_t dispatch_bias(
     if (!anchor || (uintptr_t)entry - (uintptr_t)code >= len) return 0;
     uintptr_t *table = anchor + 1;
     if (*anchor != (uintptr_t)targets) {
-        /* Initialize by byte, including as yet unverified functions.
-         * Only a verified instruction start may be dispatched. */
-        void *initial[256];
-        for (int i = 0; i < 256; i++) initial[i] = ready[i] ? observe : targets[i];
-        for (size_t i = 0; i < len; i++) table[i] = (uintptr_t)initial[code[i]];
-        *anchor = (uintptr_t)targets;
+        /* Lazily populate only verified functions' slices so untouched pages
+         * of large demand-zeroed maps stay unallocated in physical RAM. */
+        uintptr_t initial[256];
+        for (int i = 0; i < 256; i++) initial[i] = (uintptr_t)(ready[i] ? observe : targets[i]);
+        ibex_dispatch_map_init_verified(vm, (uintptr_t)targets, initial);
     }
+    if (!table[(uintptr_t)entry - (uintptr_t)code]) return 0;
     uintptr_t bias = (uintptr_t)table - sizeof(uintptr_t) * (uintptr_t)code;
     vm->dispatch_window.start = (uintptr_t)code;
     vm->dispatch_window.len = len;

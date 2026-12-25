@@ -242,6 +242,8 @@ pub struct Vm {
     pub(crate) kernel_aux_charged_bytes: usize,
     #[cfg(ibex_direct_dispatch)]
     pub(crate) dispatch_map_bytes: usize,
+    #[cfg(ibex_direct_dispatch)]
+    pub(crate) max_dispatch_map_bytes: usize,
     /// Surviving `bound_callbacks` count after the most recent major GC (prevents O(N^2) minor-GC scans).
     pub(crate) last_major_live_callbacks: usize,
     /// Surviving dictionary shape count after the most recent major GC (bounds dead dict shape accumulation).
@@ -662,6 +664,8 @@ impl Vm {
             kernel_aux_charged_bytes: 0,
             #[cfg(ibex_direct_dispatch)]
             dispatch_map_bytes: 0,
+            #[cfg(ibex_direct_dispatch)]
+            max_dispatch_map_bytes: cfg.max_dispatch_map_bytes,
             last_major_live_callbacks: 0,
             last_major_live_dict_shapes: 0,
             callback_gc_threshold: cfg.callback_gc_threshold.max(1024),

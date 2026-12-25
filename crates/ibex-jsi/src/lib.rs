@@ -287,6 +287,10 @@ pub unsafe extern "C" fn ibex_jsi_runtime_create(max_heap_bytes: usize) -> *mut 
     let cfg = VmConfig {
         lockdown: false,
         adaptive_nursery: false,
+        // React Native bundles span multi-hundred-KiB chunks where 8x per-byte ARM64
+        // direct-threading maps dirty ~6 MiB of 16 KiB pages at startup; keep mobile
+        // JSI runtimes on ordinary dispatch (`LLP 0001` §3.4, `LLP 0038`).
+        max_dispatch_map_bytes: 0,
         max_heap_bytes: if max_heap_bytes > 0 {
             max_heap_bytes
         } else {

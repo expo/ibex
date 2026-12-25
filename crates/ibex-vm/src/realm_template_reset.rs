@@ -620,6 +620,8 @@ impl Vm {
                 kernel_aux_charged_bytes,
                 #[cfg(ibex_direct_dispatch)]
                 dispatch_map_bytes: _dispatch_map_bytes_cleared,
+                #[cfg(ibex_direct_dispatch)]
+                max_dispatch_map_bytes: _max_dispatch_map_bytes_preserved,
                 last_major_live_callbacks,
                 last_major_live_dict_shapes,
                 callback_gc_threshold: _callback_gc_threshold_preserved,

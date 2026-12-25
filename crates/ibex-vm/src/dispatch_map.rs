@@ -2,8 +2,14 @@
 //! changes to the wire code. A missing table selects the ordinary interpreter.
 //! @ref LLP 0001#3.4 — direct threading and bounded auxiliary storage.
 use crate::abi::VmState;
+use crate::modules_rt::ic_arena::try_alloc_zeroed_boxed_slice;
 use crate::slow::vm_from_state;
 use crate::vm::Vm;
+use std::sync::OnceLock;
+
+/// Process-wide initial direct-threading handler table (`ready[op] ? L_observe : targets[op]`)
+/// published once by `ibex_dispatch_enter` via `ibex_dispatch_map_init_verified`.
+static DISPATCH_INITIAL: OnceLock<[usize; 256]> = OnceLock::new();
 
 #[derive(Default)]
 pub(crate) enum DispatchMap {
@@ -15,16 +21,114 @@ pub(crate) enum DispatchMap {
     /// dispatch maps or starve hot chunks out of `MAX_MAP_BYTES`.
     Warming(u16),
     Ordinary,
-    Live(Vec<usize>),
+    Live(Box<[usize]>),
 }
 
 impl DispatchMap {
     pub(crate) fn bytes(&self) -> usize {
         match self {
-            Self::Live(words) => words.capacity() * size_of::<usize>(),
+            Self::Live(words) => words.len() * size_of::<usize>(),
             _ => 0,
         }
     }
+}
+
+/// Fast zero-write disjointness check for bytecode modules whose functions appear in
+/// non-decreasing `code_off` order (the universal layout emitted by `ibex-compile`).
+///
+/// Returns `Some(true)` if proven disjoint (or identically shared) without touching the
+/// demand-zeroed dispatch map, `Some(false)` if invalid, or `None` if unsorted so the
+/// caller falls back to [`disjoint_bodies`].
+fn sorted_disjoint_bodies(size: usize, functions: impl Iterator<Item = (u32, u32)>) -> Option<bool> {
+    let mut has_prev = false;
+    let mut prev_off = 0usize;
+    let mut prev_end = 0usize;
+    for (offset, length) in functions {
+        let Some(end) = offset.checked_add(length) else {
+            return Some(false);
+        };
+        let off = offset as usize;
+        let end = end as usize;
+        if end > size {
+            return Some(false);
+        }
+        if length == 0 {
+            continue;
+        }
+        if has_prev {
+            if off < prev_off {
+                return None;
+            }
+            if off == prev_off {
+                if end != prev_end {
+                    return Some(false);
+                }
+                continue;
+            }
+            if off < prev_end {
+                return Some(false);
+            }
+        }
+        has_prev = true;
+        prev_off = off;
+        prev_end = end;
+    }
+    Some(true)
+}
+
+fn fill_function_slice(
+    words: &mut [usize],
+    code: &[u8],
+    code_off: u32,
+    code_len: u32,
+    init: &[usize; 256],
+    overwrite: bool,
+) {
+    let off = code_off as usize;
+    let len = code_len as usize;
+    if len == 0 {
+        return;
+    }
+    let Some(end) = off.checked_add(len) else {
+        return;
+    };
+    if end > code.len() || 1 + end > words.len() {
+        return;
+    }
+    // Identical shared bodies (proven by `disjoint_bodies`) must not be reinitialized
+    // once populated, as the interpreter may have promoted handlers in place.
+    if !overwrite && words[1 + off] != 0 {
+        return;
+    }
+    for i in off..end {
+        words[1 + i] = init[code[i] as usize];
+    }
+}
+
+/// Populate the direct-threading slice for a single newly verified function when the
+/// module already has an initialized `DispatchMap::Live`.
+pub(crate) fn init_verified_function(
+    m: &mut crate::modules_rt::LoadedModule,
+    code_off: u32,
+    code_len: u32,
+) {
+    let DispatchMap::Live(words) = &mut m.dispatch_map else {
+        return;
+    };
+    if words.first().copied().unwrap_or(0) == 0 {
+        return;
+    }
+    let Some(init) = DISPATCH_INITIAL.get() else {
+        return;
+    };
+    let Some(code) = m
+        .bytes
+        .get(m.header.code_off as usize..)
+        .and_then(|s| s.get(..m.header.code_len as usize))
+    else {
+        return;
+    };
+    fill_function_slice(words, code, code_off, code_len, init, false);
 }
 
 // @ref LLP 0007.012#2.3 — verification proves instruction boundaries within
@@ -68,12 +172,19 @@ fn disjoint_bodies(ends: &mut [usize], functions: impl Iterator<Item = (u32, u32
 // available. Avoid an outsized charge on small modules.
 const INTEGER_BYTES: usize = 1152;
 const THREADED_BYTES: usize = 10 * 1024;
-const MAX_MAP_BYTES: usize = 8 * 1024 * 1024; // All maps of a VM. The Node shims fill over 6 MiB.
+#[cfg(test)]
+const MAX_MAP_BYTES: usize = 8 * 1024 * 1024; // Default aggregate quota across all maps of a VM.
 const LARGE_MODULE_CODE_BYTES: usize = 64 * 1024;
 const LARGE_MODULE_WARMUP_ENTRIES: u16 = 64;
 
-fn map_bytes(code_len: usize, live: usize, max_heap: usize, free: usize) -> Option<usize> {
-    let cap = (max_heap / 16).min(MAX_MAP_BYTES);
+fn map_bytes(
+    code_len: usize,
+    live: usize,
+    max_heap: usize,
+    free: usize,
+    max_map_bytes: usize,
+) -> Option<usize> {
+    let cap = (max_heap / 16).min(max_map_bytes);
     let available = cap.saturating_sub(live).min(free / 4);
     let bytes = code_len.checked_add(2)?.checked_mul(size_of::<usize>())?;
     if code_len == 0 || bytes > available {
@@ -93,6 +204,10 @@ fn map_bytes(code_len: usize, live: usize, max_heap: usize, free: usize) -> Opti
 impl Vm {
     fn map_dispatch(&mut self) -> Option<(*mut usize, *const u8, usize)> {
         let m = self.modules.get_mut(self.active_module as usize)?;
+        if self.max_dispatch_map_bytes == 0 {
+            m.dispatch_map = DispatchMap::Ordinary;
+            return None;
+        }
         let size = m.header.code_len as usize;
         let code = m
             .bytes
@@ -124,22 +239,35 @@ impl Vm {
         m.dispatch_map = DispatchMap::Ordinary;
         let max = self.heap.max_heap_bytes;
         let free = max.saturating_sub(self.heap.charged_bytes());
-        let bytes = map_bytes(size, self.dispatch_map_bytes, max, free)?;
+        let bytes = map_bytes(size, self.dispatch_map_bytes, max, free, self.max_dispatch_map_bytes)?;
         self.heap.charge_aux(bytes).ok()?;
         let count = bytes / size_of::<usize>();
-        let mut words = Vec::new();
-        if words.try_reserve_exact(count).is_err() || words.capacity() != count {
+        // SAFETY: `usize` permits an all-zero bit pattern; `calloc` keeps large maps demand-zeroed.
+        let Some(mut words) = (unsafe { try_alloc_zeroed_boxed_slice::<usize>(count) }) else {
             self.heap.release_aux(bytes);
             return None;
-        }
-        words.resize(count, 0);
+        };
         words[size + 1] = (count - size - 2) * size_of::<usize>();
         let view = m.view();
         let bodies = (0..m.num_functions()).map(|i| {
             let f = view.function_meta(i as u32).unwrap();
             (f.code_off, f.code_len)
         });
-        if !disjoint_bodies(&mut words[1..=size], bodies) {
+        let valid = match sorted_disjoint_bodies(size, bodies) {
+            Some(ok) => ok,
+            None => {
+                let bodies = (0..m.num_functions()).map(|i| {
+                    let f = view.function_meta(i as u32).unwrap();
+                    (f.code_off, f.code_len)
+                });
+                let ok = disjoint_bodies(&mut words[1..=size], bodies);
+                if ok {
+                    words[1..=size].fill(0);
+                }
+                ok
+            }
+        };
+        if !valid {
             self.heap.release_aux(bytes);
             return None;
         }
@@ -150,6 +278,44 @@ impl Vm {
         self.clamp_nursery_to_heap_limit();
         Some((base, code, size))
     }
+}
+
+/// # Safety
+/// The caller holds the active VM and a valid 256-entry `initial` handler table
+/// belonging to `ibex_dispatch_enter`.
+#[unsafe(no_mangle)]
+pub(crate) unsafe extern "C" fn ibex_dispatch_map_init_verified(
+    state: *mut VmState,
+    targets: usize,
+    initial: *const usize,
+) {
+    let init_slice: [usize; 256] = unsafe { *(initial as *const [usize; 256]) };
+    let _ = DISPATCH_INITIAL.get_or_init(|| init_slice);
+    let mut vm = unsafe { vm_from_state(state) };
+    let active = vm.active_module as usize;
+    let Some(m) = vm.modules.get_mut(active) else {
+        return;
+    };
+    let Some(code) = m
+        .bytes
+        .get(m.header.code_off as usize..)
+        .and_then(|s| s.get(..m.header.code_len as usize))
+    else {
+        return;
+    };
+    let view = ibex_bc::ModuleView { bytes: &m.bytes, header: m.header };
+    let DispatchMap::Live(words) = &mut m.dispatch_map else {
+        return;
+    };
+    let overwrite = words[0] != 0;
+    for (fid, f) in m.funcs.iter().enumerate() {
+        if !f.code.is_null()
+            && let Some(meta) = view.function_meta(fid as u32)
+        {
+            fill_function_slice(words, code, meta.code_off, meta.code_len, &init_slice, overwrite);
+        }
+    }
+    words[0] = targets;
 }
 
 /// # Safety
@@ -267,11 +433,11 @@ mod tests {
         let full = map + INTEGER_BYTES;
         let quota = 4 * full;
         let heap = 16 * quota;
-        assert_eq!(map_bytes(code, quota - full, heap, heap), Some(full));
-        assert_eq!(map_bytes(code, quota - full + 1, heap, heap), Some(map));
-        assert_eq!(map_bytes(code, 0, heap, full * 4), Some(full));
-        assert_eq!(map_bytes(code, 0, heap, full * 4 - 1), Some(map));
-        assert_eq!(map_bytes(code, 0, heap, map * 4 - 1), None);
+        assert_eq!(map_bytes(code, quota - full, heap, heap, MAX_MAP_BYTES), Some(full));
+        assert_eq!(map_bytes(code, quota - full + 1, heap, heap, MAX_MAP_BYTES), Some(map));
+        assert_eq!(map_bytes(code, 0, heap, full * 4, MAX_MAP_BYTES), Some(full));
+        assert_eq!(map_bytes(code, 0, heap, full * 4 - 1, MAX_MAP_BYTES), Some(map));
+        assert_eq!(map_bytes(code, 0, heap, map * 4 - 1, MAX_MAP_BYTES), None);
     }
 
     #[cfg(not(feature = "jit"))]
@@ -284,18 +450,26 @@ mod tests {
         let small = map + INTEGER_BYTES;
         let quota = 4 * full;
         let heap = 16 * quota;
-        assert_eq!(map_bytes(code - 1, 0, heap, heap), Some(small - word));
+        assert_eq!(map_bytes(code - 1, 0, heap, heap, MAX_MAP_BYTES), Some(small - word));
         let cases = [(full, full), (full - 1, small), (small, small), (small - 1, map), (map, map)];
         for (size, expected) in cases {
-            assert_eq!(map_bytes(code, quota - size, heap, heap), Some(expected));
-            assert_eq!(map_bytes(code, 0, heap, 4 * size), Some(expected));
+            assert_eq!(map_bytes(code, quota - size, heap, heap, MAX_MAP_BYTES), Some(expected));
+            assert_eq!(map_bytes(code, 0, heap, 4 * size, MAX_MAP_BYTES), Some(expected));
         }
     }
 
     #[test]
     fn sharing_requires_identical_bodies() {
-        let valid = |ranges: &[(u32, u32)]| disjoint_bodies(&mut [0; 8], ranges.iter().copied());
+        let valid = |ranges: &[(u32, u32)]| {
+            let mut words = [0usize; 8];
+            let expected = disjoint_bodies(&mut words, ranges.iter().copied());
+            if let Some(fast) = sorted_disjoint_bodies(8, ranges.iter().copied()) {
+                assert_eq!(fast, expected, "sorted fast path mismatch for {ranges:?}");
+            }
+            expected
+        };
         assert!(valid(&[(4, 4), (0, 4), (0, 4), (8, 0)]));
+        assert!(valid(&[(0, 4), (0, 4), (4, 4), (8, 0)]));
         assert!(valid(&[(0, 2), (6, 2)]));
         assert!(!valid(&[(0, 2), (0, 3)]));
         assert!(!valid(&[(1, 4), (3, 1)]));
@@ -305,19 +479,111 @@ mod tests {
     }
 
     #[test]
+    fn lazy_dispatch_map_leaves_unverified_functions_zeroed() {
+        let src = r#"
+            function used(x) { return x + 1; }
+            function unused(x) { return x + 2; }
+            function lazy(x) { return x + 3; }
+            globalThis.__r1 = used(41);
+            globalThis.__lazy = lazy;
+        "#;
+        let ibc = ibex_compile::compile_source(
+            src,
+            &ibex_compile::CompileOptions {
+                is_script: true,
+                ..Default::default()
+            },
+        )
+        .expect("compile");
+        let mut vm = Vm::new(crate::VmConfig {
+            lockdown: false,
+            ..Default::default()
+        })
+        .unwrap();
+        let mid = vm.load_module_id(ibc).unwrap();
+        vm.run_loaded_module_stepped().unwrap();
+        assert_eq!(vm.get_global("__r1").as_f64(), Some(42.0));
+        let (unused_off, unused_len, lazy_off) = {
+            let m = &vm.modules[mid as usize];
+            let view = m.view();
+            let mut unused = None;
+            let mut lazy = None;
+            for fid in 0..m.num_functions() {
+                let meta = view.function_meta(fid as u32).unwrap();
+                let name = view.string_entry(meta.name_str).map(|e| e.raw).unwrap_or_default();
+                if name == b"unused" {
+                    unused = Some((meta.code_off as usize, meta.code_len as usize));
+                } else if name == b"lazy" {
+                    lazy = Some(meta.code_off as usize);
+                }
+            }
+            (unused.unwrap().0, unused.unwrap().1, lazy.unwrap())
+        };
+        let DispatchMap::Live(words) = &vm.modules[mid as usize].dispatch_map else {
+            panic!("expected Live dispatch map for small module");
+        };
+        assert_ne!(words[0], 0);
+        // Unverified functions must stay zeroed so demand-zeroed pages stay untouched.
+        assert!(words[1 + unused_off..1 + unused_off + unused_len].iter().all(|&w| w == 0));
+        assert_eq!(words[1 + lazy_off], 0);
+
+        // Calling `lazy` verifies it on demand and populates its dispatch slice cleanly.
+        let call_ibc = ibex_compile::compile_source(
+            "globalThis.__r2 = globalThis.__lazy(39);",
+            &ibex_compile::CompileOptions {
+                is_script: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        vm.load_module_id(call_ibc).unwrap();
+        vm.run_loaded_module_stepped().unwrap();
+        assert_eq!(vm.get_global("__r2").as_f64(), Some(42.0));
+        let DispatchMap::Live(words) = &vm.modules[mid as usize].dispatch_map else {
+            panic!("expected Live dispatch map");
+        };
+        assert_ne!(words[1 + lazy_off], 0);
+        assert!(words[1 + unused_off..1 + unused_off + unused_len].iter().all(|&w| w == 0));
+    }
+
+    #[test]
     fn map_admission_checks_the_entire_realm_and_keeps_headroom() {
         let word = size_of::<usize>();
         let limit = MAX_MAP_BYTES;
         let heap = 32 * limit;
-        assert_eq!(map_bytes(0, 0, heap, heap), None);
-        assert_eq!(map_bytes(usize::MAX, 0, heap, heap), None);
-        assert_eq!(map_bytes(limit / word, 0, heap, heap), None);
-        assert_eq!(map_bytes(limit / word - 1, 0, heap, heap), None);
-        assert_eq!(map_bytes(limit / word - 2, 0, heap, heap), Some(limit));
-        assert_eq!(map_bytes(1, limit - word, heap, heap), None);
-        assert_eq!(map_bytes(1, 0, 48 * word - 1, heap), None);
-        assert_eq!(map_bytes(1, 0, heap, 12 * word - 1), None);
-        assert_eq!(map_bytes(1, 0, heap, 12 * word), Some(3 * word));
+        assert_eq!(map_bytes(0, 0, heap, heap, MAX_MAP_BYTES), None);
+        assert_eq!(map_bytes(usize::MAX, 0, heap, heap, MAX_MAP_BYTES), None);
+        assert_eq!(map_bytes(limit / word, 0, heap, heap, MAX_MAP_BYTES), None);
+        assert_eq!(map_bytes(limit / word - 1, 0, heap, heap, MAX_MAP_BYTES), None);
+        assert_eq!(map_bytes(limit / word - 2, 0, heap, heap, MAX_MAP_BYTES), Some(limit));
+        assert_eq!(map_bytes(1, limit - word, heap, heap, MAX_MAP_BYTES), None);
+        assert_eq!(map_bytes(1, 0, 48 * word - 1, heap, MAX_MAP_BYTES), None);
+        assert_eq!(map_bytes(1, 0, heap, 12 * word - 1, MAX_MAP_BYTES), None);
+        assert_eq!(map_bytes(1, 0, heap, 12 * word, MAX_MAP_BYTES), Some(3 * word));
+        assert_eq!(map_bytes(1, 0, heap, heap, 0), None);
+    }
+
+    #[test]
+    fn zero_max_dispatch_map_bytes_keeps_ordinary_dispatch() {
+        let ibc = ibex_compile::compile_source(
+            "globalThis.__ord = 20 + 22;",
+            &ibex_compile::CompileOptions {
+                is_script: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut vm = Vm::new(crate::VmConfig {
+            lockdown: false,
+            max_dispatch_map_bytes: 0,
+            ..Default::default()
+        })
+        .unwrap();
+        let mid = vm.load_module_id(ibc).unwrap();
+        vm.run_loaded_module_stepped().unwrap();
+        assert_eq!(vm.get_global("__ord").as_f64(), Some(42.0));
+        assert!(matches!(vm.modules[mid as usize].dispatch_map, DispatchMap::Ordinary));
+        assert_eq!(vm.dispatch_map_bytes, 0);
     }
 
     #[test]
