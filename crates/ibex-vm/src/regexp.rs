@@ -707,42 +707,58 @@ pub(crate) struct SubProg {
     pub(crate) ops: Vec<Op>,
 }
 
+/// The groups of a match, `[start, end]` each. Offsets fit in 32 bits, as all lengths do.
 #[derive(Clone, Debug)]
 #[allow(clippy::large_enum_variant)]
 pub enum CaptureSlots {
-    Inline { data: [Option<(usize, usize)>; 12], len: u8 },
-    Heap(Vec<Option<(usize, usize)>>),
+    Inline { data: [[u32; 2]; 12], len: u8 },
+    Heap(Vec<[u32; 2]>),
 }
 
 impl CaptureSlots {
+    /// The start of a group that did not take part.
+    const NONE: u32 = u32::MAX;
+
+    #[inline(always)]
+    fn pack(span: Option<(usize, usize)>) -> [u32; 2] {
+        span.map_or([Self::NONE; 2], |(start, end)| [start as u32, end as u32])
+    }
     #[inline(always)]
     pub fn from_single(span: Option<(usize, usize)>, cap1: bool) -> Self {
-        let mut data = [None; 12];
-        data[0] = span;
-        if cap1 { data[1] = span; }
-        Self::Inline { data, len: if cap1 { 2 } else { 1 } }
+        Self::Inline { data: [Self::pack(span); 12], len: if cap1 { 2 } else { 1 } }
     }
     #[inline(always)]
     pub fn from_iter_exact<I: ExactSizeIterator<Item = Option<(usize, usize)>>>(it: I) -> Self {
         if it.len() <= 12 {
-            let mut data = [None; 12];
-            let mut len = 0u8;
-            for v in it { data[len as usize] = v; len += 1; }
+            let mut data = [[Self::NONE; 2]; 12];
+            let len = it.len() as u8;
+            for (slot, span) in data.iter_mut().zip(it) { *slot = Self::pack(span); }
             Self::Inline { data, len }
         } else {
-            Self::Heap(it.collect())
+            Self::Heap(it.map(Self::pack).collect())
         }
     }
-}
-
-impl core::ops::Deref for CaptureSlots {
-    type Target = [Option<(usize, usize)>];
     #[inline(always)]
-    fn deref(&self) -> &Self::Target {
+    fn slots(&self) -> &[[u32; 2]] {
         match self {
             Self::Inline { data, len } => &data[..*len as usize],
             Self::Heap(v) => v,
         }
+    }
+    #[inline(always)]
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = Option<(usize, usize)>> {
+        self.slots().iter().map(|&[start, end]| (start != Self::NONE).then_some((start as usize, end as usize)))
+    }
+    /// The span of group `i`, or `None` also for a group that does not exist.
+    #[inline(always)]
+    pub fn get(&self, i: usize) -> Option<(usize, usize)> {
+        let &[start, end] = self.slots().get(i)?;
+        (start != Self::NONE).then_some((start as usize, end as usize))
+    }
+    #[inline(always)]
+    #[allow(clippy::len_without_is_empty)] // group 0 always exists
+    pub fn len(&self) -> usize {
+        self.slots().len()
     }
 }
 

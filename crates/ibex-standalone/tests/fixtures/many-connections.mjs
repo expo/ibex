@@ -11,12 +11,13 @@ const makers = {
   http: () => http.createServer({ keepAliveTimeout: 0 }, (req, res) => res.end('ok')),
   net: () => net.createServer(c => c.on('error', () => {}).on('data', () => c.write('HTTP/1.1 200 OK\r\n\r\n'))),
 };
+const errors = [];
 async function open(port, count) {
   const live = [];
   for (let left = count; left > 0; left -= 50) {
     await Promise.all(Array.from({ length: Math.min(left, 50) }, () => new Promise(done => {
       const c = net.connect(port, '127.0.0.1', () => c.write(ask));
-      c.once('data', () => { live.push(c); done(); }).on('error', () => {}).on('close', done);
+      c.once('data', () => { live.push(c); done(); }).on('error', e => errors.push(e.code)).on('close', done);
     })));
   }
   return live;
@@ -32,7 +33,7 @@ for (const [kind, make] of Object.entries(makers)) {
   await once(server, 'listening');
   const { port } = server.address();
   let live = await open(port, total);
-  assert.strictEqual(live.length, total, kind);
+  assert.strictEqual(live.length, total, `${kind}: ${live.length} of ${total} connected ${errors}`);
   assert.strictEqual(await count(server), total, kind);
   live.forEach(c => c.destroy());
   await settled(server, 0);

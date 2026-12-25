@@ -5,6 +5,7 @@ use crate::regexp::{
     RegExpInput, RegExpMatch, is_digit, is_line_term, is_space, is_word, units_eq,
 };
 use crate::regexp_exec::{ExecScratch, FlatMatches, UNSET, charge_steps};
+use crate::simd_scan::{find_class, find_class_utf16};
 use std::sync::{Arc, Weak};
 #[path = "regexp_pairs.rs"]
 pub(crate) mod pairs;
@@ -879,6 +880,17 @@ impl CompiledRegExp {
             return hit;
         }
         while pos <= max_start {
+            if max_start == len {
+                // Go straight to the next unit which can begin a match. As below, that costs no steps.
+                let next = match (fbm, input) {
+                    (Some((mask, bail)), RegExpInput::Latin1(b)) => find_class(b, pos, &mask, bail),
+                    _ if !self.has_first_ascii_mask => Some(pos),
+                    (_, RegExpInput::Latin1(b)) => find_class(b, pos, &self.first_ascii_mask, true),
+                    (_, RegExpInput::Utf16(b)) => find_class_utf16(b, pos, &self.first_ascii_mask),
+                };
+                let Some(next) = next else { return Ok(false) };
+                pos = next;
+            }
             if let (Some((mask, bail)), RegExpInput::Latin1(bytes)) = (fbm, input) {
                 if pos >= len { break; }
                 let b = bytes[pos];

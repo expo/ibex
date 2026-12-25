@@ -818,11 +818,7 @@ pub(crate) fn try_dfa_exec_latin1(
     let used = step_budget.saturating_sub(steps_left);
     let out = res.map(|opt| {
         opt.map(|(start, end)| {
-            let captures = if dfa.full_cap1 {
-                crate::regexp::CaptureSlots::Heap(vec![Some((start, end)), Some((start, end))])
-            } else {
-                crate::regexp::CaptureSlots::from_single(Some((start, end)), false)
-            };
+            let captures = crate::regexp::CaptureSlots::from_single(Some((start, end)), dfa.full_cap1);
             crate::regexp::RegExpMatch {
                 start,
                 end,

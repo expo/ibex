@@ -10,7 +10,7 @@ use crate::collections::{
     symbol_to_prop_key,
 };
 use crate::object::{
-    alloc_native_fn, alloc_object_with_proto, get_prop_by_atom, get_prop_result,
+    alloc_native_fn, alloc_object_with_proto, get_prop_result,
     put_own_prop_unchecked, put_prop_with_ic, to_int32,
 };
 use crate::string::value_to_bool;
@@ -110,6 +110,19 @@ pub fn regexp_exec(vm: &mut Vm, rx: Value, s_val: Value) -> Result<Value, Value>
     }
     let s_live = scope.get(h_s);
     crate::regexp_js::builtin_regexp_exec(scope.vm(), rx_live, &[s_live])
+}
+
+/// Run the original `exec` as `call_value` would, for an expression that inherits it unchanged.
+fn native_exec(vm: &mut Vm, rx: Value, text: Value) -> Result<Value, Value> {
+    let run = |vm: &mut Vm| {
+        let name = ibex_value::HeapPtr32::NULL;
+        vm.dispatch_native(crate::builtins::BuiltinId::RegExpExec, 0, name, rx, &[text], 0)
+    };
+    if vm.runtime_charge == crate::fuel::RuntimeCharge::Traversal {
+        vm.continue_after_effects(run)
+    } else {
+        run(vm)
+    }
 }
 
 #[inline]
@@ -864,11 +877,7 @@ pub fn builtin_regexp_symbol_match_all(vm: &mut Vm, rx: Value, arg_s: Value) -> 
         .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
     let h_iter = scope.root(Value::from_object(iter_obj));
 
-    let a_re = scope.vm().roots.atoms.intern_internal("\0@ma_re");
-    let a_str = scope.vm().roots.atoms.intern_internal("\0@ma_str");
-    let a_g = scope.vm().roots.atoms.intern_internal("\0@ma_global");
-    let a_u = scope.vm().roots.atoms.intern_internal("\0@ma_unicode");
-    let a_done = scope.vm().roots.atoms.intern_internal("\0@ma_done");
+    let [a_re, a_str, a_g, a_u, a_done] = scope.vm_ref().wk.match_all;
     let ip = scope.get_ptr(h_iter);
     let mv = scope.get(h_matcher);
     put_own_prop_unchecked(scope.vm(), ip, a_re, mv)
@@ -921,7 +930,7 @@ pub(crate) fn step_regexp_string_iter(vm: &mut Vm, this_val: Value) -> Result<Op
     if !this_val.is_object() {
         return Err(vm.make_type_error("RegExpStringIterator.prototype.next requires an object"));
     }
-    let a_done = vm.roots.atoms.intern_internal("\0@ma_done");
+    let [a_re, a_str, a_g, a_u, a_done] = vm.wk.match_all;
     let ptr = this_val.as_ptr().unwrap();
     let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
     if hdr.kind() != Some(CellKind::Object) || vm.shapes.lookup(hdr.extra, a_done).is_none() {
@@ -929,25 +938,25 @@ pub(crate) fn step_regexp_string_iter(vm: &mut Vm, this_val: Value) -> Result<Op
             vm.make_type_error("RegExpStringIterator.prototype.next requires a RegExpStringIterator"),
         );
     }
-    let done_val = get_prop_by_atom(vm, this_val, a_done);
-    if done_val == Value::TRUE {
+    // The iterator owns all five as plain data, and no script can name them.
+    let own = |atom| {
+        let slot = vm.shapes.lookup(hdr.extra, atom).map(|desc| desc.slot);
+        slot.map_or(Value::UNDEFINED, |slot| crate::object::read_own_slot(vm, ptr, slot))
+    };
+    if own(a_done) == Value::TRUE {
         return Ok(None);
     }
+    let [rx, s_val, global, full_unicode] = [a_re, a_str, a_g, a_u].map(own);
+    let (global, full_unicode) = (global == Value::TRUE, full_unicode == Value::TRUE);
 
     let mut scope = vm.root_scope();
     let h_this = scope.root(this_val);
-    let a_re = scope.vm().roots.atoms.intern_internal("\0@ma_re");
-    let a_str = scope.vm().roots.atoms.intern_internal("\0@ma_str");
-    let a_g = scope.vm().roots.atoms.intern_internal("\0@ma_global");
-    let a_u = scope.vm().roots.atoms.intern_internal("\0@ma_unicode");
-    let rx = get_prop_by_atom(scope.vm(), this_val, a_re);
-    let s_val = get_prop_by_atom(scope.vm(), this_val, a_str);
-    let global = get_prop_by_atom(scope.vm(), this_val, a_g) == Value::TRUE;
-    let full_unicode = get_prop_by_atom(scope.vm(), this_val, a_u) == Value::TRUE;
     let h_rx = scope.root(rx);
     let h_s = scope.root(s_val);
 
-    let m = regexp_exec(scope.vm(), rx, s_val)?;
+    // No script can tell that the original `exec` was not looked up first.
+    let plain = is_plain_fast_regexp(scope.vm(), rx);
+    let m = if plain { native_exec(scope.vm(), rx, s_val)? } else { regexp_exec(scope.vm(), rx, s_val)? };
     if m.is_null() {
         let tv = scope.get(h_this);
         put_prop_with_ic(scope.vm(), tv, a_done, Value::TRUE, None)?;
@@ -961,8 +970,14 @@ pub(crate) fn step_regexp_string_iter(vm: &mut Vm, this_val: Value) -> Result<Op
         return Ok(Some(mv));
     }
 
-    let a0 = scope.vm().roots.atoms.intern("0");
-    let m0 = get_prop_result(scope.vm(), m, a0, None)?;
+    let own = if plain { m.as_ptr().and_then(|p| crate::array::array_get_dense(scope.vm_ref(), p, 0)) } else { None };
+    let m0 = match own {
+        Some(text) => text,
+        None => {
+            let a0 = scope.vm().roots.atoms.intern("0");
+            get_prop_result(scope.vm(), m, a0, None)?
+        }
+    };
     let empty = match m0.as_ptr().filter(|_| m0.is_string()) {
         Some(ptr) => unsafe { crate::string::string_parts(&scope.vm_ref().heap, ptr) }.2 == 0,
         None => value_to_utf16_units(scope.vm(), m0)?.is_empty(),

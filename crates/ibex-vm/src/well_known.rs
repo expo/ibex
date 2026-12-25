@@ -27,6 +27,8 @@ pub struct WellKnownAtoms {
     pub done: u32,
     pub return_: u32,
     pub date_ms: u32,
+    /// State of a `matchAll` iterator: expression, text, `global`, `unicode` and done.
+    pub match_all: [u32; 5],
 }
 
 impl WellKnownAtoms {
@@ -55,6 +57,8 @@ impl WellKnownAtoms {
             done: atoms.intern("done"),
             return_: atoms.intern("return"),
             date_ms: atoms.intern_internal("\0@date_ms"),
+            match_all: ["\0@ma_re", "\0@ma_str", "\0@ma_global", "\0@ma_unicode", "\0@ma_done"]
+                .map(|name| atoms.intern_internal(name)),
         }
     }
 }

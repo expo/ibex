@@ -263,8 +263,8 @@ fn regexp_literals_classes_groups_and_named_captures() {
     let re = compile_regexp(r"^(?<key>[a-z_]+)\s*=\s*(\d+)$", 0).unwrap();
     let m = re.exec_at(RegExpInput::Latin1(b"timeout_ms = 250"), 0).unwrap().unwrap();
     assert_eq!((m.start, m.end), (0, 16));
-    assert_eq!(m.captures[1], Some((0, 10)));
-    assert_eq!(m.captures[2], Some((13, 16)));
+    assert_eq!(m.captures.get(1), Some((0, 10)));
+    assert_eq!(m.captures.get(2), Some((13, 16)));
     assert_eq!(re.named_groups, vec![("key".to_string(), 1)]);
 }
 
@@ -292,7 +292,7 @@ fn regexp_lookahead_lookbehind_backref_and_zero_width_guard() {
 fn regexp_multiline_sticky_and_utf16() {
     let re_m = compile_regexp(r"^#+\s+(.+)$", FLAG_M).unwrap();
     let m = re_m.exec_at(RegExpInput::Latin1(b"intro\n## Heading\nbody"), 0).unwrap().unwrap();
-    assert_eq!(m.captures[1], Some((9, 16)));
+    assert_eq!(m.captures.get(1), Some((9, 16)));
 
     let re_y = compile_regexp(r"[a-z]+", FLAG_Y).unwrap();
     assert!(re_y.exec_at(RegExpInput::Latin1(b"123abc"), 0).unwrap().is_none());
@@ -337,11 +337,11 @@ fn regexp_unicode_code_point_width_and_quantifiers() {
     // Captures + Greedy backtracking MUST NOT split a surrogate pair in Unicode mode!
     let re_cap_bt = compile_regexp("^(.+)(.)$", FLAG_U).unwrap();
     let mc = re_cap_bt.exec_at(RegExpInput::Utf16(&two_emoji), 0).unwrap().unwrap();
-    assert_eq!(mc.captures[1], Some((0, 2)));
-    assert_eq!(mc.captures[2], Some((2, 4)));
+    assert_eq!(mc.captures.get(1), Some((0, 2)));
+    assert_eq!(mc.captures.get(2), Some((2, 4)));
     let mm = re_cap_bt.exec_at(RegExpInput::Utf16(&mixed), 0).unwrap().unwrap();
-    assert_eq!(mm.captures[1], Some((0, 3)));
-    assert_eq!(mm.captures[2], Some((3, 5)));
+    assert_eq!(mm.captures.get(1), Some((0, 3)));
+    assert_eq!(mm.captures.get(2), Some((3, 5)));
 
     // Quantified bounds count code points in Unicode mode.
     let re_two = compile_regexp("^.{2}$", FLAG_U).unwrap();
@@ -360,8 +360,8 @@ fn regexp_unicode_code_point_width_and_quantifiers() {
     );
     let re_cls_bt = compile_regexp("^([^a]+)([^a])$", FLAG_U).unwrap();
     let mcb = re_cls_bt.exec_at(RegExpInput::Utf16(&two_emoji), 0).unwrap().unwrap();
-    assert_eq!(mcb.captures[1], Some((0, 2)));
-    assert_eq!(mcb.captures[2], Some((2, 4)));
+    assert_eq!(mcb.captures.get(1), Some((0, 2)));
+    assert_eq!(mcb.captures.get(2), Some((2, 4)));
 
     for pat in [r"^\D$", r"^\W$", r"^\S$"] {
         let r = compile_regexp(pat, FLAG_U).unwrap();
@@ -599,8 +599,8 @@ fn regexp_bounded_quantifier_loops_and_optional_prefix_mask() {
     let re_cap = compile_regexp(r"(?:(a)|(b)){2}", 0).unwrap();
     let m = re_cap.exec_at(RegExpInput::Latin1(b"ab"), 0).unwrap().unwrap();
     assert_eq!((m.start, m.end), (0, 2));
-    assert_eq!(m.captures[1], None);
-    assert_eq!(m.captures[2], Some((1, 2)));
+    assert_eq!(m.captures.get(1), None);
+    assert_eq!(m.captures.get(2), Some((1, 2)));
 
     let re_nested = compile_regexp(r"(?:a{1,3}){2,4}c", 0).unwrap();
     let m = re_nested.exec_at(RegExpInput::Latin1(b"aaaaac"), 0).unwrap().unwrap();
@@ -612,7 +612,7 @@ fn regexp_bounded_quantifier_loops_and_optional_prefix_mask() {
     assert!(re_opt.ops.len() < 48);
     let m = re_opt.exec_at(RegExpInput::Latin1(b"hello ![world] tail"), 0).unwrap().unwrap();
     assert_eq!((m.start, m.end), (6, 14));
-    assert_eq!(m.captures[1], Some((8, 13)));
+    assert_eq!(m.captures.get(1), Some((8, 13)));
 }
 
 #[test]
@@ -1262,7 +1262,7 @@ fn llp0035_required_literal_start_scan_and_budget_admission() {
     assert_eq!(&hay[m_dfa.start..m_dfa.end], "http://ibex.dev/ok");
     let m_nfa = nfa_re.exec_at(RegExpInput::Latin1(hay.as_bytes()), 0).unwrap().unwrap();
     assert_eq!((m_nfa.start, m_nfa.end), (m_dfa.start, m_dfa.end));
-    assert_eq!(&hay[m_nfa.captures[1].unwrap().0..m_nfa.captures[1].unwrap().1], "http");
+    assert_eq!(&hay[m_nfa.captures.get(1).unwrap().0..m_nfa.captures.get(1).unwrap().1], "http");
 
     // UTF-16 haystack on NFA interior-literal regex must still match cleanly.
     let u16_str = "日本語 https://ibex.dev/u16 end";

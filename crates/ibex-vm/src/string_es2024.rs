@@ -1019,6 +1019,9 @@ pub fn builtin_string_replace(
     if let Some(result) = replace_one_byte(scope.vm(), plain, false) {
         return result;
     }
+    if let Some(result) = crate::text_builder::replace_by_function(scope.vm(), plain, false) {
+        return result;
+    }
     let tv = scope.get(h_this);
     let su = value_to_utf16_units(scope.vm(), tv)?;
     let sv = scope.get(h_search);
@@ -1109,6 +1112,9 @@ pub fn builtin_string_replace_all(
 
     let plain = [scope.get(h_this), scope.get(h_search), scope.get(h_repl)];
     if let Some(result) = replace_one_byte(scope.vm(), plain, true) {
+        return result;
+    }
+    if let Some(result) = crate::text_builder::replace_by_function(scope.vm(), plain, true) {
         return result;
     }
     let tv = scope.get(h_this);

@@ -45,7 +45,10 @@ pub fn find_bytes_index_of(haystack: &[u8], needle: &[u8], from: usize) -> Optio
         return crate::simd::find_byte_simd(&haystack[start..], first).map(|r| start + r);
     }
     let limit = hlen - nlen + 1;
-    let mut pos = start;
+    let mut pos = match crate::simd_scan::find_literal(&haystack[start..], needle) {
+        Err(hit) => return Some(start + hit),
+        Ok(done) => start + done,
+    };
     while pos < limit {
         let rel = crate::simd::find_byte_simd(&haystack[pos..limit], first)?;
         pos += rel;

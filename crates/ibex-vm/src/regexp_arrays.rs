@@ -18,7 +18,7 @@ impl Fields<'_> {
     #[inline(always)]
     fn span(&self, i: usize) -> Option<(usize, usize)> {
         match self {
-            Self::Captures(m) => m.captures[i],
+            Self::Captures(m) => m.captures.get(i),
             Self::Global(matches) => Some(matches.match_span(i)),
             Self::Split(spans) => Some(spans[i]),
             #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]

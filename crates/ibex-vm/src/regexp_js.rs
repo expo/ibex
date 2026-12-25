@@ -346,7 +346,7 @@ fn build_match_array(
     for (i, cap) in m.captures.iter().enumerate() {
         let s_live = vm.root_at(saved).as_ptr().unwrap();
         let val = match cap {
-            Some((s, e)) => slice_heap_string(vm, s_live, *s, *e)?,
+            Some((s, e)) => slice_heap_string(vm, s_live, s, e)?,
             None => Value::UNDEFINED,
         };
         let sv = if let Some(sp) = val.as_ptr() {
@@ -379,7 +379,7 @@ fn build_match_array(
         let g_slot = vm.push_root(Value::from_object(gobj));
         for group in compiled.named_groups.chunk_by(|a, b| a.0 == b.0) {
             let s_cur = vm.root_at(saved).as_ptr().unwrap();
-            let gval = match group.iter().find_map(|&(_, i)| m.captures.get(i).copied().flatten()) {
+            let gval = match group.iter().find_map(|&(_, i)| m.captures.get(i)) {
                 Some((s, e)) => slice_heap_string(vm, s_cur, s, e)?,
                 None => Value::UNDEFINED,
             };
@@ -404,9 +404,9 @@ fn build_match_array(
                     let pair = alloc_array(vm, 2, ElementsKind::PackedDouble)
                         .map_err(|_| vm.make_range_error("Out of memory"))?;
                     let pr = vm.push_root(Value::from_object(pair));
-                    array_push(vm, vm.root_at(pr).as_ptr().unwrap(), Value::from_f64(*s as f64))
+                    array_push(vm, vm.root_at(pr).as_ptr().unwrap(), Value::from_f64(s as f64))
                         .map_err(|_| vm.make_range_error("Out of memory"))?;
-                    array_push(vm, vm.root_at(pr).as_ptr().unwrap(), Value::from_f64(*e as f64))
+                    array_push(vm, vm.root_at(pr).as_ptr().unwrap(), Value::from_f64(e as f64))
                         .map_err(|_| vm.make_range_error("Out of memory"))?;
                     let v = vm.root_at(pr);
                     vm.pop_roots(pr);
@@ -426,7 +426,7 @@ fn build_match_array(
                 .map_err(|_| vm.make_range_error("Out of memory"))?;
             let ig_slot = vm.push_root(Value::from_object(ig));
             for group in compiled.named_groups.chunk_by(|a, b| a.0 == b.0) {
-                let gv = match group.iter().find_map(|&(_, i)| m.captures.get(i).copied().flatten()) {
+                let gv = match group.iter().find_map(|&(_, i)| m.captures.get(i)) {
                     Some((s, e)) => {
                         let pair = alloc_array(vm, 2, ElementsKind::PackedDouble)
                             .map_err(|_| vm.make_range_error("Out of memory"))?;
@@ -968,7 +968,7 @@ pub fn string_replace_regexp(
             .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
         let mut caps = Vec::new();
         if let Some(m) = m_opt {
-            for &cap in m.captures.iter() {
+            for cap in m.captures.iter() {
                 match cap {
                     Some((s, e)) => {
                         caps.push(s);
@@ -1083,16 +1083,8 @@ pub fn string_replace_regexp(
 
     // @ref LLP 0003#7 — replacer offsets and untouched spans address UTF-16 code units.
     // Reacquire the source after each callback, which may have moved it.
-    fn append_span(vm: &Vm, src: HeapPtr32, start: usize, end: usize, out: &mut Vec<u16>) {
-        if start == end {
-            return;
-        }
-        let (raw, wide, _, _) = unsafe { string_parts(&vm.heap, src) };
-        let width = 1 + usize::from(wide);
-        crate::string_es2024::append_raw_units(out, &raw[start * width..end * width], wide);
-    }
     let len = unsafe { string_parts(&scope.vm_ref().heap, scope.get_ptr(subject)).2 } as usize;
-    let mut out = Vec::with_capacity(len);
+    let mut out = crate::text_builder::TextBuilder::with_capacity(len);
     // More than eight arguments (groups, offset, subject) use call_value's
     // metered scratch allocation. Keep that path for larger capture lists.
     let fast = if flat.num_captures <= 6 {
@@ -1103,26 +1095,16 @@ pub fn string_replace_regexp(
     let mut last_end = 0;
     for mi in 0..flat.len() {
         let (start, end) = flat.match_span(mi);
-        append_span(
-            scope.vm_ref(),
-            scope.get_ptr(subject),
-            last_end,
-            start,
-            &mut out,
-        );
+        let text = scope.get_ptr(subject);
+        out.push_span(scope.vm(), text, last_end, start)?;
         let result = call_flat_replacer(scope.vm(), replacement, subject, &flat, mi, fast)
             .or_else(|e| finish_regexp_builtin(scope.vm_ref(), Err(e)))?;
-        crate::string_es2024::append_utf16_units(scope.vm(), result, &mut out)?;
+        out.push_value(scope.vm(), result)?;
         last_end = end;
     }
-    append_span(
-        scope.vm_ref(),
-        scope.get_ptr(subject),
-        last_end,
-        len,
-        &mut out,
-    );
-    crate::string_es2024::alloc_utf16_units(scope.vm(), &out).map(Value::from_string)
+    let text = scope.get_ptr(subject);
+    out.push_span(scope.vm(), text, last_end, len)?;
+    out.finish(scope.vm())
 }
 
 fn call_flat_replacer<'a>(
@@ -1459,7 +1441,7 @@ pub fn string_split_regexp(
         }
         for cap in m.captures.iter().skip(1) {
             let v = match cap {
-                Some((cs, ce)) => slice_heap_string(vm, vm.root_at(saved).as_ptr().unwrap(), *cs, *ce)?,
+                Some((cs, ce)) => slice_heap_string(vm, vm.root_at(saved).as_ptr().unwrap(), cs, ce)?,
                 None => Value::UNDEFINED,
             };
             array_push(vm, vm.root_at(arr_root).as_ptr().unwrap(), v)
