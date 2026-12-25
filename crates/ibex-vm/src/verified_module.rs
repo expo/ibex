@@ -12,9 +12,7 @@
 use crate::abi::{ArrTmplEntry, ObjTmplEntry};
 use crate::modules_rt::{LoadedModule, ModuleBytes};
 use crate::vm::{Vm, VmError};
-use ibex_bc::{
-    CapManifest, IbcHeader, VerifyCache, verify_function_cached, verify_module_header,
-};
+use ibex_bc::{CapManifest, IbcHeader, VerifyCache, verify_function_cached};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
@@ -67,6 +65,14 @@ impl VerifiedModule {
         Self::load(bytes, true)
     }
 
+    /// Eagerly verify every function in an already Stage-1 header-verified module without
+    /// re-running `verify_module_header`.
+    pub fn from_header_verified(
+        module: crate::modules_rt::HeaderVerifiedModule,
+    ) -> Result<Self, VmError> {
+        Self::load_header_verified(module, true)
+    }
+
     /// Prepare a module that was verified when this executable was built.
     ///
     /// # Safety
@@ -77,7 +83,17 @@ impl VerifiedModule {
     }
 
     fn load(bytes: ModuleBytes, verify: bool) -> Result<Self, VmError> {
-        let view = verify_module_header(&bytes).map_err(|e| VmError::Verify(e.to_string()))?;
+        let hv = crate::modules_rt::HeaderVerifiedModule::verify(bytes)
+            .map_err(|e| VmError::Verify(e.to_string()))?;
+        Self::load_header_verified(hv, verify)
+    }
+
+    fn load_header_verified(
+        module: crate::modules_rt::HeaderVerifiedModule,
+        verify: bool,
+    ) -> Result<Self, VmError> {
+        let (bytes, header) = module.into_parts();
+        let view = ibex_bc::ModuleView { bytes: &bytes, header };
         let cap_manifest = view.cap_manifest();
         let mut declared_caps = HashSet::new();
         if let Some(m) = cap_manifest.as_ref() {
@@ -792,5 +808,66 @@ mod tests {
             crate::object::get_prop_by_atom(&mut vm_drain, g2, a_ran2).as_f64(),
             Some(1.0)
         );
+    }
+
+    #[test]
+    fn header_verified_module_loads_runs_and_rejects_corrupt_bytes() {
+        let src_a = "globalThis.__hv = 10; 10;";
+        let src_b = "globalThis.__hv += 32; globalThis.__hv;";
+        let opts = ibex_compile::CompileOptions {
+            is_script: true,
+            ..ibex_compile::CompileOptions::default()
+        };
+        let ibc_a = ibex_compile::compile_source(src_a, &opts).expect("compile a");
+        let ibc_b = ibex_compile::compile_source(src_b, &opts).expect("compile b");
+
+        // HeaderVerifiedModule -> VerifiedModule::from_header_verified roundtrip.
+        let hv_a = crate::modules_rt::HeaderVerifiedModule::verify(ModuleBytes::from(
+            Arc::<[u8]>::from(ibc_a.clone()),
+        ))
+        .expect("header verify a");
+        let vm_verified = VerifiedModule::from_header_verified(hv_a).expect("verified module");
+        let mut vm = Vm::new(VmConfig {
+            lockdown: false,
+            ..VmConfig::default()
+        })
+        .expect("vm");
+        assert_eq!(
+            vm.run_verified_script(&vm_verified, true)
+                .expect("run verified")
+                .as_f64(),
+            Some(10.0)
+        );
+
+        // HeaderVerifiedModule -> Vm::run_header_verified_stepped_with.
+        let hv_b = crate::modules_rt::HeaderVerifiedModule::verify(ModuleBytes::from(
+            Arc::<[u8]>::from(ibc_b.clone()),
+        ))
+        .expect("header verify b");
+        assert_eq!(
+            vm.run_module_once(|vm| vm.run_header_verified_stepped_with(hv_b, true, None, |_| {}))
+                .expect("run header verified")
+                .as_f64(),
+            Some(42.0)
+        );
+
+        // Multi-chunk IBXB via Vm::run_bundle validates each chunk once and runs in order.
+        let bundle =
+            ibex_bc::bundle::encode_ibxb(&[ibc_a.as_slice(), ibc_b.as_slice()]).expect("ibxb");
+        let mut vm2 = Vm::new(VmConfig {
+            lockdown: false,
+            ..VmConfig::default()
+        })
+        .expect("vm2");
+        assert_eq!(
+            vm2.run_bundle(&bundle).expect("run_bundle").as_f64(),
+            Some(42.0)
+        );
+
+        // Corrupt bytes fail HeaderVerifiedModule::verify cleanly.
+        let err = crate::modules_rt::HeaderVerifiedModule::verify(ModuleBytes::from(
+            Arc::<[u8]>::from(vec![0u8; 16]),
+        ));
+        assert!(err.is_err());
     }
 }

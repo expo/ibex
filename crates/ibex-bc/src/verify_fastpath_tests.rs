@@ -239,7 +239,7 @@ fn single_block_pass4_handles_cells_without_leader_storage() {
         let bytes = super::build_single_fn(3, 0, e.finish());
         let view = verify_module_header(&bytes).unwrap();
         let decoded = verify_function_structure(&view, 0).unwrap();
-        assert!(decoded.needs_type_analysis);
+        assert!(decoded.meta.needs_type_analysis);
         assert!(decoded.leader_id.is_empty());
         verify_function(&view, 0).unwrap();
     }
@@ -276,4 +276,51 @@ fn thread_local_scratch_trims_oversized_capacity_on_exit() {
             s.inst_pcs.capacity()
         );
     });
+}
+
+#[test]
+fn in_place_leaf_replay_preserves_canonical_error_precedence() {
+    // fn 0 (root) creates fn 1 (valid leaf demanding cell upval 0) and fn 2 (non-leaf
+    // creating fn 1 with a JS value and also escaping a raw cell). In canonical reverse-fn_id
+    // worklist order, fn 2 runs before fn 1 has demands, so fn 2 fails with `inst.cell_escape`
+    // rather than `inst.cell_type`. The in-place fast path must replay canonical order on error.
+    let mut e0 = Emitter::new();
+    e0.emit_u8(Opcode::LoadZero, 0);
+    e0.emit_u8_u8(Opcode::NewCell, 1, 0);
+    e0.emit_u8_u16_u8(Opcode::NewClosure1, 2, 1, 1);
+    e0.emit_u8_u16_u8(Opcode::NewClosure1, 3, 2, 0);
+    e0.emit_u8(Opcode::Ret, 3);
+
+    // fn 1: leaf child demanding cell at upval 0
+    let mut e1 = Emitter::new();
+    e1.emit_u8_u8(Opcode::GetUpval, 0, 0);
+    e1.emit_u8_u8(Opcode::LoadCell, 1, 0);
+    e1.emit_u8(Opcode::Ret, 1);
+
+    // fn 2: higher fn_id than fn 1; passes a non-cell into fn 1's upval 0, then escapes a cell.
+    let mut e2 = Emitter::new();
+    e2.emit_u8(Opcode::LoadZero, 0);
+    e2.emit_u8_u16_u8(Opcode::NewClosure1, 1, 1, 0);
+    e2.emit_u8_u8(Opcode::NewCell, 2, 0);
+    e2.emit_u8(Opcode::Ret, 2);
+
+    let mut b = ModuleBuilder::new();
+    let n0 = b.intern_string("root");
+    let n1 = b.intern_string("leaf");
+    let n2 = b.intern_string("sibling");
+    let f0 = u32::from(b.add_function(fn_build(n0, 4, 0, e0.finish())));
+    b.add_function(fn_build(n1, 2, 1, e1.finish()));
+    b.add_function(fn_build(n2, 3, 1, e2.finish()));
+    b.set_entry(f0);
+    let bytes = b.finish();
+    let view = verify_module_header(&bytes).unwrap();
+
+    let err_stateless = verify_function(&view, f0).unwrap_err();
+    assert_eq!(err_stateless.kind, "inst.cell_escape");
+
+    let mut cache = VerifyCache::new(3);
+    let err_cached = verify_function_cached(&view, f0, &mut cache).unwrap_err();
+    assert_eq!(err_cached.kind, "inst.cell_escape");
+    assert!(!cache.verified_child(1));
+    assert!(!cache.verified_child(2));
 }

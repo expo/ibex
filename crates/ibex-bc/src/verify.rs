@@ -362,13 +362,40 @@ fn check_range(
     Ok(())
 }
 
+/// Fast deterministic bijective hasher for dense `u32` function indices (`0..num_functions`).
+#[derive(Default, Clone)]
+struct FxU32Hasher(u64);
+
+impl core::hash::Hasher for FxU32Hasher {
+    #[inline(always)]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline(always)]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(5) ^ (b as u64)).wrapping_mul(0x517cc1b727220a95);
+        }
+    }
+
+    #[inline(always)]
+    fn write_u32(&mut self, v: u32) {
+        let x = (v as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        self.0 = x ^ (x >> 32);
+    }
+}
+
+type FxU32BuildHasher = core::hash::BuildHasherDefault<FxU32Hasher>;
+type FxU32Map<V> = HashMap<u32, V, FxU32BuildHasher>;
+
 /// Per-module memoization cache for converged child `UpvalDemands` across repeated
 /// `verify_function_cached` calls on the same immutable `.ibc` module.
 ///
 /// @ref LLP 0007.012#23-per-module-upvaldemands-cache--sparse-bitset-dataflow-verifyrs-modules_rtrs — per-module UpvalDemands cache & sparse RegState
 #[derive(Debug, Default, Clone)]
 pub struct VerifyCache {
-    demands: HashMap<u32, CachedDemands>,
+    demands: FxU32Map<CachedDemands>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -380,7 +407,7 @@ struct CachedDemands {
 impl VerifyCache {
     pub fn new(_num_functions: usize) -> Self {
         Self {
-            demands: HashMap::new(),
+            demands: FxU32Map::default(),
         }
     }
 
@@ -414,10 +441,7 @@ impl VerifyCache {
 ///   receives a statically proved cell/closure/object operand and matching capture layout.
 /// - The last instruction terminates control flow (`Ret`, `RetUndef`, `Throw`, `Jmp`, `Jmp32`).
 pub fn verify_function(module: &ModuleView<'_>, func_id: u32) -> Result<(), VerifyError> {
-    if let StructureResult::NeedsTypes(decoded) = verify_function_structure_opt(module, func_id)? {
-        verify_heap_operands(module, func_id, &decoded, None)?;
-    }
-    Ok(())
+    verify_function_inner(module, func_id, None).map(|_| ())
 }
 
 /// Like [`verify_function`], but reuses converged child-closure `UpvalDemands` in `cache`
@@ -438,15 +462,84 @@ pub fn verify_function_demands_cached(
     func_id: u32,
     cache: &mut VerifyCache,
 ) -> Result<UpvalDemands, VerifyError> {
-    match verify_function_structure_opt(module, func_id)? {
-        StructureResult::NeedsTypes(decoded) => {
-            verify_heap_operands(module, func_id, &decoded, Some(cache))
-        }
-        StructureResult::FastLeaf { num_upvalues, .. } => {
-            if num_upvalues > 0 {
-                cache.set(func_id, UpvalDemands::default(), false);
+    verify_function_inner(module, func_id, Some(cache))
+}
+
+fn verify_function_inner(
+    module: &ModuleView<'_>,
+    func_id: u32,
+    mut cache: Option<&mut VerifyCache>,
+) -> Result<UpvalDemands, VerifyError> {
+    enum FastResult {
+        Done(UpvalDemands),
+        NeedChildren(Box<DecodedFunction>),
+    }
+    // Fast zero-copy path: borrow `STRUCT_SCRATCH` across Pass 1-3 AND Pass 4 whenever
+    // `func_id` needs no uncached child closure decoding (covers FastLeaf, all leaf
+    // functions, and parents whose children are already cached).
+    let step = STRUCT_SCRATCH.with(|cell| -> Result<FastResult, VerifyError> {
+        if let Ok(mut borrowed) = cell.try_borrow_mut() {
+            let guard = StructScratchGuard(&mut borrowed);
+            let meta = verify_function_structure_into_scratch(module, func_id, guard.0)?;
+            if !meta.needs_type_analysis {
+                if meta.num_upvalues > 0
+                    && let Some(c) = cache.as_deref_mut()
+                {
+                    c.set(func_id, UpvalDemands::default(), false);
+                }
+                return Ok(FastResult::Done(UpvalDemands::default()));
             }
-            Ok(UpvalDemands::default())
+            if guard.0.closure_targets.is_empty() {
+                let view = guard.0.as_view(meta, module);
+                let demands =
+                    verify_types::analyze_single_borrowed(module, func_id, &view, None)?;
+                if meta.num_upvalues > 0
+                    && let Some(c) = cache.as_deref_mut()
+                {
+                    c.set(func_id, demands, false);
+                }
+                return Ok(FastResult::Done(demands));
+            }
+            if let Some(c) = cache.as_deref()
+                && guard
+                    .0
+                    .closure_targets
+                    .iter()
+                    .all(|&tid| tid != func_id && c.get(tid).is_some())
+            {
+                let view = guard.0.as_view(meta, module);
+                let demands =
+                    verify_types::analyze_single_borrowed(module, func_id, &view, Some(c))?;
+                if meta.num_upvalues > 0
+                    && let Some(c) = cache.as_deref_mut()
+                {
+                    c.set(func_id, demands, false);
+                }
+                return Ok(FastResult::Done(demands));
+            }
+            Ok(FastResult::NeedChildren(Box::new(
+                guard.0.clone_decoded(meta),
+            )))
+        } else {
+            let mut local = StructScratch::default();
+            let meta = verify_function_structure_into_scratch(module, func_id, &mut local)?;
+            if !meta.needs_type_analysis {
+                if meta.num_upvalues > 0
+                    && let Some(c) = cache.as_deref_mut()
+                {
+                    c.set(func_id, UpvalDemands::default(), false);
+                }
+                return Ok(FastResult::Done(UpvalDemands::default()));
+            }
+            Ok(FastResult::NeedChildren(Box::new(
+                local.clone_decoded(meta),
+            )))
+        }
+    })?;
+    match step {
+        FastResult::Done(d) => Ok(d),
+        FastResult::NeedChildren(decoded) => {
+            verify_types::verify_heap_operands(module, func_id, &decoded, cache)
         }
     }
 }
@@ -494,11 +587,55 @@ impl InstructionBoundaries {
     }
 }
 
+#[derive(Clone, Copy)]
+struct BoundariesRef<'a>(&'a [BoundaryBlock]);
+
+impl BoundariesRef<'_> {
+    #[inline(always)]
+    fn index(&self, pc: usize) -> Option<usize> {
+        let block = *self.0.get(pc >> 6)?;
+        let bit = 1u64 << (pc & 63);
+        (block.starts & bit != 0)
+            .then(|| (block.first_index + (block.starts & (bit - 1)).count_ones()) as usize)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct StructureMeta {
+    num_regs: usize,
+    num_upvalues: u16,
+    needs_type_analysis: bool,
+    has_jumps: bool,
+    num_leaders: usize,
+    single_block: bool,
+    code_off: u32,
+    code_len: u32,
+    package_str: u32,
+}
+
+#[derive(Clone, Copy)]
+struct DecodedView<'a> {
+    num_regs: usize,
+    needs_type_analysis: bool,
+    has_jumps: bool,
+    num_leaders: usize,
+    package_str: u32,
+    code: &'a [u8],
+    inst_pcs: &'a [u32],
+    boundaries: BoundariesRef<'a>,
+    leader_id: &'a [u32],
+    handlers: &'a [(usize, usize, usize, u8)],
+}
+
 #[derive(Default)]
 struct StructScratch {
     boundaries: InstructionBoundaries,
     jumps: Vec<(usize, isize)>,
     inst_pcs: Vec<u32>,
+    raw_handlers: Vec<crate::format::ExceptionHandler>,
+    leader_id: Vec<u32>,
+    closure_targets: Vec<u32>,
+    handlers: Vec<(usize, usize, usize, u8)>,
 }
 
 const STRUCT_BOUNDARIES_CAP_LIMIT: usize = 512;
@@ -519,6 +656,69 @@ impl StructScratch {
         if self.inst_pcs.capacity() > STRUCT_INST_PCS_CAP_LIMIT {
             self.inst_pcs = Vec::new();
         }
+        self.raw_handlers.clear();
+        if self.raw_handlers.capacity() > STRUCT_BOUNDARIES_CAP_LIMIT {
+            self.raw_handlers = Vec::new();
+        }
+        self.leader_id.clear();
+        if self.leader_id.capacity() > STRUCT_INST_PCS_CAP_LIMIT {
+            self.leader_id = Vec::new();
+        }
+        self.closure_targets.clear();
+        if self.closure_targets.capacity() > STRUCT_BOUNDARIES_CAP_LIMIT {
+            self.closure_targets = Vec::new();
+        }
+        self.handlers.clear();
+        if self.handlers.capacity() > STRUCT_BOUNDARIES_CAP_LIMIT {
+            self.handlers = Vec::new();
+        }
+    }
+
+    #[inline]
+    fn as_view<'a>(&'a self, meta: StructureMeta, module: &'a ModuleView<'a>) -> DecodedView<'a> {
+        let code_start = (module.header.code_off as usize) + (meta.code_off as usize);
+        let code = &module.bytes[code_start..code_start + (meta.code_len as usize)];
+        DecodedView {
+            num_regs: meta.num_regs,
+            needs_type_analysis: meta.needs_type_analysis,
+            has_jumps: meta.has_jumps,
+            num_leaders: meta.num_leaders,
+            package_str: meta.package_str,
+            code,
+            inst_pcs: &self.inst_pcs,
+            boundaries: BoundariesRef(if meta.single_block {
+                &[]
+            } else {
+                &self.boundaries.0
+            }),
+            leader_id: &self.leader_id,
+            handlers: &self.handlers,
+        }
+    }
+
+    fn clone_decoded(&self, meta: StructureMeta) -> DecodedFunction {
+        if !meta.needs_type_analysis {
+            return DecodedFunction {
+                meta,
+                inst_pcs: Vec::new(),
+                boundaries: InstructionBoundaries::default(),
+                leader_id: Vec::new(),
+                closure_targets: Vec::new(),
+                handlers: Vec::new(),
+            };
+        }
+        DecodedFunction {
+            meta,
+            inst_pcs: self.inst_pcs.clone(),
+            boundaries: if meta.single_block {
+                InstructionBoundaries::default()
+            } else {
+                InstructionBoundaries(self.boundaries.0.clone())
+            },
+            leader_id: self.leader_id.clone(),
+            closure_targets: self.closure_targets.clone(),
+            handlers: self.handlers.clone(),
+        }
     }
 }
 
@@ -535,6 +735,8 @@ std::thread_local! {
         std::cell::RefCell::new(StructScratch::default());
 }
 
+#[cfg(test)]
+#[allow(dead_code)]
 enum StructureResult {
     FastLeaf {
         num_regs: usize,
@@ -544,16 +746,32 @@ enum StructureResult {
 }
 
 struct DecodedFunction {
-    num_regs: usize,
-    num_upvalues: u16,
-    needs_type_analysis: bool,
-    has_jumps: bool,
-    num_leaders: usize,
+    meta: StructureMeta,
     inst_pcs: Vec<u32>,
     boundaries: InstructionBoundaries,
     leader_id: Vec<u32>,
     closure_targets: Vec<u32>,
     handlers: Vec<(usize, usize, usize, u8)>, // (try_start, try_end, handler_idx, exc_reg)
+}
+
+impl DecodedFunction {
+    #[inline]
+    fn as_view<'a>(&'a self, module: &'a ModuleView<'a>) -> DecodedView<'a> {
+        let code_start = (module.header.code_off as usize) + (self.meta.code_off as usize);
+        let code = &module.bytes[code_start..code_start + (self.meta.code_len as usize)];
+        DecodedView {
+            num_regs: self.meta.num_regs,
+            needs_type_analysis: self.meta.needs_type_analysis,
+            has_jumps: self.meta.has_jumps,
+            num_leaders: self.meta.num_leaders,
+            package_str: self.meta.package_str,
+            code,
+            inst_pcs: &self.inst_pcs,
+            boundaries: BoundariesRef(&self.boundaries.0),
+            leader_id: &self.leader_id,
+            handlers: &self.handlers,
+        }
+    }
 }
 
 // @ref LLP 0007.012#2.3 — Both passes need the opcode and length.
@@ -650,30 +868,17 @@ fn verify_spec(byte: u8) -> Option<&'static VerifySpec> {
     VERIFY_SPECS[byte as usize].as_ref()
 }
 
+#[cfg(test)]
 fn verify_function_structure(
     module: &ModuleView<'_>,
     func_id: u32,
 ) -> Result<DecodedFunction, VerifyError> {
-    match verify_function_structure_opt(module, func_id)? {
-        StructureResult::NeedsTypes(decoded) => Ok(decoded),
-        StructureResult::FastLeaf {
-            num_regs,
-            num_upvalues,
-        } => Ok(DecodedFunction {
-            num_regs,
-            num_upvalues,
-            needs_type_analysis: false,
-            has_jumps: false,
-            num_leaders: 0,
-            inst_pcs: Vec::new(),
-            boundaries: InstructionBoundaries::default(),
-            leader_id: Vec::new(),
-            closure_targets: Vec::new(),
-            handlers: Vec::new(),
-        }),
-    }
+    with_verified_structure(module, func_id, |meta, scratch| {
+        Ok(scratch.clone_decoded(meta))
+    })
 }
 
+#[cfg(test)]
 fn verify_function_structure_opt(
     module: &ModuleView<'_>,
     func_id: u32,
@@ -681,10 +886,44 @@ fn verify_function_structure_opt(
     STRUCT_SCRATCH.with(|cell| {
         if let Ok(mut borrowed) = cell.try_borrow_mut() {
             let guard = StructScratchGuard(&mut borrowed);
-            verify_function_structure_with_scratch(module, func_id, guard.0)
+            let meta = verify_function_structure_into_scratch(module, func_id, guard.0)?;
+            if !meta.needs_type_analysis {
+                Ok(StructureResult::FastLeaf {
+                    num_regs: meta.num_regs,
+                    num_upvalues: meta.num_upvalues,
+                })
+            } else {
+                Ok(StructureResult::NeedsTypes(guard.0.clone_decoded(meta)))
+            }
         } else {
             let mut local = StructScratch::default();
-            verify_function_structure_with_scratch(module, func_id, &mut local)
+            let meta = verify_function_structure_into_scratch(module, func_id, &mut local)?;
+            if !meta.needs_type_analysis {
+                Ok(StructureResult::FastLeaf {
+                    num_regs: meta.num_regs,
+                    num_upvalues: meta.num_upvalues,
+                })
+            } else {
+                Ok(StructureResult::NeedsTypes(local.clone_decoded(meta)))
+            }
+        }
+    })
+}
+
+fn with_verified_structure<R>(
+    module: &ModuleView<'_>,
+    func_id: u32,
+    f: impl FnOnce(StructureMeta, &StructScratch) -> Result<R, VerifyError>,
+) -> Result<R, VerifyError> {
+    STRUCT_SCRATCH.with(|cell| {
+        if let Ok(mut borrowed) = cell.try_borrow_mut() {
+            let guard = StructScratchGuard(&mut borrowed);
+            let meta = verify_function_structure_into_scratch(module, func_id, guard.0)?;
+            f(meta, guard.0)
+        } else {
+            let mut local = StructScratch::default();
+            let meta = verify_function_structure_into_scratch(module, func_id, &mut local)?;
+            f(meta, &local)
         }
     })
 }
@@ -751,13 +990,13 @@ fn validate_handlers(
     Ok(())
 }
 
-fn verify_function_structure_with_scratch(
+fn verify_function_structure_into_scratch(
     module: &ModuleView<'_>,
     func_id: u32,
     scratch: &mut StructScratch,
-) -> Result<StructureResult, VerifyError> {
+) -> Result<StructureMeta, VerifyError> {
     let meta = module
-        .function_meta(func_id)
+        .function_meta_no_exc(func_id)
         .ok_or_else(|| VerifyError::new("func.id", format!("bad function id {func_id}")))?;
     if meta.name_str >= module.header.num_strings {
         return Err(VerifyError::new(
@@ -809,10 +1048,14 @@ fn verify_function_structure_with_scratch(
     scratch.boundaries.reset(code.len());
     scratch.inst_pcs.clear();
     scratch.jumps.clear();
+    scratch.closure_targets.clear();
+    scratch.raw_handlers.clear();
+    scratch.leader_id.clear();
+    scratch.handlers.clear();
     let boundaries = &mut scratch.boundaries;
     let inst_pcs = &mut scratch.inst_pcs;
     let jumps = &mut scratch.jumps;
-    let mut closure_targets = Vec::new();
+    let closure_targets = &mut scratch.closure_targets;
     let mut pc = 0usize;
     let mut last_op = Opcode::RetUndef;
     let mut needs_type_analysis = false;
@@ -956,33 +1199,29 @@ fn verify_function_structure_with_scratch(
                     } else {
                         rd_u16(ins, off) as u32
                     };
-                    let target_meta = module.function_meta(target_fn).ok_or_else(|| {
+                    let target_upvals = module.function_num_upvalues(target_fn).ok_or_else(|| {
                         VerifyError::new("inst.fn", "closure function id out of bounds")
                     })?;
                     match op {
-                        Opcode::NewClosure if (ins[off + 2] as u16) < target_meta.num_upvalues => {
+                        Opcode::NewClosure if (ins[off + 2] as u16) < target_upvals => {
                             return Err(VerifyError::new(
                                 "inst.upval",
                                 "NewClosure allocates fewer upvalues than target requires",
                             ));
                         }
-                        Opcode::NewClosure8 if (ins[off + 1] as u16) < target_meta.num_upvalues => {
+                        Opcode::NewClosure8 if (ins[off + 1] as u16) < target_upvals => {
                             return Err(VerifyError::new(
                                 "inst.upval",
                                 "NewClosure8 allocates fewer upvalues than target requires",
                             ));
                         }
-                        Opcode::NewClosure0 | Opcode::NewClosure0_8
-                            if target_meta.num_upvalues > 0 =>
-                        {
+                        Opcode::NewClosure0 | Opcode::NewClosure0_8 if target_upvals > 0 => {
                             return Err(VerifyError::new(
                                 "inst.upval",
                                 "NewClosure0 target requires upvalues",
                             ));
                         }
-                        Opcode::NewClosure1 | Opcode::NewClosure1_8
-                            if target_meta.num_upvalues > 1 =>
-                        {
+                        Opcode::NewClosure1 | Opcode::NewClosure1_8 if target_upvals > 1 => {
                             return Err(VerifyError::new(
                                 "inst.upval",
                                 "NewClosure1 target requires more than 1 upvalue",
@@ -990,7 +1229,7 @@ fn verify_function_structure_with_scratch(
                         }
                         _ => {}
                     }
-                    if target_meta.num_upvalues > 0 {
+                    if target_upvals > 0 {
                         closure_targets.push(target_fn);
                     }
                 }
@@ -1119,34 +1358,44 @@ fn verify_function_structure_with_scratch(
     // Always consult the module's exc directory directly when the module contains any
     // exception handlers: runtime unwinding ignores the per-function `has_exc` flag bit,
     // so Stage 2 must not skip handler validation when a crafted module clears that bit.
-    let raw_handlers = if module.header.num_exc == 0 {
-        Vec::new()
-    } else {
+    if module.header.num_exc != 0 {
         module
-            .function_handlers(func_id)
-            .ok_or_else(|| VerifyError::new("func.exc", "missing handler"))?
-    };
-    let has_exc = !raw_handlers.is_empty();
+            .function_handlers_into(func_id, &mut scratch.raw_handlers)
+            .ok_or_else(|| VerifyError::new("func.exc", "missing handler"))?;
+    }
+    let has_exc = !scratch.raw_handlers.is_empty();
 
     // Fast path: when Pass 4 type analysis is not needed, validate jump targets and exception
     // handlers in place using scratch buffers without cloning `DecodedFunction`.
     if !needs_type_analysis {
-        validate_jumps(func_id, code.len(), jumps, boundaries, |_| {})?;
+        validate_jumps(func_id, code.len(), &scratch.jumps, &scratch.boundaries, |_| {})?;
         if has_exc {
-            validate_handlers(&raw_handlers, code.len(), nr, boundaries, |_, _, _, _| {})?;
+            validate_handlers(
+                &scratch.raw_handlers,
+                code.len(),
+                nr,
+                &scratch.boundaries,
+                |_, _, _, _| {},
+            )?;
         }
-        return Ok(StructureResult::FastLeaf {
+        return Ok(StructureMeta {
             num_regs: nr,
             num_upvalues: meta.num_upvalues,
+            needs_type_analysis: false,
+            has_jumps: false,
+            num_leaders: 0,
+            single_block: true,
+            code_off: meta.code_off,
+            code_len: meta.code_len,
+            package_str: meta.package_str,
         });
     }
 
     let single_block = !has_jumps && !has_exc;
-    let mut leader_id = if single_block {
-        Vec::new()
-    } else {
-        vec![u32::MAX; inst_pcs.len()]
-    };
+    let leader_id = &mut scratch.leader_id;
+    if !single_block {
+        leader_id.resize(scratch.inst_pcs.len(), u32::MAX);
+    }
     let mut num_leaders = 0usize;
     let mut mark_leader = |idx: usize| {
         if leader_id[idx] == u32::MAX {
@@ -1154,46 +1403,53 @@ fn verify_function_structure_with_scratch(
             num_leaders += 1;
         }
     };
-    if !single_block && !inst_pcs.is_empty() {
+    if !single_block && !scratch.inst_pcs.is_empty() {
         mark_leader(0);
     }
 
     // Pass 2: verify every jump target lands on an instruction boundary.
-    validate_jumps(func_id, code.len(), jumps, boundaries, |target_idx| {
-        mark_leader(target_idx);
-    })?;
+    validate_jumps(
+        func_id,
+        code.len(),
+        &scratch.jumps,
+        &scratch.boundaries,
+        |target_idx| {
+            mark_leader(target_idx);
+        },
+    )?;
 
     // Pass 3: verify exception handlers.
-    let mut handlers = Vec::with_capacity(raw_handlers.len());
+    let handlers = &mut scratch.handlers;
     if has_exc {
-        validate_handlers(&raw_handlers, code.len(), nr, boundaries, |s, e, hidx, exc_reg| {
-            mark_leader(hidx);
-            handlers.push((s, e, hidx, exc_reg));
-        })?;
+        handlers.reserve(scratch.raw_handlers.len());
+        validate_handlers(
+            &scratch.raw_handlers,
+            code.len(),
+            nr,
+            &scratch.boundaries,
+            |s, e, hidx, exc_reg| {
+                mark_leader(hidx);
+                handlers.push((s, e, hidx, exc_reg));
+            },
+        )?;
     }
 
-    Ok(StructureResult::NeedsTypes(DecodedFunction {
+    Ok(StructureMeta {
         num_regs: nr,
         num_upvalues: meta.num_upvalues,
-        needs_type_analysis,
+        needs_type_analysis: true,
         has_jumps,
         num_leaders,
-        inst_pcs: inst_pcs.clone(),
-        boundaries: if single_block {
-            InstructionBoundaries::default()
-        } else {
-            InstructionBoundaries(boundaries.0.clone())
-        },
-        leader_id,
-        closure_targets,
-        handlers,
-    }))
+        single_block,
+        code_off: meta.code_off,
+        code_len: meta.code_len,
+        package_str: meta.package_str,
+    })
 }
 
 
 #[path = "verify_types.rs"]
 mod verify_types;
-use verify_types::verify_heap_operands;
 
 #[cfg(test)]
 #[path = "verify_tests.rs"]

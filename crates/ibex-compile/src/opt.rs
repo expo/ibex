@@ -194,7 +194,7 @@ pub(crate) fn scalar_replace_dead_literals(
                 }
 
                 let (reads, write) = operands(b);
-                let reads_obj = reads.iter().any(|&pos| b[pos] == obj_reg);
+                let reads_obj = reads.iter().any(|&pos| b[usize::from(pos)] == obj_reg);
                 if reads_obj {
                     if op == Opcode::PutOwnBySlot
                         && b[1] == obj_reg
@@ -389,7 +389,7 @@ pub(crate) fn property_cse(ir: &mut Ir, max_regs: &mut u16) {
                     | Opcode::Gt
                     | Opcode::Ge => {
                         let (reads, write) = operands(b);
-                        if reads.iter().all(|&p| is_prim[b[p] as usize]) {
+                        if reads.iter().all(|&p| is_prim[b[usize::from(p)] as usize]) {
                             Some(write.map(|w| (b[w], true)))
                         } else {
                             None

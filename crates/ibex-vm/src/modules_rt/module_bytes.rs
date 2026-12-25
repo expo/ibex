@@ -7,6 +7,7 @@
 //!
 //! @ref LLP 0001#34-bytecode-isa-and-musttail-dispatch -- zero-copy ModuleBytes immutability contract
 
+use ibex_bc::{IbcHeader, ModuleView, VerifyError, verify_module_header};
 use std::ffi::c_void;
 use std::fmt;
 use std::ops::{Deref, Range};
@@ -292,6 +293,48 @@ impl AsRef<[u8]> for ModuleBytes {
     #[inline]
     fn as_ref(&self) -> &[u8] {
         self.as_slice()
+    }
+}
+
+/// Immutable `.ibc` bytes whose Stage-1 header and section tables have already passed
+/// [`ibex_bc::verify_module_header`].
+///
+/// Carrying this token from upfront validation (such as `IBXB` chunk validation in `ibex-jsi`
+/// or `Vm::run_bundle`) into module loading avoids running Stage-1 verification twice on the
+/// same immutable buffer without weakening admission checks.
+///
+/// @ref LLP 0001#34-bytecode-isa-and-musttail-dispatch -- single-pass Stage-1 header verification
+#[derive(Clone, Debug)]
+pub struct HeaderVerifiedModule {
+    bytes: ModuleBytes,
+    header: IbcHeader,
+}
+
+impl HeaderVerifiedModule {
+    /// Run Stage-1 header and section-table verification once on `bytes`.
+    pub fn verify(bytes: ModuleBytes) -> Result<Self, VerifyError> {
+        let header = verify_module_header(&bytes)?.header;
+        Ok(Self { bytes, header })
+    }
+
+    /// Borrow an O(1) [`ModuleView`] over the already header-verified module bytes.
+    #[inline]
+    pub fn view(&self) -> ModuleView<'_> {
+        ModuleView {
+            bytes: &self.bytes,
+            header: self.header,
+        }
+    }
+
+    /// Borrow the underlying immutable [`ModuleBytes`].
+    #[inline]
+    pub fn bytes(&self) -> &ModuleBytes {
+        &self.bytes
+    }
+
+    #[inline]
+    pub(crate) fn into_parts(self) -> (ModuleBytes, IbcHeader) {
+        (self.bytes, self.header)
     }
 }
 

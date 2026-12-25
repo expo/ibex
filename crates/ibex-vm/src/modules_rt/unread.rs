@@ -69,7 +69,7 @@ fn reads(code: &[u8]) -> Option<Reads> {
     while pc < code.len() {
         let inst = decode_inst(code, pc).ok()?;
         for &offset in reg_offsets(inst.opcode).0 {
-            mark(code[pc + offset]);
+            mark(code[pc + usize::from(offset)]);
         }
         // Unencoded reads are not covered by the individual operands.
         let (base, count) = match inst.op {

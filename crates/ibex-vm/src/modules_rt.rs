@@ -53,7 +53,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 mod module_bytes;
-pub use module_bytes::{ModuleBytes, WeakModuleBytes};
+pub use module_bytes::{HeaderVerifiedModule, ModuleBytes, WeakModuleBytes};
 mod profile;
 pub use profile::RuntimeProfile;
 
@@ -432,7 +432,26 @@ impl Vm {
                 "cannot load module re-entrantly during CapabilityResolver::resolve".into(),
             ));
         }
-        let view = verify_module_header(&bytes).map_err(|e| VmError::Verify(e.to_string()))?;
+        let verified =
+            HeaderVerifiedModule::verify(bytes).map_err(|e| VmError::Verify(e.to_string()))?;
+        self.load_header_verified_module_id(verified)
+    }
+
+    /// Append a Stage-1 header-verified module without re-running `verify_module_header`.
+    pub fn load_header_verified_module_id(
+        &mut self,
+        module: HeaderVerifiedModule,
+    ) -> Result<u32, VmError> {
+        if self.heap.is_poisoned() {
+            return Err(VmError::OutOfMemory);
+        }
+        if self.resolver_active {
+            return Err(VmError::Verify(
+                "cannot load module re-entrantly during CapabilityResolver::resolve".into(),
+            ));
+        }
+        let (bytes, header) = module.into_parts();
+        let view = ModuleView { bytes: &bytes, header };
         let manifest = view.cap_manifest();
         let mut declared_caps = HashSet::new();
         if let Some(m) = manifest.as_ref() {

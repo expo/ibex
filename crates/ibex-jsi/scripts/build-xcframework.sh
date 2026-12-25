@@ -70,14 +70,24 @@ mkdir -p "$OUT_DIR" "$STAGE_DIR"
 build_target() {
   local triple="$1"
   echo "==> Building ibex-jsi ($PROFILE, features=$FEATURES_CSV) for $triple"
-  local cmd=(cargo build -p ibex-jsi --target "$triple" --offline)
+  # Use `cargo rustc --lib --crate-type staticlib` so Cargo does not co-build the
+  # `rlib` target, which silently disables fat LTO on `libibex_jsi.a`.
+  local cmd=(cargo rustc --locked --offline -p ibex-jsi --lib --crate-type staticlib --target "$triple")
   if [[ ${#CARGO_PROFILE_FLAG[@]} -gt 0 ]]; then
     cmd+=("${CARGO_PROFILE_FLAG[@]}")
   fi
   if [[ ${#CARGO_FEATURE_FLAGS[@]} -gt 0 ]]; then
     cmd+=("${CARGO_FEATURE_FLAGS[@]}")
   fi
-  (cd "$REPO_ROOT" && "${cmd[@]}")
+  local extra_rustflags="${RUSTFLAGS:-}"
+  if [[ "$PROFILE" != "debug" ]]; then
+    extra_rustflags="-Cforce-unwind-tables=no${extra_rustflags:+ $extra_rustflags}"
+  fi
+  local env_args=(RUSTFLAGS="$extra_rustflags")
+  if [[ "$triple" == *"-apple-ios"* ]]; then
+    env_args+=(IPHONEOS_DEPLOYMENT_TARGET="${IPHONEOS_DEPLOYMENT_TARGET:-15.1}")
+  fi
+  (cd "$REPO_ROOT" && env "${env_args[@]}" "${cmd[@]}")
 }
 
 build_target "aarch64-apple-ios"

@@ -704,6 +704,14 @@ impl<'a> ModuleView<'a> {
         crate::pack_meta::decode_func_meta(self.bytes, &self.header, id)
     }
 
+    pub(crate) fn function_meta_no_exc(&self, id: u32) -> Option<FunctionMeta> {
+        crate::pack_meta::decode_func_meta_no_exc(self.bytes, &self.header, id)
+    }
+
+    pub(crate) fn function_num_upvalues(&self, id: u32) -> Option<u16> {
+        crate::pack_meta::decode_func_num_upvalues(self.bytes, &self.header, id)
+    }
+
     pub fn function_code(&self, meta: &FunctionMeta) -> Option<&'a [u8]> {
         let rel_end = meta.code_off.checked_add(meta.code_len)?;
         if rel_end > self.header.code_len {
@@ -753,6 +761,14 @@ impl<'a> ModuleView<'a> {
     /// Decode all exception handlers attached to function `func_id`.
     pub fn function_handlers(&self, func_id: u32) -> Option<Vec<ExceptionHandler>> {
         crate::pack_meta::decode_func_handlers(self.bytes, &self.header, func_id)
+    }
+
+    pub(crate) fn function_handlers_into(
+        &self,
+        func_id: u32,
+        out: &mut Vec<ExceptionHandler>,
+    ) -> Option<()> {
+        crate::pack_meta::decode_func_handlers_into(self.bytes, &self.header, func_id, out)
     }
 
     /// Decode a module string entry (ASCII or UTF-16LE) into a Rust `String`.

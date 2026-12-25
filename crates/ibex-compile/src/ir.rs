@@ -391,7 +391,7 @@ impl Ir {
                             break;
                         }
                         let (reads, write) = operands(b);
-                        if reads.iter().any(|&p| b[p] == dst) {
+                        if reads.iter().any(|&p| b[usize::from(p)] == dst) {
                             if crossed_edge {
                                 unsafe_move = true;
                                 break;
@@ -472,8 +472,8 @@ impl Ir {
                 if let Instruction::Bytes(b) = &mut self.instructions[j] {
                     let (reads, _) = operands(b);
                     for &position in reads {
-                        if b[position] == dst {
-                            b[position] = src;
+                        if b[usize::from(position)] == dst {
+                            b[usize::from(position)] = src;
                         }
                     }
                 } else if let Instruction::Branch { op, regs, .. } = &mut self.instructions[j] {
@@ -752,7 +752,7 @@ impl Ir {
                 Instruction::Bytes(b) if !b.is_empty() => {
                     let (reads, write) = operands(b);
                     for &pos in reads {
-                        needed = needed.max(b[pos] as u16 + 1);
+                        needed = needed.max(b[usize::from(pos)] as u16 + 1);
                     }
                     if let Some(pos) = write {
                         needed = needed.max(b[pos] as u16 + 1);
@@ -876,7 +876,7 @@ impl Ir {
                         def = bytes[position] as u16;
                     }
                     for &position in reads {
-                        uses.insert(bytes[position]);
+                        uses.insert(bytes[usize::from(position)]);
                     }
                     if matches!(op, Some(Opcode::Call | Opcode::Construct)) {
                         for register in
@@ -1126,7 +1126,7 @@ impl Registers {
 /// directly from [`ibex_bc::spec::OPCODE_SPECS`] with zero catch-all fallback.
 ///
 /// @ref LLP 0005.002#step-1--const-rust-isa-descriptor-table--unified-decodeencode-in-cratesibex-bc — spec-derived liveness operands
-pub(crate) fn operands(b: &[u8]) -> (&'static [usize], Option<usize>) {
+pub(crate) fn operands(b: &[u8]) -> (&'static [u8], Option<usize>) {
     let op = Opcode::from_u8(b[0]).expect("valid opcode byte in IR");
     ibex_bc::spec::reg_offsets(op)
 }
@@ -1187,11 +1187,11 @@ mod tests {
             let mut buf = vec![0u8; spec.byte_len as usize];
             buf[0] = spec.byte;
             let (reads, write) = operands(&buf);
-            let expected_reads: Vec<usize> = spec
+            let expected_reads: Vec<u8> = spec
                 .operands
                 .iter()
                 .filter(|o| o.kind.is_reg_read())
-                .map(|o| o.byte_offset as usize)
+                .map(|o| o.byte_offset)
                 .collect();
             let expected_write = spec
                 .operands
@@ -1202,11 +1202,11 @@ mod tests {
             assert_eq!(write, expected_write, "{}", spec.name);
         }
         // Non-writing control-flow ops must never default to `Some(1)`.
-        assert_eq!(operands(&[Opcode::Jmp as u8, 0, 0]), (&[] as &[usize], None));
-        assert_eq!(operands(&[Opcode::JTrue as u8, 0, 0, 0]), (&[1][..], None));
+        assert_eq!(operands(&[Opcode::Jmp as u8, 0, 0]), (&[] as &[u8], None));
+        assert_eq!(operands(&[Opcode::JTrue as u8, 0, 0, 0]), (&[1u8][..], None));
         assert_eq!(
             operands(&[Opcode::JLess as u8, 0, 0, 0, 0]),
-            (&[1, 2][..], None)
+            (&[1u8, 2][..], None)
         );
     }
 
@@ -1376,7 +1376,7 @@ mod tests {
                             def = b[p] as u16;
                         }
                         for &p in reads {
-                            uses.insert(b[p]);
+                            uses.insert(b[usize::from(p)]);
                         }
                     }
                     _ => {}
