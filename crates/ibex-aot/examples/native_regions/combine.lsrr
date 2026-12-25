@@ -1,0 +1,69 @@
+// @ref LLP 0037.000.001#40-combine-arm64-guards — CCMP and CCMN.
+// The compiler checks the common exit, single entry, absence of
+// effects and the live registers there. A zero result means decline.
+pub fn accepts(code: u32, state: u32) -> bool:
+	let n = (state & 8) != 0
+	let z = (state & 4) != 0
+	let c = (state & 2) != 0
+	let v = (state & 1) != 0
+	if code == 0: return z
+	if code == 1: return not z
+	if code == 2: return c
+	if code == 3: return not c
+	if code == 4: return n
+	if code == 5: return not n
+	if code == 6: return v
+	if code == 7: return not v
+	if code == 8: return c and not z
+	if code == 9: return not c or z
+	if code == 10: return n == v
+	if code == 11: return n != v
+	if code == 12: return not z and n == v
+	if code == 13: return z or n != v
+	return true
+
+fn taken(code: u32) -> u32:
+	if code == 0 or code == 13: return 4
+	if code == 2 or code == 8: return 2
+	if code == 4: return 8
+	if code == 6 or code == 11: return 1
+	return 0
+
+fn guard(word: u32) -> bool:
+	return (word & 0xff000010) == 0x54000000 and (word & 15) < 14
+
+fn register_form(word: u32) -> bool:
+	return (word & 0x3fe0fc1f) == 0x2b00001f
+
+fn immediate_form(word: u32) -> bool:
+	return (word & 0x3fff801f) == 0x3100001f
+
+pub fn combine(first: u32, test: u32, last: u32, writes: u32, live: u32, flags_live: bool) -> u32:
+	if not guard(first) or not guard(last) or flags_live: return 0
+	if (writes & live) != 0 or (test & 0x3e0) == 0x3e0: return 0
+	let bits = (test & 0xc00003e0) | (((first & 15) ^ 1) << 12) | taken(last & 15)
+	if register_form(test): return bits | 0x3a400000 | (test & 0x1f0000)
+	if immediate_form(test): return bits | 0x3a400800 | ((test & 0x7c00) << 6)
+	return 0
+
+law encoding(a: u32, test: u32, b: u32, writes: u32, live: u32, flags_live: bool):
+	let out = combine(a, test, b, writes, live, flags_live)
+	if out != 0:
+		assert guard(a) and guard(b) and not flags_live
+		assert (writes & live) == 0 and (test & 0x3e0) != 0x3e0
+		assert (out & 0xc00003e0) == (test & 0xc00003e0)
+		assert ((out >> 12) & 15) == ((a & 15) ^ 1)
+		assert (out & 15) == taken(b & 15)
+		if (out & 0x800) == 0:
+			assert register_form(test) and (out & 0x3fe00c10) == 0x3a400000
+			assert (out & 0x1f0000) == (test & 0x1f0000)
+		else:
+			assert immediate_form(test) and (out & 0x3fe00c10) == 0x3a400800
+			assert ((out >> 16) & 31) == ((test >> 10) & 4095)
+
+law equivalent(first: u32, second: u32, old: u32, updated: u32):
+	if first < 14 and second < 14:
+		var flags = taken(second)
+		if accepts(first ^ 1, old): flags = updated
+		assert accepts(second, flags) == (accepts(first, old) or accepts(second, updated))
+		if not accepts(second, flags): assert flags == updated
