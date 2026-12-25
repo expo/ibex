@@ -160,7 +160,7 @@ pub(crate) fn build_regexp_fast_entry(c: &CompiledRegExp) -> RegExpFastEntry {
                     mask_hi: 0,
                     kind: 3,
                     flat_replace: flat_byte(u as u8),
-                    aux: u as u32, lit_ptr: core::ptr::null(),
+                    aux: u as u32, automaton: core::ptr::null(),
                 };
             }
             Op::Lit(u) if u < 128 => {
@@ -172,7 +172,7 @@ pub(crate) fn build_regexp_fast_entry(c: &CompiledRegExp) -> RegExpFastEntry {
                     mask_hi: m[1],
                     kind: 1,
                     flat_replace: flat_class(m, 0),
-                    aux: 0, lit_ptr: core::ptr::null(),
+                    aux: 0, automaton: core::ptr::null(),
                 };
             }
             Op::Class(cid) => {
@@ -198,7 +198,7 @@ pub(crate) fn build_regexp_fast_entry(c: &CompiledRegExp) -> RegExpFastEntry {
                     mask_hi: m[1],
                     kind: 1,
                     flat_replace: flat_class(m, non_ascii_bail),
-                    aux: non_ascii_bail, lit_ptr: core::ptr::null(),
+                    aux: non_ascii_bail, automaton: core::ptr::null(),
                 };
             }
             Op::Digit(neg) | Op::Word(neg) | Op::Space(neg) => {
@@ -224,7 +224,7 @@ pub(crate) fn build_regexp_fast_entry(c: &CompiledRegExp) -> RegExpFastEntry {
                     mask_hi: m[1],
                     kind: 1,
                     flat_replace: flat_class(m, non_ascii_bail),
-                    aux: non_ascii_bail, lit_ptr: core::ptr::null(),
+                    aux: non_ascii_bail, automaton: core::ptr::null(),
                 };
             }
             _ => {}
@@ -245,7 +245,7 @@ pub(crate) fn build_regexp_fast_entry(c: &CompiledRegExp) -> RegExpFastEntry {
             mask_hi: ascii_mask[1],
             kind: 4,
             flat_replace: 0,
-            aux: (*min_len as u32) | ((*non_ascii_bail as u32) << 1), lit_ptr: core::ptr::null(),
+            aux: (*min_len as u32) | ((*non_ascii_bail as u32) << 1), automaton: core::ptr::null(),
         };
     }
 
@@ -265,7 +265,7 @@ pub(crate) fn build_regexp_fast_entry(c: &CompiledRegExp) -> RegExpFastEntry {
             mask_hi: first_mask[1],
             kind: 2,
             flat_replace: 0,
-            aux: (*min_len as u32) | ((*max_len as u32) << 8), lit_ptr: core::ptr::null(),
+            aux: (*min_len as u32) | ((*max_len as u32) << 8), automaton: core::ptr::null(),
         };
     }
 
@@ -276,7 +276,7 @@ pub(crate) fn build_regexp_fast_entry(c: &CompiledRegExp) -> RegExpFastEntry {
             mask_hi: c.first_ascii_mask[1],
             kind: 2,
             flat_replace: 0,
-            aux: 0, lit_ptr: core::ptr::null(),
+            aux: 0, automaton: core::ptr::null(),
         };
     }
 
@@ -292,7 +292,7 @@ pub(crate) fn build_regexp_fast_entry(c: &CompiledRegExp) -> RegExpFastEntry {
             kind: 21,
             flat_replace: 1,
             aux: u32::from(*delimiter) | ((*min_len as u32) << 8),
-            lit_ptr: core::ptr::null(),
+            automaton: core::ptr::null(),
         };
     }
 
@@ -303,12 +303,12 @@ pub(crate) fn build_regexp_fast_entry(c: &CompiledRegExp) -> RegExpFastEntry {
             mask_hi: 0,
             kind: 5,
             flat_replace: flat_byte(req),
-            aux: req as u32, lit_ptr: core::ptr::null(),
+            aux: req as u32, automaton: core::ptr::null(),
         };
     }
 
     if let FastMatcher::ClassRun { ascii_mask, non_ascii_bail } = &c.fast_matcher {
-        return RegExpFastEntry { mask_lo: ascii_mask[0], mask_hi: ascii_mask[1], kind: 7, flat_replace: u16::from(plain), aux: u32::from(*non_ascii_bail), lit_ptr: core::ptr::null() };
+        return RegExpFastEntry { mask_lo: ascii_mask[0], mask_hi: ascii_mask[1], kind: 7, flat_replace: u16::from(plain), aux: u32::from(*non_ascii_bail), automaton: core::ptr::null() };
     }
 
     // Kind 6: unanchored Latin-1 first-byte mask reject (`js-yaml` control/surrogate, `marked` HTML escape, WAF/bot keyword alternations).
@@ -322,7 +322,7 @@ pub(crate) fn build_regexp_fast_entry(c: &CompiledRegExp) -> RegExpFastEntry {
             mask_hi: ascii_mask[1],
             kind: 6,
             flat_replace: u16::from(plain),
-            aux: u32::from(*non_ascii_bail), lit_ptr: core::ptr::null(),
+            aux: u32::from(*non_ascii_bail), automaton: core::ptr::null(),
         };
     }
     if let FastMatcher::AsciiLiteralAlt { first_mask, .. } = &c.fast_matcher {
@@ -331,7 +331,7 @@ pub(crate) fn build_regexp_fast_entry(c: &CompiledRegExp) -> RegExpFastEntry {
             mask_hi: first_mask[1],
             kind: 6,
             flat_replace: 0,
-            aux: 0, lit_ptr: core::ptr::null(),
+            aux: 0, automaton: core::ptr::null(),
         };
     }
 

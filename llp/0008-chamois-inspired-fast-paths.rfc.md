@@ -55,7 +55,7 @@ Split `crates/ibex-vm/src/json.rs` (currently 1,400 lines) cleanly at its natura
    - **Soundness:** Never cache `SHAPE_FLAG_DICT` or `SHAPE_FLAG_HAS_ACCESSOR` shapes (those fall back to live own-key enumeration & accessor reads on every object).
 2. **Prototype-validated `toJSON` fast-skip (`json_stringify.rs`):**
    - At `JSON.stringify` fast-path entry, compute once whether `Object.prototype` has `"toJSON"` (`obj_proto_has_to_json`) and whether `Array.prototype` has `"toJSON"` (`arr_proto_has_to_json`), plus record `vm.state.proto_epoch`.
-   - For any `CellKind::Object` with `obj.proto == object_proto && !obj_proto_has_to_json` whose cached non-dict shape has no own `"toJSON"` property (checked once when building the shape's cache entry, re-verified if `proto_epoch` changes during any nested user callback!), skip `apply_to_json` completely.
+   - For any `CellKind::Object` with `obj.proto == object_proto` or no prototype, `!obj_proto_has_to_json`, and whose cached non-dict shape has no own `"toJSON"` property (checked once when building the shape's cache entry, re-verified if `proto_epoch` changes during any nested user callback!), skip `apply_to_json` completely.
    - Similarly, for any `CellKind::Array` with `arr.proto == array_proto && !arr_proto_has_to_json` and `arr.shape == empty_shape_id` (no own properties on the array), skip `apply_to_json` completely.
    - Any object with an intermediate/custom prototype, own `toJSON`, dictionary shape, or accessor always executes full ES2024 `apply_to_json`.
 3. **Incremental ASCII tracking in `JSON.stringify` (`json_stringify.rs`):**

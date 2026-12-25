@@ -255,13 +255,14 @@ fn numeric_twin_global_and_nested_osr_step_fuel_and_adversarial_parity() {
         .path()
         .join("twin_overflow")
         .with_extension(EXE_EXTENSION);
-    compile_aot_binary(
+    ibex_aot::compile_aot_binary_with_emit(
         &ov_ibc,
         &ov_bin,
         &CompileAotOptions {
             rt_lib_path: Some(rt),
             ..Default::default()
         },
+        &EmitOptions { ordinary: true, ..Default::default() },
     )
     .unwrap();
     let ov_out = Command::new(&ov_bin).output().unwrap();
@@ -746,7 +747,7 @@ fn check_stepped_parity(ibc: &[u8], kind: &str, lockdown: bool) {
     let (expected, fuel) = interpret_with_lockdown(ibc, lockdown);
     let dir = TempDir::new(kind);
     let bin = dir.path().join(kind).with_extension(EXE_EXTENSION);
-    compile_aot_binary(
+    compile_aot_binary_with_emit(
         ibc,
         &bin,
         &CompileAotOptions {
@@ -754,6 +755,7 @@ fn check_stepped_parity(ibc: &[u8], kind: &str, lockdown: bool) {
             ubsan: true,
             ..Default::default()
         },
+        &EmitOptions { ordinary: true, ..Default::default() },
     )
     .unwrap();
     for step in [0, 1, 2, 3, 4, 7, 16, 17, 29, 97] {

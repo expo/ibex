@@ -1,7 +1,7 @@
 //! Fast-path prefilters, scan-run loops, and entry points for `CompiledRegExp` (split from `regexp_exec.rs`).
 
 use crate::regexp::{
-    CaptureSlots, CompiledRegExp, FLAG_I, FLAG_U, FLAG_Y, MAX_BACKTRACK_STEPS, Op, RegExpError,
+    CaptureSlots, CompiledRegExp, FLAG_G, FLAG_I, FLAG_U, FLAG_Y, MAX_BACKTRACK_STEPS, Op, RegExpError,
     RegExpInput, RegExpMatch, is_digit, is_line_term, is_space, is_word, units_eq,
 };
 use crate::regexp_exec::{ExecScratch, FlatMatches, UNSET, charge_steps};
@@ -98,11 +98,25 @@ impl ShortEntry {
 }
 
 impl CompiledRegExp {
+    /// The end of the first match from `start` on, or that there is none, and the charge. A match of an unknown length
+    /// answers only when `any` end will do.
+    ///
+    /// @ref LLP 0003#2 — `ibex_regexp_scan` gives the same answers for the same charge
+    fn by_table(&self, input: RegExpInput<'_>, start: usize, budget: usize, any: bool) -> Option<(Option<usize>, usize)> {
+        let RegExpInput::Latin1(text) = input else { return None };
+        let table = self.automaton.get(self)?;
+        let (hit, read) = table.run(text, start)?;
+        let cost = (read / 32).max(1);
+        ((!hit || any || table.length().is_some()) && cost <= budget).then_some((hit.then_some(start + read), cost))
+    }
     // Only the two exact step ceilings qualify.
     // All offsets fit in one byte, including the end of an empty match.
     pub(crate) fn short_exec(
         self: &Arc<Self>, input: RegExpInput<'_>, start: usize, budget: usize, scratch: &mut ExecScratch,
     ) -> (Result<Option<RegExpMatch>, RegExpError>, usize) {
+        if let Some((None, cost)) = self.by_table(input, start, budget, true) {
+            return (Ok(None), cost);
+        }
         let mode = match budget {
             MAX_BACKTRACK_STEPS => 1,
             crate::regexp_es2024::TRIAL_STEPS => 2,
@@ -139,6 +153,9 @@ impl CompiledRegExp {
     pub(crate) fn short_test(
         self: &Arc<Self>, input: RegExpInput<'_>, start: usize, budget: usize, scratch: &mut ExecScratch,
     ) -> (Result<Option<usize>, RegExpError>, usize) {
+        if let Some((end, cost)) = self.by_table(input, start, budget, self.flags & (FLAG_G | FLAG_Y) == 0) {
+            return (Ok(end), cost);
+        }
         // @ref LLP 0003#2 — test and exec each have two distinct budgets.
         let mode = match budget {
             MAX_BACKTRACK_STEPS => 3,
@@ -393,6 +410,11 @@ impl CompiledRegExp {
         step_budget: usize,
         scratch: &mut ExecScratch,
     ) -> (Result<Option<RegExpMatch>, RegExpError>, usize) {
+        if let Some((end, cost)) = self.by_table(input, start_index, step_budget, false) {
+            let length = self.automaton.get(self).and_then(|a| a.length());
+            let found = end.zip(length).map(|(end, length)| (end - length, end));
+            return (Ok(found.map(|(start, end)| RegExpMatch { start, end, captures: CaptureSlots::from_single(found, false) })), cost);
+        }
         let start_index = input.align_start(start_index, self.flags & crate::regexp::FLAG_U != 0);
         let mut steps_left = step_budget;
         match self.try_fast_prefix_budgeted(input, start_index, &mut steps_left) {
@@ -445,6 +467,9 @@ impl CompiledRegExp {
         scratch: &mut ExecScratch,
         exact: bool,
     ) -> (Result<Option<usize>, RegExpError>, usize) {
+        if let Some((end, cost)) = self.by_table(input, start_index, step_budget, !exact && self.flags & (FLAG_G | FLAG_Y) == 0) {
+            return (Ok(end), cost);
+        }
         let start_index = input.align_start(start_index, self.flags & crate::regexp::FLAG_U != 0);
         let mut steps_left = step_budget;
         match self.try_fast_prefix_budgeted(input, start_index, &mut steps_left) {

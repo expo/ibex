@@ -53,6 +53,7 @@ print(n,s.length,f[31]());
         &ibc,
         &ibex_aot::EmitOptions {
             pgo_feedback: Some(Arc::new(profile)),
+            ordinary: true,
             ..Default::default()
         },
     )

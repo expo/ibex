@@ -787,6 +787,7 @@ print(result.join(','));
     }
     let emit = ibex_aot::EmitOptions {
         pgo_feedback: Some(Arc::new(fb)),
+        ordinary: true,
         ..Default::default()
     };
     let code = ibex_aot::emit_c_module_with_options(&ibc, &emit).unwrap();

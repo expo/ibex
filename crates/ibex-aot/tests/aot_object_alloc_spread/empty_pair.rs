@@ -155,6 +155,7 @@ fn check_pair(source: &str, answers: &str, captured: bool) {
     }
     let emit = ibex_aot::EmitOptions {
         pgo_feedback: Some(Arc::new(feedback)),
+        ordinary: true,
         ..Default::default()
     };
     let code = ibex_aot::emit_c_module_with_options(&ibc, &emit).unwrap();

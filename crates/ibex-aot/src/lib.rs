@@ -8,11 +8,13 @@
 
 mod machine_profile;
 pub use machine_profile::MachineProfile;
+pub(crate) use cc_flags::configure_cc_common;
 mod append_loop;
 mod push_strings;
 pub mod analyze;
 #[doc(hidden)]
 pub mod byte_proof;
+mod cc_flags;
 mod closed_world;
 mod typed;
 mod typed_cells;
@@ -118,7 +120,7 @@ pub fn predicted_captures(
 
 /// Current AOT ABI version (lockstep with `ibex_vm::abi::IBEX_AOT_ABI_VERSION`).
 /// @ref LLP 0031.020#revised-ownership-boundary — v9 places the private bounds before the JIT tables
-pub const IBEX_AOT_ABI_VERSION: u32 = 17;
+pub const IBEX_AOT_ABI_VERSION: u32 = 18;
 
 /// Deterministic 64-bit FNV-1a content hash of an `.ibc` module (lockstep with `ibex_vm::aot_rt::fnv1a64`).
 pub fn fnv1a64(bytes: &[u8]) -> u64 {
@@ -146,6 +148,8 @@ pub struct EmitOptions {
     pub trim_subsystems: bool,
     /// Optional offline PGO IC & monomorphic-callee feedback (`--aot-feedback <in.pgo>`, `LLP 0023`).
     pub pgo_feedback: Option<std::sync::Arc<pgo_feedback::PgoFeedback>>,
+    /// Leave out the compact code (`LLP 0024` §24.3), for tests of what the other code does.
+    pub ordinary: bool,
 }
 
 impl Default for EmitOptions {
@@ -157,6 +161,7 @@ impl Default for EmitOptions {
             compile_mask: None,
             trim_subsystems: false,
             pgo_feedback: None,
+            ordinary: false,
         }
     }
 }
@@ -253,7 +258,7 @@ fn prepare_module<'a>(ibc_bytes: &'a [u8], opts: &EmitOptions) -> Result<Prepare
                     || (nf > 32
                         && !fa.has_loops
                         && (id == view.header.entry_func
-                            || fn_name_str.is_some_and(select::is_cold_runtime_glue))));
+                            || fn_name_str.is_some_and(|n| select::is_cold_runtime_glue(n) && !n.starts_with("<async")))));
             if !skip_cold_boilerplate && analyze::is_aot_eligible(&fa) {
                 if fa.is_fast_leaf {
                     fast_leaves.push(id);
@@ -448,14 +453,11 @@ fn emit_leaf_bits_def(out: &mut String, prefix: &str, dispatch_leaves: &[u32], l
     let _ = writeln!(out, "}};");
 }
 
-fn emit_module_footer(out: &mut String, ibc_bytes: &[u8], prep: &PreparedModule<'_>, opts: &EmitOptions) {
+fn emit_module_footer(out: &mut String, ibc_bytes: &[u8], prep: &PreparedModule<'_>, opts: &EmitOptions, lean: &std::collections::BTreeSet<u32>) {
     let prefix = &opts.symbol_prefix;
     let nf = prep.nf;
     let hash = prep.hash;
-    let lean = lean::plan(prep, opts);
-    for id in &lean {
-        let _ = writeln!(out, "extern __attribute__((visibility(\"hidden\"))) int32_t {prefix}_enter_{id}(VmState *vm, CallFrame *fp, uint64_t *out);");
-    }
+    for id in lean { let _ = writeln!(out, "extern __attribute__((visibility(\"hidden\"))) int32_t {prefix}_enter_{id}(VmState *vm, CallFrame *fp, uint64_t *out);"); }
     let _ = writeln!(out, "const IbexAotFn {prefix}_fns[{nf}] = {{");
     for id in 0..nf {
         if lean.contains(&id) {
@@ -658,9 +660,9 @@ fn emit_single_tu(ibc_bytes: &[u8], prep: &PreparedModule<'_>, opts: &EmitOption
             Some(prep),
         );
     }
-    let lean = lean::plan(prep, opts);
+    let lean = lean::plan(prep, opts, graph.members, leaves.fns.len());
     if !lean.is_empty() { out += &lean::emit(prep, prefix, &lean); }
-    emit_module_footer(&mut out, ibc_bytes, prep, opts);
+    emit_module_footer(&mut out, ibc_bytes, prep, opts, &lean);
     Ok(out)
 }
 
@@ -860,52 +862,6 @@ pub(crate) fn create_unique_temp_c(hash: u64, c_src: &str) -> Result<(PathBuf, T
     Err("failed to allocate unique temporary C source file".to_owned())
 }
 
-pub(crate) fn configure_cc_common(cmd: &mut Command, opts: &CompileAotOptions) {
-    // @ref LLP 0007.024#22--o2-default-aot-optimization-level-cratesibex-aotsrclibrs — -O2 beats -O3 on speed, .text size, and compile time
-    // UBSan verification builds compile at -O0 to avoid quadratic RAGreedy/UBSan compile blowup.
-    cmd.arg("-std=gnu11")
-        .arg(if opts.ubsan {
-            "-O0"
-        } else if opts.optimize_size {
-            "-Os"
-        } else {
-            "-O2"
-        })
-        .arg("-ffp-contract=off")
-        .arg("-fno-fast-math")
-        // Clang merges sin(x) and cos(x) into one call with different rounding.
-        .arg("-fno-builtin-sin")
-        .arg("-fno-builtin-cos")
-        .arg("-fno-unwind-tables")
-        .arg("-fno-asynchronous-unwind-tables")
-        .arg("-ffunction-sections")
-        .arg("-fdata-sections")
-        .arg("-Wall")
-        .arg("-Wextra")
-        .arg("-Wno-unused-label")
-        .arg("-Wno-unused-variable")
-        .arg("-Wno-unused-but-set-variable")
-        .arg("-Wno-unused-parameter")
-        .arg("-Wno-unused-function");
-    if opts.ubsan {
-        cmd.arg("-fsanitize=undefined")
-            .arg("-fsanitize-trap=undefined")
-            .arg("-DIBEX_AOT_CHECK_FACTS");
-    }
-    // Apple clang outlines repeated machine code on arm64 even at -O2, which puts extra calls on
-    // hot paths: V8-v7 Crypto and EarleyBoyer lose about 25%.
-    #[cfg(all(target_arch = "aarch64", target_vendor = "apple"))]
-    if !opts.optimize_size && opts.cc.as_deref().is_none_or(|cc| !cc.contains("gcc")) {
-        cmd.arg("-mno-outline");
-    }
-    if let Some(ref cpu) = opts.target_cpu {
-        #[cfg(target_arch = "aarch64")]
-        cmd.arg(format!("-mcpu={cpu}"));
-        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
-        cmd.arg(format!("-march={cpu}"));
-    }
-}
-
 /// Compile emitted GNU C11 source to a temporary relocatable `.o` object file (for exact
 /// per-function `.text` symbol measurement before linking).
 pub(crate) fn compile_c_to_object(
@@ -1028,6 +984,13 @@ fn compile_aot_sharded(
     let leaves = forms::leaves(prep, prefix);
     leaves.fns.values().for_each(|f| hdr += &f.code);
     let indexed_leaves = fast_leaf::emit_indexed_leaves(&mut hdr, &prep.view, &prep.analyses, prefix);
+    let selective_mode = emit_opts.compile_mask.is_some() && prep.compiled_fns.len().saturating_mul(2) <= prep.nf as usize;
+    let mut call_hints = prep.call_hints(&leaves, &indexed_leaves, selective_mode);
+    let active_fb = emit_opts.pgo_feedback.as_deref().filter(|fb| fb.matches_hash(prep.hash));
+    let graph = prep.emit_typed(prefix, &call_hints, active_fb);
+    call_hints.graph_roots = graph.roots;
+    hdr += &graph.decls;
+    let lean = lean::plan(prep, emit_opts, graph.members, leaves.fns.len());
 
     // 2. Entry/dispatch shard: fast-leaf table + function table + embedded .ibc + main().
     let mut entry_c = String::with_capacity(ibc_bytes.len() * 6 + 8192);
@@ -1053,7 +1016,7 @@ fn compile_aot_sharded(
         }
         fast_leaf::emit_fast_ctor_dispatcher(&mut entry_c, prefix, &prep.dispatch_ctors);
     }
-    emit_module_footer(&mut entry_c, ibc_bytes, prep, emit_opts);
+    emit_module_footer(&mut entry_c, ibc_bytes, prep, emit_opts, &lean);
     let mut shard_files: Vec<(PathBuf, PathBuf)> = Vec::new();
     let entry_c_path = dir.join("shard_entry.c");
     let entry_o_path = dir.join("shard_entry.o");
@@ -1080,16 +1043,6 @@ fn compile_aot_sharded(
         buckets[cur_shard].push(fa);
         cur_weight += w;
     }
-    let selective_mode = emit_opts.compile_mask.is_some()
-        && prep.compiled_fns.len().saturating_mul(2) <= prep.nf as usize;
-    let mut call_hints = prep.call_hints(&leaves, &indexed_leaves, selective_mode);
-    let active_fb = emit_opts
-        .pgo_feedback
-        .as_deref()
-        .filter(|fb| fb.matches_hash(prep.hash));
-    let graph = prep.emit_typed(prefix, &call_hints, active_fb);
-    call_hints.graph_roots = graph.roots;
-    hdr += &graph.decls;
     std::fs::write(dir.join("ibex_aot_shared.h"), &hdr)
         .map_err(|e| format!("failed to write shared shard header: {e}"))?;
     if !graph.code.is_empty() {
@@ -1098,7 +1051,6 @@ fn compile_aot_sharded(
             .map_err(|e| format!("failed to write {}: {e}", cp.display()))?;
         shard_files.push((cp, dir.join("shard_typed.o")));
     }
-    let lean = lean::plan(prep, emit_opts);
     if !lean.is_empty() {
         let cp = dir.join("shard_lean.c");
         std::fs::write(&cp, format!("#include \"ibex_aot_shared.h\"\n{}", lean::emit(prep, prefix, &lean)))
@@ -1160,6 +1112,10 @@ fn compile_aot_sharded(
             scope.spawn(move || {
                 let mut cmd = Command::new(cc);
                 configure_cc_common(&mut cmd, opts);
+                #[cfg(target_arch = "aarch64")]
+                if cp.ends_with("shard_lean.c") {
+                    cmd.args(["-ffixed-x27", "-ffixed-x28", "-DLN_REGS"]);
+                }
                 if let Some(profile) = profile {
                     if thin {
                         cmd.arg("-flto=thin");

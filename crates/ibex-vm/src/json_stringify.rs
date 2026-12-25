@@ -823,6 +823,12 @@ enum PlainContainer {
     Object(CachedShape),
 }
 
+/// Of these only `Object.prototype` can pass on a `toJSON`, and the context knows whether it does.
+#[inline(always)]
+fn plain_proto(vm: &Vm, proto: HeapPtr32) -> bool {
+    proto == vm.roots.intrinsics.object_proto || proto.is_null()
+}
+
 // @ref LLP 0008#12-targeted-rust-native-optimizations — both walkers require the same toJSON proof.
 #[inline(always)]
 fn plain_container(vm: &Vm, ptr: HeapPtr32, ctx: &mut FastStringifyCtx) -> Option<PlainContainer> {
@@ -831,7 +837,7 @@ fn plain_container(vm: &Vm, ptr: HeapPtr32, ctx: &mut FastStringifyCtx) -> Optio
     match hdr.kind()? {
         CellKind::Object if !ctx.obj_proto_has_to_json => {
             let proto = unsafe { (*(raw as *const ObjectCell)).proto };
-            if proto != vm.roots.intrinsics.object_proto {
+            if !plain_proto(vm, proto) {
                 return None;
             }
             let shape = ctx.get_or_build_shape(vm, hdr.extra);

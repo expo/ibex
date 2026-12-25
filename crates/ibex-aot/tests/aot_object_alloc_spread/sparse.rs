@@ -66,7 +66,8 @@ const prefix="文"+"a".repeat(79);
 print(which((prefix+"a").slice(1)),which((prefix+"b").slice(1)));
 "#,
     );
-    let code = ibex_aot::emit_c_module_with_options(&ibc, &Default::default()).unwrap();
+    let ordinary = ibex_aot::EmitOptions { ordinary: true, ..Default::default() };
+    let code = ibex_aot::emit_c_module_with_options(&ibc, &ordinary).unwrap();
     check(
         &ibc,
         code,
@@ -151,6 +152,7 @@ try {scatter(rows,out,out,split,"item")}catch(e){print(e,log,out[0],out[1],out[2
         &ibc,
         &ibex_aot::EmitOptions {
             pgo_feedback: Some(Arc::new(fb)),
+            ordinary: true,
             ..Default::default()
         },
     )

@@ -7,7 +7,7 @@ const slow = {
 };
 const sources = [
   () => [], () => [1], () => [1, 2, 3, 4, 5], () => [1.5, 2.5, 3.5], () => ["a", {b: 1}, 2.5, null, undefined, NaN, -0],
-  () => [1, , 3], () => Array.from({length: 1500}, (_, i) => i % 3 ? i : {i}), () => Object.assign([1, 2, 3], {name: "n"}),
+  () => [1, , 3], () => [1, , 3, 4, {b: 2}], () => Array.from({length: 1500}, (_, i) => i % 3 ? i : {i}), () => Object.assign([1, 2, 3], {name: "n"}),
   () => { const a = [1, 2, 3, 4]; a.length = 2; return a; }, () => new Array(5), () => { const a = [0.5]; a.pop(); return a; },
 ];
 const items = [[], [7], [0.25, "x"], [{y: 1}, , 3], Array.from({length: 40}, (_, i) => ({i}))];

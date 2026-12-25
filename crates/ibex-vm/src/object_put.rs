@@ -117,6 +117,7 @@ pub(crate) fn set_property_for_dispatch(
                     // deopts immediately!); keep `proto_epoch` bump for array/builtin/symbol hot hooks too.
                     vm.shapes.proto_mutation_epoch = vm.shapes.proto_mutation_epoch.wrapping_add(1);
                     vm.state.proto_mutation_epoch = vm.shapes.proto_mutation_epoch;
+                    vm.forget_compact_sites();
                     if (is_proto
                         && (ptr == vm.roots.intrinsics.array_proto
                             || vm.roots.atoms.symbol_for_atom(atom).is_some()

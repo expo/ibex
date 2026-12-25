@@ -60,6 +60,7 @@ fn register_bridge_rechecks_target_and_resumes_effectful_child() {
         .insert((caller, (call.pc + call.len - 1) as u32), (target, 4096));
     let opts = EmitOptions {
         pgo_feedback: Some(Arc::new(profile)),
+        ordinary: true,
         ..Default::default()
     };
     let code = emit_c_module_with_options(&ibc, &opts).unwrap();

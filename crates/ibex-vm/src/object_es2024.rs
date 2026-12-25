@@ -825,9 +825,19 @@ pub fn set_integrity_level(vm: &mut Vm, val: Value, freeze: bool) -> Result<Valu
             }
         }
         Some(CellKind::Array) => {
-            // @ref LLP 0007.017#2.1 — an array with no side properties
-            // can install length with its final descriptor. Existing side
-            // objects and prototype arrays retain the full mutation path.
+            // @ref LLP 0007.017#2.1 — without the JIT, the header alone freezes an array
+            // without side properties, so that elements stay fast to read.
+            if freeze
+                && !cfg!(feature = "jit")
+                && hdr.meta & ibex_heap::FLAG_CELL_IS_PROTO == 0
+                && aux_props_of(scope.vm_ref(), ptr).is_null()
+            {
+                freeze_object(scope.vm(), ptr);
+                // A warm trap uses direct frame entry and pays a call
+                // tick there. Keep the cold boundary of dictionary freeze.
+                scope.vm().clear_proxy_handlers();
+                return Ok(val);
+            }
             let fresh = freeze
                 && !scope.vm_ref().heap.gc_stress
                 && scope.vm_ref().state.gc_stress == 0
@@ -848,8 +858,6 @@ pub fn set_integrity_level(vm: &mut Vm, val: Value, freeze: bool) -> Result<Valu
                         let cell = scope.vm_ref().heap.ptr_to_raw(live).cast::<ArrayCell>();
                         (*cell).header.meta |= ibex_heap::FLAG_ARRAY_HAS_INDEX_PROPS;
                     }
-                    // A warm trap uses direct frame entry and pays a call
-                    // tick there. Keep the cold boundary of dictionary freeze.
                     scope.vm().clear_proxy_handlers();
                 } else {
                     mark_array_length_readonly(scope.vm(), ap)?;

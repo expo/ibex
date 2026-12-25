@@ -3,11 +3,21 @@
 /* @ref LLP 0004#filtered-property-copies — shape and slot checks precede all writes. */
 extern uint64_t ibex_aot_copy_layout(VmState *, uint64_t, uint32_t, uint32_t, const uint32_t *, uint32_t);
 
+/* The method that the loop calls, or a value that is not an object. */
+static inline uint64_t ibex_aot_copy_cell(const uint8_t *cage, uint64_t cell) {
+    return (cell & PTAG_MASK) == PTAG_CELL ? unpack_sv(cage, rd_u32(cage + (uint32_t)cell + OFF_UPVAL_VALUE)) : ETAG_UNDEFINED;
+}
+static inline uint64_t ibex_aot_copy_element(const uint8_t *cage, uint64_t list, uint32_t i) {
+    const uint8_t *a = cage + (uint32_t)list;
+    if ((list & PTAG_MASK) != PTAG_OBJECT || *a != CELL_ARRAY || rd_u32(a) >> 16 == 0 || i >= rd_u32(a + 4)) return ETAG_UNDEFINED;
+    const uint8_t *st = cage + rd_u32(a + OFF_ARR_STORAGE);
+    return st != cage && i < rd_u32(st + OFF_SVA_LEN) ? unpack_sv(cage, rd_u32(st + OFF_SVA_SLOTS + i * 4u)) : ETAG_UNDEFINED;
+}
 static int ibex_aot_filtered_copy(VmState *vm, uint8_t *cage, uint64_t site,
-    uint64_t from, uint64_t to, uint64_t binding, uint16_t atom, const Pic4 *pic,
+    uint64_t from, uint64_t to, uint64_t fn, uint16_t atom, const Pic4 *pic,
     const uint32_t *excluded, uint32_t count, uint32_t *budget) {
     if (vm->gc_stress || (from & PTAG_MASK) != PTAG_OBJECT || (to & PTAG_MASK) != PTAG_OBJECT ||
-        from == to || (binding & PTAG_MASK) != PTAG_CELL || !vm->object_proto) return 0;
+        from == to || !vm->object_proto) return 0;
     const uint8_t *src = cage + (uint32_t)from;
     uint8_t *dst = cage + (uint32_t)to;
     uint32_t shape = rd_u32(src + 4), proto = rd_u32(src + OFF_OBJ_PROTO);
@@ -18,7 +28,7 @@ static int ibex_aot_filtered_copy(VmState *vm, uint8_t *cage, uint64_t site,
         (uint32_t)to < vm->nursery_start || (uint32_t)to >= vm->nursery_ptr) return 0;
     const ForInCacheEntry *keys = &vm->for_in_cache[shape & 255u];
     if (keys->shape_id != shape || !keys->count || keys->count > 16u || *budget <= keys->count) return 0;
-    uint64_t fn = unpack_sv(cage, rd_u32(cage + (uint32_t)binding + OFF_UPVAL_VALUE)), call;
+    uint64_t call;
     if ((fn & PTAG_MASK) != PTAG_OBJECT || cage[(uint32_t)fn] != CELL_NATIVE_FN ||
         rd_u32(cage + (uint32_t)fn + 4) != BID_OBJECT_PROTO_HAS_OWN ||
         rd_u32(cage + (uint32_t)fn + OFF_NF_BOUND_CAP) ||

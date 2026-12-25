@@ -78,6 +78,7 @@ print(receiver.length, other.length, other[1].item, hole.length, hole[2].item);
     assert!(!ibex_aot::emit_c_module(&ibc).unwrap().contains(marker));
     let options = ibex_aot::EmitOptions {
         pgo_feedback: Some(Arc::new(feedback)),
+        ordinary: true,
         ..Default::default()
     };
     let code = ibex_aot::emit_c_module_with_options(&ibc, &options).unwrap();

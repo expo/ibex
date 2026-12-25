@@ -8,7 +8,7 @@
 //! `combinator_remaining` while preserving shared resolver/combinator IDs.
 
 use crate::builtins::BuiltinId;
-use ibex_heap::SlotVisitor;
+use ibex_heap::{CellHeader, CellKind, ClosureCell, FLAG_FN_LENGTH_DELETED, FLAG_FN_NAME_DELETED, NativeFnCell, SlotVisitor, align8};
 use ibex_value::{HeapPtr32, Value};
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -385,6 +385,46 @@ impl BoundFnFastTable {
 }
 
 impl crate::vm::Vm {
+    /// `Function.prototype.bind` of a function that still has the `name` and the `length` it started with. The result
+    /// has no name: `bound_first_prop` makes both of its own ones when somebody asks. `None` leaves every other
+    /// function, and a full nursery, to the caller.
+    pub(crate) fn bind_plain(&mut self, target: Value, this_arg: Value, preset: &[Value]) -> Option<Value> {
+        let raw = self.heap.ptr_to_raw(target.as_ptr().filter(|_| target.is_object())?);
+        let header = unsafe { *raw.cast::<CellHeader>() };
+        let (props, named) = match header.kind()? {
+            CellKind::Closure => (unsafe { (*raw.cast::<ClosureCell>()).props }, true),
+            CellKind::NativeFn => unsafe { ((*raw.cast::<NativeFnCell>()).props, !(*raw.cast::<NativeFnCell>()).name_str.is_null()) },
+            _ => return None,
+        };
+        let end = self.state.nursery_ptr.checked_add(align8(size_of::<NativeFnCell>()) as u32)?;
+        if !named
+            || !props.is_null()
+            || header.flags() & (FLAG_FN_NAME_DELETED | FLAG_FN_LENGTH_DELETED) != 0
+            || !self.can_nursery_bump()
+            || end > self.state.nursery_end
+            || self.roots.empty_str.is_null()
+        {
+            return None;
+        }
+        let bound = crate::pic_cache::alloc_native_fn(self, BuiltinId::BoundCallback as u32, "", u32::MAX).ok()?;
+        unsafe { (*self.heap.ptr_to_raw(bound).cast::<NativeFnCell>()).name_str = HeapPtr32::NULL };
+        self.attach_bound_callback(bound, BoundCallback::BoundFn { target, this_arg, preset_args: preset.to_vec() });
+        Some(Value::from_object(bound))
+    }
+
+    /// The first `name` or `length` of what `bind_plain` has made for the callback `id`.
+    pub(crate) fn bound_first_prop(&mut self, id: u32, atom: u32) -> Option<Value> {
+        let BoundCallback::BoundFn { target, preset_args, .. } = self.roots.bound_callbacks.get(id as usize)? else { return None };
+        let (target, preset) = (target.as_ptr()?, preset_args.len() as f64);
+        let kind = unsafe { (*self.heap.ptr_to_raw(target).cast::<CellHeader>()).kind()? };
+        let first = crate::descriptor::fn_first_prop(self, target, kind, atom)?;
+        if atom == self.wk.length {
+            return Some(Value::from_f64((first.as_f64()? - preset).max(0.0)));
+        }
+        let name = format!("bound {}", unsafe { crate::string::heap_string_to_rust(&self.heap, first.as_ptr()?) });
+        Some(Value::from_string(self.alloc_str(&name).unwrap_or(self.roots.empty_str)))
+    }
+
     #[inline]
     pub(crate) fn invalidate_bound_fn_fast(&mut self) {
         self.bound_fn_fast.entries.clear();

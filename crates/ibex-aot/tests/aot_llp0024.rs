@@ -786,11 +786,12 @@ console.log(checks.join("|"));
         let nibc = compile_js(&format!(
             "\"use strict\"; function noop() {{}} globalThis.f = function (o, s, n) {{ if (n) noop(); for (let i = 0; i < n; i++) {{ {stores} }} return o.v; }};"
         ));
-        let nc = ibex_aot::emit_c_module_with_options(&nibc, &EmitOptions::default()).expect("emit narrow C");
+        let ordinary = EmitOptions { ordinary: true, ..Default::default() };
+        let nc = ibex_aot::emit_c_module_with_options(&nibc, &ordinary).expect("emit narrow C");
         // Both the cached receiver and the direct register probe must inline the store.
         assert!(nc.matches("_hit = aot_store_slot(vm, cage, ").count() >= sites);
         let opts = CompileAotOptions { no_cache: true, ..CompileAotOptions::default() };
-        ibex_aot::measure_aot_object_text(&nibc, &opts, &EmitOptions::default())
+        ibex_aot::measure_aot_object_text(&nibc, &opts, &ordinary)
             .expect("measure narrow .text")
             .total_text_bytes
     };
@@ -862,14 +863,20 @@ for (let i = 0; i < 6; i++) {
 out.push(calls);
 console.log(out.join("\n"));
 "#;
-    // The second program reads the results in every position a value can take.
-    for (name, src) in [("effects", src), ("results", include_str!("fixtures/regexp_results.mjs"))] {
+    // The second program reads the results in every position a value can take. With a few more functions both
+    // use compact code.
+    let more: String = (0..16).map(|i| format!("function pad{i}(a) {{ return a + {i}; }}\n")).collect();
+    let results = include_str!("fixtures/regexp_results.mjs");
+    for (name, src, ordinary) in [("effects", src, true), ("results", results, true), ("compact_effects", &(more.clone() + src), false), ("compact_results", &(more + results), false)] {
         let ibc = compile_js(src);
         let (exp, fuel) = run_interpreted(&ibc, false, false);
-        let c = ibex_aot::emit_c_module_with_options(&ibc, &EmitOptions::default()).unwrap();
+        let c = ibex_aot::emit_c_module_with_options(&ibc, &EmitOptions { ordinary, ..Default::default() }).unwrap();
         assert!(c.contains("1u, 1u, &_rx)") && c.contains("2u, 0u, &_rx)"), "no direct regexp call");
+        assert_eq!(c.contains("lq_unread(LQ_exec, "), !ordinary);
         let dir = TempDir::new("regexp");
-        let bin = compile_aot_ubsan(&ibc, dir.path(), name);
+        let bin = dir.path().join(name).with_extension(EXE_EXTENSION);
+        let opts = CompileAotOptions { ubsan: true, ..Default::default() };
+        ibex_aot::link_c_with_runtime(&c, ibex_aot::fnv1a64(&ibc), &bin, &ensure_aot_rt_lib(), &opts).unwrap();
         for stress in [false, true] {
             assert_eq!(run_aot_bin(&bin, stress, true), exp, "{name}");
         }

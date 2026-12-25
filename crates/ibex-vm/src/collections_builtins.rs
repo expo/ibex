@@ -149,11 +149,12 @@ pub fn collect_iterable_with_method(
                         return Err(e);
                     }
                 };
-                for i in 0..len {
-                    res.push(array_get(vm, ptr, i));
+                res.extend((0..len).map_while(|i| crate::array::array_get_dense(vm, ptr, i)));
+                // A hole reads through the prototype chain.
+                if res.len() == len {
+                    vm.pop_roots(saved);
+                    return Ok(res);
                 }
-                vm.pop_roots(saved);
-                return Ok(res);
             }
             Some(CellKind::TypedArray)
                 if is_intrinsic_native(vm, iter_fn, BuiltinId::ArrayValues) =>

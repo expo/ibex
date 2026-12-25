@@ -19,7 +19,7 @@
 #define DISPATCH_VERIFY_ERR 4
 
 /* AOT ABI constants (exact lockstep with crates/ibex-vm/src/abi.rs) */
-#define IBEX_AOT_ABI_VERSION 17u
+#define IBEX_AOT_ABI_VERSION 18u
 #define FUNC_FLAG_CLASS_CTOR 1u
 #define FUNC_FLAG_NEEDS_ARGC 2u
 #define FUNC_FLAG_DERIVED_CTOR (1u << 7)
@@ -55,7 +55,7 @@ typedef struct { uint32_t shape_id, aux_u32, slot, kind_epoch; } PicEntry;
 typedef struct __attribute__((aligned(64))) { PicEntry entries[4]; } Pic4;
 typedef struct { uint32_t shape_id, key_str, slot_kind, new_shape_id; } ByValEntry;
 typedef struct { uint32_t shape_id, mod_key, aux_u32, slot, kind_epoch, pad; } MegaGetEntry;
-typedef struct { uint64_t mask_lo, mask_hi; uint16_t kind, flat_replace; uint32_t aux; const uint8_t *lit_ptr; } RegExpFastEntry;
+typedef struct { uint64_t mask_lo, mask_hi; uint16_t kind, flat_replace; uint32_t aux; const uint16_t *const *automaton; } RegExpFastEntry;
 typedef struct { uint32_t pat_str, flags_str, src_str, compiled_id, flags, pad; } RegExpCtorEntry;
 
 typedef struct { uint32_t shape_id; uint32_t count; uint32_t keys[16]; } ForInCacheEntry;
@@ -463,7 +463,6 @@ extern uint64_t ibex_aot_call_native_or_hof(VmState *vm, uint64_t callee, uint64
 extern int32_t ibex_aot_call_fallback(VmState *vm, CallFrame *fp, uint64_t cv, uint64_t tv, const uint64_t *args, uint64_t site, uint64_t *out_ret) IBEX_COLD;
 extern int ibex_try_call_extra_fast(VmState *vm, uint8_t *cage, uint32_t bid, uint64_t slow_this, const uint64_t *slow_args, uint32_t slow_argc, uint64_t *out_res);
 extern int ibex_try_call_native_fast(VmState *vm, uint8_t *cage, uint32_t bid, uint64_t this_val, const uint64_t *args, uint32_t argc, uint64_t *out_res);
-extern int ibex_try_regexp_w22_fast(const VmState *vm, const RegExpFastEntry *fe, uint32_t bid, const uint8_t *sdata, uint32_t slen, uint64_t *out_res);
 extern int ibex_try_iter_rest_fast(VmState *vm, uint8_t *cage, uint64_t iter_v, uint64_t next_v, uint64_t *out_val);
 extern int ibex_try_array_unshift_fast(VmState *vm, uint8_t *cage, uint64_t slow_this, const uint64_t *slow_args, uint32_t slow_argc, uint64_t *out_res);
 extern int ibex_try_coll_clear_fast(const VmState *vm, uint8_t *cage, uint32_t bid, uint64_t slow_this, uint64_t *out_res);

@@ -608,7 +608,7 @@ console.log(acc + "," + getterCalls + "," + depthHit);
         .path()
         .join("rollback_depth_bin")
         .with_extension(EXE_EXTENSION);
-    ibex_aot::compile_aot_binary(
+    ibex_aot::compile_aot_binary_with_emit(
         &ibc,
         &bin,
         &CompileAotOptions {
@@ -616,6 +616,7 @@ console.log(acc + "," + getterCalls + "," + depthHit);
             ubsan: true,
             ..Default::default()
         },
+        &EmitOptions { ordinary: true, ..Default::default() },
     )
     .unwrap();
     let out = Command::new(&bin).output().unwrap();

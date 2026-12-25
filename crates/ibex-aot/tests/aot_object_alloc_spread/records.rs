@@ -249,6 +249,7 @@ fn traversal_profile(ibc: &[u8], caller: &str, callees: &[&str]) -> (ibex_aot::E
     }
     let emit = ibex_aot::EmitOptions {
         pgo_feedback: Some(Arc::new(fb)),
+        ordinary: true,
         ..Default::default()
     };
     (emit, root)
@@ -867,6 +868,7 @@ try{test(path)}catch(e){print(e,events)}
     }
     let emit = ibex_aot::EmitOptions {
         pgo_feedback: trained.then(|| Arc::new(profile)),
+        ordinary: true,
         ..Default::default()
     };
     let code = ibex_aot::emit_c_module_with_options(&ibc, &emit).unwrap();
@@ -1114,6 +1116,7 @@ demo();
     }
     let emit = ibex_aot::EmitOptions {
         pgo_feedback: trained.then(|| Arc::new(profile)),
+        ordinary: true,
         ..Default::default()
     };
     let code = ibex_aot::emit_c_module_with_options(&ibc, &emit).unwrap();

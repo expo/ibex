@@ -25,6 +25,7 @@ extern int ibex_try_str_starts_ends_with_fast(VmState *vm, uint8_t *cage, uint64
 extern int ibex_try_string_at_fast(VmState *vm, uint8_t *cage, uint64_t slow_this, const uint64_t *slow_args, uint32_t slow_argc, uint64_t *out_res);
 extern int ibex_try_object_assign_fast(VmState *vm, uint8_t *cage, const uint64_t *slow_args, uint32_t slow_argc, uint64_t *out_res);
 extern int ibex_try_array_push_fast(VmState *vm, uint8_t *cage, uint64_t slow_this, const uint64_t *slow_args, uint32_t slow_argc, uint64_t *out_res);
+extern int32_t ibex_try_bind(VmState *vm, uint64_t target, const uint64_t *args, uint32_t argc, uint64_t *out);
 
 /* @ref LLP 0007.009#2-register-abi-cap_fast_str_ret_1--hoisted-indexofincludes-cratesibex-vm — bounded byte scans. */
 typedef uint8_t IbexBytes16 __attribute__((vector_size(16)));
@@ -134,6 +135,7 @@ static inline void check_native_args(VmState *vm, uint8_t *cage, uint64_t *out_r
 
 /* @ref LLP 0003#2 — constant builtin and arity for direct dispatch,
  * same matcher and bailout rules for the general native router. */
+#include "dispatch_regexp_scan.h"
 #include "dispatch_native_regexp.h"
 
 #define IBEX_NATIVE_NAME ibex_try_call_native_fast
@@ -312,6 +314,7 @@ IBEX_NATIVE_BODY int ibex_try_call_native_body IBEX_NATIVE_PARAMETERS {
             }
         }
     } return 0;
+    case BID_FUNCTION_BIND: return ibex_try_bind(vm, slow_this, slow_args, slow_argc, out_res);
     case BID_RETURN_THIS: {
         *out_res = slow_this;
         return 1;
@@ -1131,7 +1134,7 @@ int ibex_aot_call_regexp(VmState *vm, uint8_t *cage, uint64_t cv, uint64_t tv, c
     memcpy(&bound, cage + (uint32_t)cv + OFF_NF_BOUND_CAP, 4);
     if (bound != 0u) return 0;
     if (argc != ((bid == BID_STRING_REPLACE) ? 2u : (bid == BID_REGEXP_EXEC || bid == BID_REGEXP_TEST) ? 1u : 0u)) return 0;
-    if (native_regexp(vm, cage, bid, tv, args, argc, out)) return 1;
+    if (bid == BID_REGEXP_TEST ? ibex_try_call_w16_fast(vm, cage, bid, tv, args, argc, out) : native_regexp(vm, cage, bid, tv, args, argc, out)) return 1;
     uint64_t two[2] = { args[0], argc == 2u ? args[1] : ETAG_UNDEFINED };
     return ibex_regexp_direct(vm, bid, tv, two, unused, out);
 }

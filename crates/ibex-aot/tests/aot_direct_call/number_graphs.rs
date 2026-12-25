@@ -12,7 +12,9 @@ fn check_number(name: &str, source: &str, hits: usize, exits: usize) -> usize {
     let dir = std::env::temp_dir().join(format!("ibex_number_{name}_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let bin = dir.join(name).with_extension(std::env::consts::EXE_EXTENSION);
-    ibex_aot::compile_aot_binary(&compile_script(source), &bin, &ibex_aot::CompileAotOptions { rt_lib_path: Some(super::ensure_aot_rt_lib()), ..Default::default() }).unwrap();
+    let opts = ibex_aot::CompileAotOptions { rt_lib_path: Some(super::ensure_aot_rt_lib()), ..Default::default() };
+    let ordinary = ibex_aot::EmitOptions { ordinary: true, ..Default::default() };
+    ibex_aot::compile_aot_binary_with_emit(&compile_script(source), &bin, &opts, &ordinary).unwrap();
     let run = std::process::Command::new(&bin).args(["--no-lockdown", "--print-fuel"]).output().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(String::from_utf8_lossy(&run.stdout).trim_end(), out.trim_end(), "{name} against the interpreter");

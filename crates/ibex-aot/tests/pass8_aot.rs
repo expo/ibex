@@ -5,7 +5,7 @@
 //! 4. Compiler observable getter (`Object.create(null, { x: { get() {...} } })`) & `valueOf` mutation.
 //! 5. Old-gen `Object.assign` & spread-push write barriers under GC in AOT mode.
 
-use ibex_aot::{CompileAotOptions, compile_aot_binary};
+use ibex_aot::{CompileAotOptions, EmitOptions, compile_aot_binary, compile_aot_binary_with_emit};
 use ibex_compile::{CompileOptions, compile_source};
 use ibex_vm::{Vm, VmConfig};
 use std::env::consts::EXE_EXTENSION;
@@ -170,7 +170,7 @@ console.log([
     assert_eq!(run_interpreted(&ibc), expected);
 
     let bin = dir.path().join("pass8_aot").with_extension(EXE_EXTENSION);
-    compile_aot_binary(
+    compile_aot_binary_with_emit(
         &ibc,
         &bin,
         &CompileAotOptions {
@@ -178,6 +178,7 @@ console.log([
             ubsan: true,
             ..Default::default()
         },
+        &EmitOptions { ordinary: true, ..Default::default() },
     )
     .expect("AOT UBSan build failed");
 
@@ -297,7 +298,7 @@ const genOk = git.next(1).value === true && setN === 0;
         .path()
         .join("issues20261206_aot")
         .with_extension(EXE_EXTENSION);
-    compile_aot_binary(
+    compile_aot_binary_with_emit(
         &ibc,
         &bin,
         &CompileAotOptions {
@@ -305,6 +306,7 @@ const genOk = git.next(1).value === true && setN === 0;
             ubsan: true,
             ..Default::default()
         },
+        &EmitOptions { ordinary: true, ..Default::default() },
     )
     .expect("AOT UBSan build failed");
 

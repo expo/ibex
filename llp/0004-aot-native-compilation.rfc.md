@@ -114,6 +114,7 @@ All three blind reviewers (Claude, Gemini, Codex `gpt-6.2-astra`) converged on t
    ABI 15 adds the root area of the compact calling convention to `VmState` ([LLP 0024 §24](0024-closing-the-bun-aot-gap.research.md#24-compact-calling-convention-2026-12-22)).
    ABI 16 pairs each compact position with its [live closure root](0024-closing-the-bun-aot-gap.research.md#245-stack-traces). Rebuild generated code and the runtime together.
    ABI 17 adds shared slot 62, the [method probe](0024-closing-the-bun-aot-gap.research.md#242-property-access) that SSA code uses for a named call.
+  ABI 18 replaces `RegExpFastEntry.lit_ptr` with the lazy `automaton` pointer and stores the compact flush callback at the start of the `lean_owner` record ([LLP 0024 §24](0024-closing-the-bun-aot-gap.research.md#24-compact-calling-convention-2026-12-22)). Rebuild generated code and the runtime together.
    A hinted four-argument call can also enter a read-only indexed leaf after checking the live closure, module, compiled entry, stack space and fuel. Inside the leaf, a two-argument method call must resolve to the unbound native Math.min or Math.max with Number operands. Any miss resumes the entire call through the regular frame path. Success charges one JS call entry. Up to eight indexed helpers per module use a separate signature from the three-argument dispatcher.
 
 2. **GC Rooting Invariant (Fork 2A — Complete Frame Materialization at Safepoints):** Before exposing a new frame, copy args and fill `fp->regs[argc..num_regs]` with `ETAG_UNDEFINED`. Inside safepoint-free regions/loops, keep live registers in C scalar locals (`uint64_t r*`, plus unboxed `double` when proven numeric). At **every** safepoint (any slow helper, `pack_sv`, JS call, throw, or `DISPATCH_BUDGET` exit), materialize ALL `r0..r{num_regs-1}` into `fp->regs` (re-boxing numerics via `f64_to_u64` canonical NaN), set `vm->fp = fp` and `vm->cur_ip = &fm->code[bc_pc]`, and reload `cage = vm->cage_base` + live registers + recompute derived pointers on return.
@@ -571,7 +572,8 @@ AOT can bypass the temporary key array for a filtered for-in loop that
 checks a captured hasOwnProperty with .call and copies the surviving values
 into a private empty literal. The destination must be fresh on every incoming
 path. The loop temporaries must be dead at the exit. The ordinary bytecode
-path remains available for resumption and every failed guard.
+path remains available for resumption and every failed guard. The method can
+also be an element of a captured array of variables, with the same checks.
 
 The VM caches up to four source slots in destination order and a final shape
 per module, site, source shape, prototype shape and epoch. Plans use existing

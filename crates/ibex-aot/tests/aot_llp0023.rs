@@ -223,7 +223,7 @@ console.log(out.join("|"));
             ubsan: true,
             ..Default::default()
         },
-        &EmitOptions::default(),
+        &EmitOptions { ordinary: true, ..Default::default() },
     )
     .expect("AOT UBSan compile failed");
     assert_eq!(run_aot_bin(&bin, false, false), interp_out);
@@ -507,6 +507,7 @@ console.log(r0 + "||" + r1);
         .with_extension(EXE_EXTENSION);
     let base_emit = EmitOptions {
         pgo_feedback: Some(fb),
+        ordinary: true,
         ..Default::default()
     };
     let report = compile_selective_aot_binary_with_emit(
@@ -852,7 +853,7 @@ console.log(out.join("|"));
             ubsan: true,
             ..Default::default()
         },
-        &EmitOptions::default(),
+        &EmitOptions { ordinary: true, ..Default::default() },
     )
     .expect("AOT UBSan compile failed");
     assert_eq!(run_aot_bin(&bin, false, false), interp_out);

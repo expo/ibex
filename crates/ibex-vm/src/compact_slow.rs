@@ -425,6 +425,28 @@ pub unsafe extern "C" fn ibex_slow_iter_next(
     done
 }
 
+/// `Vm::bind_plain` for a call of `Function.prototype.bind` without a frame. Returns 0 when the general path has to
+/// do it, or to report that there is no memory.
+#[unsafe(no_mangle)]
+#[allow(clippy::missing_safety_doc)]
+pub unsafe extern "C" fn ibex_try_bind(state: *mut VmState, target: u64, args_ptr: *const u64, argc: u32, out: *mut u64) -> i32 {
+    let mut vm = unsafe { vm_from_state(state) };
+    let args = if argc == 0 { &[][..] } else { unsafe { core::slice::from_raw_parts(args_ptr as *const Value, argc as usize) } };
+    let this_arg = args.first().copied().unwrap_or(Value::UNDEFINED);
+    let Some(bound) = vm.bind_plain(Value(target), this_arg, args.get(1..).unwrap_or_default()) else { return 0 };
+    unsafe { *out = bound.raw() };
+    i32::from(vm.state.status == DISPATCH_OK)
+}
+
+/// `SetGeneratorProto` for compact code, which has no frame that would tell the generator function.
+#[unsafe(no_mangle)]
+#[allow(clippy::missing_safety_doc)]
+pub unsafe extern "C" fn ibex_slow_generator_proto(state: *mut VmState, iter: u64, callee: u64) -> u64 {
+    let mut vm = unsafe { vm_from_state(state) };
+    let args = [Value(iter), Value(callee)];
+    crate::es2024_ops::dispatch_es2024(&mut vm, BuiltinId::SetGeneratorProto, Value::UNDEFINED, &args).map_or_else(|e| e.raw(), |v| v.raw())
+}
+
 /// Re-points a built-in Map/Set iterator at its collection's live entries cell. Never allocates.
 ///
 /// @ref LLP 0036#22-native-cursors — the pure-C forEach cursor is a rooted iterator object

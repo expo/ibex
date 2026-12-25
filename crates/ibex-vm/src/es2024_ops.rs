@@ -853,7 +853,8 @@ pub fn dispatch_es2024(
         }
         BuiltinId::SetGeneratorProto => {
             if arg0.is_object() {
-                let callee = unsafe { (*vm.state.fp).closure };
+                // Compact code has no frame of its own.
+                let callee = args.get(1).copied().unwrap_or_else(|| unsafe { (*vm.state.fp).closure });
                 let saved = vm.push_root(arg0);
                 let r_callee = vm.push_root(callee);
                 let proto_v = if callee.is_object() {

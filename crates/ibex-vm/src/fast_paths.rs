@@ -1112,7 +1112,7 @@ pub(crate) fn build_regexp_fast_entry_ext(
                 kind: 8,
                 flat_replace: 0,
                 aux: ((a as u32) << 16) | ((b as u32) << 8) | bail,
-                lit_ptr: core::ptr::null(),
+                automaton: core::ptr::null(),
             };
         }
     }
