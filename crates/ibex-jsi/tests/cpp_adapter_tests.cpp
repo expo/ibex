@@ -552,14 +552,21 @@ struct RecursiveHostObject final : public jsi::HostObject {
 
 struct StackTestArgs {
   jsi::Runtime* rt;
+  bool bindThread;
+  bool preRegistered;
   bool ok;
   std::string failure;
 };
 
-void* runStackOverflowChecks(void* arg) {
-  auto* ctx = static_cast<StackTestArgs*>(arg);
-  jsi::Runtime& rt = *ctx->rt;
-  ibex::bindIbexRuntimeToCurrentThread(rt);
+void installStackOverflowGlobals(jsi::Runtime& rt) {
+  auto hostOk = jsi::Function::createFromHostFunction(
+      rt,
+      jsi::PropNameID::forAscii(rt, "hostOk"),
+      0,
+      [](jsi::Runtime&, const jsi::Value&, const jsi::Value*, size_t) {
+        return jsi::Value(42.0);
+      });
+  rt.global().setProperty(rt, "__hostOk", std::move(hostOk));
 
   auto hostCall = jsi::Function::createFromHostFunction(
       rt,
@@ -582,6 +589,68 @@ void* runStackOverflowChecks(void* arg) {
 
   auto recHo = jsi::Object::createFromHostObject(rt, std::make_shared<RecursiveHostObject>());
   rt.global().setProperty(rt, "__recHo", std::move(recHo));
+}
+
+std::string expectRangeErrorFromDirectCpp(
+    jsi::Runtime& rt,
+    const char* label,
+    const std::function<void()>& fn) {
+  try {
+    fn();
+    return std::string(label) + ":no-throw";
+  } catch (const jsi::JSError& e) {
+    if (e.value().isObject()) {
+      auto nameVal = e.value().asObject(rt).getProperty(rt, "name");
+      if (nameVal.isString() && nameVal.asString(rt).utf8(rt) == "RangeError") {
+        return "";
+      }
+    }
+    return std::string(label) + ":" + e.getMessage();
+  }
+}
+
+void* runStackOverflowChecks(void* arg) {
+  auto* ctx = static_cast<StackTestArgs*>(arg);
+  jsi::Runtime& rt = *ctx->rt;
+  if (ctx->bindThread) {
+    ibex::bindIbexRuntimeToCurrentThread(rt);
+  }
+  if (!ctx->preRegistered) {
+    installStackOverflowGlobals(rt);
+  }
+
+  // Exercise direct C++ HostFunction and HostObject entry points BEFORE any JS closure
+  // runs on this thread (covers both fresh runtimes and serialized thread switches).
+  auto okBefore = rt.global().getPropertyAsFunction(rt, "__hostOk").call(rt);
+  if (!okBefore.isNumber() || okBefore.asNumber() != 42.0) {
+    ctx->ok = false;
+    ctx->failure = "directHostOkBefore";
+    return nullptr;
+  }
+  for (int i = 0; i < 2; ++i) {
+    std::string errFn = expectRangeErrorFromDirectCpp(rt, "directHostSelf", [&]() {
+      rt.global().getPropertyAsFunction(rt, "__hostSelf").call(rt);
+    });
+    if (!errFn.empty()) {
+      ctx->ok = false;
+      ctx->failure = errFn;
+      return nullptr;
+    }
+    std::string errHo = expectRangeErrorFromDirectCpp(rt, "directHostObj", [&]() {
+      rt.global().getPropertyAsObject(rt, "__recHo").getProperty(rt, "loop");
+    });
+    if (!errHo.empty()) {
+      ctx->ok = false;
+      ctx->failure = errHo;
+      return nullptr;
+    }
+  }
+  auto okAfterDirect = rt.global().getPropertyAsFunction(rt, "__hostOk").call(rt);
+  if (!okAfterDirect.isNumber() || okAfterDirect.asNumber() != 42.0) {
+    ctx->ok = false;
+    ctx->failure = "directHostOkAfter";
+    return nullptr;
+  }
 
   auto res = evalJs(rt, R"(
     const cases = {
@@ -611,6 +680,25 @@ void* runStackOverflowChecks(void* arg) {
   return nullptr;
 }
 
+void runStackThread(size_t stackBytes, StackTestArgs& args, const char* label) {
+  pthread_attr_t attr;
+  assert(pthread_attr_init(&attr) == 0);
+  assert(pthread_attr_setstacksize(&attr, stackBytes) == 0);
+  pthread_t tid;
+  assert(pthread_create(&tid, &attr, &runStackOverflowChecks, &args) == 0);
+  assert(pthread_attr_destroy(&attr) == 0);
+  assert(pthread_join(tid, nullptr) == 0);
+  if (!args.ok) {
+    std::fprintf(
+        stderr,
+        "stack overflow test (%s) failed (%zu B): %s\n",
+        label,
+        stackBytes,
+        args.failure.c_str());
+    assert(false);
+  }
+}
+
 void testNativeStackOverflowThrowsRangeError() {
   // React Native iOS JS threads use 1 MiB; debug/sanitized frames are several times larger.
   size_t stackBytes = 4u << 20;
@@ -620,19 +708,23 @@ void testNativeStackOverflowThrowsRangeError() {
       stackBytes = static_cast<size_t>(parsed);
     }
   }
-  // Create runtime on main thread and execute on a dedicated JS thread, matching React Native.
-  auto rt = ibex::makeIbexRuntime();
-  StackTestArgs args{rt.get(), false, ""};
-  pthread_attr_t attr;
-  assert(pthread_attr_init(&attr) == 0);
-  assert(pthread_attr_setstacksize(&attr, stackBytes) == 0);
-  pthread_t tid;
-  assert(pthread_create(&tid, &attr, &runStackOverflowChecks, &args) == 0);
-  assert(pthread_attr_destroy(&attr) == 0);
-  assert(pthread_join(tid, nullptr) == 0);
-  if (!args.ok) {
-    std::fprintf(stderr, "stack overflow test failed (%zu B): %s\n", stackBytes, args.failure.c_str());
-    assert(false);
+  // 1. Fresh runtime created on main thread and bound to a dedicated JS thread (direct C++
+  //    HostFunction/HostObject calls run before any JS closure primes stack bounds).
+  {
+    auto rt = ibex::makeIbexRuntime();
+    StackTestArgs args{rt.get(), true, false, false, ""};
+    runStackThread(stackBytes, args, "fresh-bound-thread");
+  }
+  // 2. Serialized thread switch on an unbound runtime: prime vm.state.native_low with
+  //    Thread A's stack via evalJs, then run direct C++ HostFunction/HostObject calls on
+  //    Thread B before any evalJs runs on Thread B.
+  {
+    auto rt = ibex::makeIbexRuntime();
+    installStackOverflowGlobals(*rt);
+    auto primed = evalJs(*rt, "1 + 1");
+    assert(primed.isNumber() && primed.asNumber() == 2.0);
+    StackTestArgs args{rt.get(), false, true, false, ""};
+    runStackThread(stackBytes, args, "serialized-thread-switch");
   }
   std::printf("[pass] testNativeStackOverflowThrowsRangeError (%zu KiB)\n", stackBytes / 1024u);
 }

@@ -284,7 +284,7 @@ fn dispatch_host_function_bucket(
     if vm.has_construct_targets() {
         let _ = vm.take_external_new_target();
     }
-    if IbexJsiRuntime::native_stack_low(vm) {
+    if rt.check_native_stack(vm) {
         return Err(vm.make_range_error("Maximum call stack size exceeded"));
     }
     let (call_fn, user_data) = {

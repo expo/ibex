@@ -275,6 +275,7 @@ pub struct IbexJsiRuntime {
     pub cb_slab_count: Cell<usize>,
     pub cb_slab_stride: Cell<usize>,
     pub cb_depth: Cell<usize>,
+    pub native_entry_depth: Cell<u32>,
     pub sink: Arc<IbexJsiHandleSink>,
     pub drain_buf: RefCell<Vec<IbexJsiHandle>>,
     pub host_fn_buckets: UnsafeCell<Vec<HostFnBucket>>,
@@ -327,10 +328,26 @@ impl IbexJsiRuntime {
 
     /// Re-entrantly enter a C++ callback from inside a VM callback without violating Rust aliasing.
     pub fn with_active_vm<R>(&self, vm: &mut Vm, f: impl FnOnce() -> R) -> R {
+        struct ActiveGuard<'a> {
+            rt: &'a IbexJsiRuntime,
+            prev: *mut Vm,
+            prev_depth: u32,
+        }
+        impl Drop for ActiveGuard<'_> {
+            fn drop(&mut self) {
+                self.rt.native_entry_depth.set(self.prev_depth);
+                self.rt.active_vm.set(self.prev);
+            }
+        }
         let prev = self.active_vm.replace(vm as *mut Vm);
-        let out = f();
-        self.active_vm.set(prev);
-        out
+        let prev_depth = self.native_entry_depth.get();
+        self.native_entry_depth.set(prev_depth.saturating_add(1));
+        let _guard = ActiveGuard {
+            rt: self,
+            prev,
+            prev_depth,
+        };
+        f()
     }
 
     #[inline(always)]
@@ -557,14 +574,34 @@ impl IbexJsiRuntime {
                 self.sweep_weak_resources_after_gc();
             }
         } else {
-            self.sweep_weak_resources_after_gc();
+            // Normal collect_major() traces WeakRef targets strongly (LLP 0005.005); do not
+            // recount un-cleared weak entries or ratchet weak_sweep_threshold upward here.
+            self.last_major_gc.set(major_count);
+            self.sweep_dead_native_buffers_if_gc();
         }
     }
 
-    /// True if the calling thread's stack pointer has entered the VM's native stack reserve
-    /// (`LLP 0019.003 §3.5`), catching pure-native re-entrancy cycles that bypass JS closure entry.
-    #[inline(always)]
-    pub(crate) fn native_stack_low(vm: &Vm) -> bool {
+    /// Check native stack headroom before entering a C++ `HostFunction` or `HostObject` hook.
+    ///
+    /// On outermost native entry (`active_frames == 0 && active_vm.is_null()`), refreshes
+    /// `(vm.state.native_low, vm.state.native_reserve)` for the calling thread so direct C++
+    /// host calls before any JS closure runs (or after serialized thread switches) compare
+    /// against the current thread's stack bounds. Falls back to a conservative depth limit when
+    /// platform stack bounds are unavailable (`native_reserve == 0`).
+    #[inline(never)]
+    pub(crate) fn check_native_stack(&self, vm: &mut Vm) -> bool {
+        const MAX_NATIVE_REENTRIES: u32 = 2_047;
+        const FALLBACK_NATIVE_REENTRIES: u32 = if cfg!(debug_assertions) { 32 } else { 64 };
+        if vm.roots.active_frames == 0 && self.active_vm.get().is_null() {
+            (vm.state.native_low, vm.state.native_reserve) = current_thread_stack_reserve();
+        }
+        let depth = self.native_entry_depth.get();
+        if vm.state.native_reserve == 0 {
+            return depth >= FALLBACK_NATIVE_REENTRIES;
+        }
+        if depth >= MAX_NATIVE_REENTRIES {
+            return true;
+        }
         let marker = 0u8;
         let here = (&raw const marker).addr();
         here.wrapping_sub(vm.state.native_low) < vm.state.native_reserve
@@ -950,4 +987,84 @@ pub fn destroy_runtime(mut boxed: Box<IbexJsiRuntime>) {
     // Detach host_native_state before dropping VM so no callbacks can touch backref.
     detach_runtime_backref(boxed.vm.get_mut());
     drop(boxed);
+}
+
+/// Free native stack headroom to keep for error construction and unwinding
+/// between checks: 2 MiB, or a quarter of a stack smaller than 8 MiB.
+const NATIVE_STACK_RESERVE: usize = 2 << 20;
+
+/// Low end of the calling thread's native stack and the reserve to keep free,
+/// matching `ibex_vm`'s native stack guard. Returns `(0, 0)` when stack bounds
+/// are unavailable or when running on an alternate stack.
+#[inline]
+fn current_thread_stack_reserve() -> (usize, usize) {
+    thread_local! {
+        static BOUNDS: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+    }
+    #[cold]
+    #[inline(never)]
+    fn read(cell: &Cell<(usize, usize)>) -> (usize, usize) {
+        cell.set(current_thread_stack_bounds().unwrap_or((1, 1)));
+        cell.get()
+    }
+    let marker = 0u8;
+    let here = (&raw const marker).addr();
+    let (low, high) = BOUNDS.with(|cell| if cell.get().1 == 0 { read(cell) } else { cell.get() });
+    if (low..high).contains(&here) {
+        (low, NATIVE_STACK_RESERVE.min((high - low) / 4))
+    } else {
+        (0, 0)
+    }
+}
+
+#[cfg(target_vendor = "apple")]
+fn current_thread_stack_bounds() -> Option<(usize, usize)> {
+    // SAFETY: both calls query the current, live pthread. The returned
+    // address is the upper end of its downward-growing stack.
+    unsafe {
+        let thread = libc::pthread_self();
+        let high = libc::pthread_get_stackaddr_np(thread).addr();
+        Some((high.checked_sub(libc::pthread_get_stacksize_np(thread))?, high))
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn current_thread_stack_bounds() -> Option<(usize, usize)> {
+    let mut attr = std::mem::MaybeUninit::uninit();
+    let mut base = ptr::null_mut();
+    let mut size = 0;
+    // SAFETY: initialize the attributes for this thread before querying
+    // their bounds, and destroy them on both success and failure.
+    unsafe {
+        if libc::pthread_getattr_np(libc::pthread_self(), attr.as_mut_ptr()) != 0 {
+            return None;
+        }
+        let status = libc::pthread_attr_getstack(attr.as_ptr(), &mut base, &mut size);
+        libc::pthread_attr_destroy(attr.as_mut_ptr());
+        if status != 0 || base.is_null() {
+            return None;
+        }
+    }
+    Some((base.addr(), base.addr().checked_add(size)?))
+}
+
+#[cfg(windows)]
+fn current_thread_stack_bounds() -> Option<(usize, usize)> {
+    unsafe extern "system" {
+        fn GetCurrentThreadStackLimits(low: *mut usize, high: *mut usize);
+    }
+    let (mut low, mut high) = (0, 0);
+    // SAFETY: the call only writes the two bounds of the calling thread's stack.
+    unsafe { GetCurrentThreadStackLimits(&mut low, &mut high) };
+    Some((low, high))
+}
+
+#[cfg(not(any(
+    target_vendor = "apple",
+    target_os = "linux",
+    target_os = "android",
+    windows
+)))]
+fn current_thread_stack_bounds() -> Option<(usize, usize)> {
+    None
 }

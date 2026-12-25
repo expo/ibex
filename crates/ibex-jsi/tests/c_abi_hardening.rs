@@ -1004,3 +1004,423 @@ fn endless_native_recursion_throws_range_error_on_small_and_large_stacks() {
         assert_eq!(result, "ok", "failed at stack size {stack}");
     }
 }
+
+#[test]
+fn normal_major_gc_below_threshold_does_not_ratchet_weak_sweep_threshold() {
+    let drops = AtomicUsize::new(0);
+    let counter_ptr = (&drops as *const AtomicUsize).cast_mut().cast::<c_void>();
+
+    unsafe {
+        let rt = ibex_jsi_runtime_create(0);
+        let sink = ibex_jsi_runtime_clone_sink(rt);
+        let mut err = IbexJsiError::EMPTY;
+
+        // Create 2,500 short-lived HostObjects (in [threshold/2, threshold) where threshold = 4,096).
+        for _ in 0..2_500 {
+            let mut h = 0u64;
+            assert_eq!(
+                ibex_jsi_host_object_create(
+                    rt,
+                    counter_ptr,
+                    Some(ho_get_42),
+                    Some(ho_set_noop),
+                    Some(ho_keys_noop),
+                    Some(count_destroy),
+                    &mut h,
+                    &mut err,
+                ),
+                IBEX_JSI_OK
+            );
+            ibex_jsi_sink_release_handle(sink, h);
+        }
+
+        // Trigger a normal major GC (which traces WeakRef targets strongly) followed by drain.
+        // weak_sweep_threshold must stay at 4,096 instead of ratcheting to 5,000.
+        (&*rt).vm_mut().collect_major().unwrap();
+        (&*rt).drain_released_handles();
+        assert_eq!((&*rt).weak_sweep_threshold.get(), 4_096);
+
+        // Create 1,700 more (total 4,200 >= 4,096): geometric sweep must fire and reclaim dead entries.
+        for _ in 0..1_700 {
+            let mut h = 0u64;
+            assert_eq!(
+                ibex_jsi_host_object_create(
+                    rt,
+                    counter_ptr,
+                    Some(ho_get_42),
+                    Some(ho_set_noop),
+                    Some(ho_keys_noop),
+                    Some(count_destroy),
+                    &mut h,
+                    &mut err,
+                ),
+                IBEX_JSI_OK
+            );
+            ibex_jsi_sink_release_handle(sink, h);
+        }
+        assert!(
+            drops.load(Ordering::SeqCst) >= 4_000,
+            "expected dead HostObjects to be swept at threshold 4,096, got {} drops",
+            drops.load(Ordering::SeqCst)
+        );
+        assert_eq!((&*rt).weak_sweep_threshold.get(), 4_096);
+
+        ibex_jsi_error_free(&mut err);
+        ibex_jsi_runtime_destroy(rt);
+        assert_eq!(drops.load(Ordering::SeqCst), 4_200);
+        ibex_jsi_sink_free(sink);
+    }
+}
+
+#[test]
+fn native_stack_fallback_depth_limit_when_reserve_zero() {
+    use ibex_jsi::error::{IBEX_JSI_OBJECT, IBEX_JSI_STRING, ibex_jsi_bytes_free};
+    use ibex_jsi::handles::IbexJsiRuntime;
+    use ibex_jsi::host_bridge::ibex_jsi_function_call;
+    use ibex_jsi::objects::ibex_jsi_object_get_prop;
+    use ibex_jsi::values::ibex_jsi_string_utf8;
+
+    struct FallbackCtx {
+        rt: *mut IbexJsiRuntime,
+        fn_h: IbexJsiHandle,
+        calls: AtomicUsize,
+    }
+
+    unsafe extern "C" fn recurse_without_reserve(
+        user_data: *mut c_void,
+        _this: IbexJsiValue,
+        _args: *const IbexJsiValue,
+        _argc: usize,
+        out_res: *mut IbexJsiValue,
+        out_err: *mut IbexJsiError,
+    ) {
+        let ctx = unsafe { &*user_data.cast::<FallbackCtx>() };
+        let n = ctx.calls.fetch_add(1, Ordering::SeqCst) + 1;
+        if n == 1 {
+            // Simulate an unknown/alternate stack while inside an active native frame so
+            // check_native_stack takes the native_reserve == 0 fallback ceiling.
+            unsafe { (*ctx.rt).vm_mut().state.native_reserve = 0 };
+        }
+        let mut ret = IbexJsiValue::UNDEFINED;
+        let mut call_err = IbexJsiError::EMPTY;
+        let st = unsafe {
+            ibex_jsi_function_call(
+                ctx.rt,
+                ctx.fn_h,
+                IbexJsiValue::UNDEFINED,
+                ptr::null(),
+                0,
+                &mut ret,
+                &mut call_err,
+            )
+        };
+        if st != IBEX_JSI_OK {
+            unsafe { *out_err = call_err };
+        } else {
+            unsafe { *out_res = ret };
+        }
+    }
+
+    let expected_limit = if cfg!(debug_assertions) { 32 } else { 64 };
+    unsafe {
+        let rt = ibex_jsi_runtime_create(0);
+        let sink = ibex_jsi_runtime_clone_sink(rt);
+        let mut err = IbexJsiError::EMPTY;
+
+        let mut ctx = Box::new(FallbackCtx {
+            rt,
+            fn_h: 0,
+            calls: AtomicUsize::new(0),
+        });
+        let name = b"fallbackRec";
+        let mut name_h = 0u64;
+        assert_eq!(
+            ibex_jsi_propname_from_ascii(rt, name.as_ptr().cast(), name.len(), &mut name_h, &mut err),
+            IBEX_JSI_OK
+        );
+        let mut fn_h = 0u64;
+        assert_eq!(
+            ibex_jsi_host_function_create(
+                rt,
+                name_h,
+                0,
+                (&mut *ctx as *mut FallbackCtx).cast(),
+                Some(recurse_without_reserve),
+                None,
+                &mut fn_h,
+                &mut err,
+            ),
+            IBEX_JSI_OK
+        );
+        ctx.fn_h = fn_h;
+
+        let mut ret = IbexJsiValue::UNDEFINED;
+        let st = ibex_jsi_function_call(
+            rt,
+            fn_h,
+            IbexJsiValue::UNDEFINED,
+            ptr::null(),
+            0,
+            &mut ret,
+            &mut err,
+        );
+        assert_eq!(st, IBEX_JSI_ERR_JS);
+        assert_eq!(ctx.calls.load(Ordering::SeqCst), expected_limit);
+        assert_eq!(err.js_error.kind, IBEX_JSI_OBJECT);
+
+        let err_prop = b"name";
+        let mut err_prop_h = 0u64;
+        assert_eq!(
+            ibex_jsi_propname_from_ascii(
+                rt,
+                err_prop.as_ptr().cast(),
+                err_prop.len(),
+                &mut err_prop_h,
+                &mut err,
+            ),
+            IBEX_JSI_OK
+        );
+        let mut err_name_val = IbexJsiValue::UNDEFINED;
+        let mut prop_err = IbexJsiError::EMPTY;
+        assert_eq!(
+            ibex_jsi_object_get_prop(
+                rt,
+                err.js_error.data.handle,
+                err_prop_h,
+                &mut err_name_val,
+                &mut prop_err,
+            ),
+            IBEX_JSI_OK
+        );
+        assert_eq!(err_name_val.kind, IBEX_JSI_STRING);
+        let got = ibex_jsi_string_utf8(rt, err_name_val.data.handle);
+        assert_eq!(std::slice::from_raw_parts(got.data, got.len), b"RangeError");
+        ibex_jsi_bytes_free(got);
+
+        ibex_jsi_sink_release_handle(sink, err_name_val.data.handle);
+        ibex_jsi_sink_release_handle(sink, err_prop_h);
+        ibex_jsi_sink_release_handle(sink, name_h);
+        ibex_jsi_sink_release_handle(sink, fn_h);
+        ibex_jsi_error_free(&mut prop_err);
+        ibex_jsi_error_free(&mut err);
+        ibex_jsi_runtime_destroy(rt);
+        ibex_jsi_sink_free(sink);
+    }
+}
+
+#[cfg(feature = "compiler")]
+#[test]
+fn zero_copy_eval_buffer_partial_chunk_throw_and_invalid_args() {
+    use ibex_jsi::{ibex_jsi_eval_buffer, ibex_jsi_prepare_buffer};
+
+    struct BufCtx {
+        data: Box<[u8]>,
+        drops: *const AtomicUsize,
+    }
+    unsafe extern "C" fn drop_buf(ctx: *mut c_void) {
+        let b = unsafe { Box::from_raw(ctx.cast::<BufCtx>()) };
+        unsafe { (*b.drops).fetch_add(1, Ordering::SeqCst) };
+    }
+
+    let opts = ibex_compile::CompileOptions::classic_script();
+    let chunk0 = ibex_compile::compile_source("globalThis.__partialChunk0 = 123;", &opts).unwrap();
+    let chunk1 = ibex_compile::compile_source("throw new Error('chunk1-boom');", &opts).unwrap();
+    let ibxb_throw = ibex_bc::bundle::encode_ibxb(&[chunk0.clone(), chunk1]).unwrap();
+    let chunk_ok = ibex_compile::compile_source("globalThis.__partialChunk0 + 7", &opts).unwrap();
+    let ibxb_ok = ibex_bc::bundle::encode_ibxb(&[chunk0, chunk_ok]).unwrap();
+
+    let drops_partial = AtomicUsize::new(0);
+    let drops_null_data_eval = AtomicUsize::new(0);
+    let drops_huge_len_eval = AtomicUsize::new(0);
+    let drops_null_data_prep = AtomicUsize::new(0);
+    let drops_huge_len_prep = AtomicUsize::new(0);
+
+    unsafe {
+        let rt = ibex_jsi_runtime_create(0);
+        let mut err = IbexJsiError::EMPTY;
+        let mut out = IbexJsiValue::UNDEFINED;
+
+        // 1. Direct eval_buffer where chunk 0 succeeds and chunk 1 throws: chunk 0's loaded
+        //    module retains the external buffer until runtime teardown.
+        let c_partial = Box::new(BufCtx {
+            data: ibxb_throw.into_boxed_slice(),
+            drops: &drops_partial as *const AtomicUsize,
+        });
+        let (p_partial, l_partial) = (c_partial.data.as_ptr(), c_partial.data.len());
+        let st = ibex_jsi_eval_buffer(
+            rt,
+            p_partial,
+            l_partial,
+            Some(drop_buf),
+            Box::into_raw(c_partial).cast(),
+            ptr::null(),
+            0,
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(st, IBEX_JSI_ERR_JS);
+        ibex_jsi_error_free(&mut err);
+        assert_eq!(drops_partial.load(Ordering::SeqCst), 0);
+
+        // Verify chunk 0 ran before chunk 1 threw.
+        let check = b"globalThis.__partialChunk0";
+        assert_eq!(
+            ibex_jsi_eval(rt, check.as_ptr(), check.len(), ptr::null(), 0, &mut out, &mut err),
+            IBEX_JSI_OK
+        );
+        assert_eq!(out.kind, IBEX_JSI_NUMBER);
+        assert_eq!(out.data.number, 123.0);
+
+        // 2. Invalid arguments (null data + non-zero len, len > isize::MAX) drop immediately.
+        let c_nd_eval = Box::new(BufCtx {
+            data: Box::new([]),
+            drops: &drops_null_data_eval as *const AtomicUsize,
+        });
+        assert_eq!(
+            ibex_jsi_eval_buffer(
+                rt,
+                ptr::null(),
+                16,
+                Some(drop_buf),
+                Box::into_raw(c_nd_eval).cast(),
+                ptr::null(),
+                0,
+                &mut out,
+                &mut err,
+            ),
+            IBEX_JSI_ERR_NATIVE
+        );
+        assert_eq!(drops_null_data_eval.load(Ordering::SeqCst), 1);
+        ibex_jsi_error_free(&mut err);
+
+        let dummy = [0u8; 4];
+        let c_hl_eval = Box::new(BufCtx {
+            data: Box::new([]),
+            drops: &drops_huge_len_eval as *const AtomicUsize,
+        });
+        assert_eq!(
+            ibex_jsi_eval_buffer(
+                rt,
+                dummy.as_ptr(),
+                (isize::MAX as usize) + 1,
+                Some(drop_buf),
+                Box::into_raw(c_hl_eval).cast(),
+                ptr::null(),
+                0,
+                &mut out,
+                &mut err,
+            ),
+            IBEX_JSI_ERR_NATIVE
+        );
+        assert_eq!(drops_huge_len_eval.load(Ordering::SeqCst), 1);
+        ibex_jsi_error_free(&mut err);
+
+        let c_nd_prep = Box::new(BufCtx {
+            data: Box::new([]),
+            drops: &drops_null_data_prep as *const AtomicUsize,
+        });
+        assert!(
+            ibex_jsi_prepare_buffer(
+                rt,
+                ptr::null(),
+                16,
+                Some(drop_buf),
+                Box::into_raw(c_nd_prep).cast(),
+                ptr::null(),
+                0,
+                &mut err,
+            )
+            .is_null()
+        );
+        assert_eq!(drops_null_data_prep.load(Ordering::SeqCst), 1);
+        ibex_jsi_error_free(&mut err);
+
+        let c_hl_prep = Box::new(BufCtx {
+            data: Box::new([]),
+            drops: &drops_huge_len_prep as *const AtomicUsize,
+        });
+        assert!(
+            ibex_jsi_prepare_buffer(
+                rt,
+                dummy.as_ptr(),
+                (isize::MAX as usize) + 1,
+                Some(drop_buf),
+                Box::into_raw(c_hl_prep).cast(),
+                ptr::null(),
+                0,
+                &mut err,
+            )
+            .is_null()
+        );
+        assert_eq!(drops_huge_len_prep.load(Ordering::SeqCst), 1);
+        ibex_jsi_error_free(&mut err);
+
+        // 3. drop_fn == None copies safely on valid IBXB and rejects null/oversized args cleanly.
+        assert_eq!(
+            ibex_jsi_eval_buffer(
+                rt,
+                ibxb_ok.as_ptr(),
+                ibxb_ok.len(),
+                None,
+                ptr::null_mut(),
+                ptr::null(),
+                0,
+                &mut out,
+                &mut err,
+            ),
+            IBEX_JSI_OK
+        );
+        assert_eq!(out.kind, IBEX_JSI_NUMBER);
+        assert_eq!(out.data.number, 130.0);
+
+        let prep_none = ibex_jsi_prepare_buffer(
+            rt,
+            ibxb_ok.as_ptr(),
+            ibxb_ok.len(),
+            None,
+            ptr::null_mut(),
+            ptr::null(),
+            0,
+            &mut err,
+        );
+        assert!(!prep_none.is_null());
+        assert_eq!(ibex_jsi_eval_prepared(rt, prep_none, &mut out, &mut err), IBEX_JSI_OK);
+        assert_eq!(out.kind, IBEX_JSI_NUMBER);
+        assert_eq!(out.data.number, 130.0);
+        ibex_jsi_prepared_free(prep_none);
+
+        assert_eq!(
+            ibex_jsi_eval_buffer(
+                rt,
+                ptr::null(),
+                16,
+                None,
+                ptr::null_mut(),
+                ptr::null(),
+                0,
+                &mut out,
+                &mut err,
+            ),
+            IBEX_JSI_ERR_NATIVE
+        );
+        ibex_jsi_error_free(&mut err);
+        assert!(
+            ibex_jsi_prepare_buffer(
+                rt,
+                ptr::null(),
+                16,
+                None,
+                ptr::null_mut(),
+                ptr::null(),
+                0,
+                &mut err,
+            )
+            .is_null()
+        );
+        ibex_jsi_error_free(&mut err);
+
+        ibex_jsi_runtime_destroy(rt);
+    }
+
+    assert_eq!(drops_partial.load(Ordering::SeqCst), 1);
+}

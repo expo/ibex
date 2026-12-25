@@ -56,12 +56,12 @@ pub fn fast_host_object_get(
     atom: u32,
     _receiver: Value,
 ) -> Result<Value, Value> {
-    if IbexJsiRuntime::native_stack_low(vm) {
-        return Err(vm.make_range_error("Maximum call stack size exceeded"));
-    }
     let Some(rt) = IbexJsiRuntime::from_vm_fast(vm) else {
         return Err(vm.make_type_error("IbexJsiRuntime is no longer active"));
     };
+    if rt.check_native_stack(vm) {
+        return Err(vm.make_range_error("Maximum call stack size exceeded"));
+    }
     let Some(slot_id) = read_host_obj_slot_id(vm, proxy_ptr) else {
         return Err(vm.make_type_error("Invalid HostObject proxy"));
     };
@@ -107,7 +107,9 @@ pub fn fast_host_object_set(
     val: Value,
     receiver: Value,
 ) -> Result<bool, Value> {
-    if IbexJsiRuntime::native_stack_low(vm) {
+    if let Some(rt) = IbexJsiRuntime::from_vm_fast(vm)
+        && rt.check_native_stack(vm)
+    {
         return Err(vm.make_range_error("Maximum call stack size exceeded"));
     }
     // If this HostObject sits on `receiver`'s prototype chain (as React Native's
@@ -212,12 +214,12 @@ fn host_object_trap_dispatch(
     args: &[Value],
     op_id: u16,
 ) -> Result<Value, Value> {
-    if IbexJsiRuntime::native_stack_low(vm) {
-        return Err(vm.make_range_error("Maximum call stack size exceeded"));
-    }
     let Some(rt) = IbexJsiRuntime::from_vm_fast(vm) else {
         return Err(vm.make_type_error("IbexJsiRuntime is no longer active"));
     };
+    if rt.check_native_stack(vm) {
+        return Err(vm.make_range_error("Maximum call stack size exceeded"));
+    }
     let target = args.first().copied().unwrap_or(Value::UNDEFINED);
     let (get_fn, set_fn, keys_fn, user_data) = {
         let Some(target_ptr) = target.as_ptr().filter(|_| target.is_object()) else {

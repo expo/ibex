@@ -363,6 +363,7 @@ pub unsafe extern "C" fn ibex_jsi_runtime_create(max_heap_bytes: usize) -> *mut 
         cb_slab_count: Cell::new(0),
         cb_slab_stride: Cell::new(0),
         cb_depth: Cell::new(0),
+        native_entry_depth: Cell::new(0),
         sink: IbexJsiHandleSink::new(),
         drain_buf: RefCell::new(Vec::with_capacity(64)),
         host_fn_buckets: UnsafeCell::new(Vec::new()),

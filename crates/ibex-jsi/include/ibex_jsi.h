@@ -192,7 +192,8 @@ uint32_t ibex_jsi_eval(
 /* Zero-copy evaluation for immutable external `.ibc` / `IBXB` buffers.
  * When `drop_fn` is non-null, Rust unconditionally takes ownership of `(drop_fn, drop_ctx)`
  * on entry and invokes `drop_fn(drop_ctx)` once no loaded module references the buffer
- * (or immediately before returning on any error, including invalid arguments). */
+ * (or immediately before returning on any error, including invalid arguments).
+ * `drop_fn(drop_ctx)` must be thread-safe and must not unwind (`ModuleBytes::from_external`). */
 uint32_t ibex_jsi_eval_buffer(
     IbexJsiRuntime* rt,
     const uint8_t* data,
@@ -211,7 +212,8 @@ IbexJsiPreparedScript* ibex_jsi_prepare(
     size_t source_url_len,
     IbexJsiError* err);
 /* Zero-copy preparation for immutable external `.ibc` / `IBXB` buffers.
- * Same unconditional `(drop_fn, drop_ctx)` ownership rule as `ibex_jsi_eval_buffer`. */
+ * Same unconditional, thread-safe, non-unwinding `(drop_fn, drop_ctx)` contract as
+ * `ibex_jsi_eval_buffer` (a prepared script may be shared and freed across threads). */
 IbexJsiPreparedScript* ibex_jsi_prepare_buffer(
     IbexJsiRuntime* rt,
     const uint8_t* data,
