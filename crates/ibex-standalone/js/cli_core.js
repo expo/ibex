@@ -307,7 +307,7 @@ export function init(host, standalone, buffers, createEvents, createEnvNames) {
       if (chunk === null || this._destroyed || this.errored || this._eof) return this._pushLast(chunk);
       const objects = this._readObjectMode;
       // @ref LLP 0019.003#47-node-and-web-streams — queued objects wake nobody.
-      if (objects && this._readingMore && this.readableLength && !this._needReadable && !this._decoder) {
+      if (this.readableLength && objects && this._readingMore && !this._needReadable && !this._decoder) {
         this[readBuffer].push(chunk);
         return ++this.readableLength < this.readableHighWaterMark;
       }
