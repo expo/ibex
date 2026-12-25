@@ -983,48 +983,44 @@ pub unsafe extern "C" fn ibex_jsi_fast_promise_then_slot(
 }
 
 #[inline]
-fn record_miss_object_ic(
-    vm: &Vm,
-    obj_val: Value,
-    out_miss_shape: *mut u32,
-    out_miss_epoch: *mut u32,
-) {
-    if out_miss_shape.is_null() || out_miss_epoch.is_null() || !obj_val.is_object() {
-        return;
-    }
-    let Some(ptr) = obj_val.as_ptr() else {
-        return;
-    };
+fn eligible_miss_object_ic(vm: &Vm, obj_val: Value) -> Option<(u32, u32)> {
+    let ptr = obj_val.as_ptr().filter(|_| obj_val.is_object())?;
     let raw = vm.heap.ptr_to_raw(ptr);
     let hdr = unsafe { *(raw as *const CellHeader) };
-    if hdr.kind() != Some(CellKind::Object) {
-        return;
-    }
     let shape_id = hdr.extra;
     let ep = vm.shapes.proto_epoch;
-    if shape_id == 0 || ep == 0 || vm.shapes.is_dict(shape_id) {
-        return;
+    let prim_atom = vm.roots.atoms.lookup_internal(ibex_vm::es2024_ops::PRIM_VALUE_KEY);
+    let is_special = |sh: u32| {
+        vm.shapes.is_iterator(sh)
+            || prim_atom.is_some_and(|pa| vm.shapes.lookup(sh, pa).is_some())
+    };
+    if hdr.kind() != Some(CellKind::Object)
+        || shape_id == 0
+        || ep == 0
+        || vm.shapes.is_dict(shape_id)
+        || is_special(shape_id)
+    {
+        return None;
     }
     // Only cache negative misses when every prototype along the chain is a plain `ObjectCell`
-    // marked `is_proto`, guaranteeing that any future prototype mutation bumps `proto_epoch`.
+    // marked `is_proto` (neither shared iterator nor boxed primitive), guaranteeing no guest trap
+    // runs during lookup and any future prototype mutation bumps `proto_epoch`.
     let mut proto = unsafe { (*(raw as *const ObjectCell)).proto };
-    let mut depth = 0u32;
-    while !proto.is_null() {
-        depth += 1;
-        if depth > 32 {
-            return;
+    for _ in 0..32 {
+        if proto.is_null() {
+            return Some((shape_id, ep));
         }
         let praw = vm.heap.ptr_to_raw(proto);
         let phdr = unsafe { *(praw as *const CellHeader) };
-        if phdr.kind() != Some(CellKind::Object) || !vm.shapes.is_proto(phdr.extra) {
-            return;
+        if phdr.kind() != Some(CellKind::Object)
+            || !vm.shapes.is_proto(phdr.extra)
+            || is_special(phdr.extra)
+        {
+            return None;
         }
         proto = unsafe { (*(praw as *const ObjectCell)).proto };
     }
-    unsafe {
-        *out_miss_shape = shape_id;
-        *out_miss_epoch = ep;
-    }
+    None
 }
 
 #[unsafe(no_mangle)]
@@ -1044,6 +1040,9 @@ pub unsafe extern "C" fn ibex_jsi_fast_has_prop_atom_raw(
     let obj_val = Value(obj_raw);
     let vm = rt.vm_mut();
     let gc_before = vm.heap.minor_gcs.wrapping_add(vm.heap.major_gcs);
+    let pre_miss = (!out_miss_shape.is_null() && !out_miss_epoch.is_null())
+        .then(|| eligible_miss_object_ic(vm, obj_val))
+        .flatten();
     match has_prop_result(vm, obj_val, atom) {
         Ok(has) => {
             unsafe { *out = has };
@@ -1051,8 +1050,20 @@ pub unsafe extern "C" fn ibex_jsi_fast_has_prop_atom_raw(
             if vm_after.heap.minor_gcs.wrapping_add(vm_after.heap.major_gcs) == gc_before {
                 if has {
                     record_own_object_ic(vm_after, obj_val, atom, out_ic_shape, out_ic_slot);
-                } else {
-                    record_miss_object_ic(vm_after, obj_val, out_miss_shape, out_miss_epoch);
+                } else if let Some((shape_before, epoch_before)) = pre_miss
+                    && vm_after.shapes.proto_epoch == epoch_before
+                    && let Some(ptr) = obj_val.as_ptr()
+                {
+                    let hdr = unsafe { *(vm_after.heap.ptr_to_raw(ptr) as *const CellHeader) };
+                    if hdr.kind() == Some(CellKind::Object)
+                        && hdr.extra == shape_before
+                        && vm_after.shapes.lookup(shape_before, atom).is_none()
+                    {
+                        unsafe {
+                            *out_miss_shape = shape_before;
+                            *out_miss_epoch = epoch_before;
+                        }
+                    }
                 }
             }
             IBEX_JSI_OK

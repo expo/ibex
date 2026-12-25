@@ -671,7 +671,6 @@ impl IbexJsiRuntime {
             vm.unpin_host_root(r);
         }
         drop(dead_guards);
-        self.fallback_native_state_count.set(surviving);
         surviving
     }
 
@@ -707,7 +706,6 @@ impl IbexJsiRuntime {
             vm.unpin_host_root(r);
         }
         drop(dead_guards);
-        self.fallback_native_state_count.set(surviving);
         surviving
     }
 
@@ -733,6 +731,7 @@ impl IbexJsiRuntime {
             }
             list.len()
         };
+        self.fallback_native_state_count.set(surviving);
         if !dead_roots.is_empty() {
             self.fallback_native_index_gc.set(u64::MAX);
             self.fallback_native_index.borrow_mut().clear();
@@ -742,8 +741,7 @@ impl IbexJsiRuntime {
             vm.unpin_host_root(r);
         }
         drop(dead_guards);
-        self.fallback_native_state_count.set(surviving);
-        surviving
+        self.fallback_native_state_count.get()
     }
 
     fn sweep_dead_native_buffers(&self) -> usize {

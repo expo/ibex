@@ -894,6 +894,71 @@ void testInlineFastPaths() {
     assert(gObj.hasProperty(*rt, kAcc));
     assert(gObj.getProperty(*rt, kAcc).asNumber() == 777.0);
     assert(evalJs(*rt, "globalThis.__getterHits").asNumber() == 1.0);
+
+    // Same own properties with different prototypes: miss on o1 must not mask hit on o2.
+    evalJs(*rt, R"(
+      const p1 = {};
+      const p2 = { protoOnly: 42 };
+      globalThis.__diffProto1 = Object.create(p1);
+      globalThis.__diffProto1.sharedOwn = 1;
+      globalThis.__diffProto2 = Object.create(p2);
+      globalThis.__diffProto2.sharedOwn = 2;
+    )");
+    auto dp1 = rt->global().getPropertyAsObject(*rt, "__diffProto1");
+    auto dp2 = rt->global().getPropertyAsObject(*rt, "__diffProto2");
+    auto kProtoOnly = jsi::PropNameID::forAscii(*rt, "protoOnly");
+    auto sProtoOnly = jsi::String::createFromAscii(*rt, "protoOnly");
+    assert(!dp1.hasProperty(*rt, kProtoOnly));
+    assert(!dp1.hasProperty(*rt, sProtoOnly));
+    assert(dp2.hasProperty(*rt, kProtoOnly));
+    assert(dp2.hasProperty(*rt, sProtoOnly));
+    assert(!dp1.hasProperty(*rt, kProtoOnly));
+
+    // Shared iterator shapes must never share negative miss ICs across iterator kinds.
+    evalJs(*rt, R"(
+      globalThis.__arrIter = [1].values();
+      globalThis.__mapIter = new Map().values();
+      Object.getPrototypeOf(globalThis.__mapIter).mapOnlyProp = 99;
+    )");
+    auto arrIter = rt->global().getPropertyAsObject(*rt, "__arrIter");
+    auto mapIter = rt->global().getPropertyAsObject(*rt, "__mapIter");
+    auto kMapOnly = jsi::PropNameID::forAscii(*rt, "mapOnlyProp");
+    auto sMapOnly = jsi::String::createFromAscii(*rt, "mapOnlyProp");
+    assert(!arrIter.hasProperty(*rt, kMapOnly));
+    assert(!arrIter.hasProperty(*rt, sMapOnly));
+    assert(mapIter.hasProperty(*rt, kMapOnly));
+    assert(mapIter.hasProperty(*rt, sMapOnly));
+    evalJs(*rt, "delete Object.getPrototypeOf(globalThis.__mapIter).mapOnlyProp;");
+
+    // Boxed String objects share a shape; missing index on short string must not mask longer string.
+    auto bShort = evalJs(*rt, "new String('a')").asObject(*rt);
+    auto bLong = evalJs(*rt, "new String('abc')").asObject(*rt);
+    auto kIdx1 = jsi::PropNameID::forAscii(*rt, "1");
+    auto sIdx1 = jsi::String::createFromAscii(*rt, "1");
+    assert(!bShort.hasProperty(*rt, kIdx1));
+    assert(!bShort.hasProperty(*rt, sIdx1));
+    assert(bLong.hasProperty(*rt, kIdx1));
+    assert(bLong.hasProperty(*rt, sIdx1));
+
+    // Re-entrant Proxy `has` trap mutating receiver & prototype must not poison plain `{ secret: 1 }`.
+    auto trapObj = evalJs(*rt, R"(
+      (() => {
+        const o = Object.create(new Proxy({}, {
+          has() {
+            Object.setPrototypeOf(o, Object.prototype);
+            o.secret = 1;
+            return false;
+          }
+        }));
+        return o;
+      })()
+    )").asObject(*rt);
+    auto plainSecret = evalJs(*rt, "({ secret: 1 })").asObject(*rt);
+    auto kSecret = jsi::PropNameID::forAscii(*rt, "secret");
+    auto sSecret = jsi::String::createFromAscii(*rt, "secret");
+    assert(!trapObj.hasProperty(*rt, kSecret));
+    assert(plainSecret.hasProperty(*rt, kSecret));
+    assert(plainSecret.hasProperty(*rt, sSecret));
   }
 
   // 3. Inline isHostObject / getHostObject and isHostFunction / getHostFunction.
@@ -953,48 +1018,84 @@ void testInlineFastPaths() {
 
   // 4 & 5. Inline createStringFromUtf16, utf16(String), and StringSliceCell/External utf8/length.
   {
+    auto* rtImpl = static_cast<ibex::detail::IbexRuntime*>(rt.get());
+
     auto sEmpty = jsi::String::createFromUtf16(*rt, u"", 0);
     assert(sEmpty.utf16(*rt).empty());
     assert(sEmpty.utf8(*rt).empty());
+    assert(rtImpl->length(sEmpty) == 0);
 
     const std::u16string uAscii = u"hello_utf16_ascii_1234567890";
     auto sAscii = jsi::String::createFromUtf16(*rt, uAscii);
     assert(sAscii.utf16(*rt) == uAscii);
     assert(sAscii.utf8(*rt) == "hello_utf16_ascii_1234567890");
+    assert(rtImpl->length(sAscii) == uAscii.size());
 
     const std::u16string uLatin1 = {u'c', u'a', u'f', static_cast<char16_t>(0x00e9), static_cast<char16_t>(0x00ff)};
     auto sLatin1 = jsi::String::createFromUtf16(*rt, uLatin1);
     assert(sLatin1.utf16(*rt) == uLatin1);
     assert(sLatin1.utf8(*rt) == std::string("caf\xc3\xa9\xc3\xbf"));
+    assert(rtImpl->length(sLatin1) == uLatin1.size());
 
     const std::u16string uWide = {u'A', static_cast<char16_t>(0x2603), static_cast<char16_t>(0xd83d), static_cast<char16_t>(0xde80), static_cast<char16_t>(0xd800)};
     auto sWide = jsi::String::createFromUtf16(*rt, uWide);
     assert(sWide.utf16(*rt) == uWide);
+    assert(rtImpl->length(sWide) == uWide.size());
 
-    // Long (>4096 code units) external UTF-16 string.
-    std::u16string uLong(5000, static_cast<char16_t>(0x2603));
+    // Long (>16 KiB byte length) 2-byte StringExternalCell UTF-16 string.
+    std::u16string uLong(10000, static_cast<char16_t>(0x2603));
     uLong[0] = u'S';
-    uLong[4999] = u'E';
+    uLong[9999] = u'E';
     auto sLong = jsi::String::createFromUtf16(*rt, uLong);
     assert(sLong.utf16(*rt) == uLong);
+    assert(rtImpl->length(sLong) == 10000);
 
-    // StringSliceCell for ASCII, Latin-1 (non-ASCII), and 2-byte UTF-16.
-    auto asciiSlice = evalJs(*rt, "('a'.repeat(200) + 'slice_target' + 'b'.repeat(200)).slice(200, 212)")
+    // StringSliceCell (>= 64 bytes) for ASCII, Latin-1 (non-ASCII), 2-byte UTF-16, and external parent.
+    auto asciiSlice = evalJs(
+                          *rt,
+                          "('a'.repeat(200) + 'slice_target_0123456789_'.repeat(4) + 'b'.repeat(200)).slice(200, 280)")
                           .asString(*rt);
-    assert(asciiSlice.utf8(*rt) == "slice_target");
-    assert(asciiSlice.utf16(*rt) == u"slice_target");
+    const std::string expectedAsciiSlice =
+        std::string("slice_target_0123456789_slice_target_0123456789_slice_target_0123456789_slice_ta");
+    assert(expectedAsciiSlice.size() == 80);
+    assert(asciiSlice.utf8(*rt) == expectedAsciiSlice);
+    assert(asciiSlice.utf16(*rt) == std::u16string(expectedAsciiSlice.begin(), expectedAsciiSlice.end()));
+    assert(rtImpl->length(asciiSlice) == 80);
 
-    auto latin1Slice = evalJs(*rt, "('\\u00e9'.repeat(200)).slice(10, 14)").asString(*rt);
-    assert(latin1Slice.utf8(*rt) == std::string("\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9"));
-    assert(latin1Slice.utf16(*rt) == std::u16string(4, static_cast<char16_t>(0x00e9)));
+    auto latin1Slice = evalJs(*rt, "('\\u00e9'.repeat(200)).slice(10, 90)").asString(*rt);
+    std::string expectedLatin1Utf8;
+    expectedLatin1Utf8.reserve(160);
+    for (int i = 0; i < 80; ++i) {
+      expectedLatin1Utf8.append("\xc3\xa9");
+    }
+    assert(latin1Slice.utf8(*rt) == expectedLatin1Utf8);
+    assert(latin1Slice.utf16(*rt) == std::u16string(80, static_cast<char16_t>(0x00e9)));
+    assert(rtImpl->length(latin1Slice) == 80);
 
-    auto wideSlice = evalJs(*rt, "('\\u2603'.repeat(200)).slice(10, 15)").asString(*rt);
-    assert(wideSlice.utf16(*rt) == std::u16string(5, static_cast<char16_t>(0x2603)));
+    auto wideSlice = evalJs(*rt, "('\\u2603'.repeat(200)).slice(10, 50)").asString(*rt);
+    assert(wideSlice.utf16(*rt) == std::u16string(40, static_cast<char16_t>(0x2603)));
+    assert(rtImpl->length(wideSlice) == 40);
 
-    // External (>32 KiB) ASCII string.
+    auto extSlice = evalJs(*rt, "('x'.repeat(20000) + 'y'.repeat(200)).slice(19950, 20050)").asString(*rt);
+    assert(extSlice.utf8(*rt) == std::string(50, 'x') + std::string(50, 'y'));
+    assert(extSlice.utf16(*rt) == std::u16string(50, u'x') + std::u16string(50, u'y'));
+    assert(rtImpl->length(extSlice) == 100);
+
+    // External (>16 KiB) ASCII and non-ASCII Latin-1 StringExternalCell strings.
     auto extAscii = evalJs(*rt, "'z'.repeat(40000)").asString(*rt);
-    assert(extAscii.utf8(*rt).size() == 40000);
-    assert(extAscii.utf16(*rt).size() == 40000);
+    assert(extAscii.utf8(*rt) == std::string(40000, 'z'));
+    assert(extAscii.utf16(*rt) == std::u16string(40000, u'z'));
+    assert(rtImpl->length(extAscii) == 40000);
+
+    auto extLatin1 = evalJs(*rt, "'\\u00e9'.repeat(20000)").asString(*rt);
+    auto extLatin1Utf8 = extLatin1.utf8(*rt);
+    assert(extLatin1Utf8.size() == 40000);
+    assert(static_cast<uint8_t>(extLatin1Utf8[0]) == 0xc3 &&
+           static_cast<uint8_t>(extLatin1Utf8[1]) == 0xa9);
+    assert(static_cast<uint8_t>(extLatin1Utf8[39998]) == 0xc3 &&
+           static_cast<uint8_t>(extLatin1Utf8[39999]) == 0xa9);
+    assert(extLatin1.utf16(*rt) == std::u16string(20000, static_cast<char16_t>(0x00e9)));
+    assert(rtImpl->length(extLatin1) == 20000);
   }
 
   // 6. Inline createUint8Array(ArrayBuffer, offset, length) view creation and bounds checks.
@@ -1023,6 +1124,25 @@ void testInlineFastPaths() {
       threwOob = true;
     }
     assert(threwOob);
+
+    // Resizable and detached ArrayBuffers must bypass inline bump and hit Rust fallback cleanly.
+    auto resAb = evalJs(*rt, "new ArrayBuffer(16, { maxByteLength: 32 })")
+                     .asObject(*rt)
+                     .getArrayBuffer(*rt);
+    auto resView = rt->createUint8Array(resAb, 2, 8);
+    assert(resView.length(*rt) == 8);
+    assert(resView.byteOffset(*rt) == 2);
+
+    auto detAb = evalJs(*rt, "(() => { const b = new ArrayBuffer(16); b.transfer(); return b; })()")
+                     .asObject(*rt)
+                     .getArrayBuffer(*rt);
+    bool threwDetached = false;
+    try {
+      (void)rt->createUint8Array(detAb, 0, 4);
+    } catch (const jsi::JSError&) {
+      threwDetached = true;
+    }
+    assert(threwDetached);
   }
 
   rt.reset();

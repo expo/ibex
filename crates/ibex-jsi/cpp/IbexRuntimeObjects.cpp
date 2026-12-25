@@ -101,10 +101,9 @@ __attribute__((noinline, cold)) Value IbexRuntime::getPropertyStringSlow(
   uint64_t nameRaw = np != nullptr ? np->rawValue : fast::kEtagUndefined;
   if (__builtin_expect((nameRaw & fast::kPtagMask) == fast::kPtagString, 1)) {
     const uint8_t* cellRaw = cageBase_ + static_cast<uint32_t>(nameRaw);
-    uint64_t hdr64;
-    std::memcpy(&hdr64, cellRaw, sizeof(hdr64));
-    uint32_t meta = static_cast<uint32_t>(hdr64);
-    uint32_t len = static_cast<uint32_t>(hdr64 >> 32);
+    const auto* sHdr = reinterpret_cast<const fast::CellHeader*>(cellRaw);
+    uint32_t meta = sHdr->meta;
+    uint32_t len = sHdr->extra;
     if (meta == (fast::kKindStringInline | fast::kFlagStrAscii) &&
         len <= kAtomCacheMaxLen) {
       uint8_t keyBuf[kAtomCacheMaxLen];
@@ -157,10 +156,9 @@ Value IbexRuntime::getProperty(const Object& obj, const String& name) {
     if (__builtin_expect((nameRaw & fast::kPtagMask) == fast::kPtagString, 1)) {
       const uint8_t* base = cageBase_;
       const uint8_t* sRaw = base + static_cast<uint32_t>(nameRaw);
-      uint64_t shdr64;
-      std::memcpy(&shdr64, sRaw, sizeof(shdr64));
-      uint32_t smeta = static_cast<uint32_t>(shdr64);
-      uint32_t slen = static_cast<uint32_t>(shdr64 >> 32);
+      const auto* sHdr = reinterpret_cast<const fast::CellHeader*>(sRaw);
+      uint32_t smeta = sHdr->meta;
+      uint32_t slen = sHdr->extra;
       if (__builtin_expect(
               smeta == (fast::kKindStringInline | fast::kFlagStrAscii) &&
                   slen <= kAtomCacheMaxLen,
@@ -283,10 +281,9 @@ __attribute__((noinline, cold)) bool IbexRuntime::hasPropertyStringSlow(
   uint64_t nameRaw = np != nullptr ? np->rawValue : fast::kEtagUndefined;
   if (__builtin_expect((nameRaw & fast::kPtagMask) == fast::kPtagString, 1)) {
     const uint8_t* cellRaw = cageBase_ + static_cast<uint32_t>(nameRaw);
-    uint64_t hdr64;
-    std::memcpy(&hdr64, cellRaw, sizeof(hdr64));
-    uint32_t meta = static_cast<uint32_t>(hdr64);
-    uint32_t len = static_cast<uint32_t>(hdr64 >> 32);
+    const auto* sHdr = reinterpret_cast<const fast::CellHeader*>(cellRaw);
+    uint32_t meta = sHdr->meta;
+    uint32_t len = sHdr->extra;
     if (meta == (fast::kKindStringInline | fast::kFlagStrAscii) &&
         len <= kAtomCacheMaxLen) {
       uint8_t keyBuf[kAtomCacheMaxLen];
@@ -344,10 +341,9 @@ bool IbexRuntime::hasProperty(const Object& obj, const String& name) {
     if (__builtin_expect((nameRaw & fast::kPtagMask) == fast::kPtagString, 1)) {
       const uint8_t* base = cageBase_;
       const uint8_t* sRaw = base + static_cast<uint32_t>(nameRaw);
-      uint64_t shdr64;
-      std::memcpy(&shdr64, sRaw, sizeof(shdr64));
-      uint32_t smeta = static_cast<uint32_t>(shdr64);
-      uint32_t slen = static_cast<uint32_t>(shdr64 >> 32);
+      const auto* sHdr = reinterpret_cast<const fast::CellHeader*>(sRaw);
+      uint32_t smeta = sHdr->meta;
+      uint32_t slen = sHdr->extra;
       if (__builtin_expect(
               smeta == (fast::kKindStringInline | fast::kFlagStrAscii) &&
                   slen <= kAtomCacheMaxLen,
@@ -1288,35 +1284,39 @@ Uint8Array IbexRuntime::createUint8Array(
   uint64_t abRaw = readPointerRaw(buffer);
   if (__builtin_expect((abRaw & fast::kPtagMask) == fast::kPtagObject, 1)) {
     uint32_t abOff = static_cast<uint32_t>(abRaw);
-    auto* ab = reinterpret_cast<fast::ArrayBufferCell*>(cageBase_ + abOff);
+    const auto* hdr = reinterpret_cast<const fast::CellHeader*>(cageBase_ + abOff);
     uint32_t u8Proto = *fv_->uint8_array_proto_ptr;
-    bool attached = ab->ept_handle == 0 ||
-        fast::resolveGcEptBufferDirect(eptEntriesPtr_, eptLenPtr_, ab->ept_handle, true) != nullptr;
     if (__builtin_expect(
-            ab->header.kind() == fast::kKindArrayBuffer &&
-                (ab->header.flags() & (fast::kFlagAbResizable | fast::kFlagAbShared)) == 0 &&
-                u8Proto != 0 && attached &&
-                offset <= ab->header.extra &&
-                length <= static_cast<size_t>(ab->header.extra) - offset,
+            hdr->kind() == fast::kKindArrayBuffer &&
+                (hdr->flags() & (fast::kFlagAbResizable | fast::kFlagAbShared)) == 0 &&
+                u8Proto != 0 &&
+                offset <= hdr->extra &&
+                length <= static_cast<size_t>(hdr->extra) - offset,
             1)) {
-      if (uint32_t taOff = fast::tryNurseryBump(fv_, sizeof(fast::TypedArrayCell))) {
-        uint16_t views = ab->header.aux();
-        if (views < 0xffffu) {
-          ab->header.meta = fast::makeCellMeta(
-              fast::kKindArrayBuffer, ab->header.flags(), static_cast<uint16_t>(views + 1u));
+      auto* ab = reinterpret_cast<fast::ArrayBufferCell*>(cageBase_ + abOff);
+      bool attached = ab->ept_handle == 0 ||
+          fast::resolveGcEptBufferDirect(eptEntriesPtr_, eptLenPtr_, ab->ept_handle, true) !=
+              nullptr;
+      if (__builtin_expect(attached, 1)) {
+        if (uint32_t taOff = fast::tryNurseryBump(fv_, sizeof(fast::TypedArrayCell))) {
+          uint16_t views = ab->header.aux();
+          if (views < 0xffffu) {
+            ab->header.meta = fast::makeCellMeta(
+                fast::kKindArrayBuffer, ab->header.flags(), static_cast<uint16_t>(views + 1u));
+          }
+          auto* cell = reinterpret_cast<fast::TypedArrayCell*>(cageBase_ + taOff);
+          cell->header.meta = fast::makeCellMeta(fast::kKindTypedArray, 0, 0);
+          cell->header.extra = static_cast<uint32_t>(length);
+          cell->buffer = abOff;
+          cell->byte_offset = static_cast<uint32_t>(offset);
+          cell->byte_len = static_cast<uint32_t>(length);
+          cell->proto = u8Proto;
+          cell->ept_handle = ab->ept_handle;
+          cell->ept_pad = 0;
+          cell->props = 0;
+          cell->pad = 0;
+          return makeRaw<Uint8Array>(fast::kPtagObject | static_cast<uint64_t>(taOff));
         }
-        auto* cell = reinterpret_cast<fast::TypedArrayCell*>(cageBase_ + taOff);
-        cell->header.meta = fast::makeCellMeta(fast::kKindTypedArray, 0, 0);
-        cell->header.extra = static_cast<uint32_t>(length);
-        cell->buffer = abOff;
-        cell->byte_offset = static_cast<uint32_t>(offset);
-        cell->byte_len = static_cast<uint32_t>(length);
-        cell->proto = u8Proto;
-        cell->ept_handle = ab->ept_handle;
-        cell->ept_pad = 0;
-        cell->props = 0;
-        cell->pad = 0;
-        return makeRaw<Uint8Array>(fast::kPtagObject | static_cast<uint64_t>(taOff));
       }
     }
   }

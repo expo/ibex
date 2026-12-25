@@ -113,7 +113,189 @@ fn fast_native_state_mirror_and_shape_cache_invariants() {
         // 4. Release object and collect GC: NativeStateBox::drop clears fast mirror entry.
         ibex_jsi_sink_release_handle(sink, obj_h);
         ibex_jsi_runtime_collect_garbage(rt);
+        let slots_len = *(*fv).native_state_slots_len_ptr;
+        if slots_len > 0 {
+            let slots = std::slice::from_raw_parts(
+                (*(*fv).native_state_slots_ptr).cast::<ibex_jsi::handles::FastNativeStateEntry>(),
+                slots_len,
+            );
+            for entry in slots {
+                assert_eq!(entry.gen_tag, 0);
+                assert!(entry.ptr.is_null());
+            }
+        }
 
+        ibex_jsi_error_free(&mut err);
+        ibex_jsi_runtime_destroy(rt);
+        ibex_jsi_sink_free(sink);
+    }
+}
+
+struct ReentrantFallbackCtx {
+    rt: *mut ibex_jsi::handles::IbexJsiRuntime,
+    target_h: u64,
+    payload: *mut c_void,
+    ran: AtomicUsize,
+}
+
+unsafe extern "C" fn reentrant_fallback_destroy(p: *mut c_void) {
+    let ctx = unsafe { &*(p as *const ReentrantFallbackCtx) };
+    ctx.ran.fetch_add(1, Ordering::SeqCst);
+    let mut err = IbexJsiError::EMPTY;
+    let st = unsafe {
+        ibex_jsi_native_state_set(ctx.rt, ctx.target_h, ctx.payload, None, &mut err)
+    };
+    assert_eq!(st, IBEX_JSI_OK);
+    unsafe { ibex_jsi_error_free(&mut err) };
+}
+
+unsafe extern "C" fn noop_host_fn(
+    _ud: *mut c_void,
+    _this_val: IbexJsiValue,
+    _args: *const IbexJsiValue,
+    _arg_count: usize,
+    out_result: *mut IbexJsiValue,
+    _out_err: *mut IbexJsiError,
+) {
+    unsafe { *out_result = IbexJsiValue::UNDEFINED };
+}
+
+unsafe extern "C" fn noop_ho_get(
+    _ud: *mut c_void,
+    _prop_name: u64,
+    _prop_atom: u32,
+    out_result: *mut IbexJsiValue,
+    _out_err: *mut IbexJsiError,
+) {
+    unsafe { *out_result = IbexJsiValue::UNDEFINED };
+}
+
+unsafe extern "C" fn noop_ho_set(
+    _ud: *mut c_void,
+    _prop_name: u64,
+    _prop_atom: u32,
+    _value: IbexJsiValue,
+    _out_err: *mut IbexJsiError,
+) {}
+
+unsafe extern "C" fn noop_ho_keys(
+    _ud: *mut c_void,
+    _list_ctx: *mut c_void,
+    _push_handle: unsafe extern "C" fn(*mut c_void, u64),
+    _out_err: *mut IbexJsiError,
+) {}
+
+#[test]
+fn fallback_native_state_count_survives_host_sweeps_and_reentrant_destructor() {
+    use ibex_jsi::host_bridge::ibex_jsi_host_function_create;
+    use ibex_jsi::host_object::ibex_jsi_host_object_create;
+
+    let marker = AtomicUsize::new(0x1234);
+    let marker_ptr = (&marker as *const AtomicUsize).cast_mut().cast::<c_void>();
+
+    unsafe {
+        let rt = ibex_jsi_runtime_create(0);
+        let sink = ibex_jsi_runtime_clone_sink(rt);
+        let fv = ibex_jsi_runtime_fast_view(rt);
+        let mut err = IbexJsiError::EMPTY;
+
+        // Live HostFunction + live HostObject keep surviving counts > 0 while dead ones sweep.
+        let mut fn_dead = 0u64;
+        let mut fn_live = 0u64;
+        let mut ho_live = 0u64;
+        let mut ho_dead = 0u64;
+        assert_eq!(
+            ibex_jsi_host_function_create(
+                rt,
+                0,
+                0,
+                ptr::null_mut(),
+                Some(noop_host_fn),
+                None,
+                &mut fn_dead,
+                &mut err,
+            ),
+            IBEX_JSI_OK
+        );
+        assert_eq!(
+            ibex_jsi_host_function_create(
+                rt,
+                0,
+                0,
+                ptr::null_mut(),
+                Some(noop_host_fn),
+                None,
+                &mut fn_live,
+                &mut err,
+            ),
+            IBEX_JSI_OK
+        );
+        assert_eq!(
+            ibex_jsi_host_object_create(
+                rt,
+                ptr::null_mut(),
+                Some(noop_ho_get),
+                Some(noop_ho_set),
+                Some(noop_ho_keys),
+                None,
+                &mut ho_live,
+                &mut err,
+            ),
+            IBEX_JSI_OK
+        );
+        assert_eq!(
+            ibex_jsi_host_object_create(
+                rt,
+                ptr::null_mut(),
+                Some(noop_ho_get),
+                Some(noop_ho_set),
+                Some(noop_ho_keys),
+                None,
+                &mut ho_dead,
+                &mut err,
+            ),
+            IBEX_JSI_OK
+        );
+
+        let ctx = ReentrantFallbackCtx {
+            rt,
+            target_h: fn_live,
+            payload: marker_ptr,
+            ran: AtomicUsize::new(0),
+        };
+        assert_eq!(
+            ibex_jsi_native_state_set(
+                rt,
+                fn_dead,
+                (&ctx as *const ReentrantFallbackCtx).cast_mut().cast::<c_void>(),
+                Some(reentrant_fallback_destroy),
+                &mut err,
+            ),
+            IBEX_JSI_OK
+        );
+        assert_eq!(*(*fv).fallback_native_state_count_ptr, 1);
+
+        // Release dead HostFunction + dead HostObject and collect GC.
+        // The destructor re-entrantly attaches fallback native state to fn_live.
+        ibex_jsi_sink_release_handle(sink, fn_dead);
+        ibex_jsi_sink_release_handle(sink, ho_dead);
+        ibex_jsi_runtime_collect_garbage(rt);
+
+        assert_eq!(ctx.ran.load(Ordering::SeqCst), 1);
+        assert_eq!(*(*fv).fallback_native_state_count_ptr, 1);
+        let fn_live_raw = (&*rt).read_handle(fn_live).unwrap().raw();
+        let mut out_ptr = ptr::null_mut();
+        assert!(ibex_jsi_fast_native_state_lookup_raw(
+            rt,
+            fn_live_raw,
+            &mut out_ptr,
+            ptr::null_mut(),
+            ptr::null_mut(),
+        ));
+        assert_eq!(out_ptr, marker_ptr);
+
+        ibex_jsi_sink_release_handle(sink, fn_live);
+        ibex_jsi_sink_release_handle(sink, ho_live);
         ibex_jsi_error_free(&mut err);
         ibex_jsi_runtime_destroy(rt);
         ibex_jsi_sink_free(sink);
@@ -318,6 +500,196 @@ fn fast_native_state_dict_shape_and_proxy_proto_not_cached() {
 
         ibex_jsi_sink_release_handle(sink, dict_h);
         ibex_jsi_sink_release_handle(sink, pobj_h);
+        ibex_jsi_error_free(&mut err);
+        ibex_jsi_runtime_destroy(rt);
+        ibex_jsi_sink_free(sink);
+    }
+}
+
+#[cfg(feature = "compiler")]
+#[test]
+fn miss_ic_rejects_iterators_boxed_strings_and_reentrant_proxy_and_verifies_string_cell_kinds() {
+    use ibex_heap::{CellHeader, CellKind};
+    use ibex_jsi::ibex_jsi_eval;
+    use ibex_jsi::values::ibex_jsi_string_from_utf16;
+
+    unsafe {
+        let rt = ibex_jsi_runtime_create(0);
+        let sink = ibex_jsi_runtime_clone_sink(rt);
+        let mut err = IbexJsiError::EMPTY;
+
+        let eval_handle = |src: &[u8]| -> u64 {
+            let mut out = IbexJsiValue::UNDEFINED;
+            let mut local_err = IbexJsiError::EMPTY;
+            assert_eq!(
+                ibex_jsi_eval(rt, src.as_ptr(), src.len(), ptr::null(), 0, &mut out, &mut local_err),
+                IBEX_JSI_OK
+            );
+            ibex_jsi_error_free(&mut local_err);
+            out.data.handle
+        };
+        let intern = |name: &[u8]| -> u32 {
+            let mut atom = 0u32;
+            let mut local_err = IbexJsiError::EMPTY;
+            assert_eq!(
+                ibex_jsi_atom_from_ascii(
+                    rt,
+                    name.as_ptr().cast(),
+                    name.len(),
+                    &mut atom,
+                    &mut local_err,
+                ),
+                IBEX_JSI_OK
+            );
+            ibex_jsi_error_free(&mut local_err);
+            atom
+        };
+
+        // 1. Shared iterator shape must never populate miss_shape.
+        let iter_h = eval_handle(b"[1].values()");
+        let map_only = intern(b"mapOnly");
+        let mut has = true;
+        let mut miss_shape = 0u32;
+        let mut miss_epoch = 0u32;
+        let iter_raw = (&*rt).read_handle(iter_h).unwrap().raw();
+        assert_eq!(
+            ibex_jsi_fast_has_prop_atom_raw(
+                rt,
+                iter_raw,
+                map_only,
+                &mut has,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &mut miss_shape,
+                &mut miss_epoch,
+                &mut err,
+            ),
+            IBEX_JSI_OK
+        );
+        assert!(!has);
+        assert_eq!(miss_shape, 0);
+
+        // 2. Boxed String must never populate miss_shape.
+        let bstr_h = eval_handle(b"new String('a')");
+        let idx1 = intern(b"1");
+        let bstr_raw = (&*rt).read_handle(bstr_h).unwrap().raw();
+        assert_eq!(
+            ibex_jsi_fast_has_prop_atom_raw(
+                rt,
+                bstr_raw,
+                idx1,
+                &mut has,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &mut miss_shape,
+                &mut miss_epoch,
+                &mut err,
+            ),
+            IBEX_JSI_OK
+        );
+        assert!(!has);
+        assert_eq!(miss_shape, 0);
+
+        // 3. Re-entrant Proxy `has` trap that re-roots receiver to Object.prototype and adds `secret`
+        //    must NOT poison miss_shape with `{ secret: 1 }`'s plain shape.
+        let trap_h = eval_handle(
+            b"(() => { const o = Object.create(new Proxy({}, { has() { Object.setPrototypeOf(o, Object.prototype); o.secret = 1; return false; } })); return o; })()",
+        );
+        let secret = intern(b"secret");
+        let trap_raw = (&*rt).read_handle(trap_h).unwrap().raw();
+        assert_eq!(
+            ibex_jsi_fast_has_prop_atom_raw(
+                rt,
+                trap_raw,
+                secret,
+                &mut has,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &mut miss_shape,
+                &mut miss_epoch,
+                &mut err,
+            ),
+            IBEX_JSI_OK
+        );
+        assert!(!has);
+        assert_eq!(miss_shape, 0);
+
+        // 4. Same own properties with different prototypes get distinct shapes so miss IC never collides.
+        let o1_h = eval_handle(b"(() => { const p1 = {}; const o = Object.create(p1); o.a = 1; return o; })()");
+        let o2_h = eval_handle(b"(() => { const p2 = { inherited: 42 }; const o = Object.create(p2); o.a = 1; return o; })()");
+        let inh = intern(b"inherited");
+        let o1_raw = (&*rt).read_handle(o1_h).unwrap().raw();
+        let o2_raw = (&*rt).read_handle(o2_h).unwrap().raw();
+        let mut miss_shape_o1 = 0u32;
+        assert_eq!(
+            ibex_jsi_fast_has_prop_atom_raw(
+                rt,
+                o1_raw,
+                inh,
+                &mut has,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &mut miss_shape_o1,
+                &mut miss_epoch,
+                &mut err,
+            ),
+            IBEX_JSI_OK
+        );
+        assert!(!has);
+        assert_ne!(miss_shape_o1, 0);
+        let o2_shape = {
+            let vm = (&*rt).vm_ref();
+            (*(vm.heap.ptr_to_raw(ibex_value::Value(o2_raw).as_ptr().unwrap()) as *const CellHeader)).extra
+        };
+        assert_ne!(miss_shape_o1, o2_shape);
+
+        // 5. Verify StringSliceCell and StringExternalCell thresholds used by C++ tests actually allocate those kinds.
+        let kind_of = |h: u64| -> Option<CellKind> {
+            let v = (&*rt).read_handle(h).unwrap();
+            let vm = (&*rt).vm_ref();
+            (*(vm.heap.ptr_to_raw(v.as_ptr().unwrap()) as *const CellHeader)).kind()
+        };
+        let s_ascii_slice = eval_handle(
+            b"('a'.repeat(200) + 'slice_target_0123456789_'.repeat(4) + 'b'.repeat(200)).slice(200, 280)",
+        );
+        let s_latin1_slice = eval_handle(b"('\\u00e9'.repeat(200)).slice(10, 90)");
+        let s_wide_slice = eval_handle(b"('\\u2603'.repeat(200)).slice(10, 50)");
+        let s_ext_ascii = eval_handle(b"'z'.repeat(40000)");
+        let s_ext_latin1 = eval_handle(b"'\\u00e9'.repeat(20000)");
+        let wide_units = vec![0x2603u16; 10_000];
+        let mut s_ext_wide = 0u64;
+        assert_eq!(
+            ibex_jsi_string_from_utf16(
+                rt,
+                wide_units.as_ptr(),
+                wide_units.len(),
+                &mut s_ext_wide,
+                &mut err,
+            ),
+            IBEX_JSI_OK
+        );
+        assert_eq!(kind_of(s_ascii_slice), Some(CellKind::StringSlice));
+        assert_eq!(kind_of(s_latin1_slice), Some(CellKind::StringSlice));
+        assert_eq!(kind_of(s_wide_slice), Some(CellKind::StringSlice));
+        assert_eq!(kind_of(s_ext_ascii), Some(CellKind::StringExternal));
+        assert_eq!(kind_of(s_ext_latin1), Some(CellKind::StringExternal));
+        assert_eq!(kind_of(s_ext_wide), Some(CellKind::StringExternal));
+
+        for h in [
+            iter_h,
+            bstr_h,
+            trap_h,
+            o1_h,
+            o2_h,
+            s_ascii_slice,
+            s_latin1_slice,
+            s_wide_slice,
+            s_ext_ascii,
+            s_ext_latin1,
+            s_ext_wide,
+        ] {
+            ibex_jsi_sink_release_handle(sink, h);
+        }
         ibex_jsi_error_free(&mut err);
         ibex_jsi_runtime_destroy(rt);
         ibex_jsi_sink_free(sink);
