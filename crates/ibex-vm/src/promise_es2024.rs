@@ -7,7 +7,9 @@ use crate::collections::SYM_ITERATOR;
 use crate::object::{
     alloc_native_fn, alloc_object_with_proto, get_prop_result, put_own_prop_unchecked,
 };
-use crate::promise::{alloc_promise, is_promise, make_resolver_pair, perform_promise_then};
+use crate::promise::{
+    alloc_promise, capability_child, is_promise, make_resolver_pair, perform_promise_then,
+};
 use crate::proxy::is_callable;
 use crate::string::value_to_bool;
 use crate::vm::{BoundCallback, Vm};
@@ -459,21 +461,12 @@ pub fn builtin_promise_then_es2024(
     }
     let cap = new_promise_capability(scope.vm(), c)?;
     let h_p = scope.root(cap.promise);
-    let h_res = scope.root(cap.resolve);
-    let h_rej = scope.root(cap.reject);
-    // Bridge via internal child promise whose reactions forward to custom capability.
-    let bridge =
-        alloc_promise(scope.vm()).map_err(|_| scope.vm().make_range_error("Out of memory"))?;
-    let h_br = scope.root(Value::from_object(bridge));
+    let child = capability_child(scope.vm(), cap.resolve, cap.reject)
+        .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
     let p_live = scope.get_ptr(h_this);
     let f_live = scope.get(h_f);
     let r_live = scope.get(h_r);
-    perform_promise_then(scope.vm(), p_live, f_live, r_live, bridge)
-        .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
-    let br_ptr = scope.get_ptr(h_br);
-    let rv = scope.get(h_res);
-    let rjv = scope.get(h_rej);
-    perform_promise_then(scope.vm(), br_ptr, rv, rjv, HeapPtr32::NULL)
+    perform_promise_then(scope.vm(), p_live, f_live, r_live, child)
         .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
     Ok(scope.get(h_p))
 }

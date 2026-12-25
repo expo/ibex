@@ -1,7 +1,6 @@
 //! @ref LLP 0007.021#2.5 — verified promise callbacks sharing a top-level entry.
 //! @ref LLP 0032.002#2.4 — preserve JIT entry and callback warmup across handoffs.
 use super::*;
-use crate::root::{Handle, RootScope};
 
 #[derive(Clone, Copy)]
 pub(super) struct Options {
@@ -630,6 +629,105 @@ fn returned_promises_take_the_same_turns_as_in_node() {
         " pending return......1. throw....!10. throwing return....!1. 4950 false",
     ];
     assert_eq!(run_all_drains(source), expected.concat());
+}
+
+#[test]
+fn subclass_reactions_take_the_same_turns_as_in_node() {
+    // A dot is one turn of another async function. Node 26.13.1 prints the same line.
+    let source = r#"
+        const log = [];
+        const tick = async state => { while (state.on) { await undefined; log.push('.'); } };
+        const run = async (name, f) => {
+            const state = { on: true };
+            log.push(' ' + name);
+            tick(state);
+            await new Promise(done => f(v => { log.push(v); done(); }, e => { log.push('!' + e); done(); }));
+            state.on = false;
+            await undefined;
+        };
+        class Sub extends Promise {}
+        // Its functions run in the job of the handler, and what they queue runs after that job.
+        class Traced extends Promise {
+            constructor(f) {
+                super((yes, no) => f(
+                    v => { log.push('<'); queueMicrotask(() => log.push('q')); yes(v); log.push('>'); },
+                    e => { log.push('<!'); no(e); log.push('>'); },
+                ));
+            }
+        }
+        const late = async v => { await 0; return v; };
+        const work = async () => {
+            for (const P of [Sub, Traced]) {
+                const p = P.resolve(1);
+                await run('then', (f, r) => { p.then(v => v + 1).then(f, r); });
+                await run('pass', (f, r) => { p.then().catch(() => {}).then(f, r); });
+                await run('throw', (f, r) => { p.then(() => { throw 3; }).then(f, r); });
+                await run('reject', (f, r) => { P.reject(4).then(v => v).then(f, r); });
+                await run('catch', (f, r) => { P.reject(5).catch(v => ({ v })).then(o => f(o.v), r); });
+                await run('finally', (f, r) => { p.finally(() => 0).then(f, r); });
+                await run('failed finally', (f, r) => { P.reject(6).finally(() => 0).then(f, r); });
+                await run('promise', (f, r) => { p.then(() => p).then(f, r); });
+                await run('pending', (f, r) => { p.then(() => late(7)).then(f, r); });
+                await run('late', (f, r) => { P.resolve(late(8)).then(v => v).then(f, r); });
+                await run('thenable', (f, r) => { p.then(() => ({ then(g) { g(9); } })).then(f, r); });
+                await run('getter', (f, r) => { p.then(() => ({ get then() { throw 10; } })).then(f, r); });
+            }
+            const all = [];
+            for (let n = 0; n < 100; n++) all.push(Sub.resolve(n).then(v => ({ v })).then(o => o.v + 0.5));
+            globalThis.answer = log.join('') + ' ' + (await Promise.all(all)).reduce((a, b) => a + b);
+        };
+        work();
+    "#;
+    let expected = [
+        " then..2.. pass...1.. throw..!3.. reject..!4.. catch..5.. finally....1..",
+        " failed finally....!6.. promise....1.. pending....7.. late....8.. thenable...9.. getter..!10..",
+        "<> thenq.<>.q2<>.q. pass.<>.q<>.q1<>.q. throw.<!>.!3<>.q. reject<!>.<!>.!4<>.q. catch<!>.<>.q5<>.q.",
+        " finally.<><>.q<>q.q<>.1<>q.q.",
+        " failed finally<!>.<><>.q<!>q.<>.!6<>q.q. promise.<>.q.<>.1<>q.q.",
+        " pending.<>.q..7<>.q. late<>.q..<>.q8<>.q. thenable.<>.q.9<>.q.",
+        " getter.<>.q!10<>.q. 5000",
+    ];
+    assert_eq!(run_all_drains(source), expected.concat());
+}
+
+#[test]
+fn subclass_reactions_settle_in_the_drain_of_a_host_event() {
+    // C runs a handler that ran before, and Rust settles the subclass. Node 26.13.1 prints the same line.
+    let source = r#"
+        const log = [], settle = [];
+        class Sub extends Promise {}
+        const tick = () => { Promise.resolve().then(() => { log.push('a'); }).then(() => { log.push('b'); }); };
+        const add = f => {
+            new Sub(done => { settle.push(done); })
+                .then(f).then(v => { log.push(v.v ?? v); }, e => { log.push('!' + e); });
+        };
+        for (let i = 0; i < 2; i++) {
+            add(v => { tick(); return v + 1; });
+            add(v => { tick(); return { v }; });
+            add(() => { tick(); throw 3; });
+            add(() => { tick(); return Sub.resolve(4); });
+            add(() => { tick(); return { then(g) { g(5); } }; });
+        }
+        globalThis.event = () => { log.push(' '); settle.shift()(1); };
+        globalThis.answer = () => log.join('');
+    "#;
+    let expected = " a2b a1b a!3b ab4 ab5 a2b a1b a!3b ab4 ab5";
+    let bytes = ibex_compile::compile_source(source, &Default::default()).unwrap();
+    for ordinary in [false, true] {
+        let mut vm = Vm::new(crate::VmConfig { lockdown: false, ..Default::default() }).unwrap();
+        vm.run_module(bytes.clone()).unwrap();
+        if ordinary {
+            vm.set_deadline(Some(
+                std::time::Instant::now() + std::time::Duration::from_secs(3600),
+            ));
+        }
+        for _ in 0..10 {
+            vm.call_global("event", &[]).unwrap();
+            vm.drain_microtasks().unwrap();
+        }
+        let answer = vm.call_global("answer", &[]).unwrap();
+        assert_eq!(crate::coerce::to_string_val(&mut vm, answer).unwrap(), expected);
+    }
 }
 
 #[test]

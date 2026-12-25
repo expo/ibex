@@ -4,7 +4,7 @@
 
 use crate::builtins::BuiltinId;
 use crate::object::alloc_native_fn;
-use crate::promise::PROMISE_PENDING;
+use crate::promise::{PROMISE_CAPABILITY, PROMISE_PENDING};
 use crate::vm::{BoundCallback, Vm};
 use ibex_heap::{CellHeader, OutOfMemory, PromiseCell};
 use ibex_value::{HeapPtr32, SmallValue, Value};
@@ -89,11 +89,16 @@ pub(super) fn bind_to(vm: &mut Vm, context: Value, callback: Value) -> Result<Va
     Ok(Value::from_object(bound))
 }
 
+/// Whether the result slot of `cell` is free for a context.
+fn is_unsettled(cell: &PromiseCell) -> bool {
+    matches!(cell.header.aux(), PROMISE_PENDING | PROMISE_CAPABILITY)
+}
+
 /// The async context that [`store_context`] put in a pending `promise`.
 pub(super) fn kept_context(vm: &Vm, promise: HeapPtr32) -> Option<Value> {
     // SAFETY: the callers hold a live promise.
     let cell = unsafe { &*(vm.heap.ptr_to_raw(promise) as *const PromiseCell) };
-    (cell.header.aux() == PROMISE_PENDING && cell.result != SmallValue::UNDEFINED)
+    (is_unsettled(cell) && cell.result != SmallValue::UNDEFINED)
         .then(|| vm.unpack_small_value(cell.result))
 }
 
@@ -117,7 +122,7 @@ pub(super) fn release_context(vm: &mut Vm, promise: HeapPtr32) -> Option<Value> 
 fn store_context(vm: &mut Vm, promise: HeapPtr32, context: SmallValue) {
     // SAFETY: the callers hold a live promise, and nothing here allocates.
     let cell = unsafe { &mut *(vm.heap.ptr_to_raw(promise) as *mut PromiseCell) };
-    if cell.header.aux() == PROMISE_PENDING {
+    if is_unsettled(cell) {
         cell.result = context;
         vm.heap.write_barrier_sv(promise, context);
     }

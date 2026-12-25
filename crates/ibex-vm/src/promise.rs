@@ -11,11 +11,17 @@ use crate::object::{
     alloc_array, alloc_native_fn, alloc_object_with_proto, array_get, array_len, array_set,
     get_prop_by_atom, put_own_prop_unchecked,
 };
+use crate::root::{Handle, RootScope};
 use crate::vm::{BoundCallback, MicrotaskJob, RunOutcome, Vm, VmError};
 use ibex_heap::{
     CellHeader, CellKind, ElementsKind, OutOfMemory, PromiseCell, SmallValueArrayCell, sv_array_size,
 };
 use ibex_value::{HeapPtr32, SmallValue, Value};
+
+mod capability;
+pub use capability::PROMISE_CAPABILITY;
+pub(crate) use capability::capability_child;
+use capability::settle_capability;
 
 mod context;
 use context::{async_context, bind_to, keep_context, read_then, release_context, take_left_context};
@@ -94,15 +100,21 @@ fn report_failure(vm: &mut Vm, error: Value) -> Result<bool, OutOfMemory> {
     if !is_callable(vm, callback) {
         return Ok(false);
     }
-    vm.enqueue_microtask(MicrotaskJob {
+    enqueue_next(vm, MicrotaskJob {
         callback,
         arg: error,
         child: HeapPtr32::NULL,
         is_reject: false,
         host: false,
     })?;
-    vm.roots.microtasks.rotate_right(1);
     Ok(true)
+}
+
+/// Queue `job` before all other jobs.
+fn enqueue_next(vm: &mut Vm, job: MicrotaskJob) -> Result<(), OutOfMemory> {
+    vm.enqueue_microtask(job)?;
+    vm.roots.microtasks.rotate_right(1);
+    Ok(())
 }
 
 /// Already fulfilled await and queueMicrotask register
@@ -223,6 +235,9 @@ pub fn settle_promise(
 ) -> Result<(), OutOfMemory> {
     let hdr = unsafe { *(vm.heap.ptr_to_raw(promise) as *const CellHeader) };
     if hdr.kind() != Some(CellKind::Promise) || hdr.aux() != PROMISE_PENDING {
+        if hdr.kind() == Some(CellKind::Promise) && hdr.aux() == PROMISE_CAPABILITY {
+            return settle_capability(vm, promise, state == PROMISE_REJECTED, val);
+        }
         return Ok(());
     }
 
@@ -281,6 +296,11 @@ pub fn settle_promise(
 
 /// Resolve a Promise (adopting a passed Promise / thenable if applicable).
 pub fn resolve_promise(vm: &mut Vm, promise: HeapPtr32, val: Value) -> Result<(), OutOfMemory> {
+    // The capability's own `resolve` adopts a promise or a thenable.
+    let state = unsafe { (*(vm.heap.ptr_to_raw(promise) as *const CellHeader)).aux() };
+    if state == PROMISE_CAPABILITY {
+        return settle_promise(vm, promise, PROMISE_FULFILLED, val);
+    }
     if val.as_ptr() == Some(promise) && val.is_object() {
         let mut scope = vm.root_scope();
         let h_p = scope.root(Value::from_object(promise));
@@ -448,9 +468,9 @@ pub fn perform_promise_then(
     }
 
     let p_live = scope.get_ptr(h_p);
-    let (state, result_sv, reactions_ptr) = unsafe {
+    let (state, result_sv) = unsafe {
         let cell = &*(scope.vm_ref().heap.ptr_to_raw(p_live) as *const PromiseCell);
-        (cell.header.aux(), cell.result, cell.reactions)
+        (cell.header.aux(), cell.result)
     };
 
     if state != PROMISE_PENDING {
@@ -470,8 +490,21 @@ pub fn perform_promise_then(
         })?;
         return Ok(());
     }
+    add_reaction(&mut scope, h_p, h_f, h_r, h_child)
+}
 
-    // Append [on_f, on_r, child] to promise.reactions SmallValueArray (growing if needed).
+/// Append `[on_f, on_r, child]` to the reactions of a pending promise. Grow the array if needed.
+#[inline(always)]
+fn add_reaction<'a>(
+    scope: &mut RootScope<'a>,
+    h_p: Handle<'a>,
+    h_f: Handle<'a>,
+    h_r: Handle<'a>,
+    h_child: Option<Handle<'a>>,
+) -> Result<(), OutOfMemory> {
+    let p_live = scope.get_ptr(h_p);
+    let reactions_ptr =
+        unsafe { (*(scope.vm_ref().heap.ptr_to_raw(p_live) as *const PromiseCell)).reactions };
     let (old_len, old_cap) = if reactions_ptr.is_null() {
         (0u32, 0u32)
     } else {

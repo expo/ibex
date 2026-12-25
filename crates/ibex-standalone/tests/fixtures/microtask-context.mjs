@@ -54,6 +54,8 @@ const settle = {
   entered: () => { Promise.resolve().then(() => { a.enterWith('in'); throw 'enteredThrow'; }); },
   enteredReturn: () => { Promise.resolve().then(() => { a.enterWith('in'); return Promise.reject('enteredReturn'); }); },
   enteredThen: () => { Promise.resolve().then(() => { a.enterWith('in'); return { get then() { see('enteredGetter'); a.enterWith('get'); return () => { see('enteredThen'); throw 'enteredThenThrow'; }; } }; }); },
+  // The functions of a subclass run in that context too.
+  enteredSubclass: () => { class P extends Promise { constructor(f) { super((_, no) => f(_, e => { see('subclass'); no(e); })); } } P.resolve().then(() => { a.enterWith('in'); throw 'subclassThrow'; }); },
   scoped: () => { Promise.resolve().then(() => { a.run('in', () => {}); new AsyncResource('X').runInAsyncScope(() => a.enterWith('in')); throw 'scoped'; }); },
   // A thenable can settle it in another context.
   foreign: () => { Promise.resolve().then(() => ({ then(_, no) { a.run('in', no, 'foreign'); } })); },
@@ -92,7 +94,7 @@ const expected = [
   ["rejected","returned","ret"],
   ["settled","through:through","throughLate:through","thrown:thrown","returned:returned","adopted:adopted","adoptedAsync:adopted",
     "then:thenable","getter:getter","proxy:proxy","deep:deep","deepThrow:deep",
-    "enteredThrow:in","enteredReturn:in","enteredGetter:in","enteredThen:get","enteredThenThrow:get","scoped:scoped",
+    "enteredThrow:in","enteredReturn:in","enteredGetter:in","enteredThen:get","enteredThenThrow:get","subclass:in","subclassThrow:in","scoped:scoped",
     "foreign:in","foreignGetter:late","foreignLate:late","report:reportJob","afterReport:job","report:reportRead","afterReport:read","outside:undefined"],
   ["ERR_INVALID_ARG_TYPE","v"],
   ["then","v"],
