@@ -1,0 +1,39 @@
+// @ref LLP 0037.000.001#32-test-a-compact-value-class-with-one-bit — price a separate register convention.
+// A separate full-width convention. No compact slots change here.
+// All 64-bit register words, including number payloads, must change together.
+pub fn turn(raw: u64) -> u64:
+	ships no check, no call
+	return raw ^ 0xfffe000000000000
+
+pub fn object_word(turned: u64) -> bool:
+	ships no check, no call
+	return (turned >> 48) == 0
+
+pub fn raw_number(turned: u64) -> bool:
+	ships no check, no call
+	return (turned >> 51) != 0 or (turned >> 48) == 6
+
+pub fn number(turned: u64) -> bool:
+	ships no check, no call
+	return (turned >> 51) != 0
+
+law exact(raw: u64):
+	let new = turn(raw)
+	assert turn(new) == raw
+	assert object_word(new) == ((raw >> 48) == 0xfffe)
+	assert raw_number(new) == (raw < 0xfff9000000000000)
+	if (raw >> 48) != 0xfff8: assert number(new) == raw_number(new)
+
+law canonical(offset: u32):
+	let raw = 0xfffe000000000000 | u64(offset)
+	assert turn(raw) == u64(offset)
+	assert turn(u64(offset)) == raw
+
+law special_numbers():
+	assert number(turn(0x7ff8000000000000))
+	assert number(turn(0xfff0000000000000))
+	assert number(turn(0x7ff0000000000000))
+	assert number(turn(0))
+	assert number(turn(0x8000000000000000))
+	assert not number(turn(0xfff8000000000000))
+	assert raw_number(turn(0xfff8000000000000))

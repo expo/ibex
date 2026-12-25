@@ -1,0 +1,71 @@
+// @ref LLP 0037.000.001#33-pack-fallthrough-chains-on-arm64 — cold code is still reachable.
+// Each row is one or more consecutive blocks. A row ends in an
+// unconditional transfer. Keep entry first, then stable bands of
+// successively less frequent rows. No state or branch is removed.
+fn band(visits: u64, peak: u64, tiered: bool) -> u32:
+	if visits == 0: return 3
+	if not tiered or visits > (peak >> 4): return 0
+	if visits > (peak >> 8): return 1
+	return 2
+
+pub fn place(visits: u64[], tiered: bool, edit order: u32[]) -> bool:
+	if order.len != visits.len or visits.len == 0: return false
+	var peak: u64 = 0
+	for i in 0..<visits.len:
+		if visits[i] > peak: peak = visits[i]
+	order[0] = 0
+	var cursor: u32 = 1
+	for pass_no in 0..<4:
+		for i in 1..<visits.len:
+			if band(visits[i], peak, tiered) != pass_no: continue
+			if cursor >= order.len: return false
+			order[cursor] = i
+			cursor += 1
+	return cursor == order.len
+
+law stable_priority(a: u64, b: u64, peak: u64, tiered: bool):
+	let x = band(a, peak, tiered)
+	assert x <= 3
+	assert (a == 0) == (x == 3)
+	if a >= b: assert x <= band(b, peak, tiered)
+
+// Local A64 branches only. Addresses here are indices of 32-bit
+// instructions in one function. Other shapes and long edges refuse.
+fn field(word: u32) -> u32:
+	if (word & 0x7e000000) == 0x36000000: return 0x0007ffe0
+	if (word & 0x7e000000) == 0x34000000: return 0x00ffffe0
+	if (word & 0xff000010) == 0x54000000: return 0x00ffffe0
+	if (word & 0x7c000000) == 0x14000000: return 0x03ffffff
+	return 0
+
+fn half(mask: u32) -> u32:
+	if mask == 0x0007ffe0: return 8192
+	if mask == 0x00ffffe0: return 262144
+	return 33554432
+
+pub fn branch_at(word: u32, pc: u32, dest: u32) -> u32:
+	let mask = field(word)
+	if mask == 0 or pc >= 0x40000000 or dest >= 0x40000000: return 0
+	let bound = half(mask)
+	let distance = dest -% pc
+	if distance +% bound >= bound + bound: return 0
+	if mask == 0x03ffffff: return (word & ~mask) | (distance & mask)
+	return (word & ~mask) | ((distance <<% 5) & mask)
+
+fn target(word: u32, pc: u32) -> u32:
+	let mask = field(word)
+	var offset = word & mask
+	if mask != 0x03ffffff: offset = offset >> 5
+	let sign = half(mask)
+	return pc +% ((offset ^ sign) -% sign)
+
+law branch_target(word: u32, pc: u32, dest: u32):
+	let next = branch_at(word, pc, dest)
+	let mask = field(word)
+	if next != 0:
+		assert mask != 0 and field(next) == mask
+		assert (next & ~mask) == (word & ~mask)
+		assert target(next, pc) == dest
+	if mask != 0 and pc < 0x40000000 and dest < 0x40000000:
+		let bound = half(mask)
+		assert (next != 0) == (pc <= dest + bound and dest < pc + bound)

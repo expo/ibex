@@ -1,0 +1,84 @@
+// @ref LLP 0037.000.001#32-test-a-compact-value-class-with-one-bit — a private arm64 experiment.
+// @ref LLP 0001#3.1 — preserve all 29 bits of the aligned offset and the set of traced slots.
+// The register representation stays fixed.
+// Interchange Cell (5) and BoxedDouble (3). Never mix two heaps.
+pub fn exchange(word: u32) -> u32:
+	ships no check, no call
+	let tag = word & 7
+	if tag == 3 or tag == 5: return word ^ 6
+	return word
+
+fn standard(word: u32) -> u64:
+	let tag = word & 7
+	let p = u64(word & 0xfffffff8)
+	if tag == 0: return 0xfffe000000000000 | p
+	if tag == 1: return 0xfffc000000000000 | p
+	if tag == 2: return 0xfffd000000000000 | p
+	if tag == 5: return 0xffff000000000000 | p
+	return 0
+
+// Zero means use the general decoder. A successful result still
+// relies on the containing slot for the validity of the reference.
+pub fn expand(word: u32) -> u64:
+	ships no check, no call
+	if (word & 4) != 0: return 0
+	let tag = word & 3
+	var bias: u64 = 0xfffe000000000000
+	if tag == 1: bias = 0xfffbffffffffffff
+	if tag == 2: bias = 0xfffcfffffffffffe
+	if tag == 3: bias = 0xfffefffffffffffd
+	return bias +% u64(word)
+
+// A second lowering needs no load of a pointer bias. Map compact
+// tags 0, 1, 2, 3 to the low two register tag bits 2, 0, 1, 3.
+pub fn arithmetic(word: u32) -> u64:
+	ships no check, no call
+	if (word & 4) != 0: return 0
+	let upper = (word >> 1) & 1
+	let index = (((word ^ upper ^ 1) & 1) << 1) | upper
+	return 0xfffc000000000000 | (u64(index) << 48) | u64(word & 0xfffffff8)
+
+pub fn direct_pair(left: u32, right: u32) -> bool:
+	ships no check, no call
+	return ((left | right) & 4) == 0
+
+fn traced(tag: u32) -> bool:
+	return tag <= 3 or tag == 5
+
+law preserve_slots(old: u32):
+	let next = exchange(old)
+	assert exchange(next) == old
+	assert (old & 0xfffffff8) == (next & 0xfffffff8)
+	assert traced(old & 7) == traced(next & 7)
+	assert ((old & 7) == 3) == ((next & 7) == 5)
+	assert ((old & 7) == 5) == ((next & 7) == 3)
+	if (old & 7) != 3 and (old & 7) != 5: assert next == old
+
+law direct_values(old: u32):
+	let word = exchange(old)
+	let full = expand(word)
+	assert full == standard(old)
+	assert arithmetic(word) == full
+	assert (full != 0) == ((word & 4) == 0)
+	if full != 0:
+		assert (full & 0xffffffff) == u64(old & 0xfffffff8)
+		assert (full & 0xffff00000000) == 0
+
+law direct_neighbors(a: u32, b: u32):
+	let accepted = direct_pair(exchange(a), exchange(b))
+	assert accepted == (standard(a) != 0 and standard(b) != 0)
+
+law boxed_payload(old: u32):
+	if (old & 7) == 3:
+		assert u64(exchange(old)) + 3 == u64(old & 0xfffffff8) + 8
+
+
+// With unmodified IEEE doubles, any single bit of any register
+// value matches that bit of at least one of two finite numbers.
+law one_bit_is_not_a_type(word: u64, bit: u64):
+	if bit != 0 and (bit & (bit -% 1)) == 0:
+		let a: u64 = 0x3ff0000000000000
+		let b: u64 = 0xc00fffffffffffff
+		let exponent: u64 = 0x7ff0000000000000
+		assert (a & exponent) != exponent and (b & exponent) != exponent
+		assert (word & bit) == (a & bit) or (word & bit) == (b & bit)
