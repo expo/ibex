@@ -1315,3 +1315,83 @@ server.listen(0,'127.0.0.1',()=>{
         "ok\n",
     );
 }
+
+// @ref LLP 0019.003#5-http-server — an early reply lets the client send
+// more requests. They must not overtake the end of the upload.
+#[test]
+fn upload_ends_before_the_next_request() {
+    check_http_client(
+        "upload_order.cjs",
+        r#"const assert = require('node:assert/strict');
+const http = require('node:http');
+const net = require('node:net');
+setTimeout(()=>process.exit(2),20000);
+const spin = ms => { const end = performance.now()+ms; while (performance.now()<end); };
+let log, upload;
+const server = http.createServer({highWaterMark:1},(req,res)=>{
+  if (req.method==='POST') {
+    upload = req;
+    req.on('end',()=>{
+      assert.equal(req.complete,true);
+      assert.deepEqual(req.trailers,{'x-sum':'1'});
+      log.push('end');
+    });
+    req.on('close',()=>log.push('close'));
+    if (req.url==='/resume') req.resume();
+    if (req.url==='/pause') return req.once('data',()=>{req.pause();res.end('ok')});
+  } else log.push(req.url);
+  res.end('ok');
+});
+const get = path => 'GET '+path+' HTTP/1.1\r\nHost: localhost\r\n\r\n';
+const cases = [
+  // Fewer and more frames than the server reads ahead of the application.
+  ['/ignore',12,''],['/ignore',100,''],['/resume',12,''],['/resume',100,''],
+  // Two frames for the handler. The others fill the read-ahead window.
+  ['/pause',66,''],
+  // The server does not read ahead for these.
+  ['/resume',12,'Expect: 100-continue\r\n'],
+  ['/resume',12,'Connection: Upgrade\r\nUpgrade: x\r\n'],
+];
+const post = (path,frames,head) => 'POST '+path+' HTTP/1.1\r\nHost: localhost\r\n'+head+
+  'Transfer-Encoding: chunked\r\n\r\n'+'1\r\nx\r\n'.repeat(frames)+'0\r\nX-Sum: 1\r\n\r\n';
+const paused = [];
+const run = async () => {
+  for (const [path,frames,head] of cases) for (let i=0;i<20;i++) {
+    log = [];
+    await new Promise((resolve,reject)=>{
+      const socket = net.connect(server.address().port,'127.0.0.1');
+      let text = '', sent = false;
+      socket.on('error',reject);
+      socket.on('data',chunk=>{
+        text += chunk;
+        const replies = text.split('HTTP/1.1 200').length-1;
+        if (replies && !sent) {
+          sent = true;
+          socket.write(get('/next')+get('/last'));
+          // The next request waits for the VM before the reader continues.
+          if (path==='/pause') spin(5),upload.resume();
+        }
+        if (replies===3) socket.destroy(),resolve();
+      });
+      socket.write(post(path,frames,head));
+    });
+    assert.deepEqual(log,['end','close','/next','/last'],paused.length+path+frames+head);
+  }
+};
+server.listen(0,'127.0.0.1',async()=>{
+  await run();
+  // Paused uploads take the half of the budget that is for reading ahead.
+  // The server charges at least 4 KiB for each of their frames.
+  while (paused.length<80) await new Promise((resolve,reject)=>{
+    const socket = net.connect(server.address().port,'127.0.0.1');
+    paused.push(socket);
+    socket.on('error',reject).once('data',resolve);
+    socket.write(post('/pause',100,''));
+  });
+  await run();
+  console.log('ok');
+  process.exit();
+});"#,
+        "ok\n",
+    );
+}
