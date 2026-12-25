@@ -470,8 +470,8 @@ pub unsafe extern "C" fn ibex_jsi_runtime_collect_garbage(rt: *mut IbexJsiRuntim
         return;
     }
     rt.drain_released_handles();
-    if !rt.run_weak_sweep_gc() && rt.collect_major_safepoint_guarded() {
-        rt.last_major_gc.set(rt.vm_ref().heap.major_gcs);
+    if !rt.run_weak_sweep_gc() {
+        let _ = rt.collect_major_safepoint_guarded();
     }
 }
 

@@ -912,6 +912,28 @@ fn external_memory_pressure_relaxes_thresholds_and_updates_index_on_removal() {
         assert_eq!(rt_ref.external_pressure_threshold.get(), 64 * 1024 * 1024);
         assert_eq!(rt_ref.plain_midturn_threshold.get(), floor);
 
+        // 3. A safepoint major GC updates `last_major_gc` so the next between-turn check does not
+        //    misclassify it as a new normal major GC and immediately relax the threshold.
+        ibex_jsi_set_external_memory_pressure(rt, live[0], 0);
+        let ns_drops = AtomicUsize::new(0);
+        let mut plain_big = 0;
+        assert_eq!(ibex_jsi_object_create(rt, &mut plain_big, &mut err), IBEX_JSI_OK);
+        let data = Box::into_raw(Box::new(DropCounter {
+            drops: &ns_drops as *const AtomicUsize,
+        }));
+        assert_eq!(
+            ibex_jsi_native_state_set(rt, plain_big, data.cast(), Some(destroy_drop_counter), &mut err),
+            IBEX_JSI_OK
+        );
+        ibex_jsi_set_external_memory_pressure(rt, plain_big, 32 * 1024 * 1024);
+        assert!(rt_ref.collect_major_safepoint_guarded());
+        assert_eq!(rt_ref.last_major_gc.get(), rt_ref.vm_ref().heap.major_gcs);
+        assert_eq!(rt_ref.plain_midturn_threshold.get(), 64 * 1024 * 1024);
+        ibex_jsi_set_external_memory_pressure(rt, plain_big, 0);
+        rt_ref.maybe_sweep_weak_resources(false);
+        assert_eq!(rt_ref.plain_midturn_threshold.get(), 64 * 1024 * 1024);
+        ibex_jsi_release_handles_batch(rt, &plain_big, 1);
+
         ibex_jsi_release_handles_batch(rt, live.as_ptr(), live.len());
         ibex_jsi_error_free(&mut err);
         ibex_jsi_runtime_destroy(rt);

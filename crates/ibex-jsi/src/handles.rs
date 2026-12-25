@@ -715,8 +715,8 @@ impl IbexJsiRuntime {
         item.bytes
     }
 
-    /// Lower elevated external-pressure thresholds after bytes are released via `0` resets or
-    /// normal major GCs so a transient peak does not delay future sweeps.
+    /// Lower elevated external-pressure thresholds after normal major GCs so a transient peak
+    /// does not delay future sweeps.
     #[inline]
     pub fn relax_external_pressure_thresholds(&self) {
         let total_cap = self
@@ -774,6 +774,7 @@ impl IbexJsiRuntime {
             self.vm_mut().collect_major_at_safepoint().is_ok()
         };
         if collected {
+            self.last_major_gc.set(self.vm_ref().heap.major_gcs);
             self.sweep_dead_native_buffers_if_gc();
             self.update_plain_pressure_threshold_after_major();
             return true;
