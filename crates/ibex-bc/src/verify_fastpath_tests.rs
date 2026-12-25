@@ -324,3 +324,29 @@ fn in_place_leaf_replay_preserves_canonical_error_precedence() {
     assert!(!cache.verified_child(1));
     assert!(!cache.verified_child(2));
 }
+
+#[test]
+fn verify_cache_compact_and_wide_upvalue_demands_roundtrip() {
+    let mut cache = VerifyCache::new(4);
+    let mut lo = UpvalDemands::default();
+    lo.cell.set(0);
+    lo.cell.set(31);
+    lo.value.set(5);
+    cache.set(1, lo, true);
+    assert!(cache.wide.is_none());
+    assert_eq!(cache.get(1), Some(lo));
+    assert!(cache.verified_child(1));
+
+    let mut hi = UpvalDemands::default();
+    hi.cell.set(32);
+    hi.cell.set(200);
+    hi.value.set(127);
+    cache.set(2, hi, false);
+    assert!(cache.wide.is_some());
+    assert_eq!(cache.get(2), Some(hi));
+    assert!(!cache.verified_child(2));
+
+    cache.set(2, hi, true);
+    assert_eq!(cache.get(2), Some(hi));
+    assert!(cache.verified_child(2));
+}

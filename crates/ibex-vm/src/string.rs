@@ -8,6 +8,7 @@ use ibex_heap::{
     LARGE_PAYLOAD_THRESHOLD, OutOfMemory, RootVisitor, StringExternalCell, StringInlineCell,
     StringSliceCell, string_inline_size,
 };
+use crate::atom_index::AtomIndexMap;
 use crate::shape::{FxBuildHasher, FxHashMap, SeededAtomBuildHasher, SeededAtomHashMap};
 use ibex_value::{HeapPtr32, Value};
 
@@ -658,14 +659,14 @@ pub enum AtomKind {
 pub struct AtomTable {
     pub(crate) names: Vec<String>,
     pub(crate) kinds: Vec<AtomKind>,
-    /// Public JS-visible string keys ONLY (`AtomKind::JsString`, valid UTF-8).
-    pub(crate) by_name: SeededAtomHashMap<String, u32>,
+    /// Public JS-visible string keys ONLY (`AtomKind::JsString`, valid UTF-8), indexing `names`.
+    pub(crate) by_name: AtomIndexMap,
     /// Public JS-visible string keys containing unpaired UTF-16 surrogates (disjoint from `by_name`).
     pub(crate) by_utf16: SeededAtomHashMap<Box<[u16]>, u32>,
     /// Exact UTF-16 code units for atoms containing unpaired surrogates (`names[id]` holds lossy UTF-8 for diagnostics).
     pub(crate) utf16_names: FxHashMap<u32, Box<[u16]>>,
     /// VM-internal named slot keys ONLY (`AtomKind::Internal`), unreachable from JS string lookup.
-    pub(crate) by_internal: SeededAtomHashMap<String, u32>,
+    pub(crate) by_internal: AtomIndexMap,
     /// JS `Symbol` property keys ONLY (`AtomKind::Symbol`), unreachable from JS string lookup.
     pub(crate) by_symbol: FxHashMap<ibex_value::SymbolId, u32>,
     /// Cached heap string cells for atoms that have been materialized into JS values.
@@ -688,11 +689,11 @@ pub struct AtomTable {
 }
 
 impl AtomTable {
-    /// Conservative per-atom byte accounting: 2× string bytes (`names` + map key) +
-    /// `Vec<String>`/`HashMap` entry/`cells` overhead.
+    /// Conservative per-atom byte accounting: single `String` payload in `names` +
+    /// `Vec<String>`/`AtomKind`/`cells`/index-bucket overhead.
     #[inline]
     pub const fn entry_cost(byte_len: usize) -> usize {
-        byte_len.saturating_mul(2).saturating_add(96)
+        byte_len.saturating_add(72)
     }
 
     pub fn new() -> Self {
@@ -704,10 +705,10 @@ impl AtomTable {
         Self {
             names: Vec::with_capacity(cap),
             kinds: Vec::with_capacity(cap),
-            by_name: SeededAtomHashMap::with_capacity_and_hasher(cap, seed),
+            by_name: AtomIndexMap::with_capacity_and_hasher(cap, seed),
             by_utf16: SeededAtomHashMap::with_hasher(seed),
             utf16_names: FxHashMap::with_hasher(FxBuildHasher),
-            by_internal: SeededAtomHashMap::with_capacity_and_hasher(32, seed),
+            by_internal: AtomIndexMap::with_capacity_and_hasher(32, seed),
             by_symbol: FxHashMap::with_capacity_and_hasher(32, FxBuildHasher),
             cells: Vec::with_capacity(cap),
             allocated_bytes: 0,
@@ -775,20 +776,18 @@ impl AtomTable {
         let id = self.names.len() as u32;
         match kind {
             AtomKind::JsString => {
-                if self.by_name.contains_key(&s) {
+                if self.by_name.contains_key(&self.names, &s) {
                     return Err(crate::vm::VmError::Verify(
                         "duplicate IBS0 JsString atom key".into(),
                     ));
                 }
-                self.by_name.insert(s.clone(), id);
             }
             AtomKind::Internal => {
-                if self.by_internal.contains_key(&s) {
+                if self.by_internal.contains_key(&self.names, &s) {
                     return Err(crate::vm::VmError::Verify(
                         "duplicate IBS0 Internal atom key".into(),
                     ));
                 }
-                self.by_internal.insert(s.clone(), id);
             }
             AtomKind::Symbol(sym) => {
                 if self.by_symbol.contains_key(&sym) {
@@ -796,7 +795,6 @@ impl AtomTable {
                         "duplicate IBS0 Symbol atom key".into(),
                     ));
                 }
-                self.by_symbol.insert(sym, id);
             }
             AtomKind::Private => {}
         }
@@ -806,6 +804,14 @@ impl AtomTable {
         self.names.push(s);
         self.kinds.push(kind);
         self.cells.push(cell);
+        match kind {
+            AtomKind::JsString => self.by_name.insert(&self.names, id),
+            AtomKind::Internal => self.by_internal.insert(&self.names, id),
+            AtomKind::Symbol(sym) => {
+                self.by_symbol.insert(sym, id);
+            }
+            AtomKind::Private => {}
+        }
         Ok(())
     }
 
@@ -845,7 +851,7 @@ impl AtomTable {
 
     /// Intern a VM-internal named slot (`\0#...` / `\0@...`), completely disjoint from JS string keys.
     pub fn intern_internal(&mut self, s: &str) -> u32 {
-        if let Some(&id) = self.by_internal.get(s) {
+        if let Some(id) = self.by_internal.get(&self.names, s) {
             return id;
         }
         let delta = Self::entry_cost(s.len());
@@ -858,7 +864,7 @@ impl AtomTable {
         let id = self.names.len() as u32;
         self.names.push(s.to_owned());
         self.kinds.push(AtomKind::Internal);
-        self.by_internal.insert(s.to_owned(), id);
+        self.by_internal.insert(&self.names, id);
         self.cells.push(HeapPtr32::NULL);
         self.allocated_bytes = self.allocated_bytes.saturating_add(delta);
         id
@@ -867,7 +873,7 @@ impl AtomTable {
     /// Look up a VM-internal named slot without creating it.
     #[inline]
     pub fn lookup_internal(&self, s: &str) -> Option<u32> {
-        self.by_internal.get(s).copied()
+        self.by_internal.get(&self.names, s)
     }
 
     /// Intern an unforgeable JS `Symbol` property key, completely disjoint from JS string keys.
@@ -972,7 +978,7 @@ impl AtomTable {
 
     /// Fallible, cap-checked JS string atom interning charged directly to `heap.charge_aux(...)`.
     pub fn try_intern(&mut self, heap: &mut Heap, s: &str) -> Result<u32, OutOfMemory> {
-        if let Some(&id) = self.by_name.get(s) {
+        if let Some(id) = self.by_name.get(&self.names, s) {
             self.sync_to_heap(heap)?;
             return Ok(id);
         }
@@ -988,7 +994,7 @@ impl AtomTable {
         let id = self.names.len() as u32;
         self.names.push(s.to_owned());
         self.kinds.push(AtomKind::JsString);
-        self.by_name.insert(s.to_owned(), id);
+        self.by_name.insert(&self.names, id);
         self.cells.push(HeapPtr32::NULL);
         self.allocated_bytes = self.allocated_bytes.saturating_add(delta);
         self.charged_bytes = self.allocated_bytes;
@@ -998,7 +1004,7 @@ impl AtomTable {
     /// Intern a public JS string property key (strictly `AtomKind::JsString`, disjoint from
     /// internal slots and symbols).
     pub fn intern(&mut self, s: &str) -> u32 {
-        if let Some(&id) = self.by_name.get(s) {
+        if let Some(id) = self.by_name.get(&self.names, s) {
             return id;
         }
         let delta = Self::entry_cost(s.len());
@@ -1011,7 +1017,7 @@ impl AtomTable {
         let id = self.names.len() as u32;
         self.names.push(s.to_owned());
         self.kinds.push(AtomKind::JsString);
-        self.by_name.insert(s.to_owned(), id);
+        self.by_name.insert(&self.names, id);
         self.cells.push(HeapPtr32::NULL);
         self.allocated_bytes = self.allocated_bytes.saturating_add(delta);
         id
@@ -1149,7 +1155,7 @@ impl AtomTable {
     }
 
     pub fn lookup(&self, s: &str) -> Option<u32> {
-        self.by_name.get(s).copied()
+        self.by_name.get(&self.names, s)
     }
 
     /// Fast in-place rewind when `self` was initialized from `tmpl` (atoms are strictly append-only).
@@ -1157,23 +1163,24 @@ impl AtomTable {
         let target = tmpl.names.len();
         while self.names.len() > target {
             let id = (self.names.len() - 1) as u32;
-            if let (Some(name), Some(kind)) = (self.names.pop(), self.kinds.pop()) {
+            if let Some(kind) = self.kinds.pop() {
                 match kind {
                     AtomKind::JsString => {
                         if let Some(u16s) = self.utf16_names.remove(&id) {
                             self.by_utf16.remove(&u16s);
                         } else {
-                            self.by_name.remove(&name);
+                            self.by_name.remove(&self.names, id);
                         }
                     }
                     AtomKind::Internal => {
-                        self.by_internal.remove(&name);
+                        self.by_internal.remove(&self.names, id);
                     }
                     AtomKind::Symbol(sym) => {
                         self.by_symbol.remove(&sym);
                     }
                     AtomKind::Private => {}
                 }
+                self.names.pop();
             }
         }
         self.cells.clear();

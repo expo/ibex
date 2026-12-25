@@ -92,7 +92,6 @@ pub(crate) fn projectable(vm: &Vm, closure: Value, argc: usize) -> Option<Projec
         || meta.flags & NON_SIMPLE_GETTER_FLAGS != 0
         || func.code.is_null()
         || func.aot_fn.is_some()
-        || !*module.verified.get(id)?
         || needed > 12
         || prev == 0
         || prev + 1 >= vm.roots.frames.len()

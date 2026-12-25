@@ -611,7 +611,7 @@ fn read_array_elem_for_json(
     }
     let idx_str = idx.to_string();
     if !cur_has_props && array_proto_chain_is_ordinary(vm, cur_arr) {
-        let Some(&a_i) = vm.roots.atoms.by_name.get(idx_str.as_str()) else {
+        let Some(a_i) = vm.roots.atoms.lookup(idx_str.as_str()) else {
             return Ok(Value::UNDEFINED);
         };
         return crate::object::get_prop_result(vm, cur_arr_val, a_i, None);

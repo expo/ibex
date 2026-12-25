@@ -354,12 +354,12 @@ impl Vm {
         writeln!(writer, "# ibex-pgo-feedback v1")?;
         writeln!(writer, "# hash={hash:016x}")?;
         writeln!(writer, "# fn_count={}", module.funcs.len())?;
-        for (fn_id, &is_ver) in module.verified.iter().enumerate() {
-            if !is_ver {
+        for fn_id in 0..module.funcs.len() {
+            if !module.is_verified(fn_id) {
                 continue;
             }
             writeln!(writer, "fn {fn_id}")?;
-            let Some(pics) = module.ics_storage.get(&(fn_id as u32)) else {
+            let Some(pics) = module.ics(fn_id as u32) else {
                 continue;
             };
             for (slot, pic) in pics.iter().enumerate() {

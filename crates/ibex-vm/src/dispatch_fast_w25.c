@@ -1064,6 +1064,10 @@ uint64_t ibex_jit_get_length(VmState *vm, uint64_t ov) {
                         uint32_t gfid = (uint32_t)(gch >> 32);
                         if (gmod == vm->cur_module_id && gfid < vm->num_funcs) {
                             FuncExecMeta *gfm = &vm->funcs[gfid];
+                            /* @ref LLP 0032.003#2.1 — retry at GetLength before
+                             * calling JavaScript. Dispatch owns lazy verification
+                             * and the resumable getter frame for a finite grant. */
+                            if (gfm->code == NULL) return ETAG_EMPTY;
                             CallFrame *caller_fp = vm->fp;
                             CallFrame *nxt = caller_fp + 1;
                             uint64_t *new_regs = caller_fp->regs + caller_fp->num_regs;
@@ -1071,10 +1075,7 @@ uint64_t ibex_jit_get_length(VmState *vm, uint64_t ov) {
                             if ((gfm->flags & FUNC_FLAG_CLASS_CTOR) == 0u
                                 && nxt < vm->frames_end
                                 && (size_t)(vm->reg_stack_end - new_regs) >= (size_t)gnregs) {
-                                /* @ref LLP 0032.003#2.1 — retry at GetLength before
-                                 * calling JavaScript. Dispatch owns lazy verification
-                                 * and the resumable getter frame for a finite grant. */
-                                if (gfm->code == NULL || vm->fuel_remaining_u64 != UINT64_MAX
+                                if (vm->fuel_remaining_u64 != UINT64_MAX
                                     || vm->fuel_budget_left <= 1u) return ETAG_EMPTY;
                                 uint32_t budget = vm->fuel_budget_left - 1u;
                                 if (gnregs > 0u) fill_undef_regs(new_regs, 0u, gnregs);

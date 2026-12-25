@@ -70,14 +70,14 @@
                         vm->status = DISPATCH_VERIFY_ERR; vm->fp = fp; return DISPATCH_VERIFY_ERR; \
                     } \
                     FuncExecMeta *_fm = &vm->funcs[_fn_id]; \
+                    const uint8_t *_code = _fm->code; \
+                    if (__builtin_expect(_code == NULL, 0)) { \
+                        if (allow_retry_) { slow_fn_id = _fn_id; goto L_verify_and_retry; } \
+                        PREP_SLOW(); _code = ibex_slow_verify_fn(vm, _fn_id); \
+                        if (!_code) return vm->status; \
+                        cage = vm->cage_base; \
+                    } \
                     if (__builtin_expect((_fm->flags & FUNC_FLAG_CLASS_CTOR) == 0u, 1)) { \
-                        const uint8_t *_code = _fm->code; \
-                        if (__builtin_expect(_code == NULL, 0)) { \
-                            if (allow_retry_) { slow_fn_id = _fn_id; goto L_verify_and_retry; } \
-                            PREP_SLOW(); _code = ibex_slow_verify_fn(vm, _fn_id); \
-                            if (!_code) return vm->status; \
-                            cage = vm->cage_base; \
-                        } \
                         CallFrame *_nxt = fp + 1; \
                         uint64_t *new_regs = regs + fp->num_regs; \
                         uint16_t nregs = _fm->num_regs; \

@@ -74,13 +74,13 @@ IBEX_ALWAYS_INLINE int32_t aot_compact_call_finish(
                 uint32_t cfid = (uint32_t)(cw0 >> 32);
                 if (__builtin_expect(cfid < vm->num_funcs, 1)) {
                     FuncExecMeta *cfm = &vm->funcs[cfid];
+                    vm->fp = fp;
+                    vm->cur_ip = fm->code + pc;
+                    if (__builtin_expect(cfm->code == NULL, 0)) {
+                        if (!ibex_slow_verify_fn(vm, cfid)) return vm->status;
+                        cfm = &vm->funcs[cfid];
+                    }
                     if (__builtin_expect((cfm->flags & FUNC_FLAG_CLASS_CTOR) == 0u, 1)) {
-                        vm->fp = fp;
-                        vm->cur_ip = fm->code + pc;
-                        if (__builtin_expect(cfm->code == NULL, 0)) {
-                            if (!ibex_slow_verify_fn(vm, cfid)) return vm->status;
-                            cfm = &vm->funcs[cfid];
-                        }
                         CallFrame *nxt = fp + 1;
                         uint64_t *nr = fp->regs + fp->num_regs;
                         uint16_t nregs = cfm->num_regs;

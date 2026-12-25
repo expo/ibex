@@ -53,7 +53,10 @@ fn cold_start_delays_once_and_preserves_partial_counts() {
         let counters = &module.jit_hotness;
         let tiny = if wait == 1023 { 1023 } else { 31 };
         let small_wait = |n| {
-            module.funcs.iter().zip(counters.iter()).any(|(f, &w)| f.num_regs <= 4 && w == n)
+            counters
+                .iter()
+                .enumerate()
+                .any(|(i, &w)| module.function_num_regs(i).is_some_and(|r| r <= 4) && w == n)
         };
         assert!(small_wait(tiny));
         if dormant > 0 {

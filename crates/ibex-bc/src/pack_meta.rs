@@ -395,19 +395,59 @@ pub(crate) fn decode_func_num_upvalues(bytes: &[u8], hdr: &IbcHeader, id: u32) -
         let w2 = rd_u32(b, 8);
         Some(((w2 >> 14) & 0x3f) as u16)
     } else {
-        let ov_idx = (w0 & 0x7fff_ffff) as usize;
-        let ov_hdr_off = (hdr.funcs_off as usize)
-            .checked_add((hdr.num_functions as usize).checked_mul(SMALL_FUNC_META_SIZE)?)?;
-        let ov_count = rd_u32(bytes.get(ov_hdr_off..ov_hdr_off.checked_add(4)?)?, 0) as usize;
-        if ov_idx >= ov_count {
-            return None;
-        }
-        let off = ov_hdr_off
-            .checked_add(4)?
-            .checked_add(ov_idx.checked_mul(OVERFLOW_FUNC_META_SIZE)?)?;
-        let ob = bytes.get(off..off.checked_add(OVERFLOW_FUNC_META_SIZE)?)?;
+        let ob = decode_overflow_entry(bytes, hdr, w0 & 0x7fff_ffff)?;
         Some(rd_u16(ob, 18))
     }
+}
+
+pub(crate) fn decode_func_flags(bytes: &[u8], hdr: &IbcHeader, id: u32) -> Option<u16> {
+    if id >= hdr.num_functions {
+        return None;
+    }
+    let small_off = (hdr.funcs_off as usize)
+        .checked_add((id as usize).checked_mul(SMALL_FUNC_META_SIZE)?)?;
+    let b = bytes.get(small_off..small_off.checked_add(SMALL_FUNC_META_SIZE)?)?;
+    let w0 = rd_u32(b, 0);
+    if (w0 & (1u32 << 31)) == 0 {
+        let w2 = rd_u32(b, 8);
+        let flags_lo = ((w2 >> 20) & 0x7f) as u16;
+        let spec_len = ((w2 >> 27) & 0x1f) as u16;
+        Some(flags_lo | (spec_len << 8))
+    } else {
+        let ob = decode_overflow_entry(bytes, hdr, w0 & 0x7fff_ffff)?;
+        Some(rd_u16(ob, 20))
+    }
+}
+
+pub(crate) fn decode_func_num_regs(bytes: &[u8], hdr: &IbcHeader, id: u32) -> Option<u16> {
+    if id >= hdr.num_functions {
+        return None;
+    }
+    let small_off = (hdr.funcs_off as usize)
+        .checked_add((id as usize).checked_mul(SMALL_FUNC_META_SIZE)?)?;
+    let b = bytes.get(small_off..small_off.checked_add(SMALL_FUNC_META_SIZE)?)?;
+    let w0 = rd_u32(b, 0);
+    if (w0 & (1u32 << 31)) == 0 {
+        Some((((w0 >> 22) & 0xff) as u16) + 1)
+    } else {
+        let ob = decode_overflow_entry(bytes, hdr, w0 & 0x7fff_ffff)?;
+        Some(rd_u16(ob, 12))
+    }
+}
+
+#[inline]
+fn decode_overflow_entry<'a>(bytes: &'a [u8], hdr: &IbcHeader, ov_idx: u32) -> Option<&'a [u8]> {
+    let ov_hdr_off = (hdr.funcs_off as usize)
+        .checked_add((hdr.num_functions as usize).checked_mul(SMALL_FUNC_META_SIZE)?)?;
+    let ov_count = rd_u32(bytes.get(ov_hdr_off..ov_hdr_off.checked_add(4)?)?, 0) as usize;
+    let ov_idx = ov_idx as usize;
+    if ov_idx >= ov_count {
+        return None;
+    }
+    let off = ov_hdr_off
+        .checked_add(4)?
+        .checked_add(ov_idx.checked_mul(OVERFLOW_FUNC_META_SIZE)?)?;
+    bytes.get(off..off.checked_add(OVERFLOW_FUNC_META_SIZE)?)
 }
 
 fn decode_func_meta_inner(

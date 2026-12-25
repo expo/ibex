@@ -243,41 +243,31 @@ impl Vm {
                 // @ref LLP 0007.004#22-selective-pic-pruning-on-shapetablerewind_to-cratesibex-vmsrcrealm_templaters — preserve template & synth PICs
                 // @ref LLP 0007.014#22-unverified-function-pic-skip-in-realmtemplatereset-realm_templaters — skip unverified functions whose PICs are guaranteed empty
                 if prune_ics {
-                    for (&fi, slice) in m.ics_storage.iter_mut() {
-                        if !m.verified[fi as usize] {
-                            continue;
-                        }
-                        for pic in slice.iter_mut() {
-                            for e in &mut pic.entries {
-                                let sh = e.shape_id;
-                                if sh != 0 {
-                                    let kind = e.kind_epoch & 0xff;
-                                    let reclaimed_recv = sh >= base_shapes && sh < 0xFFFF_FF00;
-                                    let reclaimed_add = (kind == crate::abi::PIC_ADD_INLINE
-                                        || kind == crate::abi::PIC_ADD_OVERFLOW)
-                                        && e.aux_u32 >= base_shapes;
-                                    let non_snapshot_holder = matches!(
-                                        kind,
-                                        crate::abi::PIC_PROTO_INLINE
-                                            | crate::abi::PIC_PROTO_OVERFLOW
-                                            | crate::abi::PIC_PROTO_GETTER
-                                            | crate::abi::PIC_PROTO_SETTER
-                                    ) && !((e.aux_u32 >= 8 && e.aux_u32 < tmpl_end)
-                                        || (e.aux_u32 >= old_start && e.aux_u32 < old_end));
-                                    if reclaimed_recv || reclaimed_add || non_snapshot_holder {
-                                        *e = crate::abi::PicEntry::default();
-                                    }
+                    m.ic_arena.for_each_pic_mut(|pic| {
+                        for e in &mut pic.entries {
+                            let sh = e.shape_id;
+                            if sh != 0 {
+                                let kind = e.kind_epoch & 0xff;
+                                let reclaimed_recv = sh >= base_shapes && sh < 0xFFFF_FF00;
+                                let reclaimed_add = (kind == crate::abi::PIC_ADD_INLINE
+                                    || kind == crate::abi::PIC_ADD_OVERFLOW)
+                                    && e.aux_u32 >= base_shapes;
+                                let non_snapshot_holder = matches!(
+                                    kind,
+                                    crate::abi::PIC_PROTO_INLINE
+                                        | crate::abi::PIC_PROTO_OVERFLOW
+                                        | crate::abi::PIC_PROTO_GETTER
+                                        | crate::abi::PIC_PROTO_SETTER
+                                ) && !((e.aux_u32 >= 8 && e.aux_u32 < tmpl_end)
+                                    || (e.aux_u32 >= old_start && e.aux_u32 < old_end));
+                                if reclaimed_recv || reclaimed_add || non_snapshot_holder {
+                                    *e = crate::abi::PicEntry::default();
                                 }
                             }
                         }
-                    }
+                    });
                 } else if !keep_ics {
-                    for (&fi, slice) in m.ics_storage.iter_mut() {
-                        if !m.verified[fi as usize] {
-                            continue;
-                        }
-                        slice.fill(Pic4::default());
-                    }
+                    m.ic_arena.clear_all();
                 }
                 for (fi, &aot_fn) in tm.aot_fns.iter().enumerate() {
                     if let Some(entry) = aot_fn {
@@ -360,24 +350,22 @@ impl Vm {
                     header: tm.header,
                 };
                 let base_ptr = tm.bytes.as_ptr();
-                let mut funcs = Vec::with_capacity(nf);
-                let mut ics_storage = std::collections::HashMap::new();
-                let mut verified = Vec::with_capacity(nf);
+                // SAFETY: all-zero `FuncExecMeta` matches `FuncExecMeta::default()`.
+                let mut funcs = unsafe {
+                    crate::modules_rt::ic_arena::alloc_zeroed_boxed_slice::<FuncExecMeta>(nf)
+                };
+                let mut ic_arena = crate::modules_rt::ic_arena::IcArena::default();
                 for i in 0..nf {
+                    let code = match tm.verified_code_offsets[i] {
+                        Some(off) => unsafe { base_ptr.add(off) },
+                        None => core::ptr::null(),
+                    };
+                    if code.is_null() && tm.aot_fns[i].is_none() {
+                        continue;
+                    }
                     let meta = view.function_meta(i as u32).expect("verified template fn meta");
-                    let (code, is_ver) = match tm.verified_code_offsets[i] {
-                        Some(off) => (unsafe { base_ptr.add(off) }, true),
-                        None => (core::ptr::null(), false),
-                    };
-                    let ics_ptr = if is_ver || tm.aot_fns[i].is_some() {
-                        let mut b = vec![Pic4::default(); (meta.num_ics as usize).max(1)].into_boxed_slice();
-                        let p = b.as_mut_ptr();
-                        ics_storage.insert(i as u32, b);
-                        p
-                    } else {
-                        core::ptr::null_mut()
-                    };
-                    funcs.push(FuncExecMeta {
+                    let ics_ptr = ic_arena.alloc(meta.num_ics as usize);
+                    funcs[i] = FuncExecMeta {
                         code,
                         ics: ics_ptr,
                         loop_operands: [0; size_of::<usize>()],
@@ -390,8 +378,7 @@ impl Vm {
                         pad0: 0,
                         ctor_inline_cap: 0,
                         pad1: 0,
-                    });
-                    verified.push(is_ver);
+                    };
                 }
                 let obj_slots = tm.obj_tmpl_slots.clone();
                 let obj_tmpls: Box<[ObjTmplEntry]> = tm
@@ -448,19 +435,18 @@ impl Vm {
                     source_files: Vec::new(),
                     bytes: tm.bytes.clone(),
                     header: tm.header,
-                    funcs: funcs.into_boxed_slice(),
-                    ics_storage,
+                    funcs,
+                    ic_arena,
                     consts: Arc::clone(&tm.consts),
-                    mod_str_atoms: tm.mod_str_atoms.clone(),
+                    mod_str_atoms: tm.mod_str_atoms.clone().into_boxed_slice(),
                     obj_tmpls,
                     arr_tmpls,
                     arr_tmpl_doubles: arr_doubles,
                     verify_cache: ibex_bc::VerifyCache::new(if tm.preverified {
                         0
                     } else {
-                        verified.len()
+                        nf
                     }),
-                    verified,
                     preverified: tm.preverified,
                     #[cfg(feature = "aot-turns")]
                     turn_image: Default::default(),
