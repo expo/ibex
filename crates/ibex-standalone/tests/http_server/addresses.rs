@@ -1161,7 +1161,7 @@ fn upload_ends_before_the_next_request() {
         r#"const assert = require('node:assert/strict');
 const http = require('node:http');
 const net = require('node:net');
-const guard = setTimeout(()=>process.exit(2),20000);
+setTimeout(()=>process.exit(2),20000);
 const spin = ms => { const end = performance.now()+ms; while (performance.now()<end); };
 let log, upload;
 const server = http.createServer({highWaterMark:1},(req,res)=>{
@@ -1188,7 +1188,10 @@ const cases = [
   ['/resume',12,'Expect: 100-continue\r\n'],
   ['/resume',12,'Connection: Upgrade\r\nUpgrade: x\r\n'],
 ];
-server.listen(0,'127.0.0.1',async()=>{
+const post = (path,frames,head) => 'POST '+path+' HTTP/1.1\r\nHost: localhost\r\n'+head+
+  'Transfer-Encoding: chunked\r\n\r\n'+'1\r\nx\r\n'.repeat(frames)+'0\r\nX-Sum: 1\r\n\r\n';
+const paused = [];
+const run = async () => {
   for (const [path,frames,head] of cases) for (let i=0;i<20;i++) {
     log = [];
     await new Promise((resolve,reject)=>{
@@ -1206,12 +1209,24 @@ server.listen(0,'127.0.0.1',async()=>{
         }
         if (replies===3) socket.destroy(),resolve();
       });
-      socket.write('POST '+path+' HTTP/1.1\r\nHost: localhost\r\n'+head+'Transfer-Encoding: chunked\r\n\r\n'+
-        '1\r\nx\r\n'.repeat(frames)+'0\r\nX-Sum: 1\r\n\r\n');
+      socket.write(post(path,frames,head));
     });
-    assert.deepEqual(log,['end','close','/next','/last'],path+frames+head);
+    assert.deepEqual(log,['end','close','/next','/last'],paused.length+path+frames+head);
   }
-  server.close(()=>{clearTimeout(guard);console.log('ok')});
+};
+server.listen(0,'127.0.0.1',async()=>{
+  await run();
+  // Paused uploads take the half of the budget that is for reading ahead.
+  // The server charges at least 4 KiB for each of their frames.
+  while (paused.length<80) await new Promise((resolve,reject)=>{
+    const socket = net.connect(server.address().port,'127.0.0.1');
+    paused.push(socket);
+    socket.on('error',reject).once('data',resolve);
+    socket.write(post('/pause',100,''));
+  });
+  await run();
+  console.log('ok');
+  process.exit();
 });"#,
         "ok\n",
     );

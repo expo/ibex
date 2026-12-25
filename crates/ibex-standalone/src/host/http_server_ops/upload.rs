@@ -241,8 +241,11 @@ pub(super) fn rejected(status: StatusCode) -> hyper::Response<HyperRespBody> {
     )
 }
 
-async fn reserve(cfg: &ServerConfig, units: usize) -> Result<OwnedSemaphorePermit, StatusCode> {
-    cfg.body_budget
+async fn reserve(
+    budget: &Arc<Semaphore>,
+    units: usize,
+) -> Result<OwnedSemaphorePermit, StatusCode> {
+    budget
         .clone()
         .acquire_many_owned(units as u32)
         .await
@@ -278,7 +281,7 @@ pub(super) async fn collect(
                 }
                 let units = len.div_ceil(BODY_BUDGET_UNIT);
                 if units > charged {
-                    permits.push(reserve(cfg, units - charged).await?);
+                    permits.push(reserve(&cfg.body_budget, units - charged).await?);
                     charged = units;
                 }
                 bytes.extend_from_slice(&data);
@@ -368,17 +371,22 @@ impl Input {
 
     async fn charge(
         &self,
-        cfg: &ServerConfig,
+        budget: &Arc<Semaphore>,
         len: usize,
     ) -> Result<OwnedSemaphorePermit, StatusCode> {
-        let units = len.div_ceil(BODY_BUDGET_UNIT);
-        if cfg.body_budget.available_permits() > READ_AHEAD_RESERVE + units
-            && let Ok(permit) = cfg.body_budget.clone().try_acquire_many_owned(units as u32)
+        let mut units = len.div_ceil(BODY_BUDGET_UNIT);
+        if budget.available_permits() > READ_AHEAD_RESERVE + units
+            && let Ok(permit) = budget.clone().try_acquire_many_owned(units as u32)
         {
             return Ok(permit);
         }
-        self.slot.demanded().await;
-        reserve(cfg, units).await
+        self.slot.admit(|ahead| ahead.complete).await;
+        // What is left of a complete body is in memory already. Pass it on
+        // without using the half of the budget that is kept for reads.
+        if self.slot.ahead.lock().unwrap().complete {
+            units = 0;
+        }
+        reserve(budget, units).await
     }
 
     fn trailers(&self, trailers: &http::HeaderMap) -> Vec<(String, String)> {
@@ -411,7 +419,7 @@ impl Input {
         while let Some(frame) = self.next(&mut body, conn, id).await? {
             match frame.into_data() {
                 Ok(data) => {
-                    let permit = self.charge(cfg, data.len()).await?;
+                    let permit = self.charge(&cfg.body_budget, data.len()).await?;
                     self.slot.put(id, tx, Part::Data(data, permit), None)?;
                 }
                 Err(frame) => {
@@ -568,14 +576,21 @@ mod tests {
     use super::*;
     use futures_util::FutureExt;
 
-    // @ref LLP 0019.003#5-http-server — `charge` waits here before it uses
-    // the half of the budget that is kept for reads.
+    // @ref LLP 0019.003#5-http-server — frames that nobody has read stay out
+    // of the half of the budget that is kept for reads.
     #[tokio::test]
-    async fn a_complete_body_still_waits_for_a_read_to_use_the_reserve() {
-        let slot = Slot::default();
-        slot.complete().await;
-        assert!(slot.demanded().now_or_never().is_none());
-        slot.ahead.lock().unwrap().wanted = true;
-        assert!(slot.demanded().now_or_never().is_some());
+    async fn unread_frames_leave_the_reserve_alone() {
+        let input = Input {
+            capture: None,
+            slot: Default::default(),
+            window: READ_AHEAD,
+        };
+        let budget = Arc::new(Semaphore::new(READ_AHEAD_RESERVE));
+        assert!(input.charge(&budget, 1).now_or_never().is_none());
+        // The next request has started, so the rest of this body passes.
+        input.slot.complete().await;
+        let permit = input.charge(&budget, 1).now_or_never().unwrap().unwrap();
+        assert_eq!(permit.num_permits(), 0);
+        assert_eq!(budget.available_permits(), READ_AHEAD_RESERVE);
     }
 }
