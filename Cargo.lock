@@ -1195,6 +1195,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "ibex-jsi"
+version = "0.1.0"
+dependencies = [
+ "ibex-bc",
+ "ibex-compile",
+ "ibex-heap",
+ "ibex-value",
+ "ibex-vm",
+ "libc",
+]
+
+[[package]]
 name = "ibex-mobile-size"
 version = "0.1.0"
 dependencies = [

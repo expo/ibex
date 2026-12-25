@@ -19,18 +19,9 @@ To reproduce it, change the client in
 request 30 ms after the first two. Node prints `ok`. Ibex handles `/first` and
 `/abort`, then waits until the guard timer exits with status 2.
 
-The unchanged test sometimes fails with status 2 on the Windows stub job. It
-did so at 66445833 and c2f42d72, and passed in the other runs of 23 and 24
-December. A slow machine is unlikely: 6,000 runs
-under load on an arm64 Mac all passed, and the slowest took 131 ms against a
-guard of 3,000 ms. Print `seen` when the guard fires before changing its limit.
-
-**Trace, 25 December.** The failure is a race, and it also happens on Linux x64. With 40
-copies running at once and the guard raised to 25 seconds, 6 of 1,000 runs of
-`main` never handled `/last`. The other 994 finished within 3 seconds.
-
-In all five hangs that I traced, `/first` had finished before `/abort` reached
-its handler. `res.destroy()` then closed the connection before `/last` was
-dispatched, although the client had sent all three requests in one write. Most
-runs in that order still pass. The client got the reply to `/first`, and
-no connection was left open.
+The unchanged test also failed at times on the Windows stub job. The three
+requests arrived in one read, but the network thread sent them to the VM one by
+one, and `/abort` could close the connection before `/last` was sent. On a Dell
+XPS 17 limited to one core about half of the runs failed, on two cores 20% and
+on four cores 1%. Requests from one read are now delivered as one event, so only
+the case above remains.

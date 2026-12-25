@@ -664,11 +664,7 @@ pub fn dispatch_proc(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Valu
                 }
                 return Err(throw_io(vm, "__ibex_embedded_exit"));
             }
-            let _ = EVENT_LOOP.try_with(|el| {
-                if let Ok(mut el) = el.try_borrow_mut() {
-                    el.shutdown_network();
-                }
-            });
+            drop(EVENT_LOOP.try_with(|el| Some(el.try_borrow_mut().ok()?.close())));
             // Explicit process.exit bypasses the source VM's destructors.
             #[cfg(feature = "builder")]
             super::source_loader::flush_compile_cache(vm);

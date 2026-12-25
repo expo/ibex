@@ -20,6 +20,10 @@ standalone host has the explicit scope trade below.
   Keep `.ibx.ts` C11 leaves. Delete the JS C11 transpiler when SSA becomes the default.
 - **Exact2 or legacy Ibex compatibility.** Clean break for Exact3 (`expo/exact3`) only; no
   Hermes/JSI shims or legacy Ibex runtime APIs.
+  **Scope trade (2026-12-24, LLP 0038).** `crates/ibex-jsi` opens a standalone
+  `facebook::jsi::Runtime` adapter crate to unblock running React Native 0.89+ and Expo SDK 59+
+  apps and `expo-modules-jsi` benchmarks on `ibex-vm`, keeping JSI and C++ code strictly out
+  of `ibex-vm` and core crates. By owner decision, no doing-list item was retired.
 - **Node runtime authority in embedded Exact3, a Bun runtime, package management,
   or V8 binary compatibility.** Standalone remains a separate trusted leaf. LLP 0019
   opened it for prebuilt CLIs and LLP 0019.002 added a bounded Web listener.
@@ -45,6 +49,12 @@ standalone host has the explicit scope trade below.
   `eval` in trusted standalone source files. Retire the quoted-token
   decoder and the special compiler rewrite for generated parameter lists.
   Keep runtime compilation out of embedded hosts and packaged stubs.
+  **Scope trade (2026-12-24, LLP 0038).** `crates/ibex-jsi` enables its optional `compiler`
+  feature by default so React Native development bundles and `expo-modules-jsi` tests can
+  evaluate JS source through JSI; release apps shipping precompiled `.ibc` bytecode build
+  with `--no-default-features --features intl,web-apis` (`--no-compiler`). Core `ibex-vm` and
+  other embedded hosts remain free of runtime compilation. By owner decision, no doing-list item
+  was retired.
 - **A Contract interpreter.** Open as a future question with low confidence; do not design
   or complicate the JS VM for Contract execution unless proven worthwhile.
 - **Lazy `RecordView` proxy objects for Contract rows.** Eagerly materialize small flat rows

@@ -436,7 +436,13 @@ export function main() {
         let status = child.wait().unwrap();
         results.push((status.code(), exe.exists()));
     }
-    fs::remove_dir_all(dir).unwrap();
+    // Windows can keep the program open for a moment after it exits.
+    for _ in 0..100 {
+        if fs::remove_dir_all(&dir).is_ok() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
     if cancel_build {
         assert_eq!(results, [(Some(0xc000013au32 as i32), false); 2]);
     } else {
