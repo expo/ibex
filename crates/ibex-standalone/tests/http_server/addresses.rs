@@ -1151,3 +1151,38 @@ console.log("ok");
     assert!(out.status.success(), "{out:?}");
     assert_eq!(String::from_utf8(out.stdout).unwrap(), "ok\n");
 }
+
+// @ref LLP 0019.003#5-http-server — requests from one read are handled in
+// one turn, whatever the timing of the network thread.
+#[test]
+fn requests_that_arrive_together_share_a_turn() {
+    check_http_client(
+        "together.cjs",
+        r#"const assert = require('node:assert/strict');
+const http = require('node:http');
+const net = require('node:net');
+const paths = Array.from({length:10},(_,i)=>'/'+i);
+let ticks = 0;
+const seen = [];
+const server = http.createServer((req,res)=>{
+  // No tick runs between the handlers, so none of them can close the
+  // connection before the others have started.
+  seen.push([req.url,ticks]);
+  process.nextTick(()=>{ticks++;res.end(req.url)});
+});
+server.listen(0,'127.0.0.1',()=>{
+  const socket = net.connect(server.address().port,'127.0.0.1');
+  let text = '';
+  socket.setEncoding('latin1').on('data',chunk=>{
+    text += chunk;
+    if (!text.endsWith('/9')) return;
+    assert.deepEqual(seen,paths.map(path=>[path,0]));
+    assert.deepEqual(text.match(/\/\d$|\/\d(?=HTTP)/g),paths);
+    socket.destroy();
+    server.close(()=>console.log('ok'));
+  });
+  socket.write(paths.map(path=>'GET '+path+' HTTP/1.1\r\nHost: localhost\r\n\r\n').join(''));
+});"#,
+        "ok\n",
+    );
+}

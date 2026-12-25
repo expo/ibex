@@ -205,6 +205,10 @@ pub(super) struct Pipeline {
 #[derive(Clone)]
 pub(super) struct WireFields(pub Vec<(String, String)>);
 
+/// More input arrived in the same read, behind this request.
+#[derive(Clone)]
+pub(super) struct More;
+
 fn remember_fields(req: &mut Request, bytes: &[u8]) {
     if bytes.is_empty() {
         return;
@@ -498,6 +502,9 @@ impl Pipeline {
                 None
             };
             let information = response::Information::default();
+            if !state.buffered.is_empty() {
+                req.extensions_mut().insert(More);
+            }
             let handler = state.dispatch(req, signal, &information);
             state.writer.begin(information);
             handler
@@ -532,6 +539,7 @@ impl Pipeline {
 
     fn reject(&mut self, error: ParseError) {
         self.rejected = true;
+        self.connection.release(&self.tx);
         let event = HttpServerEvent::ParseError {
             id: self.connection.id,
             error,
@@ -569,6 +577,7 @@ impl Pipeline {
         } else if !self.enabled || (!self.holding() && !self.connection.upload_complete()) {
             return false;
         }
+        self.connection.release(&self.tx);
         let event = HttpServerEvent::PeerEnd {
             id: self.connection.id,
         };
@@ -636,6 +645,9 @@ impl Pipeline {
                 *head.method_mut() = req.method().clone();
                 *head.uri_mut() = req.uri().clone();
                 *head.headers_mut() = req.headers().clone();
+                if bytes.len() > end {
+                    req.extensions_mut().insert(More);
+                }
                 let (sent, accepted) = oneshot::channel();
                 let information = response::Information::default();
                 let reply = self.dispatch(req, Some(sent), &information);
@@ -653,6 +665,7 @@ impl Pipeline {
             if bytes.len() >= MAX_BYTES {
                 return Poll::Pending;
             }
+            self.connection.release(&self.tx);
             let mut input = buf.take(MAX_BYTES - bytes.len());
             ready!(Pin::new(&mut *io).poll_read(cx, &mut input))?;
             if input.filled().is_empty() {

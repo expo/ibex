@@ -93,6 +93,8 @@ pub struct HttpConnection {
     exhausted: AtomicBool,
     close: tokio::sync::Notify,
     upgrade: Mutex<Option<oneshot::Sender<Upgrade>>>,
+    // Requests waiting for the rest of the input read with them.
+    held: Mutex<Vec<HttpServerEvent>>,
 }
 
 /// Events posted from the Tokio HTTP server tasks into the single-threaded VM `EventLoop`.
@@ -120,6 +122,8 @@ pub enum HttpServerEvent {
         _body_permits: Vec<OwnedSemaphorePermit>,
         _dispatch_permit: OwnedSemaphorePermit,
     },
+    /// Requests that arrived together. Their handlers share one turn.
+    Requests(Vec<HttpServerEvent>),
     ParseError {
         id: u64,
         error: pipeline::ParseError,
@@ -651,6 +655,7 @@ async fn handle_hyper_request(
 
     let method = req.method().as_str().to_string();
     let following = req.extensions_mut().remove::<pipeline::ParseError>();
+    let more = req.extensions_mut().remove::<pipeline::More>().is_some();
     let minor = u8::from(req.version() == http::Version::HTTP_11);
     let upgrade = connection.as_ref().filter(|_| {
         tunnel.is_some() || req.version() == http::Version::HTTP_11
@@ -753,24 +758,26 @@ async fn handle_hyper_request(
         },
     );
 
-    if event_tx
-        .send(HostEvent::HttpServer(HttpServerEvent::Request {
-            server_id: cfg.server_id,
-            following,
-            connection: connection.clone(),
-            streaming,
-            req_id,
-            minor,
-            method,
-            node_http: cfg.node_http,
-            url,
-            headers,
-            body,
-            _body_permits: body_permits,
-            _dispatch_permit: dispatch_permit,
-        }))
-        .is_err()
-    {
+    let event = HttpServerEvent::Request {
+        server_id: cfg.server_id,
+        following,
+        connection: connection.clone(),
+        streaming,
+        req_id,
+        minor,
+        method,
+        node_http: cfg.node_http,
+        url,
+        headers,
+        body,
+        _body_permits: body_permits,
+        _dispatch_permit: dispatch_permit,
+    };
+    let sent = match &connection {
+        Some(conn) => conn.request(event, more, &event_tx),
+        None => event_tx.send(HostEvent::HttpServer(event)).is_ok(),
+    };
+    if !sent {
         pending_map.lock().unwrap().remove(&req_id);
         return Ok(simple_response(StatusCode::SERVICE_UNAVAILABLE, "Server closed"));
     }
@@ -1358,6 +1365,11 @@ pub fn handle_http_server_event(
         HttpServerEvent::PeerEnd { id } => connection::peer_end(vm, server_handle_root, id)?,
         HttpServerEvent::Connected { server_id, connection, ready, .. } => {
             connection::deliver(vm, server_handle_root, server_id, connection, ready)?
+        }
+        HttpServerEvent::Requests(events) => {
+            for event in events {
+                handle_http_server_event(vm, server_handle_root, event)?;
+            }
         }
         HttpServerEvent::ParseError { id, error } => {
             connection::parse_error(vm, server_handle_root, id, 0, error)?
