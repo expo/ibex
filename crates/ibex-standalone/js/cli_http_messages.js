@@ -106,6 +106,12 @@ export function init(host, handle) {
       if (!this._readingMore && !this._dumped) this._consuming = true;
       return super.read(size);
     }
+    // A handler can resume and pause before the prefetch has any bytes, and
+    // read the body after it has replied. Then no read(0) marks it above.
+    resume() {
+      if (!this._dumped) this._consuming = true;
+      return super.resume();
+    }
     get signal() {
       if (!this._ac) {
         this._ac = new AbortController();

@@ -912,6 +912,38 @@ server.listen(0,'127.0.0.1',()=>{
 // @ref LLP 0019.003#5-http-server — reading ahead of the application is
 // bounded. Its deadline ends with the body, not with the response.
 #[test]
+fn a_paused_request_keeps_its_body_after_the_reply() {
+    check_http_client(
+        "paused_body.cjs",
+        r#"const assert = require('node:assert/strict');
+const http = require('node:http');
+setTimeout(()=>process.exit(2),20000).unref();
+const got = {};
+const server = http.createServer((req,res)=>{
+  let bytes = 0;
+  const count = chunk=>bytes+=chunk.length;
+  if (req.url==='/data') req.on('data',count).pause();
+  if (req.url==='/resume') req.resume().pause();
+  req.on('end',()=>{ got[req.url] = bytes; if (Object.keys(got).length===3) server.close(); });
+  // The body of an untouched request is dropped once the reply is sent.
+  res.end('ok',()=>setTimeout(()=>{
+    if (req.url!=='/data') req.on('data',count);
+    req.resume();
+  },20));
+});
+server.listen(0,'127.0.0.1',async()=>{
+  for (const path of ['/data','/resume','/untouched'])
+    await fetch('http://127.0.0.1:'+server.address().port+path,{method:'POST',body:'x'.repeat(100000)}).then(r=>r.text());
+});
+server.on('close',()=>{
+  assert.deepEqual(got,{'/data':100000,'/resume':100000,'/untouched':0});
+  console.log('ok');
+});"#,
+        "ok\n",
+    );
+}
+
+#[test]
 fn uploads_read_ahead_within_a_bound() {
     check_http_client(
         "read_ahead.mjs",
