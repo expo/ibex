@@ -1,0 +1,113 @@
+// @ref LLP 0037.000.001#49-trace-demand-through-calls — price a dependency once.
+// Each root is needed through the indicated scenario. Each edge
+// points to an input and states when that dependence still applies.
+record Demand:
+	start, stop, root: u32
+record Need:
+	input, through: u32
+
+fn mark(level: u32, nodes: Demand[], edges: Need[], edit last: u32[], edit todo: u32[]) -> bool:
+	var end: u32 = 0
+	for v, i in last:
+		if v < level: continue
+		if end >= todo.len: return false
+		todo[end] = i
+		end += 1
+	var first: u32 = 0
+	while first < end:
+		if first >= todo.len: return false
+		let i = todo[first]
+		first += 1
+		if i >= nodes.len: return false
+		let row = nodes[i]
+		if row.start > row.stop or row.stop > edges.len: return false
+		for e in edges[row.start..<row.stop]:
+			if e.input >= last.len: return false
+			if e.through < level or last[e.input] >= level: continue
+			if end >= todo.len: return false
+			last[e.input] = level
+			todo[end] = e.input
+			end += 1
+	return true
+
+pub fn demand(nodes: Demand[], edges: Need[], edit last: u32[], edit todo: u32[]) -> bool:
+	if nodes.len != last.len or nodes.len != todo.len: return false
+	var pos: u32 = 0
+	for row, i in nodes:
+		if row.start != pos or row.stop < pos or row.stop > edges.len: return false
+		if row.root > 8: return false
+		last[i] = row.root
+		pos = row.stop
+	if pos != edges.len: return false
+	for e in edges:
+		if e.input >= nodes.len or e.through > 8: return false
+	var level: u32 = 8
+	while level > 0:
+		if not mark(level, nodes, edges, edit last, edit todo): return false
+		level -= 1
+	return true
+
+// A second traversal checks the answer against individual edges.
+// It is enough to prove retention. Keeping extra inputs is legal.
+record DemandEdge:
+	user, source, cap: u32
+
+pub fn closed(edges: DemandEdge[], last: u32[]) -> bool:
+	gives each e in edges: not result or e.user < last.len and e.source < last.len and (last[e.source] >= last[e.user] or last[e.source] >= e.cap)
+	for e, i in edges:
+		keep each z in edges[0..<i]: z.user < last.len and z.source < last.len and (last[z.source] >= last[z.user] or last[z.source] >= z.cap)
+		if e.user >= last.len or e.source >= last.len: return false
+		if last[e.source] < last[e.user] and last[e.source] < e.cap: return false
+	return true
+
+fn follows(edges: DemandEdge[], last, path: u32[], start, level: u32) -> bool:
+	gives result
+	if start >= last.len or last[start] < level or not closed(edges, last): return true
+	var current = start
+	for k in path:
+		keep current < last.len and last[current] >= level
+		if k >= edges.len or edges[k].user != current or edges[k].cap < level: return true
+		current = edges[k].source
+	return last[current] >= level
+
+law inputs_retained(edges: DemandEdge[], last, path: u32[], start, level: u32):
+	assert follows(edges, last, path, start, level)
+
+// A closed answer can still charge for an entire ungrounded cycle.
+// Require a path from a root that explains each positive charge.
+// Follow only edges that can carry the full level claimed at the input.
+pub fn justified(nodes: Demand[], edges: Need[], last: u32[], edit seen: u32[], edit todo: u32[]) -> bool:
+	if last.len != nodes.len or seen.len != nodes.len or todo.len != nodes.len: return false
+	var end: u32 = 0
+	var pos: u32 = 0
+	for row, i in nodes:
+		if row.start != pos or row.stop < pos or row.stop > edges.len: return false
+		pos = row.stop
+		if last[i] < row.root or last[i] > 8: return false
+		seen[i] = 0
+		if row.root == 0 or last[i] != row.root: continue
+		if end >= todo.len: return false
+		todo[end] = i
+		end += 1
+		seen[i] = 1
+	if pos != edges.len: return false
+	var front: u32 = 0
+	while front < end:
+		if front >= todo.len: return false
+		let j = todo[front]
+		front += 1
+		if j >= nodes.len or j >= last.len: return false
+		let row = nodes[j]
+		if row.start > row.stop or row.stop > edges.len: return false
+		for e in edges[row.start..<row.stop]:
+			let k = e.input
+			if k >= last.len or k >= seen.len or e.through > 8: return false
+			if seen[k] != 0 or last[k] == 0: continue
+			if last[k] > e.through or last[k] > last[j]: continue
+			if end >= todo.len: return false
+			todo[end] = k
+			end += 1
+			seen[k] = 1
+	for v, i in last:
+		if v > 0 and seen[i] == 0: return false
+	return true
