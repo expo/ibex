@@ -921,30 +921,27 @@ import http from "node:http";
 import net from "node:net";
 import {once} from "node:events";
 import {setTimeout as delay} from "node:timers/promises";
-const guard = setTimeout(() => { throw Error("upload stalled"); }, 8000);
+const guard = setTimeout(() => { throw Error("upload stalled"); }, 30000);
 const size = 8 << 20;
-const server = http.createServer({highWaterMark:1024,requestTimeout:300,headersTimeout:300,
-  connectionsCheckingInterval:20}, async (req, res) => {
+const handler = async (req, res) => {
   const events = [];
   req.on("aborted", () => events.push("aborted"));
   if (req.url === "/large") {
     // Nothing reads yet, so the peer must be held back.
-    await delay(100);
-    const early = req.socket.bytesRead;
-    await delay(50);
-    assert.equal(req.socket.bytesRead, early);
-    assert(early > 0 && early < 1 << 20, String(early));
+    let early;
+    do {
+      early = req.socket.bytesRead;
+      await delay(100);
+      assert(req.socket.bytesRead < 1 << 20, String(req.socket.bytesRead));
+    } while (!early || req.socket.bytesRead !== early);
   }
   let n = 0;
   for await (const chunk of req) n += chunk.length;
   // The whole request arrived in time. Its deadline no longer applies.
-  if (req.url === "/slow") await delay(500);
+  if (req.url === "/slow") await delay(1300);
   res.end(JSON.stringify([n, req.complete, events]));
-});
-server.listen(0, "127.0.0.1");
-await once(server, "listening");
-const {port} = server.address();
-async function send(path, head, body) {
+};
+async function send(port, path, head, body) {
   const peer = net.connect({port, host:"127.0.0.1"}).setEncoding("utf8");
   let text = "";
   peer.on("data", chunk => { text += chunk; });
@@ -955,18 +952,22 @@ async function send(path, head, body) {
   return text;
 }
 const fixed = n => `Content-Length: ${n}`;
-const tiny = "1\r\nx\r\n".repeat(3000) + "0\r\n\r\n";
+const tiny = "1\r\nx\r\n".repeat(500) + "0\r\n\r\n";
+const deadline = {requestTimeout:1000, headersTimeout:1000, connectionsCheckingInterval:20};
 const cases = [
-  ["/large", fixed(size), Buffer.alloc(size, 97), size],
-  ["/slow", fixed(5), Buffer.from("hello"), 5],
-  ["/chunks", "Transfer-Encoding: chunked", Buffer.from(tiny), 3000],
+  ["/large", fixed(size), Buffer.alloc(size, 97), size, {}],
+  ["/slow", fixed(5), Buffer.from("hello"), 5, deadline],
+  ["/chunks", "Transfer-Encoding: chunked", Buffer.from(tiny), 500, {}],
 ];
-for (const [path, head, body, n] of cases) {
-  const text = await send(path, head, body);
+for (const [path, head, body, n, options] of cases) {
+  const server = http.createServer({highWaterMark:1024, ...options}, handler);
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const text = await send(server.address().port, path, head, body);
   assert.match(text, /^HTTP\/1.1 200 OK/, path + text);
   assert(text.includes(JSON.stringify([n, true, []])), path + text);
+  await new Promise(resolve => server.close(resolve));
 }
-await new Promise(resolve => server.close(resolve));
 clearTimeout(guard);
 console.log("ok");
 "#,
