@@ -63,7 +63,7 @@ impl DispatchWords {
 
     #[inline]
     fn write(&self, idx: usize, val: usize) {
-        debug_assert!(idx < self.len);
+        assert!(idx < self.len);
         // SAFETY: `idx < self.len` and no concurrent reader/writer aliases this slot.
         unsafe { *self.ptr.as_ptr().add(idx) = val };
     }
