@@ -785,7 +785,7 @@ fn validate_snapshot_image(
                     core::mem::size_of::<BigIntCell>()
                 }
                 CellKind::Promise => {
-                    if aux > 2 {
+                    if aux > crate::promise::PROMISE_CAPABILITY {
                         return Err(VmError::Verify("invalid IBS0 Promise state".into()));
                     }
                     core::mem::size_of::<PromiseCell>()
@@ -1355,13 +1355,16 @@ fn validate_snapshot_image(
                     |k| k == CellKind::SmallValueArray,
                     "Promise.reactions",
                 )?;
+                if reactions.is_null() && cell.aux == crate::promise::PROMISE_CAPABILITY {
+                    return Err(verr("IBS0 Promise capability has no functions"));
+                }
                 if !reactions.is_null() {
                     mark_non_weak(reactions.raw());
                     let rc = cells.try_get(reactions.raw(), "Promise.reactions")?;
                     let rbuf = if rc.in_old { old_bytes } else { tpl };
                     let rlen = rd_u32_le(rbuf, rc.slice_off + 8) as usize;
-                    if !rlen.is_multiple_of(3) {
-                        return Err(verr("IBS0 Promise.reactions length not a multiple of 3"));
+                    if rlen == 0 || !rlen.is_multiple_of(3) {
+                        return Err(verr("IBS0 Promise.reactions length not a positive multiple of 3"));
                     }
                     let mut i = 0;
                     while i < rlen {

@@ -389,12 +389,14 @@ pub struct BigIntCell {
     pub ept_pad: u32,
 }
 
-/// ES Promise cell (`aux`: 0=Pending, 1=Fulfilled, 2=Rejected).
+/// ES Promise cell (`aux`: 0=Pending, 1=Fulfilled, 2=Rejected, 3=Capability).
+/// A capability is never visible to JavaScript. It stands for the promise of a reaction when a
+/// subclass makes that promise, and `reactions` holds the `[resolve, reject]` functions to call.
 ///
 /// @ref LLP 0003#1-gc-cell-extensions-ibex-heap--ibex-vm — Promise cell layout
 #[repr(C)]
 pub struct PromiseCell {
-    pub header: CellHeader, // aux = state (0/1/2)
+    pub header: CellHeader, // aux = state (0/1/2/3)
     pub proto: HeapPtr32,
     pub result: SmallValue,
     pub reactions: HeapPtr32, // SmallValueArray of triples [onFulfilled, onRejected, childPromise]

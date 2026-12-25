@@ -1,6 +1,7 @@
 # Promise subclass reactions run late
 
-**Status:** Open
+**Status:** Closed
+**Resolution:** A reaction holds the capability, and the call of its function is the next job after the handler.
 **Systems:** ibex-vm
 **Author:** Charlie Cheever
 **Date:** 2026-12-24

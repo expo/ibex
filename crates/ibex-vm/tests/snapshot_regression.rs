@@ -7,8 +7,8 @@
 
 use ibex_bc::{Emitter, FuncBuild, ModuleBuilder, Opcode};
 use ibex_heap::{
-    CellHeader, CellKind, ClosureCell, DEFAULT_MAX_HEAP_BYTES, ElementsKind, RegExpCell,
-    TypedArrayKind, UpvalCell,
+    CellHeader, CellKind, ClosureCell, DEFAULT_MAX_HEAP_BYTES, ElementsKind, PromiseCell,
+    RegExpCell, SmallValueArrayCell, TypedArrayKind, UpvalCell,
 };
 use ibex_value::{HeapPtr32, HostCap, SmallValue, Value};
 use ibex_vm::builtins::BuiltinId;
@@ -491,6 +491,52 @@ fn snapshot_preserves_bound_functions_and_partial_iterators() {
         object::get_prop_by_atom(&mut vm2, s4, done_atom2),
         Value::TRUE
     );
+}
+
+#[test]
+fn snapshot_keeps_the_pending_reactions_of_a_promise_subclass() {
+    let ibc = ibex_compile::compile_source(
+        r#"
+        class Sub extends Promise {}
+        const log = [];
+        let settle;
+        const first = new Sub(resolve => { settle = resolve; }).then(v => v + 1);
+        first.finally(() => { log.push("f"); }).then(v => { log.push(v); });
+        first.then(() => { throw 5; }).catch(e => { log.push(e); });
+        globalThis.settle = v => settle(v);
+        globalThis.check = () => log.join() === "f,5,2";
+        globalThis.pending = new Promise(() => {});
+        pending.then(() => {});
+        "#,
+        &ibex_compile::CompileOptions::default(),
+    )
+    .unwrap();
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+    vm.run_module(ibc).unwrap();
+    let image = save_snapshot(&mut vm).unwrap();
+    let mut restored = Vm::from_snapshot(&image, DEFAULT_MAX_HEAP_BYTES).unwrap();
+    restored.call_global("settle", &[Value::from_i32(1)]).unwrap();
+    assert_eq!(restored.call_global("check", &[]).unwrap(), Value::TRUE);
+
+    // An image must give such a reaction its two functions.
+    type Change = fn(&mut PromiseCell, *mut SmallValueArrayCell);
+    let changes: [(Change, bool); 3] = [
+        (|_, _| {}, true),
+        // SAFETY: the array is live.
+        (|_, reactions| unsafe { (*reactions).len = 0 }, false),
+        (|cell, _| cell.reactions = HeapPtr32::NULL, false),
+    ];
+    for (change, loads) in changes {
+        let pending = vm.get_global("pending").as_ptr().unwrap();
+        // SAFETY: the cells are a live promise and the array of its one reaction.
+        unsafe {
+            let cell = &mut *(vm.heap.ptr_to_raw(pending) as *mut PromiseCell);
+            cell.header = CellHeader::new(CellKind::Promise, 0, promise::PROMISE_CAPABILITY, 0);
+            change(cell, vm.heap.ptr_to_raw(cell.reactions) as *mut SmallValueArrayCell);
+        }
+        let image = save_snapshot(&mut vm).unwrap();
+        assert_eq!(Vm::from_snapshot(&image, DEFAULT_MAX_HEAP_BYTES).is_ok(), loads);
+    }
 }
 
 #[test]
