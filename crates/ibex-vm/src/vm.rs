@@ -715,6 +715,9 @@ impl Vm {
                 self.roots.intrinsics.map_iter_proto,
                 self.roots.intrinsics.set_iter_proto,
                 self.roots.intrinsics.regexp_str_iter_proto,
+                crate::es2024_ops::async_fn_proto(self),
+                crate::es2024_ops::generator_fn_proto(self),
+                crate::es2024_ops::async_generator_fn_proto(self),
             ] {
                 if !p.is_null() {
                     object::mark_as_prototype_chain(self, p);

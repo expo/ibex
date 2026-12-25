@@ -62,6 +62,17 @@ pub fn async_fn_proto(vm: &Vm) -> HeapPtr32 {
     lookup_fn_proto_slot(vm, ASYNC_FN_PROTO_KEY)
 }
 
+/// Whether async functions or generators can inherit another `atom` than ordinary functions: their
+/// prototype has its own, or no longer inherits from `Function.prototype`.
+pub(crate) fn hidden_fn_protos_differ(vm: &Vm, atom: u32) -> bool {
+    let function_proto = vm.roots.intrinsics.function_proto;
+    [async_fn_proto(vm), generator_fn_proto(vm), async_generator_fn_proto(vm)].iter().any(|&p| {
+        // SAFETY: each one is a live object.
+        let cell = unsafe { &*(vm.heap.ptr_to_raw(p) as *const ibex_heap::ObjectCell) };
+        p != function_proto && (cell.proto != function_proto || vm.shapes.lookup(cell.header.extra, atom).is_some())
+    })
+}
+
 fn proto_prop_of(vm: &Vm, holder: HeapPtr32) -> HeapPtr32 {
     if holder.is_null() {
         return vm.roots.intrinsics.object_proto;
@@ -188,9 +199,10 @@ pub fn check_inherited_put(
 }
 
 /// Whether prototype `cell` owns `atom` without a descriptor in the side object, and if so
-/// whether a derived object may shadow it. This covers array elements and `length`, a
-/// function `prototype` that nothing has read yet, and `lastIndex` of a regular expression.
-/// Only the frozen flag of the cell makes these read-only.
+/// whether a derived object may shadow it. This covers `name` and `length` of a function, which
+/// are read-only unless the function is hardened. It also covers array elements and `length`, a
+/// function `prototype` that nothing has read yet, and `lastIndex` of a regular expression. Only
+/// the frozen flag of the cell makes these read-only.
 pub(crate) fn inherited_implicit_prop_writable(
     vm: &Vm, cell: HeapPtr32, hdr: CellHeader, atom: u32,
 ) -> Option<bool> {
@@ -199,6 +211,11 @@ pub(crate) fn inherited_implicit_prop_writable(
             atom == vm.wk.length
                 || crate::descriptor::parse_array_index_str(vm.roots.atoms.get_str(atom))
                     .is_some_and(|i| crate::array::array_has(vm, cell, i as usize))
+        }
+        Some(CellKind::Closure | CellKind::NativeFn)
+            if crate::descriptor::fn_implicit_is_present(vm, cell, atom) =>
+        {
+            return Some(hdr.has_immutable_proto());
         }
         Some(CellKind::Closure) => atom == vm.wk.prototype && closure_has_prototype(vm, cell),
         Some(CellKind::RegExp) => vm.roots.atoms.get_str(atom) == "lastIndex",

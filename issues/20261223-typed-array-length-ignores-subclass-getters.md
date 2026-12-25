@@ -16,3 +16,6 @@ u.length;                        // Node: undefined, Ibex: 3
 ```
 
 An own `length` property works. The bug predates the subclass property cache.
+`GET_LENGTH` in `crates/ibex-vm/src/dispatch_obj.inc.c` does not check
+`FLAG_TA_CUSTOM_PROTO`. A check of only that flag would also send every
+subclass that keeps the native `length` to the slow path.
