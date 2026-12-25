@@ -156,8 +156,7 @@ fn resolve(
                     continue;
                 }
                 "<async_step>" | "<async_executor>" | "<async_fulfilled>"
-                | "<async_rejected>" | "<async_gen_run>" | "<async_gen_executor>"
-                | "<async_gen_step>" | "<mod_run_dep>" | "<mod_import_lazy>"
+                | "<async_rejected>" | "<mod_run_dep>" | "<mod_import_lazy>"
                 | "<mod_resolve_ns>" | "<ibex-module-graph>" => continue,
                 _ => {}
             }

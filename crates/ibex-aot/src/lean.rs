@@ -14,9 +14,10 @@ const ADD: u32 = 11;
 /// Lets evaluated code reach the variables of its caller.
 const EVAL: u16 = 333;
 /// Builtins that read the frame of their caller, with their names in `BuiltinId`.
-const READS_FRAME: [(u16, &str); 12] = [
+const READS_FRAME: [(u16, &str); 13] = [
     (EVAL, "Eval"), (405, "HostCapResolve"), (412, "CallSuper"), (413, "CallSuperSpread"), (414, "CallArgc"), (415, "CallSuperForward"),
     (462, "GetNewTarget"), (502, "TagArgumentsObj"), (503, "SetGeneratorProto"), (565, "CacheTemplateObject"), (572, "AwaitPromiseThen"), (592, "SloppyArguments"),
+    (602, "AsyncGenAwait"),
 ];
 
 /// Is the whole body of `fa` expressible here?

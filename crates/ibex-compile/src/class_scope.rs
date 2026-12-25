@@ -1052,8 +1052,6 @@ pub(crate) fn compute_fn_flags(
         | Unit::AsyncGenNext
         | Unit::AsyncGenReturn
         | Unit::AsyncGenThrow
-        | Unit::AsyncGenExecutor
-        | Unit::AsyncGenStep
         | Unit::ModuleExportGetter(_) => {
             fn_flags |= ibex_bc::FUNC_FLAG_NON_CONSTRUCTOR | ibex_bc::FUNC_FLAG_NO_PROTOTYPE;
         }

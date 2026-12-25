@@ -651,6 +651,7 @@ unsafe extern "C" {
     ) -> i32;
 }
 
+pub(crate) mod async_gen;
 mod batch;
 mod forward;
 

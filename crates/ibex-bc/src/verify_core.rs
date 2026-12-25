@@ -476,6 +476,9 @@ pub open spec fn is_allowed_call_builtin_spec(bid: u16, argc: u8) -> bool {
     || ((bid == 586u16 || bid == 587u16 || bid == 590u16 || bid == 592u16 || bid == 594u16 || bid == 595u16) && argc == 1u8)
     || ((bid == 588u16 || bid == 589u16 || bid == 593u16 || bid == 596u16 || bid == 597u16 || bid == 598u16) && argc == 2u8)
     || (bid == 591u16 && argc == 3u8)
+    || (bid == 601u16 && argc == 3u8)
+    || (bid == 602u16 && argc == 2u8)
+    || (bid == 603u16 && (argc == 2u8 || argc == 3u8))
 }
 
 } // verus!
@@ -499,7 +502,8 @@ pub open spec fn is_allowed_call_builtin_spec(bid: u16, argc: u8) -> bool {
         ok ==> bid != 555u16,  // PromiseCapExecutor
         ok ==> bid != 566u16,  // WebApi
         ok ==> bid != 573u16,  // AsyncFromSyncFulfill
-        ok ==> bid <= 598u16,
+        ok ==> bid != 600u16,  // HostLeaf
+        ok ==> bid <= 603u16,
 ))]
 #[inline(always)]
 pub const fn is_allowed_call_builtin(bid: u16, argc: u8) -> bool {
@@ -541,6 +545,9 @@ pub const fn is_allowed_call_builtin(bid: u16, argc: u8) -> bool {
         586 | 587 | 590 | 592 | 594 | 595 => argc == 1, // declarations, reads, delete, arguments
         588 | 589 | 593 | 596 | 597 | 598 => argc == 2, // script writes and module linkage
         591 => argc == 3, // SloppySet
+        601 => argc == 3, // AsyncGenRequest
+        602 => argc == 2, // AsyncGenAwait
+        603 => argc == 2 || argc == 3, // AsyncGenSettle
         _ => false,
     }
 }

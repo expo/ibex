@@ -514,6 +514,9 @@ _Static_assert(sizeof(IbexRelativeProof) == 24 * sizeof(uint32_t), "VmState rela
 #define BID_ITER_REST               575u
 #define BID_PROMISE_RESOLVE_DIRECT  577u
 #define BID_HOST_LEAF               600u
+#define BID_ASYNC_GEN_REQUEST       601u
+#define BID_ASYNC_GEN_AWAIT         602u
+#define BID_ASYNC_GEN_SETTLE        603u
 #define BID_PROMISE_REJECT_DIRECT   578u
 #define BID_SLOPPY_SET              591u
 

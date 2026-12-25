@@ -205,6 +205,9 @@ impl<'a> Analysis<'a> {
             if uses_this && !self.functions[outer_id as usize].is_arrow() {
                 self.add_synth(SynthId::ResumableThis(outer_id), outer_id, false);
             }
+            if kind == ResumableKind::AsyncGenerator {
+                self.add_synth(SynthId::AsyncGenRecord(outer_id), outer_id, false);
+            }
             if kind == ResumableKind::Async
                 && defer_params
                 && let Some(params) = self.functions[outer_id as usize].params()
@@ -261,15 +264,7 @@ impl<'a> Analysis<'a> {
             let next = self.push_helper_unit(Unit::AsyncGenNext);
             let ret = self.push_helper_unit(Unit::AsyncGenReturn);
             let throw = self.push_helper_unit(Unit::AsyncGenThrow);
-            let executor = self.push_helper_unit(Unit::AsyncGenExecutor);
-            let step = self.push_helper_unit(Unit::AsyncGenStep);
-            self.async_gen_helpers = Some(AsyncGenHelpers {
-                next,
-                ret,
-                throw,
-                executor,
-                step,
-            });
+            self.async_gen_helpers = Some(AsyncGenHelpers { next, ret, throw });
             self.atoms.extend(
                 ["asyncIterator", "next", "return", "throw", "value", "done"]
                     .map(str::to_string),
@@ -417,6 +412,10 @@ impl<'a> Analysis<'a> {
             outer_class_synths.sort();
             for s in outer_class_synths {
                 push_synth(s);
+            }
+            // Last, so that its register is next to the first temporary of the driver.
+            if info.kind == ResumableKind::AsyncGenerator {
+                push_synth(SynthId::AsyncGenRecord(outer_id));
             }
             self.synth_upvalues[driver_id as usize] = driver_synths;
         }

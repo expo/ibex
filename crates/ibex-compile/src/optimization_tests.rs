@@ -3,14 +3,16 @@ use ibex_bc::{Opcode, verify_module_header};
 use crate::tests::{assert_number, compile, opcodes};
 
 fn code(bytes: &[u8], name: &str) -> Vec<u8> {
+    codes(bytes, name).into_iter().next().unwrap_or_else(|| panic!("missing function {name}"))
+}
+
+fn codes(bytes: &[u8], name: &str) -> Vec<Vec<u8>> {
     let module = verify_module_header(bytes).unwrap();
-    for id in 0..module.header.num_functions {
-        let meta = module.function_meta(id).unwrap();
-        if module.string_entry(meta.name_str).unwrap().raw == name.as_bytes() {
-            return module.function_code(&meta).unwrap().to_vec();
-        }
-    }
-    panic!("missing function {name}")
+    (0..module.header.num_functions)
+        .map(|id| module.function_meta(id).unwrap())
+        .filter(|meta| module.string_entry(meta.name_str).unwrap().raw == name.as_bytes())
+        .map(|meta| module.function_code(&meta).unwrap().to_vec())
+        .collect()
 }
 
 fn instructions(code: &[u8]) -> Vec<(usize, Opcode)> {
@@ -961,20 +963,9 @@ fn async_steps_take_the_raw_value_and_only_read_the_resume_cell() {
     let source = "async function copy(x){const v = await x; return v;}";
     let bytes = compile(source);
     assert!(!opcodes(&bytes).iter().any(|&op| canonical_op(op) == Opcode::NewObjectWithBuffer));
-    let bytes = compile(&format!("{source} async function* items(){{yield await copy(1);}}"));
     let step = code(&bytes, "<async_step>");
     assert!(count(&step, Opcode::LoadCell) > 0);
     assert_eq!(count(&step, Opcode::GetById), 0);
-    let step = code(&bytes, "<async_gen_step>");
-    assert!(count(&step, Opcode::LoadCell) > 0);
-    // Named reads may only inspect the private request record, never the driver result.
-    assert_eq!(Opcode::from_u8(step[0]), Some(Opcode::GetUpvals));
-    let request = step[1];
-    for (pc, op) in instructions(&step) {
-        if canonical_op(op) == Opcode::GetById {
-            assert_eq!(step[pc + 2], request);
-        }
-    }
 }
 
 #[test]
@@ -989,22 +980,23 @@ fn async_generator_dispatches_wide_await_and_yield_states() {
 }
 
 #[test]
-fn async_generator_uses_fixed_indices_for_the_request_queue() {
-    let bytes = compile("async function* values(){yield 1;}");
-    let executor = code(&bytes, "<async_gen_executor>");
-    let step = code(&bytes, "<async_gen_step>");
-    assert!(count(&step, Opcode::GetByIdx) > 0);
-    assert_eq!(count(&executor, Opcode::PutByIdx), 1); // link the previous tail
-    for helper in [step, executor] {
-        assert!(count(&helper, Opcode::GetById) > 0);
-        assert!(count(&helper, Opcode::PutById) > 0);
-        assert_eq!(count(&helper, Opcode::GetByVal), 0);
-        assert_eq!(count(&helper, Opcode::PutByVal), 0);
+fn async_generator_steps_need_no_other_function() {
+    let bytes = compile("async function* values(){yield await 1;}");
+    let [outer, driver] = codes(&bytes, "values").try_into().unwrap();
+    // The outer function makes the driver, its rejection callback and four methods.
+    let closures = [Opcode::NewClosure, Opcode::NewClosure1];
+    assert_eq!(closures.map(|op| count(&outer, op)).iter().sum::<usize>(), 6);
+    let calls = [Opcode::Call, Opcode::Call0, Opcode::Call1, Opcode::Call2, Opcode::Call3];
+    let property = [Opcode::GetById, Opcode::PutById, Opcode::GetByVal, Opcode::PutByVal];
+    for op in calls.into_iter().chain(property).chain(closures) {
+        assert_eq!(count(&driver, op), 0);
     }
+    let next = code(&bytes, "next");
+    assert_eq!(calls.map(|op| count(&next, op)).iter().sum::<usize>(), 1);
 }
 
 #[test]
-fn async_generator_reloads_the_driver_on_await_failure_and_queue_promotion() {
+fn async_generator_runs_a_request_that_a_failed_await_adds() {
     let bytes = compile(
         r#"
         async function* values(p) {
@@ -1023,9 +1015,6 @@ fn async_generator_reloads_the_driver_on_await_failure_and_queue_promotion() {
         }
     "#,
     );
-    let step = code(&bytes, "<async_gen_step>");
-    assert_eq!(count(&step, Opcode::GetUpvals), 1);
-    assert_eq!(count(&step, Opcode::GetUpval), 0);
     crate::es2024_tests::check_bytes(&bytes, "8,9,true");
 }
 
@@ -1046,12 +1035,13 @@ fn await_operands_stay_adjacent_across_queued_requests_and_rejections() {
             return total + (await values().return(Promise.resolve(2))).value;
         }
     "#);
-    for name in ["<async_step>", "<async_gen_step>"] {
-        let ops = instructions(&code(&bytes, name));
+    // Only the rejection of a request copies its operands.
+    let driver = codes(&bytes, "values").pop().unwrap();
+    for (code, copies) in [(code(&bytes, "<async_step>"), 0), (driver, 1)] {
+        let ops = instructions(&code);
         assert!(ops.iter().any(|&(_, op)| op == Opcode::CallBuiltin));
-        assert!(!ops.windows(2).any(|w| {
-            w[0].1 == Opcode::Mov && w[1].1 == Opcode::CallBuiltin
-        }));
+        let copied = |w: &&[(usize, Opcode)]| w[0].1 == Opcode::Mov && w[1].1 == Opcode::CallBuiltin;
+        assert_eq!(ops.windows(2).filter(copied).count(), copies);
     }
     crate::es2024_tests::check_bytes(&bytes, "26");
 }

@@ -1269,13 +1269,17 @@ fn emit_inst(
                 let _ = write!(out, " SAVE_BUDGET(); uint64_t _r = ibex_slow_call_builtin(vm, 503u, &fp->regs[{base}u], 1u); budget = vm->fuel_budget_left; ");
                 ctx.check_slow(out, inst_idx, pc, live_after);
                 let _ = writeln!(out, " r{dst} = _r; }} }}");
-            } else if bid == 572 {
+            } else if matches!(bid, 572 | 601..=603) {
+                let fast = match bid {
+                    572 => "ibex_try_await_promise_pending_fast(vm, cage, ".to_string(),
+                    _ => format!("ibex_try_async_gen_fast(vm, cage, {bid}u, "),
+                };
                 let args: String = (0..argc).map(|i| format!("r{}, ", base + i)).collect();
                 let _ = writeln!(out, "    {{ uint64_t _aa[3] = {{ {args}}}; uint64_t _awr = ETAG_UNDEFINED;");
-                let _ = writeln!(out, "      if (ibex_try_await_promise_pending_fast(vm, cage, _aa, {argc}u, &_awr)) {{ r{dst} = _awr; }}");
+                let _ = writeln!(out, "      if ({fast}_aa, {argc}u, &_awr)) {{ r{dst} = _awr; }}");
                 let _ = write!(out, "      else {{ ");
                 ctx.spill(out, live_in, pc);
-                let _ = write!(out, " SAVE_BUDGET(); uint64_t _r = ibex_slow_call_builtin(vm, 572u, &fp->regs[{base}u], {argc}u); budget = vm->fuel_budget_left; ");
+                let _ = write!(out, " SAVE_BUDGET(); uint64_t _r = ibex_slow_call_builtin(vm, {bid}u, &fp->regs[{base}u], {argc}u); budget = vm->fuel_budget_left; ");
                 ctx.check_slow(out, inst_idx, pc, live_after);
                 let _ = writeln!(out, " r{dst} = _r; }} }}");
             } else if matches!(bid, 14 | 170 | 250 | 410 | 411 | 412 | 502 | 568 | 571 | 574 | 575) && argc <= 3 {

@@ -27,6 +27,25 @@ fn pending_terminal_await_reports_user_declaration() {
 }
 
 #[test]
+fn pending_async_generator_reports_its_declaration() {
+    // The generator captures another function, which is not the one that waits.
+    let src = "\nasync function* waiting(first) { yield first(); await new Promise(() => {}); }
+export async function read() { for await (const _ of waiting(() => 1)); }";
+    let world = TestWorld::new(
+        CodeSpec::module(src, "waiting.ts", "read", vec![]),
+        Box::new(StatelessHostModel),
+        HostConfig::default(),
+    )
+    .unwrap();
+    let record = world.run_trial().unwrap();
+    let findings = check_quiescence(&record, &HygieneConfig::default());
+    let hung = findings.iter().find(|f| f.code == "HYGIENE_HUNG_PROMISE").unwrap();
+    let mut frames: Vec<_> = hung.stack.iter().map(|f| (f.fn_name.as_str(), f.line)).collect();
+    frames.sort_unstable();
+    assert_eq!(frames, [("read", 3), ("waiting", 2)]);
+}
+
+#[test]
 fn quiescence_catches_hung_promise_timer_unhandled_rejection_handle_and_globals() {
     // 1. Hung top-level async function promise -> HYGIENE_HUNG_PROMISE naming user async function!
     let hung_src = r#"

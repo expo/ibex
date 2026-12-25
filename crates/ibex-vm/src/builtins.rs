@@ -724,6 +724,9 @@ fn call_builtin_inner(
         | BuiltinId::QueueMicrotask
         | BuiltinId::AwaitPromiseThen
         | BuiltinId::AsyncFromSyncFulfill
+        | BuiltinId::AsyncGenRequest
+        | BuiltinId::AsyncGenAwait
+        | BuiltinId::AsyncGenSettle
         | BuiltinId::PromiseResolveDirect
         | BuiltinId::PromiseRejectDirect => {
             let Some(h) = vm.subsystems.promise else {

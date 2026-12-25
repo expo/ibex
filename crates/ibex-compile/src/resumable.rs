@@ -14,6 +14,7 @@ use oxc_ast::ast::*;
 
 use crate::{
     CompileError, Result,
+    async_gen::AsyncGenExits,
     ir::Label,
     lower::{Abrupt, Lower},
     scope::{ResumableKind, SynthId, Unit},
@@ -22,26 +23,20 @@ use crate::{
 pub(crate) struct ResumableCtx {
     pub outer_id: u16,
     pub kind: ResumableKind,
-    pub resume_points: Vec<(i32, Label)>,
+    /// The code of state 1, 2, ...
+    pub resume_points: Vec<Label>,
     pub spill_top: u32,
+    pub async_gen: Option<AsyncGenExits>,
 }
 
 pub(crate) const COMPLETED: i8 = -1;
-// Shared by the async generator driver and its step closure. Ordinary
-// generators use this code for their independent reentrancy check.
+/// An async generator awaits the value of `return()` outside its body.
 pub(crate) const AWAIT_RETURN: i8 = -2;
 
 impl ResumableCtx {
-    // @ref LLP 0005.003#step-1--reverse-pipeline-direct-lowering-green-at-every-step — positive async generator states carry a raw await operand
-    pub(crate) fn add_resume(&mut self, label: Label, is_await: bool) -> i32 {
-        let n = self.resume_points.len() as i32 + 1;
-        let state = if self.kind == ResumableKind::AsyncGenerator && !is_await {
-            i32::from(AWAIT_RETURN) - n
-        } else {
-            n
-        };
-        self.resume_points.push((state, label));
-        state
+    pub(crate) fn add_resume(&mut self, label: Label) -> i32 {
+        self.resume_points.push(label);
+        self.resume_points.len() as i32
     }
 
     pub fn new(outer_id: u16, kind: ResumableKind) -> Self {
@@ -50,6 +45,7 @@ impl ResumableCtx {
             kind,
             resume_points: Vec::new(),
             spill_top: 0,
+            async_gen: None,
         }
     }
 }
@@ -390,6 +386,9 @@ impl<'a> Lower<'_, '_, 'a> {
         self.release(mark);
 
         // Instantiate the state-machine driver closure.
+        if info.kind == ResumableKind::AsyncGenerator {
+            self.new_async_gen_record()?;
+        }
         let driver = self.alloc()?;
         self.closure(driver, info.driver_id)?;
 
@@ -457,6 +456,18 @@ impl<'a> Lower<'_, '_, 'a> {
         let input = 0u8;
         let mode = 1u8;
         let prologue_end = self.ir.instructions.len();
+        let exits = if info.kind == ResumableKind::AsyncGenerator {
+            Some(AsyncGenExits {
+                out: self.alloc()?,
+                dispatch: self.ir.label(),
+                awaits: self.ir.label(),
+                fulfill: self.ir.label(),
+                reject: self.ir.label(),
+            })
+        } else {
+            None
+        };
+        self.resumable.as_mut().unwrap().async_gen = exits;
         let body_mark = self.mark();
 
         let outer_try_start = self.ir.label();
@@ -533,8 +544,11 @@ impl<'a> Lower<'_, '_, 'a> {
         let neg1 = self.alloc()?;
         self.number(neg1, f64::from(COMPLETED))?;
         self.store_synth(SynthId::ResumableState(outer_id), neg1)?;
-        self.emit(Opcode::Throw, &[exc]);
+        self.throw_from_driver(exc);
         self.release(body_mark);
+        if exits.is_some() {
+            self.emit_async_gen_exits(outer_id)?;
+        }
 
         // 3. State dispatch table (spliced right after GetUpval prologue so hot resumes
         //    execute zero unconditional jumps and state == 0 falls through into body).
@@ -542,13 +556,16 @@ impl<'a> Lower<'_, '_, 'a> {
         let entry_0 = self.ir.label();
         let already_running = self.ir.label();
 
+        if let Some(exits) = exits {
+            self.ir.bind(exits.dispatch);
+        }
         let st = self.alloc()?;
         self.load_synth(st, SynthId::ResumableState(outer_id))?;
         let tag = self.alloc()?;
 
         // Check resume points first (hot path in loops like j5-gen!)
         let resume_points = self.resumable.as_ref().unwrap().resume_points.clone();
-        for (state_num, label) in resume_points {
+        for (state_num, label) in (1i32..).zip(resume_points) {
             if let Ok(imm) = i8::try_from(state_num) {
                 self.ir.branch(Opcode::JStrictEqI8, &[st, imm as u8], label);
             } else {
@@ -559,6 +576,9 @@ impl<'a> Lower<'_, '_, 'a> {
 
         // Check state == 0 (initial entry, not yet started)
         self.ir.branch(Opcode::JStrictEqI8, &[st, 0], entry_0);
+        if exits.is_some() {
+            self.emit_async_gen_return(outer_id, st)?;
+        }
 
         let is_gen_like = matches!(
             info.kind,
@@ -577,26 +597,23 @@ impl<'a> Lower<'_, '_, 'a> {
             let not_ret = self.ir.label();
             self.ir.branch(Opcode::JFalse, &[mode], not_ret);
             self.ir.branch(Opcode::JStrictNeqI8, &[mode, 1], not_throw);
-            self.emit(Opcode::Throw, &[input]);
+            self.throw_from_driver(input);
 
             self.ir.bind(not_throw);
             self.ir.branch(Opcode::JStrictNeqI8, &[mode, 2], not_ret);
-            if info.kind == ResumableKind::AsyncGenerator {
+            if let Some(exits) = exits {
                 self.number(tag, f64::from(AWAIT_RETURN))?;
                 self.store_synth(SynthId::ResumableState(outer_id), tag)?;
-                self.emit(Opcode::Ret, &[input]);
+                self.mov(exits.out, input);
+                self.ir.jump(exits.awaits);
             } else {
-                let res = self.alloc()?;
-                self.emit_iter_result(res, input, true)?;
-                self.emit(Opcode::Ret, &[res]);
+                self.emit_resumable_result(input, true)?;
             }
 
             self.ir.bind(not_ret);
             let u = self.alloc()?;
             self.emit(Opcode::LoadUndef, &[u]);
-            let res = self.alloc()?;
-            self.emit_iter_result(res, u, true)?;
-            self.emit(Opcode::Ret, &[res]);
+            self.emit_resumable_result(u, true)?;
         } else {
             self.emit(Opcode::RetUndef, &[]);
         }
@@ -618,15 +635,16 @@ impl<'a> Lower<'_, '_, 'a> {
             // throw() before first next() finishes generator and rethrows without entering try/catch
             self.number(tag, f64::from(COMPLETED))?;
             self.store_synth(SynthId::ResumableState(outer_id), tag)?;
-            self.emit(Opcode::Throw, &[input]);
+            self.throw_from_driver(input);
 
             self.ir.bind(not_throw);
             self.ir.branch(Opcode::JStrictNeqI8, &[mode, 2], start_run);
             // return() before first next() finishes generator without entering finally
-            if info.kind == ResumableKind::AsyncGenerator {
+            if let Some(exits) = exits {
                 self.number(tag, f64::from(AWAIT_RETURN))?;
                 self.store_synth(SynthId::ResumableState(outer_id), tag)?;
-                self.emit(Opcode::Ret, &[input]);
+                self.mov(exits.out, input);
+                self.ir.jump(exits.awaits);
             } else {
                 self.emit_resumable_return(input)?;
             }
@@ -659,12 +677,33 @@ impl<'a> Lower<'_, '_, 'a> {
         if kind == ResumableKind::Async {
             self.emit(Opcode::Ret, &[val_reg]);
         } else {
-            let res = self.alloc()?;
-            self.emit_iter_result(res, val_reg, true)?;
-            self.emit(Opcode::Ret, &[res]);
+            self.emit_resumable_result(val_reg, true)?;
         }
         self.release(mark);
         Ok(())
+    }
+
+    /// Leave a generator with `{ value, done }`.
+    pub(crate) fn emit_resumable_result(&mut self, value: u8, done: bool) -> Result<()> {
+        if let Some(exits) = self.resumable.as_ref().and_then(|r| r.async_gen) {
+            self.emit_iter_result(exits.out, value, done)?;
+            self.ir.jump(exits.fulfill);
+        } else {
+            let result = self.alloc()?;
+            self.emit_iter_result(result, value, done)?;
+            self.emit(Opcode::Ret, &[result]);
+        }
+        Ok(())
+    }
+
+    /// Leave a completed driver with the error `reason`.
+    fn throw_from_driver(&mut self, reason: u8) {
+        if let Some(exits) = self.resumable.as_ref().and_then(|r| r.async_gen) {
+            self.mov(0, reason);
+            self.ir.jump(exits.reject);
+        } else {
+            self.emit(Opcode::Throw, &[reason]);
+        }
     }
 
     /// Store the suspension state and handle resumed `next`/`throw`/`return` modes.
@@ -716,17 +755,19 @@ impl<'a> Lower<'_, '_, 'a> {
 
         let prev_span = self.ir.set_span(Some(span_start));
         let resume_label = self.ir.label();
-        let state_num = self.resumable.as_mut().unwrap().add_resume(resume_label, is_await);
+        let state_num = self.resumable.as_mut().unwrap().add_resume(resume_label);
 
         let st = self.alloc()?;
         self.number(st, state_num as f64)?;
         self.store_synth(SynthId::ResumableState(outer_id), st)?;
-        if is_await {
-            self.emit(Opcode::Ret, &[val]);
-        } else {
-            let res = self.alloc()?;
-            self.emit_iter_result(res, val, false)?;
-            self.emit(Opcode::Ret, &[res]);
+        let exits = self.resumable.as_ref().unwrap().async_gen;
+        match exits {
+            _ if !is_await => self.emit_resumable_result(val, false)?,
+            Some(exits) => {
+                self.mov(exits.out, val);
+                self.ir.jump(exits.awaits);
+            }
+            None => self.emit(Opcode::Ret, &[val]),
         }
         self.release(mark);
 

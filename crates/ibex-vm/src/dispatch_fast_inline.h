@@ -1216,6 +1216,7 @@ extern int ibex_try_setter_entry(const VmState *vm, const uint8_t *cage, const u
 extern int ibex_try_push_setter_frame(VmState *vm, const uint8_t *cage, CallFrame *fp, uint64_t *regs, Pic4 *ics, const uint8_t *ret_ip, uint8_t call_len, uint64_t setter_v, uint64_t this_v, uint64_t arg_v, CallFrame **out_nxt, const uint8_t **out_code) IBEX_COLD;
 extern int ibex_try_apply_from_char_code_fast(VmState *vm, uint8_t *cage, uint64_t target, uint64_t arg_list, uint64_t *out_res) IBEX_COLD;
 extern int ibex_try_await_promise_pending_fast(VmState *vm, uint8_t *cage, const uint64_t *args, uint32_t argc, uint64_t *out_val) IBEX_COLD;
+extern int ibex_try_async_gen_fast(VmState *vm, uint8_t *cage, uint32_t bid, const uint64_t *args, uint32_t argc, uint64_t *out);
 extern int ibex_try_coll_grow_and_insert_fast(VmState *vm, uint8_t *cage, uint32_t col_off, uint32_t is_map, uint32_t key_sv, uint32_t val_sv, uint32_t khash) IBEX_COLD;
 extern int ibex_try_new_set_from_array_fast(VmState *vm, uint8_t *cage, uint64_t arg0, uint64_t *out_res) IBEX_COLD;
 extern int ibex_try_new_map_from_array_fast(VmState *vm, uint8_t *cage, uint64_t arg0, uint64_t *out_res) IBEX_COLD;

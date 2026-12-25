@@ -1014,6 +1014,73 @@ int ibex_try_resolve_child_fast(VmState *vm, uint8_t *cage, uint32_t p_off, uint
     return 1;
 }
 
+/* The elements of a plain array of at least `min` elements, or NULL for other values. */
+static uint32_t *plain_elements(uint8_t *cage, uint64_t value, uint32_t min) {
+    if ((value & PTAG_MASK) != PTAG_OBJECT) return NULL;
+    uint32_t arr[4], len; memcpy(arr, cage + (uint32_t)value, sizeof(arr));
+    if ((arr[0] & (0xffu | FLAG_FROZEN | FLAG_ARRAY_HAS_INDEX_PROPS | 0xffff0000u)) != (CELL_ARRAY | (1u << 16))
+        || arr[1] < min || arr[3] == 0u) return NULL;
+    memcpy(&len, cage + arr[3] + 8, 4);
+    return len < min ? NULL : (uint32_t *)(cage + arr[3] + 16);
+}
+
+static void set_element(VmState *vm, uint8_t *cage, uint32_t *elements, uint32_t index, uint32_t sv) {
+    elements[index] = sv;
+    check_write_barrier(vm, cage, (uint32_t)((uint8_t *)elements - cage) - 16u, sv);
+}
+
+/* The common paths for the requests of an async generator. promise/async_gen.rs describes the
+ * record and has the other paths. Returns 0 without any effect on a miss. */
+int ibex_try_async_gen_fast(VmState *vm, uint8_t *cage, uint32_t bid, const uint64_t *args, uint32_t argc, uint64_t *out) {
+    uint32_t *record = plain_elements(cage, args[0], 5u);
+    if (vm->gc_stress != 0u || record == NULL) return 0;
+    if (bid == BID_ASYNC_GEN_AWAIT) {
+        const uint64_t await_args[3] = { args[1], unpack_sv(cage, record[3]), unpack_sv(cage, record[4]) };
+        return ibex_try_await_promise_pending_fast(vm, cage, await_args, 3u, out);
+    }
+    if (bid == BID_ASYNC_GEN_REQUEST) {
+        int queued = record[0] != SV_UNDEFINED;
+        uint32_t *tail = NULL, value = SV_UNDEFINED, mode = SV_UNDEFINED;
+        if (queued) {
+            tail = plain_elements(cage, unpack_sv(cage, record[2]), 4u);
+            if ((tail == NULL && record[2] != SV_UNDEFINED) || !pack_sv_noalloc(args[2], &mode)
+                || !try_pack_sv_fast(vm, cage, args[1], &value)) return 0;
+        }
+        uint32_t off = vm->nursery_ptr, size = queued ? 80u : 24u;
+        if (vm->nursery_end - off < size) return 0;
+        vm->nursery_ptr = off + size;
+        const uint32_t promise[6] = { CELL_PROMISE, 0u, vm->promise_proto, SV_UNDEFINED, 0u, 0u };
+        memcpy(cage + off, promise, sizeof(promise));
+        *out = PTAG_OBJECT | (uint64_t)off;
+        if (!queued) {
+            set_element(vm, cage, record, 0u, off | STAG_OBJECT);
+            return 1;
+        }
+        const uint32_t cells[14] = {
+            CELL_SV_ARRAY, 4u, 4u, 0u, mode, value, off | STAG_OBJECT, SV_UNDEFINED,
+            CELL_ARRAY | (1u << 16), 4u, vm->array_proto, off + 24u, 0u, vm->empty_shape_id,
+        };
+        memcpy(cage + off + 24u, cells, sizeof(cells));
+        uint32_t node = (off + 56u) | STAG_OBJECT;
+        if (tail != NULL) set_element(vm, cage, tail, 3u, node);
+        else set_element(vm, cage, record, 1u, node);
+        set_element(vm, cage, record, 2u, node);
+        return 1;
+    }
+    uint64_t next = unpack_sv(cage, record[1]);
+    uint32_t *node = plain_elements(cage, next, 4u);
+    uint32_t promise = node == NULL ? SV_UNDEFINED : node[2], head = node == NULL ? SV_UNDEFINED : node[3];
+    if (argc != 2u || (record[0] & STAG_MASK) != STAG_OBJECT || (node == NULL && next != ETAG_UNDEFINED)
+        || (node != NULL && (promise & STAG_MASK) != STAG_OBJECT)
+        || (head != SV_UNDEFINED && (head & STAG_MASK) != STAG_OBJECT)
+        || !ibex_try_resolve_child_fast(vm, cage, record[0] & ~STAG_MASK, args[1])) return 0;
+    set_element(vm, cage, record, 0u, promise);
+    set_element(vm, cage, record, 1u, head);
+    if (head == SV_UNDEFINED) record[2] = SV_UNDEFINED;
+    *out = next;
+    return 1;
+}
+
 /* @ref LLP 0007.022#21-pure-c-promiseresolve-boundcallback160--plain-object-awaitpromisethen572-callbacksrs-promisers-promise_es2024rs-dispatch_fast_w16c-dispatch_fast_w18c — pure-C BoundCallback::PromiseResolve(160) */
 int ibex_try_bound_promise_resolve_fast(
     VmState *vm,
