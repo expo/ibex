@@ -81,7 +81,12 @@ impl WideTypePool {
     pub(crate) fn clear(&mut self) {
         if !self.entries.is_empty() {
             self.entries.clear();
-            self.index.clear();
+            // `HashMap::clear` is O(capacity), so drop oversized tables between functions.
+            if self.index.capacity() > ANALYZE_SMALL_CAP_LIMIT {
+                self.index = std::collections::HashMap::new();
+            } else {
+                self.index.clear();
+            }
         }
     }
 

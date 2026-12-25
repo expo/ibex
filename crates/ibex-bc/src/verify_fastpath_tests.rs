@@ -877,3 +877,71 @@ fn fast_reg_type_roundtrip_wide_dedup_and_verify_core_parity() {
         }
     }
 }
+
+#[test]
+fn verify_module_all_scales_linearly_on_many_wide_closures() {
+    // Regression test for quadratic `wide_types` interning and oversized `HashMap::clear`:
+    // one outer function builds `NUM_CLOSURES` distinct 40-upvalue closures (initializing all
+    // 40 cell slots on each -> `NUM_CLOSURES * 41` distinct wide types), followed in reverse
+    // `fn_id` order by `SMALL_FUNCS` small functions that each spill one wide closure.
+    #[cfg(miri)]
+    const NUM_CLOSURES: usize = 16;
+    #[cfg(not(miri))]
+    const NUM_CLOSURES: usize = 2_000;
+    #[cfg(miri)]
+    const SMALL_FUNCS: usize = 4;
+    #[cfg(not(miri))]
+    const SMALL_FUNCS: usize = 200;
+    const NUV: u8 = 40;
+
+    let mut b = ModuleBuilder::new();
+    let small_name = b.intern_string("small_wide");
+    let outer_name = b.intern_string("many_wide_outer");
+    let child_name = b.intern_string("wide_child");
+
+    let first_child_id = (SMALL_FUNCS + 1) as u16;
+    for _ in 0..SMALL_FUNCS {
+        let mut e = Emitter::new();
+        e.emit_u8(Opcode::LoadZero, 0);
+        e.emit_u8_u8(Opcode::NewCell, 1, 0);
+        e.emit_u8_u16_u8(Opcode::NewClosure, 2, first_child_id, NUV);
+        e.emit_u8_u8_u8(Opcode::SetClosureUpval, 2, 0, 1);
+        e.emit_u8_u8_u8(Opcode::SetClosureUpval, 2, NUV - 1, 1);
+        e.emit_u8(Opcode::Ret, 2);
+        b.add_function(fn_build(small_name, 3, 0, e.finish()));
+    }
+
+    let mut outer = Emitter::new();
+    outer.emit_u8(Opcode::LoadZero, 0);
+    outer.emit_u8_u8(Opcode::NewCell, 1, 0);
+    for i in 0..NUM_CLOSURES {
+        let cid = first_child_id + i as u16;
+        outer.emit_u8_u16_u8(Opcode::NewClosure, 2, cid, NUV);
+        for uv in 0..NUV {
+            outer.emit_u8_u8_u8(Opcode::SetClosureUpval, 2, uv, 1);
+        }
+    }
+    outer.emit_u8(Opcode::Ret, 2);
+    let outer_id = u32::from(b.add_function(fn_build(outer_name, 3, 0, outer.finish())));
+
+    let mut child_code = Emitter::new();
+    child_code.emit_u8_u8(Opcode::GetUpval, 0, 0);
+    child_code.emit_u8_u8(Opcode::LoadCell, 1, 0);
+    child_code.emit_u8_u8(Opcode::GetUpval, 0, NUV - 1);
+    child_code.emit_u8_u8(Opcode::LoadCell, 2, 0);
+    child_code.emit_u8_u8_u8(Opcode::Add, 1, 1, 2);
+    child_code.emit_u8(Opcode::Ret, 1);
+    let child_bytes = child_code.finish();
+    for _ in 0..NUM_CLOSURES {
+        b.add_function(fn_build(child_name, 3, u16::from(NUV), child_bytes.clone()));
+    }
+
+    b.set_entry(outer_id);
+    let bytes = b.finish();
+    let view = verify_module_header(&bytes).unwrap();
+    assert_eq!(
+        super::super::verify_module::verify_module_all_reverse(&view),
+        super::super::verify_module::ReverseOutcome::Verified
+    );
+    verify_module_all(&view).unwrap();
+}
