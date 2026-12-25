@@ -32,7 +32,7 @@ struct Input {
 
 /// Input that Hyper has decoded before the VM asked for it.
 #[derive(Default)]
-struct Slot {
+pub struct Slot {
     ahead: Mutex<Ahead>,
     demand: tokio::sync::Notify,
 }
@@ -104,7 +104,7 @@ impl Reader {
                 self.slot.demand.notify_one();
             }
         } else {
-            let _ = ahead.notify(self.id, &self.tx);
+            let _ = self.slot.notify(&mut ahead, self.id, &self.tx);
         }
     }
 }
@@ -113,19 +113,26 @@ impl Ahead {
     fn starved(&self) -> bool {
         self.wanted && self.parts.is_empty()
     }
-
-    // The parts stay here until the VM handles the event, so that it can
-    // take those that arrive in the meantime as well.
-    fn notify(&mut self, id: u64, tx: &Sender<HostEvent>) -> Result<(), StatusCode> {
-        if std::mem::replace(&mut self.notified, true) {
-            return Ok(());
-        }
-        tx.send(HostEvent::HttpServer(HttpServerEvent::Upload { id }))
-            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
-    }
 }
 
 impl Slot {
+    // The parts stay here until the VM handles the event, so that it can
+    // take those that arrive in the meantime as well. The event keeps them
+    // alive if the connection breaks first.
+    fn notify(
+        self: &Arc<Self>,
+        ahead: &mut Ahead,
+        id: u64,
+        tx: &Sender<HostEvent>,
+    ) -> Result<(), StatusCode> {
+        if std::mem::replace(&mut ahead.notified, true) {
+            return Ok(());
+        }
+        let slot = self.clone();
+        tx.send(HostEvent::HttpServer(HttpServerEvent::Upload { id, slot }))
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+    }
+
     // Wait for a read that finds no part ready, or for room to read ahead.
     async fn admit(&self, window: usize) {
         loop {
@@ -146,7 +153,7 @@ impl Slot {
 
     // `finish` accompanies the end of the body.
     fn put(
-        &self,
+        self: &Arc<Self>,
         id: u64,
         tx: &Sender<HostEvent>,
         part: Part,
@@ -159,7 +166,7 @@ impl Slot {
         }
         ahead.parts.push_back(part);
         if ahead.wanted {
-            ahead.notify(id, tx)?;
+            self.notify(&mut ahead, id, tx)?;
         }
         // The application is already waiting for this end. Stop the
         // request deadline now, even if the VM thread is busy.
@@ -472,16 +479,7 @@ impl PendingReqChannels {
 
 // @ref LLP 0019.003#5-http-server — hand over every ready part in one turn
 // of the event loop, as long as the stream has room.
-pub(super) fn deliver(vm: &mut Vm, root: usize, id: u64) -> Result<(), VmError> {
-    let slot = shared_pending_map()
-        .lock()
-        .unwrap()
-        .get(&id)
-        .and_then(|p| p.upload.as_ref())
-        .map(|u| u.slot.clone());
-    let Some(slot) = slot else {
-        return Ok(());
-    };
+pub(super) fn deliver(vm: &mut Vm, root: usize, id: u64, slot: &Slot) -> Result<(), VmError> {
     for _ in 0..slot.ready() {
         let Some(part) = slot.take() else { break };
         if !deliver_part(vm, root, id, part)? {

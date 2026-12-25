@@ -1038,3 +1038,81 @@ console.log("ok");
         "ok\n",
     );
 }
+
+// @ref LLP 0019.003#5-http-server — many uploads cannot delay timers, and a
+// reset does not lose the frames that were ready.
+#[cfg(feature = "workers")]
+#[test]
+fn upload_bursts_are_bounded_and_survive_a_reset() {
+    check_http_client(
+        "upload_bursts.mjs",
+        r#"
+import assert from "node:assert/strict";
+import http from "node:http";
+import net from "node:net";
+import {once} from "node:events";
+import {Worker} from "node:worker_threads";
+const guard = setTimeout(() => { throw Error("upload stalled"); }, 30000);
+const spin = ms => { const end = performance.now() + ms; while (performance.now() < end); };
+const listen = async handler => {
+  const server = http.createServer(handler).listen(0, "127.0.0.1");
+  await once(server, "listening");
+  return server;
+};
+const head = "POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n";
+
+// Every frame takes 0.1 ms, so a turn has time for a few of them and one
+// more event, whatever the number of clients.
+let frames = 0, most = 0, open = true;
+const turn = () => { most = Math.max(most, frames); frames = 0; if (open) setImmediate(turn); };
+let server = await listen((req, res) => {
+  req.on("data", () => { frames++; spin(0.1); }).on("end", () => res.end());
+});
+turn();
+await Promise.all(Array.from({length:16}, async () => {
+  const peer = net.connect(server.address().port, "127.0.0.1");
+  peer.write(head + "1\r\nx\r\n".repeat(200) + "0\r\n\r\n");
+  await once(peer, "data");
+  peer.destroy();
+}));
+open = false;
+assert(most <= 80, `${most} frames in one turn`);
+await new Promise(resolve => server.close(resolve));
+
+// The body arrives and the connection breaks while the reader waits and
+// the VM is busy. The reader still gets what arrived.
+const flags = new Int32Array(new SharedArrayBuffer(4));
+const received = Promise.withResolvers();
+server = await listen(req => {
+  let text = "";
+  req.setEncoding("latin1").on("data", s => { text += s; });
+  req.on("error", () => {}).on("close", () => received.resolve([text, req.complete]));
+  setTimeout(() => {
+    Atomics.store(flags, 0, 1);
+    Atomics.notify(flags, 0);
+    Atomics.wait(flags, 0, 1, 20000);
+    spin(100);
+  }, 50);
+});
+const worker = new Worker(`
+  const {workerData:{flags, port, head}} = require("node:worker_threads");
+  const peer = require("node:net").connect(port, "127.0.0.1", () => {
+    peer.write(head, () => {
+      Atomics.wait(flags, 0, 0, 20000);
+      peer.write("5\\r\\nhello\\r\\n0\\r\\n\\r\\n");
+      setTimeout(() => {
+        peer.resetAndDestroy();
+        setTimeout(() => { Atomics.store(flags, 0, 2); Atomics.notify(flags, 0); }, 100);
+      }, 500);
+    });
+  });
+`, {eval:true, workerData:{flags, port:server.address().port, head}});
+assert.deepEqual(await received.promise, ["hello", true]);
+await worker.terminate();
+await new Promise(resolve => server.close(resolve));
+clearTimeout(guard);
+console.log("ok");
+"#,
+        "ok\n",
+    );
+}

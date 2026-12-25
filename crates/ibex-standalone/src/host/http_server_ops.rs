@@ -126,6 +126,7 @@ pub enum HttpServerEvent {
     },
     Upload {
         id: u64,
+        slot: Arc<upload::Slot>,
     },
     ChunkAck {
         promise_id: u64,
@@ -1423,9 +1424,9 @@ pub fn handle_http_server_event(
                     connection_id, req_id, error)?;
             }
         }
-        HttpServerEvent::Upload { id } => {
+        HttpServerEvent::Upload { id, slot } => {
             if let Some(root) = server_handle_root {
-                upload::deliver(vm, root, id)?;
+                upload::deliver(vm, root, id, &slot)?;
             }
         }
         HttpServerEvent::ChunkAck { promise_id, ok } => {
