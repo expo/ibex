@@ -184,8 +184,9 @@ pub struct LoadedModule {
     pub arr_tmpls: Box<[ArrTmplEntry]>,
     pub arr_tmpl_doubles: HashMap<u16, Arc<[f64]>>,
     pub verify_cache: VerifyCache,
-    /// True only when an AOT standalone binary has passed compile-time whole-module
-    /// `verify_function_cached` + startup `fnv1a64` content-hash authentication.
+    /// True once every function in this module is known to have passed Stage-2 verification:
+    /// a `VerifiedModule`, a finished [`BgVerifiedModule`] handoff, or an AOT binary with
+    /// startup `fnv1a64` content-hash authentication. Skips lazy per-function verification.
     pub preverified: bool,
     /// Optional whole-module Stage-2 completion flag from [`BgVerifiedModule`].
     pub(crate) bg_verified: Option<Arc<std::sync::atomic::AtomicBool>>,

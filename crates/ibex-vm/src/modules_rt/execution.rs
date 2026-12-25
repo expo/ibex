@@ -175,7 +175,6 @@ impl Vm {
 
     /// Execute a [`BgVerifiedModule`] lazily without blocking while seamlessly upgrading the
     /// loaded module to `preverified = true` once background Stage-2 verification finishes.
-    #[cfg(feature = "host-source-text")]
     pub fn run_bg_verified_script_bytes(
         &mut self,
         module: BgVerifiedModule,

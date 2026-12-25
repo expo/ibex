@@ -84,6 +84,23 @@ impl IndexedTransitions {
         }
         self.buckets[slot] = (idx as u32) + 1;
     }
+
+    /// O(delta) reverse-pop truncation. Because entries are always inserted in index order,
+    /// no older entry (`< idx_p1`) can have probed past the slot occupied by the tail entry,
+    /// so clearing each popped entry's bucket directly preserves probe chains without tombstones.
+    #[inline]
+    fn truncate(&mut self, len: usize) {
+        let mask = self.buckets.len() - 1;
+        while self.entries.len() > len {
+            let idx_p1 = self.entries.len() as u32;
+            let (k, a, _) = self.entries.pop().unwrap();
+            let mut slot = transition_hash(k, a) & mask;
+            while self.buckets[slot] != idx_p1 {
+                slot = (slot + 1) & mask;
+            }
+            self.buckets[slot] = 0;
+        }
+    }
 }
 
 /// Compact outgoing transition storage on a [`Shape`](super::Shape).
@@ -198,12 +215,12 @@ impl ShapeTransitions {
                 }
             }
             Self::Indexed(idx) => {
-                idx.entries.truncate(len);
-                if idx.entries.len() <= INDEX_PROMOTE_THRESHOLD {
+                if len <= INDEX_PROMOTE_THRESHOLD {
+                    idx.entries.truncate(len);
                     let entries = core::mem::take(&mut idx.entries);
                     *self = Self::from_vec(entries);
                 } else {
-                    idx.rebuild_buckets();
+                    idx.truncate(len);
                 }
             }
         }
@@ -276,5 +293,54 @@ mod tests {
         t.truncate(0);
         assert!(matches!(t, ShapeTransitions::Empty));
         assert_eq!(t.lookup(0, 0), None);
+    }
+
+    #[test]
+    fn randomized_push_truncate_retain_matches_vec() {
+        let mut state: u64 = 0x517c_c1b7_2722_0a95;
+        let mut next_u32 = || -> u32 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 32) as u32
+        };
+
+        let mut t = ShapeTransitions::Empty;
+        let mut reference: Vec<(u32, u8, u32)> = Vec::new();
+        let mut next_child = 10u32;
+
+        // Warm past threshold, then mix pushes, O(delta) truncates, retains, and lookups.
+        for _ in 0..1_500 {
+            let op = next_u32() % 10;
+            if op < 6 || reference.len() < 24 {
+                let k = next_u32() % 200;
+                let a = (next_u32() & 7) as u8;
+                if !reference.iter().any(|&(ek, ea, _)| ek == k && ea == a) {
+                    let e = (k, a, next_child);
+                    next_child += 1;
+                    t.push(e);
+                    reference.push(e);
+                }
+            } else if op < 9 {
+                let drop_n = (next_u32() as usize) % (reference.len().min(32) + 1);
+                let new_len = reference.len() - drop_n;
+                t.truncate(new_len);
+                reference.truncate(new_len);
+            } else {
+                let mod_k = (next_u32() % 5) + 2;
+                t.retain(|&(k, _, _)| k % mod_k != 0);
+                reference.retain(|&(k, _, _)| k % mod_k != 0);
+            }
+            assert_eq!(t.as_slice(), reference.as_slice());
+            for &(k, a, child) in &reference {
+                assert_eq!(t.lookup(k, a), Some(child));
+            }
+            let probe_k = next_u32() % 220;
+            let probe_a = (next_u32() & 7) as u8;
+            let expected = reference
+                .iter()
+                .find_map(|&(k, a, c)| (k == probe_k && a == probe_a).then_some(c));
+            assert_eq!(t.lookup(probe_k, probe_a), expected);
+        }
     }
 }

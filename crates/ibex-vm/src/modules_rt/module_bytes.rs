@@ -368,7 +368,6 @@ impl BgVerifiedModule {
         self.verified.load(std::sync::atomic::Ordering::Acquire)
     }
 
-    #[cfg(feature = "host-source-text")]
     #[inline]
     pub(crate) fn into_parts(
         self,

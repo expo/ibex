@@ -113,7 +113,8 @@ impl DispatchMap {
 ///
 /// Returns `Some(true)` if proven disjoint (or identically shared) without touching the
 /// demand-zeroed dispatch map, `Some(false)` if invalid, or `None` if unsorted so the
-/// caller falls back to [`disjoint_bodies`].
+/// caller tries [`sorted_vec_disjoint_bodies`] (bounded by `free / 4`) before falling
+/// back to [`disjoint_bodies`].
 fn sorted_disjoint_bodies(size: usize, functions: impl Iterator<Item = (u32, u32)>) -> Option<bool> {
     let mut has_prev = false;
     let mut prev_off = 0usize;
@@ -257,8 +258,9 @@ pub(crate) fn init_verified_function(
 // @ref LLP 0007.012#2.3 — verification proves instruction boundaries within
 // each body. Here one table spans *all* bodies. Equal spans can share the
 // same handlers, but a partial overlap could let an operand word serve as a
-// jump target. Prove disjointness before publishing anything. Use the map
-// itself as scratch so no temporary vector depends on the function count.
+// jump target. Prove disjointness before publishing anything. Used as the
+// final fallback when both `sorted_disjoint_bodies` and the `free / 4`-bounded
+// `sorted_vec_disjoint_bodies` check decline, using the map itself as scratch.
 fn disjoint_bodies(ends: &mut [usize], functions: impl Iterator<Item = (u32, u32)>) -> bool {
     for (offset, length) in functions {
         let Some(end) = offset.checked_add(length) else {

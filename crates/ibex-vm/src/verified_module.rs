@@ -937,4 +937,143 @@ mod tests {
         let ok = vm.get_global("__lazy_res");
         assert_eq!(vm.format_value(ok), "true,true,true,true,true,true,true,true");
     }
+
+    #[test]
+    fn bg_verified_module_failed_verify_stays_lazy_and_rejects_bad_fn() {
+        // fn#0 (entry) is valid and returns 7; fn#1 (uncalled) escapes a raw UpvalCell.
+        let mut mb = ModuleBuilder::new();
+        let n0 = mb.intern_string("main");
+        let n1 = mb.intern_string("bad");
+
+        let mut e0 = Emitter::new();
+        e0.emit_u8_i8(Opcode::LoadI8, 0, 7);
+        e0.emit_u8(Opcode::Ret, 0);
+        let f0 = mb.add_function(FuncBuild {
+            name_str: n0,
+            num_regs: 1,
+            num_params: 0,
+            num_ics: 0,
+            num_upvalues: 0,
+            flags: 0,
+            code: e0.finish(),
+            handlers: vec![],
+        });
+
+        let mut e1 = Emitter::new();
+        e1.emit_u8(Opcode::LoadZero, 0);
+        e1.emit_u8_u8(Opcode::NewCell, 1, 0);
+        e1.emit_u8(Opcode::Ret, 1);
+        let f1 = mb.add_function(FuncBuild {
+            name_str: n1,
+            num_regs: 2,
+            num_params: 0,
+            num_ics: 0,
+            num_upvalues: 0,
+            flags: 0,
+            code: e1.finish(),
+            handlers: vec![],
+        });
+        mb.set_entry(u32::from(f0));
+        let bytes = mb.finish();
+
+        let hv = crate::modules_rt::HeaderVerifiedModule::verify(bytes.into()).unwrap();
+        let bg = crate::modules_rt::BgVerifiedModule::new(hv);
+        let mut vm = Vm::new(VmConfig::default()).unwrap();
+        let res = vm
+            .run_bg_verified_script_bytes(bg.clone(), false, Value::UNDEFINED)
+            .unwrap();
+        assert_eq!(res.as_f64(), Some(7.0));
+        assert!(!vm.modules[0].preverified);
+
+        assert!(bg.verify().is_err());
+        assert!(!bg.is_verified());
+        assert!(!vm.modules[0].preverified);
+        assert!(vm.ensure_verified_in(0, u32::from(f1)).is_err());
+        assert!(!vm.modules[0].preverified);
+    }
+
+    #[test]
+    fn bg_verified_module_late_verify_upgrades_preverified_and_clears_flag() {
+        let mut mb = ModuleBuilder::new();
+        let n0 = mb.intern_string("main");
+        let n1 = mb.intern_string("helper");
+
+        let mut e0 = Emitter::new();
+        e0.emit_u8_i8(Opcode::LoadI8, 0, 11);
+        e0.emit_u8(Opcode::Ret, 0);
+        let f0 = mb.add_function(FuncBuild {
+            name_str: n0,
+            num_regs: 1,
+            num_params: 0,
+            num_ics: 0,
+            num_upvalues: 0,
+            flags: 0,
+            code: e0.finish(),
+            handlers: vec![],
+        });
+
+        let mut e1 = Emitter::new();
+        e1.emit_u8_i8(Opcode::LoadI8, 0, 42);
+        e1.emit_u8(Opcode::Ret, 0);
+        let f1 = mb.add_function(FuncBuild {
+            name_str: n1,
+            num_regs: 1,
+            num_params: 0,
+            num_ics: 0,
+            num_upvalues: 0,
+            flags: 0,
+            code: e1.finish(),
+            handlers: vec![],
+        });
+        mb.set_entry(u32::from(f0));
+        let bytes = mb.finish();
+
+        let hv = crate::modules_rt::HeaderVerifiedModule::verify(bytes.into()).unwrap();
+        let bg = crate::modules_rt::BgVerifiedModule::new(hv);
+        let mut vm = Vm::new(VmConfig::default()).unwrap();
+        let res = vm
+            .run_bg_verified_script_bytes(bg.clone(), false, Value::UNDEFINED)
+            .unwrap();
+        assert_eq!(res.as_f64(), Some(11.0));
+        assert!(!vm.modules[0].preverified);
+        assert!(vm.modules[0].bg_verified.is_some());
+
+        bg.verify().unwrap();
+        assert!(bg.is_verified());
+        vm.ensure_verified_in(0, u32::from(f1)).unwrap();
+        assert!(vm.modules[0].preverified);
+        assert!(vm.modules[0].bg_verified.is_none());
+    }
+
+    #[test]
+    fn fast_descriptor_validation_preserves_get_before_set_error_order() {
+        let src = r#"
+            function check(desc) {
+                try {
+                    Object.defineProperty({}, 'x', desc);
+                    return 'ok';
+                } catch (e) {
+                    return e.message;
+                }
+            }
+            globalThis.__desc_order = check({ get: 1, set: 1 }) + '|' + check({ set: 1, get: 1 });
+        "#;
+        let ibc = ibex_compile::compile_source(
+            src,
+            &ibex_compile::CompileOptions {
+                is_script: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut vm = Vm::new(VmConfig {
+            lockdown: false,
+            ..Default::default()
+        })
+        .unwrap();
+        vm.run_module(ibc).unwrap();
+        let val = vm.get_global("__desc_order");
+        let got = vm.format_value(val);
+        assert_eq!(got, "Getter must be a function|Getter must be a function");
+    }
 }

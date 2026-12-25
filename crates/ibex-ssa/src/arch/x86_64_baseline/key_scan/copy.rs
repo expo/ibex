@@ -156,10 +156,7 @@ fn layout(vm: &Vm, shape: u32, proto: u32, plan: &CopyLoop) -> Option<Layout> {
             .shapes
             .get(result)
             .transitions
-            .as_slice()
-            .iter()
-            .find(|&&(k, attrs, _)| k == atom && attrs == PROP_DEFAULT)?
-            .2;
+            .lookup(atom, PROP_DEFAULT)?;
     }
     Some(Layout {
         // For-in falls through the last increment. The Object.keys loop
