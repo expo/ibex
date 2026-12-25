@@ -1,0 +1,68 @@
+// @ref LLP 0037.000.001#43-trace-a-tag-test-back-to-its-producer — equality on SSA words.
+// (word & mask) == want. A bit set only in want encodes false.
+record Test:
+	mask, want: u64
+
+fn holds(t: Test, x: u64) -> bool:
+	return (x & t.mask) == t.want
+
+fn impossible() -> Test:
+	return Test(mask: 0, want: 1)
+
+// For a word with fixed bits and free bits, pull a test through
+// (x & retain) ^ toggle. Covers AND, OR, XOR and zero extension.
+fn project(t: Test, retain, toggle: u64) -> Test:
+	if (t.want & ~t.mask) != 0: return impossible()
+	let target = t.want ^ (toggle & t.mask)
+	if (target & ~retain) != 0: return impossible()
+	return Test(mask: t.mask & retain, want: target)
+
+law projection(t: Test, x, retain, toggle: u64):
+	assert holds(t, (x & retain) ^ toggle) == holds(project(t, retain, toggle), x)
+
+fn ask_left(t: Test, bits: u32) -> Test:
+	if bits >= 64 or (t.want & ~t.mask) != 0: return impossible()
+	if ((t.want >> bits) <<% bits) != t.want: return impossible()
+	return Test(mask: t.mask >> bits, want: t.want >> bits)
+
+fn ask_right(t: Test, bits: u32) -> Test:
+	if bits >= 64 or (t.want & ~t.mask) != 0: return impossible()
+	if ((t.want <<% bits) >> bits) != t.want: return impossible()
+	return Test(mask: t.mask <<% bits, want: t.want <<% bits)
+
+law shifts(t: Test, x: u64, bits: u32):
+	if bits < 64:
+		assert holds(t, x <<% bits) == holds(ask_left(t, bits), x)
+		assert holds(t, x >> bits) == holds(ask_right(t, bits), x)
+
+// Unknown is 0. 1 entails equality. 2 excludes equality.
+pub fn resolve(t: Test, zeros, ones: u64) -> u32:
+	if (zeros & ones) != 0: return 0
+	if (t.want & ~t.mask) != 0: return 2
+	if (t.want & zeros) != 0 or (ones & t.mask & ~t.want) != 0: return 2
+	if (t.mask & ~(ones | zeros)) == 0: return 1
+	return 0
+
+law evidence(t: Test, x, zeros, ones: u64):
+	if (x & zeros) == 0 and (x & ones) == ones:
+		let decision = resolve(t, zeros, ones)
+		if decision != 0: assert (decision == 1) == holds(t, x)
+
+pub fn consensus(a, b: u32) -> u32:
+	return a if a == b and a <= 2 else 0
+
+law both(a, b: u32, left: bool):
+	let answer = consensus(a, b)
+	if answer != 0:
+		assert answer <= 2
+		assert answer == (a if left else b)
+
+pub fn select_bits(t: Test, retain, toggle: u64, edit out: Test):
+	let p = project(t, retain, toggle)
+	out.mask = p.mask
+	out.want = p.want
+
+pub fn shift_bits(t: Test, bits: u32, left: bool, edit out: Test):
+	let p = ask_left(t, bits) if left else ask_right(t, bits)
+	out.mask = p.mask
+	out.want = p.want

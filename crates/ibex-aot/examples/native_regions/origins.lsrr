@@ -1,0 +1,77 @@
+// @ref LLP 0037.000.001#47-solve-pointer-origins-across-loops — evidence follows uses.
+// A range lists the users of a pointer. Seeds are cage (1), VM (2),
+// unsupported (4) or no seed (0). Use a fresh queue for each bit.
+record Uses:
+	start, stop, seed: u32
+
+fn spread(bit: u32, spans: Uses[], users: u32[], edit facts: u32[], edit queue: u32[]) -> bool:
+	var limit: u32 = 0
+	for x, i in facts:
+		if (x & bit) == 0: continue
+		if limit >= queue.len: return false
+		queue[limit] = i
+		limit += 1
+	var first: u32 = 0
+	while first < limit:
+		if first >= queue.len: return false
+		let src = queue[first]
+		first += 1
+		if src >= spans.len: return false
+		let row = spans[src]
+		if row.start > row.stop or row.stop > users.len: return false
+		for at in row.start..<row.stop:
+			let dst = users[at]
+			if dst >= facts.len: return false
+			if (facts[dst] & bit) != 0: continue
+			if limit >= queue.len: return false
+			facts[dst] = facts[dst] | bit
+			queue[limit] = dst
+			limit += 1
+	return true
+
+// Only a singleton can justify a location. Also propagate the lack
+// of any reachable seed, so an ungrounded cycle spoils all its users.
+pub fn locations(spans: Uses[], users: u32[], edit facts: u32[], edit queue: u32[]) -> bool:
+	if spans.len != facts.len or spans.len != queue.len: return false
+	var cursor: u32 = 0
+	for row, i in spans:
+		if row.start != cursor or row.stop < cursor or row.stop > users.len: return false
+		cursor = row.stop
+		let v = row.seed
+		if v != 0 and v != 1 and v != 2 and v != 4: return false
+		facts[i] = v
+	if cursor != users.len: return false
+	if not spread(1, spans, users, edit facts, edit queue): return false
+	if not spread(2, spans, users, edit facts, edit queue): return false
+	if not spread(4, spans, users, edit facts, edit queue): return false
+	for i in 0..<facts.len:
+		if facts[i] == 0: facts[i] = 4
+	if not spread(4, spans, users, edit facts, edit queue): return false
+	for i in 0..<facts.len:
+		if facts[i] > 2: facts[i] = 0
+	return true
+
+record OriginEdge:
+	parent, child: u32
+
+// Check the reverse implication separately, even on a back edge.
+pub fn compatible(edges: OriginEdge[], tags: u32[]) -> bool:
+	gives each e in edges: not result or e.parent < tags.len and e.child < tags.len and (tags[e.child] == 0 or tags[e.parent] == tags[e.child])
+	for e, i in edges:
+		keep each z in edges[0..<i]: z.parent < tags.len and z.child < tags.len and (tags[z.child] == 0 or tags[z.parent] == tags[z.child])
+		if e.parent >= tags.len or e.child >= tags.len: return false
+		if tags[e.child] != 0 and tags[e.parent] != tags[e.child]: return false
+	return true
+
+fn follow(edges: OriginEdge[], tags, path: u32[], start: u32) -> bool:
+	gives result
+	if start >= tags.len or tags[start] == 0 or not compatible(edges, tags): return true
+	var current = start
+	for k in path:
+		keep current < tags.len and tags[current] == tags[start]
+		if k >= edges.len or edges[k].child != current: return true
+		current = edges[k].parent
+	return tags[current] == tags[start]
+
+law origin_path(edges: OriginEdge[], tags, path: u32[], start: u32):
+	assert follow(edges, tags, path, start)
