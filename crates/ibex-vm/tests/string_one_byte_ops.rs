@@ -63,7 +63,7 @@ fn one_byte_text_operations_match_their_definitions() {
                 check("replace " + p + r, s.replace(p, r), replace(u, units(p), units(r), false));
                 check("replaceAll " + p + r, s.replaceAll(p, r), replace(u, units(p), units(r), true));
             }
-            for (const n of [-1, NaN, 0, 5, 127, 128, 129, 30000]) for (const f of ["", " ", "ab", "\u00e9b", "\u0100"]) {
+            for (const n of [-1, NaN, 0, 5, 127, 128, 129, 30000]) for (const f of ["", " ", "ab", "a\u00e9b", "\u00e9b", "\u0100"]) {
                 check("padStart", s.padStart(n, f), pad(u, n, units(f), true));
                 check("padEnd", s.padEnd(n, f), pad(u, n, units(f), false));
             }
