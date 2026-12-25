@@ -7,10 +7,11 @@ use crate::analyze::{DecodedOp as Op, FuncAnalysis, RegSet, op_normal_succs, op_
 use crate::filtered_copy::Method;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
-use inline::Body;
+use inline::{Body, Form};
 use loops::Num;
+use layouts::{Fact, Facts, Group, Layouts, Part, Run, facts, field, for_in_keys, groups, is_length, runs};
 use kinds::{BOOL, NULL, NUMBER, OTHER, SMALL, STRING, UNDEFINED, WIDE};
-use targets::Targets;
+use targets::{Source, Targets};
 
 #[path = "lean_calls.rs"]
 mod calls;
@@ -18,8 +19,14 @@ mod calls;
 mod inline;
 #[path = "lean_kinds.rs"]
 mod kinds;
+#[path = "lean_known.rs"]
+mod known;
+#[path = "lean_layouts.rs"]
+mod layouts;
 #[path = "lean_loops.rs"]
 mod loops;
+#[path = "lean_switch.rs"]
+mod switch;
 #[path = "lean_targets.rs"]
 mod targets;
 
@@ -142,9 +149,9 @@ fn calls_functions(op: Op) -> bool {
 /// Does it do so as a rule? The others have a quick form that calls nothing.
 fn leaves(prep: &PreparedModule<'_>, targets: &Targets, body: &Body, webs: &Webs, i: usize) -> bool {
     let fa = &body.fa;
-    if body.cold.contains(&i) { return false; }
+    if body.cold.contains(&i) || body.forms.get(&i) == Some(&Form::Quiet) { return false; }
     let method = |callee: u8, argc: usize| calls::read_by(fa, webs, webs.input[i][&callee]).is_some_and(|atom| calls::is_quick(prep, atom, argc));
-    let held = |callee: u8| calls::held(prep, targets, body, webs, webs.input[i][&callee]).is_some_and(|atom| calls::maths(prep, atom).is_some());
+    let held = |callee: u8, argc: usize| calls::held(prep, targets, body, webs, webs.input[i][&callee]).is_some_and(|atom| calls::maths(prep, atom).is_some() || (argc != usize::MAX && calls::is_holder(prep, atom, argc)));
     match fa.insts[i].op {
         Op::CallProp0 { atom, .. } => !calls::is_quick(prep, atom, 0),
         Op::CallProp1 { atom, .. } => !calls::is_quick(prep, atom, 1),
@@ -152,8 +159,10 @@ fn leaves(prep: &PreparedModule<'_>, targets: &Targets, body: &Body, webs: &Webs
         Op::CallThis0 { callee, .. } => !method(callee, 0),
         Op::CallThis1 { callee, .. } => !method(callee, 1),
         Op::CallThis2 { callee, .. } => !method(callee, 2),
-        Op::Call { base, argc, .. } => !method(base, usize::from(argc)) && !held(base),
-        Op::Call1 { callee, .. } | Op::Call2 { callee, .. } | Op::Call3 { callee, .. } => !held(callee),
+        Op::Call { base, argc, .. } => !method(base, usize::from(argc)) && !held(base, usize::MAX),
+        Op::Call1 { callee, .. } => !held(callee, 1),
+        Op::Call2 { callee, .. } => !held(callee, 2),
+        Op::Call3 { callee, .. } => !held(callee, 3),
         Op::CallBuiltin { bid: SUPER, base, .. } => !is_undefined(fa, i, base + 1),
         Op::CallBuiltin { bid, .. } => !matches!(bid, 14 | 402 | 408 | 549 | 568),
         Op::DefineOwn { flags, .. } => flags != PLAIN,
@@ -236,12 +245,13 @@ fn webs(fa: &FuncAnalysis) -> Webs {
     Webs { input, output, exc, regs, defs }
 }
 
-/// A value that is cheaper to make again at each use than to keep.
+/// A value that is cheaper to make again at each use than to keep. A copy reads from the closure in another name.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Again { Constant(&'static str), Capture(u32), This }
+enum Again { Constant(&'static str), Capture(Option<usize>, u32), This }
 
-fn again(fa: &FuncAnalysis, webs: &Webs) -> Vec<Option<Again>> {
-    webs.defs.iter().zip(&webs.regs).map(|(defs, &reg)| {
+fn again(body: &Body, webs: &Webs) -> Vec<Option<Again>> {
+    let fa = &body.fa;
+    let mut again: Vec<_> = webs.defs.iter().zip(&webs.regs).map(|(defs, &reg)| {
         let &[i] = defs.as_slice() else { return None };
         // A handler can run before the value is made.
         if !fa.handlers.is_empty() { return None; }
@@ -252,11 +262,17 @@ fn again(fa: &FuncAnalysis, webs: &Webs) -> Vec<Option<Again>> {
             Op::LoadFalse(_) => Again::Constant("SV_FALSE"),
             Op::LoadZero(_) => Again::Constant("STAG_SMI"),
             Op::LoadThis(_) => Again::This,
-            Op::GetUpval { idx, .. } => Again::Capture(24 + u32::from(idx) * 4),
-            Op::GetUpvals { dst, start, .. } => Again::Capture(24 + u32::from(start + reg - dst) * 4),
+            Op::GetUpval { idx, .. } => Again::Capture(None, 24 + u32::from(idx) * 4),
+            Op::GetUpvals { dst, start, .. } => Again::Capture(None, 24 + u32::from(start + reg - dst) * 4),
             _ => return None,
         })
-    }).collect()
+    }).collect();
+    for (&i, form) in &body.forms {
+        let (Form::Captured, Op::GetByIdx { dst, obj, idx }) = (form, fa.insts[i].op) else { continue };
+        let (made, from) = (webs.output[i][&dst], webs.input[i][&obj]);
+        if webs.defs[made].len() == 1 && matches!(again[from], Some(Again::Capture(..))) { again[made] = Some(Again::Capture(Some(from), 24 + u32::from(idx) * 4)); }
+    }
+    again
 }
 
 /// Is the closure or the receiver read later?
@@ -269,7 +285,7 @@ fn live_context(fa: &FuncAnalysis, webs: &Webs, again: &[Option<Again>]) -> Vec<
             let inst = &fa.insts[i];
             let mut v = [matches!(inst.op, Op::GetUpval { .. } | Op::GetUpvals { .. } | Op::CallBuiltin { bid: GENERATOR, .. }), matches!(inst.op, Op::LoadThis(_))];
             for web in webs.input[i].values() {
-                match again[*web] { Some(Again::Capture(_)) => v[0] = true, Some(Again::This) => v[1] = true, _ => {} }
+                match again[*web] { Some(Again::Capture(..)) => v[0] = true, Some(Again::This) => v[1] = true, _ => {} }
             }
             let handlers = fa.handlers.iter().filter(|h| (h.try_start as usize..h.try_end as usize).contains(&inst.pc)).map(|h| fa.pc_to_idx[&(h.handler_pc as usize)]);
             for s in op_normal_succs(inst.op, i, n, &fa.pc_to_idx).into_iter().flatten().chain(handlers) {
@@ -282,117 +298,7 @@ fn live_context(fa: &FuncAnalysis, webs: &Webs, again: &[Option<Again>]) -> Vec<
     }
 }
 
-/// Named fields read or written through one object, and the functions behind its methods and getters that have a copy
-/// here. They share one shape check until a call.
-struct Group { web: usize, fields: BTreeMap<(u16, Part), usize> }
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
-enum Part { Read, Store, Method(u32), Getter(u32) }
-/// How `ln_learn` reads such a field.
-fn field((atom, part): (u16, Part)) -> u64 {
-    u64::from(atom) | match part { Part::Read => 0, Part::Store => 1 << 31, Part::Method(f) => (u64::from(f) + 1) << 32, Part::Getter(f) => (u64::from(f) + 1) << 32 | 1 << 63 }
-}
 
-/// The runtime keeps the length of an array outside its properties.
-fn is_length(prep: &PreparedModule<'_>, atom: u16) -> bool { calls::named(prep, atom) == Some(b"length") }
-
-/// The group behind each name that holds a grouped object.
-fn groups(prep: &PreparedModule<'_>, body: &Body, webs: &Webs, runs: &BTreeMap<usize, Run>) -> (Vec<Group>, Vec<Option<usize>>) {
-    let fa = &body.fa;
-    // A copy stands for its source while the source keeps its value.
-    let live_after = |i: usize, web: usize| op_normal_succs(fa.insts[i].op, i, fa.insts.len(), &fa.pc_to_idx).into_iter().flatten()
-        .any(|s| webs.input[s].values().any(|&w| w == web));
-    let mut root: Vec<usize> = (0..webs.regs.len()).collect();
-    for _ in 0..4 {
-        for web in 0..root.len() {
-            let &[i] = webs.defs[web].as_slice() else { continue };
-            let Some(Op::Mov { src, .. }) = fa.insts.get(i).map(|i| i.op) else { continue };
-            let from = root[webs.input[i][&src]];
-            if from != web && webs.defs[from].iter().all(|&d| d == usize::MAX || (d != i && !live_after(d, web))) && fa.handlers.is_empty() { root[web] = from; }
-        }
-    }
-    let mut fields: BTreeMap<usize, BTreeMap<(u16, Part), usize>> = BTreeMap::new();
-    let in_run: BTreeSet<usize> = runs.values().flat_map(|run| run.puts.iter().copied()).collect();
-    let mut uses: BTreeMap<usize, usize> = BTreeMap::new();
-    for (i, inst) in fa.insts.iter().enumerate().filter(|(i, _)| !in_run.contains(i)) {
-        let (obj, key) = match inst.op {
-            Op::GetById { obj, atom, .. } if !calls::is_builtin(prep, atom) && !body.cold.contains(&i) => (obj, (atom, Part::Read)),
-            Op::PutById { obj, atom, .. } if !is_length(prep, atom) => (obj, (atom, Part::Store)),
-            Op::JNullish { cond, .. } if let Some(part) = body.part(i) => (cond, part),
-            _ => continue,
-        };
-        let web = root[webs.input[i][&obj]];
-        *uses.entry(web).or_default() += 1;
-        let of = fields.entry(web).or_default();
-        let next = of.len();
-        of.entry(key).or_insert(next);
-    }
-    let groups: Vec<Group> = fields.into_iter().filter(|(web, of)| uses[web] > 1 || of.keys().any(|(_, part)| !matches!(part, Part::Read | Part::Store))).map(|(web, fields)| Group { web, fields }).collect();
-    let of = root.iter().map(|root| groups.iter().position(|g| g.web == *root)).collect();
-    (groups, of)
-}
-
-/// Stores that build one object: the instructions from a first `PutById` to the last one, with nothing
-/// between them that can leave the generated code.
-struct Run { puts: Vec<usize>, web: usize }
-
-fn runs(fa: &FuncAnalysis, webs: &Webs) -> BTreeMap<usize, Run> {
-    let mut found = BTreeMap::new();
-    let mut i = 0;
-    while i < fa.insts.len() {
-        let Op::PutById { obj, .. } = fa.insts[i].op else { i += 1; continue };
-        let web = webs.input[i][&obj];
-        let mut puts = vec![i];
-        for (j, inst) in fa.insts.iter().enumerate().skip(i + 1) {
-            if fa.cfg_label_pcs.contains(&inst.pc) || webs.output[j].values().any(|&w| w == web) { break; }
-            match inst.op {
-                Op::PutById { obj, .. } if webs.input[j][&obj] == web => puts.push(j),
-                Op::Mov { .. } | Op::LoadUndef(_) | Op::LoadNull(_) | Op::LoadTrue(_) | Op::LoadFalse(_) | Op::LoadZero(_) | Op::LoadI8 { .. }
-                    | Op::LoadThis(_) | Op::GetUpval { .. } | Op::GetUpvals { .. } | Op::LoadCell { .. } => {}
-                _ => break,
-            }
-        }
-        let next = puts[puts.len() - 1] + 1;
-        // Only constructors add one property after another often.
-        let mut from = web;
-        while let &[d] = webs.defs[from].as_slice() && let Some(Op::Mov { src, .. }) = fa.insts.get(d).map(|i| i.op) { from = webs.input[d][&src]; }
-        let this = matches!(webs.defs[from].as_slice(), &[d] if d != usize::MAX && matches!(fa.insts[d].op, Op::LoadThis(_)));
-        if this && puts.len() > 2 { found.insert(i, Run { puts, web }); }
-        i = next;
-    }
-    found
-}
-
-/// What is known before each instruction: the groups with a view for the shape of their object and, as
-/// `true`, those whose object needs no write barrier. A call can change both.
-type Facts = BTreeSet<(usize, bool)>;
-
-fn facts(leaves: &[bool], body: &Body, webs: &Webs, group: &[Option<usize>], in_run: &BTreeSet<usize>, alone: &BTreeSet<usize>, plain: &BTreeSet<usize>) -> (Vec<Facts>, Vec<Facts>) {
-    let (fa, n) = (&body.fa, body.fa.insts.len());
-    let live: Vec<BTreeSet<usize>> = (0..n).map(|i| across(fa, webs, i).into_iter().filter_map(|w| group[w]).collect()).collect();
-    let mut before: Vec<Option<Facts>> = vec![None; n];
-    let mut after = vec![Facts::new(); n];
-    before[0] = Some(Facts::new());
-    for h in &fa.handlers { before[fa.pc_to_idx[&(h.handler_pc as usize)]] = Some(Facts::new()); }
-    let mut todo: BTreeSet<usize> = (0..n).filter(|&i| before[i].is_some()).collect();
-    while let Some(i) = todo.pop_first() {
-        let mut known = before[i].clone().unwrap_or_default();
-        let op = fa.insts[i].op;
-        match op {
-            Op::GetById { obj, .. } if !in_run.contains(&i) && !alone.contains(&i) => known.extend(group[webs.input[i][&obj]].map(|g| (g, false))),
-            Op::JNullish { cond, .. } if body.part(i).is_some() => known.extend(group[webs.input[i][&cond]].map(|g| (g, false))),
-            Op::PutById { obj, .. } if !in_run.contains(&i) => known.extend(group[webs.input[i][&obj]].into_iter().flat_map(|g| [Some((g, false)), (!plain.contains(&i)).then_some((g, true))]).flatten()),
-            _ if leaves[i] => known.clear(),
-            _ => {}
-        }
-        known.retain(|(g, _)| live[i].contains(g) && !webs.output[i].values().any(|&w| group[w] == Some(*g)));
-        after[i].clone_from(&known);
-        for s in op_normal_succs(op, i, n, &fa.pc_to_idx).into_iter().flatten() {
-            let new = before[s].as_ref().map_or_else(|| known.clone(), |old| old & &known);
-            if before[s].as_ref() != Some(&new) { before[s] = Some(new); todo.insert(s); }
-        }
-    }
-    (before.into_iter().map(Option::unwrap_or_default).collect(), after)
-}
 
 struct Lean<'a> {
     targets: &'a Targets,
@@ -409,6 +315,12 @@ struct Lean<'a> {
     runs: BTreeMap<usize, Run>,
     before: Vec<Facts>,
     after: Vec<Facts>,
+    reset: Vec<Vec<usize>>,
+    may_used: BTreeSet<usize>,
+    for_in_arrays: BTreeSet<usize>,
+    for_in_flat: BTreeSet<usize>,
+    for_in_direct: BTreeMap<usize, usize>,
+    for_in_key: BTreeMap<usize, usize>,
     plain: BTreeSet<usize>,
     ctx: Vec<[bool; 2]>,
     /// Root slot of each name that lives across a call.
@@ -429,6 +341,7 @@ struct Lean<'a> {
     called: BTreeSet<usize>,
     /// Names of types that are only compared with literals, and which ones. One is kept as the result of its comparison.
     types: BTreeMap<usize, BTreeSet<usize>>,
+    tables: BTreeMap<usize, switch::Table>,
     /// The loops with a second copy, and the one that the code is for.
     loops: Vec<loops::Loop>,
     within: Option<usize>,
@@ -448,7 +361,7 @@ impl Lean<'_> {
     fn name(&self, web: usize) -> String {
         match self.again[web] {
             Some(Again::Constant(c)) => return c.to_owned(),
-            Some(Again::Capture(at)) => return format!("LC({} + {at}u)", self.context(CL)),
+            Some(Again::Capture(of, at)) => return format!("LC({} + {at}u)", of.map_or_else(|| self.context(CL), |web| self.name(web))),
             Some(Again::This) => return self.context(TV),
             None => {}
         }
@@ -476,7 +389,7 @@ impl Lean<'_> {
         if trail.len() == 1 {
             let mut a = Around { spill: String::new(), top: format!("S + {}", first + 1 + locals.len()), reload: String::new() };
             let (_, f, pc) = trail[0];
-            let _ = write!(a.spill, "S[{first}].v = LN_MARK({}u, 0u); ", self.code[f as usize] + pc);
+            let _ = write!(a.spill, "LN_PUT_MARK(S[{first}], {}u); ", self.code[f as usize] + pc);
             for (k, l) in locals.iter().enumerate() {
                 let _ = write!(a.spill, "S[{}].v = {l}; ", first + 1 + k);
                 let _ = write!(a.reload, "{l} = S[{}].v; ", first + 1 + k);
@@ -492,7 +405,7 @@ impl Lean<'_> {
         a.reload += &places;
         for (k, (copy, f, pc)) in trail.into_iter().enumerate() {
             let at = first + locals.len() + 2 * k;
-            let _ = write!(a.spill, "S[{at}].v = S[{}].v; S[{}].v = LN_MARK({}u, 0u); ", self.room[copy].end - 1, at + 1, self.code[f as usize] + pc);
+            let _ = write!(a.spill, "S[{at}].v = S[{}].v; LN_PUT_MARK(S[{}], {}u); ", self.room[copy].end - 1, at + 1, self.code[f as usize] + pc);
         }
         a
     }
@@ -505,28 +418,57 @@ impl Lean<'_> {
         self.fa.handlers.iter().position(|h| (h.try_start..h.try_end).contains(&pc))
             .map_or_else(|| "return SV_EMPTY;".to_owned(), |h| format!("goto H_{h};"))
     }
+    fn is_quiet(&self, i: usize) -> bool { self.body.forms.get(&i) == Some(&Form::Quiet) }
+    fn is_unread(&self, i: usize, dst: u8) -> bool { self.fa.live_in.get(i + 1).is_some_and(|live| !live.contains(dst)) }
     /// `v = call` out of line, where `T` in `call` is the first free root slot.
     fn slow(&self, i: usize, call: &str) -> String {
+        if self.is_quiet(i) { return "{ v = SV_EMPTY; }".to_owned(); }
+        if let Some(lk) = self.within && self.loops[lk].bails.contains(&i) {
+            self.loops[lk].exits.borrow_mut().insert(i);
+            return format!("{{ goto X{lk}_{i}; }}");
+        }
         let a = self.across(i);
         format!("{{ {}v = {}; {}if (UNLIKELY(v == SV_EMPTY)) {} {}{}}}", a.spill, call.replace("$T", &a.top), a.reload, self.throw(i), self.recheck(i), self.forget())
     }
-    /// The same for a `call` that always throws.
+    /// The same for a `call` that always throws, without spilling when no handler catches it.
+    fn fail_throw(&self, i: usize, call: &str) -> String {
+        if self.throw(i) != "return SV_EMPTY;" { return self.fails(i, call); }
+        let (first, trail) = (self.room[self.body.of[i]].end, self.body.trail(i));
+        if trail.len() == 1 {
+            let (_, f, pc) = trail[0];
+            return format!("{{ LN_PUT_MARK(S[{first}], {}u); return {}; }}", self.code[f as usize] + pc, call.replace("$T", &format!("S + {}", first + 1)));
+        }
+        let mut marks = String::new();
+        for (k, &(copy, f, pc)) in trail.iter().enumerate() {
+            let at = first + 2 * k;
+            let _ = write!(marks, "S[{at}].v = S[{}].v; LN_PUT_MARK(S[{}], {}u); ", self.room[copy].end - 1, at + 1, self.code[f as usize] + pc);
+        }
+        format!("{{ {marks}return {}; }}", call.replace("$T", &format!("S + {}", first + 2 * trail.len())))
+    }
     fn fails(&self, i: usize, call: &str) -> String {
         let a = self.across(i);
         format!("{{ {}(void){}; {}{} }}", a.spill, call.replace("$T", &a.top), a.reload, self.throw(i))
     }
     fn slow_cond(&self, i: usize, call: &str) -> String {
+        if self.is_quiet(i) { return "{}".to_owned(); }
         let a = self.across(i);
         format!("{{ {}t = {}; {}if (UNLIKELY(t == 2u)) {} {}{}}}", a.spill, call.replace("$T", &a.top), a.reload, self.throw(i), self.recheck(i), self.forget())
     }
     /// Establish again what is known after instruction `i`.
     fn recheck(&self, i: usize) -> String { self.establish(&self.after[i], &across(self.fa, &self.webs, i)) }
     fn establish(&self, known: &Facts, names: &BTreeSet<usize>) -> String {
-        known.iter().filter_map(|&(g, young)| {
+        known.iter().filter_map(|&(g, fact)| {
             let o = self.name(*names.iter().find(|&&w| self.group[w] == Some(g))?);
-            Some(if young { format!("ln_remember(vm, {o}); ") } else { format!("g{g} = ln_again({o}, &G{g}.h); b{g} = ln_cell(cage, {o}); ") })
+            Some(match fact {
+                Fact::Kept => format!("ln_remember(vm, {o}); "),
+                Fact::Plan => self.again_at(g, &o),
+                Fact::View if !self.groups[g].is_planned() => format!("g{g} = ln_again({o}, &G{g}); b{g} = ln_cell(cage, {o}); "),
+                Fact::May => format!("g{g} = (LView *)1; "),
+                _ => return None,
+            })
         }).collect()
     }
+    fn again_at(&self, g: usize, o: &str) -> String { format!("g{g} = ln_planned({o}, &G{g}); b{g} = ln_cell(cage, {o}); ") }
     fn kind(&self, i: usize, r: u8) -> u8 { self.kinds[self.webs.input[i][&r]] }
     /// What the C compiler cannot see about the numbers in `regs`.
     fn small(&self, i: usize, regs: &[u8]) -> String { regs.iter().filter(|&&r| self.kind(i, r) == SMALL && !self.unboxed.contains(&self.webs.input[i][&r])).map(|&r| format!("ln_is_small({}); ", self.u(i, r))).collect() }
@@ -535,50 +477,45 @@ impl Lean<'_> {
         let k = self.sites.iter().position(|s| *s == site).unwrap_or_else(|| { self.sites.push(site); self.sites.len() - 1 });
         format!("&sites[{k}]")
     }
-    /// Take the fuel of a function or a loop that starts at instruction `i`.
-    fn charge(&self, i: usize, refill: &str) -> String {
+    /// Take the fuel of a function or a loop that starts at instruction `i`, or of several.
+    fn charge(&self, i: usize, units: u32, refill: &str) -> String {
         let a = self.around_names(i, self.webs.input[i].values().copied().collect(), self.ctx[i]);
+        let (test, call, rest) = if units == 1 { ("UNLIKELY(--vm->fuel_budget_left == 0)".to_owned(), format!("{refill}({})", a.top), String::new()) }
+            else { (format!("UNLIKELY(vm->fuel_budget_left <= {units}u)"), format!("ln_spend({}, {units}u)", a.top), format!("else vm->fuel_budget_left -= {units}u; ")) };
         // Running out of fuel is not catchable.
-        format!("if (UNLIKELY(--vm->fuel_budget_left == 0)) {{ uint32_t v; {}v = {refill}({}); {}if (v == SV_EMPTY) return SV_EMPTY; }} ", a.spill, a.top, a.reload)
+        format!("if ({test}) {{ uint32_t v; {}v = {call}; {}if (v == SV_EMPTY) return SV_EMPTY; }} {rest}", a.spill, a.reload)
     }
     fn jump(&self, i: usize, target: usize) -> String {
         let to = self.fa.pc_to_idx[&target];
-        if to <= i { format!("{{ {}goto {}; }}", self.charge(to, "ln_refill"), self.back(i, to)) } else { format!("{{ goto {}; }}", self.label(to)) }
-    }
-
-    /// The function that `web` most likely holds.
-    fn callee(&self, web: usize, depth: usize) -> Option<u32> {
-        let &[i] = self.webs.defs[web].as_slice() else { return None };
-        if i == usize::MAX || depth > 8 { return None; }
-        let input = |r: u8| self.webs.input[i][&r];
-        match self.fa.insts[i].op {
-            Op::NewClosure { fn_id, .. } | Op::NewClosure1 { fn_id, .. } => Some(u32::from(fn_id)),
-            Op::Mov { src, .. } => self.callee(input(src), depth + 1),
-            Op::GetByIdx { idx, .. } if self.body.forms.contains_key(&i) => self.prep.upval_fn_hints.get(&(self.body.origin(i), idx as u8)).copied(),
-            Op::LoadCell { cell, .. } | Op::GetByIdx { obj: cell, idx: 0, .. } => self.callee(input(cell), depth + 1),
-            Op::NewCell { src, .. } => {
-                let mut found: BTreeSet<_> = self.fa.insts.iter().enumerate().filter_map(|(j, inst)| match inst.op {
-                    Op::StoreCell { cell, val } if self.webs.input[j].get(&cell) == Some(&web) => Some(self.callee(self.webs.input[j][&val], depth + 1)),
-                    _ => None,
-                }).collect();
-                found.extend(self.callee(input(src), depth + 1).map(Some));
-                if found.len() == 1 { found.pop_first().flatten() } else { None }
-            }
-            Op::GetUpval { dst, idx } => self.upval(idx, dst, dst),
-            Op::GetUpvals { dst, start, .. } => self.upval(start, dst, self.webs.regs[web]),
-            Op::GetById { atom, .. } | Op::GetGlobalById { atom, .. } => self.prep.view.string_entry(u32::from(atom))
-                .filter(|se| !se.is_two_byte).and_then(|se| self.prep.unique_fn_by_name.get(se.raw).copied()),
-            _ => None,
-        }
-    }
-    fn upval(&self, start: u8, dst: u8, reg: u8) -> Option<u32> {
-        self.prep.upval_fn_hints.get(&(self.fa.fn_id, start + (reg - dst))).copied()
+        if to <= i { format!("{{ {}goto {}; }}", self.charge(to, 1, "ln_refill"), self.back(i, to)) } else { format!("{{ goto {}; }}", self.label(to)) }
     }
 
     /// The inline capacity of the object literal that instruction `i` makes.
     fn capacity(&self, i: usize) -> Option<usize> {
+        if let Some(&Form::Literal(k)) = self.body.forms.get(&i) { return Some(self.body.literals[k].len().max(4)); }
         let Op::NewObjectWithBuffer { tid, .. } = self.fa.insts.get(i)?.op else { return None };
         self.prep.view.obj_template(tid).map(|t| t.len().max(4))
+    }
+    /// Does instruction `i` set a property of an object that a way has just made?
+    fn in_literal(&self, i: usize, obj: u8) -> bool { matches!(self.webs.defs[self.webs.input[i][&obj]].as_slice(), [d] if matches!(self.body.forms.get(d), Some(Form::Literal(_)))) }
+    /// Was `obj` just allocated by a matching op in this basic block with no possible GC between?
+    fn is_fresh(&self, i: usize, obj: u8, pred: impl Fn(Op) -> bool) -> bool {
+        let web = self.webs.input[i][&obj];
+        let &[d] = self.webs.defs[web].as_slice() else { return false };
+        if d >= i || !pred(self.fa.insts[d].op) { return false; }
+        (d + 1..i).all(|j| {
+            let pc = self.fa.insts[j].pc;
+            !self.fa.cfg_label_pcs.contains(&pc) && !self.fa.handlers.iter().any(|h| h.handler_pc as usize == pc)
+                && !self.body.forms.contains_key(&j)
+                && match self.fa.insts[j].op {
+                    Op::PutOwnBySlot { obj: o2, .. } => self.webs.input[j][&o2] == web,
+                    Op::SetClosureUpval { cl, .. } => self.webs.input[j][&cl] == web,
+                    Op::Mov { .. } | Op::LoadUndef(_) | Op::LoadNull(_) | Op::LoadTrue(_) | Op::LoadFalse(_) | Op::LoadZero(_) | Op::LoadI8 { .. }
+                    | Op::LoadThis(_) | Op::GetUpval { .. } | Op::GetUpvals { .. } | Op::LoadCell { .. } | Op::Not { .. } | Op::StrictEq { .. } | Op::StrictNeq { .. } => true,
+                    Op::LoadI32 { imm, .. } => smi(f64::from(imm)).is_some(),
+                    _ => false,
+                }
+        })
     }
     /// C code for "this operand is a number", which leaves it in `out`.
     fn number_of(&self, i: usize, x: Operand, out: &str) -> String {
@@ -655,7 +592,9 @@ impl Lean<'_> {
             if matches!(op, Op::Mov { .. }) { continue; }
             let result = match op {
                 _ if let Some((.., dst)) = self.numeric_call(i) => Some(dst),
-                Op::Lt { .. } | Op::Le { .. } | Op::Gt { .. } | Op::Ge { .. } => None,
+                Op::Lt { .. } | Op::Le { .. } | Op::Gt { .. } | Op::Ge { .. }
+                    | Op::BitAnd { .. } | Op::BitOr { .. } | Op::BitXor { .. } | Op::Shl { .. } | Op::Shr { .. } | Op::UShr { .. }
+                    | Op::BitAndI8N { .. } | Op::BitAndU16N { .. } | Op::ShlI8 { .. } | Op::ShrI8 { .. } | Op::UShrI8 { .. } => None,
                 // An element of an array of numbers, unless anything else reads it.
                 Op::GetByVal { dst, .. } => { elements.insert(self.webs.output[i][&dst]); None }
                 _ => self.webs.output[i].keys().next().copied().filter(|&d| self.reads_number(i, d)),
@@ -668,7 +607,9 @@ impl Lean<'_> {
             if in_run.contains(&i) { for web in self.webs.input[i].values() { made.remove(web); } }
         }
         made.extend(elements.difference(&other).copied());
-        let stored: BTreeSet<usize> = in_run.iter().filter_map(|&i| match self.fa.insts[i].op { Op::PutById { val, .. } => Some(self.webs.input[i][&val]), _ => None }).collect();
+        let mut stored: BTreeSet<usize> = in_run.iter().filter_map(|&i| match self.fa.insts[i].op { Op::PutById { val, .. } => Some(self.webs.input[i][&val]), _ => None }).collect();
+        // A box can end up in the middle of an object that is not complete.
+        for (i, inst) in self.fa.insts.iter().enumerate() { if let Op::PutOwnBySlot { obj, val, .. } = inst.op && self.in_literal(i, obj) { stored.insert(self.webs.input[i][&val]); } }
         made.into_iter().filter(|w| read.contains(w) && (!other.contains(w) || carried.contains(w)) && !stored.contains(w) && !self.flat.contains(w) && self.again[*w].is_none()).collect()
     }
 
@@ -686,6 +627,12 @@ impl Lean<'_> {
         });
         let string = |x: Operand| matches!(x, Reg(r) if self.kind(i, r) & NUMBER == 0);
         let mask = |x: Operand| if let Reg(r) = x && op == 5 { kinds::constant(self.fa, &self.webs, self.webs.input[i][&r]).filter(|&n| kinds::of_int(n) == WIDE) } else { None };
+        if let Some((x, n)) = mask(b).map(|n| (a, n)).or_else(|| mask(a).map(|n| (b, n))) && numbers.is_none() {
+            let x_text = text(x);
+            let slow = self.slow(i, &format!("ln_mask_slow($T, {x_text}, {n})"));
+            let _ = writeln!(self.out, "{{ uint32_t v = ln_mask(vm, {x_text}, {n}); if (UNLIKELY(v == SV_EMPTY)) {slow} {} = v; }}", self.d(i, dst));
+            return;
+        }
         let masked = mask(b).map(|n| (a, n)).or_else(|| mask(a).map(|n| (b, n))).map(|(x, n)| format!("ln_mask(vm, {}, {n})", text(x)));
         let fast = fast.filter(|_| !string(a) && !string(b));
         let small = self.small(i, &[a, b].iter().filter_map(|&x| if let Reg(r) = x { Some(r) } else { None }).collect::<Vec<_>>());
@@ -757,6 +704,8 @@ impl Lean<'_> {
     fn seq_int(&self, i: usize, value: u8, n: i32) -> String {
         if self.kind(i, value) & WIDE == 0 { format!("({} == {})", self.u(i, value), int(n)) } else { format!("ln_seq_int(vm, {}, {})", self.u(i, value), int(n)) }
     }
+    /// The result of a comparison `t`, which is 3 when a quiet one does not know it.
+    fn truth(&self, i: usize, t: &str) -> String { if self.is_quiet(i) { format!("t == 3u ? SV_EMPTY : SVB({t})") } else { format!("SVB({t})") } }
     fn truthy(&self, i: usize, r: u8) -> String {
         let (kind, v) = (self.kind(i, r), self.u(i, r));
         if kind == BOOL { format!("({v} == SV_TRUE)") } else if kind == SMALL { format!("({v} != STAG_SMI)") } else { format!("ln_truthy(vm, {v}, {}u, {}u, {}u)", u8::from(kind & NUMBER != 0), u8::from(kind & STRING != 0), u8::from(kind & OTHER != 0)) }
@@ -799,10 +748,21 @@ impl Lean<'_> {
     }
     /// Do only bitwise operators read the constant in `web`? They have it in their code.
     fn only_bits(&self, web: usize) -> bool {
-        kinds::bits(self.prep, self.fa, &self.webs, web).is_some() && self.fa.insts.iter().zip(&self.webs.input).all(|(inst, input)| {
-            matches!(inst.op, Op::BitAnd { .. } | Op::BitOr { .. } | Op::BitXor { .. } | Op::Shl { .. } | Op::Shr { .. } | Op::UShr { .. })
-                || !op_use_def(inst.op, self.fa.meta.num_regs).0.iter().any(|r| input.get(&r) == Some(&web))
-        })
+        if kinds::bits(self.prep, self.fa, &self.webs, web).is_some() {
+            return self.fa.insts.iter().zip(&self.webs.input).all(|(inst, input)| {
+                matches!(inst.op, Op::BitAnd { .. } | Op::BitOr { .. } | Op::BitXor { .. } | Op::Shl { .. } | Op::Shr { .. } | Op::UShr { .. })
+                    || !op_use_def(inst.op, self.fa.meta.num_regs).0.iter().any(|r| input.get(&r) == Some(&web))
+            });
+        }
+        kinds::constant(self.fa, &self.webs, web).is_some_and(|n| kinds::of_int(n) == WIDE)
+            && self.fa.insts.iter().enumerate().all(|(i, inst)| {
+                let input = &self.webs.input[i];
+                if !op_use_def(inst.op, self.fa.meta.num_regs).0.iter().any(|r| input.get(&r) == Some(&web)) { return true; }
+                let Op::BitAnd { dst, a, b } = inst.op else { return false };
+                let (wa, wb) = (input[&a], input[&b]);
+                wa != wb && !self.unboxed.contains(&self.webs.output[i][&dst]) && !self.unboxed.contains(&wa) && !self.unboxed.contains(&wb)
+                    && (wb == web || !kinds::constant(self.fa, &self.webs, wb).is_some_and(|n| kinds::of_int(n) == WIDE))
+            })
     }
     /// Is the string in `web` only compared, so that the generated code never reads it?
     fn only_compared(&self, web: usize) -> bool {
@@ -838,10 +798,45 @@ impl Lean<'_> {
     }
     /// Find the view of group `g` for the object `o`, unless it is known.
     fn look(&self, i: usize, g: usize, o: &str) -> String {
-        if self.before[i].contains(&(g, false)) { String::new() } else { format!("g{g} = ln_look(vm, cage, {o}, &G{g}.h); b{g} = ln_cell(cage, {o}); ") }
+        let knows = |fact: Fact| self.before[i].contains(&(g, fact));
+        if knows(Fact::View) { return String::new(); }
+        // An exact view of old can lack what a prototype has.
+        if knows(Fact::Plan) { return format!("if (UNLIKELY(LN_VIEW(g{g})->g.key == 0)) {{ {}}} ", self.again_at(g, o)); }
+        let look = format!("ln_look(vm, cage, {o}, &H[{g}], &G{g})");
+        format!("g{g} = {}; b{g} = ln_cell(cage, {o}); ", if self.groups[g].is_planned() { format!("ln_marked({look})") } else { look })
+    }
+    /// The view of group `g` that code for any shape reads.
+    fn view(&self, g: usize) -> String { if self.groups[g].is_planned() { format!("LN_VIEW(g{g})") } else { format!("g{g}") } }
+    /// Access field `k` of group `g`, in the object `o`: `quick` when it is where the module guessed, and `any` for the view `w`.
+    fn access(&self, i: usize, g: usize, k: usize, o: &str, quick: &str, any: &str) -> String {
+        let knows = |fact: Fact| self.before[i].contains(&(g, fact));
+        let base = format!("b{g} = ln_cell(cage, {o}); ");
+        if self.groups[g].at[k] == 0 { return format!("{}LView *w = {}; {any}", self.look(i, g, o), self.view(g)); }
+        if let Some(lk) = self.within && self.loops[lk].exact.contains(&g) {
+            if knows(Fact::Plan) { return quick.to_owned(); }
+            self.loops[lk].exits.borrow_mut().insert(i);
+            if knows(Fact::May) {
+                return format!("if (UNLIKELY(g{g} != NULL)) {{ if (UNLIKELY(!LN_EXACT_HIT({o}, b{g}, H[{g}].exact))) goto X{lk}_{i}; g{g} = NULL; }} {quick}");
+            }
+            return format!("if (UNLIKELY(!LN_EXACT_HIT({o}, b{g}, H[{g}].exact))) goto X{lk}_{i}; g{g} = NULL; {quick}");
+        }
+        let any = format!("LView *w = LN_VIEW(g{g}); {any}");
+        if knows(Fact::Plan) { return format!("if (LIKELY(LN_EXACT(g{g}))) {{ {quick}}} else {{ {any}}} "); }
+        let all = self.groups[g].all_planned();
+        if all && knows(Fact::May) {
+            return format!("if (LIKELY(LN_EXACT(g{g})) || (LIKELY(g{g} == (LView *)1) && LIKELY(LN_EXACT_HIT({o}, b{g}, H[{g}].exact)) && (g{g} = NULL, 1))) {{ {quick}}} else {{ if (g{g} == (LView *)1) {{ {}}} {any}}} ", self.again_at(g, o));
+        }
+        if knows(Fact::Seen) {
+            if all && !self.may_used.contains(&g) { return format!("if (LIKELY(LN_SAME_EXACT({o}, b{g}, g{g}, H[{g}].exact))) {{ {quick}}} else {{ {}{any}}} ", self.again_at(g, o)); }
+            if all { return format!("if (LIKELY(LN_EXACT_HIT({o}, b{g}, H[{g}].exact))) {{ g{g} = NULL; {quick}}} else {{ {}{any}}} ", self.again_at(g, o)); }
+            return format!("if (LIKELY(LN_SAME({o}, g{g}))) {{ {base}{quick}}} else {{ {}{any}}} ", self.again_at(g, o));
+        }
+        let set_g = if all { format!("g{g} = NULL; ") } else { format!("g{g} = H[{g}].first; ") };
+        format!("if (LIKELY(LN_EXACT_HIT({o}, b{g}, H[{g}].exact))) {{ {set_g}{quick}}} else {{ {}{any}}} ", self.again_at(g, o))
     }
 
     fn inst(&mut self, i: usize) {
+        self.search(i);
         self.run(i);
         self.operation(i);
         for (first, run) in &self.runs {
@@ -875,11 +870,17 @@ impl Lean<'_> {
 
     #[allow(clippy::too_many_lines)]
     fn operation(&mut self, i: usize) {
+        let pre = self.fa.insts[i].op.jump_target().is_some();
+        if pre { for &g in &self.reset[i] { let _ = write!(self.out, "g{g} = (LView *)1; "); } }
+        self.op_body(i);
+        if !pre { for &g in &self.reset[i] { let _ = write!(self.out, "g{g} = (LView *)1; "); } }
+    }
+    fn op_body(&mut self, i: usize) {
         let inst = self.fa.insts[i].clone();
         let made = &self.webs.output[i];
         if !made.is_empty() && !matches!(inst.op, Op::IterNext { .. }) && made.values().all(|&w| self.again[w].is_some()) { return; }
         macro_rules! w { ($($t:tt)*) => {{ let _ = writeln!(self.out, $($t)*); }} }
-        if let Some(&form) = self.body.forms.get(&i) { return self.form(i, form); }
+        if let Some(&form) = self.body.forms.get(&i) && !matches!(form, Form::Quiet | Form::Method | Form::Literal(_)) { return self.form(i, form); }
         let boxed: BTreeSet<u8> = op_use_def(inst.op, self.fa.meta.num_regs).0.iter().filter(|r| self.webs.input[i].contains_key(r) && !self.reads_number(i, *r)).collect();
         for r in boxed { let need = self.need(i, r); self.out += &need; }
         match inst.op {
@@ -896,10 +897,11 @@ impl Lean<'_> {
             Op::LoadFalse(d) => w!("{} = SV_FALSE;", self.d(i, d)),
             Op::LoadZero(d) => self.number(i, d, 0.0),
             Op::LoadI8 { dst, imm } => self.number(i, dst, f64::from(imm)),
+            Op::LoadI32 { dst, .. } if self.only_bits(self.webs.output[i][&dst]) => {}
             Op::LoadI32 { dst, imm } => self.number(i, dst, f64::from(imm)),
             Op::LoadConstF64 { dst, .. } if self.only_bits(self.webs.output[i][&dst]) => {}
             Op::LoadConstF64 { dst, idx } => self.number(i, dst, self.prep.view.const_f64(idx).unwrap_or(f64::NAN)),
-            Op::LoadStr { dst, .. } if self.only_compared(self.webs.output[i][&dst]) => {}
+            Op::LoadStr { dst, .. } if self.is_unread(i, dst) || self.only_compared(self.webs.output[i][&dst]) => {}
             Op::LoadStr { dst, sid } => {
                 let slow = self.slow(i, &format!("ln_str($T, {sid}u)"));
                 w!("{{ uint32_t v = vm->mod_strings[{sid}u] | STAG_STRING; if (UNLIKELY(v == STAG_STRING)) {slow} {} = v; }}", self.d(i, dst));
@@ -949,14 +951,14 @@ impl Lean<'_> {
             Op::Eq { dst, a, b } | Op::Neq { dst, a, b } => {
                 let (a, b, not) = (self.u(i, a), self.u(i, b), u32::from(matches!(inst.op, Op::Neq { .. })));
                 let slow = self.slow_cond(i, &format!("ln_eq_slow($T, {a}, {b})"));
-                w!("{{ uint32_t t = ln_eq({a}, {b}); if (UNLIKELY(t == 3u)) {slow} {} = SVB(t ^ {not}u); }}", self.d(i, dst));
+                w!("{{ uint32_t t = ln_eq({a}, {b}); if (UNLIKELY(t == 3u)) {slow} {} = {}; }}", self.d(i, dst), self.truth(i, &format!("t ^ {not}u")));
             }
             Op::StrictEq { dst, a, b } => w!("{} = SVB({});", self.d(i, dst), self.strict_eq(i, a, b)),
             Op::StrictNeq { dst, a, b } => w!("{} = SVB(!{});", self.d(i, dst), self.strict_eq(i, a, b)),
             Op::Lt { dst, a, b } | Op::Le { dst, a, b } | Op::Gt { dst, a, b } | Op::Ge { dst, a, b } => {
                 let op = match inst.op { Op::Lt { .. } => 0, Op::Le { .. } => 1, Op::Gt { .. } => 2, _ => 3 };
                 self.compare(i, op, a, b);
-                w!("{} = SVB(t); }}", self.d(i, dst));
+                w!("{} = {}; }}", self.d(i, dst), self.truth(i, "t"));
             }
             Op::Jmp { target } | Op::Jmp32 { target } => w!("{}", self.jump(i, target)),
             Op::JTrue { cond, target } => self.branch(i, &self.truthy(i, cond), target),
@@ -978,9 +980,13 @@ impl Lean<'_> {
                 w!("{{ uint32_t v = ln_add({a}, {}), t = v == SV_EMPTY ? 3u : ln_cmp(0u, v, {b}); if (UNLIKELY(t == 3u)) {slow} {d} = v; if (t) {} }}", int(1), self.jump(i, target));
             }
 
+            Op::NewObject { dst, .. } if let Some(&Form::Literal(k)) = self.body.forms.get(&i) => {
+                let (cap, count) = (self.capacity(i).unwrap_or(0), self.body.literals[k].len());
+                self.alloc(i, dst, &format!("ln_new_known(&L{k}, {}u)", (cap << 16) | count), &format!("ln_new_known_slow($T, &L{k}, {cap}u, {count}u)"));
+            }
             Op::NewObject { dst, cap } => {
                 let c = cap.max(4);
-                self.alloc(i, dst, &format!("ln_new_object(vm, cage, {c}u)"), &format!("ln_new_object_slow($T, {c}u)"));
+                self.alloc(i, dst, &format!("ln_new_object({c}u)"), &format!("ln_new_object_slow($T, {c}u)"));
             }
             Op::NewObjectWithBuffer { dst, tid } => self.alloc(i, dst, &format!("ln_new_literal(vm, cage, {tid}u, {}u)", self.capacity(i).unwrap_or(0)), &format!("ln_new_literal_slow($T, {tid}u)")),
             Op::NewObjectWithProto { dst, proto, cap } => { let p = self.u(i, proto); self.always(i, Some(dst), &format!("ln_new_with_proto($T, {p}, {cap}u)")); }
@@ -995,39 +1001,49 @@ impl Lean<'_> {
                 let v = self.u(i, src);
                 self.alloc(i, dst, &format!("ln_new_cell(vm, cage, {v})"), &format!("ln_new_cell_slow($T, {v})"));
             }
-            Op::NewClosure { dst, fn_id, nuv } => self.alloc(i, dst, &format!("ln_new_closure(vm, cage, {fn_id}u, {nuv}u, SV_UNDEFINED)"), &format!("ln_new_closure_slow($T, {fn_id}u, {nuv}u, SV_UNDEFINED)")),
+            Op::NewClosure { dst, fn_id, nuv } => self.alloc(i, dst, &format!("ln_new_closure({fn_id}u, {nuv}u, SV_UNDEFINED)"), &format!("ln_new_closure_slow($T, {fn_id}u, {nuv}u, SV_UNDEFINED)")),
             Op::NewClosure1 { dst, fn_id, uv } => {
                 let v = self.u(i, uv);
-                self.alloc(i, dst, &format!("ln_new_closure(vm, cage, {fn_id}u, 1u, {v})"), &format!("ln_new_closure_slow($T, {fn_id}u, 1u, {v})"));
+                self.alloc(i, dst, &format!("ln_new_closure({fn_id}u, 1u, {v})"), &format!("ln_new_closure_slow($T, {fn_id}u, 1u, {v})"));
             }
             Op::GetById { dst, obj, atom, ic } => {
+                let is_meth = self.body.forms.get(&i) == Some(&Form::Method);
                 let (site, o) = (self.site(i, atom, ic), self.u(i, obj));
-                let slow = self.slow(i, &format!("ln_get($T, {o}, {site})"));
+                let get = if is_meth { "ln_get_method" } else { "ln_get" };
+                let slow = self.slow(i, &format!("{get}($T, {o}, {site})"));
                 let method = self.called.contains(&self.webs.output[i][&dst]);
-                let known = if method { format!("ln_either(LN_CELL({o}), ({site})->off, &({site})->val)") } else { format!("ln_known_field(cage, {o}, {site})") };
+                // A site that holds nothing for a key knows that `ln_get` has it.
+                let known = if method { format!("{{ if (UNLIKELY(ln_special(v = ln_either(cage, LN_CELL({o}), ({site})->off, &({site})->val))) && UNLIKELY((v = ln_resolve({o}, v)) == SV_EMPTY)) goto away; }}") }
+                    else { format!("{{ int32_t f = (int32_t)({site})->off; if (LIKELY(f > 0)) v = ln_slot(LN_CELL({o}), (uint32_t)f); else if (f < 0 && LIKELY((v = ln_ov_cell(cage, LN_CELL({o}), (uint32_t)f)) != SV_EMPTY)) {{}} else if (UNLIKELY((v = ln_known_val({o}, {site})) == SV_EMPTY)) goto away; }}") };
                 if let Some((first, admit)) = self.read_method(atom, &o) {
-                    w!("{{ uint32_t v; if ({first}) {{}} else {{ if (LIKELY(ln_knows(cage, {o}, {site}))) v = {known}; else if (UNLIKELY((v = ln_peek({o}, {site})) == SV_EMPTY)) {slow} {admit} }} {} = v; }}", self.d(i, dst));
+                    w!("{{ __label__ away; uint32_t v; if ({first}) {{}} else {{ if (LIKELY(ln_knows(cage, {o}, {site}))) {known} else if (UNLIKELY((v = ln_peek({o}, {site})) == SV_EMPTY)) {{ away: {slow} }} {admit} }} {} = v; }}", self.d(i, dst));
                     return;
                 }
                 if let Some((g, field)) = self.grouped(i, obj, (atom, Part::Read)) {
-                    self.out += &self.look(i, g, &o);
-                    if method {
-                        w!("{{ uint32_t v = ln_either(b{g}, LN_PART(g{g}, {k}u).off, &LN_PART(g{g}, {k}u).val); if (UNLIKELY(v == SV_EMPTY) && UNLIKELY((v = ln_peek_in({o}, g{g}, {field}u)) == SV_EMPTY)) {slow} {} = v; }}", self.d(i, dst), k = field >> 16);
-                        return;
-                    }
-                    w!("{{ uint32_t v, f = LN_PART(g{g}, {k}u).off; if (LIKELY(f != 0)) v = ln_slot(b{g}, f); else if ((v = LN_PART(g{g}, {k}u).val) == SV_EMPTY && UNLIKELY((v = ln_peek_in({o}, g{g}, {field}u)) == SV_EMPTY)) {slow} {} = v; }}", self.d(i, dst), k = field >> 16);
+                    let k = field >> 16;
+                    let miss = if is_meth { "ln_part_miss_method" } else { "ln_part_miss" };
+                    let other = format!("&& UNLIKELY((v = {miss}({o}, w, {field}u)) == SV_EMPTY)) {slow} ");
+                    let any = if method { format!("v = ln_either(cage, b{g}, LN_PART(w, {k}u).off, &LN_PART(w, {k}u).val); if (UNLIKELY(ln_special(v)) {other}") }
+                        else { format!("int32_t f = (int32_t)LN_PART(w, {k}u).off; if (LIKELY(f > 0)) v = ln_slot(b{g}, (uint32_t)f); else if (f < 0 && LIKELY((v = ln_ov_cell(cage, b{g}, (uint32_t)f)) != SV_EMPTY)) {{}} else if (UNLIKELY(ln_special(v = LN_PART(w, {k}u).val)) {other}") };
+                    w!("{{ uint32_t v; {}{} = v; }}", self.access(i, g, k, &o, &format!("v = ln_slot(b{g}, {}u); ", self.groups[g].at[k]), &any), self.d(i, dst));
                     return;
                 }
-                let peek = if matches!(calls::named(self.prep, atom), Some(b"size" | b"buffer" | b"byteLength" | b"byteOffset" | b"lastIndex")) { "ln_peek_rare" } else { "ln_peek" };
-                w!("{{ uint32_t v; if (LIKELY(ln_knows(cage, {o}, {site}))) v = {known}; else if (UNLIKELY((v = {peek}({o}, {site})) == SV_EMPTY)) {slow} {} = v; }}", self.d(i, dst));
+                let peek = if is_meth { "ln_peek_method" } else if matches!(calls::named(self.prep, atom), Some(b"size" | b"buffer" | b"byteLength" | b"byteOffset" | b"lastIndex")) { "ln_peek_rare" } else { "ln_peek" };
+                w!("{{ __label__ away; uint32_t v; if (LIKELY(ln_knows(cage, {o}, {site}))) {known} else if (UNLIKELY((v = {peek}({o}, {site})) == SV_EMPTY)) {{ away: {slow} }} {} = v; }}", self.d(i, dst));
             }
             Op::PutById { obj, val, atom, ic } => {
                 let (site, o, x) = (self.site(i, atom, ic), self.u(i, obj), self.u(i, val));
                 let (slow, known) = (self.slow(i, &format!("ln_put($T, {o}, {x}, {site})")), self.recheck(i));
                 if let Some((g, field)) = self.grouped(i, obj, (atom, Part::Store)) {
-                    let barrier = if self.plain.contains(&i) || self.before[i].contains(&(g, true)) { String::new() } else { format!("ln_remember(vm, {o}); ") };
-                    self.out += &self.look(i, g, &o);
-                    w!("{{ uint32_t v, f = LN_PART(g{g}, {k}u).off, to = LN_PART(g{g}, {k}u).val; if (LIKELY(f != 0)) {{ LN_AT(b{g}, f) = {x}; {barrier}if (UNLIKELY(to != 0)) {{ LH({o}) = (uint32_t)LH({o}) | ((uint64_t)to << 32); {known}}} }} else if (ln_poke_in({o}, {x}, g{g}, {field}u)) {{ {known}}} else {slow} }}", k = field >> 16);
+                    let barrier = if self.plain.contains(&i) || self.before[i].contains(&(g, Fact::Kept)) { String::new() } else { format!("ln_remember_obj(vm, {o}, b{g}); ") };
+                    let k = field >> 16;
+                    let any = if self.groups[g].at[k] != 0 {
+                        let tail = if known.is_empty() { String::new() } else { format!("else if (UNLIKELY(t == 2)) {{ {known}}} ") };
+                        format!("uint32_t v; int t = ln_part_put({o}, {x}, w, {field}u); if (UNLIKELY(t == 0)) {slow} {tail}")
+                    } else {
+                        format!("uint32_t v, f = LN_PART(w, {k}u).off, to = LN_PART(w, {k}u).val; if (LIKELY(f != 0)) {{ LN_AT(b{g}, f) = {x}; {barrier}if (UNLIKELY(to != 0)) {{ LH({o}) = (uint32_t)LH({o}) | ((uint64_t)to << 32); {known}}} }} else if (ln_poke_in({o}, {x}, w, {field}u)) {{ {known}}} else {slow} ")
+                    };
+                    w!("{{ {}}}", self.access(i, g, k, &o, &format!("LN_AT(b{g}, {}u) = {x}; {barrier}", self.groups[g].at[k]), &any));
                     return;
                 }
                 // Another name can hold the same object, whose shape changes here.
@@ -1047,7 +1063,18 @@ impl Lean<'_> {
                     return;
                 }
                 self.out += &self.small(i, &[key]);
-                let fast = if self.kind(i, key) & NUMBER == 0 { "SV_EMPTY".to_owned() } else { format!("ln_at(cage, {o}, {k})") };
+                let obj_w = self.webs.input[i][&obj];
+                let key_w = self.webs.input[i][&key];
+                if self.for_in_flat.contains(&obj_w) {
+                    w!("fj{obj_w} = ({k} & 0x80000007u) == STAG_SMI ? (uint64_t)({k} >> 3) : ~(uint64_t)0;");
+                }
+                let fast = if let Some(&kw) = self.for_in_direct.get(&key_w) {
+                    format!("LIKELY(TAG({k}) == STAG_STRING) && LIKELY(TAG({o}) == 0) && LIKELY(LH({o}) == fh{kw}) && LIKELY(fj{kw} < ((uint32_t)fh{kw} >> 16)) ? LF({o} + OFF_OBJ_SLOTS + (uint32_t)fj{kw} * 4u) : SV_EMPTY")
+                } else if self.kind(i, key) & NUMBER == 0 || self.for_in_key.contains_key(&key_w) {
+                    "SV_EMPTY".to_owned()
+                } else {
+                    format!("ln_at(cage, {o}, {k})")
+                };
                 let leaf = if self.kind(i, key) & !NUMBER == 0 { "ln_at_index" } else { "lq_at" };
                 self.quick(i, dst, &fast, &format!("{leaf}({o}, {k})"), &format!("ln_gbv_slow($T, {o}, {k})"));
             }
@@ -1056,7 +1083,9 @@ impl Lean<'_> {
                 let web = self.webs.input[i][&obj];
                 if self.flat.contains(&web) { return self.argument(i, dst, &o, &int(idx)); }
                 if self.targets.variable(self.prep, self.body, &self.webs, web, idx) {
-                    w!("if (UNLIKELY({o} == SV_UNDEFINED)) {} {} = ln_variable(vm, cage, {o}, {}u);", self.fails(i, &format!("ln_gbv_slow($T, {o}, {})", int(idx))), self.d(i, dst), usize::from(idx) * 4);
+                    let v = format!("ln_variable(vm, cage, {o}, {}u)", usize::from(idx) * 4);
+                    if self.is_quiet(i) { w!("{} = LIKELY({o} != SV_UNDEFINED) ? {v} : SV_EMPTY;", self.d(i, dst)); return; }
+                    w!("if (UNLIKELY({o} == SV_UNDEFINED)) {} {} = {v};", self.fails(i, &format!("ln_gbv_slow($T, {o}, {})", int(idx))), self.d(i, dst));
                     return;
                 }
                 self.quick(i, dst, &format!("ln_elem(cage, {o}, {idx}u)"), &format!("ln_at_index({o}, {})", int(idx)), &format!("ln_gbv_slow($T, {o}, {})", int(idx)));
@@ -1083,6 +1112,11 @@ impl Lean<'_> {
             }
             Op::GetLength { dst, obj } if self.flat.contains(&self.webs.input[i][&obj]) => w!("{} = {};", self.d(i, dst), self.u(i, obj)),
             Op::GetLength { dst, obj } => { let o = self.u(i, obj); self.alloc(i, dst, &format!("ln_len(cage, {o})"), &format!("ln_len_slow($T, {o})")); }
+            // Nothing can collect before the object is complete, and an old one is remembered from the start.
+            Op::PutOwnBySlot { obj, slot, val } if self.in_literal(i, obj)
+                || (self.webs.defs[self.webs.input[i][&obj]].iter().all(|&d| self.capacity(d).is_some_and(|cap| usize::from(slot) < cap))
+                    && self.is_fresh(i, obj, |op| matches!(op, Op::NewObjectWithBuffer { .. }))) =>
+                w!("LF({} + {}u) = {};", self.u(i, obj), 16 + usize::from(slot) * 4, self.u(i, val)),
             // The literal is still under construction, so it is an ordinary object with room for its fields.
             Op::PutOwnBySlot { obj, slot, val } if self.webs.defs[self.webs.input[i][&obj]].iter().all(|&d| self.capacity(d).is_some_and(|cap| usize::from(slot) < cap)) => {
                 w!("ln_store(vm, cage, {}, {}u, {});", self.u(i, obj), 16 + usize::from(slot) * 4, self.u(i, val));
@@ -1097,8 +1131,18 @@ impl Lean<'_> {
             Op::DefineOwn { obj, key, val, flags: PLAIN } => { let (o, k, x) = (self.u(i, obj), self.u(i, key), self.u(i, val)); self.store(i, &format!("lq_define({o}, {k}, {x})"), "", &format!("ln_define($T, {o}, {k}, {x}, {PLAIN}u)")); }
             Op::DefineOwn { obj, key, val, flags } => { let (o, k, x) = (self.u(i, obj), self.u(i, key), self.u(i, val)); self.always(i, None, &format!("ln_define($T, {o}, {k}, {x}, {flags}u)")); }
             Op::InstanceOf { dst, lhs, rhs } => { let (a, b) = (self.u(i, lhs), self.u(i, rhs)); self.alloc(i, dst, &format!("lq_instanceof({a}, {b})"), &format!("ln_instanceof($T, {a}, {b})")); }
-            Op::In { dst, key, obj } => { let (k, o) = (self.u(i, key), self.u(i, obj)); self.alloc(i, dst, &format!("lq_in({o}, {k})"), &format!("ln_in($T, {k}, {o})")); }
+            Op::In { dst, key, obj } => {
+                let (k, o) = (self.u(i, key), self.u(i, obj));
+                let fast = if let Some(&kw) = self.for_in_key.get(&self.webs.input[i][&key]) {
+                    format!("LIKELY(TAG({k}) == STAG_STRING) && LIKELY(TAG({o}) == 0) && LIKELY(LH({o}) == kh{kw}) ? SV_TRUE : lq_in({o}, {k})")
+                } else if self.kind(i, key) & !NUMBER == 0 {
+                    format!("ln_at(cage, {o}, {k}) != SV_EMPTY ? SV_TRUE : SV_EMPTY")
+                } else { format!("lq_in({o}, {k})") };
+                self.alloc(i, dst, &fast, &format!("ln_in($T, {k}, {o})"));
+            }
 
+            Op::SetClosureUpval { cl, idx, val } if self.is_fresh(i, cl, |op| matches!(op, Op::NewClosure { .. } | Op::NewClosure1 { .. })) =>
+                w!("LC({} + {}u) = {};", self.u(i, cl), 24 + usize::from(idx) * 4, self.u(i, val)),
             Op::SetClosureUpval { cl, idx, val } => w!("ln_capture(vm, cage, {}, {}u, {});", self.u(i, cl), 24 + usize::from(idx) * 4, self.u(i, val)),
             Op::GetUpval { dst, idx } => w!("{} = LC({} + {}u);", self.d(i, dst), self.context(CL), 24 + usize::from(idx) * 4),
             Op::GetUpvals { dst, start, count } => {
@@ -1107,7 +1151,10 @@ impl Lean<'_> {
                 }
             }
             Op::LoadCell { dst, cell } => w!("{} = LF({} - STAG_CELL + 8u);", self.d(i, dst), self.u(i, cell)),
-            Op::StoreCell { cell, val } => w!("ln_store(vm, cage, {} - STAG_CELL, 8u, {});", self.u(i, cell), self.u(i, val)),
+            Op::StoreCell { cell, val } => {
+                if self.kind(i, val) & !(UNDEFINED | NULL | BOOL | SMALL) == 0 { w!("LF({} - STAG_CELL + 8u) = {};", self.u(i, cell), self.u(i, val)); }
+                else { w!("ln_store_cell(vm, cage, {} - STAG_CELL, {});", self.u(i, cell), self.u(i, val)); }
+            }
 
             Op::Call { dst, base, argc } => { let args: Vec<u8> = (0..argc).map(|k| base + 2 + k).collect(); self.call(i, dst, base, Some(base + 1), &args); }
             Op::Call0 { dst, callee } => self.call(i, dst, callee, None, &[]),
@@ -1120,13 +1167,7 @@ impl Lean<'_> {
             Op::CallProp0 { dst, obj, atom, ic } => self.call_prop(i, dst, obj, atom, ic, &[]),
             Op::CallProp1 { dst, obj, a0, atom, ic } => self.call_prop(i, dst, obj, atom, ic, &[a0]),
             Op::CallProp2 { dst, obj, a0, a1, atom, ic } => self.call_prop(i, dst, obj, atom, ic, &[a0, a1]),
-            Op::Construct { dst, base, argc } => {
-                let args: Vec<String> = (0..argc).map(|k| self.u(i, base + 2 + k)).collect();
-                let cv = self.u(i, base);
-                let arg = |k: usize| args.get(k).map_or("SV_UNDEFINED", String::as_str);
-                let call = if argc < 4 { format!("ln_new_few($T, {cv}, {}, {}, {}, {argc}u)", arg(0), arg(1), arg(2)) } else { format!("({}ln_new($T + {argc}, {cv}, &($T)->v, {argc}u))", in_slots(&args)) };
-                self.always(i, Some(dst), &call);
-            }
+            Op::Construct { dst, base, argc } => self.construct(i, dst, base, argc),
             Op::CallBuiltin { base, .. } if self.spreads.values().any(|&fill| fill == i) => {
                 let (copy, list) = (self.u(i, base), self.u(i, base + 1));
                 // The runtime charges for a copy of more elements.
@@ -1143,8 +1184,8 @@ impl Lean<'_> {
                     let site = u64::from(self.fa.fn_id) << 32 | self.body.at[i] as u64;
                     let args = format!("&plans, {}, {}, {method}", self.u(i, c.source), self.u(i, c.dest));
                     // An array on the stack would make the compiler guard the whole function.
-                    w!("{{ static const uint32_t excluded[] = {{ {ids}0 }}; static LCopy plans = {{ .site = UINT64_C({site}), .excluded = excluded, .count = {}u }}; if (LIKELY({} == {}) && (LIKELY(lq_copy({args})) || ln_copy({args}))) {} }}",
-                        c.excluded.len(), self.u(i, c.argument), self.u(i, c.source), self.jump(i, c.after));
+                    w!("{{ static const uint32_t excluded[] = {{ {ids}0 }}; static LCopy plans = {{ .site = UINT64_C({site}), .excluded = excluded, .count = {}u }}; if (LIKELY({} == {}) && (LIKELY(lq_copy({args})) || ln_copy({args}))) {{ {}{} }} }}",
+                        c.excluded.len(), self.u(i, c.argument), self.u(i, c.source), self.recheck(i), self.jump(i, c.after));
                 }
                 let args: Vec<String> = (0..argc).map(|k| self.u(i, base + k)).collect();
                 let call = format!("({}ln_builtin($T + {argc}, {bid}u, &($T)->v, {argc}u))", in_slots(&args));
@@ -1152,6 +1193,13 @@ impl Lean<'_> {
                     // A property key, the operand of a spread and the keys of a loop.
                     (549, Some(a)) => self.alloc(i, dst, &format!("LIKELY(TAG({a}) != 0) ? {a} : SV_EMPTY"), &call),
                     (14, Some(a)) if argc == 1 => self.alloc(i, dst, &format!("LIKELY(TAG({a}) == 0) ? {a} : SV_EMPTY"), &call),
+                    (568, Some(a)) if self.for_in_arrays.contains(&self.webs.output[i][&dst]) => {
+                        let kw = self.webs.output[i][&dst];
+                        let slow = self.slow(i, &call);
+                        let flat_set = if self.for_in_flat.contains(&kw) { format!(" fh{kw} = ln_flat_hdr(vm, {a});") } else { String::new() };
+                        let flat_clr = if self.for_in_flat.contains(&kw) { format!(" fh{kw} = 0;") } else { String::new() };
+                        w!("{{ uint32_t v = lq_for_in({a}); if (LIKELY(v != SV_EMPTY)) {{ kh{kw} = LH({a});{flat_set} }} else {{ kh{kw} = 0;{flat_clr} {slow} }} {} = v; }}", self.d(i, dst));
+                    }
                     (568, Some(a)) => self.alloc(i, dst, &format!("lq_for_in({a})"), &call),
                     // A regular expression, and the test of one that nothing else sees.
                     (170, Some(a)) if argc == 2 => self.alloc(i, dst, &format!("lq_literal({a}, {})", args[1]), &call),
@@ -1216,10 +1264,10 @@ fn ctx_after(fa: &FuncAnalysis, ctx: &[[bool; 2]], i: usize) -> [bool; 2] {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn function(prep: &PreparedModule<'_>, prefix: &str, body: &Body, lean: &BTreeSet<u32>, targets: &Targets, rets: &BTreeMap<u32, u8>, consts: &mut BTreeMap<u64, usize>, code: &[usize]) -> String {
+fn function(prep: &PreparedModule<'_>, prefix: &str, body: &Body, lean: &BTreeSet<u32>, targets: &Targets, layouts: &Layouts, rets: &BTreeMap<u32, u8>, consts: &mut BTreeMap<u64, usize>, code: &[usize]) -> String {
     let fa = &body.fa;
     let webs = webs(fa);
-    let again = again(fa, &webs);
+    let again = again(body, &webs);
     let kinds = kinds::infer(fa, &webs, rets, &|web| targets.sure(prep, body, &webs, web));
     let ctx = live_context(fa, &webs, &again);
     let params = params(fa);
@@ -1256,16 +1304,19 @@ fn function(prep: &PreparedModule<'_>, prefix: &str, body: &Body, lean: &BTreeSe
     }
     let slot: Vec<Option<usize>> = slot.into_iter().map(|at| at.map(|(copy, k)| room[copy].start + k)).collect();
     let runs = runs(fa, &webs);
-    let (groups, group) = groups(prep, body, &webs, &runs);
+    let (mut groups, group) = groups(prep, body, &webs, &runs);
+    for g in &mut groups { g.plan(layouts); }
     let alone = (0..fa.insts.len()).filter(|i| body.cold.contains(i) || matches!(fa.insts[*i].op, Op::GetById { atom, .. } if calls::is_builtin(prep, atom))).collect();
     // A store of a value that is never a cell needs no write barrier.
     let plain = (0..fa.insts.len()).filter(|&i| matches!(fa.insts[i].op, Op::PutById { val, .. } if kinds[webs.input[i][&val]] & !(UNDEFINED | NULL | BOOL | SMALL) == 0)).collect();
-    let (before, after) = facts(&leaves, body, &webs, &group, &runs.values().flat_map(|run| run.puts.iter().copied()).collect(), &alone, &plain);
+    let (before, after, reset, may_used) = facts(&leaves, body, &webs, &groups, &group, &runs.values().flat_map(|run| run.puts.iter().copied()).collect(), &alone, &plain);
+    let fk = for_in_keys(prep, fa, &webs);
     let (flat, spreads) = (flat(fa, &webs), spreads(fa, &webs));
     let steps = (0..fa.insts.len()).filter_map(|i| if let Op::IterNext { iter, .. } = fa.insts[i].op { Some(webs.input[i][&iter]) } else { None })
         .filter(|&w| webs.defs[w].iter().all(|&d| fa.insts.get(d).is_some_and(|i| matches!(i.op, Op::IterOpen { .. })))).collect();
     let called = fa.insts.iter().zip(&webs.input).filter_map(|(inst, input)| input.get(&kinds::callee(inst.op)?).copied()).collect();
-    let mut l = Lean { unboxed: BTreeSet::new(), steps, kinds, called, types: BTreeMap::new(), loops: Vec::new(), within: None, flat, spreads, targets, prep, prefix, body, fa, lean, consts, webs, again, groups, group, runs, before, after, plain, ctx, slot, ctx_slot, room, rest_slot, code, sites: Vec::new(), meths: Vec::new(), out: String::new() };
+    let tables = switch::tables(fa, &webs);
+    let mut l = Lean { unboxed: BTreeSet::new(), tables, steps, kinds, called, types: BTreeMap::new(), loops: Vec::new(), within: None, flat, spreads, targets, prep, prefix, body, fa, lean, consts, webs, again, groups, group, runs, before, after, reset, may_used, for_in_arrays: fk.arrays, for_in_flat: fk.flat, for_in_direct: fk.direct, for_in_key: fk.keys, plain, ctx, slot, ctx_slot, room, rest_slot, code, sites: Vec::new(), meths: Vec::new(), out: String::new() };
     l.unboxed = l.unboxed();
     l.types = l.types();
     l.loops = l.find_loops(&leaves);
@@ -1281,7 +1332,7 @@ fn function(prep: &PreparedModule<'_>, prefix: &str, body: &Body, lean: &BTreeSe
         let exc = l.webs.exc[k];
         let names = l.webs.input[to].values().copied().filter(|&w| w != exc).collect();
         let a = l.around_names(to, names, l.ctx[to]);
-        let code = format!("H_{k}: if (vm->status != DISPATCH_THROW) return SV_EMPTY; {{ uint32_t v; {}v = ln_catch({}); {}if (v == SV_EMPTY) return SV_EMPTY; {} = v; {} goto {}; }}\n", a.spill, a.top, a.reload, l.name(exc), l.charge(to, "ln_refill"), l.label(to));
+        let code = format!("H_{k}: if (vm->status != DISPATCH_THROW) return SV_EMPTY; {{ uint32_t v; {}v = ln_catch({}); {}if (v == SV_EMPTY) return SV_EMPTY; {} = v; {} goto {}; }}\n", a.spill, a.top, a.reload, l.name(exc), l.charge(to, 1, "ln_refill"), l.label(to));
         l.out += &code;
     }
 
@@ -1296,11 +1347,20 @@ fn function(prep: &PreparedModule<'_>, prefix: &str, body: &Body, lean: &BTreeSe
         for (f, atom, ic) in &l.meths { let _ = write!(c, "{{ {}.site = {{ .atom = {atom}, .fn = {f}, .ic = {ic} }} }},", calls::forms(prep, *atom)); }
         c += "};\n";
     }
+    if !l.groups.is_empty() { let _ = writeln!(c, "static LFront H[] = {{ [0 ... {}] = {{ 0, &ln_nothing.v }} }};", l.groups.len() - 1); }
     for (k, g) in l.groups.iter().enumerate() {
         let mut atoms: Vec<_> = g.fields.iter().map(|(&key, &at)| (at, field(key))).collect();
         atoms.sort_unstable();
         let atoms: String = atoms.iter().map(|(_, atom)| format!("UINT64_C({atom}), ")).collect();
-        let _ = writeln!(c, "static const uint64_t A{k}[] = {{ {atoms}}}; static struct {{ LGroup h; LPart part[{n}]; }} G{k} = {{ {{ .atom = A{k}, .fields = {n}u }} }}; LView *g{k} = &ln_nothing.v; uint8_t *b{k} = cage;", n = g.fields.len());
+        let places: BTreeMap<u16, usize> = g.fields.iter().filter(|(_, at)| g.at[**at] != 0).map(|(&(atom, _), &at)| (atom, (g.at[at] - 16) / 4)).collect();
+        let (names, slots): (String, String) = places.iter().map(|(name, slot)| (format!("{name}, "), format!("{slot}, "))).unzip();
+        let plan = if places.is_empty() { String::new() } else { format!("static const uint16_t P{k}[] = {{ {names}}}; static const uint8_t Q{k}[] = {{ {slots}}}; ") };
+        let of = if places.is_empty() { String::new() } else { format!(", .plan = {{ P{k}, Q{k}, {}u }}", places.len()) };
+        let _ = writeln!(c, "static const uint64_t A{k}[] = {{ {atoms}}}; {plan}static LGroup G{k} = {{ .head = &H[{k}], .first = &ln_nothing.v, .atom = A{k}, .fields = {}u{of} }}; LView *g{k} = {}; uint8_t *b{k} = cage;", g.fields.len(), if places.is_empty() { "&ln_nothing.v" } else { "(LView *)1" });
+    }
+    for (k, names) in body.literals.iter().enumerate() {
+        let names: String = names.iter().map(|id| format!("{id}, ")).collect();
+        let _ = writeln!(c, "static const uint32_t N{k}[] = {{ {names}0 }}; static LLiteral L{k} = {{ .names = N{k} }};");
     }
     for first in l.runs.keys() { let _ = writeln!(c, "static LRun R{first}; uint64_t k{first} = 0;"); }
     if body.copies.len() > 1 { c += "uint32_t near = SV_EMPTY; (void)near;\n"; }
@@ -1311,6 +1371,8 @@ fn function(prep: &PreparedModule<'_>, prefix: &str, body: &Body, lean: &BTreeSe
     }
     for web in &l.unboxed { let _ = write!(c, "double d{web} = 0; "); }
     for web in &l.steps { let _ = write!(c, "LSteps e{web} = {{ 0 }}; "); }
+    for web in &l.for_in_arrays { let _ = write!(c, "uint64_t kh{web} = 0; (void)kh{web}; "); }
+    for web in &l.for_in_flat { let _ = write!(c, "uint64_t fh{web} = 0, fj{web} = ~(uint64_t)0; (void)fh{web}; (void)fj{web}; "); }
     c += &l.plain_names();
     let mut set: BTreeSet<usize> = (0..extra).collect();
     for (&reg, &web) in &entry {
@@ -1325,7 +1387,7 @@ fn function(prep: &PreparedModule<'_>, prefix: &str, body: &Body, lean: &BTreeSe
     if rest(fa).is_some() && params <= 4 { let _ = write!(init, "S[{rest_slot}].v = a{}; ", params - 1); set.insert(rest_slot); }
     for k in l.room[0].clone().filter(|k| !set.contains(k)) { let _ = write!(init, "S[{k}].v = 0; "); }
     if calls { init += &format!("\nif (LN_STACK_FULL(S)) return ln_overflow(S + {nslots});"); }
-    let _ = writeln!(c, "\n{init}\n{}", l.charge(0, "ln_refill_first"));
+    let _ = writeln!(c, "\n{init}\n{}", l.charge(0, 1, "ln_refill_first"));
     c += &l.out;
     c += "}\n";
     c
@@ -1388,21 +1450,36 @@ pub(crate) fn emit(prep: &PreparedModule<'_>, prefix: &str, lean: &BTreeSet<u32>
         }
         if !changed { break; }
     }
+    let l = Layouts::new(prep, &targets);
+    let mut fields = 1;
+    for (body, webs) in &bodies {
+        for g in groups(prep, body, webs, &runs(&body.fa, webs)).0 { fields = fields.max(g.fields.len()); }
+    }
     let offsets: Vec<usize> = (0..prep.nf).scan(0, |at, id| { let here = *at; *at += prep.view.function_meta(id).map_or(0, |m| m.code_len as usize); Some(here) }).collect();
-    for (body, _) in &bodies { code += &function(prep, prefix, body, lean, &targets, &rets, &mut consts, &offsets); }
+    for (body, _) in &bodies { code += &function(prep, prefix, body, lean, &targets, &l, &rets, &mut consts, &offsets); }
     // Reading a property without a site needs its name in the module.
     let name = |text: &[u8]| (0..prep.view.header.num_strings.min(0xffff)).find(|&id| prep.view.string_entry(id).is_some_and(|s| s.raw == text)).unwrap_or(u32::MAX);
     let (length, done, value, next) = (name(b"length"), name(b"done"), name(b"value"), name(b"next"));
     let stress = u32::from(std::env::var("IBEX_AOT_LEAN").is_ok_and(|v| v == "stress"));
-    let fields = bodies.iter().flat_map(|(body, webs)| groups(prep, body, webs, &runs(&body.fa, webs)).0).map(|g| g.fields.len()).max().unwrap_or(1);
+
     let mut out = format!("#define LN_FUNCS {}u\n#define LN_STRESS {stress}\n#define LN_LENGTH {length}u\n#define LN_DONE {done}u\n#define LN_VALUE {value}u\n#define LN_NEXT {next}u\n#define LN_FIELDS {fields}\n{}", prep.nf, concat!(include_str!("../../ibex-vm/src/dispatch_append_run.h"), include_str!("../../ibex-vm/src/dispatch_regexp_scan.h"), include_str!("append_loop.c"), include_str!("filtered_copy.c"), include_str!("lean.h"), include_str!("lean_values.h"), include_str!("lean_natives.h"), include_str!("lean_loops.h"), include_str!("lean_calls.h")));
     // The C compiler fits a function to its calls when it sees all of them. Copies of large ones cost more than they save.
-    for id in lean { let _ = writeln!(out, "{} uint32_t {prefix}_lean_{id}(LRoot *S, uint32_t cl, uint32_t tv, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3);", if targets.is_private(*id) { "LN_NI" } else { "static" }); }
+    for id in lean { let _ = writeln!(out, "{} uint32_t {prefix}_lean_{id}(LRoot *S, uint32_t cl, uint32_t tv, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3);", if targets.is_private(*id) && !targets.is_only_once(*id) { "LN_NI" } else { "static" }); }
     out += &code;
+    // The first entry is for all other functions.
+    let mut passes = vec!["0".to_owned()];
+    let mut flat_bits = |fa: &FuncAnalysis, flat: bool| {
+        let at = targets.passed_on(fa).filter(|_| passes.len() < 1 << 15).map_or(0, |(of, key)| {
+            let source = |s: Source| match s { Source::This => "LN_THIS".to_owned(), Source::Argument(k) => format!("LN_ARGUMENT, {k}"), Source::Captured(k) => format!("LN_CAPTURED, {k}"), Source::Variable(k, at) => format!("LN_VARIABLE, {k}, {at}") };
+            passes.push(format!("{{ {} }}, {{ {} }}", source(of), key.map_or("0".to_owned(), source)));
+            passes.len() - 1
+        });
+        at << 1 | usize::from(flat)
+    };
     out += "static const LEntry ln_tab[LN_FUNCS] = {\n";
     let open = |fa: &FuncAnalysis| if targets.is_private(fa.fn_id) { "NULL".to_owned() } else { format!("{prefix}_lean_{}", fa.fn_id) };
-    for (Body { fa, .. }, webs) in &bodies { let _ = writeln!(out, "[{}] = {{ {}, {}, {}, {}, {} }},", fa.fn_id, open(fa), params(fa), fa.meta.flags, rest(fa).map_or(0, |start| u16::from(start) + 1), u32::from(rest(fa).is_some() && !flat(fa, webs).is_empty())); }
-    out += "};\nstatic const LFn ln_quick[LN_FUNCS] = {\n";
+    for (Body { fa, .. }, webs) in &bodies { let _ = writeln!(out, "[{}] = {{ {}, {}, {}, {}, {} }},", fa.fn_id, open(fa), params(fa), fa.meta.flags, rest(fa).map_or(0, |start| u16::from(start) + 1), flat_bits(fa, rest(fa).is_some() && !flat(fa, webs).is_empty())); }
+    let _ = write!(out, "}};\nstatic const LPass ln_passes[] = {{ {{ {} }} }};\nstatic const LFn ln_quick[LN_FUNCS] = {{\n", passes.join(" }, { "));
     for fa in fas().filter(|fa| params(fa) <= 4 && targets::is_direct(fa) && !targets.is_private(fa.fn_id)) { let _ = writeln!(out, "[{}] = {prefix}_lean_{},", fa.fn_id, fa.fn_id); }
     out += "};\n";
     for id in lean {

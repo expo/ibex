@@ -11,11 +11,11 @@ use std::fmt::Write as _;
 /// Builtin methods with a quick form in `lean_natives.h`: their name, the number of arguments, and the receiver. That
 /// is an array, a map or a set, a string, a string or an array, a regular expression, a view, a function, or the object
 /// with the function itself.
-const FORMS: [(&str, std::ops::RangeInclusive<usize>, Of); 55] = [
-    ("push", 1..=1, Of::Array), ("pop", 0..=0, Of::Array), ("at", 1..=1, Of::Array),
+const FORMS: [(&str, std::ops::RangeInclusive<usize>, Of); 57] = [
+    ("push", 1..=1, Of::Array), ("pop", 0..=0, Of::Array), ("at", 1..=1, Of::Array), ("join", 0..=1, Of::Array),
     ("get", 1..=1, Of::Collection), ("has", 1..=1, Of::Collection), ("set", 2..=2, Of::Collection), ("add", 1..=1, Of::Collection), ("delete", 1..=1, Of::Collection),
     ("charCodeAt", 1..=1, Of::Text), ("charAt", 1..=1, Of::Text), ("slice", 0..=2, Of::List), ("substring", 1..=2, Of::Text), ("concat", 1..=1, Of::List),
-    ("startsWith", 1..=1, Of::Text), ("endsWith", 1..=1, Of::Text), ("includes", 1..=1, Of::List), ("indexOf", 1..=1, Of::List),
+    ("startsWith", 1..=1, Of::Text), ("endsWith", 1..=1, Of::Text), ("localeCompare", 1..=1, Of::Text), ("includes", 1..=1, Of::List), ("indexOf", 1..=1, Of::List),
     ("test", 1..=1, Of::Pattern), ("exec", 1..=1, Of::Pattern), ("match", 1..=1, Of::Text), ("search", 1..=1, Of::Text), ("replace", 2..=2, Of::Text),
     ("isArray", 1..=1, Of::Holder), ("is", 2..=2, Of::Holder), ("keys", 1..=1, Of::Holder), ("hasOwn", 2..=2, Of::Holder), ("fromCharCode", 1..=1, Of::Holder), ("isInteger", 1..=1, Of::Holder), ("isSafeInteger", 1..=1, Of::Holder),
     ("imul", 2..=2, Of::Holder), ("clz32", 1..=1, Of::Holder), ("floor", 1..=1, Of::Holder), ("ceil", 1..=1, Of::Holder), ("round", 1..=1, Of::Holder), ("trunc", 1..=1, Of::Holder), ("max", 2..=2, Of::Holder), ("min", 2..=2, Of::Holder),
@@ -32,6 +32,7 @@ fn form(prep: &PreparedModule<'_>, atom: u16, argc: usize) -> Option<(&'static s
     FORMS.iter().find(|(n, count, _)| n.as_bytes() == name && count.contains(&argc)).map(|&(n, _, of)| (n, of))
 }
 pub(super) fn is_quick(prep: &PreparedModule<'_>, atom: u16, argc: usize) -> bool { form(prep, atom, argc).is_some() || maths(prep, atom).is_some() }
+pub(super) fn is_holder(prep: &PreparedModule<'_>, atom: u16, argc: usize) -> bool { matches!(form(prep, atom, argc), Some((_, Of::Holder))) }
 fn known(prep: &PreparedModule<'_>, atom: u16) -> Option<(&'static str, Of)> {
     let name = named(prep, atom)?;
     FORMS.iter().find(|(n, _, _)| n.as_bytes() == name).map(|&(n, _, of)| (n, of))
@@ -68,7 +69,7 @@ impl Lean<'_> {
         };
         let web = self.webs.input[i][&callee];
         let sure = self.targets.called((self.body.origin(i), self.body.at[i])).or_else(|| self.targets.sure(self.prep, self.body, &self.webs, web)).filter(|id| self.lean.contains(id));
-        let hint = sure.or_else(|| self.callee(web, 0).filter(|id| self.lean.contains(id)))
+        let hint = sure.or_else(|| self.targets.of(self.prep, self.body, &self.webs, web, 0).likely().filter(|id| self.lean.contains(id)))
             .filter(|&id| rest(self.prep.analyses[id as usize].as_ref().unwrap()).is_none());
         let mut code = "{ uint32_t v; ".to_owned();
         if let Some(id) = hint {
@@ -77,9 +78,15 @@ impl Lean<'_> {
                 let rest: String = (4..meta.num_params as usize).map(|k| format!("($T)[{}].v = {}; ", k - 4, arg(k))).collect();
                 let passed = |k: usize| if k < meta.num_params as usize { arg(k) } else { "0" };
                 let direct = format!("{}_lean_{id}($T, {cv}, {tv}, {}, {}, {}, {})", self.prefix, passed(0), passed(1), passed(2), passed(3));
-                let test = if sure.is_some() { format!("LIKELY(ln_sure(vm, cage, {cv}, {id}u))") } else { format!("ln_is(vm, cage, {cv}, {id}u)") };
                 let need: String = regs.iter().filter(|&&r| self.reads_number(i, r)).map(|&r| self.need(i, r)).collect();
-                let _ = write!(code, "if ({test}) {{ {need}{} }} else ", self.slow(i, &direct).replacen("{ ", &format!("{{ {rest}").replace("$T", &self.across(i).top), 1));
+                let body = self.slow(i, &direct).replacen("{ ", &format!("{{ {rest}").replace("$T", &self.across(i).top), 1);
+                if sure.is_some() && !self.is_quiet(i) {
+                    let _ = writeln!(code, "if (UNLIKELY(!ln_sure(vm, cage, {cv}, {id}u))) {} {need}{body} {} = v; }}", self.fail_throw(i, "ln_not_fn($T)"), self.d(i, dst));
+                    self.out += &code;
+                    return;
+                }
+                let test = if sure.is_some() { format!("LIKELY(ln_sure(vm, cage, {cv}, {id}u))") } else { format!("ln_is(vm, cage, {cv}, {id}u)") };
+                let _ = write!(code, "if ({test}) {{ {need}{body} }} else ");
             }
         }
         let maths = self.builtin(web);
@@ -91,7 +98,7 @@ impl Lean<'_> {
         let slow = match (method.and_then(|atom| known(self.prep, atom)), args.len()) {
             (Some(("call", _)), 1..) => {
                 let direct = self.slow(i, &format!("f($T, {tv}, {}, {}, {}, {}, {})", arg(0), arg(1), arg(2), arg(3), arg(4)));
-                let own = if args.len() == 2 { format!("if (ln_is_native(cage, {tv}, BID_OBJECT_PROTO_HAS_OWN) && {cv} == ln_fn[LQ_call] && (v = lq_own({}, {})) != SV_EMPTY) {{}} else ", arg(0), arg(1)) } else { String::new() };
+                let own = if args.len() == 2 { format!("if (ln_is_native(cage, {tv}, BID_OBJECT_PROTO_HAS_OWN) && {cv} == ln_fn[LQ_call] && (v = {}) != SV_EMPTY) {{}} else ", self.own_check(i, arg(0), regs[1], arg(1))) } else { String::new() };
                 format!("{{ LFn f; {own}if (LIKELY({cv} == ln_fn[LQ_call]) && LIKELY((f = ln_through(vm, {tv}, LQ_call)) != NULL)) {direct} else {} }}", self.slow(i, &generic))
             }
             (Some(("apply", _)), 2) => self.slow(i, &format!("ln_apply($T, {cv}, {tv}, {}, {})", arg(0), arg(1))),
@@ -106,6 +113,34 @@ impl Lean<'_> {
     pub(super) fn builtin(&self, web: usize) -> Option<&'static str> { self.method(read_by(self.fa, &self.webs, web).or_else(|| self.held(web))?) }
     pub(super) fn method(&self, atom: u16) -> Option<&'static str> { maths(self.prep, atom) }
     fn held(&self, web: usize) -> Option<u16> { held(self.prep, self.targets, self.body, &self.webs, web) }
+    pub(super) fn is_holder_call(&self, web: usize, argc: usize) -> bool { self.held(web).is_some_and(|a| is_holder(self.prep, a, argc)) }
+
+    pub(super) fn construct(&mut self, i: usize, dst: u8, base: u8, argc: u8) {
+        let args: Vec<String> = (0..argc).map(|k| self.u(i, base + 2 + k)).collect();
+        let cv = self.u(i, base);
+        let arg = |k: usize| args.get(k).map_or("SV_UNDEFINED", String::as_str);
+        let web = self.webs.input[i][&base];
+        let sure = if argc <= 4 {
+            self.targets.called((self.body.origin(i), self.body.at[i])).or_else(|| self.targets.sure(self.prep, self.body, &self.webs, web))
+                .filter(|&id| self.lean.contains(&id) && {
+                    let f = self.prep.analyses[id as usize].as_ref().unwrap();
+                    rest(f).is_none() && f.meta.num_params <= 4
+                        && (f.meta.flags & (ibex_bc::FUNC_FLAG_ASYNC | ibex_bc::FUNC_FLAG_GENERATOR | ibex_bc::FUNC_FLAG_NON_CONSTRUCTOR | ibex_bc::FUNC_FLAG_DERIVED_CTOR)) == 0
+                })
+        } else { None };
+        if let Some(id) = sure {
+            let params = self.prep.analyses[id as usize].as_ref().unwrap().meta.num_params as usize;
+            let passed = |k: usize| if k < params { arg(k) } else { "0" };
+            let a = self.across(i);
+            let direct = format!("{}({})[0].v = p; v = {}_lean_{id}({} + 1, {cv}, p, {}, {}, {}, {}); {}if (UNLIKELY(v == SV_EMPTY)) {} if (TAG(v) != 0) v = ({})[0].v; {}{}",
+                a.spill, a.top, self.prefix, a.top, passed(0), passed(1), passed(2), passed(3), a.reload, self.throw(i), a.top, self.recheck(i), self.forget());
+            let slow = self.slow(i, &format!("ln_new_ctor($T, {cv}, &C, {}, {}, {}, {}, {argc}u)", arg(0), arg(1), arg(2), arg(3)));
+            let _ = writeln!(self.out, "{{ static LCtor C; uint32_t v, p; if (LIKELY(ln_sure(vm, cage, {cv}, {id}u)) && LIKELY((p = ln_alloc_ctor({cv}, &C)) != SV_EMPTY)) {{ {direct} }} else {slow} {} = v; }}", self.d(i, dst));
+        } else {
+            let call = if argc <= 4 { format!("ln_new_few($T, {cv}, {}, {}, {}, {}, {argc}u)", arg(0), arg(1), arg(2), arg(3)) } else { format!("({}ln_new($T + {argc}, {cv}, &($T)->v, {argc}u))", in_slots(&args)) };
+            self.always(i, Some(dst), &call);
+        }
+    }
 
     /// A call of `cv` that takes or gives an unboxed number, with `generic` for any other function or argument.
     fn on_numbers(&self, i: usize, dst: u8, known: Option<&'static str>, regs: &[u8], cv: &str, generic: &str) -> Option<String> {
@@ -134,7 +169,7 @@ impl Lean<'_> {
         let quick = match (named(self.prep, atom), args.len()) {
             (Some(b"call"), 1 | 2) => {
                 call = format!("ln_method_call($T, {o}, {}, {}, m, {})", arg(0), arg(1), args.len());
-                if args.len() == 2 { format!("ln_tests_own(cage, {o}) && LIKELY((v = lq_own({}, {})) != SV_EMPTY)", arg(0), arg(1)) } else { String::new() }
+                if args.len() == 2 { format!("ln_tests_own(cage, {o}) && LIKELY((v = {}) != SV_EMPTY)", self.own_check(i, arg(0), regs[1], arg(1))) } else { String::new() }
             }
             (Some(b"apply"), 2) => { call = format!("ln_method_apply($T, {o}, {}, {}, m, 2)", arg(0), arg(1)); String::new() }
             (Some(b"push"), 2) => { call = format!("ln_method_push($T, {o}, {}, {}, m, 2)", arg(0), arg(1)); String::new() }
@@ -152,7 +187,7 @@ impl Lean<'_> {
         let arg = |k: usize| args.get(k).map_or("SV_UNDEFINED", String::as_str);
         let is = |name: &str| cv.map_or_else(|| "1".to_owned(), |cv| format!("{cv} == ln_fn[LQ_{name}]"));
         let form = match (of, name) {
-            (_, "exec" | "replace") if self.fa.live_in.get(i + 1).is_some_and(|live| !live.contains(dst)) => format!("lq_unread(LQ_{name}, {o}, {}, {}, {})", arg(0), arg(1), args.len()),
+            (_, "exec" | "replace") if self.is_unread(i, dst) => format!("lq_unread(LQ_{name}, {o}, {}, {}, {})", arg(0), arg(1), args.len()),
             (_, "pop") => format!("lq_pop({o})"),
             (_, "at") => format!("lq_nth({o}, {})", arg(0)),
             (_, "slice" | "substring" | "replace") => format!("lq_{name}({o}, {}, {})", arg(0), arg(1)),
@@ -176,12 +211,28 @@ impl Lean<'_> {
             Of::List => format!("(TAG({o}) == STAG_STRING ? {} : {} && ln_kind(cage, {o}, CELL_ARRAY))", is(name), is(&last(name, of))),
             Of::View if cv.is_some() => format!("{} && TAG({o}) == 0", is(name)),
             Of::View => format!("TAG({o}) == 0 && LH({o}) >> 32 == ln_std[LQ_{name}]"),
-            Of::Holder if cv.is_some() => is(name),
+            // Such a function does not look at its receiver, and most were read before this code ran.
+            Of::Holder if let Some(cv) = cv => format!("ln_is_native(cage, {cv}, ln_forms[LQ_{name}].bid)"),
             Of::Holder => format!("{o} == ln_std[LQ_{name}]"),
             Of::Function => return None,
         };
         if name == "charCodeAt" { return Some(format!("LIKELY({}) && (LIKELY((v = ln_code_at(cage, {o}, {})) != SV_EMPTY) || (TAG({o}) == STAG_STRING && LIKELY((v = {form}) != SV_EMPTY)))", is(name), arg(0))); }
+        if name == "keys" && self.for_in_arrays.contains(&self.webs.output[i][&dst]) {
+            let kw = self.webs.output[i][&dst];
+            let a = arg(0);
+            let f_set = if self.for_in_flat.contains(&kw) { format!(", fh{kw} = ln_flat_hdr(vm, {a})") } else { String::new() };
+            let f_clr = if self.for_in_flat.contains(&kw) { format!(", fh{kw} = 0") } else { String::new() };
+            return Some(format!("(LIKELY({test}) && LIKELY((v = {form}) != SV_EMPTY) ? (kh{kw} = LH({a}){f_set}, 1) : (kh{kw} = 0{f_clr}, 0))"));
+        }
         Some(format!("LIKELY({test}) && LIKELY((v = {form}) != SV_EMPTY)"))
+    }
+
+    fn own_check(&self, i: usize, obj: &str, key_reg: u8, key: &str) -> String {
+        if let Some(&kw) = self.for_in_key.get(&self.webs.input[i][&key_reg]) {
+            format!("(LIKELY(TAG({key}) == STAG_STRING) && LIKELY(TAG({obj}) == 0) && LIKELY(LH({obj}) == kh{kw}) ? SV_TRUE : lq_own({obj}, {key}))")
+        } else {
+            format!("lq_own({obj}, {key})")
+        }
     }
 
     /// A condition that gives `v` the builtin behind a name with a quick form when `o` has it, and what makes that known.

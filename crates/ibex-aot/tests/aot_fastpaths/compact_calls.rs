@@ -708,3 +708,77 @@ main().then(n => print(n + "\n" + out.join("\n")), e => print("failed " + e.stac
     assert!(c.lines().any(|line| line.contains("ln_builtin(S") && line.contains(", 572u, ")), "the drivers are not compact");
     super::in_op::check_parity("compact_async", &src);
 }
+
+/// @ref LLP 0024#2412-direct-constructors-module-getters-and-fast-paths — direct constructors, `join`, `localeCompare`,
+/// `for-in` shape checks, direct number packing, constant bitmasks and planned exact loops with slow-path bails.
+#[test]
+fn aot_compact_calls_fast_helpers_and_planned_loops_ubsan() {
+    let src = large(r##"
+function Node(tag, flags, val, next) {
+    this.tag = tag; this.flags = flags; this.val = val; this.next = next;
+    this.a = 1; this.b = 2; this.c = 3; this.d = 4;
+}
+const out = [];
+let head = null;
+for (let i = 0; i < 40; i++) head = new Node(i & 3, (i & 1) ? 0x80000 : 0x40000, i * 0.5, head);
+head.next.next.extra = 99;
+function walk(n) {
+    let acc = null, sum = 0;
+    while (n !== null) {
+        if ((n.flags & 0x80000) !== 0) { sum += n.tag; }
+        else if ((n.flags & 0x40000) !== 0) { sum += n.tag + 1; }
+        if (!Object.is(n.val, 1.5)) {
+            if (acc === null) acc = [n.val]; else acc.push(n.val);
+        }
+        n = n.next;
+    }
+    return [sum, acc ? acc.length : 0];
+}
+for (let r = 0; r < 6; r++) out.push(walk(head).join(":"));
+function treeWalk(root) {
+    const stack = [];
+    let cur = root, total = 0;
+    while (cur) {
+        total += cur.v;
+        for (let i = 0; i < cur.ch.length; i++) stack.push(cur.ch[i]);
+        cur = stack.pop();
+    }
+    return total;
+}
+const tree = { v: 1, ch: [{ v: 2, ch: [{ v: 4, ch: [] }, { v: 5, ch: [] }] }, { v: 3, ch: [] }] };
+for (let r = 0; r < 6; r++) out.push(treeWalk(tree));
+const longArr = [];
+for (let i = 0; i < 1100; i++) longArr.push(i % 7 === 0 ? null : i % 5 === 0 ? undefined : "x" + (i & 15));
+out.push(longArr.join(",").length, longArr.join("").length, ["a", "b", "c"].join("--"), [1, 2, 3].join());
+out.push("abc".localeCompare("abd"), "abd".localeCompare("abc"), "abc".localeCompare("abc"), "a".localeCompare("é"));
+const flat = { x: 1, y: 2, z: 3 };
+let ks = "";
+for (const k in flat) if (Object.prototype.hasOwnProperty.call(flat, k)) ks += k + flat[k];
+for (const k of Object.keys(flat)) if (Object.prototype.hasOwnProperty.call(flat, k)) ks += k + flat[k];
+const ok = Object.keys(flat);
+let prevK;
+for (let i = 0; i < ok.length; i++) {
+    const curK = ok[i];
+    if (i > 0) ks += "|" + prevK + flat[prevK];
+    prevK = curK;
+}
+out.push(ks);
+function Six(a, b, c, d, e, f) { this.a = a; this.b = b; this.c = c; this.d = d; this.e = e; this.f = f; }
+const six = [];
+for (let i = 0; i < 6; i++) six.push(new Six(i, i + 1, i + 2, i + 3, i + 4, i + 5));
+out.push(six.map(s => s.a + s.f).join(","));
+function innerBoom(o) { if (o.fail) throw new Error("way-boom"); return o.x + o.y; }
+function outerWay(o) { return innerBoom(o); }
+let wayErr = "";
+for (let i = 0; i < 4; i++) {
+    try { out.push(outerWay({ x: i, y: i + 1, fail: i === 3 })); }
+    catch (e) { wayErr = e.stack.split("\n").slice(0, 3).join("|"); }
+}
+out.push(wayErr);
+const edge = [-268435456, 268435455, 268435456, -0.0, NaN, 1.5, 0x3fffffff];
+out.push(edge.map(v => Object.is(v + 0, -0) ? "-0" : String(v + 0)).join(","));
+out.push(edge.map(v => (v & 0x80000) + ":" + (v & 0x3fffffff)).join(","));
+print(out.join("\n"));
+"##);
+    super::in_op::check_parity("compact_fast_helpers", &src);
+}

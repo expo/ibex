@@ -5,7 +5,6 @@
 #include <pthread.h>
 #endif
 #define LN_NI static __attribute__((noinline))
-#define LN_COLD static __attribute__((noinline, cold))
 #define LN_IN static __attribute__((always_inline)) inline
 /* A leaf without effects, which keeps the registers of its callers. Without optimization its frame can need
  * a stack probe, which clobbers one of them. */
@@ -14,6 +13,8 @@
 #else
 #define LN_KEEP
 #endif
+#define LN_COLD static __attribute__((noinline, cold)) LN_KEEP
+#define LN_COLD_NI static __attribute__((noinline, cold))
 #define LN_LEAF static __attribute__((noinline, pure)) LN_KEEP
 #define LN_LEAF_STORE static __attribute__((noinline)) LN_KEEP
 /* The state of the VM and its cage stay in two registers that nothing else in this unit uses, so no call passes them.
@@ -33,9 +34,9 @@ LN_IN VmState *ln_vm(void) { return ln_state; }
 
 /* Distinct struct types let clang keep header checks and root slots across field stores. So LH only
  * reaches the header at the start of a cell, LF only the fields behind it, and LW two fields at once. */
-typedef struct { uint32_t v; } LRoot;
-typedef struct { uint32_t v; } LField;
-typedef struct { uint64_t v; } LHead;
+typedef struct LRoot { uint32_t v; } LRoot;
+typedef struct LField { uint32_t v; } LField;
+typedef struct LHead { uint64_t v; } LHead;
 typedef struct { uint64_t v; } __attribute__((may_alias)) LWide;
 /* The sum in `o` has 64 bits, so an offset can become a part of the instruction. */
 #define LN_CELL(o) (cage + (UINT64_C(0) + o))
@@ -43,7 +44,7 @@ typedef struct { uint64_t v; } __attribute__((may_alias)) LWide;
 #define LF(o) (((LField *)LN_CELL(o))->v)
 #define LW(o) (((LWide *)LN_CELL(o))->v)
 /* What a closure has captured, and where an array of variables keeps them: fixed once a function can read it. */
-typedef struct { uint32_t v; } LConst;
+typedef struct LConst { uint32_t v; } LConst;
 #define LC(o) (((LConst *)LN_CELL(o))->v)
 /* The address of an object with several fields in use. The compiler must not split the sum again, which would cost
  * an addition for each of them. */
@@ -101,6 +102,7 @@ typedef struct { uint64_t tag; uint32_t off, next; } LPut;
 typedef uint32_t (*LFn)(LRoot *S, uint32_t cl, uint32_t tv, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3);
 typedef struct { uint64_t tag; uint32_t off, base, kind, get; LFn fn; } LRare;
 extern uint32_t ibex_aot_ambiguous_shape(VmState *vm, uint32_t shape);
+extern uint32_t ibex_aot_ty_layout(VmState *vm, uint32_t shape, const uint16_t *sids, uint32_t n, uint8_t *out);
 enum { LN_PROPS = 4096, LN_PUTS = 1024, LN_RARE = 1024, LN_LOG = 1024 };
 static LProp ln_props[LN_PROPS];
 static LPut ln_puts[LN_PUTS];
@@ -130,7 +132,13 @@ static void ln_flush(void) {
 }
 /* What owns the root area. The runtime calls `flush`. */
 static const struct { void (*flush)(void); } ln_unit = { ln_flush };
+/* `flat` is 1 when all calls can pass the further arguments on the stack. Above that bit it holds the place in
+ * `ln_passes` of a function that only passes on a value: what it has, or the property `key` of that. */
 typedef struct { LFn fn; uint16_t params, flags, rest, flat; } LEntry;
+enum { LN_THIS = 1, LN_ARGUMENT, LN_CAPTURED, LN_VARIABLE };
+typedef struct { uint8_t what, upval; uint16_t at; } LSource;
+typedef struct { LSource of, key; } LPass;
+static const LPass ln_passes[];
 static const LEntry ln_tab[LN_FUNCS];
 static const LFn ln_quick[LN_FUNCS];
 
@@ -150,9 +158,12 @@ LN_IN uint32_t ln_ret(VmState *vm, uint64_t v) {
 /* A position follows the current closure root. An entry instead names the physical frame.
  * `compact_frames` reads both. The collector skips marks and updates the closure. */
 #define LN_MARK(n, entry) (((n) * 2u + (entry) + 32u) << 3 | STAG_IMMEDIATE)
+/* Store a mark without letting the C compiler merge adjacent marks into 64-bit constant-pool loads hoisted out of loops. */
+LN_IN uint32_t ln_mark_val(uint32_t m) { __asm__("" : "+r"(m)); return m; }
+#define LN_PUT_MARK(slot, pos) ((slot).v = ln_mark_val(LN_MARK((pos), 0u)))
 
 LN_COLD uint32_t ln_overflow(LRoot *top) { LN_VM; ENTER(); (void)ibex_slow_stack_overflow(vm); return SV_EMPTY; }
-#define LN_STACK_FULL(S) UNLIKELY((&(S)->v > vm->lean_end) | ((uintptr_t)__builtin_frame_address(0) < vm->lean_limit))
+#define LN_STACK_FULL(S) UNLIKELY(((uintptr_t)__builtin_frame_address(0) < vm->lean_limit) | (&(S)->v > vm->lean_end))
 
 LN_IN Pic4 *ln_pic(VmState *vm, const LSite *c) {
     if (UNLIKELY(vm->funcs[c->fn].code == NULL)) (void)ibex_slow_verify_fn(vm, c->fn);
@@ -217,6 +228,10 @@ LN_IN int ln_settled(const VmState *vm, uint32_t v) { return v != SV_EMPTY && (!
 LN_IN uint32_t ln_overflow_slot(const uint8_t *cage, uint32_t o, uint32_t off) {
     uint32_t ov = LF(o + OFF_OBJ_OVERFLOW);
     return LIKELY((off - OFF_OBJ_SLOTS) >> 2 < LH(ov) >> 32) ? LF(ov + OFF_SVA_SLOTS + off - OFF_OBJ_SLOTS) : SV_EMPTY;
+}
+LN_IN uint32_t ln_ov_cell(const uint8_t *cage, const uint8_t *cell, uint32_t off) {
+    uint32_t ov = LN_AT(cell, OFF_OBJ_OVERFLOW), d = off - (LN_FAR + OFF_OBJ_SLOTS);
+    return LIKELY((d >> 2) < LH(ov) >> 32) ? LF(ov + OFF_SVA_SLOTS + d) : SV_EMPTY;
 }
 /* The getter and the setter behind an entry for `o`, which `base` holds unless it is 0. */
 LN_IN uint32_t ln_pair(const uint8_t *cage, uint32_t o, const LRare *p, uint32_t part) {
@@ -365,10 +380,16 @@ LN_IN uint32_t ln_getter(const uint8_t *cage, uint32_t o, uint64_t tag) {
     const LRare *r = ln_rarely(tag);
     return r->tag != tag ? SV_EMPTY : r->get != 0 ? r->get : r->kind == PIC_PROTO_GETTER || r->kind == PIC_OWN_GETTER ? ln_pair(cage, o, r, 16u) : SV_EMPTY;
 }
+/* A module getter in `ln_aways`, tagged as an immediate above `SV_TRUE`, which no JS value has. */
+#define LN_AWAY_BIT (1u << 28)
+#define LN_AWAY_METH (1u << 11)
+#define LN_AWAY_TAG(idx, meth, atom) (LN_AWAY_BIT | ((uint32_t)(atom) << 12) | ((uint32_t)(meth) << 11) | ((uint32_t)(idx) << 3) | STAG_IMMEDIATE)
+LN_IN int ln_special(uint32_t v) { return UNLIKELY(TAG(v) == STAG_IMMEDIATE && (v - 15u) > 24u); }
+LN_LEAF_STORE uint32_t ln_resolve(uint32_t o, uint32_t v);
 /* Give a site what the table knows about `key`. */
 LN_IN void ln_teach(LSite *c, uint64_t key, const LProp *p) {
-    if (p->off & LN_FAR) return;
-    c->g.key = key; c->off = p->off; c->val = p->val;
+    c->g.key = key;
+    c->off = p->off; c->val = (p->off & LN_FAR) ? SV_EMPTY : p->val;
     if (p->off == 0) ln_hold(&c->g);
 }
 /* The key of a receiver that is a string, or an array or an object without own surprises, else LN_NO_KEY. */
@@ -380,13 +401,27 @@ LN_IN uint64_t ln_plain_key(const VmState *vm, uint32_t o) {
     if (LIKELY((uint8_t)h == CELL_OBJECT)) return h & LMASK;
     return (uint8_t)h == CELL_ARRAY && LF(o + OFF_ARR_PROPS) == 0 && LF(o + OFF_ARR_PROTO) == vm->array_proto ? (uint64_t)SYNTH_SHAPE_ARRAY << 32 : LN_NO_KEY;
 }
+/* A property of `self` whose getter only reads the slot at `off` of the cell `from`, as those of a module do. `units` is
+ * the fuel that a method call pays for it: the runtime runs other getters there without a charge for their start. */
+typedef struct { _Alignas(64) LGuard g; uint64_t key; uint32_t self, atom, from, off, units; } LAway;
+static LAway ln_aways[256];
+#define LN_AWAY(o, atom) (&ln_aways[((o) ^ (atom) << 16) * 0x9e3779b1u >> 24])
+LN_IN uint32_t ln_away_at(VmState *vm, uint32_t o, uint32_t atom, int method);
 /* The same without calling anything. */
 LN_LEAF_STORE uint32_t ln_peek_far(uint32_t o, LSite *c) {
     LN_VM;
     uint64_t key = ln_key(vm, o), tag = ln_tag(key, c->atom);
     if (!ln_site_seen(vm, c, key)) return SV_EMPTY;
     const LProp *p = ln_prop(tag);
-    if (UNLIKELY(p->tag != tag)) return ln_read(vm, o, tag);
+    if (UNLIKELY(p->tag != tag)) {
+        uint32_t v = ln_read(vm, o, tag);
+        if (v != SV_EMPTY) return v;
+        v = ln_away_at(vm, o, c->atom, 0);
+        if (v != SV_EMPTY && TAG(o) == 0 && (uint8_t)LH(o) == CELL_OBJECT && ln_learns(&c->g, &c->vote, key)) {
+            c->g.key = key; c->off = 0; c->val = LN_AWAY_TAG((uint32_t)(LN_AWAY(o, c->atom) - ln_aways), 0u, c->atom); ln_hold(&c->g);
+        }
+        return v;
+    }
     if (ln_learns(&c->g, &c->vote, key)) ln_teach(c, key, p);
     return ln_known(cage, o, p);
 }
@@ -397,6 +432,11 @@ LN_LEAF_STORE uint32_t ln_peek(uint32_t o, LSite *c) {
     if (UNLIKELY((uint8_t)key == CELL_OBJECT && c->g.seen != UINT32_MAX && c->g.seen != (uint32_t)(key >> 32)) || UNLIKELY(p->tag != tag) || UNLIKELY(c->g.left == 0)) return ln_peek_far(o, c);
     c->g.left--;
     return ln_known(cage, o, p);
+}
+LN_LEAF_STORE uint32_t ln_peek_method(uint32_t o, LSite *c) {
+    LN_VM;
+    uint32_t v = ln_away_at(vm, o, c->atom, 1);
+    return LIKELY(v != SV_EMPTY) ? v : ln_peek(o, c);
 }
 /* The same for the names of what builtin objects keep in a field, such as `size` and `byteLength`. A key with this mark,
  * which no receiver has, is one of views whose length the site asks for. */
@@ -462,7 +502,33 @@ LN_IN LFn ln_quick_getter(const VmState *vm, const LRoot *top, uint32_t o, uint3
     *get = r->get;
     return UNLIKELY(r->tag != tag) || LN_STACK_FULL(top) ? NULL : r->fn;
 }
-LN_NI uint32_t ln_get_slow(LRoot *top, uint32_t o, LSite *c) {
+/* What such a getter gives the site, or SV_EMPTY. */
+LN_IN uint32_t ln_away_at(VmState *vm, uint32_t o, uint32_t atom, int method) {
+    const uint8_t *cage = LN_CAGE;
+    const LAway *w = LN_AWAY(o, atom);
+    if (UNLIKELY(w->self != o) || UNLIKELY(w->atom != atom) || UNLIKELY((LH(o) & LMASK) != w->g.key) || UNLIKELY(w->key != 0 && (LH(w->from) & LMASK) != w->key) || UNLIKELY(vm->fuel_budget_left <= 1u)) return SV_EMPTY;
+    uint32_t v = UNLIKELY(w->off & LN_FAR) ? ln_overflow_slot(cage, w->from, w->off - LN_FAR) : LF(w->from + w->off);
+    if (UNLIKELY(v == SV_EMPTY)) return v;
+    vm->fuel_budget_left -= method ? w->units : 1u;
+    return v;
+}
+LN_IN uint32_t ln_away(VmState *vm, uint32_t o, LSite *c, int method) { return ln_away_at(vm, o, c->atom, method); }
+LN_IN uint32_t ln_resolve_in(VmState *vm, const uint8_t *cage, uint32_t o, uint64_t okey, uint32_t v) {
+    if (UNLIKELY((v & LN_AWAY_BIT) == 0)) return SV_EMPTY;
+    const LAway *w = &ln_aways[(v >> 3) & 255u];
+    uint32_t from = w->from;
+    if (UNLIKELY(((w->self ^ o) | (w->atom ^ ((v >> 12) & 0xffffu))) != 0)
+        || UNLIKELY(okey != w->g.key) || UNLIKELY(w->key != 0 && (LH(from) & LMASK) != w->key)
+        || UNLIKELY(vm->fuel_budget_left <= 1u)) return SV_EMPTY;
+    int32_t off = (int32_t)w->off;
+    uint32_t r = LIKELY(off < 0) ? ln_overflow_slot(cage, from, (uint32_t)off - LN_FAR) : LF(from + (uint32_t)off);
+    if (UNLIKELY(r == SV_EMPTY)) return r;
+    vm->fuel_budget_left -= (v & LN_AWAY_METH) ? w->units : 1u;
+    return r;
+}
+LN_LEAF_STORE uint32_t ln_resolve(uint32_t o, uint32_t v) { LN_VM; return ln_resolve_in(vm, cage, o, LH(o) & LMASK, v); }
+LN_NI void ln_away_learn(uint32_t o, uint32_t atom, uint32_t get);
+LN_COLD_NI uint32_t ln_get_slow(LRoot *top, uint32_t o, LSite *c) {
     LN_VM;
     uint64_t key = ln_key(vm, o), tag = ln_tag(key, c->atom), ov, r = ETAG_UNDEFINED, getter = 0;
     if (ln_site_seen(vm, c, key)) {
@@ -490,17 +556,20 @@ LN_NI uint32_t ln_get_slow(LRoot *top, uint32_t o, LSite *c) {
 }
 LN_NI uint32_t ln_bound(LRoot *top, uint32_t cv, uint32_t tv, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t argc);
 /* The getter that a plain object has itself. The exports of a module are often such ones, bound to a name. */
-LN_NI uint32_t ln_get_own(LRoot *top, uint32_t o, LSite *c, const LRare *r) {
+LN_COLD_NI uint32_t ln_get_own(LRoot *top, uint32_t o, LSite *c, const LRare *r) {
     LN_VM;
     uint32_t get = ln_pair(cage, o, r, 16u);
     LFn f = ln_quickly(vm, get);
+    ln_away_learn(o, c->atom, get);
     if (f != NULL) return f(top, get, o, SV_UNDEFINED, SV_UNDEFINED, SV_UNDEFINED, SV_UNDEFINED);
     if (LIKELY(c->native == LH(o) >> 32) && LIKELY(TAG(get) == 0) && LIKELY((LH(get) & UINT64_C(0xffffffff000000ff)) == ((uint64_t)BID_BOUND_CALLBACK << 32 | CELL_NATIVE_FN))) return ln_bound(top, get, o, SV_UNDEFINED, SV_UNDEFINED, SV_UNDEFINED, 0);
     return ln_get_slow(top, o, c);
 }
 /* The property after `ln_peek` has missed. */
-LN_NI uint32_t ln_get(LRoot *top, uint32_t o, LSite *c) {
+LN_COLD uint32_t ln_get(LRoot *top, uint32_t o, LSite *c) {
     LN_VM;
+    uint32_t v = ln_away(vm, o, c, 0);
+    if (LIKELY(v != SV_EMPTY)) return v;
     if (LIKELY(TAG(o) == 0) && LIKELY((uint8_t)LH(o) == CELL_OBJECT) && !LN_STACK_FULL(top)) {
         uint64_t tag = ln_tag(LH(o), c->atom);
         const LRare *r = ln_rarely(tag);
@@ -511,6 +580,23 @@ LN_NI uint32_t ln_get(LRoot *top, uint32_t o, LSite *c) {
     }
     return ln_get_slow(top, o, c);
 }
+/* The same for the callee of a method call. */
+LN_COLD uint32_t ln_get_method(LRoot *top, uint32_t o, LSite *c) {
+    LN_VM;
+    uint32_t v = ln_away(vm, o, c, 1);
+    if (LIKELY(v != SV_EMPTY)) return v;
+    uint64_t key = ln_key(vm, o), tag = ln_tag(key, c->atom), ov = UNP(o), cv;
+    const LRare *r = ln_rarely(tag);
+    if (r->tag == tag && r->kind == PIC_OWN_GETTER) ln_away_learn(o, c->atom, ln_pair(cage, o, r, 16u));
+    ENTER();
+    Pic4 *pic = ln_pic(vm, c);
+    if (!ibex_aot_get_callee(vm, cage, ov, (uint16_t)c->atom, pic, &cv)) {
+        cv = ibex_slow_get_prop_for_call(vm, &ov, c->atom, pic);
+        if (UNLIKELY(vm->status != DISPATCH_OK)) return SV_EMPTY;
+    }
+    ln_share(c->atom, key, pic);
+    return pack_sv_noalloc(cv, &v) ? v : SV_UNDEFINED;
+}
 /* An own slot. It holds a value in every object of a shape with its property, so SV_EMPTY needs no test. */
 LN_IN uint32_t ln_slot(const uint8_t *cell, uint32_t off) {
     uint32_t v = LN_AT(cell, off);
@@ -519,20 +605,35 @@ LN_IN uint32_t ln_slot(const uint8_t *cell, uint32_t off) {
 }
 /* Whether the site knows the receiver, and then the property. */
 LN_IN int ln_knows(const uint8_t *cage, uint32_t o, const LSite *c) { return LIKELY(TAG(o) == 0) && LIKELY((LH(o) & LMASK) == c->g.key); }
-LN_IN uint32_t ln_known_field(const uint8_t *cage, uint32_t o, const LSite *c) { return LIKELY(c->off != 0) ? ln_slot(LN_CELL(o), c->off) : c->val; }
+LN_LEAF_STORE uint32_t ln_known_val(uint32_t o, const LSite *c) {
+    uint32_t v = c->val;
+    return UNLIKELY(ln_special(v)) ? ln_resolve(o, v) : v;
+}
+LN_IN uint32_t ln_known_field(const uint8_t *cage, uint32_t o, const LSite *c) {
+    int32_t f = (int32_t)c->off;
+    uint32_t v = LIKELY(f > 0) ? ln_slot(LN_CELL(o), (uint32_t)f) : f < 0 ? ln_ov_cell(cage, LN_CELL(o), (uint32_t)f) : c->val;
+    return UNLIKELY(ln_special(v)) ? ln_resolve(o, v) : v;
+}
 /* The slot at `off`, or `val` when that is 0. For methods, which prototypes have as often: the choice takes no jump. */
-LN_IN uint32_t ln_either(const uint8_t *cell, uint32_t off, const uint32_t *val) {
+LN_IN uint32_t ln_either(const uint8_t *cage, const uint8_t *cell, uint32_t off, const uint32_t *val) {
+    if (UNLIKELY((int32_t)off < 0)) return ln_ov_cell(cage, cell, off);
     const uint8_t *at = cell + off;
     return ((const LField *)(__builtin_unpredictable(off != 0) ? at : (const uint8_t *)val))->v;
 }
 
+LN_COLD void ln_barrier(uint32_t o) { LN_VM; ibex_slow_write_barrier(vm, o); }
 LN_IN void ln_wb(VmState *vm, uint32_t o, uint64_t h, uint32_t v) {
-    if (UNLIKELY(!ln_young(vm, o)) && ((0x2fu >> TAG(v)) & 1u) && ln_young(vm, v & ~7u) && !(h & FLAG_REMEMBERED)) ibex_slow_write_barrier(vm, o);
+    if (UNLIKELY(((uint32_t)h & FLAG_REMEMBERED) == 0) && UNLIKELY(!ln_young(vm, o))) {
+        if (((0x2fu >> TAG(v)) & 1u) && ln_young(vm, v & ~7u)) ln_barrier(o);
+    }
 }
 /* Put an old object on the list of the collector before several stores. */
 LN_IN void ln_remember(VmState *vm, uint32_t o) {
     const uint8_t *cage = LN_CAGE;
-    if (UNLIKELY(!ln_young(vm, o)) && TAG(o) == 0 && !(LH(o) & FLAG_REMEMBERED)) ibex_slow_write_barrier(vm, o);
+    if (UNLIKELY(TAG(o) == 0) && UNLIKELY(!ln_young(vm, o)) && UNLIKELY(((uint32_t)LH(o) & FLAG_REMEMBERED) == 0)) ln_barrier(o);
+}
+LN_IN void ln_remember_obj(VmState *vm, uint32_t o, const uint8_t *b) {
+    if (UNLIKELY(!ln_young(vm, o)) && UNLIKELY((((const LHead *)b)->v & FLAG_REMEMBERED) == 0)) ln_barrier(o);
 }
 /* Stores tell what they did: 0 is nothing, and 2 that they changed the shape. This one takes a cached own slot, or
  * adds the cached property. */
@@ -615,7 +716,7 @@ LN_NI void ln_share_put(uint32_t atom, uint64_t h, const Pic4 *pic) {
     if (add) ln_note(LN_PROPS + (size_t)(p - ln_puts));
 }
 /* The store after `ln_poke` has done nothing. */
-LN_NI uint32_t ln_put(LRoot *top, uint32_t o, uint32_t v, LSite *c) {
+LN_COLD uint32_t ln_put(LRoot *top, uint32_t o, uint32_t v, LSite *c) {
     LN_VM;
     uint64_t h = TAG(o) == 0 ? LH(o) : 0, ov, vv, setter = 0;
     const LPut *p = ln_known_store(vm, o, c->atom);
@@ -658,16 +759,25 @@ LN_NI uint32_t ln_put_global(LRoot *top, uint32_t v, LSite *c) {
  * that is not known reads as SV_EMPTY, and one that takes no store has no offset. `val` is the shape after an
  * adding store. */
 typedef struct { uint32_t off, val; } LPart;
-typedef struct LView { LGuard g; uint64_t of; const struct LGroup *in; struct LView *next; } LView;
+/* A view stays that of its shape. `exact` is that key when the shape has all planned fields where the module guessed,
+ * which nothing can change, and else 0. */
+typedef struct LView { LGuard g; struct LView *marked; uint64_t of, exact; const struct LGroup *in; struct LView *next; } LView;
+/* @ref LLP 0024#2414-planned-offsets — the names that a guess is about, and the slot of each. */
+typedef struct { const uint16_t *name; const uint8_t *slot; uint32_t count; } LPlaces;
 /* The names of the fields, with a mark for a store. The parts of a view follow it. For a method or, with `LN_GETTER`,
  * an accessor the high half of the name asks for one function. Its `val` is that closure when a prototype has it, and
- * SV_NULL when a prototype has another one. The views for other keys than that of `first` are in `ln_arena`, and `way`
- * holds the place of the last one for some bits of the key. */
-typedef struct LGroup { const uint64_t *atom; uint32_t fields; uint16_t way[16]; LVote vote; LView first; } LGroup;
+ * SV_NULL when a prototype has another one. All views are in `ln_arena`. A look tries the one in `head`, and `way` holds
+ * the place of the last one for some bits of the key. */
+typedef struct { uint64_t exact; LView *first; } LFront;
+typedef struct LGroup { LFront *head; LView *first; const uint64_t *atom; LPlaces plan; uint32_t fields; uint16_t way[16]; LVote vote; LGuard turn; } LGroup;
 #define LN_STORE UINT64_C(0x80000000)
 #define LN_GETTER (UINT64_C(1) << 63)
 #define LN_PART(w, k) (((LPart *)((w) + 1))[k])
-static struct { LView v; LPart part[LN_FIELDS]; } ln_nothing = { { .g = { .key = LN_NO_KEY }, .of = LN_NO_KEY }, { [0 ... LN_FIELDS - 1] = { 0, SV_EMPTY } } };
+static struct { LView v; LPart part[LN_FIELDS]; } ln_nothing = { { .g = { .key = LN_NO_KEY }, .marked = (LView *)((char *)&ln_nothing.v + 1), .of = LN_NO_KEY }, { [0 ... LN_FIELDS - 1] = { 0, SV_EMPTY } } };
+/* What code with planned fields holds: an odd address for a view that is not exact. */
+#define LN_EXACT(g) (((uintptr_t)(g) & 1u) == 0)
+#define LN_VIEW(g) ((LView *)((uintptr_t)(g) & ~(uintptr_t)1))
+LN_IN LView *ln_marked(LView *w) { return w->marked; }
 enum { LN_VIEWS = 4096, LN_ARENA = 1 << 16 };
 static LView *ln_views[LN_VIEWS];
 /* shortcut: with the arena full, other shapes use the shared tables. Let it grow when a program has that many. */
@@ -677,8 +787,7 @@ static LPlace ln_arena[LN_ARENA];
 static uint32_t ln_used = (sizeof(LView) + 15u) / 16u;
 #define LN_WAY(in, key) ((in)->way[(key) >> 32 & 15u])
 LN_IN void ln_part_is(LView *w, uint32_t k, const LProp *p) {
-    if (p->off & LN_FAR) return;
-    LN_PART(w, k) = (LPart){ p->off, p->val };
+    LN_PART(w, k) = (LPart){ p->off, (p->off & LN_FAR) ? SV_EMPTY : p->val };
     if (p->off == 0) ln_hold(&w->g);
 }
 LN_IN void ln_part_takes(LView *w, uint32_t k, const LPut *p) {
@@ -708,9 +817,17 @@ LN_IN uint32_t ln_member(const VmState *vm, const uint8_t *cage, uint32_t o, con
     uint32_t cv = LF(o + part->off);
     return ln_is(vm, cage, cv, fn) ? cv : SV_NULL;
 }
+static uint64_t ln_exactly(VmState *vm, const LPlaces *plan, uint64_t key) {
+    uint8_t slot[LN_FIELDS];
+    if (plan->count == 0 || (uint8_t)key != CELL_OBJECT || ibex_aot_ty_layout(vm, (uint32_t)(key >> 32), plan->name, plan->count, slot) == UINT32_MAX) return 0;
+    for (uint32_t k = 0; k < plan->count; k++) if (slot[k] != plan->slot[k] || slot[k] >= (uint16_t)(key >> 16)) return 0;
+    return key;
+}
 LN_NI void ln_learn(LView *w) {
     LN_VM;
     const uint64_t *atom = w->in->atom;
+    if (w->exact == 0) w->exact = ln_exactly(vm, &w->in->plan, w->of);
+    w->marked = w->exact != 0 ? w : (LView *)((uintptr_t)w | 1u);
     for (uint32_t k = 0; k < w->in->fields; k++) {
         uint64_t tag = ln_tag(w->of, (uint16_t)atom[k]);
         const LProp *p = ln_prop(tag);
@@ -726,10 +843,12 @@ LN_NI void ln_learn(LView *w) {
 #define LN_VIEWED(in, key) ln_views[((key) ^ (uintptr_t)(in)) * UINT64_C(0x9e3779b97f4a7c15) >> 52]
 LN_LEAF_STORE LView *ln_seek_new(uint32_t o, LGroup *in, uint64_t key) {
     LN_VM;
-    LView *w = &in->first, **at = &LN_VIEWED(in, key);
+    LView **at = &LN_VIEWED(in, key), *w = *at;
     if (UNLIKELY(key == LN_NO_KEY)) return &ln_nothing.v;
-    if (ln_learns(&w->g, &in->vote, key)) { w->of = key; w->in = in; ln_learn(w); return w; }
-    for (w = *at; w != NULL && (w->of != key || w->in != in); w = w->next) {}
+    if (in->head->first->g.key == 0) in->turn.key = 0;
+    int first = ln_learns(&in->turn, &in->vote, key);
+    if (in->turn.key == LN_NO_KEY && in->head->exact == 0) { *in->head = (LFront){ 0, &ln_nothing.v }; in->first = &ln_nothing.v; }
+    while (w != NULL && (w->of != key || w->in != in)) w = w->next;
     if (UNLIKELY(w == NULL)) {
         uint32_t size = (uint32_t)(sizeof *w + in->fields * sizeof(LPart) + 15u) / 16u;
         if (ln_used + size > LN_ARENA) return &ln_nothing.v;
@@ -738,49 +857,104 @@ LN_LEAF_STORE LView *ln_seek_new(uint32_t o, LGroup *in, uint64_t key) {
     }
     LN_WAY(in, key) = (uint16_t)((LPlace *)w - ln_arena);
     if (UNLIKELY(w->g.key == 0)) ln_learn(w);
+    if (first) in->turn.key = key;
+    if (w->exact != 0 && (first || in->head->exact == 0)) { *in->head = (LFront){ w->exact, w }; if (in->first == &ln_nothing.v) in->first = w; }
+    else if (in->head->exact == 0 && (first || in->head->first == w)) { *in->head = (LFront){ 0, w }; in->first = w; }
+    else if (in->head->exact != 0 && w != in->head->first) in->first = w;
     return w;
 }
 LN_LEAF_STORE LView *ln_seek_far(uint32_t o, LGroup *in, uint64_t key) {
     LN_VM;
     LView *w = LN_VIEWED(in, key);
     while (w != NULL && (w->of != key || w->in != in)) w = w->next;
-    if (UNLIKELY(w == NULL) || UNLIKELY(w->g.key == 0) || UNLIKELY(in->first.g.left == 0)) return ln_seek_new(o, in, key);
-    in->first.g.left--;
+    if (UNLIKELY(w == NULL) || UNLIKELY(w->g.key == 0) || UNLIKELY(in->turn.left == 0)) return ln_seek_new(o, in, key);
+    in->turn.left--;
     LN_WAY(in, key) = (uint16_t)((LPlace *)w - ln_arena);
+    if (in->head->exact != 0 && w != in->head->first) in->first = w;
     return w;
 }
 LN_IN LView *ln_seek_near(VmState *vm, uint32_t o, LGroup *in, uint64_t key) {
     LView *w = (LView *)&ln_arena[LN_WAY(in, key)];
-    if (LIKELY(w->g.key == key) && LIKELY(in->first.g.left != 0)) { in->first.g.left--; return w; }
+    if (LIKELY(w->g.key == key) && LIKELY(in->turn.left != 0)) { in->turn.left--; return w; }
     return ln_seek_far(o, in, key);
 }
 /* The same when the header of `o` does not tell its key. */
 LN_LEAF_STORE LView *ln_seek_kind(uint32_t o, LGroup *in) {
     LN_VM;
     uint64_t key = ln_key(vm, o);
-    return key == in->first.g.key && key != LN_NO_KEY ? &in->first : ln_seek_near(vm, o, in, key);
+    return key == in->head->first->g.key && key != LN_NO_KEY ? in->head->first : ln_seek_near(vm, o, in, key);
 }
 LN_LEAF_STORE LView *ln_seek(uint32_t o, LGroup *in, uint64_t key) { LN_VM; return LIKELY((uint8_t)key == CELL_OBJECT) ? ln_seek_near(vm, o, in, key) : ln_seek_kind(o, in); }
 /* The view for the current shape of `o`. */
-LN_IN LView *ln_look(VmState *vm, const uint8_t *cage, uint32_t o, LGroup *in) {
-    uint64_t key = LIKELY(TAG(o) == 0) ? LH(o) & LMASK : 1u;
-    return LIKELY(key == in->first.g.key) ? &in->first : ln_seek(o, in, key);
+#define LN_KEY(o) (LIKELY(TAG(o) == 0) ? LH(o) & LMASK : 1u)
+LN_IN LView *ln_look(VmState *vm, const uint8_t *cage, uint32_t o, const LFront *head, LGroup *in) {
+    uint64_t key = LN_KEY(o);
+    LView *w = head->first;
+    return LIKELY(key == w->g.key) ? w : ln_seek(o, in, key);
 }
-LN_LEAF_STORE LView *ln_again(uint32_t o, LGroup *in) { LN_VM; return ln_look(vm, cage, o, in); }
+LN_LEAF_STORE LView *ln_again(uint32_t o, LGroup *in) { LN_VM; return ln_look(vm, cage, o, in->head, in); }
+/* The same for a group with planned fields. An exact view that `g` holds still is one while the object has its shape. */
+LN_LEAF_STORE LView *ln_again_planned(uint32_t o, LGroup *in) { LN_VM; return ln_marked(ln_look(vm, cage, o, in->head, in)); }
+LN_LEAF_STORE LView *ln_planned(uint32_t o, LGroup *in) {
+    LN_VM;
+    uint64_t key = LN_KEY(o);
+    LView *w = in->first;
+    if (LIKELY(w->g.key == key)) return w->marked;
+    w = (LView *)&ln_arena[LN_WAY(in, key)];
+    if (UNLIKELY(w->g.key != key) || UNLIKELY(in->turn.left == 0)) return ln_again_planned(o, in);
+    in->turn.left--;
+    return w->marked;
+}
+#define LN_SAME(o, g) (LN_EXACT(g) && LIKELY((uint32_t)(LH(o) >> 32) == (uint32_t)((g)->of >> 32)))
+#define LN_EXACT_HIT(o, b, exact) (LIKELY(TAG(o) == 0) && ((b) = ln_cell(cage, (o)), LIKELY((((LHead *)(b))->v & LMASK) == (exact))))
+#define LN_SAME_EXACT(o, b, g, exact) (LN_EXACT(g) && ((b) = ln_cell(cage, (o)), LIKELY((((LHead *)(b))->v & LMASK) == (exact))))
 
 /* Like `ln_peek` and `ln_poke`, for a view that does not know the field. `field` is its number above its name. The view
  * is right for the current shape of `o` unless it is `ln_nothing`. */
 LN_LEAF_STORE uint32_t ln_peek_out(uint32_t o, LView *w, uint32_t field) {
     LN_VM;
-    return ln_read(vm, o, ln_tag(w->of == LN_NO_KEY ? ln_key(vm, o) : w->of, (uint16_t)field));
+    uint32_t v = ln_read(vm, o, ln_tag(w->of == LN_NO_KEY ? ln_key(vm, o) : w->of, (uint16_t)field));
+    return v != SV_EMPTY ? v : ln_away_at(vm, o, (uint16_t)field, 0);
 }
 LN_LEAF_STORE uint32_t ln_peek_in(uint32_t o, LView *w, uint32_t field) {
     LN_VM;
     uint64_t tag = ln_tag(w->of, (uint16_t)field);
     const LProp *p = ln_prop(tag);
-    if (UNLIKELY(p->tag != tag)) return ln_peek_out(o, w, field);
+    if (UNLIKELY(p->tag != tag)) {
+        uint32_t v = ln_away_at(vm, o, (uint16_t)field, 0);
+        if (LIKELY(v != SV_EMPTY)) {
+            if (w->of != LN_NO_KEY && w->g.key == (LH(o) & LMASK)) {
+                LN_PART(w, field >> 16) = (LPart){ 0, LN_AWAY_TAG((uint32_t)(LN_AWAY(o, (uint16_t)field) - ln_aways), 0u, (uint16_t)field) };
+                ln_hold(&w->g);
+            }
+            return v;
+        }
+        return ln_peek_out(o, w, field);
+    }
     ln_part_is(w, field >> 16, p);
     return ln_known(cage, o, p);
+}
+LN_LEAF_STORE uint32_t ln_peek_in_method(uint32_t o, LView *w, uint32_t field) {
+    LN_VM;
+    uint32_t v = ln_away_at(vm, o, (uint16_t)field, 1);
+    if (LIKELY(v != SV_EMPTY)) {
+        if (w->of != LN_NO_KEY && w->g.key == (LH(o) & LMASK)) {
+            LN_PART(w, field >> 16) = (LPart){ 0, LN_AWAY_TAG((uint32_t)(LN_AWAY(o, (uint16_t)field) - ln_aways), 1u, (uint16_t)field) };
+            ln_hold(&w->g);
+        }
+        return v;
+    }
+    return ln_peek_in(o, w, field);
+}
+LN_LEAF_STORE uint32_t ln_part_miss(uint32_t o, LView *w, uint32_t field) {
+    LN_VM;
+    uint32_t v = ln_resolve_in(vm, cage, o, w->of, LN_PART(w, field >> 16).val);
+    return LIKELY(v != SV_EMPTY) ? v : ln_peek_in(o, w, field);
+}
+LN_LEAF_STORE uint32_t ln_part_miss_method(uint32_t o, LView *w, uint32_t field) {
+    LN_VM;
+    uint32_t v = ln_resolve_in(vm, cage, o, w->of, LN_PART(w, field >> 16).val);
+    return LIKELY(v != SV_EMPTY) ? v : ln_peek_in_method(o, w, field);
 }
 /* The same for the function that part `k` asks for. */
 LN_LEAF_STORE uint32_t ln_near(uint32_t o, LView *w, uint32_t k, uint64_t want) {
@@ -798,6 +972,17 @@ LN_LEAF_STORE int ln_poke_in(uint32_t o, uint32_t v, LView *w, uint32_t field) {
     if (w->g.key == (LH(o) & LMASK)) ln_part_takes(w, field >> 16, p);
     return ln_poke_at(vm, o, v, p);
 }
+LN_LEAF_STORE int ln_part_put(uint32_t o, uint32_t x, LView *w, uint32_t field) {
+    LN_VM;
+    uint32_t k = field >> 16, f = LN_PART(w, k).off, to = LN_PART(w, k).val;
+    if (LIKELY(f != 0)) {
+        LF(o + f) = x;
+        ln_remember(vm, o);
+        if (UNLIKELY(to != 0)) { LH(o) = (uint32_t)LH(o) | ((uint64_t)to << 32); return 2; }
+        return 1;
+    }
+    return ln_poke_in(o, x, w, field) ? 2 : 0;
+}
 /* Stores that added consecutive slots to an object of shape `key`, and its shape after them. */
 typedef struct { LGuard g; uint32_t off, last; } LRun;
 LN_NI void ln_run_learn(LRun *run, uint64_t key, const LSite *c, uint32_t n) {
@@ -812,7 +997,12 @@ LN_NI void ln_run_learn(LRun *run, uint64_t key, const LSite *c, uint32_t n) {
 /* Fresh literals and closures are written by slot. */
 LN_IN void ln_store(VmState *vm, uint8_t *cage, uint32_t o, uint32_t off, uint32_t v) {
     LF(o + off) = v;
-    if (UNLIKELY(o - vm->nursery_start >= vm->nursery_size)) ln_wb(vm, o, LH(o), v);
+    if (UNLIKELY(!ln_young(vm, o))) ln_wb(vm, o, LH(o), v);
+}
+/* Cells of module variables live in old space, so test young and remembered together without a cold hop. */
+LN_IN void ln_store_cell(VmState *vm, uint8_t *cage, uint32_t o, uint32_t v) {
+    LF(o + 8u) = v;
+    ln_wb(vm, o, LH(o), v);
 }
 LN_IN void ln_capture(VmState *vm, uint8_t *cage, uint32_t o, uint32_t off, uint32_t v) {
     LC(o + off) = v;
@@ -835,24 +1025,25 @@ LN_COLD uint32_t ln_own_slot(LRoot *top, uint32_t o, uint32_t slot, uint32_t v) 
     ENTER(); (void)ibex_slow_put_own_slot(vm, UNP(o), slot, UNP(v)); return ln_ret(vm, ETAG_UNDEFINED);
 }
 
-LN_IN uint32_t ln_global(VmState *vm, const uint8_t *cage, const LSite *c) {
-    uint32_t g = vm->global_obj, far = LF(g + 8u);
-    if (UNLIKELY((LH(g) & LMASK) != c->g.key)) return SV_EMPTY;
-    return LF((__builtin_unpredictable(c->next != 0) ? far : g) + c->off);
-}
-LN_NI uint32_t ln_gget(LRoot *top, LSite *c) {
+/* The site knows where in the cage the variable is while the global object keeps its shape. */
+LN_IN uint32_t ln_global(VmState *vm, const uint8_t *cage, const LSite *c) { return LIKELY((LH(vm->global_obj) & LMASK) == c->g.key) ? LF(c->off) : SV_EMPTY; }
+LN_COLD uint32_t ln_gget(LRoot *top, LSite *c) {
     LN_VM;
+    uint32_t g = vm->global_obj, shape = (uint32_t)(LH(g) >> 32), far = LF(g + 8u);
+    /* `next` is that shape, and `val` the place in the object or, with LN_FAR, behind it. */
+    if (c->next == shape) {
+        uint32_t cell = c->val & LN_FAR ? far : g, at = cell + (c->val & ~LN_FAR);
+        if (!ln_young(vm, g) && !ln_young(vm, cell)) { c->g.key = LH(g) & LMASK; c->off = at; ln_hold(&c->g); }
+        if (LF(at) != SV_EMPTY) return LF(at);
+    }
     ENTER();
     Pic4 *pic = ln_pic(vm, c);
     pic->entries[0].shape_id = 0;
-    uint64_t r = ibex_slow_get_global_by_id(vm, PTAG_OBJECT | (uint64_t)vm->global_obj, c->atom, pic), h = LH(vm->global_obj);
+    uint64_t r = ibex_slow_get_global_by_id(vm, PTAG_OBJECT | (uint64_t)g, c->atom, pic), h = LH(vm->global_obj);
     const PicEntry *e = &pic->entries[0];
     if (vm->status == DISPATCH_OK && e->shape_id == (uint32_t)(h >> 32)) {
         uint32_t k = e->kind_epoch & 0xffu, slot = e->slot;
-        if (k == PIC_OWN_INLINE && slot < (uint16_t)(h >> 16)) { c->next = 0; c->g.key = h & LMASK; }
-        else if (k == PIC_OWN_OVERFLOW && LF(vm->global_obj + 8u) != 0) { c->next = 1; c->g.key = h & LMASK; }
-        else return ln_ret(vm, r);
-        c->off = 16u + slot * 4u;
+        if (k == PIC_OWN_OVERFLOW || (k == PIC_OWN_INLINE && slot < (uint16_t)(h >> 16))) { c->next = e->shape_id; c->val = (k == PIC_OWN_OVERFLOW ? LN_FAR : 0) + 16u + slot * 4u; }
     }
     return ln_ret(vm, r);
 }

@@ -3,9 +3,10 @@
 LN_IN uint32_t ln_elem(const uint8_t *cage, uint32_t o, uint32_t i) {
     if (UNLIKELY(TAG(o) != 0)) return SV_EMPTY;
     uint64_t h = LH(o);
-    if (UNLIKELY((uint8_t)h != CELL_ARRAY || i >= (uint32_t)(h >> 32) || (uint16_t)(h >> 16) == 0)) return SV_EMPTY;
+    if (UNLIKELY((uint8_t)h != CELL_ARRAY) || UNLIKELY(((uint32_t)h & 0xffff0000u) == 0)) return SV_EMPTY;
+    /* The storage never counts more elements than the array, and the zeros at the start of the cage stand for none. */
     uint32_t st = LF(o + OFF_ARR_STORAGE);
-    if (UNLIKELY(st == 0 || i >= LF(st + OFF_SVA_LEN))) return SV_EMPTY;
+    if (UNLIKELY(i >= LF(st + OFF_SVA_LEN))) return SV_EMPTY;
     return LF(st + OFF_SVA_SLOTS + i * 4u);
 }
 
@@ -79,7 +80,7 @@ LN_IN uint32_t ln_tells(const uint8_t *cage, uint32_t o, uint64_t what, int ask)
         if (UNLIKELY(e->v != LN_WHO(h, k))) return name##_second(o, k); \
         return (ask) == LN_GET && LIKELY(slot < (uint32_t)h >> 16) ? LF(o + OFF_OBJ_SLOTS + slot * 4u) : ln_tells(cage, o, e[1].v, ask); \
     }
-LN_NI uint32_t ln_gbv_slow(LRoot *top, uint32_t o, uint32_t k) {
+LN_COLD uint32_t ln_gbv_slow(LRoot *top, uint32_t o, uint32_t k) {
     LN_VM;
     if (LN_PROXY(o)) return ln_proxy_get(top, o, k, -1);
     ENTER();
@@ -155,7 +156,7 @@ LN_LEAF_STORE int ln_put_number(uint32_t o, uint32_t k, double d) {
     return 1;
 }
 LN_IN int ln_f64(const uint8_t *cage, uint32_t v, double *out);
-LN_NI uint32_t ln_box(LRoot *top, double r);
+LN_COLD uint32_t ln_box(LRoot *top, double r);
 LN_IN uint32_t ln_num(VmState *vm, LRoot *top, double r);
 /* Whether a new element cannot meet a setter in a prototype, and the length stays a small integer. */
 LN_IN int ln_clean(const VmState *vm, uint32_t o) {
@@ -429,7 +430,7 @@ LN_NI uint32_t ln_pbv_slow(LRoot *top, uint32_t o, uint32_t k, uint32_t v) {
     (void)ibex_slow_put_by_val(vm, ov, kv, vv);
     return ln_ret(vm, ETAG_UNDEFINED);
 }
-LN_NI uint32_t ln_pbv(LRoot *top, uint32_t o, uint32_t k, uint32_t v) {
+LN_COLD uint32_t ln_pbv(LRoot *top, uint32_t o, uint32_t k, uint32_t v) {
     LN_VM;
     ln_announce(vm, o, v);
     return lq_set(o, k, v) ? SV_UNDEFINED : ln_pbv_slow(top, o, k, v);
@@ -441,17 +442,16 @@ LN_NI uint32_t ln_push_slow(LRoot *top, uint32_t o, uint32_t v) {
     (void)ibex_slow_array_push(vm, UNP(o), UNP(v));
     return ln_ret(vm, ETAG_UNDEFINED);
 }
-LN_NI uint32_t ln_push(LRoot *top, uint32_t o, uint32_t v) {
+LN_COLD uint32_t ln_push(LRoot *top, uint32_t o, uint32_t v) {
     LN_VM;
     ln_announce(vm, o, v);
     return lq_extend(o, v) != SV_EMPTY ? SV_UNDEFINED : ln_push_slow(top, o, v);
 }
 LN_IN uint32_t ln_len(const uint8_t *cage, uint32_t o) {
     uint64_t h;
-    if (LIKELY(TAG(o) == 0)) { if (UNLIKELY((uint8_t)(h = LH(o)) != CELL_ARRAY)) return SV_EMPTY; }
-    else if (LIKELY(TAG(o) == STAG_STRING)) h = LH(o - STAG_STRING);
-    else return SV_EMPTY;
-    return LIKELY(h >> 60 == 0) ? SMI(h >> 32) : SV_EMPTY;
+    /* One test tells that it is an array and that its length is a small integer. No kind of elements reaches bit 29. */
+    if (LIKELY(TAG(o) == 0)) return LIKELY(((h = LH(o)) & UINT64_C(0xf0000000000000ff)) == CELL_ARRAY) ? (uint32_t)(h >> 29) | STAG_SMI : SV_EMPTY;
+    return LIKELY(TAG(o) == STAG_STRING) && LIKELY((h = LH(o - STAG_STRING)) >> 60 == 0) ? SMI(h >> 32) : SV_EMPTY;
 }
 /* `o.length = v` for an array that does not grow. */
 LN_LEAF_STORE int lq_set_length(uint32_t o, uint32_t v) {
@@ -491,7 +491,7 @@ LN_NI uint32_t ln_len_far(LRoot *top, uint32_t o) {
     if (getter != 0 && vm->status == DISPATCH_OK) return ln_call_wide(getter, UNP(o), NULL, 0);
     return ln_ret(vm, r);
 }
-LN_NI uint32_t ln_len_slow(LRoot *top, uint32_t o) {
+LN_COLD uint32_t ln_len_slow(LRoot *top, uint32_t o) {
     LN_VM;
     uint32_t get = 0;
     LFn f = LN_LENGTH != UINT32_MAX ? ln_quick_getter(vm, top, o, LN_LENGTH, &get) : NULL;
@@ -544,6 +544,22 @@ LN_IN uint32_t ln_proto(const uint8_t *cage, uint32_t o) {
     return proto != 0 ? proto : SV_EMPTY;
 }
 /* The own keys of a plain object, when they are known for its shape. */
+static uint32_t ln_flat_shape[256];
+LN_IN uint64_t ln_flat_hdr(VmState *vm, uint32_t o) {
+    const uint8_t *cage = LN_CAGE;
+    uint64_t h = LH(o);
+    uint32_t shape = (uint32_t)(h >> 32), idx = shape & 255u;
+    if (UNLIKELY(shape == 0)) return 0;
+    if (LIKELY(ln_flat_shape[idx] == shape)) return h;
+    const ForInCacheEntry *e = &vm->for_in_cache[idx];
+    if (e->shape_id != shape || e->count > ((uint32_t)h >> 16)) return 0;
+    for (uint32_t j = 0; j < e->count; j++) {
+        const LWide *b = ln_second(cage, vm->by_val_get, h, e->keys[j]);
+        if (b == NULL || (uint32_t)b[1].v != (((uint32_t)PIC_OWN_INLINE << 24) | j)) return 0;
+    }
+    ln_flat_shape[idx] = shape;
+    return h;
+}
 LN_IN uint32_t ln_keys(VmState *vm, uint32_t o) {
     const uint8_t *cage = LN_CAGE;
     uint32_t shape = (uint32_t)(LH(o) >> 32), p;
@@ -617,54 +633,66 @@ LN_IN int ln_f64(const uint8_t *cage, uint32_t v, double *out) {
     if (TAG(v) != STAG_BOXED_DOUBLE) return 0;
     *out = u64_to_f64(LW(v - STAG_BOXED_DOUBLE + 8u)); return 1;
 }
-LN_NI uint32_t ln_box(LRoot *top, double r) { LN_VM; ENTER(); return ln_pack(vm, f64_to_u64(r)); }
+LN_COLD uint32_t ln_box(LRoot *top, double r) { LN_VM; ENTER(); return ln_pack(vm, f64_to_u64(r)); }
+/* SV_EMPTY when the nursery is full. */
+LN_IN uint32_t ln_small(VmState *vm, double r) {
+#if IBEX_HAVE_JSCVT
+    int32_t i;
+    uint32_t exact;
+    __asm__("fjcvtzs %w0, %d2\n\tcset %w1, eq" : "=r"(i), "=r"(exact) : "w"(r) : "cc");
+    if (LIKELY(exact && ((uint32_t)i + 268435456u) <= 536870911u)) return SMI(i);
+#else
+    if (LIKELY(r >= -268435456.0 && r <= 268435455.0)) {
+        int32_t i = (int32_t)r;
+        if (LIKELY((double)i == r && (i != 0 || !__builtin_signbit(r)))) return SMI(i);
+    }
+#endif
+    uint32_t p = ln_bump(vm, SIZE_BOXED_DOUBLE_CELL);
+    if (UNLIKELY(p == 0)) return SV_EMPTY;
+    uint8_t *cage = LN_CAGE;
+    LH(p) = CELL_BOXED_DOUBLE;
+    if (UNLIKELY(r != r)) LW(p + OFF_BD_VALUE) = UINT64_C(0x7ff8000000000000);
+    else memcpy(cage + p + OFF_BD_VALUE, &r, 8);
+    return p | STAG_BOXED_DOUBLE;
+}
 LN_IN uint32_t ln_num(VmState *vm, LRoot *top, double r) {
-    int32_t i = r > -268435457.0 && r < 268435456.0 ? (int32_t)r : INT32_MIN;
-    uint32_t v;
-    if (i != INT32_MIN && f64_to_u64((double)i) == f64_to_u64(r)) return SMI(i);
-    if (LIKELY(r == r) && try_box_f64_fast(vm, LN_CAGE, f64_to_u64(r), &v)) return v;
-    return ln_box(top, r);
+    uint32_t v = ln_small(vm, r);
+    return LIKELY(v != SV_EMPTY) ? v : ln_box(top, r);
 }
 /* The same for a number that can be in `d` instead, when `v` is SV_EMPTY. */
 LN_IN int ln_number(const uint8_t *cage, uint32_t v, double d, double *out) {
     if (v == SV_EMPTY) { *out = d; return 1; }
     return ln_f64(cage, v, out);
 }
-/* SV_EMPTY when the nursery is full. */
-LN_IN uint32_t ln_small(VmState *vm, double r) {
-    uint32_t v;
-    return try_pack_sv_fast(vm, LN_CAGE, f64_to_u64(r), &v) ? v : SV_EMPTY;
-}
 /* The operands as 32-bit integers, for numbers outside the SmallInt range. */
+LN_LEAF int64_t ln_i32_box(uint32_t v) {
+    LN_VM;
+    if (UNLIKELY(TAG(v) != STAG_BOXED_DOUBLE)) return INT64_MIN;
+    return (int64_t)js_to_i32(u64_to_f64(LW((v & ~7u) + 8u)));
+}
 LN_IN int ln_i32(const uint8_t *cage, uint32_t v, int32_t *out) {
-    if (TAG(v) == STAG_SMI) { *out = (int32_t)v >> 3; return 1; }
-    if (TAG(v) != STAG_BOXED_DOUBLE) return 0;
-    *out = js_to_i32(u64_to_f64(LW((v & ~7u) + 8u))); return 1;
+    (void)cage;
+    if (LIKELY(TAG(v) == STAG_SMI)) { *out = (int32_t)v >> 3; return 1; }
+    int64_t x = ln_i32_box(v);
+    if (UNLIKELY(x == INT64_MIN)) return 0;
+    *out = (int32_t)x; return 1;
 }
 /* SV_EMPTY when the number needs a box and the nursery is full. */
 LN_IN uint32_t ln_int(VmState *vm, int32_t r) {
     if (LIKELY((uint32_t)r + (1u << 28) < (1u << 29))) return SMI(r);
-    uint32_t v;
-    return try_box_f64_fast(vm, LN_CAGE, f64_to_u64((double)r), &v) ? v : SV_EMPTY;
+    uint32_t p = ln_bump(vm, SIZE_BOXED_DOUBLE_CELL);
+    if (UNLIKELY(p == 0)) return SV_EMPTY;
+    uint8_t *cage = LN_CAGE;
+    double d = (double)r;
+    LH(p) = CELL_BOXED_DOUBLE;
+    memcpy(cage + p + OFF_BD_VALUE, &d, 8);
+    return p | STAG_BOXED_DOUBLE;
 }
 LN_LEAF_STORE uint32_t ln_add_far(uint32_t a, uint32_t b) {
     LN_VM;
     double x, y;
     if (TAG(a) == STAG_STRING) return TAG(b) == STAG_STRING ? ln_concat(vm, a, b) : (b & 0x80000007u) == STAG_SMI ? ln_concat_int(vm, a, b >> 3) : SV_EMPTY;
     return ln_f64(cage, a, &x) && ln_f64(cage, b, &y) ? ln_small(vm, x + y) : SV_EMPTY;
-}
-/* `lq_add` of the string that grows in its own buffer and a short one. No string has the id that stands for no buffer. */
-LN_LEAF_STORE uint32_t ln_append(uint32_t a, uint32_t b) {
-    LN_VM;
-    uint32_t s = a - STAG_STRING, used = vm->str_append_used, p = vm->nursery_ptr, id = vm->str_append_ext_id, handle = vm->str_append_ept_handle;
-    if (UNLIKELY(LH(s) != (CELL_STRING_EXT | FLAG_EXTERNAL | (uint64_t)used << 32)) || UNLIKELY(LF(s + OFF_STR_EXT_EXT_ID) != id) || UNLIKELY(LF(s + OFF_STR_EXT_EPT) != handle)
-        || UNLIKELY(used >= 0x3fffff00u) || UNLIKELY(used + 32u > vm->str_append_cap)) return ln_add_far(a, b);
-    memcpy(vm->str_append_base + used, cage + (b - STAG_STRING) + OFF_STR_INLINE_DATA, 32);
-    used += (uint32_t)(LH(b - STAG_STRING) >> 32);
-    vm->str_append_used = used; vm->nursery_ptr = p + 32u;
-    LH(p) = CELL_STRING_EXT | FLAG_EXTERNAL | ((uint64_t)used << 32);
-    LW(p + 8u) = (uint64_t)id << 32; LW(p + 16u) = handle; LW(p + 24u) = used;
-    return p | STAG_STRING;
 }
 /* `a` with up to eight digits behind it. */
 LN_LEAF_STORE uint32_t ln_add_int(uint32_t a, uint32_t b) {
@@ -686,10 +714,21 @@ LN_LEAF_STORE uint32_t lq_add(uint32_t a, uint32_t b) {
     LN_VM;
     uint32_t s = a - STAG_STRING, t = b - STAG_STRING, p = vm->nursery_ptr;
     if (UNLIKELY(TAG(s | t) != 0)) return TAG(s) == 0 && LIKELY((b & 0x80000007u) == STAG_SMI) ? ln_add_int(a, b) : ln_add_far(a, b);
-    uint32_t m = (uint32_t)(LH(s) >> 32), n = (uint32_t)(LH(t) >> 32);
-    if (UNLIKELY((LH(t) & (0xffu | FLAG_TWO_BYTE)) != CELL_STRING_INLINE) || UNLIKELY(n - 1u >= 32u) || UNLIKELY(t > vm->cage_size - 48u) || UNLIKELY(p + 128u > vm->nursery_end)
+    uint64_t hs = LH(s), ht = LH(t);
+    uint32_t m = (uint32_t)(hs >> 32), n = (uint32_t)(ht >> 32);
+    if (UNLIKELY((ht & (0xffu | FLAG_TWO_BYTE)) != CELL_STRING_INLINE) || UNLIKELY(n - 1u >= 32u) || UNLIKELY(t > vm->cage_size - 48u) || UNLIKELY(p + 128u > vm->nursery_end)
         || (LN_STRESS && vm->gc_stress)) return ln_add_far(a, b);
-    if ((LH(s) & (0xffu | FLAG_TWO_BYTE)) != CELL_STRING_INLINE) return ln_append(a, b);
+    if ((hs & (0xffu | FLAG_TWO_BYTE)) != CELL_STRING_INLINE) {
+        uint32_t used = vm->str_append_used, id = vm->str_append_ext_id, handle = vm->str_append_ept_handle;
+        if (UNLIKELY(hs != (CELL_STRING_EXT | FLAG_EXTERNAL | (uint64_t)used << 32)) || UNLIKELY(LF(s + OFF_STR_EXT_EXT_ID) != id) || UNLIKELY(LF(s + OFF_STR_EXT_EPT) != handle)
+            || UNLIKELY(used >= 0x3fffff00u) || UNLIKELY(used + 32u > vm->str_append_cap)) return ln_add_far(a, b);
+        memcpy(vm->str_append_base + used, cage + t + OFF_STR_INLINE_DATA, 32);
+        used += n;
+        vm->str_append_used = used; vm->nursery_ptr = p + 32u;
+        LH(p) = CELL_STRING_EXT | FLAG_EXTERNAL | ((uint64_t)used << 32);
+        LW(p + 8u) = (uint64_t)id << 32; LW(p + 16u) = handle; LW(p + 24u) = used;
+        return p | STAG_STRING;
+    }
     if (UNLIKELY(m - 1u >= 64u) || UNLIKELY(s > vm->cage_size - 80u)) return ln_add_far(a, b);
     memcpy(cage + p + OFF_STR_INLINE_DATA, cage + s + OFF_STR_INLINE_DATA, 64);
     memcpy(cage + p + OFF_STR_INLINE_DATA + m, cage + t + OFF_STR_INLINE_DATA, 32);
@@ -697,7 +736,7 @@ LN_LEAF_STORE uint32_t lq_add(uint32_t a, uint32_t b) {
     vm->nursery_ptr = p + ((OFF_STR_INLINE_DATA + m + n + 7u) & ~7u);
     return p | STAG_STRING;
 }
-LN_NI uint32_t ln_add_slow(LRoot *top, uint32_t a, uint32_t b) {
+LN_COLD uint32_t ln_add_slow(LRoot *top, uint32_t a, uint32_t b) {
     LN_VM;
     ENTER();
     uint64_t x = UNP(a), y = UNP(b), r;
@@ -716,7 +755,7 @@ LN_LEAF_STORE uint32_t lq_binop(uint32_t op, uint32_t a, uint32_t b) {
     return ln_int(vm, op == 5u ? x & y : op == 6u ? x | y : op == 7u ? x ^ y : op == 8u ? (int32_t)((uint32_t)x << ((uint32_t)y & 31u)) : x >> ((uint32_t)y & 31u));
 }
 /* `op` plus 16 has a constant `b` in the instruction. The interpreter then takes `a` for a number, never for a BigInt. */
-LN_NI uint32_t ln_binop(LRoot *top, uint32_t op, uint32_t a, uint32_t b) {
+LN_COLD uint32_t ln_binop(LRoot *top, uint32_t op, uint32_t a, uint32_t b) {
     LN_VM;
     ENTER();
     uint64_t x = UNP(a), y = UNP(b);
@@ -740,14 +779,14 @@ LN_NI uint32_t ln_binop(LRoot *top, uint32_t op, uint32_t a, uint32_t b) {
     }
     return ln_pack(vm, f64_to_u64(r));
 }
-LN_NI uint32_t ln_unop(LRoot *top, uint32_t op, uint32_t a) {
+LN_COLD uint32_t ln_unop(LRoot *top, uint32_t op, uint32_t a) {
     LN_VM;
     ENTER();
     uint64_t x = UNP(a);
     if (x < FIRST_TAG_BITS) return ln_pack(vm, f64_to_u64(op == 0 ? -u64_to_f64(x) : (double)~js_to_i32(u64_to_f64(x))));
     return ln_ret(vm, ibex_slow_num_unop(vm, op, x));
 }
-LN_NI uint32_t ln_incdec(LRoot *top, uint32_t a, int32_t delta) {
+LN_COLD uint32_t ln_incdec(LRoot *top, uint32_t a, int32_t delta) {
     LN_VM;
     ENTER();
     double d;
@@ -776,7 +815,24 @@ LN_IN uint32_t ln_mod(uint32_t a, uint32_t b) {
 }
 LN_IN uint32_t ln_and(uint32_t a, uint32_t b) { return LIKELY(SMI2(a, b)) ? a & b : SV_EMPTY; }
 /* With a constant outside the SmallInt range. */
-LN_IN uint32_t ln_mask(VmState *vm, uint32_t a, int32_t n) { return LIKELY(TAG(a) == STAG_SMI) ? ln_int(vm, ((int32_t)a >> 3) & n) : SV_EMPTY; }
+LN_LEAF_STORE uint32_t ln_mask_box(uint32_t a, int32_t n) {
+    LN_VM;
+    double d;
+    return LIKELY(TAG(a) == STAG_BOXED_DOUBLE) && ln_f64(cage, a, &d) ? ln_int(vm, js_to_i32(d) & n) : SV_EMPTY;
+}
+LN_IN uint32_t ln_mask(VmState *vm, uint32_t a, int32_t n) {
+    if (LIKELY(TAG(a) == STAG_SMI)) {
+        if (__builtin_constant_p(n) && (uint32_t)n + (1u << 28) < (1u << 29)) return (a & ((uint32_t)n << 3)) | STAG_SMI;
+        return ln_int(vm, ((int32_t)a >> 3) & n);
+    }
+    return ln_mask_box(a, n);
+}
+LN_COLD uint32_t ln_mask_slow(LRoot *top, uint32_t a, int32_t n) {
+    top[0].v = a;
+    uint32_t b = ln_box(top + 1, (double)n);
+    if (UNLIKELY(b == SV_EMPTY)) return SV_EMPTY;
+    return ln_binop(top, 5u, top[0].v, b);
+}
 LN_IN uint32_t ln_or(uint32_t a, uint32_t b) { return LIKELY(SMI2(a, b)) ? a | b : SV_EMPTY; }
 LN_IN uint32_t ln_xor(uint32_t a, uint32_t b) { return LIKELY(SMI2(a, b)) ? (a ^ b) | STAG_SMI : SV_EMPTY; }
 LN_IN uint32_t ln_shl(uint32_t a, uint32_t b) {
@@ -792,16 +848,15 @@ LN_IN uint32_t ln_ushr(uint32_t a, uint32_t b) {
 }
 
 /* Conditions. 2 means an exception where one is possible. */
-LN_NI __attribute__((pure)) uint32_t ln_truthy_slow(uint32_t v) { LN_VM; return inline_truthy(vm, cage, UNP(v)); }
+LN_LEAF uint32_t ln_truthy_slow(uint32_t v) { LN_VM; return inline_truthy(vm, cage, UNP(v)); }
 /* The constants tell whether `v` can be a number, a string or a rare primitive. */
 LN_IN uint32_t ln_truthy(VmState *vm, uint32_t v, uint32_t number, uint32_t string, uint32_t other) {
     const uint8_t *cage = LN_CAGE;
-    uint32_t rest = (number ? 1u << STAG_SMI | 1u << STAG_BOXED_DOUBLE : 0) | (string ? 1u << STAG_STRING : 0) | (other ? 1u << STAG_BIGINT | 1u << STAG_SYM_OR_CAP : 0);
-    /* Most are booleans, objects or nothing. */
-    if ((TAG(v) == STAG_IMMEDIATE) & (v != SV_TRUE)) return 0;
-    if (LIKELY(!(rest >> TAG(v) & 1u))) return 1;
+    uint32_t rest = (number ? 1u << STAG_BOXED_DOUBLE : 0) | (string ? 1u << STAG_STRING : 0) | (other ? 1u << STAG_BIGINT | 1u << STAG_SYM_OR_CAP : 0);
+    /* Up to `false` there are only the numbers from 0 to 3 and what is false. */
+    if (v <= SV_FALSE) return number && ((1u << SMI(1) | 1u << SMI(2) | 1u << SMI(3)) >> v & 1u);
+    if (LIKELY(!(rest * 0x01010101u >> (v & 31u) & 1u))) return 1;
     if (string && LIKELY(TAG(v) == STAG_STRING)) return LH(v - STAG_STRING) >> 32 != 0;
-    if (number && LIKELY(TAG(v) == STAG_SMI)) return v != STAG_SMI;
     return number || other ? ln_truthy_slow(v) : 0;
 }
 /* Strings of one length. */
@@ -853,7 +908,7 @@ LN_IN uint32_t ln_seq(VmState *vm, uint32_t a, uint32_t b) {
 LN_IN uint32_t ln_seq_int(VmState *vm, uint32_t a, uint32_t n) { return a == n || (UNLIKELY(TAG(a) == STAG_BOXED_DOUBLE) && ln_seq_slow(a, n)); }
 /* Whether `a` has the text of a literal of `n` one-byte units. `head` holds the first eight at most, moved to the
  * high end, and `text` all of them. The literal itself is not needed. */
-LN_NI uint32_t ln_spelled(uint32_t a, const char *text, uint32_t n) {
+LN_COLD uint32_t ln_spelled(uint32_t a, const char *text, uint32_t n) {
     LN_VM;
     const uint8_t *s = cage + (a - STAG_STRING), *data;
     uint32_t meta = (uint32_t)LH(a - STAG_STRING), units, bytes;
@@ -873,7 +928,7 @@ LN_IN uint32_t ln_literal(VmState *vm, uint32_t a, uint32_t n, uint64_t head, co
 LN_IN uint32_t ln_nullish(uint32_t v) { return v == SV_UNDEFINED || v == SV_NULL; }
 /* The same for a value that is mostly an object, whose next use then needs no test of the tag. */
 LN_IN uint32_t ln_no_object(uint32_t v) { return UNLIKELY(TAG(v) != 0) && ln_nullish(v); }
-LN_NI uint32_t ln_eq_slow(LRoot *top, uint32_t a, uint32_t b) {
+LN_COLD uint32_t ln_eq_slow(LRoot *top, uint32_t a, uint32_t b) {
     LN_VM;
     if (TAG(a) == TAG(b)) return ln_seq_deep(a, b);
     ENTER();
@@ -899,7 +954,7 @@ LN_LEAF uint32_t lq_cmp(uint32_t op, uint32_t a, uint32_t b) {
     int32_t c = i < m && i < n ? s[i] - t[i] : m - n;
     return op == 0 ? c < 0 : op == 1 ? c <= 0 : op == 2 ? c > 0 : c >= 0;
 }
-LN_NI uint32_t ln_cmp_slow(LRoot *top, uint32_t op, uint32_t a, uint32_t b) {
+LN_COLD uint32_t ln_cmp_slow(LRoot *top, uint32_t op, uint32_t a, uint32_t b) {
     LN_VM;
     uint32_t quick = lq_cmp(op, a, b);
     if (quick != 3u) return quick;
@@ -914,7 +969,7 @@ LN_IN uint32_t ln_cmp(uint32_t op, uint32_t a, uint32_t b) {
     return 3;
 }
 /* `++a < b` */
-LN_NI uint32_t ln_incjl(LRoot *top, uint32_t a, uint32_t b, uint32_t *out) {
+LN_COLD uint32_t ln_incjl(LRoot *top, uint32_t a, uint32_t b, uint32_t *out) {
     LN_VM;
     top[0].v = b; top[1].v = 0;
     uint32_t x = ln_incdec(top + 1, a, 1);
@@ -926,7 +981,7 @@ LN_NI uint32_t ln_incjl(LRoot *top, uint32_t a, uint32_t b, uint32_t *out) {
     *out = top[1].v;
     return r;
 }
-LN_NI uint32_t ln_typeof_slow(uint32_t v, uint32_t t) { LN_VM; return inline_typeof_matches(vm, cage, UNP(v), t); }
+LN_LEAF uint32_t ln_typeof_slow(uint32_t v, uint32_t t) { LN_VM; return inline_typeof_matches(vm, cage, UNP(v), t); }
 LN_IN uint32_t ln_isfn(VmState *vm, const uint8_t *cage, uint32_t v) {
     uint8_t k = (uint8_t)LH(v);
     if (k == CELL_CLOSURE) return 1;
@@ -951,7 +1006,7 @@ LN_IN uint32_t ln_typeof(VmState *vm, const uint8_t *cage, uint32_t v, uint32_t 
     return r ^ (t >> 7);
 }
 /* The position of the name of the type in the order of `ln_typeof`, as a number. */
-LN_NI __attribute__((pure)) uint32_t ln_type_slow(VmState *vm, uint32_t v) { return ln_typeof_slow(v, 5u) ? SMI(5) : ln_typeof_slow(v, 7u) ? SMI(7) : SMI(1); }
+LN_LEAF uint32_t ln_type_slow(VmState *vm, uint32_t v) { return ln_typeof_slow(v, 5u) ? SMI(5) : ln_typeof_slow(v, 7u) ? SMI(7) : SMI(1); }
 LN_IN uint32_t ln_type(VmState *vm, const uint8_t *cage, uint32_t v) {
     if (TAG(v) == STAG_STRING) return SMI(4);
     if (TAG(v) == 0) return ln_isfn(vm, cage, v) ? SMI(7) : SMI(1);
@@ -969,26 +1024,30 @@ LN_IN uint32_t ln_new_cell(VmState *vm, uint8_t *cage, uint32_t v) {
     return p | STAG_CELL;
 }
 LN_COLD uint32_t ln_new_cell_slow(LRoot *top, uint32_t v) { LN_VM; ENTER(); return ln_ret(vm, ibex_slow_new_cell(vm, UNP(v))); }
-LN_IN uint32_t ln_new_closure(VmState *vm, uint8_t *cage, uint32_t fn, uint32_t n, uint32_t v) {
+LN_LEAF_STORE uint32_t ln_new_closure(uint32_t fn, uint32_t n, uint32_t v) {
+    LN_VM;
     uint32_t p = ln_bump(vm, (24u + n * 4u + 7u) & ~7u);
     if (UNLIKELY(p == 0)) return SV_EMPTY;
     LH(p) = (uint64_t)(CELL_CLOSURE | (n << 16)) | ((uint64_t)fn << 32);
     LW(p + 8u) = vm->function_proto;
     LW(p + 16u) = (uint64_t)vm->cur_module_id << 32;
-    for (uint32_t i = 0; i < n; i++) LC(p + 24u + i * 4u) = v;
+    for (uint32_t i = 0; i < n; i++) { LC(p + 24u + i * 4u) = v; __asm__("" : : : "memory"); }
     return p;
 }
 LN_COLD uint32_t ln_new_closure_slow(LRoot *top, uint32_t fn, uint32_t n, uint32_t v) {
     LN_VM;
     ENTER();
-    return ln_ret(vm, n == 1u ? ibex_slow_new_closure1(vm, fn, UNP(v)) : ibex_slow_new_closure(vm, fn, n));
+    uint32_t r = ln_ret(vm, n == 1u ? ibex_slow_new_closure1(vm, fn, UNP(v)) : ibex_slow_new_closure(vm, fn, n));
+    if (r != SV_EMPTY) ln_remember(vm, r);
+    return r;
 }
-LN_IN uint32_t ln_new_object(VmState *vm, uint8_t *cage, uint32_t cap) {
+LN_LEAF_STORE uint32_t ln_new_object(uint32_t cap) {
+    LN_VM;
     uint32_t p = ln_bump(vm, (16u + cap * 4u + 7u) & ~7u);
     if (UNLIKELY(p == 0)) return SV_EMPTY;
     LH(p) = (uint64_t)(CELL_OBJECT | (cap << 16)) | ((uint64_t)vm->empty_shape_id << 32);
     LW(p + 8u) = (uint64_t)vm->object_proto << 32;
-    for (uint32_t i = 0; i < cap; i++) LF(p + 16u + i * 4u) = SV_EMPTY;
+    for (uint32_t i = 0; i < cap; i += 2u) { LW(p + 16u + i * 4u) = SV_EMPTY | (uint64_t)SV_EMPTY << 32; __asm__("" : : : "memory"); }
     return p;
 }
 LN_COLD uint32_t ln_new_object_slow(LRoot *top, uint32_t cap) { LN_VM; ENTER(); return ln_ret(vm, ibex_slow_new_object(vm, cap)); }
@@ -1003,7 +1062,13 @@ LN_IN uint32_t ln_new_literal(VmState *vm, uint8_t *cage, uint32_t tid, uint32_t
     memcpy(cage + p + 16u, t->slots, cap * 4u);
     return p;
 }
-LN_COLD uint32_t ln_new_literal_slow(LRoot *top, uint32_t tid) { LN_VM; ENTER(); return ln_ret(vm, ibex_slow_new_object_buf(vm, tid)); }
+LN_COLD uint32_t ln_new_literal_slow(LRoot *top, uint32_t tid) {
+    LN_VM;
+    ENTER();
+    uint32_t r = ln_ret(vm, ibex_slow_new_object_buf(vm, tid));
+    if (r != SV_EMPTY) ln_remember(vm, r);
+    return r;
+}
 /* An empty array with room for `cap` values, a multiple of four. `ln_extend_far` gives up the boxes of numbers. */
 LN_LEAF_STORE uint32_t lq_new_array(uint32_t cap) {
     LN_VM;
@@ -1018,7 +1083,7 @@ LN_LEAF_STORE uint32_t lq_new_array(uint32_t cap) {
     }
     return ln_array_cell(vm, p + 16u + cap * 4u, p, 0, 1u);
 }
-LN_NI uint32_t ln_new_array(LRoot *top, uint32_t cap) {
+LN_COLD uint32_t ln_new_array(LRoot *top, uint32_t cap) {
     LN_VM;
     uint32_t v = lq_new_array(cap);
     if (LIKELY(v != SV_EMPTY)) return v;

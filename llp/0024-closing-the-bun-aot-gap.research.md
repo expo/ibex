@@ -939,7 +939,7 @@ A call of a method with the name of a builtin, such as `push`, `get`, `charCodeA
 
 ### 24.10 Copied functions
 
-A call that most likely has one target gets a copy of the target in its place, if that has at most 24 instructions, no loop and no handler. A function that mostly computes can have 48. Copies nest up to four deep, and a function of 1,500 instructions takes no more. The target is a guess from how closures, variables and properties are made. The copy starts with a test of the callee, or of the method of the receiver, and the call stays behind it for everything else. Instructions of a copy keep their positions, so stack traces show its function.
+A call that most likely has one target gets a copy of the target in its place, if that has at most 24 instructions, no loop and no handler (up to 48 when it mostly computes, and 60 — including loops — for a private function with a single module-wide call site). Copies nest up to four deep; a function takes no more past 1,500 instructions. The target is a guess from how closures, variables and properties are made. The copy starts with a test of the callee, or of the method of the receiver, and the call stays behind it for everything else. Instructions of a copy keep their positions, so stack traces show its function.
 
 ### 24.11 Loops over plain numbers
 
@@ -954,3 +954,23 @@ The kind of a typed array is a guess. The compiler follows constructors, `from`,
 A function of up to 240 instructions, of which a third computes, is a copy as a whole. It starts on plain numbers when its arguments are numbers, and only its result becomes a value again. Calls of `Math` functions count as computing, also of those that a variable holds. Each compares its function with the builtin.
 
 On an M4 Mac (lowest quarter of 7 to 12 interleaved runs) an index for text search takes 22.9 ms per iteration instead of 31.8 ms since copies start at a jump back and look at lists only before a read. Whole indices, characters and the places of iterators (§24.7) bring it to 18.4 ms. Numeric functions, their larger copies and the kinds of typed arrays take a program with a Delaunay triangulation and an R-tree from 17.4 to 6.3 ms.
+
+### 24.12 Direct constructors, module getters, and fast paths
+
+`new F(...)` calls a compiled constructor directly through a per-site `LCtor` cache that remembers the prototype and initial shape of `F`, allocating and zeroing the inline slots in the nursery without entering the runtime. Own module-export getters that only read a fixed slot from a settled object or variable cell are cached in 64-byte-aligned `LAway` entries and resolved directly without invoking a getter frame while preserving exact fuel charges.
+
+Overflow property reads (`LN_FAR`) stay inline via `ln_ov_cell`. Write barriers are elided on `PutOwnBySlot` and `SetClosureUpval` for objects and closures freshly allocated in the same basic block with no intervening collection.
+
+`ln_small` and `ln_int` pack doubles and 32-bit integers directly (using `fjcvtzs` on AArch64) without round-tripping through 64-bit NaN-boxed values. Bitwise masking with constants (`ln_mask`) stays on tagged small integers directly and moves boxed-double handling out of line. Short forms cover `Array.prototype.join` (with exact loop-fuel charging above 1,024 elements) and `String.prototype.localeCompare`. Non-escaping `for-in` and `Object.keys` arrays track the source shape (`ln_flat_shape`) so property reads and `hasOwnProperty` checks hit inline slots directly. Stack-trace mark stores (`LN_PUT_MARK`) prevent the C compiler from hoisting constant-pool loads out of hot loops.
+
+### 24.13 One way through a call
+
+When a call passes known constants or a fresh object literal to a small compiled target, `lean_known.rs` specializes a single straight-line path through the callee up to a bounded step limit. Fresh object literals consumed only by the specialized path stay in registers and are materialized only if a runtime guard falls back to the general call. Literal property-name tables are deduplicated per function.
+
+### 24.14 Planned offsets
+
+`lean_layouts.rs` collects property names from object literals and constructor `this` stores across the module to predict the inline slot order of grouped objects with at least three fields when every matching layout agrees with no conflicting layout in the module. Each planned group checks a single `LFront.exact` shape header (`LN_EXACT_HIT`) and reads or writes its predicted slots at constant offsets; mismatches fall back to `ln_planned`, which caches the primary or secondary non-exact `LView` in `LGroup.first` with a precomputed `LView.marked` pointer. A forward may-be-checked analysis (`Fact::May`) lets subsequent accesses skip redundant header reloads when an earlier path already verified the shape. In copied loops (`lean_loops.rs`), planned groups whose intervening operations are pure or bail to the original loop on slow paths (`Loop::exact`) drop all per-access `LN_EXACT` checks and fallback blocks inside the loop body.
+
+### 24.15 Tables of cases
+
+Chains of strict-equality and ordered comparisons against small integer constants targeting distinct blocks are recognized by `lean_switch.rs` and emitted as C `switch` statements so the backend can lower them to jump tables or binary trees.
