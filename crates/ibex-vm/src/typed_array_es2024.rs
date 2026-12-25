@@ -536,7 +536,9 @@ pub fn ta_get_prop(
     } else {
         0
     };
-    let getter_bid = if atom == vm.wk.length {
+    let getter_bid = if receiver.as_ptr() != Some(ptr) {
+        None // The getter must check this other receiver.
+    } else if atom == vm.wk.length {
         Some((crate::builtins::BuiltinId::TypedArrayLengthGetter, 0u32))
     } else if atom == vm.wk.byte_length {
         Some((

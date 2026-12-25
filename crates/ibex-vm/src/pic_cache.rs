@@ -1057,9 +1057,11 @@ pub(crate) fn fn_props_synth_shape(
     fn_proto: HeapPtr32,
     atom: u32,
 ) -> u32 {
-    // Some functions have these without a slot, and others inherit them.
+    // Some functions have these without a slot, and others inherit them. Async functions and
+    // generators have the same `proto` field as other functions, but inherit other properties.
     if fn_proto != vm.roots.intrinsics.function_proto
         || [vm.wk.proto_key, vm.wk.prototype, vm.wk.name, vm.wk.length].contains(&atom)
+        || crate::es2024_ops::hidden_fn_protos_differ(vm, atom)
     {
         return 0;
     }

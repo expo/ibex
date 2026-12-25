@@ -810,7 +810,7 @@ fn get_prop_result_with_getter(
             if let Some(v) = crate::descriptor::fn_implicit_prop(vm, ptr, kind, atom) {
                 return Ok(v);
             }
-            let synth = crate::object_fast::fn_props_synth_shape(vm, fn_props, fn_proto, atom);
+            let synth = if pic.is_some() { crate::object_fast::fn_props_synth_shape(vm, fn_props, fn_proto, atom) } else { 0 };
             lookup_proto_chain(vm, receiver, fn_proto, atom, if synth != 0 { pic } else { None }, synth)
         }
         Some(CellKind::RegExp) => {
@@ -1004,37 +1004,6 @@ fn lookup_proto_with_getter(
                 });
             }
             cur = unsafe { (*(raw as *const ObjectCell)).proto };
-        } else if hdr.kind() == Some(CellKind::Closure) {
-            all_objects = false;
-            let (cl_props, cl_proto) = unsafe {
-                let cl = &*(raw as *const ClosureCell);
-                (cl.props, cl.proto)
-            };
-            if !cl_props.is_null() {
-                let ps =
-                    unsafe { (*(vm.heap.ptr_to_raw(cl_props) as *const ObjectCell)).header.extra };
-                if let Some(desc) = vm.shapes.lookup(ps, atom) {
-                    return crate::descriptor::read_own_prop_value(vm, receiver, cl_props, desc);
-                }
-            }
-            if atom == vm.wk.prototype && crate::es2024_ops::closure_has_prototype(vm, cur) {
-                return crate::descriptor::ensure_closure_prototype(vm, Value::from_object(cur));
-            }
-            cur = cl_proto;
-        } else if hdr.kind() == Some(CellKind::NativeFn) {
-            all_objects = false;
-            let (nf_props, nf_proto) = unsafe {
-                let nf = &*(raw as *const NativeFnCell);
-                (nf.props, nf.proto)
-            };
-            if !nf_props.is_null() {
-                let ps =
-                    unsafe { (*(vm.heap.ptr_to_raw(nf_props) as *const ObjectCell)).header.extra };
-                if let Some(desc) = vm.shapes.lookup(ps, atom) {
-                    return crate::descriptor::read_own_prop_value(vm, receiver, nf_props, desc);
-                }
-            }
-            cur = nf_proto;
         } else if hdr.kind() == Some(CellKind::Array) {
             all_objects = false;
             if atom == vm.wk.length {
@@ -1076,6 +1045,14 @@ fn lookup_proto_with_getter(
                 && let Some(v) = vm.subsystems.regexp.and_then(|h| (h.get_prop)(vm, cur, atom))
             {
                 return Ok(v);
+            }
+            if let Some(kind @ (CellKind::Closure | CellKind::NativeFn)) = hdr.kind() {
+                if atom == vm.wk.prototype && crate::es2024_ops::fn_has_implicit_prop(vm, cur, atom) {
+                    return crate::descriptor::ensure_closure_prototype(vm, Value::from_object(cur));
+                }
+                if let Some(v) = crate::descriptor::fn_implicit_prop(vm, cur, kind, atom) {
+                    return Ok(v);
+                }
             }
             cur = prototype_of(vm, Value::from_object(cur));
         }

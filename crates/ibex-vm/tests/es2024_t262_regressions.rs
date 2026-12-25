@@ -1284,6 +1284,96 @@ fn built_in_objects_work_as_prototypes() {
     assert_eq!(result, format!("{}{expected}", "true ".repeat(8)));
 }
 
+// Functions do not store `name` and `length`, and typed arrays compute their size. An object that
+// inherits from one reads the same values, or the error of the getter, as in Node 26.13.1.
+#[test]
+fn heirs_of_functions_and_typed_arrays_read_inherited_properties() {
+    let result = eval_str(
+        r#"
+        "use strict";
+        const attempt = f => { try { return f(); } catch (e) { return e.name; } };
+        const heirs = [f => Object.create(f), f => Object.create(Object.create(f)), f => Object.setPrototypeOf(new Map, f)];
+        const functions = [function plain(a, b) {}, x => x, async function later(a) {}, function* steps() {},
+            async function* stream(a, b, c) {}, class Point { constructor(x) {} }, function rest(a, ...b) {}.bind(null)];
+        const out = [];
+        for (const f of [...functions, Math.max, Map]) {
+            out.push(heirs.every(heir => heir(f).name === f.name && heir(f).length === f.length &&
+                ["name", "length", "constructor", Symbol.toStringTag].every(key => heir(f)[key] === f[key])));
+        }
+        for (const f of functions) {
+            out.push(attempt(() => { Object.create(f).name = 1; }), Reflect.set(Object.create(f), "length", 1));
+        }
+        class Base { constructor(x) {} static read() { return super.name + super.length; } }
+        class Heir extends Base { static read() { return super.name + super.length; } }
+        out.push(Base.read(), Heir.read(), delete Heir.name && delete Heir.length && Heir.name + Heir.length);
+        out.push(delete Base.name && JSON.stringify(Heir.name), Object.hasOwn(Object.create(Base), "length"));
+        const shadow = Object.create(Math.max); // A hardened intrinsic lets its heirs shadow it.
+        shadow.name = "own";
+        out.push(shadow.name, Object.setPrototypeOf(new Uint8Array(5), new Uint8Array(3)).byteLength);
+        for (const array of [new Uint8Array(2), new (class extends Float64Array {})(1)]) {
+            const heir = Object.create(array);
+            out.push(attempt(() => heir.length), attempt(() => heir.byteLength),
+                ...["length", "byteLength", "byteOffset", "buffer"].map(key => attempt(() => heir[key])),
+                heir[0], heir[2], heir.BYTES_PER_ELEMENT, array.length, array.byteLength);
+        }
+        return out.join(" ");
+        "#,
+    );
+    let sizes = "TypeError ".repeat(6);
+    assert_eq!(result, format!("{}{}0 Base1 Base1 \"\" false own 5 {sizes}0  1 2 2 {sizes}0  8 1 8",
+        "true ".repeat(9), "TypeError false ".repeat(7)));
+}
+
+// Async functions and generators inherit from their own prototypes. A cached read of an ordinary
+// function must not give them its value.
+#[test]
+fn one_read_site_sees_the_prototype_of_each_kind_of_function() {
+    let src = r#"
+        const functions = [() => 1, async () => 1, function* () {}, class {}, async function* () {}, Math.max];
+        const all = read => functions.map(read).join();
+        const named = f => f.constructor.name;
+        const tagged = f => String(f[Symbol.toStringTag]);
+        const printed = f => Object.prototype.toString.call(f).slice(8, -1);
+        const out = [];
+        for (let i = 0; i < 2; i++) out.push(all(named), all(tagged), all(printed));
+        out.push(others.map(printed).join());
+        const add = (f, key, value) => Reflect.defineProperty(Object.getPrototypeOf(f), key, { value, configurable: true });
+        // A read fills the cache of its site before each change.
+        const reads = [f => f.a, f => f.b, f => f.c, f => f.d];
+        if (reads.every((read, i) => add(functions[0], "abcd"[i], "F"))) {
+            for (const [i, f] of [functions[1], functions[2], functions[4]].entries()) {
+                out.push(all(reads[i]));
+                add(f, "abc"[i], "H");
+                out.push(all(reads[i]));
+            }
+            out.push(all(reads[3]));
+            Object.setPrototypeOf(Object.getPrototypeOf(functions[1]), Object.create(Function.prototype, { d: { value: "P" } }));
+            out.push(all(reads[3]));
+        }
+        globalThis.__out = out.join("|");
+    "#;
+    // The function with the same number in the other module is of another kind.
+    let others = "globalThis.others = [async () => 1, () => 1, async function* () {}, async () => 1, () => 1];";
+    let names = "Function,AsyncFunction,GeneratorFunction,Function,AsyncGeneratorFunction,Function";
+    let tags = "undefined,AsyncFunction,GeneratorFunction,undefined,AsyncGeneratorFunction,undefined";
+    let printed = "AsyncFunction,Function,AsyncGeneratorFunction,AsyncFunction,Function";
+    let intrinsics = format!("{names}|{tags}|{names}|").repeat(2) + printed;
+    for lockdown in [true, false] {
+        let mut vm = Vm::new(VmConfig { lockdown, ..VmConfig::default() }).expect("vm");
+        for src in [others, src] {
+            let bc = compile_source(src, &CompileOptions::default()).expect("compile");
+            vm.run_module(bc).expect("run");
+        }
+        let v = vm.get_global("__out");
+        let result = unsafe { heap_string_to_rust(&vm.heap, v.as_ptr().unwrap()) };
+        let inherited = "F,F,F,F,F,F";
+        let added = format!(
+            "|{inherited}|F,H,F,F,F,F|{inherited}|F,F,H,F,F,F|{inherited}|F,F,F,F,H,F|{inherited}|F,P,F,F,F,F"
+        );
+        assert_eq!(result, intrinsics.clone() + if lockdown { "" } else { &added });
+    }
+}
+
 // Alternatives can use the same group name. The group that took part gives the value.
 #[test]
 fn regexp_alternatives_share_group_names() {
