@@ -306,8 +306,7 @@ export function init(host, standalone, buffers, createEvents, createEnvNames) {
       this._queuedStream = true;
       if (chunk === null || this._destroyed || this.errored || this._eof) return this._pushLast(chunk);
       const objects = this._readObjectMode;
-      // @ref LLP 0019.003#47-node-and-web-streams — an object behind others
-      // wakes nobody: a reader has been told and a prefetch is on its way.
+      // @ref LLP 0019.003#47-node-and-web-streams — queued objects wake nobody.
       if (objects && this._readingMore && this.readableLength && !this._needReadable && !this._decoder) {
         this[readBuffer].push(chunk);
         return ++this.readableLength < this.readableHighWaterMark;
@@ -474,17 +473,7 @@ export function init(host, standalone, buffers, createEvents, createEnvNames) {
       }
       return this._consume(data);
     }
-    async [Symbol.asyncDispose]() {
-      if (this.closed) return;
-      const abort = Object.assign(new Error("The operation was aborted"), {name:"AbortError",code:"ABORT_ERR"});
-      const completion = new Promise((resolve,reject) => {
-        modules["node:stream"].finished(this,{cleanup:true},err => err && err !== abort ? reject(err) : resolve());
-      });
-      const done = (!(this instanceof Readable) || this._readableEnded) &&
-        (!(this instanceof Writable) || this._writableFinished);
-      if (!this._destroyed) this.destroy(done ? undefined : abort);
-      return completion;
-    }
+    async [Symbol.asyncDispose]() { return handle._ctx.disposeStream(this); }
     _close(err) {
       this._destroyed = true;
       this.readable = false;
