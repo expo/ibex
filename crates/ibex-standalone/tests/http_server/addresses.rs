@@ -1477,6 +1477,18 @@ const run = async (action, options) => {
     await reply();
     assert.equal(req.destroyed,true);
   });
+  // A request that was read to its end keeps its socket.
+  const server = http.createServer((req,res)=>{
+    const composed = compose(req,new PassThrough()).on('error',()=>{}).resume();
+    if (req.url==='/destroy') req.on('end',()=>composed.destroy());
+    composed.on('close',()=>res.end(String(req.socket===res.socket)));
+  });
+  server.listen(0,'127.0.0.1');
+  await once(server,'listening');
+  for (const path of ['/','/destroy']) for (const init of [{},{method:'POST',body:'x'}]) {
+    const reply = await fetch('http://127.0.0.1:'+server.address().port+path,init);
+    assert.equal(await reply.text(),'true');
+  }
   console.log('ok');
   process.exit();
 })();"#,

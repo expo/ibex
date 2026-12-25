@@ -1321,7 +1321,7 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
       // A bodyless request is complete on the wire, but its reader
       // can still be destroyed before the response is sent.
       if (id !== undefined && req._uploadId === undefined) {
-        req._cancelBody = cancelRequest;
+        req._cancelBody = cancelUnread;
         req._detachUpload = detachRequest;
       }
       const mark = req.socket?.writableHighWaterMark ?? this.highWaterMark;

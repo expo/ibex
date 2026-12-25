@@ -373,7 +373,7 @@ export function init(host, handle, web) {
       if (settled) return close(err);
       if (!err && (!head.readableEnded || !tail.writableFinished)) err = aborted();
       for (const stage of stages) {
-        stage._detachUpload?.();
+        if (!stage.destroyed && !stage.readableEnded) stage._detachUpload?.();
         stage.destroy(err);
       }
       // The source can have asynchronous cleanup. Report its failure
