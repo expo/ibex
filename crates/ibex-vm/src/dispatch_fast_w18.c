@@ -172,12 +172,12 @@ int ibex_try_apply_from_char_code_fast(
     return 1;
 }
 
-static inline int normalize_promise_cb_c(const uint8_t *cage, uint64_t v, uint32_t *out_sv) {
+static inline int normalize_promise_cb_c(const VmState *vm, const uint8_t *cage, uint64_t v, uint32_t *out_sv) {
     if (v == ETAG_UNDEFINED) { *out_sv = SV_UNDEFINED; return 1; }
     if ((v & PTAG_MASK) != PTAG_OBJECT) { *out_sv = SV_UNDEFINED; return 1; }
     uint32_t off = (uint32_t)v;
     uint8_t ck; memcpy(&ck, cage + off, 1);
-    if (ck == CELL_CLOSURE || ck == CELL_NATIVE_FN) {
+    if (ck == CELL_CLOSURE || ck == CELL_NATIVE_FN || off == vm->function_proto) {
         *out_sv = off | STAG_OBJECT;
         return 1;
     }
@@ -391,8 +391,8 @@ int ibex_try_await_promise_pending_fast(
     }
     if (__builtin_expect(pstate != 0u || vm->gc_stress != 0u, 0)) return 0;
     uint32_t sv_f, sv_r;
-    if (!normalize_promise_cb_c(cage, args[1], &sv_f)
-        || !normalize_promise_cb_c(cage, args[2], &sv_r)) return 0;
+    if (!normalize_promise_cb_c(vm, cage, args[1], &sv_f)
+        || !normalize_promise_cb_c(vm, cage, args[2], &sv_r)) return 0;
     if (!add_reaction(vm, cage, p_off, sv_f, sv_r, SV_UNDEFINED)) return 0;
     *out_val = ETAG_UNDEFINED;
     return 1;
@@ -1140,3 +1140,29 @@ int ibex_try_set_generator_proto_fast(
 }
 
 #include "dispatch_array_hof.inc.c"
+
+/* `then` of an unmodified promise that is not rejected. */
+int ibex_try_promise_then_fast(VmState *vm, uint8_t *cage, uint64_t this_val, const uint64_t *args, uint32_t argc, uint64_t *out) {
+#ifdef IBEX_HOST_ASYNC_CONTEXT
+    if (vm->async_context_atom != 0) return 0;
+#endif
+    if (vm->gc_stress != 0u || !is_plain_promise(vm, cage, this_val)
+        || vm->nursery_end - vm->nursery_ptr < 64u || !ibex_adopts_directly(vm, this_val)) return 0;
+    uint32_t p = (uint32_t)this_val, meta, sv_f, sv_r;
+    memcpy(&meta, cage + p, 4);
+    if (!normalize_promise_cb_c(vm, cage, argc > 0u ? args[0] : ETAG_UNDEFINED, &sv_f)
+        || !normalize_promise_cb_c(vm, cage, argc > 1u ? args[1] : ETAG_UNDEFINED, &sv_r)) return 0;
+    uint32_t child = vm->nursery_ptr;
+    uint32_t cell[6] = { CELL_PROMISE, 0u, vm->promise_proto, SV_UNDEFINED, 0u, 0u };
+    memcpy(cage + child, cell, sizeof(cell));
+    vm->nursery_ptr = child + 24u;
+    if (meta >> 16 == 0u) {
+        if (!add_reaction(vm, cage, p, sv_f, sv_r, child | STAG_OBJECT)) { vm->nursery_ptr = child; return 0; }
+    } else {
+        if (meta >> 16 != 1u || vm->c_microtasks_len >= vm->c_microtasks_cap) { vm->nursery_ptr = child; return 0; }
+        uint32_t sv; memcpy(&sv, cage + p + 12, 4);
+        stage_job(vm, unpack_sv(cage, sv_f), unpack_sv(cage, sv), child);
+    }
+    *out = PTAG_OBJECT | (uint64_t)child;
+    return 1;
+}

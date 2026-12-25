@@ -49,7 +49,7 @@ pub fn queue_host_callback(vm: &mut Vm, callback: Value) -> Result<bool, OutOfMe
     }
     // The staging buffer always follows the Rust queue.
     let staged = vm.state.c_microtasks_len as usize;
-    if staged < vm.roots.c_microtasks.len() {
+    if staged < crate::abi::C_MICROTASKS {
         vm.roots.c_microtasks[staged] = crate::abi::CMicrotaskJob { callback, pad: 1, ..Default::default() };
         vm.state.c_microtasks_len += 1;
         return Ok(true);
@@ -80,6 +80,9 @@ fn is_plain_function(vm: &Vm, value: Value) -> bool {
         .and_then(|c| vm.modules.get(c.module_id as usize)?.funcs.get(c.header.extra as usize))
         .is_some_and(|meta| meta.flags & ibex_bc::FUNC_FLAG_CLASS_CTOR == 0)
 }
+
+/// The slot after the staging queue. It roots the child of the callback that the C drain runs.
+const CURRENT_JOB: usize = crate::abi::C_MICROTASKS;
 
 /// Run the failure handler as the next job. Its own error ends the drain.
 fn report_failure(vm: &mut Vm, error: Value) -> Result<bool, OutOfMemory> {
@@ -375,10 +378,10 @@ fn adopts_directly(vm: &mut Vm, inner: Value) -> bool {
         && crate::object_fast::is_promise_combinator_clean(vm)
 }
 
-/// [`adopts_directly`] for the C drain, which cannot check the species.
+/// [`adopts_directly`] for C, which cannot check the species.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn ibex_adopts_directly(state: *mut crate::abi::VmState, inner: u64) -> u32 {
-    // SAFETY: the C drain passes the state of a live VM.
+    // SAFETY: C passes the state of a live VM.
     let mut vm = unsafe { crate::slow::vm_from_state(state) };
     adopts_directly(&mut vm, Value(inner)).into()
 }
@@ -659,10 +662,16 @@ pub(crate) fn drain_microtasks_stepped(
             let base_fp = vm.roots.frames.as_mut_ptr();
             let base_regs = vm.roots.reg_stack.as_mut_ptr() as *mut u64;
             vm.watch_native_stack();
+            let (prev_entry_fp, prev_fp, prev_ip) =
+                (vm.state.entry_fp, vm.state.fp, vm.state.cur_ip);
             vm.roots.active_frames = 1;
             // @ref LLP 0007.021#25-pure-c-microtask-staging-queue-for-fulfilled-awaitpromisethen572-abirs-dispatch_abih-vmrs-promisers-dispatch_fast_w18c-dispatch_callincc — preserve FIFO across JS callbacks
             // A callback can queue a Rust job and then stage a later await in C.
             let rc = loop {
+                if vm.state.fuel_budget_left == 0 {
+                    vm.settle_fuel_slice();
+                    vm.take_fuel_slice();
+                }
                 let rc = unsafe { ibex_try_drain_c_microtasks_fast(&mut *vm.state, base_fp, base_regs) };
                 if rc != 0
                     || vm.state.c_microtasks_len == 0
@@ -674,13 +683,30 @@ pub(crate) fn drain_microtasks_stepped(
                     break rc;
                 }
             };
-            vm.roots.active_frames = 0;
+            vm.settle_fuel_slice();
             vm.sync_heap_from_state();
+            if rc < 0 {
+                vm.record_failed_entry(-rc & !HOST_JOB);
+            }
+            (vm.state.entry_fp, vm.state.fp, vm.state.cur_ip) = (prev_entry_fp, prev_fp, prev_ip);
+            vm.roots.active_frames = 0;
+            let child = vm.roots.c_microtasks[CURRENT_JOB].child;
+            vm.roots.c_microtasks[CURRENT_JOB].child = HeapPtr32::NULL;
+            if rc == 2 {
+                let value = vm.state.return_val;
+                resolve_promise(vm, child, value).map_err(|_| VmError::OutOfMemory)?;
+                continue;
+            }
             if rc < 0 {
                 let st = -rc & !HOST_JOB;
                 if st == crate::abi::DISPATCH_THROW {
                     let exc = vm.state.exception;
                     clear_throw_status(vm);
+                    if !child.is_null() {
+                        settle_promise(vm, child, PROMISE_REJECTED, exc)
+                            .map_err(|_| VmError::OutOfMemory)?;
+                        continue;
+                    }
                     if -rc & HOST_JOB != 0 && report_failure(vm, exc).map_err(|_| VmError::OutOfMemory)? {
                         continue;
                     }
@@ -744,7 +770,7 @@ pub(crate) fn drain_microtasks_stepped(
         if is_callable(scope.vm_ref(), cb) {
             let cb_ptr = cb.as_ptr().unwrap();
             let hdr = unsafe { *(scope.vm_ref().heap.ptr_to_raw(cb_ptr) as *const CellHeader) };
-            if hdr.kind() == Some(CellKind::Closure) {
+            if hdr.kind() == Some(CellKind::Closure) && is_plain_function(scope.vm_ref(), cb) {
                 let (fn_id, mod_id) = unsafe {
                     let cl = &*(scope.vm_ref().heap.ptr_to_raw(cb_ptr) as *const ibex_heap::ClosureCell);
                     (cl.header.extra, cl.module_id)

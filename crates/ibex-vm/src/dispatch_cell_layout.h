@@ -208,6 +208,9 @@ _Static_assert(sizeof(IbexRelativeProof) == 24 * sizeof(uint32_t), "VmState rela
 #define FLAG_COW            (1u << 13)
 #define FLAG_REMEMBERED     (1u << 14)
 
+/* The slot after the C microtask queue. It roots the child of the running job. */
+#define CURRENT_JOB                 64u
+
 /* CellHeader (8 bytes at offset 0 of every cell) */
 #define OFF_HDR_META                0u
 #define OFF_HDR_EXTRA               4u
@@ -425,6 +428,7 @@ _Static_assert(sizeof(IbexRelativeProof) == 24 * sizeof(uint32_t), "VmState rela
 #define BID_STRING_SEARCH           176u
 #define BID_PROMISE_CTOR            190u
 #define BID_PROMISE_RESOLVE         191u
+#define BID_PROMISE_THEN            198u
 #define BID_MAP_CTOR                210u
 #define BID_MAP_GET                 211u
 #define BID_MAP_SET                 212u

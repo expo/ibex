@@ -224,12 +224,16 @@ fn check_regexp_proto_clean_slow(vm: &mut Vm) -> bool {
 /// `Array.prototype[Symbol.iterator]` are unmodified (cached per `proto_epoch`), AND
 /// `Promise.resolve` and `Promise[Symbol.species]` on `Promise` itself are verified live
 /// (since `Promise` is a constructor, not a prototype, so mutating `Promise.resolve` does
-/// not bump `proto_epoch`).
+/// not bump `proto_epoch`). Once `Promise` and its prototype are frozen, one check per epoch
+/// is enough (`promise_frozen_epoch`).
 ///
 /// @ref LLP 0007.010#3-fast-promiseresolve-promiseall-and-o1-enqueue_microtask-aux_budgetrs-shapers-object_fastrs-promise_es2024rs — sound cached Promise combinator cleanliness guard
 #[inline]
 pub(crate) fn is_promise_combinator_clean(vm: &mut Vm) -> bool {
     let ep = vm.shapes.proto_epoch;
+    if vm.promise_frozen_epoch == ep && vm.state.promise_clean_epoch == ep {
+        return true;
+    }
     let pc = vm.roots.intrinsics.promise_ctor;
     if pc.is_null() {
         return false;
@@ -279,6 +283,10 @@ pub(crate) fn is_promise_combinator_clean(vm: &mut Vm) -> bool {
     let ok = is_nf(vm, getter, BuiltinId::ReturnThisSpecies);
     if ok {
         vm.state.promise_clean_epoch = ep;
+        let frozen = |p| unsafe { (*(vm.heap.ptr_to_raw(p) as *const CellHeader)).is_frozen_cell() };
+        if frozen(pc) && frozen(pp) {
+            vm.promise_frozen_epoch = ep;
+        }
     }
     ok
 }

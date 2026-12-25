@@ -588,6 +588,9 @@ pub struct GenProtoEntry {
     pub proto_epoch: u32,
 }
 
+/// Slots of the C staging queue. One more slot after them holds the child of the running job.
+pub const C_MICROTASKS: usize = 64;
+
 /// Flat C-side microtask staging entry for fulfilled/primitive `AwaitPromiseThen(572)`
 /// and pure-C `BoundCallback::PromiseResolve(160)` child promise adoption (24 bytes).
 ///
@@ -1208,8 +1211,7 @@ pub struct VmState {
     pub lean_owner: *const core::ffi::c_void,
     pub lean_deep_chain: u32, // A property lookup has paid fuel for a long prototype chain.
     /// Low end of the entered thread's native stack, and how much of it to keep free (0 if unknown).
-    pub native_low: usize,
-    pub native_reserve: usize,
+    pub native_low: usize, pub native_reserve: usize,
     #[cfg(feature = "host-async-context")]
     pub async_context_atom: u32,
     #[cfg(feature = "ssa-abi")]
