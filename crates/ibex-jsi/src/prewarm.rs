@@ -20,13 +20,25 @@ use ibex_bc::bundle::{IBXB_MAGIC, decode_ibxb};
 use ibex_bc::format::IBC_MAGIC;
 use ibex_value::Value;
 use ibex_vm::VerifiedModule;
-use ibex_vm::modules_rt::{HeaderVerifiedModule, ModuleBytes};
+use ibex_vm::modules_rt::{BgVerifiedModule, HeaderVerifiedModule, ModuleBytes};
 use std::ffi::c_char;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 const MAX_VERIFY_WORKERS: usize = 6;
-const MAX_PREWARM_WORKERS: usize = 5;
+const MAX_PREWARM_WORKERS: usize = 4;
+
+#[cfg(target_vendor = "apple")]
+fn set_prewarm_thread_qos() {
+    // Run background prewarm on Apple Efficiency cores (`QOS_CLASS_UTILITY`) so
+    // UIKit launch and JS initialization keep both Performance cores uncontended.
+    unsafe {
+        libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0);
+    }
+}
+
+#[cfg(not(target_vendor = "apple"))]
+fn set_prewarm_thread_qos() {}
 
 fn worker_count(chunk_count: usize) -> usize {
     let avail = std::thread::available_parallelism()
@@ -39,8 +51,8 @@ fn prewarm_worker_count(chunk_count: usize) -> usize {
     let avail = std::thread::available_parallelism()
         .map(usize::from)
         .unwrap_or(2);
-    // Leave 1 core free for the host app's high-priority UI main thread while keeping
-    // default QoS so a P-core can accelerate verification before evaluateJavaScript().
+    // Keep worker count bounded (on Apple Silicon, up to 4 `QOS_CLASS_UTILITY` workers fill
+    // the 4 Efficiency cores while leaving the Performance cores free for UIKit and JS).
     let budget = avail.saturating_sub(1).max(1);
     chunk_count.min(budget).clamp(1, MAX_PREWARM_WORKERS)
 }
@@ -100,12 +112,11 @@ pub(crate) fn decode_precompiled_chunks(
 enum SlotState {
     Pending,
     InProgress,
-    Skipped,
     Ready(Result<VerifiedModule, String>),
 }
 
 struct PrewarmSlot {
-    hv: HeaderVerifiedModule,
+    bg: BgVerifiedModule,
     state: Mutex<SlotState>,
     cv: Condvar,
 }
@@ -113,7 +124,7 @@ struct PrewarmSlot {
 impl PrewarmSlot {
     fn new(hv: HeaderVerifiedModule) -> Self {
         Self {
-            hv,
+            bg: BgVerifiedModule::new(hv),
             state: Mutex::new(SlotState::Pending),
             cv: Condvar::new(),
         }
@@ -158,7 +169,7 @@ fn verify_slot(slot: &PrewarmSlot) {
         *guard = SlotState::InProgress;
     }
     let panic_guard = SlotPanicGuard::new(slot);
-    let res = VerifiedModule::from_header_verified(slot.hv.clone()).map_err(|e| e.to_string());
+    let res = slot.bg.verify().map_err(|e| e.to_string());
     panic_guard.finish(res);
 }
 
@@ -167,12 +178,11 @@ fn wait_or_verify_slot(slot: &PrewarmSlot) -> Result<VerifiedModule, String> {
     loop {
         match &*guard {
             SlotState::Ready(res) => return res.clone(),
-            SlotState::Pending | SlotState::Skipped => {
+            SlotState::Pending => {
                 *guard = SlotState::InProgress;
                 drop(guard);
                 let panic_guard = SlotPanicGuard::new(slot);
-                let res = VerifiedModule::from_header_verified(slot.hv.clone())
-                    .map_err(|e| e.to_string());
+                let res = slot.bg.verify().map_err(|e| e.to_string());
                 panic_guard.finish(res.clone());
                 return res;
             }
@@ -183,16 +193,33 @@ fn wait_or_verify_slot(slot: &PrewarmSlot) -> Result<VerifiedModule, String> {
     }
 }
 
-fn take_ready_or_skip(slot: &PrewarmSlot) -> Option<VerifiedModule> {
-    let mut guard = slot.state.lock().unwrap_or_else(|e| e.into_inner());
+enum EvalSlotAction {
+    Verified(VerifiedModule),
+    LiveBg(BgVerifiedModule),
+    LazyOnly(HeaderVerifiedModule),
+}
+
+fn classify_slot_for_eval(slot: &PrewarmSlot) -> EvalSlotAction {
+    let guard = slot.state.lock().unwrap_or_else(|e| e.into_inner());
     match &*guard {
-        SlotState::Ready(Ok(vm_mod)) => Some(vm_mod.clone()),
-        SlotState::Pending => {
-            *guard = SlotState::Skipped;
-            None
-        }
-        SlotState::InProgress | SlotState::Skipped | SlotState::Ready(Err(_)) => None,
+        SlotState::Ready(Ok(vm_mod)) => EvalSlotAction::Verified(vm_mod.clone()),
+        SlotState::Ready(Err(_)) => EvalSlotAction::LazyOnly(slot.bg.header_verified().clone()),
+        SlotState::Pending | SlotState::InProgress => EvalSlotAction::LiveBg(slot.bg.clone()),
     }
+}
+
+/// Build the chunk verification order for background prewarming: prioritize the entry chunk
+/// (`n - 1`, which launches startup execution in `IBXB` bundles) followed by chunks `0..n - 1`
+/// in bundle order (where React/RN runtime and startup modules live ahead of lazily-visited
+/// screens).
+fn prewarm_schedule_order(n: usize) -> Vec<usize> {
+    if n <= 1 {
+        return (0..n).collect();
+    }
+    let mut order = Vec::with_capacity(n);
+    order.push(n - 1);
+    order.extend(0..n - 1);
+    order
 }
 
 fn verify_slots_parallel<S: std::borrow::Borrow<PrewarmSlot> + Sync>(
@@ -291,7 +318,7 @@ struct PrewarmJob {
     file_id: FileIdentity,
     root: ModuleBytes,
     stage1: (Mutex<Stage1State>, Condvar),
-    cancelled: AtomicBool,
+    cancelled: Arc<AtomicBool>,
 }
 
 /// Ensures `stage1` always transitions out of `Pending` even if the prewarm thread panics.
@@ -328,6 +355,7 @@ impl Drop for Stage1PanicGuard<'_> {
 static PREWARM_CACHE: Mutex<Option<Arc<PrewarmJob>>> = Mutex::new(None);
 
 fn run_prewarm_job(job: Arc<PrewarmJob>) {
+    set_prewarm_thread_qos();
     let stage1_guard = Stage1PanicGuard::new(&job);
     if job.cancelled.load(Ordering::Relaxed) {
         stage1_guard.publish(Err("Prewarm cancelled".into()));
@@ -346,15 +374,17 @@ fn run_prewarm_job(job: Arc<PrewarmJob>) {
     if n == 0 {
         return;
     }
+    let order = prewarm_schedule_order(slots.len());
     let workers = prewarm_worker_count(n);
     let next = AtomicUsize::new(0);
     let run_worker = || {
+        set_prewarm_thread_qos();
         while !job.cancelled.load(Ordering::Relaxed) {
-            let idx = next.fetch_add(1, Ordering::Relaxed);
-            if idx >= n {
+            let pos = next.fetch_add(1, Ordering::Relaxed);
+            if pos >= n {
                 break;
             }
-            verify_slot(&slots[idx]);
+            verify_slot(&slots[order[pos]]);
         }
     };
     if workers <= 1 {
@@ -491,12 +521,18 @@ pub(crate) unsafe fn eval_prewarm_job(
     };
 
     let mut last_val = Value::UNDEFINED;
+    let mut has_live_bg = false;
     for slot in &slots {
-        let step = if let Some(vm_mod) = take_ready_or_skip(slot) {
-            rt.vm_mut().run_verified_script(&vm_mod, false)
-        } else {
-            rt.vm_mut()
-                .run_header_verified_script_bytes(slot.hv.clone(), false, Value::UNDEFINED)
+        let step = match classify_slot_for_eval(slot) {
+            EvalSlotAction::Verified(vm_mod) => rt.vm_mut().run_verified_script(&vm_mod, false),
+            EvalSlotAction::LiveBg(bg) => {
+                has_live_bg = true;
+                rt.vm_mut()
+                    .run_bg_verified_script_bytes(bg, false, Value::UNDEFINED)
+            }
+            EvalSlotAction::LazyOnly(hv) => rt
+                .vm_mut()
+                .run_header_verified_script_bytes(hv, false, Value::UNDEFINED),
         };
         match step {
             Ok(v) => last_val = v,
@@ -506,7 +542,13 @@ pub(crate) unsafe fn eval_prewarm_job(
             }
         }
     }
-    candidate.cancelled.store(true, Ordering::Relaxed);
+    if has_live_bg {
+        let mut cancels = rt.active_prewarm_cancels.borrow_mut();
+        cancels.retain(|c| Arc::strong_count(c) > 1);
+        cancels.push(Arc::clone(&candidate.cancelled));
+    } else {
+        candidate.cancelled.store(true, Ordering::Relaxed);
+    }
     unsafe { *out = rt.box_value(last_val) };
     IBEX_JSI_OK
 }
@@ -561,7 +603,7 @@ pub unsafe extern "C" fn ibex_jsi_prewarm_file(path: *const c_char, path_len: us
         file_id: fid,
         root,
         stage1: (Mutex::new(Stage1State::Pending), Condvar::new()),
-        cancelled: AtomicBool::new(false),
+        cancelled: Arc::new(AtomicBool::new(false)),
     });
     let bg_job = Arc::clone(&job);
     let spawned = std::thread::Builder::new()
@@ -1123,21 +1165,46 @@ mod tests {
     }
 
     #[test]
-    fn take_ready_or_skip_marks_pending_slot_skipped_for_background_workers() {
+    fn bg_verified_slot_upgrades_loaded_module_without_blocking() {
         let ibc = ibex_compile::compile_source(
-            "1 + 2",
+            "function helper(x) { return x + 1; } globalThis.__bg_helper = helper; 10",
             &ibex_compile::CompileOptions::classic_script(),
         )
         .unwrap();
         let hv = HeaderVerifiedModule::verify(ModuleBytes::from(ibc)).unwrap();
         let slot = PrewarmSlot::new(hv);
-        assert!(take_ready_or_skip(&slot).is_none());
-        assert!(matches!(*slot.state.lock().unwrap(), SlotState::Skipped));
-        // Background worker must skip a passed slot rather than verifying it.
+        assert!(matches!(classify_slot_for_eval(&slot), EvalSlotAction::LiveBg(_)));
+
+        let mut vm = ibex_vm::Vm::new(ibex_vm::VmConfig {
+            lockdown: false,
+            ..ibex_vm::VmConfig::default()
+        })
+        .unwrap();
+        let res = vm
+            .run_bg_verified_script_bytes(slot.bg.clone(), false, Value::UNDEFINED)
+            .unwrap();
+        assert_eq!(res.as_f64(), Some(10.0));
+        assert!(!vm.modules[0].preverified);
+
+        // Background verification finishes asynchronously and publishes completion.
         verify_slot(&slot);
-        assert!(matches!(*slot.state.lock().unwrap(), SlotState::Skipped));
-        // Explicit `wait_or_verify_slot` can still verify a skipped slot if ever requested.
-        assert!(wait_or_verify_slot(&slot).is_ok());
-        assert!(take_ready_or_skip(&slot).is_some());
+        assert!(slot.bg.is_verified());
+
+        // Calling a previously uncalled function in the loaded module upgrades it to `preverified`.
+        let call_ibc = ibex_compile::compile_source(
+            "globalThis.__bg_helper(41)",
+            &ibex_compile::CompileOptions::classic_script(),
+        )
+        .unwrap();
+        let call_mod = VerifiedModule::from_bytes(call_ibc).unwrap();
+        assert_eq!(vm.run_verified_script(&call_mod, false).unwrap().as_f64(), Some(42.0));
+        assert!(vm.modules[0].preverified);
+    }
+
+    #[test]
+    fn prewarm_schedule_order_prioritizes_entry_then_bundle_order() {
+        assert_eq!(prewarm_schedule_order(0), Vec::<usize>::new());
+        assert_eq!(prewarm_schedule_order(1), vec![0]);
+        assert_eq!(prewarm_schedule_order(5), vec![4, 0, 1, 2, 3]);
     }
 }
