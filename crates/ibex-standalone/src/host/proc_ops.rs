@@ -231,6 +231,21 @@ fn getgroups(vm: &mut Vm) -> Result<Value, Value> {
 #[cfg(unix)]
 static SAVED_TERMIOS: Mutex<Option<libc::termios>> = Mutex::new(None);
 
+/// End the process from inside a host call. The event loop must close first: at exit its
+/// thread-local state can wake a network task after Tokio's own thread-locals are gone.
+fn exit_process(vm: &mut Vm, code: i32) -> ! {
+    drop(EVENT_LOOP.try_with(|el| Some(el.try_borrow_mut().ok()?.close())));
+    // This bypasses the source VM's destructors.
+    #[cfg(feature = "builder")]
+    super::source_loader::flush_compile_cache(vm);
+    #[cfg(not(feature = "builder"))]
+    let _ = vm;
+    restore_tty_on_exit();
+    let _ = io::stdout().flush();
+    let _ = io::stderr().flush();
+    std::process::exit(code);
+}
+
 /// Restore stdin TTY attributes on exit if raw mode was enabled.
 pub fn restore_tty_on_exit() {
     #[cfg(windows)]
@@ -664,14 +679,7 @@ pub fn dispatch_proc(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Valu
                 }
                 return Err(throw_io(vm, "__ibex_embedded_exit"));
             }
-            drop(EVENT_LOOP.try_with(|el| Some(el.try_borrow_mut().ok()?.close())));
-            // Explicit process.exit bypasses the source VM's destructors.
-            #[cfg(feature = "builder")]
-            super::source_loader::flush_compile_cache(vm);
-            restore_tty_on_exit();
-            let _ = io::stdout().flush();
-            let _ = io::stderr().flush();
-            std::process::exit(code);
+            exit_process(vm, code)
         }
         OP_STDOUT_WRITE => {
             let bytes = extract_bytes(vm, args.first().copied().unwrap_or(Value::UNDEFINED))?;
@@ -688,7 +696,7 @@ pub fn dispatch_proc(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Valu
             match out.write_all(&bytes).and_then(|()| out.flush()) {
                 Ok(()) => Ok(Value::TRUE),
                 Err(e) if e.kind() == io::ErrorKind::BrokenPipe
-                    && EMBEDDED_CONFIG.with(|c| c.borrow().is_none()) => std::process::exit(0),
+                    && EMBEDDED_CONFIG.with(|c| c.borrow().is_none()) => exit_process(vm, 0),
                 Err(e) => Err(throw_errno(vm, &e, "write", None)),
             }
         }
