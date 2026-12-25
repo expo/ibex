@@ -1,0 +1,46 @@
+// @ref LLP 0037.000.001#34-separate-loads-from-consumers — measure instruction spacing.
+// The host supplies an ordinary load and a pure integer operation.
+// Both are inside one basic block. Inputs and results are register masks.
+fn touches(a: u32, b: u32) -> u32:
+	if (a & b) == 0: return 0
+	return 1
+
+fn score(prev: u32, first: u32, second: u32, last: u32) -> u32:
+	return touches(prev, first) + touches(second, last)
+
+pub fn exchange(prev_load: u32, a_in: u32, a_out: u32, b_in: u32, b_out: u32, next_in: u32, first_load: bool, closer: bool) -> bool:
+	if (a_out & (b_in | b_out)) != 0 or (b_out & a_in) != 0: return false
+	var a_load: u32 = 0
+	var b_load: u32 = 0
+	if first_load: a_load = a_out
+	else: b_load = b_out
+	let before = score(prev_load, a_in, b_load, next_in)
+	let after = score(prev_load, b_in, a_load, next_in)
+	if closer: return before < after
+	return before > after
+
+// A write replaces just the lanes of its destination mask. If the
+// write sets do not overlap and both read sets are stable, each
+// instruction receives its original inputs and writes the same value.
+fn write(old: u32, mask: u32, value: u32) -> u32:
+	return (old & ~mask) | (mask & value)
+
+law reorder(state: u32, ai: u32, ao: u32, bi: u32, bo: u32, x: u32, y: u32, prev: u32, next: u32, load_a: bool, closer: bool):
+	if exchange(prev, ai, ao, bi, bo, next, load_a, closer):
+		let a = write(state, ao, x)
+		let b = write(state, bo, y)
+		assert (ao & bo) == 0 and (ao & bi) == 0 and (bo & ai) == 0
+		assert (a & bi) == (state & bi)
+		assert (b & ai) == (state & ai)
+		assert write(a, bo, y) == write(b, ao, x)
+		assert exchange(prev, bi, bo, ai, ao, next, not load_a, not closer)
+		assert not exchange(prev, bi, bo, ai, ao, next, not load_a, closer)
+
+law direction(prev: u32, ai: u32, ao: u32, bi: u32, bo: u32, next: u32, load_a: bool, closer: bool):
+	if exchange(prev, ai, ao, bi, bo, next, load_a, closer):
+		var before = touches(prev, ai)
+		var after = touches(prev, bi)
+		if load_a: after += touches(ao, next)
+		else: before += touches(bo, next)
+		if closer: assert before < after
+		else: assert before > after
