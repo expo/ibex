@@ -190,17 +190,16 @@ pub struct CliHostHandle {
 
 impl Drop for CliHostHandle {
     fn drop(&mut self) {
-        let _ = EVENT_LOOP.try_with(|el| {
-            if let Ok(mut el) = el.try_borrow_mut() {
-                el.ports.clear();
-                el.broadcasts = Default::default();
-                el.children.clear();
-                #[cfg(unix)]
-                el.channels.clear();
-                el.watches = Default::default();
-                el.shutdown_network();
-            }
-        });
+        drop(EVENT_LOOP.try_with(|el| {
+            let mut el = el.try_borrow_mut().ok()?;
+            el.ports.clear();
+            el.broadcasts = Default::default();
+            el.children.clear();
+            #[cfg(unix)]
+            el.channels.clear();
+            el.watches = Default::default();
+            Some(el.close())
+        }));
         #[cfg(feature = "workers")]
         workers::shutdown();
     }
