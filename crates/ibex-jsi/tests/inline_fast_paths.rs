@@ -302,6 +302,149 @@ fn fallback_native_state_count_survives_host_sweeps_and_reentrant_destructor() {
     }
 }
 
+struct ReentrantReplaceCtx {
+    rt: *mut ibex_jsi::handles::IbexJsiRuntime,
+    obj_h: u64,
+    expected_new_ptr: *mut c_void,
+    third_ptr: *mut c_void,
+    ran: AtomicUsize,
+}
+
+unsafe extern "C" fn reentrant_replace_destroy(p: *mut c_void) {
+    let ctx = unsafe { &*(p as *const ReentrantReplaceCtx) };
+    ctx.ran.fetch_add(1, Ordering::SeqCst);
+    let obj_raw = unsafe { &*ctx.rt }.read_handle(ctx.obj_h).unwrap().raw();
+    let mut observed = ptr::null_mut();
+    assert!(unsafe {
+        ibex_jsi_fast_native_state_lookup_raw(
+            ctx.rt,
+            obj_raw,
+            &mut observed,
+            ptr::null_mut(),
+            ptr::null_mut(),
+        )
+    });
+    assert_eq!(observed, ctx.expected_new_ptr);
+    let mut err = IbexJsiError::EMPTY;
+    assert_eq!(
+        unsafe { ibex_jsi_native_state_set(ctx.rt, ctx.obj_h, ctx.third_ptr, None, &mut err) },
+        IBEX_JSI_OK
+    );
+    unsafe { ibex_jsi_error_free(&mut err) };
+}
+
+#[test]
+fn native_state_inplace_replace_reentrant_destructor_plain_and_fallback() {
+    use ibex_jsi::host_bridge::ibex_jsi_host_function_create;
+
+    let tag2 = AtomicUsize::new(2);
+    let tag3 = AtomicUsize::new(3);
+    let ptr2 = (&tag2 as *const AtomicUsize).cast_mut().cast::<c_void>();
+    let ptr3 = (&tag3 as *const AtomicUsize).cast_mut().cast::<c_void>();
+
+    unsafe {
+        let rt = ibex_jsi_runtime_create(0);
+        let sink = ibex_jsi_runtime_clone_sink(rt);
+        let fv = ibex_jsi_runtime_fast_view(rt);
+        let mut err = IbexJsiError::EMPTY;
+
+        // 1. Plain object in-place replacement: mirror & guard must update before old destructor runs.
+        let mut plain_h = 0u64;
+        assert_eq!(ibex_jsi_object_create(rt, &mut plain_h, &mut err), IBEX_JSI_OK);
+        let plain_ctx = ReentrantReplaceCtx {
+            rt,
+            obj_h: plain_h,
+            expected_new_ptr: ptr2,
+            third_ptr: ptr3,
+            ran: AtomicUsize::new(0),
+        };
+        assert_eq!(
+            ibex_jsi_native_state_set(
+                rt,
+                plain_h,
+                (&plain_ctx as *const ReentrantReplaceCtx).cast_mut().cast::<c_void>(),
+                Some(reentrant_replace_destroy),
+                &mut err,
+            ),
+            IBEX_JSI_OK
+        );
+        assert_eq!(
+            ibex_jsi_native_state_set(rt, plain_h, ptr2, None, &mut err),
+            IBEX_JSI_OK
+        );
+        assert_eq!(plain_ctx.ran.load(Ordering::SeqCst), 1);
+        let plain_raw = (&*rt).read_handle(plain_h).unwrap().raw();
+        let mut out_ptr = ptr::null_mut();
+        assert!(ibex_jsi_fast_native_state_lookup_raw(
+            rt,
+            plain_raw,
+            &mut out_ptr,
+            ptr::null_mut(),
+            ptr::null_mut(),
+        ));
+        assert_eq!(out_ptr, ptr3);
+        let slots_len = *(*fv).native_state_slots_len_ptr;
+        let slots = std::slice::from_raw_parts(
+            (*(*fv).native_state_slots_ptr).cast::<ibex_jsi::handles::FastNativeStateEntry>(),
+            slots_len,
+        );
+        assert!(slots.iter().any(|e| e.gen_tag != 0 && e.ptr == ptr3));
+
+        // 2. Fallback (non-plain HostFunction) in-place replacement: RefMut released before drop.
+        let mut fn_h = 0u64;
+        assert_eq!(
+            ibex_jsi_host_function_create(
+                rt,
+                0,
+                0,
+                ptr::null_mut(),
+                Some(noop_host_fn),
+                None,
+                &mut fn_h,
+                &mut err,
+            ),
+            IBEX_JSI_OK
+        );
+        let fb_ctx = ReentrantReplaceCtx {
+            rt,
+            obj_h: fn_h,
+            expected_new_ptr: ptr2,
+            third_ptr: ptr3,
+            ran: AtomicUsize::new(0),
+        };
+        assert_eq!(
+            ibex_jsi_native_state_set(
+                rt,
+                fn_h,
+                (&fb_ctx as *const ReentrantReplaceCtx).cast_mut().cast::<c_void>(),
+                Some(reentrant_replace_destroy),
+                &mut err,
+            ),
+            IBEX_JSI_OK
+        );
+        assert_eq!(
+            ibex_jsi_native_state_set(rt, fn_h, ptr2, None, &mut err),
+            IBEX_JSI_OK
+        );
+        assert_eq!(fb_ctx.ran.load(Ordering::SeqCst), 1);
+        let fn_raw = (&*rt).read_handle(fn_h).unwrap().raw();
+        assert!(ibex_jsi_fast_native_state_lookup_raw(
+            rt,
+            fn_raw,
+            &mut out_ptr,
+            ptr::null_mut(),
+            ptr::null_mut(),
+        ));
+        assert_eq!(out_ptr, ptr3);
+
+        ibex_jsi_sink_release_handle(sink, plain_h);
+        ibex_jsi_sink_release_handle(sink, fn_h);
+        ibex_jsi_error_free(&mut err);
+        ibex_jsi_runtime_destroy(rt);
+        ibex_jsi_sink_free(sink);
+    }
+}
+
 #[test]
 fn fast_has_prop_atom_records_hit_and_miss_ics_and_uint8_view_bounds() {
     unsafe {

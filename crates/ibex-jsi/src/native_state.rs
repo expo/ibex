@@ -218,29 +218,52 @@ pub unsafe extern "C" fn ibex_jsi_native_state_set(
     let Some(val) = rt.read_handle(obj) else {
         return unsafe { set_native_error(err, "Invalid object handle") };
     };
-    let vm = rt.vm_ref();
-    if is_proxy(vm, val) {
+    let (is_proxy_val, is_frozen_val, is_plain_obj) = {
+        let vm = rt.vm_ref();
+        let frozen = val
+            .as_ptr()
+            .filter(|_| val.is_object())
+            .is_some_and(|ptr| {
+                unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) }.is_frozen_cell()
+            });
+        (
+            is_proxy(vm, val),
+            frozen,
+            cell_kind(vm, val) == Some(CellKind::Object),
+        )
+    };
+    if is_proxy_val {
         let js_err = rt
             .vm_mut()
             .make_type_error("Cannot set native state on a Proxy or HostObject");
         return unsafe { set_js_error(rt, err, js_err) };
     }
-    if let Some(ptr) = val.as_ptr().filter(|_| val.is_object()) {
-        let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
-        if hdr.is_frozen_cell() {
-            let js_err = rt
-                .vm_mut()
-                .make_type_error("Cannot set native state on a frozen object");
-            return unsafe { set_js_error(rt, err, js_err) };
-        }
+    if is_frozen_val {
+        let js_err = rt
+            .vm_mut()
+            .make_type_error("Cannot set native state on a frozen object");
+        return unsafe { set_js_error(rt, err, js_err) };
     }
-    if cell_kind(vm, val) == Some(CellKind::Object) {
-        if let Some((slot, _)) = vm.host_data::<NativeStateBox>(val) {
-            slot.guard.borrow_mut().replace(state_ptr, destroy_fn);
-            let cap_gen = slot.cap_gen.get();
-            if cap_gen != 0 {
-                rt.update_fast_native_state_ptr(slot.cap_slot.get(), cap_gen, state_ptr);
-            }
+    if is_plain_obj {
+        // Swap the new guard and update the C++ mirror before dropping the old guard outside any
+        // `&Vm` or `RefCell` borrow, so a re-entrant destructor calling `getNativeState` or
+        // `setNativeState` sees the new state and cannot trigger UB or a borrow panic.
+        let replaced_old = {
+            let vm = rt.vm_ref();
+            vm.host_data::<NativeStateBox>(val).map(|(slot, _)| {
+                let old = std::mem::replace(
+                    &mut *slot.guard.borrow_mut(),
+                    CppOwnerGuard::new(state_ptr, destroy_fn),
+                );
+                let cap_gen = slot.cap_gen.get();
+                if cap_gen != 0 {
+                    rt.update_fast_native_state_ptr(slot.cap_slot.get(), cap_gen, state_ptr);
+                }
+                old
+            })
+        };
+        if let Some(old) = replaced_old {
+            drop(old);
             return IBEX_JSI_OK;
         }
         // Pass a disarmed guard into `attach_host_data` and arm it only after attachment
@@ -258,7 +281,7 @@ pub unsafe extern "C" fn ibex_jsi_native_state_set(
         let vm_after = rt.vm_ref();
         let cap_info = extract_host_data_cap(vm_after, relocated);
         if let Some((slot, _)) = vm_after.host_data::<NativeStateBox>(relocated) {
-            slot.guard.borrow_mut().replace(state_ptr, destroy_fn);
+            *slot.guard.borrow_mut() = CppOwnerGuard::new(state_ptr, destroy_fn);
             if let Some((cap_slot, cap_gen)) = cap_info {
                 slot.cap_slot.set(cap_slot);
                 slot.cap_gen.set(cap_gen);
@@ -270,9 +293,14 @@ pub unsafe extern "C" fn ibex_jsi_native_state_set(
     }
     // Non-plain objects (Function, Array, TypedArray, ArrayBuffer, etc.): track via WeakRef.
     if let Some(idx) = rt.find_fallback_native_state(val) {
-        rt.fallback_native_states.borrow_mut()[idx]
-            .guard
-            .replace(state_ptr, destroy_fn);
+        let old = {
+            let mut list = rt.fallback_native_states.borrow_mut();
+            std::mem::replace(
+                &mut list[idx].guard,
+                CppOwnerGuard::new(state_ptr, destroy_fn),
+            )
+        };
+        drop(old);
         return IBEX_JSI_OK;
     }
     let Ok(weak_val) = rt.vm_mut().alloc_weak_ref(val) else {

@@ -824,6 +824,52 @@ void testInlineFastPaths() {
     // Proxy / HostObject always report false.
     auto jsProxy = evalJs(*rt, "new Proxy({}, {})").asObject(*rt);
     assert(!jsProxy.hasNativeState(*rt));
+
+    // Re-entrant NativeState destructor during in-place replacement on both plain and fallback objects.
+    struct ReentrantState final : public jsi::NativeState {
+      jsi::Runtime* rt;
+      jsi::Object* target;
+      jsi::NativeState* expectedDuringDrop;
+      std::shared_ptr<jsi::NativeState> replacement;
+      int* ran;
+      ReentrantState(
+          jsi::Runtime* r,
+          jsi::Object* t,
+          jsi::NativeState* exp,
+          std::shared_ptr<jsi::NativeState> rep,
+          int* hits)
+          : rt(r), target(t), expectedDuringDrop(exp), replacement(std::move(rep)), ran(hits) {}
+      ~ReentrantState() override {
+        (*ran)++;
+        auto cur = target->getNativeState(*rt);
+        assert(cur.get() == expectedDuringDrop);
+        target->setNativeState(*rt, replacement);
+      }
+    };
+    {
+      auto rPlain = jsi::Object(*rt);
+      auto st2 = std::make_shared<jsi::NativeState>();
+      auto st3 = std::make_shared<jsi::NativeState>();
+      int hits = 0;
+      // Prime shape cache before replacing so C++ tryLookupNativeStateFast is active in destructor.
+      rPlain.setNativeState(*rt, std::make_shared<ReentrantState>(rt.get(), &rPlain, st2.get(), st3, &hits));
+      assert(rPlain.hasNativeState(*rt));
+      assert(rPlain.getNativeState(*rt) != nullptr);
+      rPlain.setNativeState(*rt, st2);
+      assert(hits == 1);
+      assert(rPlain.getNativeState(*rt).get() == st3.get());
+    }
+    {
+      auto rFn = evalJs(*rt, "(function reentrantFb() {})").asObject(*rt);
+      auto st2 = std::make_shared<jsi::NativeState>();
+      auto st3 = std::make_shared<jsi::NativeState>();
+      int hits = 0;
+      rFn.setNativeState(*rt, std::make_shared<ReentrantState>(rt.get(), &rFn, st2.get(), st3, &hits));
+      assert(rFn.hasNativeState(*rt));
+      rFn.setNativeState(*rt, st2);
+      assert(hits == 1);
+      assert(rFn.getNativeState(*rt).get() == st3.get());
+    }
   }
 
   // 2. Inline hasProperty(PropNameID) & hasProperty(String) hit, miss, proto-epoch, Proxy, getter.

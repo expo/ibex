@@ -248,16 +248,6 @@ impl CppOwnerGuard {
         self.ptr = ptr::null_mut();
         self.destroy = None;
     }
-
-    pub fn replace(&mut self, ptr: *mut c_void, destroy: Option<IbexJsiDestroyFn>) {
-        if let Some(d) = self.destroy.take()
-            && !self.ptr.is_null()
-        {
-            unsafe { d(self.ptr) };
-        }
-        self.ptr = ptr;
-        self.destroy = destroy;
-    }
 }
 
 impl Drop for CppOwnerGuard {
