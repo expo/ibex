@@ -332,12 +332,6 @@ impl HeaderVerifiedModule {
         &self.bytes
     }
 
-    /// Copy the verified [`IbcHeader`].
-    #[inline]
-    pub fn header(&self) -> IbcHeader {
-        self.header
-    }
-
     #[inline]
     pub(crate) fn into_parts(self) -> (ModuleBytes, IbcHeader) {
         (self.bytes, self.header)

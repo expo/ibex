@@ -62,9 +62,7 @@ impl VerifiedModule {
     /// Validate header, capability manifest, metadata tables, and eagerly verify
     /// every function in a [`ModuleBytes`] buffer (owned or zero-copy external).
     pub fn from_module_bytes(bytes: ModuleBytes) -> Result<Self, VmError> {
-        let hv = crate::modules_rt::HeaderVerifiedModule::verify(bytes)
-            .map_err(|e| VmError::Verify(e.to_string()))?;
-        Self::load_header_verified(hv, true)
+        Self::load(bytes, true)
     }
 
     /// Eagerly verify every function in an already Stage-1 header-verified module without

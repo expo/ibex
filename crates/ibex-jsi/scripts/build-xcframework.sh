@@ -72,7 +72,7 @@ build_target() {
   echo "==> Building ibex-jsi ($PROFILE, features=$FEATURES_CSV) for $triple"
   # Use `cargo rustc --lib --crate-type staticlib` so Cargo does not co-build the
   # `rlib` target, which silently disables fat LTO on `libibex_jsi.a`.
-  local cmd=(cargo rustc -p ibex-jsi --lib --crate-type staticlib --target "$triple")
+  local cmd=(cargo rustc --locked --offline -p ibex-jsi --lib --crate-type staticlib --target "$triple")
   if [[ ${#CARGO_PROFILE_FLAG[@]} -gt 0 ]]; then
     cmd+=("${CARGO_PROFILE_FLAG[@]}")
   fi
@@ -85,7 +85,7 @@ build_target() {
   fi
   local env_args=(RUSTFLAGS="$extra_rustflags")
   if [[ "$triple" == *"-apple-ios"* ]]; then
-    env_args+=(IPHONEOS_DEPLOYMENT_TARGET="${IPHONEOS_DEPLOYMENT_TARGET:-16.4}")
+    env_args+=(IPHONEOS_DEPLOYMENT_TARGET="${IPHONEOS_DEPLOYMENT_TARGET:-15.1}")
   fi
   (cd "$REPO_ROOT" && env "${env_args[@]}" "${cmd[@]}")
 }
