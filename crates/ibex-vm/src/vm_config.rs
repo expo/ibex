@@ -770,3 +770,21 @@ pub use crate::ext_call::c_vm_state_tail_layout;
 pub fn laser_arith_dispatch_active() -> bool {
     unsafe { ibex_vm_laser_arith_dispatch_active() != 0 }
 }
+
+impl crate::vm::Vm {
+    /// Run a compacting major GC (without clearing `WeakRef`s) at a rooted native safepoint,
+    /// including while a JS frame is active (such as inside a `HostFunction` or `HostObject`
+    /// callback). Refuses collection while the VM is fuel-paused or heap-poisoned.
+    pub fn collect_major_at_safepoint(&mut self) -> Result<(), crate::vm::VmError> {
+        if self.state.pad0 != crate::fuel::TURN_IDLE || !self.state.paused_regs.is_null() {
+            return Err(crate::vm::VmError::Internal(
+                "cannot run collect_major_at_safepoint while fuel-paused".into(),
+            ));
+        }
+        if self.heap.is_poisoned() {
+            return Err(crate::vm::VmError::OutOfMemory);
+        }
+        self.collect_for_aux()
+            .map_err(|_| crate::vm::VmError::OutOfMemory)
+    }
+}

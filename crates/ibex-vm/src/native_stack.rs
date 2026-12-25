@@ -29,7 +29,7 @@ pub fn reserve() -> (usize, usize) {
 
 /// Whether the calling thread's native stack is nearly used up, or `None` if that is unknown.
 #[inline(never)]
-pub fn low() -> Option<bool> {
+pub(crate) fn low() -> Option<bool> {
     let marker = 0u8;
     let (low, reserve) = reserve();
     (reserve != 0).then(|| core::ptr::addr_of!(marker).addr().wrapping_sub(low) < reserve)

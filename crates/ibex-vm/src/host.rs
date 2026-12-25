@@ -527,6 +527,10 @@ pub(crate) struct ExternalNativeEntry {
     pub(crate) func: ExternalNativeFn,
 }
 
+pub type NativeProxyHasFn = fn(&mut Vm, ibex_value::HeapPtr32, u32) -> Result<bool, Value>;
+pub type NativeProxyOwnEnumFn =
+    fn(&mut Vm, ibex_value::HeapPtr32, u32) -> Result<Option<bool>, Value>;
+
 /// Native host-object property hooks invoked directly for unrevoked `ProxyCell`s carrying
 /// `FLAG_PROXY_HOST`.
 ///
@@ -545,10 +549,6 @@ pub(crate) struct ExternalNativeEntry {
 ///   `for..in`, `hasOwnProperty`, `Object.hasOwn`, `propertyIsEnumerable`, `Object.assign`, spread)
 ///   without synthesizing full property descriptors via `get`. When `None`, the VM falls back to
 ///   the proxy's JS `has` / `getOwnPropertyDescriptor` traps.
-pub type NativeProxyHasFn = fn(&mut Vm, ibex_value::HeapPtr32, u32) -> Result<bool, Value>;
-pub type NativeProxyOwnEnumFn =
-    fn(&mut Vm, ibex_value::HeapPtr32, u32) -> Result<Option<bool>, Value>;
-
 #[derive(Copy, Clone)]
 pub struct NativeProxyHooks {
     pub get: fn(&mut Vm, ibex_value::HeapPtr32, u32, Value) -> Result<Value, Value>,

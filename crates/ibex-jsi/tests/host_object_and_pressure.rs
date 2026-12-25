@@ -12,7 +12,11 @@ use ibex_jsi::host_bridge::{
 };
 use ibex_jsi::native_state::ibex_jsi_native_state_set;
 #[cfg(feature = "compiler")]
-use ibex_jsi::objects::{ibex_jsi_object_has_prop, ibex_jsi_object_set_prop};
+use ibex_jsi::fast::ibex_jsi_fast_uint8_array_create_from_buffer_raw;
+#[cfg(feature = "compiler")]
+use ibex_jsi::objects::{
+    ibex_jsi_array_buffer_create_mutable, ibex_jsi_object_has_prop, ibex_jsi_object_set_prop,
+};
 use ibex_jsi::objects::{
     ibex_jsi_array_create, ibex_jsi_object_create, ibex_jsi_set_external_memory_pressure,
 };
@@ -497,6 +501,7 @@ fn external_memory_pressure_midturn_plain_reclaim_and_deferred_weak_sweep() {
     struct AllocCtx {
         rt: *mut IbexJsiRuntime,
         plain_drops: *const AtomicUsize,
+        plain_drops_in_loop: *const AtomicUsize,
         ho_drops: *const AtomicUsize,
     }
 
@@ -550,6 +555,10 @@ fn external_memory_pressure_midturn_plain_reclaim_and_deferred_weak_sweep() {
             }
         }
         unsafe { ibex_jsi_set_external_memory_pressure(ctx.rt, h, 4 * 1024 * 1024) };
+        if kind == 0 {
+            let seen = unsafe { (*ctx.plain_drops).load(Ordering::SeqCst) };
+            unsafe { (*ctx.plain_drops_in_loop).fetch_max(seen, Ordering::SeqCst) };
+        }
         unsafe { *out = IbexJsiValue::from_handle(ibex_jsi::error::IBEX_JSI_OBJECT, h) };
     }
 
@@ -557,10 +566,12 @@ fn external_memory_pressure_midturn_plain_reclaim_and_deferred_weak_sweep() {
         let rt = ibex_jsi_runtime_create(0);
         let mut err = IbexJsiError::EMPTY;
         let plain_drops = AtomicUsize::new(0);
+        let plain_drops_in_loop = AtomicUsize::new(0);
         let ho_drops = AtomicUsize::new(0);
         let ctx = Box::new(AllocCtx {
             rt,
             plain_drops: &plain_drops as *const AtomicUsize,
+            plain_drops_in_loop: &plain_drops_in_loop as *const AtomicUsize,
             ho_drops: &ho_drops as *const AtomicUsize,
         });
 
@@ -595,7 +606,8 @@ fn external_memory_pressure_midturn_plain_reclaim_and_deferred_weak_sweep() {
             IBEX_JSI_OK
         );
 
-        // 1. Mid-turn plain NativeState objects: CapTable sweeps during the JS loop itself.
+        // 1. Mid-turn plain NativeState objects: CapTable sweeps INSIDE the JS loop itself
+        //    (while active_frames > 0) before `ibex_jsi_eval` returns.
         let plain_loop = b"for (let i = 0; i < 8; i++) allocNative(0); 1";
         let mut out = IbexJsiValue::UNDEFINED;
         assert_eq!(
@@ -609,6 +621,11 @@ fn external_memory_pressure_midturn_plain_reclaim_and_deferred_weak_sweep() {
                 &mut err,
             ),
             IBEX_JSI_OK
+        );
+        assert!(
+            plain_drops_in_loop.load(Ordering::SeqCst) >= 3,
+            "plain NativeState objects must reclaim mid-turn while JS loop is still running, got {}",
+            plain_drops_in_loop.load(Ordering::SeqCst)
         );
         assert!(
             plain_drops.load(Ordering::SeqCst) >= 4,
@@ -741,7 +758,228 @@ fn external_memory_pressure_reentrant_destructor_preserves_accounting() {
         ibex_jsi_runtime_collect_garbage(rt);
         assert_eq!(rt_ref.total_external_bytes(), 0);
 
+        // Plain NativeStateBox destructor re-entering setExternalMemoryPressure / collectGarbage
+        // inside `clear_weak_refs` must not recurse or violate `&mut Vm` aliasing.
+        let plain_reentrant_drops = AtomicUsize::new(0);
+        let mut plain_survivor = 0;
+        assert_eq!(ibex_jsi_object_create(rt, &mut plain_survivor, &mut err), IBEX_JSI_OK);
+        ibex_jsi_set_external_memory_pressure(rt, plain_survivor, 1024 * 1024);
+
+        unsafe extern "C" fn plain_reentrant_destroy(ptr: *mut c_void) {
+            let b = unsafe { Box::from_raw(ptr.cast::<ReentrantCtx>()) };
+            unsafe { (*b.drops).fetch_add(1, Ordering::SeqCst) };
+            // Both calls must be ignored cleanly while `in_gc` is active.
+            unsafe { ibex_jsi_set_external_memory_pressure(b.rt, b.survivor_handle, 64 * 1024 * 1024) };
+            unsafe { ibex_jsi_runtime_collect_garbage(b.rt) };
+        }
+
+        for _ in 0..4 {
+            let mut h = 0;
+            assert_eq!(ibex_jsi_object_create(rt, &mut h, &mut err), IBEX_JSI_OK);
+            let data = Box::into_raw(Box::new(ReentrantCtx {
+                rt,
+                survivor_handle: plain_survivor,
+                drops: &plain_reentrant_drops as *const AtomicUsize,
+            }));
+            assert_eq!(
+                ibex_jsi_native_state_set(rt, h, data.cast(), Some(plain_reentrant_destroy), &mut err),
+                IBEX_JSI_OK
+            );
+            ibex_jsi_set_external_memory_pressure(rt, h, 4 * 1024 * 1024);
+            ibex_jsi_release_handles_batch(rt, &h, 1);
+        }
+        ibex_jsi_runtime_collect_garbage(rt);
+        assert_eq!(plain_reentrant_drops.load(Ordering::SeqCst), 4);
+        assert_eq!(rt_ref.total_external_bytes(), 1024 * 1024);
+        ibex_jsi_release_handles_batch(rt, &plain_survivor, 1);
+
         ibex_jsi_error_free(&mut err);
         ibex_jsi_runtime_destroy(rt);
+    }
+}
+
+#[test]
+fn external_memory_pressure_relaxes_thresholds_and_updates_index_on_removal() {
+    unsafe {
+        let rt = ibex_jsi_runtime_create(0);
+        let rt_ref = &*rt;
+        let mut err = IbexJsiError::EMPTY;
+        let floor = rt_ref.external_pressure_min_threshold;
+
+        // 1. Live 64 MiB peak ratchets threshold to 128 MiB; resetting to 0 relaxes back to floor.
+        let mut live = Vec::new();
+        for _ in 0..8 {
+            let mut h = 0;
+            assert_eq!(ibex_jsi_object_create(rt, &mut h, &mut err), IBEX_JSI_OK);
+            ibex_jsi_set_external_memory_pressure(rt, h, 8 * 1024 * 1024);
+            live.push(h);
+        }
+        assert_eq!(rt_ref.total_external_bytes(), 64 * 1024 * 1024);
+        assert!(rt_ref.external_pressure_threshold.get() >= 64 * 1024 * 1024);
+
+        // Reset in mixed order (first, middle, last) to exercise O(1) swap_remove index updates.
+        for idx in [0usize, 3, 7, 1, 5, 2, 6, 4] {
+            ibex_jsi_set_external_memory_pressure(rt, live[idx], 0);
+        }
+        assert_eq!(rt_ref.total_external_bytes(), 0);
+        assert_eq!(rt_ref.live_weak_resources.get(), 0);
+        assert_eq!(rt_ref.external_pressure_threshold.get(), floor);
+        assert_eq!(rt_ref.plain_midturn_threshold.get(), floor);
+
+        // 2. Weak pressure must not inflate `plain_midturn_threshold`.
+        ibex_jsi_set_external_memory_pressure(rt, live[0], 32 * 1024 * 1024);
+        ibex_jsi_runtime_collect_garbage(rt);
+        assert_eq!(rt_ref.external_pressure_threshold.get(), 64 * 1024 * 1024);
+        assert_eq!(rt_ref.plain_midturn_threshold.get(), floor);
+
+        ibex_jsi_release_handles_batch(rt, live.as_ptr(), live.len());
+        ibex_jsi_error_free(&mut err);
+        ibex_jsi_runtime_destroy(rt);
+    }
+}
+
+#[cfg(feature = "compiler")]
+#[test]
+fn external_memory_pressure_on_native_array_buffers_does_not_pin_midturn() {
+    struct BufOwner {
+        _data: Vec<u8>,
+        drops: *const AtomicUsize,
+    }
+
+    unsafe extern "C" fn destroy_buf_owner(ptr: *mut c_void) {
+        let b = unsafe { Box::from_raw(ptr.cast::<BufOwner>()) };
+        unsafe { (*b.drops).fetch_add(1, Ordering::SeqCst) };
+    }
+
+    struct AbCtx {
+        rt: *mut IbexJsiRuntime,
+        drops: *const AtomicUsize,
+    }
+
+    unsafe extern "C" fn alloc_pressured_ab_and_u8(
+        ud: *mut c_void,
+        _this: IbexJsiValue,
+        _args: *const IbexJsiValue,
+        _argc: usize,
+        out: *mut IbexJsiValue,
+        err: *mut IbexJsiError,
+    ) {
+        let ctx = unsafe { &*ud.cast::<AbCtx>() };
+        const BUF_LEN: usize = 1024 * 1024;
+        let mut backing = vec![0u8; BUF_LEN];
+        let data_ptr = backing.as_mut_ptr();
+        let owner = Box::into_raw(Box::new(BufOwner {
+            _data: backing,
+            drops: ctx.drops,
+        }));
+        let mut ab_h = 0;
+        if unsafe {
+            ibex_jsi_array_buffer_create_mutable(
+                ctx.rt,
+                data_ptr,
+                BUF_LEN,
+                owner.cast(),
+                Some(destroy_buf_owner),
+                &mut ab_h,
+                err,
+            )
+        } != IBEX_JSI_OK
+        {
+            unsafe { destroy_buf_owner(owner.cast()) };
+            return;
+        }
+        // Mirror expo-modules-jsi: call setExternalMemoryPressure on both ArrayBuffer and Uint8Array.
+        unsafe { ibex_jsi_set_external_memory_pressure(ctx.rt, ab_h, BUF_LEN) };
+        let ab_raw = unsafe { (*ctx.rt).read_handle(ab_h).unwrap().raw() };
+        let mut ta_raw = 0u64;
+        if unsafe {
+            ibex_jsi_fast_uint8_array_create_from_buffer_raw(
+                ctx.rt,
+                ab_raw,
+                0,
+                BUF_LEN,
+                &mut ta_raw,
+                err,
+            )
+        } != IBEX_JSI_OK
+        {
+            unsafe { ibex_jsi_release_handles_batch(ctx.rt, &ab_h, 1) };
+            return;
+        }
+        let ta_h = unsafe { (*ctx.rt).pin_value(ibex_value::Value(ta_raw)) };
+        unsafe { ibex_jsi_set_external_memory_pressure(ctx.rt, ta_h, BUF_LEN) };
+        unsafe { ibex_jsi_release_handles_batch(ctx.rt, &ab_h, 1) };
+        unsafe { *out = IbexJsiValue::from_handle(ibex_jsi::error::IBEX_JSI_OBJECT, ta_h) };
+    }
+
+    unsafe {
+        // 8 MiB heap limit; single JS turn allocates 16 * 1 MiB pressured native ArrayBuffers
+        // + Uint8Array views (16 MiB total > 8 MiB limit). Must succeed without OOM because
+        // setExternalMemoryPressure does not pin ArrayBuffer/TypedArray with a WeakRef.
+        let rt = ibex_jsi_runtime_create(8 * 1024 * 1024);
+        let rt_ref = &*rt;
+        let mut err = IbexJsiError::EMPTY;
+        let drops = AtomicUsize::new(0);
+        let ctx = Box::new(AbCtx {
+            rt,
+            drops: &drops as *const AtomicUsize,
+        });
+
+        let mut fn_name = 0;
+        assert_eq!(
+            ibex_jsi_propname_from_ascii(rt, c"allocBuf".as_ptr(), 8, &mut fn_name, &mut err),
+            IBEX_JSI_OK
+        );
+        let mut fn_h = 0;
+        assert_eq!(
+            ibex_jsi_host_function_create(
+                rt,
+                fn_name,
+                0,
+                (&*ctx as *const AbCtx).cast_mut().cast(),
+                Some(alloc_pressured_ab_and_u8),
+                None,
+                &mut fn_h,
+                &mut err,
+            ),
+            IBEX_JSI_OK
+        );
+        let global_h = ibex_jsi_global(rt);
+        assert_eq!(
+            ibex_jsi_object_set_prop(
+                rt,
+                global_h,
+                fn_name,
+                IbexJsiValue::from_handle(ibex_jsi::error::IBEX_JSI_OBJECT, fn_h),
+                &mut err,
+            ),
+            IBEX_JSI_OK
+        );
+
+        let src = b"for (let i = 0; i < 16; i++) allocBuf(); 1";
+        let mut out = IbexJsiValue::UNDEFINED;
+        assert_eq!(
+            ibex_jsi_eval(rt, src.as_ptr(), src.len(), ptr::null(), 0, &mut out, &mut err),
+            IBEX_JSI_OK
+        );
+        assert_eq!(out.kind, IBEX_JSI_NUMBER);
+        assert_eq!(out.data.number, 1.0);
+        assert_eq!(
+            rt_ref.external_pressure_records.borrow().len(),
+            0,
+            "ArrayBuffer/TypedArray pressure must not create standalone WeakRef records"
+        );
+        assert!(
+            drops.load(Ordering::SeqCst) >= 8,
+            "pressured native ArrayBuffers must reclaim mid-turn, got {} drops",
+            drops.load(Ordering::SeqCst)
+        );
+
+        let handles = [fn_h, global_h, fn_name];
+        ibex_jsi_release_handles_batch(rt, handles.as_ptr(), handles.len());
+        ibex_jsi_error_free(&mut err);
+        ibex_jsi_runtime_destroy(rt);
+        drop(ctx);
+        assert_eq!(drops.load(Ordering::SeqCst), 16);
     }
 }

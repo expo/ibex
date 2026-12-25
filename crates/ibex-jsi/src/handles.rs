@@ -341,6 +341,23 @@ pub struct IbexJsiRuntime {
     pub external_pressure_threshold: Cell<usize>,
     pub plain_midturn_threshold: Cell<usize>,
     pub in_weak_sweep: Cell<bool>,
+    pub in_gc: Cell<bool>,
+}
+
+struct SweepGuard<'a>(&'a Cell<bool>, bool);
+
+impl<'a> SweepGuard<'a> {
+    #[inline]
+    fn enter(flag: &'a Cell<bool>) -> Self {
+        let prev = flag.replace(true);
+        Self(flag, prev)
+    }
+}
+
+impl Drop for SweepGuard<'_> {
+    fn drop(&mut self) {
+        self.0.set(self.1);
+    }
 }
 
 impl IbexJsiRuntime {
@@ -391,6 +408,7 @@ impl IbexJsiRuntime {
             external_pressure_threshold: Cell::new(ext_min),
             plain_midturn_threshold: Cell::new(ext_min),
             in_weak_sweep: Cell::new(false),
+            in_gc: Cell::new(false),
         }
     }
 
@@ -584,10 +602,12 @@ impl IbexJsiRuntime {
 
     #[inline]
     pub fn can_clear_weak_refs(&self) -> bool {
+        if self.in_gc.get() || self.in_weak_sweep.get() {
+            return false;
+        }
         let vm = self.vm_ref();
         vm.roots.active_frames == 0
             && self.active_vm.get().is_null()
-            && !self.in_weak_sweep.get()
             && vm.state.pad0 == 0
             && !vm.has_pending_microtasks()
     }
@@ -657,9 +677,37 @@ impl IbexJsiRuntime {
         let Some(idx) = self.find_external_pressure_record(val) else {
             return 0;
         };
-        let item = self.external_pressure_records.borrow_mut().swap_remove(idx);
-        self.external_pressure_index_gc.set(u64::MAX);
-        self.external_pressure_index.borrow_mut().clear();
+        let removed_raw = val.as_ptr().map(|p| p.raw());
+        let (item, moved_raw) = {
+            let mut list = self.external_pressure_records.borrow_mut();
+            let item = list.swap_remove(idx);
+            let moved = if idx < list.len() {
+                let vm = self.vm_ref();
+                vm.read_host_root(&list[idx].weak)
+                    .and_then(|w| vm.deref_weak_ref(w))
+                    .and_then(|t| t.as_ptr())
+                    .map(|p| p.raw())
+            } else {
+                None
+            };
+            (item, moved)
+        };
+        let gc_gen = {
+            let vm = self.vm_ref();
+            vm.heap.minor_gcs.wrapping_add(vm.heap.major_gcs)
+        };
+        if self.external_pressure_index_gc.get() == gc_gen {
+            let mut idx_map = self.external_pressure_index.borrow_mut();
+            if let Some(raw) = removed_raw {
+                idx_map.remove(&raw);
+            }
+            if let Some(mraw) = moved_raw {
+                idx_map.insert(mraw, idx);
+            }
+        } else {
+            self.external_pressure_index_gc.set(u64::MAX);
+            self.external_pressure_index.borrow_mut().clear();
+        }
         self.vm_mut().unpin_host_root(item.weak);
         self.live_weak_resources
             .set(self.live_weak_resources.get().saturating_sub(1));
@@ -667,9 +715,30 @@ impl IbexJsiRuntime {
         item.bytes
     }
 
+    /// Lower elevated external-pressure thresholds after bytes are released via `0` resets or
+    /// normal major GCs so a transient peak does not delay future sweeps.
+    #[inline]
+    pub fn relax_external_pressure_thresholds(&self) {
+        let total_cap = self
+            .total_external_bytes()
+            .saturating_mul(2)
+            .max(self.external_pressure_min_threshold);
+        if total_cap < self.external_pressure_threshold.get() {
+            self.external_pressure_threshold.set(total_cap);
+        }
+        let plain_cap = self
+            .live_plain_external_bytes
+            .get()
+            .saturating_mul(2)
+            .max(self.external_pressure_min_threshold);
+        if plain_cap < self.plain_midturn_threshold.get() {
+            self.plain_midturn_threshold.set(plain_cap);
+        }
+    }
+
     /// Trigger a full weak-resource sweep between turns when count or external byte pressure hits
-    /// its geometric threshold, or a mid-turn major GC when plain `NativeState` external pressure
-    /// exceeds `plain_midturn_threshold`.
+    /// its geometric threshold, or a mid-turn safepoint major GC when plain `NativeState` external
+    /// pressure exceeds `plain_midturn_threshold`.
     ///
     /// @ref LLP 0038#4-gc-reclamation-and-finalization -- external memory pressure reclamation
     #[inline]
@@ -690,16 +759,35 @@ impl IbexJsiRuntime {
         }
     }
 
+    /// Run a safepoint compacting major GC under `in_weak_sweep` protection so plain
+    /// `NativeStateBox` destructors running during `CapTable::sweep_unmarked` cannot re-enter GC.
+    /// Returns `true` only when the collection actually ran.
+    #[cold]
+    #[inline(never)]
+    pub fn collect_major_safepoint_guarded(&self) -> bool {
+        if self.in_gc.get() || self.in_weak_sweep.get() {
+            return false;
+        }
+        let _sweep_guard = SweepGuard::enter(&self.in_weak_sweep);
+        let collected = {
+            let _gc_guard = SweepGuard::enter(&self.in_gc);
+            self.vm_mut().collect_major_at_safepoint().is_ok()
+        };
+        if collected {
+            self.sweep_dead_native_buffers_if_gc();
+            self.update_plain_pressure_threshold_after_major();
+            return true;
+        }
+        false
+    }
+
     #[cold]
     #[inline(never)]
     fn collect_plain_pressure_midturn_cold(&self) {
         if self.sink.has_pending() {
             self.drain_sink_cold();
         }
-        if self.vm_mut().collect_major().is_ok() {
-            self.sweep_dead_native_buffers_if_gc();
-            self.update_plain_pressure_threshold_after_major();
-        }
+        let _ = self.collect_major_safepoint_guarded();
     }
 
     pub fn update_plain_pressure_threshold_after_major(&self) {
@@ -710,7 +798,28 @@ impl IbexJsiRuntime {
         self.plain_midturn_threshold.set(next_plain);
         if self.live_weak_external_bytes.get() == 0 {
             self.external_pressure_threshold.set(next_plain);
+        } else {
+            self.relax_external_pressure_thresholds();
         }
+    }
+
+    /// Run `clear_weak_refs()` + `sweep_weak_resources_after_gc()` with `in_weak_sweep` held
+    /// across both the GC (where plain `NativeStateBox` destructors run) and the weak-table sweeps.
+    /// Returns `true` only when `clear_weak_refs()` actually ran.
+    pub fn run_weak_sweep_gc(&self) -> bool {
+        if !self.can_clear_weak_refs() {
+            return false;
+        }
+        let _sweep_guard = SweepGuard::enter(&self.in_weak_sweep);
+        let collected = {
+            let _gc_guard = SweepGuard::enter(&self.in_gc);
+            self.vm_mut().clear_weak_refs().is_ok()
+        };
+        if collected {
+            self.sweep_weak_resources_after_gc();
+            return true;
+        }
+        false
     }
 
     /// Return raw `Value` bits at the end of a top-level raw JS call, rooting `v` across any
@@ -745,15 +854,13 @@ impl IbexJsiRuntime {
     #[cold]
     #[inline(never)]
     fn sweep_at_threshold_cold(&self) {
+        if self.in_weak_sweep.get() {
+            return;
+        }
         if self.sink.has_pending() {
             self.drain_sink_cold();
         }
-        if !self.can_clear_weak_refs() {
-            return;
-        }
-        if self.vm_mut().clear_weak_refs().is_ok() {
-            self.sweep_weak_resources_after_gc();
-        }
+        let _ = self.run_weak_sweep_gc();
     }
 
     /// Attempt to reclaim dead host handles and WeakRef-tracked host resources before failing
@@ -761,6 +868,9 @@ impl IbexJsiRuntime {
     #[cold]
     #[inline(never)]
     pub fn try_reclaim_before_oom(&self) -> bool {
+        if self.in_weak_sweep.get() {
+            return false;
+        }
         let had_pending = self.sink.has_pending();
         if had_pending {
             self.drain_sink_cold();
@@ -769,30 +879,18 @@ impl IbexJsiRuntime {
             && (had_pending
                 || self.live_weak_resources.get() > 0
                 || self.total_external_bytes() > 0)
-            && self.vm_mut().clear_weak_refs().is_ok()
+            && self.run_weak_sweep_gc()
         {
-            self.sweep_weak_resources_after_gc();
             return true;
         }
         if had_pending || self.live_plain_external_bytes.get() > 0 {
-            if self.vm_mut().collect_major().is_ok() {
-                self.sweep_dead_native_buffers_if_gc();
-                self.update_plain_pressure_threshold_after_major();
-            }
-            return true;
+            return self.collect_major_safepoint_guarded();
         }
         false
     }
 
     pub fn sweep_weak_resources_after_gc(&self) {
-        struct SweepGuard<'a>(&'a Cell<bool>);
-        impl Drop for SweepGuard<'_> {
-            fn drop(&mut self) {
-                self.0.set(false);
-            }
-        }
-        self.in_weak_sweep.set(true);
-        let _guard = SweepGuard(&self.in_weak_sweep);
+        let _guard = SweepGuard::enter(&self.in_weak_sweep);
 
         let live_fns = self.sweep_dead_host_functions();
         let live_objs = self.sweep_dead_host_objects();
@@ -807,12 +905,20 @@ impl IbexJsiRuntime {
             .total_external_bytes()
             .saturating_mul(2)
             .max(self.external_pressure_min_threshold);
+        let next_plain = self
+            .live_plain_external_bytes
+            .get()
+            .saturating_mul(2)
+            .max(self.external_pressure_min_threshold);
         self.external_pressure_threshold.set(next_ext);
-        self.plain_midturn_threshold.set(next_ext);
+        self.plain_midturn_threshold.set(next_plain);
         self.last_major_gc.set(self.vm_ref().heap.major_gcs);
     }
 
     pub fn maybe_sweep_weak_resources(&self, force: bool) {
+        if self.in_weak_sweep.get() {
+            return;
+        }
         let major_count = self.vm_ref().heap.major_gcs;
         let due = self.weak_sweep_due();
         if !force && !due && major_count == self.last_major_gc.get() {
@@ -823,14 +929,13 @@ impl IbexJsiRuntime {
             return;
         }
         if force || due {
-            if self.vm_mut().clear_weak_refs().is_ok() {
-                self.sweep_weak_resources_after_gc();
-            }
+            let _ = self.run_weak_sweep_gc();
         } else {
             // Normal collect_major() traces WeakRef targets strongly (LLP 0005.005); do not
             // recount un-cleared weak entries or ratchet weak_sweep_threshold upward here.
             self.last_major_gc.set(major_count);
             self.sweep_dead_native_buffers_if_gc();
+            self.relax_external_pressure_thresholds();
         }
     }
 

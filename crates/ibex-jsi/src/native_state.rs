@@ -366,6 +366,9 @@ pub(crate) fn set_external_memory_pressure(
     obj: IbexJsiHandle,
     amount: usize,
 ) {
+    if rt.in_gc.get() {
+        return;
+    }
     rt.drain_released_handles();
     let Some(val) = rt.read_handle(obj) else {
         return;
@@ -389,6 +392,8 @@ pub(crate) fn set_external_memory_pressure(
             rt.adjust_weak_external_bytes(old, amount);
             if amount > old {
                 rt.maybe_trigger_external_pressure_gc();
+            } else if amount < old {
+                rt.relax_external_pressure_thresholds();
             }
             return;
         }
@@ -410,6 +415,8 @@ pub(crate) fn set_external_memory_pressure(
             rt.adjust_weak_external_bytes(old, amount);
             if amount > old {
                 rt.maybe_trigger_external_pressure_gc();
+            } else if amount < old {
+                rt.relax_external_pressure_thresholds();
             }
             return;
         }
@@ -425,6 +432,8 @@ pub(crate) fn set_external_memory_pressure(
         rt.adjust_plain_external_bytes(old, amount);
         if amount > old {
             rt.maybe_trigger_external_pressure_gc();
+        } else if amount < old {
+            rt.relax_external_pressure_thresholds();
         }
         return;
     }
@@ -440,14 +449,29 @@ pub(crate) fn set_external_memory_pressure(
         rt.adjust_weak_external_bytes(old, amount);
         if amount > old {
             rt.maybe_trigger_external_pressure_gc();
+        } else if amount < old {
+            rt.relax_external_pressure_thresholds();
         }
         return;
     }
 
-    // 5. Any other JS object (including plain objects before `setNativeState`).
+    // 5. ArrayBuffer and TypedArray backing stores are already charged directly to
+    //    `Heap::charge_aux` (including native `MutableBuffer`s) and reclaimed on any minor or
+    //    major GC. Wrapping them in a standalone `WeakRef` here would pin their backing stores
+    //    until a between-turn `clear_weak_refs()` checkpoint.
+    if matches!(
+        cell_kind(rt.vm_ref(), val),
+        Some(CellKind::ArrayBuffer | CellKind::TypedArray)
+    ) {
+        return;
+    }
+
+    // 6. Any other JS object (including plain objects before `setNativeState`).
     if let Some(idx) = rt.find_external_pressure_record(val) {
         if amount == 0 {
-            let _ = rt.take_external_pressure_record(val);
+            if rt.take_external_pressure_record(val) > 0 {
+                rt.relax_external_pressure_thresholds();
+            }
             return;
         }
         let old = {
@@ -459,6 +483,8 @@ pub(crate) fn set_external_memory_pressure(
         rt.adjust_weak_external_bytes(old, amount);
         if amount > old {
             rt.maybe_trigger_external_pressure_gc();
+        } else if amount < old {
+            rt.relax_external_pressure_thresholds();
         }
         return;
     }

@@ -466,14 +466,12 @@ pub unsafe extern "C" fn ibex_jsi_runtime_collect_garbage(rt: *mut IbexJsiRuntim
         return;
     }
     let rt = unsafe { &*rt };
+    if rt.in_gc.get() || rt.in_weak_sweep.get() {
+        return;
+    }
     rt.drain_released_handles();
-    if rt.vm_mut().clear_weak_refs().is_ok() {
-        rt.sweep_weak_resources_after_gc();
-    } else {
-        let _ = rt.vm_mut().collect_major();
+    if !rt.run_weak_sweep_gc() && rt.collect_major_safepoint_guarded() {
         rt.last_major_gc.set(rt.vm_ref().heap.major_gcs);
-        rt.sweep_dead_native_buffers_if_gc();
-        rt.update_plain_pressure_threshold_after_major();
     }
 }
 
