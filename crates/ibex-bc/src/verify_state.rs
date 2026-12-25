@@ -24,11 +24,21 @@ pub(super) const TAG_WIDE: u8 = 10;
 /// `AnalyzeScratch::wide_types`.
 #[derive(Copy, Clone, Eq, PartialEq, Default)]
 #[repr(C, align(8))]
-pub(super) struct FastRegType {
+pub(crate) struct FastRegType {
     pub(super) tag: u8,
     pub(super) aux: u8,     // `nuv` for `TAG_CLOSURE_SMALL` (<= 32)
     pub(super) fn_id: u16,  // target `fn_id` for `TAG_CLOSURE_SMALL`
     pub(super) payload: u32, // `sid` / `u` / `cell_init.w0 as u32` / `wide_types` index
+}
+
+#[inline]
+fn intern_wide(wide: &mut Vec<RegType>, rt: RegType) -> u32 {
+    if let Some(pos) = wide.iter().position(|existing| *existing == rt) {
+        return pos as u32;
+    }
+    let idx = wide.len() as u32;
+    wide.push(rt);
+    idx
 }
 
 impl FastRegType {
@@ -97,12 +107,14 @@ impl FastRegType {
         {
             Self::closure_small(fn_id as u16, nuv, cell_init.w0 as u32)
         } else {
-            let idx = wide.len() as u32;
-            wide.push(RegType::Closure {
-                fn_id,
-                nuv,
-                cell_init,
-            });
+            let idx = intern_wide(
+                wide,
+                RegType::Closure {
+                    fn_id,
+                    nuv,
+                    cell_init,
+                },
+            );
             Self {
                 tag: TAG_WIDE,
                 aux: 0,
@@ -113,7 +125,7 @@ impl FastRegType {
     }
 
     #[inline(always)]
-    pub(super) fn from_reg_type(rt: RegType, wide: &mut Vec<RegType>) -> Self {
+    pub(crate) fn from_reg_type(rt: RegType, wide: &mut Vec<RegType>) -> Self {
         match rt {
             RegType::Any => Self::ANY,
             RegType::Object => Self::OBJECT,
@@ -148,8 +160,7 @@ impl FastRegType {
                 cell_init,
             } => Self::closure(fn_id, nuv, cell_init, wide),
             other => {
-                let idx = wide.len() as u32;
-                wide.push(other);
+                let idx = intern_wide(wide, other);
                 Self {
                     tag: TAG_WIDE,
                     aux: 0,
@@ -161,7 +172,7 @@ impl FastRegType {
     }
 
     #[inline(always)]
-    pub(super) fn to_reg_type(self, wide: &[RegType]) -> RegType {
+    pub(crate) fn to_reg_type(self, wide: &[RegType]) -> RegType {
         match self.tag {
             TAG_ANY => RegType::Any,
             TAG_OBJECT => RegType::Object,
@@ -333,10 +344,9 @@ impl InitialType {
     }
 }
 
-/// Slot 256 is permanently `FastRegType::ANY`, giving branchless zero-bounds-check reads
-/// for any `u8` register index or sentinel `256` ("no operand check").
+/// Fixed 256-slot register array giving zero-bounds-check indexing for every `u8` register.
 pub(super) struct RegState<'a, const NARROW_REGS: bool> {
-    pub(super) regs: &'a mut [FastRegType; 257],
+    pub(super) regs: &'a mut [FastRegType; 256],
     pub(super) nr: usize,
     pub(super) masks: RegMasks,
     pub(super) initial: &'a mut [Option<InitialType>],
@@ -349,16 +359,15 @@ impl<'a, const NARROW_REGS: bool> RegState<'a, NARROW_REGS> {
         nr: usize,
         single_block: bool,
     ) -> Self {
-        if buf.len() != 257 {
-            buf.resize(257, FastRegType::ANY);
+        if buf.len() != 256 {
+            buf.resize(256, FastRegType::ANY);
         }
         buf[..nr].fill(FastRegType::ANY);
-        buf[256] = FastRegType::ANY;
         initial_buf.clear();
         if !single_block {
             initial_buf.resize(nr, None);
         }
-        let regs: &'a mut [FastRegType; 257] = buf.as_mut_slice().try_into().unwrap();
+        let regs: &'a mut [FastRegType; 256] = buf.as_mut_slice().try_into().unwrap();
         Self {
             regs,
             nr,
@@ -457,52 +466,72 @@ impl<'a, const NARROW_REGS: bool> RegState<'a, NARROW_REGS> {
 // @ref LLP 0007.012#2.3 — Capturing the PC in per-instruction closures
 // forced stack stores even for opcodes with no operand checks. Only the
 // ordinary JS value gate needs to be inlined at every call site.
-pub(super) struct OperandChecks<'a> {
-    pub(super) func_id: u32,
-    pub(super) child_demands: DemandMap<'a>,
-    pub(super) enforce_complete: bool,
+pub(crate) struct OperandChecks<'a> {
+    pub(crate) func_id: u32,
+    pub(crate) child_demands: DemandMap<'a>,
+    pub(crate) enforce_complete: bool,
 }
 
 impl OperandChecks<'_> {
     #[inline(always)]
-    pub(super) fn js(
+    pub(crate) fn js(
         &self,
         pc: usize,
         ty: FastRegType,
         wide: &[RegType],
         demands: &mut UpvalDemands,
     ) -> Result<(), VerifyError> {
+        // Every fast branch still delegates the admissibility decision to the Verus-proved
+        // `verify_core::check_js_val_operand_kind` (`#[inline(always)]`) so constant variants
+        // fold cleanly while preserving the single-source proof boundary.
         if ty.tag < TAG_CELL {
-            return Ok(());
+            let rt = match ty.tag {
+                TAG_ANY => RegType::Any,
+                TAG_OBJECT => RegType::Object,
+                _ => RegType::ConstStr(ty.payload),
+            };
+            if matches!(
+                check_js_val_operand_kind(rt, demands.cell, self.enforce_complete, true),
+                JsValCheckResult::Ok
+            ) {
+                return Ok(());
+            }
         }
         if ty.tag == TAG_UPVAL {
-            let u = ty.payload;
-            if u < 64 {
-                let bit = 1u64 << u;
-                if (demands.cell.w0 & bit) == 0 {
-                    demands.value.w0 |= bit;
-                    return Ok(());
-                }
-            }
-        } else if ty.tag == TAG_CLOSURE_SMALL {
-            if !self.enforce_complete {
+            let rt = RegType::Upval(ty.payload as u8);
+            if let JsValCheckResult::DemandUpvalValue(u) =
+                check_js_val_operand_kind(rt, demands.cell, self.enforce_complete, true)
+            {
+                demands.value.set(u);
                 return Ok(());
             }
-            let req = self
-                .child_demands
-                .get(u32::from(ty.fn_id))
-                .unwrap_or_default()
-                .cell;
-            if (req.w0 & !u64::from(ty.payload)) == 0 && (req.w1 | req.w2 | req.w3) == 0 {
+            return self.js_slow(pc, rt, demands);
+        }
+        if ty.tag == TAG_CLOSURE_SMALL {
+            let cfn = u32::from(ty.fn_id);
+            let cell_init = UpvalMask {
+                w0: u64::from(ty.payload),
+                w1: 0,
+                w2: 0,
+                w3: 0,
+            };
+            let closed_init = if self.enforce_complete {
+                is_closure_initialized(cfn, cell_init, self.child_demands)
+            } else {
+                true
+            };
+            let rt = RegType::Closure {
+                fn_id: cfn,
+                nuv: ty.aux,
+                cell_init,
+            };
+            if matches!(
+                check_js_val_operand_kind(rt, demands.cell, self.enforce_complete, closed_init),
+                JsValCheckResult::Ok
+            ) {
                 return Ok(());
             }
-            return Err(VerifyError::new(
-                "inst.closure_uninit",
-                format!(
-                    "fn {} pc {pc}: closure for fn {} missing cell upvalues",
-                    self.func_id, ty.fn_id
-                ),
-            ));
+            return self.js_slow(pc, rt, demands);
         }
         self.js_slow(pc, ty.to_reg_type(wide), demands)
     }
@@ -557,7 +586,7 @@ impl OperandChecks<'_> {
     }
 
     #[inline(always)]
-    pub(super) fn cell(
+    pub(crate) fn cell(
         &self,
         pc: usize,
         ty: FastRegType,
@@ -565,17 +594,21 @@ impl OperandChecks<'_> {
         demands: &mut UpvalDemands,
     ) -> Result<(), VerifyError> {
         if ty.tag == TAG_CELL {
-            return Ok(());
-        }
-        if ty.tag == TAG_UPVAL {
-            let u = ty.payload;
-            if u < 64 {
-                let bit = 1u64 << u;
-                if (demands.value.w0 & bit) == 0 {
-                    demands.cell.w0 |= bit;
-                    return Ok(());
-                }
+            if matches!(
+                check_cell_operand_kind(RegType::Cell, demands.value),
+                CellCheckResult::OkCell
+            ) {
+                return Ok(());
             }
+        } else if ty.tag == TAG_UPVAL {
+            let rt = RegType::Upval(ty.payload as u8);
+            if let CellCheckResult::DemandUpvalCell(u) =
+                check_cell_operand_kind(rt, demands.value)
+            {
+                demands.cell.set(u);
+                return Ok(());
+            }
+            return self.cell_slow(pc, rt, demands);
         }
         self.cell_slow(pc, ty.to_reg_type(wide), demands)
     }

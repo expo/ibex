@@ -3,11 +3,12 @@
 use super::*;
 
 #[path = "verify_state.rs"]
-mod state;
+#[cfg_attr(test, allow(dead_code))]
+pub(super) mod state;
 pub(super) use state::AnalyzeScratch;
 use state::{
     ANALYZE_SCRATCH, AnalyzeScratchGuard, FastRegType, OperandChecks, RegColumns, RegMasks,
-    RegState, TAG_CELL, TAG_CLOSURE_SMALL, TAG_CONST_STR, TAG_OBJECT,
+    RegState, TAG_CELL, TAG_CLOSURE_SMALL, TAG_CONST_STR,
 };
 
 #[derive(Clone, Copy)]
@@ -21,6 +22,14 @@ impl<'a> DemandMap<'a> {
         local: None,
         cache: None,
     };
+
+    #[cfg(test)]
+    pub(super) const fn with_cache(cache: &'a VerifyCache) -> Self {
+        Self {
+            local: None,
+            cache: Some(cache),
+        }
+    }
 
     #[inline(always)]
     fn get(&self, fn_id: u32) -> Option<UpvalDemands> {
@@ -913,7 +922,7 @@ fn analyze_fn_types_inner<const SINGLE_BLOCK: bool, const NARROW_REGS: bool>(
                 }
                 Opcode::PutOwnBySlot => {
                     let obj_ty = state.get(ins[1] as usize);
-                    if obj_ty.tag != TAG_OBJECT {
+                    if !is_valid_put_own_by_slot_obj(obj_ty.to_reg_type(wide)) {
                         return Err(VerifyError::new(
                             "inst.object_type",
                             format!(

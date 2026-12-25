@@ -18,17 +18,39 @@ use super::*;
 use crate::pack_meta::ExcDirCursor;
 use verify_types::AnalyzeScratch;
 
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(super) enum ReverseOutcome {
+    Verified,
+    CursorFallback,
+    Rejected,
+}
+
 /// Eagerly Stage-2 verify every function `0..module.header.num_functions` in `module`.
 ///
 /// Produces identical accept/reject outcomes and identical first-error precedence as calling
 /// [`verify_function_cached`] for `0..module.header.num_functions`.
 pub fn verify_module_all(module: &ModuleView<'_>) -> Result<(), VerifyError> {
+    match verify_module_all_reverse(module) {
+        ReverseOutcome::Verified => Ok(()),
+        ReverseOutcome::CursorFallback => verify_module_all_forward(module),
+        ReverseOutcome::Rejected => {
+            let res = verify_module_all_forward(module);
+            debug_assert!(
+                res.is_err(),
+                "verify_module_all reverse pass rejected a module that forward verification accepted"
+            );
+            res
+        }
+    }
+}
+
+pub(super) fn verify_module_all_reverse(module: &ModuleView<'_>) -> ReverseOutcome {
     let nf = module.header.num_functions;
     if nf == 0 {
-        return Ok(());
+        return ReverseOutcome::Verified;
     }
     let Some(mut exc_cursor) = ExcDirCursor::new(module.bytes, &module.header) else {
-        return verify_module_all_forward(module);
+        return ReverseOutcome::CursorFallback;
     };
     let mut cache = VerifyCache::new_dense(nf as usize);
     let mut struct_scratch = StructScratch::default();
@@ -37,7 +59,7 @@ pub fn verify_module_all(module: &ModuleView<'_>) -> Result<(), VerifyError> {
     for fn_id in (0..nf).rev() {
         if cache.verified_child(fn_id) {
             if !exc_cursor.skip_desc(fn_id) {
-                return verify_module_all_forward(module);
+                return ReverseOutcome::CursorFallback;
             }
             continue;
         }
@@ -47,7 +69,7 @@ pub fn verify_module_all(module: &ModuleView<'_>) -> Result<(), VerifyError> {
             &mut struct_scratch,
             Some(&mut exc_cursor),
         ) else {
-            return verify_module_all_forward(module);
+            return ReverseOutcome::Rejected;
         };
         if !meta.needs_type_analysis {
             if meta.num_upvalues > 0 {
@@ -64,7 +86,7 @@ pub fn verify_module_all(module: &ModuleView<'_>) -> Result<(), VerifyError> {
                 None,
                 &mut analyze_scratch,
             ) else {
-                return verify_module_all_forward(module);
+                return ReverseOutcome::Rejected;
             };
             if meta.num_upvalues > 0 {
                 cache.set(fn_id, demands, false);
@@ -84,7 +106,7 @@ pub fn verify_module_all(module: &ModuleView<'_>) -> Result<(), VerifyError> {
                 Some(&cache),
                 &mut analyze_scratch,
             ) else {
-                return verify_module_all_forward(module);
+                return ReverseOutcome::Rejected;
             };
             if meta.num_upvalues > 0 {
                 cache.set(fn_id, demands, false);
@@ -101,10 +123,13 @@ pub fn verify_module_all(module: &ModuleView<'_>) -> Result<(), VerifyError> {
         )
         .is_err()
         {
-            return verify_module_all_forward(module);
+            return ReverseOutcome::Rejected;
         }
     }
-    Ok(())
+    if !exc_cursor.is_exhausted() {
+        return ReverseOutcome::CursorFallback;
+    }
+    ReverseOutcome::Verified
 }
 
 #[cold]

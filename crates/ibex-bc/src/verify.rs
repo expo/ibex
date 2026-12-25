@@ -20,7 +20,7 @@ use crate::verify_core::{
     CellCheckResult, JsValCheckResult, RegType, UpvalMask, check_builtin_window, check_call_window,
     check_cell_operand_kind, check_exc_handler_bounds, check_js_val_operand_kind,
     check_jump_target_in_bounds, check_num_regs_and_params, check_reg_in_bounds, check_table_range,
-    join_reg_type_core,
+    is_valid_put_own_by_slot_obj, join_reg_type_core,
 };
 use std::collections::VecDeque;
 
@@ -1005,43 +1005,73 @@ fn verify_function_structure_with_exc(
         }
         // Inline fast paths for the highest-frequency special opcodes when in-bounds.
         if len != 0 && pc + len <= code_len {
+            const OP_JMP: u8 = Opcode::Jmp as u8;
+            const OP_JMP8: u8 = Opcode::Jmp8 as u8;
+            const OP_JTRUE: u8 = Opcode::JTrue as u8;
+            const OP_JFALSE: u8 = Opcode::JFalse as u8;
+            const OP_JNULLISH: u8 = Opcode::JNullish as u8;
+            const OP_JNOT_NULLISH: u8 = Opcode::JNotNullish as u8;
+            const OP_JTRUE8: u8 = Opcode::JTrue8 as u8;
+            const OP_JFALSE8: u8 = Opcode::JFalse8 as u8;
+            const OP_JNULLISH8: u8 = Opcode::JNullish8 as u8;
+            const OP_JNOT_NULLISH8: u8 = Opcode::JNotNullish8 as u8;
+            const OP_JLESS8: u8 = Opcode::JLess8 as u8;
+            const OP_JLESS_N8: u8 = Opcode::JLessN8 as u8;
+            const OP_JLE_N8: u8 = Opcode::JLeN8 as u8;
+            const OP_JSTRICT_EQ8: u8 = Opcode::JStrictEq8 as u8;
+            const OP_JSTRICT_NEQ8: u8 = Opcode::JStrictNeq8 as u8;
+            const OP_INC_AND_JLESS_N8: u8 = Opcode::IncAndJLessN8 as u8;
+            const OP_JSTRICT_EQ_I8_8: u8 = Opcode::JStrictEqI8_8 as u8;
+            const OP_JSTRICT_NEQ_I8_8: u8 = Opcode::JStrictNeqI8_8 as u8;
+            const OP_NEW_CLOSURE: u8 = Opcode::NewClosure as u8;
+            const OP_NEW_CLOSURE8: u8 = Opcode::NewClosure8 as u8;
+            const OP_NEW_CLOSURE0: u8 = Opcode::NewClosure0 as u8;
+            const OP_NEW_CLOSURE0_8: u8 = Opcode::NewClosure0_8 as u8;
+            const OP_NEW_CLOSURE1: u8 = Opcode::NewClosure1 as u8;
+            const OP_NEW_CLOSURE1_8: u8 = Opcode::NewClosure1_8 as u8;
+            const OP_DEFINE_OWN: u8 = Opcode::DefineOwn as u8;
+            const OP_CALL: u8 = Opcode::Call as u8;
+            const OP_CONSTRUCT: u8 = Opcode::Construct as u8;
+            const OP_GET_UPVALS: u8 = Opcode::GetUpvals as u8;
             let handled = match b {
-                0x30 /* Jmp */ => {
+                OP_JMP => {
                     let rel = i16::from_le_bytes([code[pc + 1], code[pc + 2]]) as isize;
                     jumps.push((pc, rel));
                     true
                 }
-                0x74 /* Jmp8 */ => {
+                OP_JMP8 => {
                     jumps.push((pc, (code[pc + 1] as i8) as isize));
                     true
                 }
-                0x32 /* JTrue */ | 0x33 /* JFalse */ | 0x9B /* JNullish */
-                | 0x9D /* JNotNullish */
+                OP_JTRUE | OP_JFALSE | OP_JNULLISH | OP_JNOT_NULLISH
                     if (code[pc + 1] as usize) < nr =>
                 {
                     let rel = i16::from_le_bytes([code[pc + 2], code[pc + 3]]) as isize;
                     jumps.push((pc, rel));
                     true
                 }
-                0x75 /* JTrue8 */ | 0x76 /* JFalse8 */ | 0x9C /* JNullish8 */
-                | 0x9E /* JNotNullish8 */
+                OP_JTRUE8 | OP_JFALSE8 | OP_JNULLISH8 | OP_JNOT_NULLISH8
                     if (code[pc + 1] as usize) < nr =>
                 {
                     jumps.push((pc, (code[pc + 2] as i8) as isize));
                     true
                 }
-                // JLess8, JLessN8, JLeN8, JStrictEq8, JStrictNeq8, IncAndJLessN8
-                0x77..=0x7C if (code[pc + 1] as usize) < nr && (code[pc + 2] as usize) < nr => {
-                    jumps.push((pc, (code[pc + 3] as i8) as isize));
-                    true
-                }
-                0x7D /* JStrictEqI8_8 */ | 0x7E /* JStrictNeqI8_8 */
-                    if (code[pc + 1] as usize) < nr =>
+                OP_JLESS8
+                | OP_JLESS_N8
+                | OP_JLE_N8
+                | OP_JSTRICT_EQ8
+                | OP_JSTRICT_NEQ8
+                | OP_INC_AND_JLESS_N8
+                    if (code[pc + 1] as usize) < nr && (code[pc + 2] as usize) < nr =>
                 {
                     jumps.push((pc, (code[pc + 3] as i8) as isize));
                     true
                 }
-                0x50 /* NewClosure */ if (code[pc + 1] as usize) < nr => {
+                OP_JSTRICT_EQ_I8_8 | OP_JSTRICT_NEQ_I8_8 if (code[pc + 1] as usize) < nr => {
+                    jumps.push((pc, (code[pc + 3] as i8) as isize));
+                    true
+                }
+                OP_NEW_CLOSURE if (code[pc + 1] as usize) < nr => {
                     let target_fn = u16::from_le_bytes([code[pc + 2], code[pc + 3]]) as u32;
                     if let Some(target_upvals) = module.function_num_upvalues(target_fn)
                         && (code[pc + 4] as u16) >= target_upvals
@@ -1054,7 +1084,7 @@ fn verify_function_structure_with_exc(
                         false
                     }
                 }
-                0x8B /* NewClosure8 */ if (code[pc + 1] as usize) < nr => {
+                OP_NEW_CLOSURE8 if (code[pc + 1] as usize) < nr => {
                     let target_fn = code[pc + 2] as u32;
                     if let Some(target_upvals) = module.function_num_upvalues(target_fn)
                         && (code[pc + 3] as u16) >= target_upvals
@@ -1067,20 +1097,16 @@ fn verify_function_structure_with_exc(
                         false
                     }
                 }
-                0x89 /* NewClosure0 */ | 0x8A /* NewClosure0_8 */
-                    if (code[pc + 1] as usize) < nr =>
-                {
-                    let target_fn = if b == 0x89 {
+                OP_NEW_CLOSURE0 | OP_NEW_CLOSURE0_8 if (code[pc + 1] as usize) < nr => {
+                    let target_fn = if b == OP_NEW_CLOSURE0 {
                         u16::from_le_bytes([code[pc + 2], code[pc + 3]]) as u32
                     } else {
                         code[pc + 2] as u32
                     };
                     module.function_num_upvalues(target_fn) == Some(0)
                 }
-                0x59 /* NewClosure1 */ | 0x8C /* NewClosure1_8 */
-                    if (code[pc + 1] as usize) < nr =>
-                {
-                    let (target_fn, uv_reg) = if b == 0x59 {
+                OP_NEW_CLOSURE1 | OP_NEW_CLOSURE1_8 if (code[pc + 1] as usize) < nr => {
+                    let (target_fn, uv_reg) = if b == OP_NEW_CLOSURE1 {
                         (
                             u16::from_le_bytes([code[pc + 2], code[pc + 3]]) as u32,
                             code[pc + 4] as usize,
@@ -1100,7 +1126,7 @@ fn verify_function_structure_with_exc(
                         false
                     }
                 }
-                0xA2 /* DefineOwn */ => {
+                OP_DEFINE_OWN => {
                     let flags = code[pc + 4];
                     (code[pc + 1] as usize) < nr
                         && (code[pc + 2] as usize) < nr
@@ -1108,13 +1134,13 @@ fn verify_function_structure_with_exc(
                         && flags < DEFINE_FLAGS_END
                         && (flags & DEFINE_KIND_MASK) != 3
                 }
-                0x56 /* Call */ | 0x57 /* Construct */
+                OP_CALL | OP_CONSTRUCT
                     if (code[pc + 1] as usize) < nr
                         && check_call_window(code[pc + 2], code[pc + 3], nr) =>
                 {
                     true
                 }
-                0x8D /* GetUpvals */ => {
+                OP_GET_UPVALS => {
                     let dst = code[pc + 1] as usize;
                     let start = code[pc + 2] as usize;
                     let count = code[pc + 3] as usize;

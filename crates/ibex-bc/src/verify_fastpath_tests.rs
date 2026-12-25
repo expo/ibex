@@ -519,6 +519,10 @@ fn verify_module_all_matches_forward_on_dag_cycles_wide_upvals_and_wide_regs() {
     b.set_entry(f0);
     let bytes = b.finish();
     let view = verify_module_header(&bytes).unwrap();
+    assert_eq!(
+        super::super::verify_module::verify_module_all_reverse(&view),
+        super::super::verify_module::ReverseOutcome::Verified
+    );
     verify_module_all(&view).unwrap();
     let mut cache = VerifyCache::new(5);
     for id in 0..5 {
@@ -528,11 +532,15 @@ fn verify_module_all_matches_forward_on_dag_cycles_wide_upvals_and_wide_regs() {
 
 #[test]
 fn verify_module_all_preserves_forward_first_error_and_cleared_exc_flag() {
-    // Multi-error module: fn 0 has `inst.reg`, fn 1 has `inst.cell_escape`.
+    // Multi-error module: fn 0 has `inst.reg` (padded with 5 trailing RetUndef bytes so
+    // `pc + 6 <= code_len` exercises `FAST_PASS1`), fn 1 has `inst.cell_escape`.
     // Even though `verify_module_all` walks in reverse fn_id order, it must replay
     // forward and report fn 0's `inst.reg` error.
     let mut bad0 = Emitter::new();
     bad0.emit_u8(Opcode::Ret, 5); // reg 5 >= num_regs 2
+    for _ in 0..3 {
+        bad0.emit_u8(Opcode::LoadZero, 0);
+    }
 
     let mut bad1 = Emitter::new();
     bad1.emit_u8(Opcode::LoadZero, 0);
@@ -547,6 +555,10 @@ fn verify_module_all_preserves_forward_first_error_and_cleared_exc_flag() {
     b.set_entry(f0);
     let bytes = b.finish();
     let view = verify_module_header(&bytes).unwrap();
+    assert_eq!(
+        super::super::verify_module::verify_module_all_reverse(&view),
+        super::super::verify_module::ReverseOutcome::Rejected
+    );
     let err_all = verify_module_all(&view).unwrap_err();
     let err_fwd = verify_function(&view, 0).unwrap_err();
     assert_eq!(err_all.kind, "inst.reg");
@@ -583,4 +595,223 @@ fn verify_module_all_preserves_forward_first_error_and_cleared_exc_flag() {
     exc_bytes[funcs_off + 3] &= !0x40;
     let exc_view = verify_module_header(&exc_bytes).unwrap();
     assert_eq!(verify_module_all(&exc_view).unwrap_err().kind, "func.exc");
+}
+
+#[test]
+fn verify_module_all_exc_cursor_skips_verified_child_and_mixed_handlers() {
+    // fn 2 (highest id, verified first in reverse order) captures fn 0 (lower id, with a
+    // handler), causing `verify_heap_operands_with_scratch` to verify fn 0 early and mark
+    // `verified_child(0) = true`. Later in the reverse walk, fn 1 has no handlers, and when
+    // the walk reaches fn 0, `cache.verified_child(0)` is true so `exc_cursor.skip_desc(0)`
+    // must consume fn 0's exception directory entry and leave the cursor exhausted.
+    let mut e0 = Emitter::new();
+    let ts0 = e0.pos() as u32;
+    e0.emit_u8_u8(Opcode::GetUpval, 0, 0);
+    e0.emit_u8_u8(Opcode::LoadCell, 1, 0);
+    let te0 = e0.pos() as u32;
+    e0.emit_u8(Opcode::Ret, 1);
+    let hp0 = e0.pos() as u32;
+    e0.emit_u8(Opcode::Ret, 2);
+
+    let mut e1 = Emitter::new();
+    e1.emit_u8(Opcode::LoadOne, 0);
+    e1.emit_u8(Opcode::Ret, 0);
+
+    let mut e2 = Emitter::new();
+    let ts2 = e2.pos() as u32;
+    e2.emit_u8(Opcode::LoadZero, 0);
+    e2.emit_u8_u8(Opcode::NewCell, 1, 0);
+    e2.emit_u8_u16_u8(Opcode::NewClosure1, 2, 0, 1);
+    let te2 = e2.pos() as u32;
+    e2.emit_u8(Opcode::Ret, 2);
+    let hp2 = e2.pos() as u32;
+    e2.emit_u8(Opcode::Ret, 3);
+
+    let mut b = ModuleBuilder::new();
+    let n0 = b.intern_string("child_with_exc");
+    let n1 = b.intern_string("mid_no_exc");
+    let n2 = b.intern_string("parent_with_exc");
+    b.add_function(FuncBuild {
+        name_str: n0,
+        num_regs: 3,
+        num_params: 0,
+        num_ics: 0,
+        num_upvalues: 1,
+        flags: 0,
+        code: e0.finish(),
+        handlers: vec![ExceptionHandler {
+            try_start: ts0,
+            try_end: te0,
+            handler_pc: hp0,
+            exc_reg: 2,
+            pad: 0,
+        }],
+    });
+    b.add_function(fn_build(n1, 1, 0, e1.finish()));
+    let f2 = u32::from(b.add_function(FuncBuild {
+        name_str: n2,
+        num_regs: 4,
+        num_params: 0,
+        num_ics: 0,
+        num_upvalues: 0,
+        flags: 0,
+        code: e2.finish(),
+        handlers: vec![ExceptionHandler {
+            try_start: ts2,
+            try_end: te2,
+            handler_pc: hp2,
+            exc_reg: 3,
+            pad: 0,
+        }],
+    }));
+    b.set_entry(f2);
+    let bytes = b.finish();
+    let view = verify_module_header(&bytes).unwrap();
+    assert_eq!(
+        super::super::verify_module::verify_module_all_reverse(&view),
+        super::super::verify_module::ReverseOutcome::Verified
+    );
+    verify_module_all(&view).unwrap();
+}
+
+#[test]
+fn fast_reg_type_roundtrip_wide_dedup_and_verify_core_parity() {
+    use super::super::verify_types::DemandMap;
+    use super::super::verify_types::state::{FastRegType, OperandChecks};
+
+    let mut wide = Vec::new();
+    let mut m31 = UpvalMask::EMPTY;
+    m31.set(31);
+    let mut m32 = UpvalMask::EMPTY;
+    m32.set(32);
+    let mut m63 = UpvalMask::EMPTY;
+    m63.set(63);
+    let mut m64 = UpvalMask::EMPTY;
+    m64.set(64);
+    let mut m255 = UpvalMask::EMPTY;
+    m255.set(255);
+
+    let boundary_types = [
+        RegType::Any,
+        RegType::Object,
+        RegType::ConstStr(0),
+        RegType::ConstStr(u32::MAX),
+        RegType::Cell,
+        RegType::Conflict,
+        RegType::UninitClosure,
+        RegType::Upval(0),
+        RegType::Upval(31),
+        RegType::Upval(32),
+        RegType::Upval(63),
+        RegType::Upval(64),
+        RegType::Upval(255),
+        RegType::MaybeUpvals(m31),
+        RegType::MaybeUpvals(m32),
+        RegType::MaybeUpvals(m63),
+        RegType::MaybeUpvals(m64),
+        RegType::MaybeUpvals(m255),
+        RegType::Closure { fn_id: 0, nuv: 32, cell_init: m31 },
+        RegType::Closure { fn_id: 65535, nuv: 32, cell_init: m31 },
+        RegType::Closure { fn_id: 65536, nuv: 1, cell_init: UpvalMask::EMPTY },
+        RegType::Closure { fn_id: 1, nuv: 33, cell_init: m32 },
+    ];
+    for &rt in &boundary_types {
+        let fast = FastRegType::from_reg_type(rt, &mut wide);
+        assert_eq!(fast.to_reg_type(&wide), rt);
+    }
+    // Re-encoding wide values must deduplicate instead of growing `wide`.
+    let wide_len_after_first = wide.len();
+    assert!(wide_len_after_first > 0);
+    for &rt in &boundary_types {
+        let fast = FastRegType::from_reg_type(rt, &mut wide);
+        assert_eq!(fast.to_reg_type(&wide), rt);
+    }
+    assert_eq!(wide.len(), wide_len_after_first);
+
+    // Exhaustive `js` and `cell` parity against `verify_core` across boundary upvalues.
+    let mut cache = VerifyCache::new(4);
+    let mut req_demands = UpvalDemands::EMPTY;
+    req_demands.cell.set(0);
+    cache.set(2, req_demands, true);
+    let checks = OperandChecks {
+        func_id: 0,
+        child_demands: DemandMap::with_cache(&cache),
+        enforce_complete: true,
+    };
+    let check_types = [
+        RegType::Any,
+        RegType::Object,
+        RegType::ConstStr(7),
+        RegType::Cell,
+        RegType::Conflict,
+        RegType::UninitClosure,
+        RegType::Upval(0),
+        RegType::Upval(31),
+        RegType::Upval(32),
+        RegType::Upval(63),
+        RegType::Upval(64),
+        RegType::Upval(255),
+        RegType::MaybeUpvals(m31),
+        RegType::MaybeUpvals(m64),
+        RegType::Closure { fn_id: 2, nuv: 1, cell_init: UpvalMask::EMPTY },
+        RegType::Closure { fn_id: 2, nuv: 1, cell_init: UpvalMask::EMPTY.with_bit(0) },
+        RegType::Closure { fn_id: 2, nuv: 33, cell_init: UpvalMask::EMPTY },
+    ];
+    let demand_states = [
+        UpvalDemands::EMPTY,
+        UpvalDemands { cell: m31.bitor(m64).with_bit(0), value: UpvalMask::EMPTY },
+        UpvalDemands { cell: UpvalMask::EMPTY, value: m31.bitor(m64).with_bit(0) },
+    ];
+    for &rt in &check_types {
+        let fast = FastRegType::from_reg_type(rt, &mut wide);
+        for &init_d in &demand_states {
+            let mut d_fast = init_d;
+            let got_js = checks.js(0, fast, &wide, &mut d_fast);
+            let closure_init = match rt {
+                RegType::Closure { fn_id, cell_init, .. } => {
+                    super::super::verify_types::is_closure_initialized(
+                        fn_id,
+                        cell_init,
+                        checks.child_demands,
+                    )
+                }
+                _ => true,
+            };
+            let core_js = check_js_val_operand_kind(rt, init_d.cell, true, closure_init);
+            let mut d_core = init_d;
+            let expected_js_ok = match core_js {
+                JsValCheckResult::Ok => true,
+                JsValCheckResult::DemandUpvalValue(u) => {
+                    d_core.value.set(u);
+                    true
+                }
+                JsValCheckResult::DemandUpvalValues(m) => {
+                    d_core.value = d_core.value.bitor(m);
+                    true
+                }
+                _ => false,
+            };
+            assert_eq!(got_js.is_ok(), expected_js_ok, "js mismatch on {rt:?}");
+            if expected_js_ok {
+                assert_eq!(d_fast, d_core, "js demands mismatch on {rt:?}");
+            }
+
+            let mut d_cell_fast = init_d;
+            let got_cell = checks.cell(0, fast, &wide, &mut d_cell_fast);
+            let core_cell = check_cell_operand_kind(rt, init_d.value);
+            let mut d_cell_core = init_d;
+            let expected_cell_ok = match core_cell {
+                CellCheckResult::OkCell => true,
+                CellCheckResult::DemandUpvalCell(u) => {
+                    d_cell_core.cell.set(u);
+                    true
+                }
+                _ => false,
+            };
+            assert_eq!(got_cell.is_ok(), expected_cell_ok, "cell mismatch on {rt:?}");
+            if expected_cell_ok {
+                assert_eq!(d_cell_fast, d_cell_core, "cell demands mismatch on {rt:?}");
+            }
+        }
+    }
 }

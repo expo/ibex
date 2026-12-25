@@ -239,8 +239,9 @@ impl<'a> ExcDirCursor<'a> {
         })
     }
 
-    /// Decode handlers for `func_id` (strictly descending order). Returns `None` if the directory
-    /// is unsorted or out of sync so the caller can fail closed or fall back.
+    /// Decode handlers for `func_id` (strictly descending order). Returns `None` if an entry
+    /// ahead of `func_id` was skipped (`next_fid > func_id`); callers must also verify
+    /// [`Self::is_exhausted`] after iterating down to `0` to detect unsorted directories.
     #[inline]
     pub(crate) fn decode_desc_into(
         &mut self,
@@ -282,6 +283,12 @@ impl<'a> ExcDirCursor<'a> {
             rd_u32(self.bytes, self.dir_off + (idx - 1) * 8)
         };
         true
+    }
+
+    /// True once every directory entry has been consumed by descending `func_id` visits.
+    #[inline]
+    pub(crate) fn is_exhausted(&self) -> bool {
+        self.pos == 0
     }
 }
 

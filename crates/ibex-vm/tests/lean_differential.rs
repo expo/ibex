@@ -1400,9 +1400,31 @@ fn lean_and_rust_verifiers_agree_on_generated_boundary_vectors() {
         }
     }
 
+    // Also test every non-truncated, non-jump-target boundary vector with 5 extra trailing
+    // `RetUndef` bytes so short opcodes (<= 4 bytes) exercise the `pc + 6 <= code_len`
+    // `FAST_PASS1` window in addition to the unpadded tail path.
+    let mut padded_cases = Vec::with_capacity(cases.len());
+    for c in &cases {
+        if !matches!(
+            c.expect_rust_err_kind,
+            Some("inst.truncated" | "inst.jump_target" | "func.fallthrough")
+        ) {
+            let mut code = c.code.clone();
+            code.extend_from_slice(&[Opcode::RetUndef as u8; 5]);
+            padded_cases.push(LeanCase {
+                desc: format!("{}.padded_fast_pass1", c.desc),
+                code,
+                expect_rust_ok: c.expect_rust_ok,
+                expect_lean_ok: c.expect_lean_ok,
+                expect_rust_err_kind: c.expect_rust_err_kind,
+            });
+        }
+    }
+    cases.extend(padded_cases);
+
     assert!(
-        cases.len() > 400,
-        "expected comprehensive boundary vector suite (>400 vectors), got {}",
+        cases.len() > 800,
+        "expected comprehensive boundary vector suite (>800 vectors), got {}",
         cases.len()
     );
 
