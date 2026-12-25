@@ -136,7 +136,7 @@ int ibex_try_array_hof_fast(
 
     uint32_t cb_argc = (nbid == BID_ARRAY_REDUCE) ? 4u : 3u;
     uint32_t cb_nregs = cfm->num_regs > cb_argc ? cfm->num_regs : cb_argc;
-    if (__builtin_expect(fp + 2 >= vm->frames_end
+    if (__builtin_expect(fp + 2 >= vm->frames_end || ibex_native_stack_low(vm)
         || (size_t)(vm->reg_stack_end - (fp->regs + fp->num_regs)) < 5u + (size_t)cb_nregs, 0)) return 0;
 
     if (needs_out && len <= 256u) {

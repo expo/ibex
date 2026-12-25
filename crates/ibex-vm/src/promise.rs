@@ -683,6 +683,7 @@ pub(crate) fn drain_microtasks_stepped(
             vm.state.vm_ptr = (vm as *mut Vm) as *mut core::ffi::c_void;
             let base_fp = vm.roots.frames.as_mut_ptr();
             let base_regs = vm.roots.reg_stack.as_mut_ptr() as *mut u64;
+            vm.watch_native_stack();
             vm.roots.active_frames = 1;
             // @ref LLP 0007.021#25-pure-c-microtask-staging-queue-for-fulfilled-awaitpromisethen572-abirs-dispatch_abih-vmrs-promisers-dispatch_fast_w18c-dispatch_callincc — preserve FIFO across JS callbacks
             // A callback can queue a Rust job and then stage a later await in C.

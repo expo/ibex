@@ -326,6 +326,7 @@ impl Vm {
                 mod_id,
             };
         }
+        self.watch_native_stack();
         self.roots.active_frames = 1;
         self.state.fp = frame_ptr;
         self.state.entry_fp = frame_ptr;
@@ -462,6 +463,9 @@ impl Vm {
         self.sync_heap_from_state();
 
         let prev_active = self.roots.active_frames;
+        if prev_active == 0 {
+            self.watch_native_stack();
+        }
         let prev_entry_fp = self.state.entry_fp;
         let prev_fp = self.state.fp;
         let prev_cur_ip = self.state.cur_ip;
@@ -480,7 +484,7 @@ impl Vm {
             || prev_active + 1 >= self.roots.frames.len()
             // Each host-to-JS entry consumes native stack, unlike JS frame pushes.
             || self.nested_rust_depth >= crate::vm::MAX_NATIVE_REENTRIES
-            || self.nested_rust_depth >= Self::SPREAD_STACK_GUARD.1 && self.native_stack_low() == Some(true)
+            || self.native_stack_low()
         {
             let err = self.make_range_error("Maximum call stack size exceeded");
             self.roots.pending_exception = err;

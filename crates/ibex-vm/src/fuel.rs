@@ -1021,6 +1021,7 @@ impl Vm {
                     }
                 }
                 self.sync_state_from_heap();
+                self.watch_native_stack();
 
                 let ip = self.state.cur_ip;
                 let regs_ptr = self.state.paused_regs;

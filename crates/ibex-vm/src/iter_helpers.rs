@@ -363,10 +363,10 @@ thread_local! {
 
 /// @ref LLP 0024.001#21-full-chain-validated-epoch-guard-in-vmstate-iter_proto_clean_epoch — limit nested helpers
 /// A chain steps and closes its source on the native stack, so bound how long it can get.
-/// Unoptimized frames take over half an 8 MiB stack at 1,000, so 500 is the limit without a host check.
+/// Unoptimized frames take over half an 8 MiB stack at 1,000, so 500 is the limit without known stack bounds.
 fn nested<T>(vm: &mut Vm, f: impl FnOnce(&mut Vm) -> Result<T, Value>) -> Result<T, Value> {
     let depth = NESTED.get();
-    if depth % 16 == 15 && vm.native_stack_low().unwrap_or(depth >= 500) {
+    if depth % 16 == 15 && crate::native_stack::low().unwrap_or(depth >= 500) {
         return Err(vm.make_range_error("Maximum call stack size exceeded"));
     }
     NESTED.set(depth + 1);

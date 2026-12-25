@@ -13,6 +13,7 @@
  */
 #include "ibex_isa_gen.h"
 #include "dispatch_abi.h"
+#include "dispatch_native_stack.h"
 #include "dispatch_fast_inline.h"
 #include <math.h>
 #include <stdlib.h>
@@ -695,7 +696,7 @@ int ibex_try_array_flat_map_fast(
         || (cfm->aot_fn != NULL && vm->aot_depth >= IBEX_AOT_MAX_DEPTH), 0)) return 0;
 
     uint32_t cb_nregs = (cfm->num_regs > 3u) ? (uint32_t)cfm->num_regs : 3u;
-    if (__builtin_expect(fp + 2 >= vm->frames_end
+    if (__builtin_expect(fp + 2 >= vm->frames_end || ibex_native_stack_low(vm)
         || (size_t)(vm->reg_stack_end - (fp->regs + fp->num_regs)) < 5u + (size_t)cb_nregs, 0)) return 0;
 
     uint64_t out_arr = ETAG_UNDEFINED;

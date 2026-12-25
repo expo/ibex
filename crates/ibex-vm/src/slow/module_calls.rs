@@ -65,7 +65,7 @@ unsafe extern "C" fn ibex_enter_module(
         || vm.heap.gc_stress
         || vm.memory_exhausted()
         || vm.nested_rust_depth >= crate::vm::MAX_NATIVE_REENTRIES
-        || vm.nested_rust_depth >= Vm::SPREAD_STACK_GUARD.1 && vm.native_stack_low() == Some(true)
+        || vm.native_stack_low()
     {
         return core::ptr::null();
     }

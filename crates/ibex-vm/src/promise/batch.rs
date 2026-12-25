@@ -329,6 +329,7 @@ pub(super) fn drain_verified_jobs(
                     argc: u32::from(!job.host),
                     mod_id,
                 };
+                vm.watch_native_stack();
                 vm.roots.active_frames = 1;
                 vm.state.fp = vm.roots.frames.as_mut_ptr();
                 vm.state.entry_fp = vm.state.fp;
