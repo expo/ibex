@@ -189,6 +189,16 @@ export function init(host, handle, web) {
     silent.delete(s);
     for (const notify of observers) notify();
   };
+  ctx.disposeStream = s => {
+    if (s.closed) return;
+    const abort = Object.assign(new Error("The operation was aborted"), {name:"AbortError",code:"ABORT_ERR"});
+    const completion = new Promise((resolve,reject) => {
+      stream.finished(s,{cleanup:true},err => err && err !== abort ? reject(err) : resolve());
+    });
+    const done = (!(s instanceof Readable) || s._readableEnded) && (!(s instanceof Writable) || s._writableFinished);
+    if (!s._destroyed) s.destroy(done ? undefined : abort);
+    return completion;
+  };
   stream.addAbortSignal = (signal,s) => {
     if (!signal || typeof signal.aborted !== "boolean") throw invalid("signal");
     if (!isNode(s) && !web?.state(s)) throw invalid("stream");

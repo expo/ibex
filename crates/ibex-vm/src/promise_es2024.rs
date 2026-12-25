@@ -8,7 +8,7 @@ use crate::object::{
     alloc_native_fn, alloc_object_with_proto, get_prop_result, put_own_prop_unchecked,
 };
 use crate::promise::{
-    alloc_promise, capability_child, is_promise, make_resolver_pair, perform_promise_then,
+    alloc_promise, capability_child, is_promise, perform_promise_then,
 };
 use crate::proxy::is_callable;
 use crate::string::value_to_bool;
@@ -114,16 +114,9 @@ pub fn new_promise_capability(vm: &mut Vm, ctor: Value) -> Result<PromiseCap, Va
     }
     let default_ctor = Value::from_object(vm.roots.intrinsics.promise_ctor);
     if ctor == default_ctor {
-        let mut scope = vm.root_scope();
-        let p = alloc_promise(scope.vm()).map_err(|_| scope.vm().make_range_error("Out of memory"))?;
-        let h_p = scope.root(Value::from_object(p));
-        let (res, rej) = make_resolver_pair(scope.vm(), p)
-            .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
-        return Ok(PromiseCap {
-            promise: scope.get(h_p),
-            resolve: res,
-            reject: rej,
-        });
+        // @ref LLP 0007.020#24-asyncpromise-c-pipeline-dispatch_callincc-dispatchc-dispatch_fast_w18c-promisers-promise_es2024rs-abirs-dispatch_abih — the resolvers `new Promise` gets
+        let (promise, resolve, reject) = crate::fast_paths_w18::alloc_promise_with_resolvers(vm)?;
+        return Ok(PromiseCap { promise: Value::from_object(promise), resolve, reject });
     }
     let mut scope = vm.root_scope();
     let h_ctor = scope.root(ctor);

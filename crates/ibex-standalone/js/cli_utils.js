@@ -677,6 +677,13 @@ export function init(host, handle, listenerAccess, comparisons) {
       else destroyStream(stream);
       wake();
     }
+    // Shared by all results, which settle one after the other.
+    function deliver(value) {
+      pulling = false;
+      if (waiting.length) wake();
+      return {value,done:false};
+    }
+    function refuse(err) { pulling = false; close(); throw err; }
     return {
       get stream() { return stream; },
       [Symbol.asyncIterator]() { return this; },
@@ -692,11 +699,7 @@ export function init(host, handle, listenerAccess, comparisons) {
           const value = stream.read();
           if (value !== null) {
             pulling = true;
-            return Promise.resolve(value).then(item => {
-              pulling = false;
-              if (waiting.length) wake();
-              return {value:item,done:false};
-            },err => { pulling = false; close(); throw err; });
+            return Promise.resolve(value).then(deliver,refuse);
           }
         }
         return new Promise((resolve,reject) => {
