@@ -725,53 +725,7 @@ fn is_id_continue(cp: u32) -> bool {
 }
 
 fn is_valid_unicode_property_expr(expr: &str, v_mode: bool) -> bool {
-    if expr.is_empty() {
-        return false;
-    }
-    if let Some((name, value)) = expr.split_once('=') {
-        if value.is_empty() {
-            return false;
-        }
-        return matches!(
-            name,
-            "General_Category" | "gc" | "Script" | "sc" | "Script_Extensions" | "scx"
-        );
-    }
-    if expr.starts_with("In") {
-        return false;
-    }
     match expr {
-        "ASCII" | "ASCII_Hex_Digit" | "AHex" | "Alphabetic" | "Alpha" | "Any" | "Assigned"
-        | "Bidi_Control" | "Bidi_C" | "Bidi_Mirrored" | "Bidi_M" | "Case_Ignorable" | "CI"
-        | "Cased" | "Changes_When_Casefolded" | "CWCF" | "Changes_When_Casemapped" | "CWCM"
-        | "Changes_When_Lowercased" | "CWL" | "Changes_When_NFKC_Casefolded" | "CWKCF"
-        | "Changes_When_Titlecased" | "CWT" | "Changes_When_Uppercased" | "CWU" | "Dash"
-        | "Default_Ignorable_Code_Point" | "DI" | "Deprecated" | "Dep" | "Diacritic" | "Dia"
-        | "Emoji" | "Emoji_Component" | "EComp" | "Emoji_Modifier" | "EMod"
-        | "Emoji_Modifier_Base" | "EBase" | "Emoji_Presentation" | "EPres"
-        | "Extended_Pictographic" | "ExtPict" | "Extender" | "Ext" | "Grapheme_Base" | "Gr_Base"
-        | "Grapheme_Extend" | "Gr_Ext" | "Hex_Digit" | "Hex" | "IDS_Binary_Operator" | "IDSB"
-        | "IDS_Trinary_Operator" | "IDST" | "ID_Continue" | "IDC" | "ID_Start" | "IDS"
-        | "Ideographic" | "Ideo" | "Join_Control" | "Join_C" | "Logical_Order_Exception" | "LOE"
-        | "Lowercase" | "Lower" | "Math" | "Noncharacter_Code_Point" | "NChar"
-        | "Pattern_Syntax" | "Pat_Syn" | "Pattern_White_Space" | "Pat_WS" | "Quotation_Mark"
-        | "QMark" | "Radical" | "Regional_Indicator" | "RI" | "Sentence_Terminal" | "STerm"
-        | "Soft_Dotted" | "SD" | "Terminal_Punctuation" | "Term" | "Unified_Ideograph" | "UIdeo"
-        | "Uppercase" | "Upper" | "Variation_Selector" | "VS" | "White_Space" | "WSpace"
-        | "space" | "XID_Continue" | "XIDC" | "XID_Start" | "XIDS"
-        | "L" | "LC" | "Lu" | "Ll" | "Lt" | "Lm" | "Lo" | "M" | "Mn" | "Mc" | "Me"
-        | "N" | "Nd" | "Nl" | "No" | "P" | "Pc" | "Pd" | "Ps" | "Pe" | "Pi" | "Pf" | "Po"
-        | "S" | "Sm" | "Sc" | "Sk" | "So" | "Z" | "Zs" | "Zl" | "Zp"
-        | "C" | "Cc" | "Cf" | "Cs" | "Co" | "Cn"
-        | "Letter" | "Cased_Letter" | "Uppercase_Letter" | "Lowercase_Letter"
-        | "Titlecase_Letter" | "Modifier_Letter" | "Other_Letter" | "Mark" | "Nonspacing_Mark"
-        | "Spacing_Mark" | "Enclosing_Mark" | "Number" | "Decimal_Number" | "Letter_Number"
-        | "Other_Number" | "Punctuation" | "Connector_Punctuation" | "Dash_Punctuation"
-        | "Open_Punctuation" | "Close_Punctuation" | "Initial_Punctuation" | "Final_Punctuation"
-        | "Other_Punctuation" | "Symbol" | "Math_Symbol" | "Currency_Symbol" | "Modifier_Symbol"
-        | "Other_Symbol" | "Separator" | "Space_Separator" | "Line_Separator"
-        | "Paragraph_Separator" | "Other" | "Control" | "Format" | "Surrogate" | "Private_Use"
-        | "Unassigned" => true,
         "Basic_Emoji"
         | "Emoji_Keycap_Sequence"
         | "RGI_Emoji_Modifier_Sequence"
@@ -779,6 +733,6 @@ fn is_valid_unicode_property_expr(expr: &str, v_mode: bool) -> bool {
         | "RGI_Emoji_Tag_Sequence"
         | "RGI_Emoji_ZWJ_Sequence"
         | "RGI_Emoji" => v_mode,
-        _ => false,
+        _ => ibex_bc::unicode_names::resolve(expr).is_some(),
     }
 }

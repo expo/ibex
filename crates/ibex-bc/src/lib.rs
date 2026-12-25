@@ -20,6 +20,7 @@ pub mod parallel;
 pub mod record_copy;
 pub mod record_diff;
 pub mod spec;
+pub mod unicode_names;
 pub mod verify;
 pub mod verify_core;
 #[cfg(all(feature = "laser-bc-stage1", not(miri)))]
