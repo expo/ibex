@@ -121,9 +121,9 @@ pub(crate) fn select(vm: &Vm, module: u32, h: &HirFunction, lir: &LirFunction) -
         crate::arch::x86_64_baseline::access::pairs::global_closure_id(vm, module, target_key)?;
     let f = m.funcs.get(id as usize)?;
     let meta = v.function_meta(id)?;
-    if f.flags != 0
+    if meta.flags != 0
         || f.aot_fn.is_some()
-        || f.num_params != 2
+        || meta.num_params != 2
         || meta.exc_count != 0
         || meta.code_len > 256
         || id > (i32::MAX as u32 - FM_OFF_CODE as u32) / SIZE_FUNC_EXEC_META as u32
@@ -208,7 +208,7 @@ pub(crate) fn select(vm: &Vm, module: u32, h: &HirFunction, lir: &LirFunction) -
         field,
         target,
         id,
-        regs: f.num_regs,
+        regs: meta.num_regs,
         strings,
         warmed,
     })
