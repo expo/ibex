@@ -59,7 +59,10 @@ pub use ws_bridge::{
 
 use ibex_value::{HeapPtr32, Value};
 use ibex_vm::descriptor::builtin_define_property;
-use ibex_vm::object::{alloc_object_with_proto, get_prop_by_atom, put_own_prop_unchecked};
+use ibex_vm::object::{
+    alloc_object_with_proto, get_prop_by_atom, put_own_prop_unchecked, put_own_prop_with_attrs,
+};
+use ibex_vm::shape::PROP_NON_ENUM;
 use ibex_vm::{
     ExternalNativeFn, Vm, VmError, alloc_external_native_fn, register_named_external_native,
 };
@@ -184,6 +187,18 @@ pub(crate) fn def_val(
 ) -> Result<(), VmError> {
     let atom = vm.roots.atoms.intern(name);
     put_own_prop_unchecked(vm, target, atom, val).map_err(|_| VmError::OutOfMemory)
+}
+
+/// Join a constructor and its prototype, both given as roots.
+pub(crate) fn link_class(vm: &mut Vm, ctor: usize, proto: usize) -> Result<(), VmError> {
+    for (target, name, val, attrs) in
+        [(ctor, "prototype", proto, 0), (proto, "constructor", ctor, PROP_NON_ENUM)]
+    {
+        let atom = vm.roots.atoms.intern(name);
+        let (target, val) = (vm.root_at(target).as_ptr().unwrap(), vm.root_at(val));
+        put_own_prop_with_attrs(vm, target, atom, val, attrs).map_err(|_| VmError::OutOfMemory)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn def_method(

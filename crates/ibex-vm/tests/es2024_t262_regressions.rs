@@ -184,13 +184,17 @@ fn dataview_detached_and_oob_ordering() {
 
 #[test]
 fn built_in_methods_are_not_enumerable() {
+    // As in Node, the methods of a web class are enumerable. Builds with web APIs have these.
     let out = eval_str(
         r#"
+        const web = ["Headers", "TextDecoder", "TextEncoder", "URL", "URLSearchParams"];
+        const hidden = key => typeof key === "symbol" || ["constructor", "prototype"].includes(key);
         const found = [];
         for (const name of Object.getOwnPropertyNames(globalThis)) {
             const C = globalThis[name];
             if (typeof C !== "function") continue;
             for (const o of [C, C.prototype]) if (o) for (const key of Reflect.ownKeys(o)) {
+                if (web.includes(name) && !hidden(key)) continue;
                 if (Object.getOwnPropertyDescriptor(o, key).enumerable) found.push(name + "." + String(key));
             }
         }

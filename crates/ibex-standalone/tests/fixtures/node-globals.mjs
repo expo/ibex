@@ -36,3 +36,10 @@ for (let i = 0; i < 2000; i++) {
 performance = perf;
 settle(2, perf);
 console.log('ok');
+
+// `for...in` on a web object lists its methods, but not `constructor`.
+for (const name of ['DOMException', 'TextDecoder', 'TextEncoder', 'URL', 'URLSearchParams']) {
+  const C = globalThis[name], enumerable = Object.prototype.propertyIsEnumerable;
+  assert.deepStrictEqual([enumerable.call(C, 'prototype'), enumerable.call(C.prototype, 'constructor'),
+    enumerable.call(C.prototype, Symbol.toStringTag)], [false, false, false], name);
+}

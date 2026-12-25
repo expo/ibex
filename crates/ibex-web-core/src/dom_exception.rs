@@ -2,12 +2,14 @@
 //!
 //! @ref LLP 0006.002#1-ota-safe-modular-linking-only-pay-for-what-you-use — opt-in ibex-web-core DOMException
 
-use crate::{def_accessor, def_val};
+use crate::{def_accessor, def_val, link_class};
 use ibex_value::Value;
 use ibex_vm::collections::SYM_TO_STRING_TAG;
 use ibex_vm::object::{
     alloc_object_with_proto, get_prop_by_atom, mark_as_prototype_chain, put_own_prop_unchecked,
+    put_own_prop_with_attrs,
 };
+use ibex_vm::shape::PROP_CONFIGURABLE;
 use ibex_vm::{Vm, VmError, alloc_external_native_fn};
 
 pub const OP_DOM_EXCEPTION_CTOR: u16 = 1;
@@ -57,7 +59,7 @@ pub fn install_dom_exception(vm: &mut Vm, mod_id: u16) -> Result<(), VmError> {
 
     let tag = vm.alloc_ascii(b"DOMException").map_err(|_| VmError::OutOfMemory)?;
     let a_tag = vm.roots.atoms.intern_symbol(SYM_TO_STRING_TAG);
-    put_own_prop_unchecked(vm, vm.root_at(r_proto).as_ptr().unwrap(), a_tag, Value::from_string(tag))
+    put_own_prop_with_attrs(vm, vm.root_at(r_proto).as_ptr().unwrap(), a_tag, Value::from_string(tag), PROP_CONFIGURABLE)
         .map_err(|_| VmError::OutOfMemory)?;
 
     let def_name = vm.alloc_ascii(b"DOMException").map_err(|_| VmError::OutOfMemory)?;
@@ -83,10 +85,7 @@ pub fn install_dom_exception(vm: &mut Vm, mod_id: u16) -> Result<(), VmError> {
         def_val(vm, vm.root_at(r_ctor).as_ptr().unwrap(), const_name, v)?;
     }
 
-    let pv = vm.root_at(r_proto);
-    def_val(vm, vm.root_at(r_ctor).as_ptr().unwrap(), "prototype", pv)?;
-    let cv = vm.root_at(r_ctor);
-    def_val(vm, vm.root_at(r_proto).as_ptr().unwrap(), "constructor", cv)?;
+    link_class(vm, r_ctor, r_proto)?;
     let cv = vm.root_at(r_ctor);
     let g = vm.roots.intrinsics.global_obj;
     def_val(vm, g, "DOMException", cv)?;
