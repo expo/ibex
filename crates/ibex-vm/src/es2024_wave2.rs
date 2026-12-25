@@ -1166,6 +1166,18 @@ pub fn builtin_for_in_keys(vm: &mut Vm, target: Value) -> Result<Value, Value> {
                         out.push((atom, (desc.attrs & crate::shape::PROP_ENUMERABLE) != 0));
                     }
                 }
+                if ptr == scope.vm_ref().roots.intrinsics.global_obj
+                    && scope.vm_ref().lazy_globals_mask != 0
+                {
+                    let pending: Vec<&'static str> =
+                        scope.vm_ref().pending_lazy_global_names().collect();
+                    for name in pending {
+                        let a = scope.vm().roots.atoms.intern(name);
+                        if !scope.vm_ref().roots.atoms.is_oom() {
+                            out.push((a, false));
+                        }
+                    }
+                }
                 out
             }
             Some(CellKind::Array) => {

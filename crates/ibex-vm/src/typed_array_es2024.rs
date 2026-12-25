@@ -42,7 +42,13 @@ pub fn valid_ta_index(vm: &Vm, ta_ptr: HeapPtr32, n: f64) -> Option<usize> {
 }
 
 /// Look up the intrinsic TypedArray constructor function for `kind` (never touches `globalThis`).
-pub fn default_ta_ctor(vm: &mut Vm, kind: TypedArrayKind) -> Value {
+pub fn default_ta_ctor(vm: &mut Vm, kind: TypedArrayKind) -> Result<Value, Value> {
+    if let Some(slot) = crate::typed_array::extra_ta_slot(kind)
+        && vm.roots.intrinsics.extra_ta_ctors[slot].is_null()
+    {
+        crate::subsystems_init::ensure_extra_ta_slot(vm, slot)
+            .map_err(|_| vm.make_range_error("Out of memory"))?;
+    }
     let intr = &vm.roots.intrinsics;
     let ptr = match kind {
         TypedArrayKind::Uint8 => intr.uint8_array_ctor,
@@ -58,7 +64,7 @@ pub fn default_ta_ctor(vm: &mut Vm, kind: TypedArrayKind) -> Value {
         TypedArrayKind::BigInt64 => intr.extra_ta_ctors[6],
         TypedArrayKind::BigUint64 => intr.extra_ta_ctors[7],
     };
-    Value::from_object(ptr)
+    Ok(Value::from_object(ptr))
 }
 
 /// ES2024 §23.2.4.1 `TypedArrayCreate(constructor, argumentList)`:
@@ -102,7 +108,7 @@ pub fn typed_array_species_create(
     let mut scope = vm.root_scope();
     let h_ex = scope.root(exemplar);
     let h_args = scope.root_slice(args);
-    let def_ctor = default_ta_ctor(scope.vm(), kind);
+    let def_ctor = default_ta_ctor(scope.vm(), kind)?;
     let h_def = scope.root(def_ctor);
     let ex = scope.get(h_ex);
     let c = crate::regexp_es2024::species_constructor(scope.vm(), ex, def_ctor)?;

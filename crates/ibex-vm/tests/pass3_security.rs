@@ -175,7 +175,6 @@ fn fast_path_hardening_pop_includes_long_map_and_dataview_bounds() {
 #[test]
 fn web_apis_hardening_gc_rooting_bounds_and_error_propagation() {
     let mut vm = Vm::new(VmConfig::default()).unwrap();
-    ibex_vm::web_apis::init_web_api_intrinsics(&mut vm).unwrap();
     let out = eval_global(
         &mut vm,
         r#"

@@ -512,6 +512,9 @@ pub unsafe extern "C" fn ibex_slow_in(state: *mut VmState, key_raw: u64, obj_raw
                     }
                     return 1;
                 }
+                if ptr == vm.roots.intrinsics.global_obj && vm.has_pending_lazy_global(atom) {
+                    return 1;
+                }
                 let mut cur = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::ObjectCell)).proto };
                 let mut clean_chain = true;
                 for _ in 0..32 {
@@ -556,6 +559,9 @@ pub unsafe extern "C" fn ibex_slow_in(state: *mut VmState, key_raw: u64, obj_raw
                                 );
                             }
                         }
+                        return 1;
+                    }
+                    if cur == vm.roots.intrinsics.global_obj && vm.has_pending_lazy_global(atom) {
                         return 1;
                     }
                     cur = unsafe { (*(vm.heap.ptr_to_raw(cur) as *const ibex_heap::ObjectCell)).proto };
@@ -1222,11 +1228,14 @@ pub unsafe extern "C" fn ibex_slow_get_by_val(
         match hdr.kind() {
             Some(CellKind::Object) if key.is_string() => {
                 let (sh, key_ptr, epoch_before) = (hdr.extra, key.as_ptr().unwrap(), vm.shapes.proto_epoch);
+                let gc_before = vm.heap.minor_gcs.wrapping_add(vm.heap.major_gcs);
                 let atom = crate::collections::prop_key_to_atom(vm, key);
                 if vm.roots.atoms.is_oom() || vm.sync_atom_aux_bytes().is_err() { vm.state.status = DISPATCH_OOM; return Value::UNDEFINED.raw(); }
                 let mut tmp = Pic4::default();
                 let res = get_prop_with_ic(vm, obj, atom, Some(&mut tmp));
-                if vm.shapes.proto_epoch == epoch_before {
+                if vm.shapes.proto_epoch == epoch_before
+                    && vm.heap.minor_gcs.wrapping_add(vm.heap.major_gcs) == gc_before
+                {
                     crate::pic_cache::record_by_val_get_from_pic(vm, ptr, sh, key_ptr, atom, tmp.entries[0]);
                 }
                 return res.raw();

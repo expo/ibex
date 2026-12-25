@@ -387,6 +387,8 @@ pub struct TypedArrayHooks {
     pub is_dataview: fn(&Vm, Value) -> bool,
     pub clone_ta: fn(&mut Vm, Value, HeapPtr32, u16) -> Result<Value, Value>,
     pub clone_dataview: fn(&mut Vm, Value) -> Result<Option<Value>, Value>,
+    /// Lazy initializer for secondary TypedArray constructors (`0..9`) and `DataView` (`9`).
+    pub init_lazy: fn(&mut Vm, u8) -> Result<(), OutOfMemory>,
 }
 
 #[repr(C)]
@@ -418,7 +420,6 @@ pub struct PromiseHooks {
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub struct UriCloneHooks {
-    pub init: fn(&mut Vm) -> Result<(), OutOfMemory>,
     pub call_builtin: fn(&mut Vm, BuiltinId, &[Value]) -> Result<Value, Value>,
 }
 
@@ -483,8 +484,9 @@ impl Vm {
         subsystems: SubsystemHooks,
     ) -> Result<Self, VmError> {
         let lockdown = cfg.lockdown;
+        let lazy = cfg.lazy_intrinsics && !lockdown;
         let mut vm = Self::new_empty_with_subsystems(cfg, subsystems)?;
-        vm.init_after_empty(lockdown)?;
+        vm.init_after_empty(lockdown, lazy)?;
         Ok(vm)
     }
 

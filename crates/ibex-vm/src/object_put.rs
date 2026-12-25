@@ -133,15 +133,22 @@ pub(crate) fn set_property_for_dispatch(
                 return Ok(());
             }
 
-            let mut can_pic_add = true;
+            let is_lazy_global_override =
+                ptr == vm.roots.intrinsics.global_obj && vm.suppress_lazy_global(atom);
+            let mut can_pic_add = !is_lazy_global_override;
             match crate::es2024_ops::boxed_string_key(vm, receiver, atom) {
                 Some((Some(_), _)) => return reject_read_only(vm, receiver, atom, strict),
                 Some((None, _)) => can_pic_add = false,
                 None => {}
             }
 
-            // Walk prototype chain for inherited accessors or `Object.prototype.__proto__` setter.
-            let mut cur = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ObjectCell)).proto };
+            // Walk prototype chain for inherited accessors or `Object.prototype.__proto__` setter
+            // (skipped when overwriting an existing own lazy global property on `globalThis`).
+            let mut cur = if is_lazy_global_override {
+                HeapPtr32::NULL
+            } else {
+                unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ObjectCell)).proto }
+            };
             while !cur.is_null() {
                 let craw = vm.heap.ptr_to_raw(cur);
                 let chdr = unsafe { *(craw as *const CellHeader) };
@@ -167,6 +174,12 @@ pub(crate) fn set_property_for_dispatch(
                             {
                                 return reject_read_only(vm, receiver, atom, strict);
                             }
+                            break;
+                        }
+                        if cur == vm.roots.intrinsics.global_obj && vm.has_pending_lazy_global(atom) {
+                            // Deleting a pending lazy global clears its bit without changing
+                            // globalThis's shape or proto_epoch, so a cached PIC_ADD would go stale.
+                            can_pic_add = false;
                             break;
                         }
                         match crate::es2024_ops::boxed_string_key(vm, Value::from_object(cur), atom) {
@@ -248,13 +261,18 @@ pub(crate) fn set_property_for_dispatch(
                 }
             }
 
+            let new_attrs = if is_lazy_global_override {
+                crate::shape::PROP_NON_ENUM
+            } else {
+                PROP_DEFAULT
+            };
             // Override-safe `[[Set]]`: adding an own property on a mutable derived object whose
             // prototype has `immutable_prototype` SUCCEEDS by creating an own shadowing property!
             let inline_cap = hdr.aux() as u32;
             let is_proto = vm.shapes.is_proto(shape_id);
             if !vm.shapes.is_dict(shape_id)
                 && let Some((new_shape, slot)) = vm.shapes.transition_add_for_receiver(
-                shape_id, atom, PROP_DEFAULT, ptr == vm.roots.intrinsics.global_obj,
+                shape_id, atom, new_attrs, ptr == vm.roots.intrinsics.global_obj,
             )
             {
                 let saved = vm.push_root(receiver);
@@ -289,8 +307,13 @@ pub(crate) fn set_property_for_dispatch(
                 }
                 return Ok(());
             }
-            put_own_prop_unchecked(vm, ptr, atom, val)
-                .map_err(|_| vm.make_range_error("out of memory"))
+            if is_lazy_global_override {
+                put_own_prop_with_attrs(vm, ptr, atom, val, new_attrs)
+                    .map_err(|_| vm.make_range_error("out of memory"))
+            } else {
+                put_own_prop_unchecked(vm, ptr, atom, val)
+                    .map_err(|_| vm.make_range_error("out of memory"))
+            }
         }
         Some(CellKind::Array) => {
             if hdr.is_frozen_cell() {

@@ -622,6 +622,8 @@ impl Vm {
                 dispatch_map_bytes: _dispatch_map_bytes_cleared,
                 #[cfg(ibex_direct_dispatch)]
                 max_dispatch_map_bytes: _max_dispatch_map_bytes_preserved,
+                classify_shortcuts: _classify_shortcuts_preserved,
+                lazy_globals_mask,
                 last_major_live_callbacks,
                 last_major_live_dict_shapes,
                 callback_gc_threshold: _callback_gc_threshold_preserved,
@@ -644,6 +646,7 @@ impl Vm {
                 host_native_state: _host_native_state_cleared,
             } = self;
             *host_seam_registry = None;
+            *lazy_globals_mask = 0;
             #[cfg(feature = "aot-census")]
             aot_census.clear();
 

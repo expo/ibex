@@ -20,7 +20,7 @@ impl Vm {
     }
 
     pub fn get_global(&mut self, name: &str) -> Value {
-        let Some(atom) = self.roots.atoms.lookup(name) else {
+        let Some(atom) = self.lookup_global_atom_for_read(name) else {
             return Value::UNDEFINED;
         };
         let g = self.roots.intrinsics.global_obj;

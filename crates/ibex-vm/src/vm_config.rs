@@ -102,6 +102,15 @@ pub struct VmConfig {
     ///
     /// @ref LLP 0001#3.4 — direct threading and bounded auxiliary storage.
     pub max_dispatch_map_bytes: usize,
+    /// Run first-call bytecode pattern classifiers in `ensure_verified_in` (default `true`;
+    /// set to `false` on cold-launch-sensitive embeddings so one-shot initialization
+    /// functions skip full-body bytecode scans).
+    pub classify_shortcuts: bool,
+    /// Defer installation of heavy, rarely-used global namespaces and constructors (`Intl`, Web
+    /// API classes, `DataView`, secondary `TypedArray`s, `Date`, `Reflect`, `EvalError`,
+    /// `URIError`, `AggregateError`, URI/clone helpers, and `WeakSet`) until first access on
+    /// `globalThis` when `lockdown` is `false` (default `false`).
+    pub lazy_intrinsics: bool,
 }
 
 impl Default for VmConfig {
@@ -123,6 +132,8 @@ impl Default for VmConfig {
             hardened_va_cage: false,
             callback_gc_threshold: 16_384,
             max_dispatch_map_bytes: 8 * 1024 * 1024,
+            classify_shortcuts: true,
+            lazy_intrinsics: false,
         }
     }
 }

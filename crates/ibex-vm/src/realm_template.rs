@@ -582,6 +582,8 @@ impl Vm {
         }
         self.sync_heap_from_state();
         let saved_root = self.push_root(root_value);
+        self.materialize_all_lazy_globals()
+            .map_err(|_| VmError::OutOfMemory)?;
         self.heap
             .end_host_arena(&mut self.roots)
             .map_err(|_| VmError::OutOfMemory)?;
