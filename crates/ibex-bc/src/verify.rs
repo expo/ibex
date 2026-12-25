@@ -22,7 +22,7 @@ use crate::verify_core::{
     check_jump_target_in_bounds, check_num_regs_and_params, check_reg_in_bounds, check_table_range,
     is_valid_put_own_by_slot_obj, join_reg_type_core,
 };
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct VerifyError {
@@ -362,73 +362,10 @@ fn check_range(
     Ok(())
 }
 
-/// Fast deterministic bijective hasher for dense `u32` function indices (`0..num_functions`).
-#[derive(Default, Clone)]
-struct FxU32Hasher(u64);
-
-impl core::hash::Hasher for FxU32Hasher {
-    #[inline(always)]
-    fn finish(&self) -> u64 {
-        self.0
-    }
-
-    #[inline(always)]
-    fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.0 = (self.0.rotate_left(5) ^ (b as u64)).wrapping_mul(0x517cc1b727220a95);
-        }
-    }
-
-    #[inline(always)]
-    fn write_u32(&mut self, v: u32) {
-        let x = (v as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        self.0 = x ^ (x >> 32);
-    }
-}
-
-type FxU32BuildHasher = core::hash::BuildHasherDefault<FxU32Hasher>;
-type FxU32Map<V> = HashMap<u32, V, FxU32BuildHasher>;
-
-/// Per-module memoization cache for converged child `UpvalDemands` across repeated
-/// `verify_function_cached` calls on the same immutable `.ibc` module.
-///
-/// @ref LLP 0007.012#23-per-module-upvaldemands-cache--sparse-bitset-dataflow-verifyrs-modules_rtrs — per-module UpvalDemands cache & sparse RegState
-#[derive(Debug, Default, Clone)]
-pub struct VerifyCache {
-    demands: FxU32Map<CachedDemands>,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct CachedDemands {
-    demands: UpvalDemands,
-    verified_child: bool,
-}
-
-impl VerifyCache {
-    pub fn new(_num_functions: usize) -> Self {
-        Self {
-            demands: FxU32Map::default(),
-        }
-    }
-
-    /// True for a child already checked in full during demand inference.
-    /// Only valid for functions of the immutable module owning this cache.
-    #[inline]
-    pub fn verified_child(&self, fn_id: u32) -> bool {
-        self.demands.get(&fn_id).is_some_and(|e| e.verified_child)
-    }
-
-    #[inline]
-    fn get(&self, fn_id: u32) -> Option<UpvalDemands> {
-        self.demands.get(&fn_id).map(|e| e.demands)
-    }
-
-    #[inline]
-    fn set(&mut self, fn_id: u32, demands: UpvalDemands, verified_child: bool) {
-        self.demands
-            .insert(fn_id, CachedDemands { demands, verified_child });
-    }
-}
+#[path = "verify_cache.rs"]
+mod verify_cache;
+pub use verify_cache::VerifyCache;
+use verify_cache::{CachedDemands, FxU32Map};
 
 /// Stage 2: Lazy per-function instruction verification called on first invocation of `func_id`.
 ///

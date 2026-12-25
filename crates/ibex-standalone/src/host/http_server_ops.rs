@@ -93,6 +93,7 @@ pub struct HttpConnection {
     exhausted: AtomicBool,
     close: tokio::sync::Notify,
     upgrade: Mutex<Option<oneshot::Sender<Upgrade>>>,
+    upload: Mutex<std::sync::Weak<upload::Slot>>,
     // Requests waiting for the rest of the input read with them.
     held: Mutex<Vec<HttpServerEvent>>,
 }
@@ -701,6 +702,12 @@ async fn handle_hyper_request(
     let capture = req
         .extensions_mut()
         .remove::<Arc<Mutex<pipeline::TrailerCapture>>>();
+    if let Some(c) = &connection {
+        let previous = std::mem::take(&mut *c.upload.lock().unwrap()).upgrade();
+        if let Some(slot) = previous {
+            slot.complete().await;
+        }
+    }
     let expects = req.headers().contains_key(http::header::EXPECT);
     let mut incoming = req.into_body();
     let streaming = cfg.node_http && !hyper::body::Body::is_end_stream(&incoming);
@@ -709,6 +716,9 @@ async fn handle_hyper_request(
         // the input that follows it, so both wait for the application.
         let ahead = upgrade.is_none() && !expects;
         let (reader, source) = upload::channel(capture, req_id, event_tx.clone(), ahead);
+        if let Some(c) = &connection {
+            *c.upload.lock().unwrap() = reader.slot();
+        }
         (Some(reader), Some(source))
     } else {
         (None, None)
@@ -774,7 +784,8 @@ async fn handle_hyper_request(
         _dispatch_permit: dispatch_permit,
     };
     let sent = match &connection {
-        Some(conn) => conn.request(event, more, &event_tx),
+        // The events of an upload can follow in the same poll.
+        Some(conn) => conn.request(event, more && !streaming, &event_tx),
         None => event_tx.send(HostEvent::HttpServer(event)).is_ok(),
     };
     if !sent {

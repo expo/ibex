@@ -166,7 +166,7 @@ impl LoadedModule {
             Some((id, bits)) if *id == fid => bits,
             Some(_) => return false,
             None => {
-                if !self.verified.get(idx).copied().unwrap_or(false) {
+                if !self.is_verified(idx) {
                     return false;
                 }
                 let bits = if meta.code_len <= 16 * 1024 {

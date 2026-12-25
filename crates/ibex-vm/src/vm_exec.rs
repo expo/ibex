@@ -20,7 +20,7 @@ impl Vm {
     }
 
     pub fn get_global(&mut self, name: &str) -> Value {
-        let Some(atom) = self.roots.atoms.lookup(name) else {
+        let Some(atom) = self.lookup_global_atom_for_read(name) else {
             return Value::UNDEFINED;
         };
         let g = self.roots.intrinsics.global_obj;
@@ -116,9 +116,11 @@ impl Vm {
                     let cl = &*(self.heap.ptr_to_raw(ptr) as *const ClosureCell);
                     (cl.header.extra, cl.module_id)
                 };
-                let fn_flags = self.modules.get(mod_id as usize)
-                    .and_then(|m| m.funcs.get(fn_id as usize))
-                    .map_or(0, |fm| fm.flags);
+                let fn_flags = self
+                    .modules
+                    .get(mod_id as usize)
+                    .and_then(|m| m.function_flags(fn_id as usize))
+                    .unwrap_or(0);
                 if !allow_class_ctor && (fn_flags & ibex_bc::FUNC_FLAG_CLASS_CTOR) != 0 {
                     if let Some(sc) = heap_args {
                         sc.release(&mut self.heap);
@@ -272,10 +274,10 @@ impl Vm {
         let (code_ptr, num_regs, ics_ptr, flags) = {
             let m = self.modules.get(mod_id as usize)?;
             let fm = m.funcs.get(fn_id as usize)?;
-            if (fm.flags & ibex_bc::FUNC_FLAG_CLASS_CTOR) != 0 {
+            if fm.code.is_null() || fm.aot_fn.is_some() {
                 return None;
             }
-            if fm.code.is_null() || fm.aot_fn.is_some() {
+            if (fm.flags & ibex_bc::FUNC_FLAG_CLASS_CTOR) != 0 {
                 return None;
             }
             #[cfg(feature = "jit")]

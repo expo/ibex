@@ -377,7 +377,8 @@ IBEX_ALWAYS_INLINE FuncExecMeta *ctor_target(
     uint32_t fn_id = (uint32_t)(cl_hdr >> 32);
     if (__builtin_expect(fn_id >= vm->num_funcs, 0)) return NULL;
     FuncExecMeta *fm = &vm->funcs[fn_id];
-    if (__builtin_expect((fm->flags & FUNC_FLAG_NON_CONSTRUCTOR_MASK) != 0u, 0)) return NULL;
+    if (__builtin_expect(fm->code == NULL
+        || (fm->flags & FUNC_FLAG_NON_CONSTRUCTOR_MASK) != 0u, 0)) return NULL;
     *id = fn_id;
     *shape = inst_sh;
     *proto = proto_v;
@@ -522,6 +523,7 @@ static __attribute__((noinline)) int ibex_try_call_super_fast(
     uint32_t fn_id = (uint32_t)(cl_hdr >> 32);
     if (__builtin_expect(fn_id >= vm->num_funcs, 0)) return 0;
     FuncExecMeta *fm = &vm->funcs[fn_id];
+    if (!verify_forward_entry(vm, fn_id, fp, ip, budget)) return -1;
     if (__builtin_expect((fm->flags & FUNC_FLAG_NON_CONSTRUCTOR_MASK) != 0u, 0)) return 0;
     uint64_t arg_buf[16];
     const uint64_t *call_args = NULL;
@@ -553,7 +555,6 @@ static __attribute__((noinline)) int ibex_try_call_super_fast(
     uint16_t fregs = call_argc > (uint32_t)nregs ? (uint16_t)call_argc : nregs;
     if (__builtin_expect(nxt >= vm->frames_end
         || (size_t)(vm->reg_stack_end - new_regs) < (size_t)fregs, 0)) return 0;
-    if (!verify_forward_entry(vm, fn_id, fp, ip, budget)) return -1;
     for (uint32_t i = 0u; i < call_argc; i++) new_regs[i] = call_args[i];
     if (call_argc < (uint32_t)nregs) fill_undef_regs(new_regs, call_argc, nregs);
     nxt->saved_ip = ret_ip;
@@ -618,13 +619,13 @@ __attribute__((noinline)) int ibex_try_bound_fn_fast(
         uint32_t fn_id = (uint32_t)(thdr >> 32);
         if (__builtin_expect(fn_id >= vm->num_funcs, 0)) return 0;
         FuncExecMeta *fm = &vm->funcs[fn_id];
+        if (!verify_forward_entry(vm, fn_id, fp, ip, budget)) return -1;
         if ((fm->flags & FUNC_FLAG_CLASS_CTOR) != 0u) return 0;
         CallFrame *nxt = fp + 1;
         uint64_t *new_regs = regs + fp->num_regs;
         uint16_t nregs = fm->num_regs;
         uint16_t fregs = total > (uint32_t)nregs ? (uint16_t)total : nregs;
         if (nxt >= vm->frames_end || (size_t)(vm->reg_stack_end - new_regs) < (size_t)fregs) return 0;
-        if (!verify_forward_entry(vm, fn_id, fp, ip, budget)) return -1;
         if (n_preset >= 1u) new_regs[0] = bf->arg0;
         if (n_preset >= 2u) new_regs[1] = bf->arg1;
         for (uint32_t _i = 0; _i < call_argc; _i++) new_regs[n_preset + _i] = call_args[_i];

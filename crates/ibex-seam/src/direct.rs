@@ -312,8 +312,16 @@ pub fn get_plain_prop(vm: &mut Vm, obj: Value, key: &str) -> Result<Value, SeamE
             expected: "object",
         });
     }
-    let Some(atom) = vm.roots.atoms.lookup(key) else {
-        return Ok(Value::UNDEFINED);
+    let atom = if obj == Value::from_object(vm.roots.intrinsics.global_obj) {
+        let Some(atom) = vm.lookup_global_atom_for_read(key) else {
+            return Ok(Value::UNDEFINED);
+        };
+        atom
+    } else {
+        let Some(atom) = vm.roots.atoms.lookup(key) else {
+            return Ok(Value::UNDEFINED);
+        };
+        atom
     };
     Ok(get_prop_by_atom(vm, obj, atom))
 }

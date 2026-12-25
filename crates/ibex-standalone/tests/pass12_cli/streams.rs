@@ -1479,6 +1479,11 @@ try {
     );
 }
 
+#[test]
+fn object_queues_match_node() {
+    check(include_str!("../fixtures/object-queues.mjs"), &[], false);
+}
+
 // @ref LLP 0019.003#4-scheduling — reachability follows active observers.
 #[test]
 fn abort_signal_lifetimes() {

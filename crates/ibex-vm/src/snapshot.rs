@@ -458,6 +458,8 @@ pub fn save_snapshot_with_prelude_caps(
             "cannot save IBS0 snapshot after AtomTable OOM".into(),
         ));
     }
+    vm.materialize_all_lazy_globals()
+        .map_err(|_| VmError::OutOfMemory)?;
     if vm.has_pending_microtasks() {
         return Err(VmError::Verify(
             "cannot save IBS0 snapshot with pending microtasks; drain first".into(),

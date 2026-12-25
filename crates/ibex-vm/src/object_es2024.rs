@@ -40,6 +40,7 @@ pub fn has_prop_by_atom_impl(vm: &Vm, receiver: Value, atom: u32) -> bool {
         match hdr.kind() {
             Some(CellKind::Object) => {
                 if vm.shapes.lookup(hdr.extra, atom).is_some()
+                    || (cur == vm.roots.intrinsics.global_obj && vm.has_pending_lazy_global(atom))
                     || crate::es2024_ops::boxed_string_atom(vm, Value::from_object(cur), atom)
                         .is_some()
                 {
@@ -145,6 +146,7 @@ pub fn has_prop_result(vm: &mut Vm, obj: Value, atom: u32) -> Result<bool, Value
             Some(CellKind::Proxy) => return proxy_has(vm, cur, atom),
             Some(CellKind::Object) => {
                 if vm.shapes.lookup(hdr.extra, atom).is_some()
+                    || (cur == vm.roots.intrinsics.global_obj && vm.has_pending_lazy_global(atom))
                     || crate::es2024_ops::boxed_string_atom(vm, Value::from_object(cur), atom)
                         .is_some()
                 {
@@ -648,19 +650,26 @@ pub fn builtin_define_properties_es2024(
     let a_enum = scope.vm().roots.atoms.intern("enumerable");
     for i in 0..klen {
         let kv = array_get(scope.vm_ref(), scope.get_ptr(h_keys), i);
-        let pv = scope.get(h_props);
-        let own_d = builtin_get_own_property_descriptor(scope.vm(), pv, kv)?;
-        if own_d.is_undefined() {
-            continue;
-        }
-        let h_od = scope.root(own_d);
-        let ev = get_prop_result(scope.vm(), own_d, a_enum, None)?;
-        let _ = h_od;
-        if !unsafe { value_to_bool(scope.vm_ref().heap.cage_base(), ev) } {
-            continue;
-        }
-        let kv = array_get(scope.vm_ref(), scope.get_ptr(h_keys), i);
         let atom = to_property_key_atom(scope.vm(), kv)?;
+        let pv = scope.get(h_props);
+        let is_enum = if crate::proxy::is_proxy(scope.vm_ref(), pv) {
+            crate::proxy::proxy_own_prop_enumerable(scope.vm(), pv.as_ptr().unwrap(), atom)?
+                == Some(true)
+        } else {
+            let kv = array_get(scope.vm_ref(), scope.get_ptr(h_keys), i);
+            let own_d = builtin_get_own_property_descriptor(scope.vm(), pv, kv)?;
+            if own_d.is_undefined() {
+                false
+            } else {
+                let h_od = scope.root(own_d);
+                let ev = get_prop_result(scope.vm(), own_d, a_enum, None)?;
+                let _ = h_od;
+                unsafe { value_to_bool(scope.vm_ref().heap.cage_base(), ev) }
+            }
+        };
+        if !is_enum {
+            continue;
+        }
         let pv = scope.get(h_props);
         let desc_obj = get_prop_result(scope.vm(), pv, atom, None)?;
         if !desc_obj.is_object() {
@@ -818,6 +827,8 @@ pub fn set_integrity_level(vm: &mut Vm, val: Value, freeze: bool) -> Result<Valu
 
     match hdr.kind() {
         Some(CellKind::Object) => {
+            let ptr = crate::lazy_globals::materialize_if_global(scope.vm(), ptr)
+                .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
             if freeze {
                 freeze_object(scope.vm(), ptr);
             } else {
@@ -936,6 +947,8 @@ pub fn builtin_prevent_extensions_es2024(vm: &mut Vm, val: Value) -> Result<Valu
     let mut scope = vm.root_scope();
     let h_v = scope.root(val);
     if hdr.kind() == Some(CellKind::Object) {
+        let ptr = crate::lazy_globals::materialize_if_global(scope.vm(), ptr)
+            .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
         prevent_extensions(scope.vm(), ptr);
     } else {
         let props = ensure_aux_props(scope.vm(), ptr)

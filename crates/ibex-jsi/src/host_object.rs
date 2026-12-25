@@ -37,7 +37,7 @@ fn read_host_obj_slot_from_target(vm: &Vm, target_ptr: HeapPtr32) -> Option<usiz
 }
 
 #[inline(always)]
-fn read_host_obj_slot_id(vm: &Vm, proxy_ptr: HeapPtr32) -> Option<usize> {
+pub(crate) fn read_host_obj_slot_id(vm: &Vm, proxy_ptr: HeapPtr32) -> Option<usize> {
     let proxy = unsafe { &*(vm.heap.ptr_to_raw(proxy_ptr) as *const ProxyCell) };
     if proxy.header.kind() != Some(CellKind::Proxy)
         || (proxy.header.meta & FLAG_PROXY_HOST) == 0
@@ -199,6 +199,39 @@ pub fn fast_host_object_set(
         }
         Ok(true)
     })
+}
+
+/// Direct `Vm::host_ext.native_proxy_hooks.has` entry point for `FLAG_PROXY_HOST` proxies.
+///
+/// Matches Hermes `HostObject` semantics: JSI `HostObject` has no `has` hook, so property
+/// existence checks return `true` without invoking `HostObject::get`.
+pub fn fast_host_object_has(
+    vm: &mut Vm,
+    proxy_ptr: HeapPtr32,
+    _atom: u32,
+) -> Result<bool, Value> {
+    let Some(rt) = IbexJsiRuntime::from_vm_fast(vm) else {
+        return Err(vm.make_type_error("IbexJsiRuntime is no longer active"));
+    };
+    let Some(slot_id) = read_host_obj_slot_id(vm, proxy_ptr) else {
+        return Err(vm.make_type_error("Invalid HostObject proxy"));
+    };
+    let slots = unsafe { &*rt.host_obj_slots.get() };
+    if slots.get(slot_id).and_then(|s| s.as_ref()).is_none() {
+        return Err(vm.make_type_error("HostObject slot is no longer valid"));
+    }
+    Ok(true)
+}
+
+/// Direct `Vm::host_ext.native_proxy_hooks.own_prop_enumerable` entry point for `FLAG_PROXY_HOST`
+/// proxies. Reports every key on a live `HostObject` as an own enumerable property without calling
+/// `HostObject::get`.
+pub fn fast_host_object_own_enumerable(
+    vm: &mut Vm,
+    proxy_ptr: HeapPtr32,
+    atom: u32,
+) -> Result<Option<bool>, Value> {
+    fast_host_object_has(vm, proxy_ptr, atom).map(Some)
 }
 
 unsafe extern "C" fn push_key_handle(ctx: *mut c_void, handle: IbexJsiHandle) {
@@ -406,11 +439,8 @@ fn host_object_trap_dispatch(
             Ok(scope.get(h_desc))
         }
         // 4: has(target, prop)
-        4 => {
-            let prop = args.get(1).copied().unwrap_or(Value::UNDEFINED);
-            let val = host_object_trap_dispatch(vm, Value::UNDEFINED, &[target, prop], 0)?;
-            Ok(Value::from_bool(!val.is_undefined()))
-        }
+        // Match Hermes HostObject semantics without calling HostObject::get.
+        4 => Ok(Value::TRUE),
         _ => Ok(Value::UNDEFINED),
     }
 }
@@ -585,6 +615,7 @@ pub unsafe extern "C" fn ibex_jsi_host_object_create(
                     keys_fn: keys_fn.unwrap(),
                     guard: CppOwnerGuard::new(user_data, destroy_fn),
                     weak: weak_root,
+                    external_bytes: 0,
                 });
             }
             rt.on_weak_resource_added();

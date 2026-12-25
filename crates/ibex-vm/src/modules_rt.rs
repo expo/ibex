@@ -37,7 +37,7 @@ mod reverse;
 mod unread;
 mod verified;
 
-use crate::abi::{ArrTmplEntry, FuncExecMeta, ObjTmplEntry, Pic4, PrivBrandEntry};
+use crate::abi::{ArrTmplEntry, FuncExecMeta, ObjTmplEntry, PrivBrandEntry};
 use crate::fast_paths::record_by_val_put_raw;
 use crate::object::{
     alloc_object_with_proto, alloc_typed_array, put_own_prop_unchecked, typed_array_set,
@@ -175,15 +175,14 @@ pub struct LoadedModule {
     pub bytes: ModuleBytes,
     pub header: IbcHeader,
     pub funcs: Box<[FuncExecMeta]>,
-    pub ics_storage: HashMap<u32, Box<[Pic4]>>,
+    pub(crate) ic_arena: IcArena,
     pub consts: Arc<[f64]>,
     /// Encoded per-module atom cache (`0` = uncached, `atom + 1` = cached `AtomId`).
     /// Zero-initialized so untouched string pages remain demand-paged zero pages.
-    pub(crate) mod_str_atoms: Vec<u32>,
+    pub(crate) mod_str_atoms: Box<[u32]>,
     pub obj_tmpls: Box<[ObjTmplEntry]>,
     pub arr_tmpls: Box<[ArrTmplEntry]>,
     pub arr_tmpl_doubles: HashMap<u16, Arc<[f64]>>,
-    pub verified: Vec<bool>,
     pub verify_cache: VerifyCache,
     /// True only when an AOT standalone binary has passed compile-time whole-module
     /// `verify_function_cached` + startup `fnv1a64` content-hash authentication.
@@ -229,6 +228,8 @@ pub struct LoadedModule {
 
 mod access;
 mod execution;
+pub(crate) mod ic_arena;
+use ic_arena::{IcArena, alloc_zeroed_boxed_slice};
 
 impl Vm {
     /// Bind `VmState` execution pointers to module `mod_id`.
@@ -369,34 +370,30 @@ impl Vm {
         Ok(())
     }
 
-    /// Build fresh per-VM `FuncExecMeta` directly from a verified [`ModuleView`].
+    /// Allocate zeroed per-VM `FuncExecMeta` slots (`code = null` until lazy Stage-2
+    /// verification populates each function's metadata on first invocation), scanning
+    /// package attributions only when `check_pkgs` is set.
     pub(crate) fn build_func_exec_metas_from_view(
         view: &ModuleView<'_>,
         check_pkgs: bool,
         distinct_pkgs: &mut HashSet<String>,
     ) -> Result<Box<[FuncExecMeta]>, VmError> {
         let nf = view.header.num_functions as usize;
-        let mut funcs = Vec::with_capacity(nf);
-        for i in 0..nf {
-            let meta = view
-                .function_meta(i as u32)
-                .ok_or_else(|| VmError::Verify(format!("missing meta for fn#{i}")))?;
-            if check_pkgs
-                && meta.package_str != u32::MAX
-                && let Some(p) = view.string_to_rust(meta.package_str)
-            {
-                distinct_pkgs.insert(p);
+        if check_pkgs {
+            for i in 0..nf {
+                let meta = view
+                    .function_meta(i as u32)
+                    .ok_or_else(|| VmError::Verify(format!("missing meta for fn#{i}")))?;
+                if meta.package_str != u32::MAX
+                    && let Some(p) = view.string_to_rust(meta.package_str)
+                {
+                    distinct_pkgs.insert(p);
+                }
             }
-            funcs.push(FuncExecMeta {
-                num_regs: meta.num_regs,
-                num_params: meta.num_params,
-                num_upvalues: meta.num_upvalues,
-                num_ics: meta.num_ics,
-                flags: meta.flags,
-                ..FuncExecMeta::default()
-            });
         }
-        Ok(funcs.into_boxed_slice())
+        // SAFETY: all-zero `FuncExecMeta` matches `FuncExecMeta::default()` (`code = null`,
+        // `ics = null`, `aot_fn = None`, numeric fields 0).
+        Ok(unsafe { alloc_zeroed_boxed_slice::<FuncExecMeta>(nf) })
     }
 
     /// Commit a validated [`LoadedModule`] into this `Vm`'s root and module tables and activate it.
@@ -491,13 +488,13 @@ impl Vm {
                 bytes,
                 header,
                 funcs,
-                ics_storage: HashMap::new(),
+                ic_arena: IcArena::default(),
                 consts,
-                mod_str_atoms: vec![0u32; ns],
-                obj_tmpls: vec![ObjTmplEntry::default(); no].into_boxed_slice(),
-                arr_tmpls: vec![ArrTmplEntry::default(); na].into_boxed_slice(),
+                // SAFETY: all-zero `u32`, `ObjTmplEntry`, and `ArrTmplEntry` match `Default`.
+                mod_str_atoms: unsafe { alloc_zeroed_boxed_slice::<u32>(ns) },
+                obj_tmpls: unsafe { alloc_zeroed_boxed_slice::<ObjTmplEntry>(no) },
+                arr_tmpls: unsafe { alloc_zeroed_boxed_slice::<ArrTmplEntry>(na) },
                 arr_tmpl_doubles: HashMap::new(),
-                verified: vec![false; nf],
                 verify_cache: VerifyCache::new(nf),
                 preverified: false,
                 #[cfg(feature = "aot-turns")]
@@ -537,25 +534,28 @@ impl Vm {
         if let Some(atom) = self.modules[mid].mod_str_atom(idx) {
             return Some(atom);
         }
-        let (bytes, start, end, is_two_byte) = {
-            let m = &self.modules[mid];
-            let view = m.view();
-            let se = view.string_entry(mod_str_id).expect("verified str id");
-            let off = se.raw.as_ptr() as usize - m.bytes.as_ptr() as usize;
-            (m.bytes.clone(), off, off + se.raw.len(), se.is_two_byte)
-        };
-        let raw_slice = &bytes[start..end];
-        let atom = if !is_two_byte {
-            let s = core::str::from_utf8(raw_slice).unwrap_or("");
-            self.roots.atoms.try_intern(&mut self.heap, s).ok()?
-        } else {
-            let units: Vec<u16> = raw_slice
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|&c| u16::from_le_bytes(c))
-                .collect();
-            self.roots.atoms.try_intern_utf16(&mut self.heap, &units).ok()?
+        let mut short_buf = [0u8; 256];
+        let raw = self.modules[mid].copy_or_ref_string_entry(mod_str_id, &mut short_buf);
+        let atom = match raw {
+            access::ModStrRef::Short(len) => {
+                let s = core::str::from_utf8(&short_buf[..len]).unwrap_or("");
+                self.roots.atoms.try_intern(&mut self.heap, s).ok()?
+            }
+            access::ModStrRef::Long(bytes, start, end, is_two_byte) => {
+                let raw_slice = &bytes[start..end];
+                if !is_two_byte {
+                    let s = core::str::from_utf8(raw_slice).unwrap_or("");
+                    self.roots.atoms.try_intern(&mut self.heap, s).ok()?
+                } else {
+                    let units: Vec<u16> = raw_slice
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|&c| u16::from_le_bytes(c))
+                        .collect();
+                    self.roots.atoms.try_intern_utf16(&mut self.heap, &units).ok()?
+                }
+            }
         };
         self.modules[mid].set_mod_str_atom(idx, atom);
         Some(atom)
@@ -572,15 +572,9 @@ impl Vm {
         if !self.roots.mod_strings[mid][idx].is_null() {
             return Ok(self.roots.mod_strings[mid][idx]);
         }
-        let (bytes, start, end, is_two_byte) = {
-            let m = &self.modules[mid];
-            let view = m.view();
-            let se = view.string_entry(mod_str_id).expect("verified str id");
-            let off = se.raw.as_ptr() as usize - m.bytes.as_ptr() as usize;
-            (m.bytes.clone(), off, off + se.raw.len(), se.is_two_byte)
-        };
-        let raw_slice = &bytes[start..end];
-        let ptr = if !is_two_byte {
+        let mut short_buf = [0u8; 256];
+        let raw = self.modules[mid].copy_or_ref_string_entry(mod_str_id, &mut short_buf);
+        let alloc_one_byte = |vm: &mut Vm, raw_slice: &[u8]| -> Result<HeapPtr32, OutOfMemory> {
             let matched_typeof = match raw_slice {
                 b"undefined" => Some(0),
                 b"object" => Some(1),
@@ -593,20 +587,29 @@ impl Vm {
                 _ => None,
             };
             if let Some(ti) = matched_typeof
-                && !self.roots.intrinsics.typeof_strs[ti].is_null()
+                && !vm.roots.intrinsics.typeof_strs[ti].is_null()
             {
-                self.roots.intrinsics.typeof_strs[ti]
+                Ok(vm.roots.intrinsics.typeof_strs[ti])
             } else {
-                self.alloc_ascii(raw_slice)?
+                vm.alloc_ascii(raw_slice)
             }
-        } else {
-            let units: Vec<u16> = raw_slice
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|&c| u16::from_le_bytes(c))
-                .collect();
-            self.alloc_utf16(&units)?
+        };
+        let ptr = match raw {
+            access::ModStrRef::Short(len) => alloc_one_byte(self, &short_buf[..len])?,
+            access::ModStrRef::Long(bytes, start, end, is_two_byte) => {
+                let raw_slice = &bytes[start..end];
+                if !is_two_byte {
+                    alloc_one_byte(self, raw_slice)?
+                } else {
+                    let units: Vec<u16> = raw_slice
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|&c| u16::from_le_bytes(c))
+                        .collect();
+                    self.alloc_utf16(&units)?
+                }
+            }
         };
         self.roots.set_mod_string(mid, idx, ptr);
         Ok(ptr)

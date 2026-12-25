@@ -124,6 +124,7 @@ static inline int inherits_function_proto(const VmState *vm, const uint8_t *fn) 
     if (*fn != CELL_CLOSURE) return 1;
     uint32_t id = rd_u32(fn + OFF_HDR_EXTRA);
     return rd_u32(fn + OFF_CL_MOD_ID) == vm->cur_module_id && id < vm->num_funcs
+        && vm->funcs[id].code != NULL
         && (vm->funcs[id].flags & FUNC_FLAG_ASYNC_OR_GENERATOR) == 0u;
 }
 

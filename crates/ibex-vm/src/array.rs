@@ -73,7 +73,7 @@ fn sparse_lookup(vm: &Vm, props: HeapPtr32, idx: usize) -> Option<crate::shape::
     }
     let mut buf = [0u8; 10];
     let key = format_u32_buf(idx as u32, &mut buf);
-    let atom = *vm.roots.atoms.by_name.get(key)?;
+    let atom = vm.roots.atoms.lookup(key)?;
     let ps = unsafe {
         (*(vm.heap.ptr_to_raw(props) as *const ObjectCell))
             .header
@@ -366,7 +366,7 @@ pub fn array_delete(vm: &mut Vm, arr_ptr: HeapPtr32, idx: usize) -> Result<bool,
     if !props_ptr.is_null() && idx < u32::MAX as usize {
         let mut buf = [0u8; 10];
         let key = format_u32_buf(idx as u32, &mut buf);
-        if let Some(&atom) = vm.roots.atoms.by_name.get(key) {
+        if let Some(atom) = vm.roots.atoms.lookup(key) {
             let _ = crate::object::delete_prop_by_atom(vm, Value::from_object(props_ptr), atom);
         }
     }
@@ -1443,8 +1443,8 @@ pub(crate) fn resolve_fast_closure(vm: &mut Vm, cb: Value) -> Option<(u32, u32, 
     let fn_flags = vm
         .modules
         .get(mod_id as usize)
-        .and_then(|m| m.funcs.get(fn_id as usize))
-        .map_or(0, |fm| fm.flags);
+        .and_then(|m| m.function_flags(fn_id as usize))
+        .unwrap_or(0);
     if (fn_flags & ibex_bc::FUNC_FLAG_CLASS_CTOR) != 0 {
         return None;
     }

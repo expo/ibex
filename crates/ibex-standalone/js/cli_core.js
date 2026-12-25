@@ -306,6 +306,11 @@ export function init(host, standalone, buffers, createEvents, createEnvNames) {
       this._queuedStream = true;
       if (chunk === null || this._destroyed || this.errored || this._eof) return this._pushLast(chunk);
       const objects = this._readObjectMode;
+      // @ref LLP 0019.003#47-node-and-web-streams — queued objects wake nobody.
+      if (this.readableLength && objects && this._readingMore && !this._needReadable && !this._decoder) {
+        this[readBuffer].push(chunk);
+        return ++this.readableLength < this.readableHighWaterMark;
+      }
       if (!objects && !(chunk instanceof Buffer)) {
         if (chunk === undefined) chunk = "";
         else if (typeof chunk !== "string" && !ArrayBuffer.isView(chunk)) return this._invalidChunk(chunk);
@@ -399,7 +404,17 @@ export function init(host, standalone, buffers, createEvents, createEnvNames) {
       return size <= this.readableLength ? size : this._eof ? this.readableLength : 0;
     }
     read(size) {
-      if (size !== undefined) {
+      if (size === undefined) {
+        // @ref LLP 0019.003#47-node-and-web-streams — taking an object that
+        // leaves enough behind starts no read and changes no other state.
+        const left = this.readableLength - 1;
+        if (left > 0 && this._readObjectMode &&
+            (this._eof || (left >= this.readableHighWaterMark && !this._needReadable))) {
+          this._emittedReadable = false;
+          this.readableLength = left;
+          return this._consume(this[readBuffer].shift());
+        }
+      } else {
         if (!Number.isInteger(size)) size = parseInt(size, 10);
         if (size > this.readableHighWaterMark) {
           if (size > 0x40000000) throw Object.assign(new RangeError(
@@ -458,17 +473,7 @@ export function init(host, standalone, buffers, createEvents, createEnvNames) {
       }
       return this._consume(data);
     }
-    async [Symbol.asyncDispose]() {
-      if (this.closed) return;
-      const abort = Object.assign(new Error("The operation was aborted"), {name:"AbortError",code:"ABORT_ERR"});
-      const completion = new Promise((resolve,reject) => {
-        modules["node:stream"].finished(this,{cleanup:true},err => err && err !== abort ? reject(err) : resolve());
-      });
-      const done = (!(this instanceof Readable) || this._readableEnded) &&
-        (!(this instanceof Writable) || this._writableFinished);
-      if (!this._destroyed) this.destroy(done ? undefined : abort);
-      return completion;
-    }
+    async [Symbol.asyncDispose]() { return handle._ctx.disposeStream(this); }
     _close(err) {
       this._destroyed = true;
       this.readable = false;

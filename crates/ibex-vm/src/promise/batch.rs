@@ -115,8 +115,7 @@ fn next_verified_job(vm: &mut Vm, in_frame: bool, _warmup: bool) -> Option<Verif
     let nregs = fm.num_regs.max(1);
     let code = fm.code;
     let ics = fm.ics;
-    if !m.verified[i]
-        || code.is_null()
+    if code.is_null()
         // The ordinary drain throws for a class constructor.
         || fm.flags & ibex_bc::FUNC_FLAG_CLASS_CTOR != 0
         // @ref LLP 0007.021#2.5 — a native job must have room for

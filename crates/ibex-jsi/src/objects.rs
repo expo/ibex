@@ -652,11 +652,14 @@ pub unsafe extern "C" fn ibex_jsi_instance_of(
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ibex_jsi_set_external_memory_pressure(
-    _rt: *mut IbexJsiRuntime,
-    _obj: IbexJsiHandle,
-    _amount: usize,
+    rt: *mut IbexJsiRuntime,
+    obj: IbexJsiHandle,
+    amount: usize,
 ) {
-    // Advisory hint; Ibex tracks external backing buffers via Heap::charge_aux.
+    if rt.is_null() {
+        return;
+    }
+    crate::native_state::set_external_memory_pressure(unsafe { &*rt }, obj, amount);
 }
 
 #[unsafe(no_mangle)]

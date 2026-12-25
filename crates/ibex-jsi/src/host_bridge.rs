@@ -63,6 +63,7 @@ pub struct HostFnSlot {
     pub call_fn: IbexJsiHostFnCall,
     pub guard: CppOwnerGuard,
     pub weak: ibex_vm::HostRoot,
+    pub external_bytes: usize,
 }
 
 /// Stored in `IbexJsiRuntime::host_obj_slots` and indexed directly by SMI slot 0 of the
@@ -73,6 +74,7 @@ pub struct HostObjectSlot {
     pub keys_fn: IbexJsiHostObjKeysFn,
     pub guard: CppOwnerGuard,
     pub weak: ibex_vm::HostRoot,
+    pub external_bytes: usize,
 }
 
 const MAX_OPS_PER_BUCKET: usize = 0x7FFF;
@@ -381,7 +383,7 @@ fn dispatch_host_function_bucket(
     })
 }
 
-fn find_host_fn_slot(rt: &IbexJsiRuntime, val: Value) -> Option<(usize, u16)> {
+pub(crate) fn find_host_fn_slot(rt: &IbexJsiRuntime, val: Value) -> Option<(usize, u16)> {
     let ptr = val.as_ptr().filter(|_| val.is_object())?;
     let raw = rt.vm_ref().heap.ptr_to_raw(ptr);
     let hdr = unsafe { *raw.cast::<CellHeader>() };
@@ -522,6 +524,7 @@ fn create_host_function_named(
             call_fn,
             guard: CppOwnerGuard::new(user_data, destroy_fn),
             weak: weak_root,
+            external_bytes: 0,
         });
     }
     rt.on_weak_resource_added();
@@ -579,7 +582,10 @@ pub unsafe extern "C" fn ibex_jsi_fast_host_function_create_atom_raw(
     }
     let rt = unsafe { &*rt };
     let call_fn = call_fn.unwrap();
-    if rt.sink.has_pending() || rt.vm_ref().heap.major_gcs != rt.last_major_gc.get() {
+    if rt.sink.has_pending()
+        || rt.vm_ref().heap.major_gcs != rt.last_major_gc.get()
+        || rt.weak_sweep_due()
+    {
         rt.drain_released_handles();
     }
 
@@ -680,10 +686,11 @@ pub unsafe extern "C" fn ibex_jsi_fast_host_function_create_atom_raw(
                             call_fn,
                             guard: CppOwnerGuard::new(user_data, destroy_fn),
                             weak: weak_root,
+                            external_bytes: 0,
                         });
                 }
                 let next_weak = rt.live_weak_resources.get().saturating_add(1);
-                if next_weak < rt.weak_sweep_threshold.get() {
+                if next_weak < rt.weak_sweep_threshold.get() && !rt.external_pressure_due() {
                     rt.live_weak_resources.set(next_weak);
                     unsafe { *out_raw = Value::from_object(fn_ptr).raw() };
                 } else {
@@ -753,6 +760,7 @@ pub unsafe extern "C" fn ibex_jsi_fast_host_function_create_atom_raw(
             call_fn,
             guard: CppOwnerGuard::new(user_data, destroy_fn),
             weak: weak_root,
+            external_bytes: 0,
         });
     }
     rt.on_weak_resource_added();
@@ -869,7 +877,11 @@ pub unsafe extern "C" fn ibex_jsi_function_call(
     };
     match res {
         Ok(v) => {
-            unsafe { *out = rt.box_value(v) };
+            let boxed = rt.box_value(v);
+            if rt.weak_sweep_due() {
+                rt.maybe_sweep_weak_resources(false);
+            }
+            unsafe { *out = boxed };
             IBEX_JSI_OK
         }
         Err(js_err) => unsafe { set_js_error(rt, err, js_err) },
@@ -911,7 +923,11 @@ pub unsafe extern "C" fn ibex_jsi_function_call_ctor(
     };
     match res {
         Ok(v) => {
-            unsafe { *out = rt.box_value(v) };
+            let boxed = rt.box_value(v);
+            if rt.weak_sweep_due() {
+                rt.maybe_sweep_weak_resources(false);
+            }
+            unsafe { *out = boxed };
             IBEX_JSI_OK
         }
         Err(js_err) => unsafe { set_js_error(rt, err, js_err) },

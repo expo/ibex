@@ -13,7 +13,6 @@ pub use crate::callbacks::{BoundCallback, IterKind, MajorCallbackGc};
 use crate::cap_table::CapTable;
 use crate::collections::SymbolTable;
 use crate::host::{AbortHookTable, HostEnv, HostRootSlot};
-use crate::intrinsics::init_intrinsics;
 pub use crate::modules_rt::LoadedModule;
 use crate::object;
 use crate::regexp::RegExpCache;
@@ -64,6 +63,7 @@ pub struct VmRoots {
     pub(crate) obj_tmpl_slots: Vec<std::collections::HashMap<u16, Box<[SmallValue]>>>,
     pub(crate) obj_tmpl_slots_young: Vec<(u32, u16)>,
     pub(crate) in_minor_gc: bool,
+    pub(crate) in_gc: bool,
     pub pending_exception: Value,
     pub(crate) last_throw_exc: Value,
     pub microtasks: VecDeque<MicrotaskJob>,
@@ -242,6 +242,10 @@ pub struct Vm {
     pub(crate) kernel_aux_charged_bytes: usize,
     #[cfg(ibex_direct_dispatch)]
     pub(crate) dispatch_map_bytes: usize,
+    #[cfg(ibex_direct_dispatch)]
+    pub(crate) max_dispatch_map_bytes: usize,
+    pub(crate) classify_shortcuts: bool,
+    pub(crate) lazy_globals_mask: u32,
     /// Surviving `bound_callbacks` count after the most recent major GC (prevents O(N^2) minor-GC scans).
     pub(crate) last_major_live_callbacks: usize,
     /// Surviving dictionary shape count after the most recent major GC (bounds dead dict shape accumulation).
@@ -525,6 +529,7 @@ impl Vm {
                 obj_tmpl_slots: Vec::new(),
                 obj_tmpl_slots_young: Vec::new(),
                 in_minor_gc: false,
+                in_gc: false,
                 pending_exception: Value::UNDEFINED,
                 last_throw_exc: Value::UNDEFINED,
                 microtasks: VecDeque::new(),
@@ -662,6 +667,10 @@ impl Vm {
             kernel_aux_charged_bytes: 0,
             #[cfg(ibex_direct_dispatch)]
             dispatch_map_bytes: 0,
+            #[cfg(ibex_direct_dispatch)]
+            max_dispatch_map_bytes: cfg.max_dispatch_map_bytes,
+            classify_shortcuts: cfg.classify_shortcuts,
+            lazy_globals_mask: 0,
             last_major_live_callbacks: 0,
             last_major_live_dict_shapes: 0,
             callback_gc_threshold: cfg.callback_gc_threshold.max(1024),
@@ -687,50 +696,6 @@ impl Vm {
 
     pub fn new(cfg: VmConfig) -> Result<Self, VmError> {
         Self::new_with_subsystems(cfg, crate::subsystems::SubsystemHooks::all())
-    }
-
-    pub(crate) fn init_after_empty(&mut self, lockdown: bool) -> Result<(), VmError> {
-        self.roots.atoms = AtomTable::new();
-        self.roots.atoms.set_limit(self.heap.max_heap_bytes);
-        self.wk = WellKnownAtoms::intern_all(&mut self.roots.atoms);
-        self.shapes = ShapeTable::new();
-        init_intrinsics(self).map_err(|_| VmError::OutOfMemory)?;
-        if lockdown {
-            self.lockdown_intrinsics();
-        } else {
-            for p in [
-                self.roots.intrinsics.object_proto,
-                self.roots.intrinsics.array_proto,
-                self.roots.intrinsics.string_proto,
-                self.roots.intrinsics.function_proto,
-                self.roots.intrinsics.number_proto,
-                self.roots.intrinsics.boolean_proto,
-                self.roots.intrinsics.map_proto,
-                self.roots.intrinsics.set_proto,
-                self.roots.intrinsics.regexp_proto,
-                self.roots.intrinsics.promise_proto,
-                self.roots.intrinsics.uint8_array_proto,
-                self.roots.intrinsics.int32_array_proto,
-                self.roots.intrinsics.float64_array_proto,
-                self.roots.intrinsics.base_iter_proto,
-                self.roots.intrinsics.array_iter_proto,
-                self.roots.intrinsics.string_iter_proto,
-                self.roots.intrinsics.map_iter_proto,
-                self.roots.intrinsics.set_iter_proto,
-                self.roots.intrinsics.regexp_str_iter_proto,
-                crate::es2024_ops::async_fn_proto(self),
-                crate::es2024_ops::generator_fn_proto(self),
-                crate::es2024_ops::async_generator_fn_proto(self),
-            ] {
-                if !p.is_null() {
-                    object::mark_as_prototype_chain(self, p);
-                }
-            }
-        }
-        self.sync_atom_aux_bytes().map_err(|_| VmError::OutOfMemory)?;
-        self.sync_kernel_aux_bytes().map_err(|_| VmError::OutOfMemory)?;
-        self.sync_state_from_heap();
-        Ok(())
     }
 
     /// Pre-check whether growing a kernel vector by `extra_bytes` fits inside `max_heap_bytes`.
@@ -1438,7 +1403,7 @@ impl Vm {
     /// Host-triggered compacting major GC between turns (without clearing `WeakRef`s).
     /// Refuses execution while a JS frame is active.
     pub fn collect_major(&mut self) -> Result<(), VmError> {
-        if self.is_module_paused_or_active() || self.state.pad0 != crate::fuel::TURN_IDLE {
+        if self.roots.in_gc || self.is_module_paused_or_active() || self.state.pad0 != crate::fuel::TURN_IDLE {
             return Err(VmError::Internal(
                 "cannot run explicit collect_major while JS execution is active".into(),
             ));
@@ -1463,7 +1428,7 @@ impl Vm {
     ///
     /// @ref LLP 0005.005#3-deterministic-weakref--always-on-minormajor-gc-pause-telemetry — Vm::clear_weak_refs()
     pub fn clear_weak_refs(&mut self) -> Result<usize, VmError> {
-        if self.is_module_paused_or_active()
+        if self.roots.in_gc || self.is_module_paused_or_active()
             || self.state.pad0 != crate::fuel::TURN_IDLE || self.has_pending_microtasks()
         {
             return Err(VmError::Internal(

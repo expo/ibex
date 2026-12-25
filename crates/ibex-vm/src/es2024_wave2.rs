@@ -338,17 +338,12 @@ pub(crate) fn builtin_object_assign(vm: &mut Vm, args: &[Value]) -> Result<Value
                     let key_val = array_get(scope.vm_ref(), scope.get_ptr(h_keys), ki);
                     let atom = to_property_key_atom(scope.vm(), key_val)?;
                     let src_v = scope.slice_get(h_srcs, si);
-                    let desc = crate::proxy::proxy_get_own_prop_desc(
+                    if crate::proxy::proxy_own_prop_enumerable(
                         scope.vm(),
                         src_v.as_ptr().unwrap(),
                         atom,
-                    )?;
-                    if desc.is_undefined() {
-                        continue;
-                    }
-                    let a_enum = scope.vm().roots.atoms.intern("enumerable");
-                    let ev = get_prop_result(scope.vm(), desc, a_enum, None)?;
-                    if !unsafe { crate::string::value_to_bool(scope.vm_ref().heap.cage_base(), ev) } {
+                    )? != Some(true)
+                    {
                         continue;
                     }
                     let src_v = scope.slice_get(h_srcs, si);
@@ -1135,19 +1130,10 @@ pub fn builtin_for_in_keys(vm: &mut Vm, target: Value) -> Result<Value, Value> {
                     continue;
                 }
                 let h_kv = scope.root(kv);
-                let cur_live = scope.get(h_cur);
-                let desc = crate::descriptor::builtin_get_own_property_descriptor(
-                    scope.vm(),
-                    cur_live,
-                    kv,
-                )?;
-                if !desc.is_undefined() {
+                let cur_p = scope.get_ptr(h_cur);
+                if let Some(is_enum) = crate::proxy::proxy_own_prop_enumerable(scope.vm(), cur_p, ka)? {
                     seen.insert(ka);
-                    let a_enum = scope.vm().roots.atoms.intern("enumerable");
-                    let ev = crate::object::get_prop_by_atom(scope.vm(), desc, a_enum);
-                    if unsafe {
-                        crate::string::value_to_bool(scope.vm_ref().heap.cage_base(), ev)
-                    } {
+                    if is_enum {
                         let kv_live = scope.get(h_kv);
                         let arr_p = scope.get_ptr(h_arr);
                         crate::array::array_push(scope.vm(), arr_p, kv_live)
@@ -1178,6 +1164,18 @@ pub fn builtin_for_in_keys(vm: &mut Vm, target: Value) -> Result<Value, Value> {
                 for (atom, desc) in keys {
                     if !scope.vm_ref().roots.atoms.is_hidden_atom(atom) {
                         out.push((atom, (desc.attrs & crate::shape::PROP_ENUMERABLE) != 0));
+                    }
+                }
+                if ptr == scope.vm_ref().roots.intrinsics.global_obj
+                    && scope.vm_ref().lazy_globals_mask != 0
+                {
+                    let pending: Vec<&'static str> =
+                        scope.vm_ref().pending_lazy_global_names().collect();
+                    for name in pending {
+                        let a = scope.vm().roots.atoms.intern(name);
+                        if !scope.vm_ref().roots.atoms.is_oom() {
+                            out.push((a, false));
+                        }
                     }
                 }
                 out

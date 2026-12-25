@@ -320,8 +320,8 @@ impl HttpConnection {
             if s.upload_eof {
                 let _ = tx.send(HostEvent::HttpServer(HttpServerEvent::PeerEnd { id: self.id }));
             }
-            // This often runs on the VM thread. A complete upload only
-            // cancels a deadline, and `wait` checks that when it fires.
+            // A complete upload only cancels a deadline, and `wait` checks
+            // that when it fires.
             s.upload_eof
         });
     }
@@ -627,6 +627,7 @@ impl Listener {
             exhausted: AtomicBool::new(false),
             state: watch::channel(State::new()).0,
             upgrade: Mutex::new(None),
+            upload: Default::default(),
             held: Mutex::default(),
             close: tokio::sync::Notify::new(),
         });

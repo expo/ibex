@@ -96,6 +96,21 @@ pub struct VmConfig {
     /// Minimum `bound_callbacks` count before `alloc_gc` proactively triggers major GC compaction
     /// (default `16_384`; raise for high-throughput async hosts that run explicit off-path GC).
     pub callback_gc_threshold: usize,
+    /// Maximum aggregate byte budget for ARM64 direct-threading dispatch maps across all modules
+    /// in the VM (default `8 MiB`; set to `0` to keep large mobile/JSI bundles on ordinary
+    /// dispatch without allocating 8x per-byte handler tables).
+    ///
+    /// @ref LLP 0001#3.4 — direct threading and bounded auxiliary storage.
+    pub max_dispatch_map_bytes: usize,
+    /// Run first-call bytecode pattern classifiers in `ensure_verified_in` (default `true`;
+    /// set to `false` on cold-launch-sensitive embeddings so one-shot initialization
+    /// functions skip full-body bytecode scans).
+    pub classify_shortcuts: bool,
+    /// Defer installation of heavy, rarely-used global namespaces and constructors (`Intl`, Web
+    /// API classes, `DataView`, secondary `TypedArray`s, `Date`, `Reflect`, `EvalError`,
+    /// `URIError`, `AggregateError`, URI/clone helpers, and `WeakSet`) until first access on
+    /// `globalThis` when `lockdown` is `false` (default `false`).
+    pub lazy_intrinsics: bool,
 }
 
 impl Default for VmConfig {
@@ -116,6 +131,9 @@ impl Default for VmConfig {
             external_natives: Vec::new(),
             hardened_va_cage: false,
             callback_gc_threshold: 16_384,
+            max_dispatch_map_bytes: 8 * 1024 * 1024,
+            classify_shortcuts: true,
+            lazy_intrinsics: false,
         }
     }
 }
@@ -638,6 +656,7 @@ impl RootVisitor for VmRoots {
     }
 
     fn begin_minor_gc(&mut self) {
+        self.in_gc = true;
         self.in_minor_gc = true;
         self.callback_gc.begin_minor(self.bound_callbacks.len());
     }
@@ -655,6 +674,7 @@ impl RootVisitor for VmRoots {
     fn finish_minor_gc(&mut self) -> (usize, Vec<u32>) {
         self.cap_table.sweep_unpromoted_young();
         self.in_minor_gc = false;
+        self.in_gc = false;
         self.mod_strings_young.clear();
         self.obj_tmpl_slots_young.clear();
         let gc = &mut self.callback_gc;
@@ -693,6 +713,7 @@ impl RootVisitor for VmRoots {
     }
 
     fn begin_major_gc(&mut self) {
+        self.in_gc = true;
         self.in_minor_gc = false;
         self.cap_table.begin_gc_mark();
         self.live_object_shapes.clear();
@@ -748,6 +769,7 @@ impl RootVisitor for VmRoots {
         );
         self.bound_preset_bytes =
             crate::aux_budget::bound_callbacks_preset_bytes(&self.bound_callbacks);
+        self.in_gc = false;
     }
 }
 
@@ -769,4 +791,32 @@ pub use crate::ext_call::c_vm_state_tail_layout;
 /// (Laser A3 inline arithmetic/bitwise/comparison/`IncDec`/`IncAndJLessN8` handlers).
 pub fn laser_arith_dispatch_active() -> bool {
     unsafe { ibex_vm_laser_arith_dispatch_active() != 0 }
+}
+
+impl crate::vm::Vm {
+    /// Run a compacting major GC (without clearing `WeakRef`s) at a rooted native safepoint,
+    /// including while a JS frame or synchronous microtask drain is active (such as inside a
+    /// `HostFunction` or `HostObject` callback). Refuses collection while fuel-paused, already
+    /// inside a GC, or heap-poisoned.
+    pub fn collect_major_at_safepoint(&mut self) -> Result<(), crate::vm::VmError> {
+        if !matches!(
+            self.state.pad0,
+            crate::fuel::TURN_IDLE | crate::fuel::TURN_DRAINING_SYNC
+        ) || !self.state.paused_regs.is_null()
+        {
+            return Err(crate::vm::VmError::Internal(
+                "cannot run collect_major_at_safepoint while fuel-paused".into(),
+            ));
+        }
+        if self.roots.in_gc {
+            return Err(crate::vm::VmError::Internal(
+                "cannot run collect_major_at_safepoint re-entrantly during GC".into(),
+            ));
+        }
+        if self.heap.is_poisoned() {
+            return Err(crate::vm::VmError::OutOfMemory);
+        }
+        self.collect_for_aux()
+            .map_err(|_| crate::vm::VmError::OutOfMemory)
+    }
 }

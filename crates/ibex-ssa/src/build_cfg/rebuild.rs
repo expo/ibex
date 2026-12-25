@@ -406,7 +406,7 @@ pub(crate) fn backoff(m: &mut ibex_vm::modules_rt::LoadedModule, cold: bool, pro
     let threshold = if long_tail { 1024 } else { 512 };
     for i in 0..m.funcs.len() {
         let wait = m.jit_hotness[i];
-        let small = m.funcs[i].num_regs <= 4;
+        let small = m.function_num_regs(i).is_some_and(|r| r <= 4);
         if (small && !long_tail) || !(1..=32).contains(&wait) {
             continue;
         }

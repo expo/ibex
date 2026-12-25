@@ -961,7 +961,7 @@ pub(crate) fn type_predicates(
         let Call1 { callee, .. } = pair[1].op else { continue };
         if callee == dst
             && let Some((_, id)) = crate::snapshot::static_target(vm, module, u32::from(atom), None)
-            && m.verified.get(id as usize) == Some(&true)
+            && m.is_verified(id as usize)
             && let Some(meta) = view.function_meta(id)
             && meta.code_len <= 15
             && let Some(code) = view.function_code(&meta)

@@ -527,6 +527,10 @@ pub(crate) struct ExternalNativeEntry {
     pub(crate) func: ExternalNativeFn,
 }
 
+pub type NativeProxyHasFn = fn(&mut Vm, ibex_value::HeapPtr32, u32) -> Result<bool, Value>;
+pub type NativeProxyOwnEnumFn =
+    fn(&mut Vm, ibex_value::HeapPtr32, u32) -> Result<Option<bool>, Value>;
+
 /// Native host-object property hooks invoked directly for unrevoked `ProxyCell`s carrying
 /// `FLAG_PROXY_HOST`.
 ///
@@ -540,10 +544,17 @@ pub(crate) struct ExternalNativeEntry {
 /// - Hook calls enforce the same pre/post deadline, interrupt-abort, OOM, and root-balance checks
 ///   as [`Vm::dispatch_native`], and intentionally do not emit `ProfilerSink` `on_native_enter` /
 ///   `on_native_exit` events (they represent property operations rather than function calls).
+/// - Optional `has` / `own_prop_enumerable` hooks let embedders (such as JSI `HostObject`) answer
+///   property existence (`in`, `Reflect.has`) and own-property enumerability (`Object.keys`,
+///   `for..in`, `hasOwnProperty`, `Object.hasOwn`, `propertyIsEnumerable`, `Object.assign`, spread)
+///   without synthesizing full property descriptors via `get`. When `None`, the VM falls back to
+///   the proxy's JS `has` / `getOwnPropertyDescriptor` traps.
 #[derive(Copy, Clone)]
 pub struct NativeProxyHooks {
     pub get: fn(&mut Vm, ibex_value::HeapPtr32, u32, Value) -> Result<Value, Value>,
     pub set: fn(&mut Vm, ibex_value::HeapPtr32, u32, Value, Value) -> Result<bool, Value>,
+    pub has: Option<NativeProxyHasFn>,
+    pub own_prop_enumerable: Option<NativeProxyOwnEnumFn>,
 }
 
 /// Per-VM host extension hooks.

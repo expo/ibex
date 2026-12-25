@@ -20,11 +20,12 @@ fn dispatch_window(m: &crate::modules_rt::LoadedModule) -> Option<[usize; 3]> {
     let crate::dispatch_map::DispatchMap::Live(words) = &m.dispatch_map else {
         return None;
     };
-    if words[0] == 0 {
+    if words.read(0).unwrap_or(0) == 0 {
         return None;
     }
     let start = m.bytes.get(m.header.code_off as usize..)?.as_ptr() as usize;
-    let table = words[1..].as_ptr() as usize;
+    // SAFETY: `words.len() >= 2` for every live dispatch map.
+    let table = unsafe { words.as_ptr().add(1) } as usize;
     let bias = table.wrapping_sub(start.wrapping_mul(size_of::<usize>()));
     Some([start, m.header.code_len as usize, bias])
 }

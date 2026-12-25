@@ -7,7 +7,6 @@
 //!
 //! @ref LLP 0006.005#1-zero-ambient-authority--hardened-primordials-native-lockdown — reachability-graph native lockdown
 
-use crate::abi::Pic4;
 use crate::object::read_own_slot;
 use crate::shape::PROP_ACCESSOR;
 use crate::vm::{Vm, VmError};
@@ -405,9 +404,7 @@ impl Vm {
     pub fn invalidate_all_pics(&mut self) {
         self.state.invalidate_relative_getter();
         for m in &mut self.modules {
-            for fn_ics in m.ics_storage.values_mut() {
-                fn_ics.fill(Pic4::default());
-            }
+            m.ic_arena.clear_all();
         }
         self.clear_dirty_caches();
         // @ref LLP 0007.019#2.2 — expire dormant plans on epoch rollover too.
@@ -452,6 +449,9 @@ impl Vm {
     /// `writable: false, configurable: false`, invalidate all PICs, and optionally freeze
     /// `globalThis` itself when `freeze_global_this == true` (for multi-package `JsSession`s).
     pub fn lockdown_intrinsics_with_options(&mut self, freeze_global_this: bool) {
+        // Continue hardening existing intrinsics even if materializing remaining lazy globals
+        // hits OOM (the VM's OOM flag remains set; returning early would leave primordials open).
+        let _ = self.materialize_all_lazy_globals();
         let mut visited = HashSet::new();
         let g = self.roots.intrinsics.global_obj;
         let all_intr: Vec<HeapPtr32> = self

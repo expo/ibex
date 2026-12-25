@@ -615,6 +615,8 @@ export function init(host, handle, listenerAccess, comparisons) {
       for (const name of Object.keys(listeners)) source.removeListener?.(name,listeners[name]);
     });
     for (const key of Object.keys(source)) {
+      // Ending the wrapper must not detach the request that it wraps.
+      if (key === "_detachUpload") continue;
       if (!(key in this) && typeof source[key] === "function") this[key] = source[key].bind(source);
     }
     return this;
@@ -623,6 +625,7 @@ export function init(host, handle, listenerAccess, comparisons) {
   Readable.wrap = (source,opts) => new Readable({
     objectMode:source.readableObjectMode ?? source.objectMode ?? true,...opts,
     destroy(err,done) {
+      if (!source.destroyed) source._detachUpload?.();
       source.destroy ? source.destroy(err) : source.close?.();
       done(err);
     },
@@ -677,6 +680,13 @@ export function init(host, handle, listenerAccess, comparisons) {
       else destroyStream(stream);
       wake();
     }
+    // Shared by all results, which settle one after the other.
+    function deliver(value) {
+      pulling = false;
+      if (waiting.length) wake();
+      return {value,done:false};
+    }
+    function refuse(err) { pulling = false; close(); throw err; }
     return {
       get stream() { return stream; },
       [Symbol.asyncIterator]() { return this; },
@@ -692,11 +702,7 @@ export function init(host, handle, listenerAccess, comparisons) {
           const value = stream.read();
           if (value !== null) {
             pulling = true;
-            return Promise.resolve(value).then(item => {
-              pulling = false;
-              if (waiting.length) wake();
-              return {value:item,done:false};
-            },err => { pulling = false; close(); throw err; });
+            return Promise.resolve(value).then(deliver,refuse);
           }
         }
         return new Promise((resolve,reject) => {

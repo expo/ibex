@@ -1301,18 +1301,25 @@ pub fn builtin_object_rest(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> 
                 continue;
             }
             let src_now = vm.root_at(saved);
-            let desc = match builtin_get_own_property_descriptor(vm, src_now, key) {
-                Ok(d) => d,
-                Err(e) => {
-                    vm.pop_roots(saved);
-                    return Err(e);
+            let is_enum = if crate::proxy::is_proxy(vm, src_now) {
+                match crate::proxy::proxy_own_prop_enumerable(vm, src_now.as_ptr().unwrap(), atom) {
+                    Ok(opt) => opt == Some(true),
+                    Err(e) => {
+                        vm.pop_roots(saved);
+                        return Err(e);
+                    }
                 }
+            } else {
+                let desc = match builtin_get_own_property_descriptor(vm, src_now, key) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        vm.pop_roots(saved);
+                        return Err(e);
+                    }
+                };
+                !desc.is_undefined() && !desc.is_null() && get_prop_by_atom(vm, desc, a_enum) == Value::TRUE
             };
-            if desc.is_undefined() || desc.is_null() {
-                continue;
-            }
-            let is_enum = get_prop_by_atom(vm, desc, a_enum);
-            if is_enum != Value::TRUE {
+            if !is_enum {
                 continue;
             }
             let src_now = vm.root_at(saved);
