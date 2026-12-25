@@ -696,10 +696,14 @@ async fn handle_hyper_request(
     let capture = req
         .extensions_mut()
         .remove::<Arc<Mutex<pipeline::TrailerCapture>>>();
+    let expects = req.headers().contains_key(http::header::EXPECT);
     let mut incoming = req.into_body();
     let streaming = cfg.node_http && !hyper::body::Body::is_end_stream(&incoming);
     let (upload, source) = if streaming {
-        let (reader, source) = upload::channel(capture);
+        // Asking Hyper for a body answers `Expect`. An upgrade hands over
+        // the input that follows it, so both wait for the application.
+        let ahead = upgrade.is_none() && !expects;
+        let (reader, source) = upload::channel(capture, req_id, event_tx.clone(), ahead);
         (Some(reader), Some(source))
     } else {
         (None, None)
