@@ -36,6 +36,13 @@ impl<'a> Lower<'_, '_, 'a> {
         {
             return Ok(false);
         }
+        // @ref LLP 0019.003#6-source-loader — a rejected store throws or not by
+        // the strictness of the running function, so a store must not change functions.
+        let stores = self.analysis.facts.inline_stmts[function as usize]
+            .is_some_and(|s| s.iter().any(|s| matches!(s, Statement::ExpressionStatement(_))));
+        if stores && self.analysis.strict_function(function) != self.is_strict_mode() {
+            return Ok(false);
+        }
         let unit = self.analysis.functions[function as usize];
         let params = unit.params().unwrap();
         if self.next_reg as usize + arguments.len().max(params.items.len()) + 24 > 256 {
