@@ -12,7 +12,7 @@
 use crate::abi::{ArrTmplEntry, ObjTmplEntry};
 use crate::modules_rt::{LoadedModule, ModuleBytes};
 use crate::vm::{Vm, VmError};
-use ibex_bc::{CapManifest, IbcHeader, VerifyCache, verify_function_cached};
+use ibex_bc::{CapManifest, IbcHeader, VerifyCache, verify_module_all};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
@@ -122,24 +122,34 @@ impl VerifiedModule {
         } else {
             HashSet::new()
         };
-        let mut verify_cache = VerifyCache::new(nf);
-        for i in 0..nf {
-            let meta = view
-                .function_meta(i as u32)
-                .ok_or_else(|| VmError::Verify(format!("missing meta for fn#{i}")))?;
-            if check_pkgs
-                && meta.package_str != u32::MAX
-                && let Some(p) = view.string_to_rust(meta.package_str)
-            {
-                distinct_pkgs.insert(p);
+        if verify {
+            verify_module_all(&view).map_err(|e| VmError::Verify(e.to_string()))?;
+            if check_pkgs {
+                for i in 0..nf {
+                    let meta = view
+                        .function_meta_no_exc(i as u32)
+                        .ok_or_else(|| VmError::Verify(format!("missing meta for fn#{i}")))?;
+                    if meta.package_str != u32::MAX
+                        && let Some(p) = view.string_to_rust(meta.package_str)
+                    {
+                        distinct_pkgs.insert(p);
+                    }
+                }
             }
-            // @ref LLP 0007.012#2.3 — only a complete child proof from this traversal counts.
-            if verify && !verify_cache.verified_child(i as u32) {
-                verify_function_cached(&view, i as u32, &mut verify_cache)
-                    .map_err(|e| VmError::Verify(e.to_string()))?;
-            }
-            if view.function_code(&meta).is_none() {
-                return Err(VmError::Verify(format!("fn#{i} code out of bounds")));
+        } else {
+            for i in 0..nf {
+                let meta = view
+                    .function_meta_no_exc(i as u32)
+                    .ok_or_else(|| VmError::Verify(format!("missing meta for fn#{i}")))?;
+                if check_pkgs
+                    && meta.package_str != u32::MAX
+                    && let Some(p) = view.string_to_rust(meta.package_str)
+                {
+                    distinct_pkgs.insert(p);
+                }
+                if view.function_code(&meta).is_none() {
+                    return Err(VmError::Verify(format!("fn#{i} code out of bounds")));
+                }
             }
         }
 
@@ -234,6 +244,7 @@ impl Vm {
                 arr_tmpl_doubles: HashMap::new(),
                 verify_cache: VerifyCache::new(0),
                 preverified: true,
+                bg_verified: None,
                 #[cfg(feature = "aot-turns")]
                 turn_image: Default::default(),
                 entry_func: inner.entry_func,

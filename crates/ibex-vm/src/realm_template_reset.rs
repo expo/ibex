@@ -448,6 +448,7 @@ impl Vm {
                         nf
                     }),
                     preverified: tm.preverified,
+                    bg_verified: None,
                     #[cfg(feature = "aot-turns")]
                     turn_image: Default::default(),
                     entry_func: tm.entry_func,

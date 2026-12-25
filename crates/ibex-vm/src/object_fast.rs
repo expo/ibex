@@ -358,42 +358,110 @@ pub(crate) fn try_fast_parse_descriptor(
     }
     let sh = hdr.extra;
     let cage = vm.heap.cage_base();
-    let (has_enumerable, enumerable) = match vm.shapes.lookup(sh, vm.wk.enumerable) {
-        Some(d) => (true, unsafe { value_to_bool(cage, read_own_slot(vm, dp, d.slot)) }),
-        None => (false, false),
-    };
-    let (has_configurable, configurable) = match vm.shapes.lookup(sh, vm.wk.configurable) {
-        Some(d) => (true, unsafe { value_to_bool(cage, read_own_slot(vm, dp, d.slot)) }),
-        None => (false, false),
-    };
-    let (has_value, value) = match vm.shapes.lookup(sh, vm.wk.value) {
-        Some(d) => (true, read_own_slot(vm, dp, d.slot)),
-        None => (false, Value::UNDEFINED),
-    };
-    let (has_writable, writable) = match vm.shapes.lookup(sh, vm.wk.writable) {
-        Some(d) => (true, unsafe { value_to_bool(cage, read_own_slot(vm, dp, d.slot)) }),
-        None => (false, false),
-    };
-    let (has_get, get) = match vm.shapes.lookup(sh, vm.wk.get) {
-        Some(d) => {
+    let (
+        mut has_enumerable,
+        mut enumerable,
+        mut has_configurable,
+        mut configurable,
+        mut has_value,
+        mut value,
+        mut has_writable,
+        mut writable,
+        mut has_get,
+        mut get,
+        mut has_set,
+        mut set,
+    ) = (
+        false,
+        false,
+        false,
+        false,
+        false,
+        Value::UNDEFINED,
+        false,
+        false,
+        false,
+        Value::UNDEFINED,
+        false,
+        Value::UNDEFINED,
+    );
+    let sh_ref = vm.shapes.get(sh);
+    if !vm.shapes.is_dict(sh) && sh_ref.prop_map.is_none() && sh_ref.prop_count <= 6 {
+        // Single-pass walk over the 1..=6 shape chain instead of 6 separate shape lookups.
+        let wk_enum = vm.wk.enumerable;
+        let wk_cfg = vm.wk.configurable;
+        let wk_val = vm.wk.value;
+        let wk_writ = vm.wk.writable;
+        let wk_get = vm.wk.get;
+        let wk_set = vm.wk.set;
+        let mut cur = sh;
+        while cur > 1 {
+            let s = vm.shapes.get(cur);
+            let k = s.key;
+            let slot = s.slot;
+            cur = s.parent;
+            if k == wk_enum {
+                has_enumerable = true;
+                enumerable = unsafe { value_to_bool(cage, read_own_slot(vm, dp, slot)) };
+            } else if k == wk_cfg {
+                has_configurable = true;
+                configurable = unsafe { value_to_bool(cage, read_own_slot(vm, dp, slot)) };
+            } else if k == wk_val {
+                has_value = true;
+                value = read_own_slot(vm, dp, slot);
+            } else if k == wk_writ {
+                has_writable = true;
+                writable = unsafe { value_to_bool(cage, read_own_slot(vm, dp, slot)) };
+            } else if k == wk_get {
+                let g = read_own_slot(vm, dp, slot);
+                if !g.is_undefined() && !is_callable(vm, g) {
+                    return Err(vm.make_type_error("Getter must be a function"));
+                }
+                has_get = true;
+                get = g;
+            } else if k == wk_set {
+                let sv = read_own_slot(vm, dp, slot);
+                if !sv.is_undefined() && !is_callable(vm, sv) {
+                    return Err(vm.make_type_error("Setter must be a function"));
+                }
+                has_set = true;
+                set = sv;
+            }
+        }
+    } else {
+        if let Some(d) = vm.shapes.lookup(sh, vm.wk.enumerable) {
+            has_enumerable = true;
+            enumerable = unsafe { value_to_bool(cage, read_own_slot(vm, dp, d.slot)) };
+        }
+        if let Some(d) = vm.shapes.lookup(sh, vm.wk.configurable) {
+            has_configurable = true;
+            configurable = unsafe { value_to_bool(cage, read_own_slot(vm, dp, d.slot)) };
+        }
+        if let Some(d) = vm.shapes.lookup(sh, vm.wk.value) {
+            has_value = true;
+            value = read_own_slot(vm, dp, d.slot);
+        }
+        if let Some(d) = vm.shapes.lookup(sh, vm.wk.writable) {
+            has_writable = true;
+            writable = unsafe { value_to_bool(cage, read_own_slot(vm, dp, d.slot)) };
+        }
+        if let Some(d) = vm.shapes.lookup(sh, vm.wk.get) {
             let g = read_own_slot(vm, dp, d.slot);
             if !g.is_undefined() && !is_callable(vm, g) {
                 return Err(vm.make_type_error("Getter must be a function"));
             }
-            (true, g)
+            has_get = true;
+            get = g;
         }
-        None => (false, Value::UNDEFINED),
-    };
-    let (has_set, set) = match vm.shapes.lookup(sh, vm.wk.set) {
-        Some(d) => {
-            let s = read_own_slot(vm, dp, d.slot);
-            if !s.is_undefined() && !is_callable(vm, s) {
+        if let Some(d) = vm.shapes.lookup(sh, vm.wk.set) {
+            let sv = read_own_slot(vm, dp, d.slot);
+            if !sv.is_undefined() && !is_callable(vm, sv) {
                 return Err(vm.make_type_error("Setter must be a function"));
             }
-            (true, s)
+            has_set = true;
+            set = sv;
         }
-        None => (false, Value::UNDEFINED),
-    };
+    }
     let pd = ParsedDesc {
         has_value,
         value,

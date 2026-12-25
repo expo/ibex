@@ -29,6 +29,11 @@ pub fn alloc_accessor_pair(
     let saved = vm.push_root(getter);
     vm.push_root(setter);
     let pair = vm.alloc_gc(sv_array_size(2))?;
+    let (g_live, s_live) = (vm.root_at(saved), vm.root_at(saved + 1));
+    let inline = SmallValue::try_pack_inline(g_live)
+        .ok()
+        .zip(SmallValue::try_pack_inline(s_live).ok());
+    let (init0, init1) = inline.unwrap_or((SmallValue::UNDEFINED, SmallValue::UNDEFINED));
     unsafe {
         // @ref LLP 0007.027#3-settled-design — init fresh accessor-pair header via cage_base before ptr_to_raw
         let raw = vm.heap.cage_base().add(pair.raw() as usize);
@@ -36,26 +41,31 @@ pub fn alloc_accessor_pair(
         (*cell).header = CellHeader::new(CellKind::SmallValueArray, 0, 0, 2);
         (*cell).len = 2;
         (*cell).pad = 0;
-        let elems = core::slice::from_raw_parts_mut(
-            raw.add(core::mem::size_of::<SmallValueArrayCell>()) as *mut SmallValue,
-            2,
-        );
-        elems[0] = SmallValue::UNDEFINED;
-        elems[1] = SmallValue::UNDEFINED;
+        let elems = raw.add(core::mem::size_of::<SmallValueArrayCell>()) as *mut SmallValue;
+        *elems = init0;
+        *elems.add(1) = init1;
+    }
+    if let Some((g_sv, s_sv)) = inline {
+        if !vm.heap.is_nursery(pair) {
+            vm.heap.write_barrier_sv(pair, g_sv);
+            vm.heap.write_barrier_sv(pair, s_sv);
+        }
+        return Ok(Value::from_cell(pair));
     }
     let pr = vm.push_root(Value::from_cell(pair));
     let g_sv = vm.pack_small_value(vm.root_at(saved))?;
     let pair_live = vm.root_at(pr).as_ptr().unwrap();
     unsafe {
-        let raw = vm.heap.ptr_to_raw(pair_live);
-        *(raw.add(core::mem::size_of::<SmallValueArrayCell>()) as *mut SmallValue) = g_sv;
+        *(vm.heap.ptr_to_raw(pair_live).add(core::mem::size_of::<SmallValueArrayCell>())
+            as *mut SmallValue) = g_sv;
     }
     vm.heap.write_barrier_sv(pair_live, g_sv);
     let s_sv = vm.pack_small_value(vm.root_at(saved + 1))?;
     let pair_live = vm.root_at(pr).as_ptr().unwrap();
     unsafe {
-        let raw = vm.heap.ptr_to_raw(pair_live);
-        *(raw.add(core::mem::size_of::<SmallValueArrayCell>()) as *mut SmallValue).add(1) = s_sv;
+        *(vm.heap.ptr_to_raw(pair_live).add(core::mem::size_of::<SmallValueArrayCell>())
+            as *mut SmallValue)
+            .add(1) = s_sv;
     }
     vm.heap.write_barrier_sv(pair_live, s_sv);
     Ok(vm.root_at(pr))
@@ -482,42 +492,24 @@ pub(crate) fn materialize_desc_obj(
     let res: Result<(), Value> = (|| {
         if pd.has_value {
             let v = vm.root_at(val_r);
-            add_own_prop_with_attrs(vm, d_r, vm.wk.value, crate::shape::PROP_DEFAULT, v)?;
+            add_own_prop_with_attrs(vm, d_r, vm.wk.value, PROP_DEFAULT, v)?;
         }
         if pd.has_writable {
-            add_own_prop_with_attrs(
-                vm,
-                d_r,
-                vm.wk.writable,
-                crate::shape::PROP_DEFAULT,
-                Value::from_bool(pd.writable),
-            )?;
+            add_own_prop_with_attrs(vm, d_r, vm.wk.writable, PROP_DEFAULT, Value::from_bool(pd.writable))?;
         }
         if pd.has_get {
             let g = vm.root_at(get_r);
-            add_own_prop_with_attrs(vm, d_r, vm.wk.get, crate::shape::PROP_DEFAULT, g)?;
+            add_own_prop_with_attrs(vm, d_r, vm.wk.get, PROP_DEFAULT, g)?;
         }
         if pd.has_set {
             let s = vm.root_at(set_r);
-            add_own_prop_with_attrs(vm, d_r, vm.wk.set, crate::shape::PROP_DEFAULT, s)?;
+            add_own_prop_with_attrs(vm, d_r, vm.wk.set, PROP_DEFAULT, s)?;
         }
         if pd.has_enumerable {
-            add_own_prop_with_attrs(
-                vm,
-                d_r,
-                vm.wk.enumerable,
-                crate::shape::PROP_DEFAULT,
-                Value::from_bool(pd.enumerable),
-            )?;
+            add_own_prop_with_attrs(vm, d_r, vm.wk.enumerable, PROP_DEFAULT, Value::from_bool(pd.enumerable))?;
         }
         if pd.has_configurable {
-            add_own_prop_with_attrs(
-                vm,
-                d_r,
-                vm.wk.configurable,
-                crate::shape::PROP_DEFAULT,
-                Value::from_bool(pd.configurable),
-            )?;
+            add_own_prop_with_attrs(vm, d_r, vm.wk.configurable, PROP_DEFAULT, Value::from_bool(pd.configurable))?;
         }
         Ok(())
     })();
@@ -1074,6 +1066,10 @@ fn alloc_descriptor(vm: &mut Vm, accessor: bool, pair: [Value; 2], e: bool, c: b
     let oom = |vm: &mut Vm| vm.make_range_error("Out of memory");
     let ptr = scope.vm().alloc_gc(ibex_heap::object_size(4)).map_err(|_| oom(scope.vm()))?;
     let flag = |b| if b { SmallValue::TRUE } else { SmallValue::FALSE };
+    let inline = SmallValue::try_pack_inline(scope.get(pair[0]))
+        .ok()
+        .zip(SmallValue::try_pack_inline(scope.get(pair[1])).ok());
+    let (s0, s1) = inline.unwrap_or((SmallValue::EMPTY, SmallValue::EMPTY));
     // SAFETY: the cell is new and has room for its header and four slots.
     unsafe {
         let obj = scope.vm().heap.ptr_to_raw(ptr) as *mut ObjectCell;
@@ -1081,7 +1077,14 @@ fn alloc_descriptor(vm: &mut Vm, accessor: bool, pair: [Value; 2], e: bool, c: b
         (*obj).overflow = HeapPtr32::NULL;
         (*obj).proto = scope.vm_ref().roots.intrinsics.object_proto;
         crate::object::object_inline_slots_mut(scope.vm_ref().heap.cage_base(), ptr)
-            .copy_from_slice(&[SmallValue::EMPTY, SmallValue::EMPTY, flag(e), flag(c)]);
+            .copy_from_slice(&[s0, s1, flag(e), flag(c)]);
+    }
+    if let Some((sv0, sv1)) = inline {
+        if !scope.vm_ref().heap.is_nursery(ptr) {
+            scope.vm().heap.write_barrier_sv(ptr, sv0);
+            scope.vm().heap.write_barrier_sv(ptr, sv1);
+        }
+        return Ok(Value::from_object(ptr));
     }
     let out = scope.root(Value::from_object(ptr));
     for (slot, v) in (0..).zip(pair) {

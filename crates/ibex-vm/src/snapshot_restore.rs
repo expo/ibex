@@ -143,7 +143,7 @@ pub fn restore_snapshot_with_caps(
                 let ch = r.u32()?;
                 v.push((a, at, ch));
             }
-            crate::shape::ShapeTransitions::Many(Box::new(v))
+            crate::shape::ShapeTransitions::from_vec(v)
         };
         let prop_map = if (flags & SHAPE_FLAG_DICT) != 0 {
             let mlen = r.u32()? as usize;
