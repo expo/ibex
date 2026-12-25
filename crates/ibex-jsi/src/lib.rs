@@ -11,6 +11,7 @@ pub mod fast;
 pub mod handles;
 pub mod host_bridge;
 pub mod host_object;
+pub mod native_state;
 pub mod objects;
 pub mod values;
 
@@ -29,6 +30,7 @@ use ibex_vm::{Vm, VmConfig};
 use std::cell::{Cell, RefCell, UnsafeCell};
 use std::ffi::{c_char, c_void};
 use std::ptr;
+use std::rc::Rc;
 use std::sync::Arc;
 
 /// Immutable pre-verified `.ibc` module(s) backing `jsi::PreparedJavaScript`.
@@ -375,8 +377,12 @@ pub unsafe extern "C" fn ibex_jsi_runtime_create(max_heap_bytes: usize) -> *mut 
         error_obj_shape: Cell::new(0),
         host_obj_handler: RefCell::new(None),
         fallback_native_states: RefCell::new(Vec::new()),
+        fallback_native_state_count: Cell::new(0),
         fallback_native_index: RefCell::new(std::collections::HashMap::new()),
         fallback_native_index_gc: Cell::new(u64::MAX),
+        fast_native_states: Rc::new(UnsafeCell::new(Vec::new())),
+        fast_native_states_ptr: Cell::new(ptr::null()),
+        fast_native_states_len: Cell::new(0),
         native_buffers_by_ext: RefCell::new(std::collections::HashMap::new()),
         native_buffers_empty: RefCell::new(Vec::new()),
         last_major_gc: Cell::new(0),
@@ -437,6 +443,14 @@ pub unsafe extern "C" fn ibex_jsi_runtime_create(max_heap_bytes: usize) -> *mut 
         fv.heap_corrupt_ptr = corrupt_p;
         fv.atoms_oom_ptr = vm_mut.roots.atoms.oom_ptr();
         fv.remembered_overflow_ptr = &raw const vm_mut.heap.remembered_overflow;
+        fv.uint8_array_proto_ptr = (&raw const vm_mut.state.uint8_array_proto).cast::<u32>();
+        fv.native_state_slots_ptr = (*raw)
+            .fast_native_states_ptr
+            .as_ptr()
+            .cast::<*const c_void>();
+        fv.native_state_slots_len_ptr = (*raw).fast_native_states_len.as_ptr().cast_const();
+        fv.fallback_native_state_count_ptr =
+            (*raw).fallback_native_state_count.as_ptr().cast_const();
         fv.default_obj_shape = vm_mut.shapes.root_shape_id();
         fv.then_encoded_atom = vm_mut.wk.then.wrapping_add(1);
     }

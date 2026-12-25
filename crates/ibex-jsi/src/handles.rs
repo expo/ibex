@@ -12,8 +12,27 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem::{offset_of, size_of};
 use std::ptr;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
+
+/// C-ABI-visible slot entry mirroring live `NativeStateBox` pointers for zero-FFI
+/// `hasNativeState` / `getNativeState` lookups in C++. `gen_tag == 0` marks an empty or swept slot.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct FastNativeStateEntry {
+    pub ptr: *mut c_void,
+    pub gen_tag: u16,
+    pub _pad: [u8; 6],
+}
+
+impl FastNativeStateEntry {
+    pub const EMPTY: Self = Self {
+        ptr: ptr::null_mut(),
+        gen_tag: 0,
+        _pad: [0; 6],
+    };
+}
 
 pub type IbexJsiHandle = u64;
 
@@ -57,6 +76,10 @@ pub struct IbexJsiFastView {
     pub heap_corrupt_ptr: *const bool,
     pub atoms_oom_ptr: *const bool,
     pub remembered_overflow_ptr: *const bool,
+    pub uint8_array_proto_ptr: *const u32,
+    pub native_state_slots_ptr: *const *const c_void,
+    pub native_state_slots_len_ptr: *const usize,
+    pub fallback_native_state_count_ptr: *const usize,
     pub default_obj_shape: u32,
     pub then_encoded_atom: u32,
     pub global_slot_idx: u32,
@@ -96,6 +119,10 @@ impl IbexJsiFastView {
         heap_corrupt_ptr: ptr::null(),
         atoms_oom_ptr: ptr::null(),
         remembered_overflow_ptr: ptr::null(),
+        uint8_array_proto_ptr: ptr::null(),
+        native_state_slots_ptr: ptr::null(),
+        native_state_slots_len_ptr: ptr::null(),
+        fallback_native_state_count_ptr: ptr::null(),
         default_obj_shape: 0,
         then_encoded_atom: 0,
         global_slot_idx: u32::MAX,
@@ -221,16 +248,6 @@ impl CppOwnerGuard {
         self.ptr = ptr::null_mut();
         self.destroy = None;
     }
-
-    pub fn replace(&mut self, ptr: *mut c_void, destroy: Option<IbexJsiDestroyFn>) {
-        if let Some(d) = self.destroy.take()
-            && !self.ptr.is_null()
-        {
-            unsafe { d(self.ptr) };
-        }
-        self.ptr = ptr;
-        self.destroy = destroy;
-    }
 }
 
 impl Drop for CppOwnerGuard {
@@ -287,8 +304,12 @@ pub struct IbexJsiRuntime {
     pub error_obj_shape: Cell<u32>,
     pub host_obj_handler: RefCell<Option<HostRoot>>,
     pub fallback_native_states: RefCell<Vec<FallbackNativeState>>,
+    pub fallback_native_state_count: Cell<usize>,
     pub fallback_native_index: RefCell<HashMap<u32, usize>>,
     pub fallback_native_index_gc: Cell<u64>,
+    pub fast_native_states: Rc<UnsafeCell<Vec<FastNativeStateEntry>>>,
+    pub fast_native_states_ptr: Cell<*const FastNativeStateEntry>,
+    pub fast_native_states_len: Cell<usize>,
     pub native_buffers_by_ext: RefCell<HashMap<u32, NativeBufferRecord>>,
     pub native_buffers_empty: RefCell<Vec<NativeBufferRecord>>,
     pub last_major_gc: Cell<u64>,
@@ -700,6 +721,7 @@ impl IbexJsiRuntime {
             }
             list.len()
         };
+        self.fallback_native_state_count.set(surviving);
         if !dead_roots.is_empty() {
             self.fallback_native_index_gc.set(u64::MAX);
             self.fallback_native_index.borrow_mut().clear();
@@ -709,7 +731,7 @@ impl IbexJsiRuntime {
             vm.unpin_host_root(r);
         }
         drop(dead_guards);
-        surviving
+        self.fallback_native_state_count.get()
     }
 
     fn sweep_dead_native_buffers(&self) -> usize {
@@ -765,6 +787,33 @@ impl IbexJsiRuntime {
         self.last_native_buf_gc
             .set(self.vm_ref().heap.minor_gcs.wrapping_add(self.vm_ref().heap.major_gcs));
         surviving_weak
+    }
+
+    #[inline]
+    pub fn set_fast_native_state_slot(&self, cap_slot: u32, cap_gen: u16, ptr: *mut c_void) {
+        let idx = cap_slot as usize;
+        let vec = unsafe { &mut *self.fast_native_states.get() };
+        if idx >= vec.len() {
+            vec.resize(idx + 1, FastNativeStateEntry::EMPTY);
+        }
+        vec[idx] = FastNativeStateEntry {
+            ptr,
+            gen_tag: cap_gen,
+            _pad: [0; 6],
+        };
+        self.fast_native_states_ptr.set(vec.as_ptr());
+        self.fast_native_states_len.set(vec.len());
+    }
+
+    #[inline]
+    pub fn update_fast_native_state_ptr(&self, cap_slot: u32, cap_gen: u16, ptr: *mut c_void) {
+        let idx = cap_slot as usize;
+        let vec = unsafe { &mut *self.fast_native_states.get() };
+        if let Some(entry) = vec.get_mut(idx)
+            && entry.gen_tag == cap_gen
+        {
+            entry.ptr = ptr;
+        }
     }
 
     #[inline(always)]
@@ -983,6 +1032,9 @@ pub fn destroy_runtime(mut boxed: Box<IbexJsiRuntime>) {
     boxed.active_vm.set(ptr::null_mut());
     boxed.cb_slab_base.set(ptr::null_mut());
     boxed.cb_slab_count.set(0);
+    boxed.fast_native_states_ptr.set(ptr::null());
+    boxed.fast_native_states_len.set(0);
+    boxed.fallback_native_state_count.set(0);
     boxed.vm.get_mut().clear_ext_root_slabs();
     // Detach host_native_state before dropping VM so no callbacks can touch backref.
     detach_runtime_backref(boxed.vm.get_mut());

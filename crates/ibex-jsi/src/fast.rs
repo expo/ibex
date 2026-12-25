@@ -5,7 +5,7 @@
 //! invariants identical to the general C ABI.
 
 use crate::error::{IBEX_JSI_OK, IbexJsiError, set_js_error, set_native_error};
-use crate::handles::{IbexJsiFastView, IbexJsiHandle, IbexJsiRuntime};
+use crate::handles::{FastNativeStateEntry, IbexJsiFastView, IbexJsiHandle, IbexJsiRuntime};
 use crate::values::alloc_js_str_utf8;
 use ibex_heap::{
     ArrayBufferCell, ArrayCell, BigIntCell, BoxedDoubleCell, CellHeader, CellKind, CollectionCell,
@@ -109,9 +109,19 @@ const _: () = {
     assert!(offset_of!(BigIntCell, inline_i64) == 8);
     assert!(offset_of!(BigIntCell, ept_handle) == 16);
 
+    assert!(size_of::<ProxyCell>() == 16);
     assert!(offset_of!(ProxyCell, target) == 8);
+    assert!(offset_of!(ProxyCell, handler) == 12);
+    assert!(size_of::<NativeFnCell>() == 24);
     assert!(offset_of!(NativeFnCell, proto) == 8);
     assert!(offset_of!(NativeFnCell, bound_cap) == 12);
+    assert!(offset_of!(NativeFnCell, props) == 16);
+    assert!(offset_of!(NativeFnCell, name_str) == 20);
+    assert!(BuiltinId::InvokeHostCap as u32 == 7);
+    assert!(BuiltinId::InvokeExternalNative as u32 == 459);
+    assert!(size_of::<FastNativeStateEntry>() == size_of::<*const u8>() + 8);
+    assert!(offset_of!(FastNativeStateEntry, ptr) == 0);
+    assert!(offset_of!(FastNativeStateEntry, gen_tag) == size_of::<*const u8>());
     assert!(size_of::<CollectionCell>() == 32);
     assert!(offset_of!(CollectionCell, proto) == 8);
     assert!(offset_of!(CollectionCell, entries) == 12);
@@ -201,7 +211,7 @@ const _: () = {
     assert!(SmallValue::TRUE.0 == 0x27);
 
     const P: usize = size_of::<*const u8>();
-    assert!(size_of::<IbexJsiFastView>() == 31 * P + 16);
+    assert!(size_of::<IbexJsiFastView>() == 35 * P + 16);
     assert!(offset_of!(IbexJsiFastView, host_roots_ptr) == 0);
     assert!(offset_of!(IbexJsiFastView, host_roots_len) == P);
     assert!(offset_of!(IbexJsiFastView, host_root_stride) == 2 * P);
@@ -233,10 +243,14 @@ const _: () = {
     assert!(offset_of!(IbexJsiFastView, heap_corrupt_ptr) == 28 * P);
     assert!(offset_of!(IbexJsiFastView, atoms_oom_ptr) == 29 * P);
     assert!(offset_of!(IbexJsiFastView, remembered_overflow_ptr) == 30 * P);
-    assert!(offset_of!(IbexJsiFastView, default_obj_shape) == 31 * P);
-    assert!(offset_of!(IbexJsiFastView, then_encoded_atom) == 31 * P + 4);
-    assert!(offset_of!(IbexJsiFastView, global_slot_idx) == 31 * P + 8);
-    assert!(offset_of!(IbexJsiFastView, _pad) == 31 * P + 12);
+    assert!(offset_of!(IbexJsiFastView, uint8_array_proto_ptr) == 31 * P);
+    assert!(offset_of!(IbexJsiFastView, native_state_slots_ptr) == 32 * P);
+    assert!(offset_of!(IbexJsiFastView, native_state_slots_len_ptr) == 33 * P);
+    assert!(offset_of!(IbexJsiFastView, fallback_native_state_count_ptr) == 34 * P);
+    assert!(offset_of!(IbexJsiFastView, default_obj_shape) == 35 * P);
+    assert!(offset_of!(IbexJsiFastView, then_encoded_atom) == 35 * P + 4);
+    assert!(offset_of!(IbexJsiFastView, global_slot_idx) == 35 * P + 8);
+    assert!(offset_of!(IbexJsiFastView, _pad) == 35 * P + 12);
 };
 
 #[inline(always)]
@@ -968,18 +982,90 @@ pub unsafe extern "C" fn ibex_jsi_fast_promise_then_slot(
     false
 }
 
+#[inline]
+fn eligible_miss_object_ic(vm: &Vm, obj_val: Value) -> Option<(u32, u32)> {
+    let ptr = obj_val.as_ptr().filter(|_| obj_val.is_object())?;
+    let raw = vm.heap.ptr_to_raw(ptr);
+    let hdr = unsafe { *(raw as *const CellHeader) };
+    let shape_id = hdr.extra;
+    let ep = vm.shapes.proto_epoch;
+    let prim_atom = vm.roots.atoms.lookup_internal(ibex_vm::es2024_ops::PRIM_VALUE_KEY);
+    let is_special = |sh: u32| {
+        vm.shapes.is_iterator(sh)
+            || prim_atom.is_some_and(|pa| vm.shapes.lookup(sh, pa).is_some())
+    };
+    if hdr.kind() != Some(CellKind::Object)
+        || shape_id == 0
+        || ep == 0
+        || vm.shapes.is_dict(shape_id)
+        || is_special(shape_id)
+    {
+        return None;
+    }
+    // Only cache negative misses when every prototype along the chain is a plain `ObjectCell`
+    // marked `is_proto` (neither shared iterator nor boxed primitive), guaranteeing no guest trap
+    // runs during lookup and any future prototype mutation bumps `proto_epoch`.
+    let mut proto = unsafe { (*(raw as *const ObjectCell)).proto };
+    for _ in 0..32 {
+        if proto.is_null() {
+            return Some((shape_id, ep));
+        }
+        let praw = vm.heap.ptr_to_raw(proto);
+        let phdr = unsafe { *(praw as *const CellHeader) };
+        if phdr.kind() != Some(CellKind::Object)
+            || !vm.shapes.is_proto(phdr.extra)
+            || is_special(phdr.extra)
+        {
+            return None;
+        }
+        proto = unsafe { (*(praw as *const ObjectCell)).proto };
+    }
+    None
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ibex_jsi_fast_has_prop_atom_raw(
     rt: *mut IbexJsiRuntime,
     obj_raw: u64,
     encoded_atom: u32,
     out: *mut bool,
+    out_ic_shape: *mut u32,
+    out_ic_slot: *mut u32,
+    out_miss_shape: *mut u32,
+    out_miss_epoch: *mut u32,
     err: *mut IbexJsiError,
 ) -> u32 {
     let rt = unsafe { &*rt };
-    match has_prop_result(rt.vm_mut(), Value(obj_raw), encoded_atom - 1) {
+    let atom = encoded_atom - 1;
+    let obj_val = Value(obj_raw);
+    let vm = rt.vm_mut();
+    let gc_before = vm.heap.minor_gcs.wrapping_add(vm.heap.major_gcs);
+    let pre_miss = (!out_miss_shape.is_null() && !out_miss_epoch.is_null())
+        .then(|| eligible_miss_object_ic(vm, obj_val))
+        .flatten();
+    match has_prop_result(vm, obj_val, atom) {
         Ok(has) => {
             unsafe { *out = has };
+            let vm_after = rt.vm_ref();
+            if vm_after.heap.minor_gcs.wrapping_add(vm_after.heap.major_gcs) == gc_before {
+                if has {
+                    record_own_object_ic(vm_after, obj_val, atom, out_ic_shape, out_ic_slot);
+                } else if let Some((shape_before, epoch_before)) = pre_miss
+                    && vm_after.shapes.proto_epoch == epoch_before
+                    && let Some(ptr) = obj_val.as_ptr()
+                {
+                    let hdr = unsafe { *(vm_after.heap.ptr_to_raw(ptr) as *const CellHeader) };
+                    if hdr.kind() == Some(CellKind::Object)
+                        && hdr.extra == shape_before
+                        && vm_after.shapes.lookup(shape_before, atom).is_none()
+                    {
+                        unsafe {
+                            *out_miss_shape = shape_before;
+                            *out_miss_epoch = epoch_before;
+                        }
+                    }
+                }
+            }
             IBEX_JSI_OK
         }
         Err(js_err) => unsafe { set_js_error(rt, err, js_err) },
@@ -1214,6 +1300,47 @@ pub unsafe extern "C" fn ibex_jsi_fast_uint8_array_create(
             IBEX_JSI_OK
         }
         Err(_) => unsafe { set_native_error(err, "Out of memory allocating Uint8Array") },
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibex_jsi_fast_uint8_array_create_from_buffer_raw(
+    rt: *mut IbexJsiRuntime,
+    ab_raw: u64,
+    offset: usize,
+    len: usize,
+    out_raw: *mut u64,
+    err: *mut IbexJsiError,
+) -> u32 {
+    if rt.is_null() || out_raw.is_null() {
+        return unsafe {
+            set_native_error(err, "Invalid argument to fast_uint8_array_create_from_buffer_raw")
+        };
+    }
+    let rt = unsafe { &*rt };
+    let ab_val = Value(ab_raw);
+    let Some(ab_ptr) = ab_val.as_ptr().filter(|_| ab_val.is_object()) else {
+        return unsafe { set_native_error(err, "Handle is not an ArrayBuffer") };
+    };
+    let vm = rt.vm_ref();
+    let raw = vm.heap.ptr_to_raw(ab_ptr);
+    let hdr = unsafe { *(raw as *const CellHeader) };
+    if hdr.kind() != Some(CellKind::ArrayBuffer) {
+        return unsafe { set_native_error(err, "Handle is not an ArrayBuffer") };
+    }
+    let total = hdr.extra as usize;
+    if offset.checked_add(len).is_none_or(|end| end > total) {
+        let js_err = rt
+            .vm_mut()
+            .make_range_error("Invalid Uint8Array offset/length for ArrayBuffer");
+        return unsafe { set_js_error(rt, err, js_err) };
+    }
+    match ta::alloc_typed_array_view(rt.vm_mut(), TypedArrayKind::Uint8, ab_ptr, offset, len) {
+        Ok(ptr) => {
+            unsafe { *out_raw = Value::from_object(ptr).raw() };
+            IBEX_JSI_OK
+        }
+        Err(_) => unsafe { set_native_error(err, "Out of memory allocating Uint8Array view") },
     }
 }
 

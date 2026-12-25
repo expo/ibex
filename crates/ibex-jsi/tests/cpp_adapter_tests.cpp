@@ -729,6 +729,475 @@ void testNativeStackOverflowThrowsRangeError() {
   std::printf("[pass] testNativeStackOverflowThrowsRangeError (%zu KiB)\n", stackBytes / 1024u);
 }
 
+struct SimpleHostObject final : public jsi::HostObject {
+  int tag;
+  explicit SimpleHostObject(int t) : tag(t) {}
+  jsi::Value get(jsi::Runtime&, const jsi::PropNameID&) override {
+    return jsi::Value(tag);
+  }
+};
+
+struct RawMutableBuffer final : public jsi::MutableBuffer {
+  std::vector<uint8_t> bytes;
+  explicit RawMutableBuffer(size_t n) : bytes(n, 0) {}
+  size_t size() const override { return bytes.size(); }
+  uint8_t* data() override { return bytes.data(); }
+};
+
+void testInlineFastPaths() {
+  std::atomic<int> drops1{0}, drops2{0}, dropsFallback{0};
+  ibex::IbexRuntimeConfig cfg;
+  cfg.bindToCreatingThread = true;
+  auto rt = ibex::makeIbexRuntime(cfg);
+
+  // 1. Inline NativeState fast paths (plain, cached shape, replace, null, dict, proxy, fallback).
+  {
+    auto s1 = std::make_shared<TrackingNativeState>(&drops1);
+    auto s2 = std::make_shared<TrackingNativeState>(&drops2);
+    auto sf = std::make_shared<TrackingNativeState>(&dropsFallback);
+
+    auto empty = jsi::Object(*rt);
+    auto* rtImpl = static_cast<ibex::detail::IbexRuntime*>(rt.get());
+    assert(!empty.hasNativeState(*rt));
+    assert(rtImpl->getNativeState(empty) == nullptr);
+
+    auto o1 = jsi::Object(*rt);
+    o1.setProperty(*rt, "a", 1);
+    assert(!o1.hasNativeState(*rt));
+    assert(!o1.hasNativeState(*rt)); // cached non-dict absent shape hit
+    assert(rtImpl->getNativeState(o1) == nullptr);
+
+    o1.setNativeState(*rt, s1);
+    assert(o1.hasNativeState(*rt));
+    assert(o1.getNativeState(*rt).get() == s1.get());
+    // Second object of same shape hits cached NativeState shape slot directly in C++.
+    auto o2 = jsi::Object(*rt);
+    o2.setProperty(*rt, "a", 2);
+    assert(!o2.hasNativeState(*rt));
+    o2.setNativeState(*rt, s1);
+    for (int i = 0; i < 4; ++i) {
+      assert(o1.hasNativeState(*rt));
+      assert(o1.getNativeState(*rt).get() == s1.get());
+      assert(o2.hasNativeState(*rt));
+      assert(o2.getNativeState(*rt).get() == s1.get());
+    }
+    rt->instrumentation().collectGarbage("");
+    assert(o1.hasNativeState(*rt));
+    assert(o1.getNativeState(*rt).get() == s1.get());
+
+    // Replace in-place and clear to nullptr.
+    o1.setNativeState(*rt, s2);
+    assert(o1.hasNativeState(*rt));
+    assert(o1.getNativeState(*rt).get() == s2.get());
+    o1.setNativeState(*rt, nullptr);
+    assert(o1.hasNativeState(*rt));
+    assert(o1.getNativeState(*rt) == nullptr);
+    s2.reset();
+    assert(drops2.load(std::memory_order_seq_cst) == 1);
+
+    // Dictionary-shaped object stays accurate across GC.
+    auto dictObj = evalJs(*rt, "(() => { const o = { x: 1, y: 2 }; delete o.x; return o; })()")
+                       .asObject(*rt);
+    assert(!dictObj.hasNativeState(*rt));
+    dictObj.setNativeState(*rt, s1);
+    rt->instrumentation().collectGarbage("");
+    assert(dictObj.hasNativeState(*rt));
+    assert(dictObj.getNativeState(*rt).get() == s1.get());
+
+    // Non-plain fallback (Function): zero-count fast reject, fallback hit, post-GC fast reject.
+    auto plainFn = evalJs(*rt, "(function f() { return 1; })").asObject(*rt);
+    assert(!plainFn.hasNativeState(*rt));
+    {
+      auto fnObj = evalJs(*rt, "(function g() { return 2; })").asObject(*rt);
+      fnObj.setNativeState(*rt, sf);
+      assert(fnObj.hasNativeState(*rt));
+      assert(fnObj.getNativeState(*rt).get() == sf.get());
+      rt->instrumentation().collectGarbage("");
+      assert(fnObj.hasNativeState(*rt));
+      assert(fnObj.getNativeState(*rt).get() == sf.get());
+    }
+    sf.reset();
+    rt->instrumentation().collectGarbage("");
+    assert(dropsFallback.load(std::memory_order_seq_cst) == 1);
+    assert(!plainFn.hasNativeState(*rt));
+
+    // Proxy / HostObject always report false.
+    auto jsProxy = evalJs(*rt, "new Proxy({}, {})").asObject(*rt);
+    assert(!jsProxy.hasNativeState(*rt));
+
+    // Re-entrant NativeState destructor during in-place replacement on both plain and fallback objects.
+    struct ReentrantState final : public jsi::NativeState {
+      jsi::Runtime* rt;
+      jsi::Object* target;
+      jsi::NativeState* expectedDuringDrop;
+      std::shared_ptr<jsi::NativeState> replacement;
+      int* ran;
+      ReentrantState(
+          jsi::Runtime* r,
+          jsi::Object* t,
+          jsi::NativeState* exp,
+          std::shared_ptr<jsi::NativeState> rep,
+          int* hits)
+          : rt(r), target(t), expectedDuringDrop(exp), replacement(std::move(rep)), ran(hits) {}
+      ~ReentrantState() override {
+        (*ran)++;
+        auto cur = target->getNativeState(*rt);
+        assert(cur.get() == expectedDuringDrop);
+        target->setNativeState(*rt, replacement);
+      }
+    };
+    {
+      auto rPlain = jsi::Object(*rt);
+      auto st2 = std::make_shared<jsi::NativeState>();
+      auto st3 = std::make_shared<jsi::NativeState>();
+      int hits = 0;
+      // Prime shape cache before replacing so C++ tryLookupNativeStateFast is active in destructor.
+      rPlain.setNativeState(*rt, std::make_shared<ReentrantState>(rt.get(), &rPlain, st2.get(), st3, &hits));
+      assert(rPlain.hasNativeState(*rt));
+      assert(rPlain.getNativeState(*rt) != nullptr);
+      rPlain.setNativeState(*rt, st2);
+      assert(hits == 1);
+      assert(rPlain.getNativeState(*rt).get() == st3.get());
+    }
+    {
+      auto rFn = evalJs(*rt, "(function reentrantFb() {})").asObject(*rt);
+      auto st2 = std::make_shared<jsi::NativeState>();
+      auto st3 = std::make_shared<jsi::NativeState>();
+      int hits = 0;
+      rFn.setNativeState(*rt, std::make_shared<ReentrantState>(rt.get(), &rFn, st2.get(), st3, &hits));
+      assert(rFn.hasNativeState(*rt));
+      rFn.setNativeState(*rt, st2);
+      assert(hits == 1);
+      assert(rFn.getNativeState(*rt).get() == st3.get());
+    }
+  }
+
+  // 2. Inline hasProperty(PropNameID) & hasProperty(String) hit, miss, proto-epoch, Proxy, getter.
+  {
+    auto kHit = jsi::PropNameID::forAscii(*rt, "presentKey");
+    auto kMiss = jsi::PropNameID::forAscii(*rt, "missingKey");
+    auto sHit = jsi::String::createFromAscii(*rt, "presentKey");
+    auto sMiss = jsi::String::createFromAscii(*rt, "missingKey");
+
+    auto a = jsi::Object(*rt);
+    a.setProperty(*rt, kHit, 10);
+    auto b = jsi::Object(*rt);
+    b.setProperty(*rt, kHit, 20);
+
+    // Populate hit and miss ICs, then exercise both PropNameID and String fast paths.
+    assert(a.hasProperty(*rt, kHit));
+    assert(b.hasProperty(*rt, kHit));
+    assert(!a.hasProperty(*rt, kMiss));
+    assert(!b.hasProperty(*rt, kMiss));
+    assert(a.hasProperty(*rt, sHit));
+    assert(b.hasProperty(*rt, sHit));
+    assert(!a.hasProperty(*rt, sMiss));
+    assert(!b.hasProperty(*rt, sMiss));
+
+    // Adding the missing property transitions shape and flips hasProperty to true.
+    a.setProperty(*rt, kMiss, 99);
+    assert(a.hasProperty(*rt, kMiss));
+    assert(a.hasProperty(*rt, sMiss));
+    assert(!b.hasProperty(*rt, kMiss));
+
+    // Deleting converts to dictionary shape and flips back to false.
+    a.deleteProperty(*rt, kMiss);
+    assert(!a.hasProperty(*rt, kMiss));
+    assert(!a.hasProperty(*rt, sMiss));
+
+    // Mutating Object.prototype bumps proto_epoch and invalidates miss IC immediately.
+    evalJs(*rt, "Object.prototype.missingKey = 123;");
+    assert(b.hasProperty(*rt, kMiss));
+    assert(b.hasProperty(*rt, sMiss));
+    evalJs(*rt, "delete Object.prototype.missingKey;");
+    assert(!b.hasProperty(*rt, kMiss));
+    assert(!b.hasProperty(*rt, sMiss));
+
+    // Proxy on prototype chain must never be negatively cached.
+    auto pObj = evalJs(*rt, R"(
+      globalThis.__proxyHasFlag = false;
+      Object.create(new Proxy({}, { has() { return globalThis.__proxyHasFlag; } }))
+    )").asObject(*rt);
+    auto kDyn = jsi::PropNameID::forAscii(*rt, "dynKey");
+    auto sDyn = jsi::String::createFromAscii(*rt, "dynKey");
+    assert(!pObj.hasProperty(*rt, kDyn));
+    assert(!pObj.hasProperty(*rt, sDyn));
+    evalJs(*rt, "globalThis.__proxyHasFlag = true;");
+    assert(pObj.hasProperty(*rt, kDyn));
+    assert(pObj.hasProperty(*rt, sDyn));
+
+    // Own accessor property: hasProperty == true AND getProperty must still invoke getter.
+    auto gObj = evalJs(*rt, R"(
+      globalThis.__getterHits = 0;
+      const g = {};
+      Object.defineProperty(g, "acc", {
+        enumerable: true,
+        get() { globalThis.__getterHits++; return 777; }
+      });
+      g
+    )").asObject(*rt);
+    auto kAcc = jsi::PropNameID::forAscii(*rt, "acc");
+    assert(gObj.hasProperty(*rt, kAcc));
+    assert(gObj.getProperty(*rt, kAcc).asNumber() == 777.0);
+    assert(evalJs(*rt, "globalThis.__getterHits").asNumber() == 1.0);
+
+    // Same own properties with different prototypes: miss on o1 must not mask hit on o2.
+    evalJs(*rt, R"(
+      const p1 = {};
+      const p2 = { protoOnly: 42 };
+      globalThis.__diffProto1 = Object.create(p1);
+      globalThis.__diffProto1.sharedOwn = 1;
+      globalThis.__diffProto2 = Object.create(p2);
+      globalThis.__diffProto2.sharedOwn = 2;
+    )");
+    auto dp1 = rt->global().getPropertyAsObject(*rt, "__diffProto1");
+    auto dp2 = rt->global().getPropertyAsObject(*rt, "__diffProto2");
+    auto kProtoOnly = jsi::PropNameID::forAscii(*rt, "protoOnly");
+    auto sProtoOnly = jsi::String::createFromAscii(*rt, "protoOnly");
+    assert(!dp1.hasProperty(*rt, kProtoOnly));
+    assert(!dp1.hasProperty(*rt, sProtoOnly));
+    assert(dp2.hasProperty(*rt, kProtoOnly));
+    assert(dp2.hasProperty(*rt, sProtoOnly));
+    assert(!dp1.hasProperty(*rt, kProtoOnly));
+
+    // Shared iterator shapes must never share negative miss ICs across iterator kinds.
+    evalJs(*rt, R"(
+      globalThis.__arrIter = [1].values();
+      globalThis.__mapIter = new Map().values();
+      Object.getPrototypeOf(globalThis.__mapIter).mapOnlyProp = 99;
+    )");
+    auto arrIter = rt->global().getPropertyAsObject(*rt, "__arrIter");
+    auto mapIter = rt->global().getPropertyAsObject(*rt, "__mapIter");
+    auto kMapOnly = jsi::PropNameID::forAscii(*rt, "mapOnlyProp");
+    auto sMapOnly = jsi::String::createFromAscii(*rt, "mapOnlyProp");
+    assert(!arrIter.hasProperty(*rt, kMapOnly));
+    assert(!arrIter.hasProperty(*rt, sMapOnly));
+    assert(mapIter.hasProperty(*rt, kMapOnly));
+    assert(mapIter.hasProperty(*rt, sMapOnly));
+    evalJs(*rt, "delete Object.getPrototypeOf(globalThis.__mapIter).mapOnlyProp;");
+
+    // Boxed String objects share a shape; missing index on short string must not mask longer string.
+    auto bShort = evalJs(*rt, "new String('a')").asObject(*rt);
+    auto bLong = evalJs(*rt, "new String('abc')").asObject(*rt);
+    auto kIdx1 = jsi::PropNameID::forAscii(*rt, "1");
+    auto sIdx1 = jsi::String::createFromAscii(*rt, "1");
+    assert(!bShort.hasProperty(*rt, kIdx1));
+    assert(!bShort.hasProperty(*rt, sIdx1));
+    assert(bLong.hasProperty(*rt, kIdx1));
+    assert(bLong.hasProperty(*rt, sIdx1));
+
+    // Re-entrant Proxy `has` trap mutating receiver & prototype must not poison plain `{ secret: 1 }`.
+    auto trapObj = evalJs(*rt, R"(
+      (() => {
+        const o = Object.create(new Proxy({}, {
+          has() {
+            Object.setPrototypeOf(o, Object.prototype);
+            o.secret = 1;
+            return false;
+          }
+        }));
+        return o;
+      })()
+    )").asObject(*rt);
+    auto plainSecret = evalJs(*rt, "({ secret: 1 })").asObject(*rt);
+    auto kSecret = jsi::PropNameID::forAscii(*rt, "secret");
+    auto sSecret = jsi::String::createFromAscii(*rt, "secret");
+    assert(!trapObj.hasProperty(*rt, kSecret));
+    assert(plainSecret.hasProperty(*rt, kSecret));
+    assert(plainSecret.hasProperty(*rt, sSecret));
+  }
+
+  // 3. Inline isHostObject / getHostObject and isHostFunction / getHostFunction.
+  {
+    auto ho1 = std::make_shared<SimpleHostObject>(11);
+    auto ho2 = std::make_shared<SimpleHostObject>(22);
+    {
+      auto obj1 = jsi::Object::createFromHostObject(*rt, ho1);
+      assert(obj1.isHostObject(*rt));
+      assert(obj1.getHostObject<SimpleHostObject>(*rt)->tag == 11);
+      rt->instrumentation().collectGarbage("");
+      assert(obj1.isHostObject(*rt));
+      assert(obj1.getHostObject<SimpleHostObject>(*rt)->tag == 11);
+    }
+    rt->instrumentation().collectGarbage("");
+    auto obj2 = jsi::Object::createFromHostObject(*rt, ho2);
+    assert(obj2.isHostObject(*rt));
+    assert(obj2.getHostObject<SimpleHostObject>(*rt)->tag == 22);
+
+    auto* rtImpl = static_cast<ibex::detail::IbexRuntime*>(rt.get());
+    auto plain = jsi::Object(*rt);
+    assert(!plain.isHostObject(*rt));
+    bool threwHo = false;
+    try {
+      (void)rtImpl->getHostObject(plain);
+    } catch (const jsi::JSINativeException&) {
+      threwHo = true;
+    }
+    assert(threwHo);
+
+    auto hf = jsi::Function::createFromHostFunction(
+        *rt,
+        jsi::PropNameID::forAscii(*rt, "inlineHf"),
+        1,
+        [](jsi::Runtime&, const jsi::Value&, const jsi::Value* args, size_t n) {
+          return jsi::Value(n > 0 ? args[0].asNumber() * 3.0 : 0.0);
+        });
+    assert(hf.isHostFunction(*rt));
+    rt->instrumentation().collectGarbage("");
+    assert(hf.isHostFunction(*rt));
+    jsi::Value arg(7.0);
+    auto hfRes = hf.getHostFunction(*rt)(*rt, jsi::Value::undefined(), &arg, 1);
+    assert(hfRes.asNumber() == 21.0);
+
+    auto jsFn = evalJs(*rt, "(x => x + 1)").asObject(*rt).asFunction(*rt);
+    assert(!jsFn.isHostFunction(*rt));
+    auto builtinFn = evalJs(*rt, "Math.abs").asObject(*rt).asFunction(*rt);
+    assert(!builtinFn.isHostFunction(*rt));
+    bool threwHf = false;
+    try {
+      (void)rtImpl->getHostFunction(builtinFn);
+    } catch (const jsi::JSINativeException&) {
+      threwHf = true;
+    }
+    assert(threwHf);
+  }
+
+  // 4 & 5. Inline createStringFromUtf16, utf16(String), and StringSliceCell/External utf8/length.
+  {
+    auto* rtImpl = static_cast<ibex::detail::IbexRuntime*>(rt.get());
+
+    auto sEmpty = jsi::String::createFromUtf16(*rt, u"", 0);
+    assert(sEmpty.utf16(*rt).empty());
+    assert(sEmpty.utf8(*rt).empty());
+    assert(rtImpl->length(sEmpty) == 0);
+
+    const std::u16string uAscii = u"hello_utf16_ascii_1234567890";
+    auto sAscii = jsi::String::createFromUtf16(*rt, uAscii);
+    assert(sAscii.utf16(*rt) == uAscii);
+    assert(sAscii.utf8(*rt) == "hello_utf16_ascii_1234567890");
+    assert(rtImpl->length(sAscii) == uAscii.size());
+
+    const std::u16string uLatin1 = {u'c', u'a', u'f', static_cast<char16_t>(0x00e9), static_cast<char16_t>(0x00ff)};
+    auto sLatin1 = jsi::String::createFromUtf16(*rt, uLatin1);
+    assert(sLatin1.utf16(*rt) == uLatin1);
+    assert(sLatin1.utf8(*rt) == std::string("caf\xc3\xa9\xc3\xbf"));
+    assert(rtImpl->length(sLatin1) == uLatin1.size());
+
+    const std::u16string uWide = {u'A', static_cast<char16_t>(0x2603), static_cast<char16_t>(0xd83d), static_cast<char16_t>(0xde80), static_cast<char16_t>(0xd800)};
+    auto sWide = jsi::String::createFromUtf16(*rt, uWide);
+    assert(sWide.utf16(*rt) == uWide);
+    assert(rtImpl->length(sWide) == uWide.size());
+
+    // Long (>16 KiB byte length) 2-byte StringExternalCell UTF-16 string.
+    std::u16string uLong(10000, static_cast<char16_t>(0x2603));
+    uLong[0] = u'S';
+    uLong[9999] = u'E';
+    auto sLong = jsi::String::createFromUtf16(*rt, uLong);
+    assert(sLong.utf16(*rt) == uLong);
+    assert(rtImpl->length(sLong) == 10000);
+
+    // StringSliceCell (>= 64 bytes) for ASCII, Latin-1 (non-ASCII), 2-byte UTF-16, and external parent.
+    auto asciiSlice = evalJs(
+                          *rt,
+                          "('a'.repeat(200) + 'slice_target_0123456789_'.repeat(4) + 'b'.repeat(200)).slice(200, 280)")
+                          .asString(*rt);
+    const std::string expectedAsciiSlice =
+        std::string("slice_target_0123456789_slice_target_0123456789_slice_target_0123456789_slice_ta");
+    assert(expectedAsciiSlice.size() == 80);
+    assert(asciiSlice.utf8(*rt) == expectedAsciiSlice);
+    assert(asciiSlice.utf16(*rt) == std::u16string(expectedAsciiSlice.begin(), expectedAsciiSlice.end()));
+    assert(rtImpl->length(asciiSlice) == 80);
+
+    auto latin1Slice = evalJs(*rt, "('\\u00e9'.repeat(200)).slice(10, 90)").asString(*rt);
+    std::string expectedLatin1Utf8;
+    expectedLatin1Utf8.reserve(160);
+    for (int i = 0; i < 80; ++i) {
+      expectedLatin1Utf8.append("\xc3\xa9");
+    }
+    assert(latin1Slice.utf8(*rt) == expectedLatin1Utf8);
+    assert(latin1Slice.utf16(*rt) == std::u16string(80, static_cast<char16_t>(0x00e9)));
+    assert(rtImpl->length(latin1Slice) == 80);
+
+    auto wideSlice = evalJs(*rt, "('\\u2603'.repeat(200)).slice(10, 50)").asString(*rt);
+    assert(wideSlice.utf16(*rt) == std::u16string(40, static_cast<char16_t>(0x2603)));
+    assert(rtImpl->length(wideSlice) == 40);
+
+    auto extSlice = evalJs(*rt, "('x'.repeat(20000) + 'y'.repeat(200)).slice(19950, 20050)").asString(*rt);
+    assert(extSlice.utf8(*rt) == std::string(50, 'x') + std::string(50, 'y'));
+    assert(extSlice.utf16(*rt) == std::u16string(50, u'x') + std::u16string(50, u'y'));
+    assert(rtImpl->length(extSlice) == 100);
+
+    // External (>16 KiB) ASCII and non-ASCII Latin-1 StringExternalCell strings.
+    auto extAscii = evalJs(*rt, "'z'.repeat(40000)").asString(*rt);
+    assert(extAscii.utf8(*rt) == std::string(40000, 'z'));
+    assert(extAscii.utf16(*rt) == std::u16string(40000, u'z'));
+    assert(rtImpl->length(extAscii) == 40000);
+
+    auto extLatin1 = evalJs(*rt, "'\\u00e9'.repeat(20000)").asString(*rt);
+    auto extLatin1Utf8 = extLatin1.utf8(*rt);
+    assert(extLatin1Utf8.size() == 40000);
+    assert(static_cast<uint8_t>(extLatin1Utf8[0]) == 0xc3 &&
+           static_cast<uint8_t>(extLatin1Utf8[1]) == 0xa9);
+    assert(static_cast<uint8_t>(extLatin1Utf8[39998]) == 0xc3 &&
+           static_cast<uint8_t>(extLatin1Utf8[39999]) == 0xa9);
+    assert(extLatin1.utf16(*rt) == std::u16string(20000, static_cast<char16_t>(0x00e9)));
+    assert(rtImpl->length(extLatin1) == 20000);
+  }
+
+  // 6. Inline createUint8Array(ArrayBuffer, offset, length) view creation and bounds checks.
+  {
+    auto mb = std::make_shared<RawMutableBuffer>(32);
+    for (uint8_t i = 0; i < 32; ++i) {
+      mb->bytes[i] = static_cast<uint8_t>(i + 100);
+    }
+    auto ab = jsi::ArrayBuffer(*rt, mb);
+    auto view = rt->createUint8Array(ab, 4, 12);
+    assert(view.isUint8Array(*rt));
+    assert(view.length(*rt) == 12);
+    assert(view.byteOffset(*rt) == 4);
+    assert(view.byteLength(*rt) == 12);
+    rt->global().setProperty(*rt, "__u8v", view);
+    auto check = evalJs(*rt, "__u8v instanceof Uint8Array && __u8v[0] === 104 && __u8v[11] === 115");
+    assert(check.isBool() && check.getBool());
+    rt->instrumentation().collectGarbage("");
+    evalJs(*rt, "__u8v[2] = 250;");
+    assert(mb->bytes[6] == 250);
+
+    bool threwOob = false;
+    try {
+      (void)rt->createUint8Array(ab, 24, 12);
+    } catch (const jsi::JSError&) {
+      threwOob = true;
+    }
+    assert(threwOob);
+
+    // Resizable and detached ArrayBuffers must bypass inline bump and hit Rust fallback cleanly.
+    auto resAb = evalJs(*rt, "new ArrayBuffer(16, { maxByteLength: 32 })")
+                     .asObject(*rt)
+                     .getArrayBuffer(*rt);
+    auto resView = rt->createUint8Array(resAb, 2, 8);
+    assert(resView.length(*rt) == 8);
+    assert(resView.byteOffset(*rt) == 2);
+
+    auto detAb = evalJs(*rt, "(() => { const b = new ArrayBuffer(16); b.transfer(); return b; })()")
+                     .asObject(*rt)
+                     .getArrayBuffer(*rt);
+    bool threwDetached = false;
+    try {
+      (void)rt->createUint8Array(detAb, 0, 4);
+    } catch (const jsi::JSError&) {
+      threwDetached = true;
+    }
+    assert(threwDetached);
+  }
+
+  rt.reset();
+  assert(drops1.load(std::memory_order_seq_cst) == 1);
+  assert(drops2.load(std::memory_order_seq_cst) == 1);
+  assert(dropsFallback.load(std::memory_order_seq_cst) == 1);
+  std::printf("[pass] testInlineFastPaths\n");
+}
+
 } // namespace
 
 int main() {
@@ -740,6 +1209,7 @@ int main() {
   testSynchronousJsOnNonOwnerThreadPreservesOwnerHandles();
   testFastExtCallReceiverWeakRefAndNativeState();
   testNativeStackOverflowThrowsRangeError();
+  testInlineFastPaths();
   std::printf("ALL C++ ADAPTER TESTS PASSED\n");
   return 0;
 }
