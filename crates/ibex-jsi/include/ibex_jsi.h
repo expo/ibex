@@ -67,6 +67,10 @@ typedef struct IbexJsiFastView {
   const bool* heap_corrupt_ptr;
   const bool* atoms_oom_ptr;
   const bool* remembered_overflow_ptr;
+  const uint32_t* uint8_array_proto_ptr;
+  const void* const* native_state_slots_ptr;
+  const size_t* native_state_slots_len_ptr;
+  const size_t* fallback_native_state_count_ptr;
   uint32_t default_obj_shape;
   uint32_t then_encoded_atom;
   uint32_t global_slot_idx;
@@ -762,6 +766,10 @@ uint32_t ibex_jsi_fast_has_prop_atom_raw(
     uint64_t obj_raw,
     uint32_t encoded_atom,
     bool* out,
+    uint32_t* out_ic_shape,
+    uint32_t* out_ic_slot,
+    uint32_t* out_miss_shape,
+    uint32_t* out_miss_epoch,
     IbexJsiError* err);
 uint32_t ibex_jsi_fast_get_prop_val_raw(
     IbexJsiRuntime* rt,
@@ -811,6 +819,19 @@ uint32_t ibex_jsi_fast_uint8_array_create(
     size_t len,
     uint64_t* out_raw,
     IbexJsiError* err);
+uint32_t ibex_jsi_fast_uint8_array_create_from_buffer_raw(
+    IbexJsiRuntime* rt,
+    uint64_t ab_raw,
+    size_t offset,
+    size_t len,
+    uint64_t* out_raw,
+    IbexJsiError* err);
+bool ibex_jsi_fast_native_state_lookup_raw(
+    const IbexJsiRuntime* rt,
+    uint64_t obj_raw,
+    void** out_ptr,
+    uint32_t* out_cache_shape,
+    uint32_t* out_cache_slot);
 uint32_t ibex_jsi_fast_instance_of_raw(
     IbexJsiRuntime* rt,
     uint64_t obj_raw,

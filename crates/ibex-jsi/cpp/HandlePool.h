@@ -56,6 +56,8 @@ struct IbexPointerValue final : public facebook::jsi::Runtime::PointerValue {
   IbexJsiHandle handle;     // [0x40] permanent slab handle (IBEX_JSI_SLAB_HANDLE_BIT | slabId<<32 | idx)
   uint32_t icAddToShape;    // [0x48] cached add-property post-transition shape
   uint32_t icAddEpoch;      // [0x4c] proto_epoch when add-transition was verified
+  uint32_t icMissShapeId;   // [0x50] cached non-dict shape known NOT to have this property
+  uint32_t icMissEpoch;     // [0x54] proto_epoch when icMissShapeId was verified
 
   IbexPointerValue() noexcept
       : rawValue(fast::kEtagUndefined),
@@ -72,7 +74,9 @@ struct IbexPointerValue final : public facebook::jsi::Runtime::PointerValue {
         pad0(0),
         handle(0),
         icAddToShape(0),
-        icAddEpoch(0) {}
+        icAddEpoch(0),
+        icMissShapeId(0),
+        icMissEpoch(0) {}
 
   __attribute__((always_inline)) IbexPointerValue(
       BorrowedAtomTag,
@@ -84,7 +88,9 @@ struct IbexPointerValue final : public facebook::jsi::Runtime::PointerValue {
         icShapeId(0),
         icAddFromShape(0),
         atomCacheIdx(kNoAtomCache),
-        handle(0) {}
+        handle(0),
+        icMissShapeId(0),
+        icMissEpoch(0) {}
 
   void invalidate() noexcept override;
 };
@@ -277,6 +283,8 @@ struct HandlePool {
     node->icAddToShape = 0;
     node->icAddSlot = 0;
     node->icAddEpoch = 0;
+    node->icMissShapeId = 0;
+    node->icMissEpoch = 0;
     node->ownerRefs = 1;
     node->atomCacheIdx = IbexPointerValue::kNoAtomCache;
     node->ownerTag.store(nullptr, std::memory_order_relaxed);
@@ -290,6 +298,7 @@ struct HandlePool {
     pv->cachedAtom = 0;
     pv->icShapeId = 0;
     pv->icAddFromShape = 0;
+    pv->icMissShapeId = 0;
     pv->atomCacheIdx = IbexPointerValue::kNoAtomCache;
     pv->nextFree = ownerFree_;
     ownerFree_ = pv;
@@ -332,6 +341,8 @@ struct HandlePool {
         pv->icAddToShape = 0;
         pv->icAddSlot = 0;
         pv->icAddEpoch = 0;
+        pv->icMissShapeId = 0;
+        pv->icMissEpoch = 0;
         pv->ownerRefs = 0;
         pv->atomCacheIdx = IbexPointerValue::kNoAtomCache;
         pv->nextFree = sharedHead;

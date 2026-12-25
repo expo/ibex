@@ -201,26 +201,188 @@ Value IbexRuntime::getProperty(const Object& obj, const Value& name) {
   return fromRawValue(outRaw);
 }
 
-bool IbexRuntime::hasProperty(const Object& obj, const PropNameID& name) {
+__attribute__((noinline)) bool IbexRuntime::hasPropertySlow(
+    const Object& obj,
+    const PropNameID& name,
+    const IbexPointerValue* np,
+    uint64_t objRaw) {
   bool has = false;
   IbexJsiError err{};
+  if (__builtin_expect(np != nullptr && np->cachedAtom != 0, 1)) {
+    uint32_t icShape = 0;
+    uint32_t icSlot = 0;
+    uint32_t missShape = 0;
+    uint32_t missEpoch = 0;
+    uint32_t st = ibex_jsi_fast_has_prop_atom_raw(
+        rt_, objRaw, np->cachedAtom, &has, &icShape, &icSlot, &missShape, &missEpoch, &err);
+    throwIfError(st, err);
+    auto* mutNp = const_cast<IbexPointerValue*>(np);
+    if (icShape != 0) {
+      mutNp->icShapeId = icShape;
+      mutNp->icSlotInfo = icSlot;
+      if (np->atomCacheIdx < kAtomCacheSize) {
+        AtomCacheEntry& ce = atomCache_[np->atomCacheIdx];
+        if (ce.encodedAtom == np->cachedAtom) {
+          ce.icShapeId = icShape;
+          ce.icSlotInfo = icSlot;
+        }
+      }
+    } else if (missShape != 0) {
+      mutNp->icMissShapeId = missShape;
+      mutNp->icMissEpoch = missEpoch;
+      if (np->atomCacheIdx < kAtomCacheSize) {
+        AtomCacheEntry& ce = atomCache_[np->atomCacheIdx];
+        if (ce.encodedAtom == np->cachedAtom) {
+          ce.icMissShapeId = missShape;
+          ce.icMissEpoch = missEpoch;
+        }
+      }
+    }
+    return has;
+  }
+  uint32_t st = ibex_jsi_object_has_prop(rt_, handleOf(obj), handleOf(name), &has, &err);
+  throwIfError(st, err);
+  return has;
+}
+
+bool IbexRuntime::hasProperty(const Object& obj, const PropNameID& name) {
   const auto* np = pointerOf(name);
+  uint64_t objRaw = readPointerRaw(obj);
+  if (__builtin_expect(
+          np != nullptr && (objRaw & fast::kPtagMask) == fast::kPtagObject, 1)) {
+    const uint8_t* base = cageBase_;
+    const uint8_t* cellRaw = base + static_cast<uint32_t>(objRaw);
+    const auto* hdr = reinterpret_cast<const fast::CellHeader*>(cellRaw);
+    if (__builtin_expect(hdr->kind() == fast::kKindObject, 1)) {
+      uint32_t shape = hdr->extra;
+      if (__builtin_expect(np->icShapeId != 0 && shape == np->icShapeId, 1)) {
+        uint32_t sv = fast::readObjectSlotSv(
+            base,
+            reinterpret_cast<const fast::ObjectCell*>(cellRaw),
+            np->icSlotInfo & 0xffffu);
+        if (__builtin_expect(sv != fast::kSvEmpty, 1)) {
+          return true;
+        }
+      }
+      if (__builtin_expect(
+              np->icMissShapeId != 0 && shape == np->icMissShapeId &&
+                  *fv_->proto_epoch_ptr == np->icMissEpoch,
+              1)) {
+        return false;
+      }
+    }
+  }
+  return hasPropertySlow(obj, name, np, objRaw);
+}
+
+__attribute__((noinline, cold)) bool IbexRuntime::hasPropertyStringSlow(
+    const Object& obj,
+    const IbexPointerValue* np) {
+  bool has = false;
+  IbexJsiError err{};
+  uint64_t nameRaw = np != nullptr ? np->rawValue : fast::kEtagUndefined;
+  if (__builtin_expect((nameRaw & fast::kPtagMask) == fast::kPtagString, 1)) {
+    const uint8_t* cellRaw = cageBase_ + static_cast<uint32_t>(nameRaw);
+    uint64_t hdr64;
+    std::memcpy(&hdr64, cellRaw, sizeof(hdr64));
+    uint32_t meta = static_cast<uint32_t>(hdr64);
+    uint32_t len = static_cast<uint32_t>(hdr64 >> 32);
+    if (meta == (fast::kKindStringInline | fast::kFlagStrAscii) &&
+        len <= kAtomCacheMaxLen) {
+      uint8_t keyBuf[kAtomCacheMaxLen];
+      if (len > 0) {
+        std::memcpy(keyBuf, cellRaw + sizeof(fast::StringInlineCell), len);
+      }
+      uint8_t idx = hashAtomKey(keyBuf, len);
+      AtomCacheEntry& ce = atomCache_[idx];
+      uint32_t atom = 0;
+      if (ce.encodedAtom != 0 && ce.len == len &&
+          inlineBytesEqual32(ce.bytes, keyBuf, len)) {
+        atom = ce.encodedAtom;
+      } else {
+        uint32_t st = ibex_jsi_atom_from_utf8(rt_, keyBuf, len, &atom, &err);
+        throwIfError(st, err);
+        if (atom != 0) {
+          fillAtomCacheEntry(ce, keyBuf, len, atom);
+        }
+      }
+      if (atom != 0) {
+        uint32_t icShape = 0;
+        uint32_t icSlot = 0;
+        uint32_t missShape = 0;
+        uint32_t missEpoch = 0;
+        uint32_t st = ibex_jsi_fast_has_prop_atom_raw(
+            rt_, readPointerRaw(obj), atom, &has, &icShape, &icSlot, &missShape, &missEpoch, &err);
+        throwIfError(st, err);
+        if (ce.encodedAtom == atom) {
+          if (icShape != 0) {
+            ce.icShapeId = icShape;
+            ce.icSlotInfo = icSlot;
+          } else if (missShape != 0) {
+            ce.icMissShapeId = missShape;
+            ce.icMissEpoch = missEpoch;
+          }
+        }
+        return has;
+      }
+    }
+  }
   uint32_t st = (np != nullptr && np->cachedAtom != 0)
-      ? ibex_jsi_fast_has_prop_atom_raw(rt_, readPointerRaw(obj), np->cachedAtom, &has, &err)
-      : ibex_jsi_object_has_prop(rt_, handleOf(obj), handleOf(name), &has, &err);
+      ? ibex_jsi_fast_has_prop_atom_raw(
+            rt_, readPointerRaw(obj), np->cachedAtom, &has, nullptr, nullptr, nullptr, nullptr, &err)
+      : ibex_jsi_object_has_prop(rt_, handleOf(obj), np != nullptr ? np->handle : 0, &has, &err);
   throwIfError(st, err);
   return has;
 }
 
 bool IbexRuntime::hasProperty(const Object& obj, const String& name) {
-  bool has = false;
-  IbexJsiError err{};
   const auto* np = pointerOf(name);
-  uint32_t st = (np != nullptr && np->cachedAtom != 0)
-      ? ibex_jsi_fast_has_prop_atom_raw(rt_, readPointerRaw(obj), np->cachedAtom, &has, &err)
-      : ibex_jsi_object_has_prop(rt_, handleOf(obj), handleOf(name), &has, &err);
-  throwIfError(st, err);
-  return has;
+  uint64_t objRaw = readPointerRaw(obj);
+  if (__builtin_expect(
+          np != nullptr && (objRaw & fast::kPtagMask) == fast::kPtagObject, 1)) {
+    uint64_t nameRaw = np->rawValue;
+    if (__builtin_expect((nameRaw & fast::kPtagMask) == fast::kPtagString, 1)) {
+      const uint8_t* base = cageBase_;
+      const uint8_t* sRaw = base + static_cast<uint32_t>(nameRaw);
+      uint64_t shdr64;
+      std::memcpy(&shdr64, sRaw, sizeof(shdr64));
+      uint32_t smeta = static_cast<uint32_t>(shdr64);
+      uint32_t slen = static_cast<uint32_t>(shdr64 >> 32);
+      if (__builtin_expect(
+              smeta == (fast::kKindStringInline | fast::kFlagStrAscii) &&
+                  slen <= kAtomCacheMaxLen,
+              1)) {
+        const uint8_t* bytes = sRaw + sizeof(fast::StringInlineCell);
+        const AtomCacheEntry& ce = atomCache_[hashAtomKey(bytes, slen)];
+        if (__builtin_expect(
+                ce.encodedAtom != 0 && ce.len == slen &&
+                    inlineBytesEqual32(ce.bytes, bytes, slen),
+                1)) {
+          const uint8_t* cellRaw = base + static_cast<uint32_t>(objRaw);
+          const auto* hdr = reinterpret_cast<const fast::CellHeader*>(cellRaw);
+          if (__builtin_expect(hdr->kind() == fast::kKindObject, 1)) {
+            uint32_t shape = hdr->extra;
+            if (__builtin_expect(ce.icShapeId != 0 && shape == ce.icShapeId, 1)) {
+              uint32_t sv = fast::readObjectSlotSv(
+                  base,
+                  reinterpret_cast<const fast::ObjectCell*>(cellRaw),
+                  ce.icSlotInfo & 0xffffu);
+              if (__builtin_expect(sv != fast::kSvEmpty, 1)) {
+                return true;
+              }
+            }
+            if (__builtin_expect(
+                    ce.icMissShapeId != 0 && shape == ce.icMissShapeId &&
+                        *fv_->proto_epoch_ptr == ce.icMissEpoch,
+                    1)) {
+              return false;
+            }
+          }
+        }
+      }
+    }
+  }
+  return hasPropertyStringSlow(obj, np);
 }
 
 bool IbexRuntime::hasProperty(const Object& obj, const Value& name) {
@@ -498,25 +660,6 @@ bool IbexRuntime::isFunction(const Object& obj) const {
     }
   }
   return ibex_jsi_object_is_function(rt_, handleOf(obj));
-}
-
-bool IbexRuntime::isHostObject(const Object& obj) const {
-  const fast::CellHeader* hdr = objectCellHeader(obj);
-  if (__builtin_expect(hdr != nullptr, 1)) {
-    if (hdr->kind() != fast::kKindProxy ||
-        (hdr->meta & fast::kFlagProxyHost) == 0 || hdr->extra != 0) {
-      return false;
-    }
-  }
-  return ibex_jsi_object_is_host(rt_, handleOf(obj));
-}
-
-bool IbexRuntime::isHostFunction(const Function& func) const {
-  const fast::CellHeader* hdr = objectCellHeader(func);
-  if (__builtin_expect(hdr != nullptr && hdr->kind() != fast::kKindNativeFn, 0)) {
-    return false;
-  }
-  return ibex_jsi_function_is_host(rt_, handleOf(func));
 }
 
 Array IbexRuntime::getPropertyNames(const Object& obj) {
@@ -1139,60 +1282,50 @@ Uint8Array IbexRuntime::createUint8Array(size_t length) {
 }
 
 Uint8Array IbexRuntime::createUint8Array(
- const ArrayBuffer& buffer,
- size_t offset,
- size_t length) {
-  IbexJsiHandle h = 0;
-  IbexJsiError err{};
-  uint32_t st = ibex_jsi_uint8_array_create_from_buffer(
-      rt_, handleOf(buffer), offset, length, &h, &err);
-  throwIfError(st, err);
-  return makeExistingHandle<Uint8Array>(h);
-}
-
-Function IbexRuntime::createFunctionFromHostFunction(
- const PropNameID& name,
- unsigned int paramCount,
- HostFunctionType func) {
-  auto* box = new HostFunctionBox{this, std::move(func)};
-  IbexJsiError err{};
-  const auto* np = pointerOf(name);
-  if (__builtin_expect(
-          np != nullptr && np->rawValue == fast::kEtagUndefined && np->cachedAtom != 0, 1)) {
-    uint64_t raw = 0;
-    uint32_t st = ibex_jsi_fast_host_function_create_atom_raw(
-        rt_,
-        np->cachedAtom,
-        paramCount,
-        box,
-        &IbexRuntime::hostFunctionCallTrampoline,
-        &destroyHostFunctionBox,
-        &raw,
-        &err);
-    if (st != IBEX_JSI_OK) {
-      delete box;
-      throwIfError(st, err);
+    const ArrayBuffer& buffer,
+    size_t offset,
+    size_t length) {
+  uint64_t abRaw = readPointerRaw(buffer);
+  if (__builtin_expect((abRaw & fast::kPtagMask) == fast::kPtagObject, 1)) {
+    uint32_t abOff = static_cast<uint32_t>(abRaw);
+    auto* ab = reinterpret_cast<fast::ArrayBufferCell*>(cageBase_ + abOff);
+    uint32_t u8Proto = *fv_->uint8_array_proto_ptr;
+    bool attached = ab->ept_handle == 0 ||
+        fast::resolveGcEptBufferDirect(eptEntriesPtr_, eptLenPtr_, ab->ept_handle, true) != nullptr;
+    if (__builtin_expect(
+            ab->header.kind() == fast::kKindArrayBuffer &&
+                (ab->header.flags() & (fast::kFlagAbResizable | fast::kFlagAbShared)) == 0 &&
+                u8Proto != 0 && attached &&
+                offset <= ab->header.extra &&
+                length <= static_cast<size_t>(ab->header.extra) - offset,
+            1)) {
+      if (uint32_t taOff = fast::tryNurseryBump(fv_, sizeof(fast::TypedArrayCell))) {
+        uint16_t views = ab->header.aux();
+        if (views < 0xffffu) {
+          ab->header.meta = fast::makeCellMeta(
+              fast::kKindArrayBuffer, ab->header.flags(), static_cast<uint16_t>(views + 1u));
+        }
+        auto* cell = reinterpret_cast<fast::TypedArrayCell*>(cageBase_ + taOff);
+        cell->header.meta = fast::makeCellMeta(fast::kKindTypedArray, 0, 0);
+        cell->header.extra = static_cast<uint32_t>(length);
+        cell->buffer = abOff;
+        cell->byte_offset = static_cast<uint32_t>(offset);
+        cell->byte_len = static_cast<uint32_t>(length);
+        cell->proto = u8Proto;
+        cell->ept_handle = ab->ept_handle;
+        cell->ept_pad = 0;
+        cell->props = 0;
+        cell->pad = 0;
+        return makeRaw<Uint8Array>(fast::kPtagObject | static_cast<uint64_t>(taOff));
+      }
     }
-    registerFastHostFn(raw, box);
-    return makeRaw<Function>(raw);
   }
-  IbexJsiHandle h = 0;
-  uint32_t st = ibex_jsi_host_function_create(
-      rt_,
-      handleOf(name),
-      paramCount,
-      box,
-      &IbexRuntime::hostFunctionCallTrampoline,
-      &destroyHostFunctionBox,
-      &h,
-      &err);
-  if (st != IBEX_JSI_OK) {
-    delete box;
-    throwIfError(st, err);
-  }
-  Function fn = makeExistingHandle<Function>(h);
-  registerFastHostFn(readPointerRaw(fn), box);
-  return fn;
+  uint64_t outRaw = 0;
+  IbexJsiError err{};
+  uint32_t st = ibex_jsi_fast_uint8_array_create_from_buffer_raw(
+      rt_, abRaw, offset, length, &outRaw, &err);
+  throwIfError(st, err);
+  return makeRaw<Uint8Array>(outRaw);
 }
 
 __attribute__((noinline)) Value IbexRuntime::callManyArgs(
@@ -1284,195 +1417,6 @@ Value IbexRuntime::callAsConstructor(
   }
   throwIfError(st, err);
   return fromRawValue(outRaw);
-}
-
-__attribute__((noinline)) void IbexRuntime::handleFastExtJsError(
-    IbexRuntime* rt,
-    const JSError& e) {
-  IbexJsiValue jsVal = rt->toOwnedCValue(e.value());
-  ibex_jsi_record_fast_ext_js_error(rt->rt_, jsVal);
-}
-
-__attribute__((noinline)) void IbexRuntime::handleFastExtStdError(
-    IbexRuntime* rt,
-    const std::exception& e) {
-  std::string msg = std::string("Exception in HostFunction: ") + e.what();
-  ibex_jsi_record_fast_ext_native_error(rt->rt_, msg.data(), msg.size());
-}
-
-__attribute__((noinline)) void IbexRuntime::handleFastExtUnknownError(
-    IbexRuntime* rt) {
-  static constexpr const char kUnknown[] = "Exception in HostFunction: <unknown>";
-  ibex_jsi_record_fast_ext_native_error(rt->rt_, kUnknown, sizeof(kUnknown) - 1);
-}
-
-__attribute__((noinline)) uint64_t IbexRuntime::invokeFastExtManyArgs(
-    IbexRuntime* rt,
-    HostFunctionBox* box,
-    const Value& cppThis,
-    const uint64_t* args,
-    uint32_t argc,
-    size_t depth) {
-  FastArgSlot* argSlots = &rt->fastCallArgs_[depth * 8];
-  size_t cbBase = depth * HandlePool::kCbSlotsPerFrame;
-  uint32_t writtenMask = 0;
-  for (uint32_t i = 0; i < argc; ++i) {
-    rt->writeFastArgSlot(argSlots[i], args[i], cbBase + 1 + i, writtenMask, 1u << i);
-  }
-  FastArgSlot retSlot;
-  try {
-    new (&retSlot.v) Value(box->func(*rt, cppThis, &argSlots[0].v, argc));
-  } catch (...) {
-    uint32_t m = writtenMask;
-    while (m != 0u) {
-      uint32_t bit = static_cast<uint32_t>(__builtin_ctz(m));
-      rt->pool_->cbBorrowedNodes_[cbBase + 1 + bit].rawValue = fast::kEtagUndefined;
-      m &= m - 1u;
-    }
-    throw;
-  }
-  uint32_t m = writtenMask;
-  while (m != 0u) {
-    uint32_t bit = static_cast<uint32_t>(__builtin_ctz(m));
-    rt->pool_->cbBorrowedNodes_[cbBase + 1 + bit].rawValue = fast::kEtagUndefined;
-    m &= m - 1u;
-  }
-  return rt->extractAndDestroyFastRet(retSlot);
-}
-
-uint64_t IbexRuntime::fastExtCall(
-    void* ctx,
-    void* vm_state,
-    uint32_t bound_cap,
-    uint64_t this_raw,
-    const uint64_t* args,
-    uint32_t argc,
-    int32_t* out_status) {
-  auto* rt = static_cast<IbexRuntime*>(ctx);
-  uint32_t opId = bound_cap & 0x7fffu;
-  if (__builtin_expect(
-          (bound_cap >> 16) != rt->fastExtModId_ ||
-              opId >= rt->fastHostFns_.size() ||
-              argc > 8u,
-          0)) {
-    *out_status = 1;
-    return fast::kEtagUndefined;
-  }
-  HostFunctionBox* box = rt->fastHostFns_[opId];
-  const IbexJsiFastView* fv = rt->fv_;
-  if (__builtin_expect(box == nullptr, 0)) {
-    *out_status = 1;
-    return fast::kEtagUndefined;
-  }
-  const Value* cppThis = nullptr;
-  bool needThisFrame = false;
-  if (this_raw == fast::kEtagUndefined) {
-    cppThis = &rt->undefinedValue_;
-  } else if (this_raw == (fast::kPtagObject | static_cast<uint64_t>(*fv->global_obj_ptr))) {
-    cppThis = &rt->borrowedGlobalValue_;
-  } else {
-    needThisFrame = true;
-  }
-
-  bool needCbFrame = needThisFrame || argc > 0u;
-  size_t depth = 0;
-  size_t cbBase = 0;
-  uint32_t thisWrittenMask = 0;
-  if (needCbFrame) {
-    depth = *fv->cb_depth_ptr;
-    if (__builtin_expect(depth >= HandlePool::kCbMaxDepth, 0)) {
-      *out_status = 1;
-      return fast::kEtagUndefined;
-    }
-    *fv->cb_depth_ptr = depth + 1;
-    cbBase = depth * HandlePool::kCbSlotsPerFrame;
-    if (needThisFrame) {
-      FastArgSlot& thisSlot = rt->fastCallThis_[depth];
-      if (__builtin_expect((this_raw & fast::kPtagMask) == fast::kPtagObject, 1)) {
-        IbexPointerValue* sp = &rt->pool_->cbBorrowedNodes_[cbBase];
-        sp->rawValue = this_raw;
-        thisWrittenMask = 1u;
-        new (&thisSlot.v) Value(make<Object>(sp));
-      } else {
-        rt->writeFastArgSlot(thisSlot, this_raw, cbBase, thisWrittenMask, 1u);
-      }
-      cppThis = &thisSlot.v;
-    }
-  }
-
-  *fv->heap_nursery_ptr_ptr = *fv->nursery_ptr_ptr;
-  void* prevVm = *fv->active_vm_ptr;
-  *fv->active_vm_ptr = *static_cast<void* const*>(vm_state);
-
-  auto releaseThisFrame = [&]() noexcept {
-    if (needCbFrame) {
-      if (thisWrittenMask != 0u) {
-        rt->pool_->cbBorrowedNodes_[cbBase].rawValue = fast::kEtagUndefined;
-      }
-      *fv->cb_depth_ptr = depth;
-    }
-  };
-
-  uint64_t retRaw = fast::kEtagUndefined;
-  try {
-    if (argc == 0u) {
-      FastArgSlot retSlot;
-      new (&retSlot.v) Value(box->func(*rt, *cppThis, nullptr, 0));
-      retRaw = rt->extractAndDestroyFastRet(retSlot);
-    } else if (__builtin_expect(argc <= 2u, 1)) {
-      FastArgSlot* argSlots = &rt->fastCallArgs_[depth * 8];
-      uint32_t writtenMask = 0;
-      rt->writeFastArgSlot(argSlots[0], args[0], cbBase + 1, writtenMask, 1u);
-      if (argc == 2u) {
-        rt->writeFastArgSlot(argSlots[1], args[1], cbBase + 2, writtenMask, 2u);
-      }
-      FastArgSlot retSlot;
-      try {
-        new (&retSlot.v) Value(box->func(*rt, *cppThis, &argSlots[0].v, argc));
-      } catch (...) {
-        if (writtenMask & 1u) rt->pool_->cbBorrowedNodes_[cbBase + 1].rawValue = fast::kEtagUndefined;
-        if (writtenMask & 2u) rt->pool_->cbBorrowedNodes_[cbBase + 2].rawValue = fast::kEtagUndefined;
-        throw;
-      }
-      if (writtenMask & 1u) rt->pool_->cbBorrowedNodes_[cbBase + 1].rawValue = fast::kEtagUndefined;
-      if (writtenMask & 2u) rt->pool_->cbBorrowedNodes_[cbBase + 2].rawValue = fast::kEtagUndefined;
-      retRaw = rt->extractAndDestroyFastRet(retSlot);
-    } else {
-      retRaw = invokeFastExtManyArgs(rt, box, *cppThis, args, argc, depth);
-    }
-    releaseThisFrame();
-  } catch (const JSError& e) {
-    releaseThisFrame();
-    handleFastExtJsError(rt, e);
-    *fv->active_vm_ptr = prevVm;
-    *out_status = 0;
-    return fast::kEtagUndefined;
-  } catch (const std::exception& e) {
-    releaseThisFrame();
-    handleFastExtStdError(rt, e);
-    *fv->active_vm_ptr = prevVm;
-    *out_status = 0;
-    return fast::kEtagUndefined;
-  } catch (...) {
-    releaseThisFrame();
-    handleFastExtUnknownError(rt);
-    *fv->active_vm_ptr = prevVm;
-    *out_status = 0;
-    return fast::kEtagUndefined;
-  }
-
-  *fv->nursery_ptr_ptr = *fv->heap_nursery_ptr_ptr;
-  if (__builtin_expect(
-          *fv->heap_oom_ptr || *fv->heap_corrupt_ptr ||
-              *fv->atoms_oom_ptr || *fv->remembered_overflow_ptr,
-          0)) {
-    if (ibex_jsi_finish_fast_ext_slow(rt->rt_)) {
-      retRaw = fast::kEtagUndefined;
-    }
-  }
-  *fv->active_vm_ptr = prevVm;
-  *out_status = 0;
-  return retRaw;
 }
 
 } // namespace facebook::ibex::detail

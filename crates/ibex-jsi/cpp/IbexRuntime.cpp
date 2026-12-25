@@ -34,6 +34,7 @@ IbexRuntime::~IbexRuntime() {
     ibex_jsi_set_fast_ext_call(rt_, nullptr, nullptr);
   }
   fastHostFns_.clear();
+  fastHostObjs_.clear();
   borrowedGlobalValue_ = Value::undefined();
   if (globalPv_ != nullptr) {
     globalPv_->invalidate();
@@ -563,6 +564,69 @@ String IbexRuntime::createStringFromUtf8(const uint8_t* utf8, size_t length) {
 }
 
 String IbexRuntime::createStringFromUtf16(const char16_t* utf16, size_t length) {
+  if (__builtin_expect(length == 0, 0)) {
+    constexpr uint32_t kEmptySz = (sizeof(fast::StringInlineCell) + 7u) & ~7u;
+    if (uint32_t off = fast::tryNurseryBump(fv_, kEmptySz)) {
+      uint8_t* rawCell = cageBase_ + off;
+      auto* cell = reinterpret_cast<fast::StringInlineCell*>(rawCell);
+      cell->header.meta = fast::makeCellMeta(fast::kKindStringInline, fast::kFlagStrAscii, 0);
+      cell->header.extra = 0;
+      cell->hash = 0;
+      cell->byte_len = 0;
+      return makeRaw<String>(fast::kPtagString | static_cast<uint64_t>(off));
+    }
+  } else if (__builtin_expect(length <= 4096 && utf16 != nullptr, 1)) {
+    uint16_t orAll = 0;
+    size_t i = 0;
+#if defined(__ARM_NEON)
+    if (length >= 8) {
+      uint16x8_t acc = vdupq_n_u16(0);
+      for (; i + 8 <= length; i += 8) {
+        acc = vorrq_u16(acc, vld1q_u16(reinterpret_cast<const uint16_t*>(utf16 + i)));
+      }
+      uint16_t lanes[8];
+      vst1q_u16(lanes, acc);
+      orAll = static_cast<uint16_t>(
+          lanes[0] | lanes[1] | lanes[2] | lanes[3] |
+          lanes[4] | lanes[5] | lanes[6] | lanes[7]);
+    }
+#endif
+    for (; i < length; ++i) {
+      orAll = static_cast<uint16_t>(orAll | static_cast<uint16_t>(utf16[i]));
+    }
+    if (orAll <= 0xffu) {
+      uint32_t sz = static_cast<uint32_t>((sizeof(fast::StringInlineCell) + length + 7u) & ~7u);
+      if (uint32_t off = fast::tryNurseryBump(fv_, sz)) {
+        uint32_t flags = (orAll < 0x80u) ? fast::kFlagStrAscii : 0u;
+        uint8_t* rawCell = cageBase_ + off;
+        auto* cell = reinterpret_cast<fast::StringInlineCell*>(rawCell);
+        cell->header.meta = fast::makeCellMeta(fast::kKindStringInline, flags, 0);
+        cell->header.extra = static_cast<uint32_t>(length);
+        cell->hash = 0;
+        cell->byte_len = static_cast<uint32_t>(length);
+        uint8_t* dst = rawCell + sizeof(fast::StringInlineCell);
+        for (size_t j = 0; j < length; ++j) {
+          dst[j] = static_cast<uint8_t>(utf16[j]);
+        }
+        return makeRaw<String>(fast::kPtagString | static_cast<uint64_t>(off));
+      }
+    } else {
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+      size_t byteLen = length * 2u;
+      uint32_t sz = static_cast<uint32_t>((sizeof(fast::StringInlineCell) + byteLen + 7u) & ~7u);
+      if (uint32_t off = fast::tryNurseryBump(fv_, sz)) {
+        uint8_t* rawCell = cageBase_ + off;
+        auto* cell = reinterpret_cast<fast::StringInlineCell*>(rawCell);
+        cell->header.meta = fast::makeCellMeta(fast::kKindStringInline, fast::kFlagTwoByte, 0);
+        cell->header.extra = static_cast<uint32_t>(length);
+        cell->hash = 0;
+        cell->byte_len = static_cast<uint32_t>(byteLen);
+        std::memcpy(rawCell + sizeof(fast::StringInlineCell), utf16, byteLen);
+        return makeRaw<String>(fast::kPtagString | static_cast<uint64_t>(off));
+      }
+#endif
+    }
+  }
   uint64_t raw = 0;
   IbexJsiError err{};
   uint32_t st = ibex_jsi_fast_string_from_utf16(
@@ -576,10 +640,14 @@ std::string IbexRuntime::utf8(const String& str) {
   if (__builtin_expect(pv != nullptr, 1)) {
     uint64_t raw = pv->rawValue;
     if (__builtin_expect((raw & fast::kPtagMask) == fast::kPtagString, 1)) {
-      const uint8_t* cellRaw = cageBase_ + static_cast<uint32_t>(raw);
+      const uint8_t* base = cageBase_;
+      const uint8_t* cellRaw = base + static_cast<uint32_t>(raw);
       const auto* hdr = reinterpret_cast<const fast::CellHeader*>(cellRaw);
-      if (hdr->kind() == fast::kKindStringInline &&
-          (hdr->flags() & fast::kFlagTwoByte) == 0) {
+      uint8_t kind = hdr->kind();
+      if (__builtin_expect(
+              kind == fast::kKindStringInline &&
+                  (hdr->flags() & fast::kFlagTwoByte) == 0,
+              1)) {
         const auto* sc = reinterpret_cast<const fast::StringInlineCell*>(cellRaw);
         const uint8_t* bytes = cellRaw + sizeof(fast::StringInlineCell);
         if (__builtin_expect(
@@ -589,6 +657,40 @@ std::string IbexRuntime::utf8(const String& str) {
           return sc->byte_len == 0
               ? std::string()
               : std::string(reinterpret_cast<const char*>(bytes), sc->byte_len);
+        }
+      } else if (kind == fast::kKindStringSlice &&
+                 (hdr->flags() & fast::kFlagTwoByte) == 0) {
+        const auto* sl = reinterpret_cast<const fast::StringSliceCell*>(cellRaw);
+        if (sl->parent != 0) {
+          const uint8_t* pRaw = base + sl->parent;
+          const auto* pHdr = reinterpret_cast<const fast::CellHeader*>(pRaw);
+          if (pHdr->kind() == fast::kKindStringInline &&
+              (pHdr->flags() & fast::kFlagTwoByte) == 0) {
+            const auto* pSc = reinterpret_cast<const fast::StringInlineCell*>(pRaw);
+            if (sl->byte_offset <= pSc->byte_len &&
+                sl->byte_len <= pSc->byte_len - sl->byte_offset) {
+              const uint8_t* bytes = pRaw + sizeof(fast::StringInlineCell) + sl->byte_offset;
+              if ((pHdr->flags() & fast::kFlagStrAscii) != 0 ||
+                  (hdr->flags() & fast::kFlagStrAscii) != 0 ||
+                  fast::isAsciiBytes(bytes, sl->byte_len)) {
+                return sl->byte_len == 0
+                    ? std::string()
+                    : std::string(reinterpret_cast<const char*>(bytes), sl->byte_len);
+              }
+            }
+          }
+        }
+      } else if (kind == fast::kKindStringExternal &&
+                 (hdr->flags() & fast::kFlagTwoByte) == 0) {
+        const auto* ec = reinterpret_cast<const fast::StringExternalCell*>(cellRaw);
+        if (const fast::EptEntry* entry = fast::resolveGcEptString(fv_, ec->ept_handle)) {
+          if (entry->byte_len >= ec->byte_len &&
+              ((hdr->flags() & fast::kFlagStrAscii) != 0 ||
+               fast::isAsciiBytes(entry->ptr, ec->byte_len))) {
+            return ec->byte_len == 0
+                ? std::string()
+                : std::string(reinterpret_cast<const char*>(entry->ptr), ec->byte_len);
+          }
         }
       }
     }
@@ -604,6 +706,68 @@ std::string IbexRuntime::utf8(const String& str) {
 }
 
 std::u16string IbexRuntime::utf16(const String& str) {
+  const auto* pv = pointerOf(str);
+  if (__builtin_expect(pv != nullptr, 1)) {
+    uint64_t raw = pv->rawValue;
+    if (__builtin_expect((raw & fast::kPtagMask) == fast::kPtagString, 1)) {
+      const uint8_t* base = cageBase_;
+      const uint8_t* cellRaw = base + static_cast<uint32_t>(raw);
+      const auto* hdr = reinterpret_cast<const fast::CellHeader*>(cellRaw);
+      uint8_t kind = hdr->kind();
+      uint32_t len = hdr->extra;
+      bool twoByte = (hdr->flags() & fast::kFlagTwoByte) != 0;
+      const uint8_t* bytes = nullptr;
+      if (__builtin_expect(kind == fast::kKindStringInline, 1)) {
+        const auto* sc = reinterpret_cast<const fast::StringInlineCell*>(cellRaw);
+        size_t needBytes = twoByte ? static_cast<size_t>(len) * 2u : static_cast<size_t>(len);
+        if (sc->byte_len >= needBytes) {
+          bytes = cellRaw + sizeof(fast::StringInlineCell);
+        }
+      } else if (kind == fast::kKindStringSlice) {
+        const auto* sl = reinterpret_cast<const fast::StringSliceCell*>(cellRaw);
+        if (sl->parent != 0) {
+          const uint8_t* pRaw = base + sl->parent;
+          const auto* pHdr = reinterpret_cast<const fast::CellHeader*>(pRaw);
+          bool pTwoByte = (pHdr->flags() & fast::kFlagTwoByte) != 0;
+          if (pHdr->kind() == fast::kKindStringInline && pTwoByte == twoByte) {
+            const auto* pSc = reinterpret_cast<const fast::StringInlineCell*>(pRaw);
+            size_t needBytes = twoByte ? static_cast<size_t>(len) * 2u : static_cast<size_t>(len);
+            if (sl->byte_len >= needBytes &&
+                sl->byte_offset <= pSc->byte_len &&
+                sl->byte_len <= pSc->byte_len - sl->byte_offset) {
+              bytes = pRaw + sizeof(fast::StringInlineCell) + sl->byte_offset;
+            }
+          }
+        }
+      } else if (kind == fast::kKindStringExternal) {
+        const auto* ec = reinterpret_cast<const fast::StringExternalCell*>(cellRaw);
+        if (const fast::EptEntry* entry = fast::resolveGcEptString(fv_, ec->ept_handle)) {
+          size_t needBytes = twoByte ? static_cast<size_t>(len) * 2u : static_cast<size_t>(len);
+          if (entry->byte_len >= needBytes && ec->byte_len >= needBytes) {
+            bytes = entry->ptr;
+          }
+        }
+      }
+      if (__builtin_expect(bytes != nullptr, 1)) {
+        if (len == 0) {
+          return std::u16string();
+        }
+        if (!twoByte) {
+          std::u16string out(len, u'\0');
+          char16_t* dst = out.data();
+          for (uint32_t i = 0; i < len; ++i) {
+            dst[i] = static_cast<char16_t>(bytes[i]);
+          }
+          return out;
+        }
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+        std::u16string out(len, u'\0');
+        std::memcpy(out.data(), bytes, static_cast<size_t>(len) * 2u);
+        return out;
+#endif
+      }
+    }
+  }
   return takeUtf16(ibex_jsi_string_utf16(rt_, handleOf(str)));
 }
 
@@ -614,7 +778,12 @@ size_t IbexRuntime::length(const String& str) {
     if (__builtin_expect((raw & fast::kPtagMask) == fast::kPtagString, 1)) {
       const auto* hdr = reinterpret_cast<const fast::CellHeader*>(
           cageBase_ + static_cast<uint32_t>(raw));
-      if (hdr->kind() == fast::kKindStringInline) {
+      uint8_t kind = hdr->kind();
+      if (__builtin_expect(
+              kind == fast::kKindStringInline ||
+                  kind == fast::kKindStringSlice ||
+                  kind == fast::kKindStringExternal,
+              1)) {
         return hdr->extra;
       }
     }
@@ -774,42 +943,6 @@ Object IbexRuntime::createObject() {
   return makeRaw<Object>(raw);
 }
 
-Object IbexRuntime::createObject(std::shared_ptr<HostObject> ho) {
-  auto* box = new HostObjectBox{this, std::move(ho)};
-  IbexJsiHandle h = 0;
-  IbexJsiError err{};
-  uint32_t st = ibex_jsi_host_object_create(
-      rt_,
-      box,
-      &IbexRuntime::hostObjectGetTrampoline,
-      &IbexRuntime::hostObjectSetTrampoline,
-      &IbexRuntime::hostObjectKeysTrampoline,
-      &destroyHostObjectBox,
-      &h,
-      &err);
-  if (st != IBEX_JSI_OK) {
-    delete box;
-    throwIfError(st, err);
-  }
-  return makeExistingHandle<Object>(h);
-}
-
-std::shared_ptr<HostObject> IbexRuntime::getHostObject(const Object& obj) {
-  void* raw = ibex_jsi_object_get_host_data(rt_, handleOf(obj));
-  if (raw == nullptr) {
-    throw JSINativeException("Object is not a HostObject");
-  }
-  return static_cast<HostObjectBox*>(raw)->hostObject;
-}
-
-HostFunctionType& IbexRuntime::getHostFunction(const Function& func) {
-  void* raw = ibex_jsi_function_get_host_data(rt_, handleOf(func));
-  if (raw == nullptr) {
-    throw JSINativeException("Function is not a HostFunction");
-  }
-  return static_cast<HostFunctionBox*>(raw)->func;
-}
-
 Object IbexRuntime::createObjectWithPrototype(const Value& prototype) {
   uint64_t protoRaw = valueToRaw(prototype);
   if (__builtin_expect((protoRaw & fast::kPtagMask) == fast::kPtagObject, 1)) {
@@ -835,36 +968,6 @@ Object IbexRuntime::createObjectWithPrototype(const Value& prototype) {
   throwIfError(st, err);
   cachedProtoEpoch_ = *fv_->proto_epoch_ptr;
   return makeRaw<Object>(raw);
-}
-
-bool IbexRuntime::hasNativeState(const Object& obj) {
-  return ibex_jsi_fast_native_state_has_raw(rt_, readPointerRaw(obj));
-}
-
-std::shared_ptr<NativeState> IbexRuntime::getNativeState(const Object& obj) {
-  void* raw = ibex_jsi_fast_native_state_get_raw(rt_, readPointerRaw(obj));
-  if (raw == nullptr) {
-    return nullptr;
-  }
-  return *static_cast<std::shared_ptr<NativeState>*>(raw);
-}
-
-void IbexRuntime::setNativeState(
- const Object& obj,
- std::shared_ptr<NativeState> state) {
-  std::shared_ptr<NativeState>* box =
-      state ? new std::shared_ptr<NativeState>(std::move(state)) : nullptr;
-  IbexJsiError err{};
-  uint32_t st = ibex_jsi_native_state_set(
-      rt_,
-      handleOf(obj),
-      box,
-      box != nullptr ? &destroyNativeStatePtr : nullptr,
-      &err);
-  if (st != IBEX_JSI_OK) {
-    delete box;
-    throwIfError(st, err);
-  }
 }
 
 void IbexRuntime::setPrototypeOf(const Object& object, const Value& prototype) {
@@ -1238,196 +1341,6 @@ __attribute__((noinline)) void IbexRuntime::throwErrorCold(uint32_t status, Ibex
   }
   ibex_jsi_error_free(&err);
   throw JSINativeException(std::move(msg));
-}
-
-__attribute__((noinline)) Value IbexRuntime::invokeHostFnWithArgs(
- HostFunctionBox* box,
- IbexRuntime* rt,
- const Value& cppThis,
- const IbexJsiValue* args,
- size_t arg_count) {
-  if (__builtin_expect(arg_count <= 8, 1)) {
-    union UninitValue {
-      Value v;
-      UninitValue() noexcept {}
-      ~UninitValue() noexcept {}
-    };
-    UninitValue argBuf[8];
-    auto* stackArgs = reinterpret_cast<Value*>(argBuf);
-    struct StackArgsGuard {
-      Value* ptr;
-      size_t count;
-      ~StackArgsGuard() {
-        for (size_t i = count; i > 0; --i) {
-          ptr[i - 1].~Value();
-        }
-      }
-    } guard{stackArgs, 0};
-    for (size_t i = 0; i < arg_count; ++i) {
-      new (&stackArgs[i]) Value(rt->fromCallbackCValue(args[i]));
-      guard.count = i + 1;
-    }
-    return box->func(*rt, cppThis, stackArgs, arg_count);
-  }
-  std::vector<Value> cppArgs;
-  cppArgs.reserve(arg_count);
-  for (size_t i = 0; i < arg_count; ++i) {
-    cppArgs.push_back(rt->fromOwnedCValue(args[i]));
-  }
-  return box->func(*rt, cppThis, cppArgs.data(), cppArgs.size());
-}
-
-__attribute__((noinline)) Value IbexRuntime::invokeHostFnGeneral(
-    HostFunctionBox* box,
-    IbexRuntime* rt,
-    IbexJsiValue this_val,
-    const IbexJsiValue* args,
-    size_t arg_count) {
-  if (__builtin_expect(this_val.kind == IBEX_JSI_GLOBAL, 1)) {
-    const Value& cppThis = rt->borrowedGlobalValue_;
-    if (__builtin_expect(arg_count == 1, 1)) {
-      if (__builtin_expect(args[0].kind == IBEX_JSI_NUMBER, 1)) {
-        Value a0(args[0].data.number);
-        return box->func(*rt, cppThis, &a0, 1);
-      }
-      Value a0 = rt->fromCallbackCValue(args[0]);
-      return box->func(*rt, cppThis, &a0, 1);
-    }
-    if (__builtin_expect(arg_count == 2, 1)) {
-      if (__builtin_expect(
-              args[0].kind == IBEX_JSI_NUMBER && args[1].kind == IBEX_JSI_NUMBER, 1)) {
-        Value stackArgs[2] = {Value(args[0].data.number), Value(args[1].data.number)};
-        return box->func(*rt, cppThis, stackArgs, 2);
-      }
-      Value stackArgs[2] = {
-          rt->fromCallbackCValue(args[0]),
-          rt->fromCallbackCValue(args[1]),
-      };
-      return box->func(*rt, cppThis, stackArgs, 2);
-    }
-    return invokeHostFnWithArgs(box, rt, cppThis, args, arg_count);
-  }
-  Value cppThis = rt->fromCallbackCValue(this_val);
-  return invokeHostFnWithArgs(box, rt, cppThis, args, arg_count);
-}
-
-void IbexRuntime::hostFunctionCallTrampoline(
- void* user_data,
- IbexJsiValue this_val,
- const IbexJsiValue* args,
- size_t arg_count,
- IbexJsiValue* out_result,
- IbexJsiError* out_err) {
-  auto* box = static_cast<HostFunctionBox*>(user_data);
-  IbexRuntime* rt = box->runtime;
-  try {
-    Value res = __builtin_expect(this_val.kind == IBEX_JSI_GLOBAL && arg_count == 0, 1)
-        ? box->func(*rt, rt->borrowedGlobalValue_, nullptr, 0)
-        : invokeHostFnGeneral(box, rt, this_val, args, arg_count);
-    *out_result = rt->toReturnCValue(res);
-  } catch (const JSError& e) {
-    ibex_jsi_error_set_js(out_err, rt->toOwnedCValue(e.value()));
-  } catch (const std::exception& e) {
-    std::string msg = std::string("Exception in HostFunction: ") + e.what();
-    ibex_jsi_error_set_native(out_err, msg.data(), msg.size());
-  } catch (...) {
-    static constexpr const char kUnknown[] =
-        "Exception in HostFunction: <unknown>";
-    ibex_jsi_error_set_native(out_err, kUnknown, sizeof(kUnknown) - 1);
-  }
-}
-
-void IbexRuntime::hostObjectGetTrampoline(
- void* user_data,
- IbexJsiHandle prop_name,
- uint32_t prop_atom,
- IbexJsiValue* out_result,
- IbexJsiError* out_err) {
-  auto* box = static_cast<HostObjectBox*>(user_data);
-  IbexRuntime* rt = box->runtime;
-  try {
-    IbexPointerValue propPv(IbexPointerValue::BorrowedAtomTag{}, prop_atom);
-    PropNameID prop = __builtin_expect(prop_atom != 0, 1)
-        ? make<PropNameID>(&propPv)
-        : rt->makeExistingHandle<PropNameID>(prop_name);
-    Value res = box->hostObject->get(*rt, prop);
-    *out_result = rt->toReturnCValue(res);
-  } catch (const JSError& e) {
-    ibex_jsi_error_set_js(out_err, rt->toOwnedCValue(e.value()));
-  } catch (const std::exception& e) {
-    std::string msg = std::string("Exception in HostObject::get: ") + e.what();
-    ibex_jsi_error_set_native(out_err, msg.data(), msg.size());
-  } catch (...) {
-    static constexpr const char kUnknown[] =
-        "Exception in HostObject::get: <unknown>";
-    ibex_jsi_error_set_native(out_err, kUnknown, sizeof(kUnknown) - 1);
-  }
-}
-
-void IbexRuntime::hostObjectSetTrampoline(
- void* user_data,
- IbexJsiHandle prop_name,
- uint32_t prop_atom,
- IbexJsiValue value,
- IbexJsiError* out_err) {
-  auto* box = static_cast<HostObjectBox*>(user_data);
-  IbexRuntime* rt = box->runtime;
-  try {
-    IbexPointerValue propPv(IbexPointerValue::BorrowedAtomTag{}, prop_atom);
-    PropNameID prop = __builtin_expect(prop_atom != 0, 1)
-        ? make<PropNameID>(&propPv)
-        : rt->makeExistingHandle<PropNameID>(prop_name);
-    if (__builtin_expect(value.kind == IBEX_JSI_NUMBER, 1)) {
-      Value cppVal(value.data.number);
-      box->hostObject->set(*rt, prop, cppVal);
-    } else {
-      Value cppVal = rt->fromCallbackCValue(value);
-      box->hostObject->set(*rt, prop, cppVal);
-    }
-  } catch (const JSError& e) {
-    ibex_jsi_error_set_js(out_err, rt->toOwnedCValue(e.value()));
-  } catch (const std::exception& e) {
-    std::string msg = std::string("Exception in HostObject::set: ") + e.what();
-    ibex_jsi_error_set_native(out_err, msg.data(), msg.size());
-  } catch (...) {
-    static constexpr const char kUnknown[] =
-        "Exception in HostObject::set: <unknown>";
-    ibex_jsi_error_set_native(out_err, kUnknown, sizeof(kUnknown) - 1);
-  }
-}
-
-void IbexRuntime::hostObjectKeysTrampoline(
- void* user_data,
- void* list_ctx,
- IbexJsiHandlePushFn push_handle,
- IbexJsiError* out_err) {
-  auto* box = static_cast<HostObjectBox*>(user_data);
-  IbexRuntime* rt = box->runtime;
-  try {
-    std::vector<PropNameID> names = box->hostObject->getPropertyNames(*rt);
-    for (const auto& name : names) {
-      const auto* np = pointerOf(name);
-      if (np == nullptr) {
-        continue;
-      }
-      IbexJsiHandle h = np->rawValue != fast::kEtagUndefined
-          ? ibex_jsi_clone_handle(rt->rt_, np->handle)
-          : ibex_jsi_atom_to_handle(rt->rt_, np->cachedAtom);
-      if (h != 0) {
-        push_handle(list_ctx, h);
-      }
-    }
-  } catch (const JSError& e) {
-    ibex_jsi_error_set_js(out_err, rt->toOwnedCValue(e.value()));
-  } catch (const std::exception& e) {
-    std::string msg =
-        std::string("Exception in HostObject::getPropertyNames: ") + e.what();
-    ibex_jsi_error_set_native(out_err, msg.data(), msg.size());
-  } catch (...) {
-    static constexpr const char kUnknown[] =
-        "Exception in HostObject::getPropertyNames: <unknown>";
-    ibex_jsi_error_set_native(out_err, kUnknown, sizeof(kUnknown) - 1);
-  }
 }
 
 } // namespace detail

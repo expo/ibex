@@ -85,6 +85,7 @@ COMMON_INCLUDES=(
 IBEX_SOURCES=(
   "$REPO_ROOT/crates/ibex-jsi/tests/cpp_adapter_tests.cpp"
   "$REPO_ROOT/crates/ibex-jsi/cpp/IbexRuntime.cpp"
+  "$REPO_ROOT/crates/ibex-jsi/cpp/IbexRuntimeHost.cpp"
   "$REPO_ROOT/crates/ibex-jsi/cpp/IbexRuntimeObjects.cpp"
 )
 

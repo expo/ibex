@@ -1,8 +1,13 @@
 use crate::error::{IBEX_JSI_OK, IbexJsiError, IbexJsiValue, set_js_error, set_native_error};
 use crate::handles::{
-    CppOwnerGuard, FallbackNativeState, IbexJsiHandle, IbexJsiRuntime, NativeBufferRecord,
+    CppOwnerGuard, IbexJsiHandle, IbexJsiRuntime, NativeBufferRecord,
 };
 use crate::host_bridge::IbexJsiDestroyFn;
+pub use crate::native_state::{
+    NativeStateBox, ibex_jsi_fast_native_state_get_raw, ibex_jsi_fast_native_state_has_raw,
+    ibex_jsi_fast_native_state_lookup_raw, ibex_jsi_native_state_get, ibex_jsi_native_state_has,
+    ibex_jsi_native_state_set,
+};
 use crate::values::atom_to_js_value;
 use ibex_heap::{
     ArrayBufferCell, ArrayCell, CellHeader, CellKind, FLAG_AB_RESIZABLE, FLAG_AB_SHARED,
@@ -15,16 +20,10 @@ use ibex_vm::array::{
 use ibex_vm::builtins::{BuiltinId, call_builtin};
 use ibex_vm::object::{alloc_object_with_proto, get_prop_result, js_strict_eq, put_prop_with_ic};
 use ibex_vm::object_es2024::{es2024_instanceof, has_prop_result};
-use ibex_vm::proxy::{is_callable, is_proxy};
+use ibex_vm::proxy::is_callable;
 use ibex_vm::{Vm, typed_array as ta};
-use std::cell::RefCell;
 use std::ffi::c_void;
 use std::ptr;
-
-/// Wrapped inside `Vm::attach_host_data` for plain `CellKind::Object` native states.
-pub struct NativeStateBox {
-    pub guard: RefCell<CppOwnerGuard>,
-}
 
 fn cell_kind(vm: &Vm, val: Value) -> Option<CellKind> {
     let p = val.as_ptr().filter(|_| val.is_object())?;
@@ -699,177 +698,6 @@ pub unsafe extern "C" fn ibex_jsi_weak_lock(
         Some(target) => rt.box_value(target),
         None => IbexJsiValue::UNDEFINED,
     }
-}
-
-#[inline]
-fn native_state_has_val(rt: &IbexJsiRuntime, val: Value) -> bool {
-    let vm = rt.vm_ref();
-    if vm.host_data::<NativeStateBox>(val).is_some() {
-        return true;
-    }
-    if cell_kind(vm, val) == Some(CellKind::Object) || is_proxy(vm, val) {
-        return false;
-    }
-    rt.find_fallback_native_state(val).is_some()
-}
-
-#[inline]
-fn native_state_get_val(rt: &IbexJsiRuntime, val: Value) -> *mut c_void {
-    let vm = rt.vm_ref();
-    if let Some((slot, _)) = vm.host_data::<NativeStateBox>(val) {
-        return slot.guard.borrow().ptr;
-    }
-    if cell_kind(vm, val) == Some(CellKind::Object) || is_proxy(vm, val) {
-        return ptr::null_mut();
-    }
-    if let Some(idx) = rt.find_fallback_native_state(val) {
-        return rt.fallback_native_states.borrow()[idx].guard.ptr;
-    }
-    ptr::null_mut()
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn ibex_jsi_fast_native_state_has_raw(
-    rt: *const IbexJsiRuntime,
-    obj_raw: u64,
-) -> bool {
-    if rt.is_null() {
-        return false;
-    }
-    let rt = unsafe { &*rt };
-    native_state_has_val(rt, Value(obj_raw))
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn ibex_jsi_fast_native_state_get_raw(
-    rt: *const IbexJsiRuntime,
-    obj_raw: u64,
-) -> *mut c_void {
-    if rt.is_null() {
-        return ptr::null_mut();
-    }
-    let rt = unsafe { &*rt };
-    native_state_get_val(rt, Value(obj_raw))
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn ibex_jsi_native_state_has(
-    rt: *const IbexJsiRuntime,
-    obj: IbexJsiHandle,
-) -> bool {
-    if rt.is_null() {
-        return false;
-    }
-    let rt = unsafe { &*rt };
-    let Some(val) = rt.read_handle(obj) else {
-        return false;
-    };
-    native_state_has_val(rt, val)
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn ibex_jsi_native_state_get(
-    rt: *const IbexJsiRuntime,
-    obj: IbexJsiHandle,
-) -> *mut c_void {
-    if rt.is_null() {
-        return ptr::null_mut();
-    }
-    let rt = unsafe { &*rt };
-    let Some(val) = rt.read_handle(obj) else {
-        return ptr::null_mut();
-    };
-    native_state_get_val(rt, val)
-}
-
-/// @ref LLP 0038#2-c-abi-ownership-rules -- caller retains `state_ptr` ownership on any error
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn ibex_jsi_native_state_set(
-    rt: *mut IbexJsiRuntime,
-    obj: IbexJsiHandle,
-    state_ptr: *mut c_void,
-    destroy_fn: Option<IbexJsiDestroyFn>,
-    err: *mut IbexJsiError,
-) -> u32 {
-    if rt.is_null() {
-        return unsafe { set_native_error(err, "Invalid runtime") };
-    }
-    let rt = unsafe { &*rt };
-    rt.drain_released_handles();
-    let Some(val) = rt.read_handle(obj) else {
-        return unsafe { set_native_error(err, "Invalid object handle") };
-    };
-    let vm = rt.vm_ref();
-    if is_proxy(vm, val) {
-        let js_err = rt
-            .vm_mut()
-            .make_type_error("Cannot set native state on a Proxy or HostObject");
-        return unsafe { set_js_error(rt, err, js_err) };
-    }
-    if let Some(ptr) = val.as_ptr().filter(|_| val.is_object()) {
-        let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
-        if hdr.is_frozen_cell() {
-            let js_err = rt
-                .vm_mut()
-                .make_type_error("Cannot set native state on a frozen object");
-            return unsafe { set_js_error(rt, err, js_err) };
-        }
-    }
-    if cell_kind(vm, val) == Some(CellKind::Object) {
-        if let Some((slot, _)) = vm.host_data::<NativeStateBox>(val) {
-            slot.guard.borrow_mut().replace(state_ptr, destroy_fn);
-            return IBEX_JSI_OK;
-        }
-        // Pass a disarmed guard into `attach_host_data` and arm it only after attachment
-        // succeeds, so any error path leaves `state_ptr` owned by the caller (no double-free).
-        let empty = NativeStateBox {
-            guard: RefCell::new(CppOwnerGuard::new(ptr::null_mut(), None)),
-        };
-        let relocated = match rt.vm_mut().attach_host_data(val, empty, Value::UNDEFINED) {
-            Ok(v) => v,
-            Err(e) => return unsafe { set_native_error(err, &e.to_string()) },
-        };
-        if let Some((slot, _)) = rt.vm_ref().host_data::<NativeStateBox>(relocated) {
-            slot.guard.borrow_mut().replace(state_ptr, destroy_fn);
-            return IBEX_JSI_OK;
-        }
-        return unsafe { set_native_error(err, "Failed to install NativeState") };
-    }
-    // Non-plain objects (Function, Array, TypedArray, ArrayBuffer, etc.): track via WeakRef.
-    if let Some(idx) = rt.find_fallback_native_state(val) {
-        rt.fallback_native_states.borrow_mut()[idx]
-            .guard
-            .replace(state_ptr, destroy_fn);
-        return IBEX_JSI_OK;
-    }
-    let Ok(weak_val) = rt.vm_mut().alloc_weak_ref(val) else {
-        return unsafe {
-            set_native_error(err, "Out of memory allocating WeakRef for NativeState")
-        };
-    };
-    let weak_root = rt.pin_root_sync(weak_val);
-    let new_idx = {
-        let mut list = rt.fallback_native_states.borrow_mut();
-        let idx = list.len();
-        list.push(FallbackNativeState {
-            weak: weak_root,
-            guard: CppOwnerGuard::new(state_ptr, destroy_fn),
-        });
-        idx
-    };
-    let gc_gen = {
-        let vm = rt.vm_ref();
-        vm.heap.minor_gcs.wrapping_add(vm.heap.major_gcs)
-    };
-    if rt.fallback_native_index_gc.get() == gc_gen
-        && let Some(live_ptr) = rt.read_handle(obj).and_then(|v| v.as_ptr())
-    {
-        rt.fallback_native_index
-            .borrow_mut()
-            .insert(live_ptr.raw(), new_idx);
-    }
-    rt.on_weak_resource_added();
-    IBEX_JSI_OK
 }
 
 #[unsafe(no_mangle)]

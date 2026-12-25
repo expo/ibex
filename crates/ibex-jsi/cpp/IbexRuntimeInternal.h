@@ -109,13 +109,12 @@ struct HostFunctionBox {
 struct HostObjectBox {
   IbexRuntime* runtime;
   std::shared_ptr<HostObject> hostObject;
+  uint32_t fastSlotId{UINT32_MAX};
 };
 
 void destroyHostFunctionBox(void* p);
 
-inline void destroyHostObjectBox(void* p) {
-  delete static_cast<HostObjectBox*>(p);
-}
+void destroyHostObjectBox(void* p);
 
 inline void destroyNativeStatePtr(void* p) {
   delete static_cast<std::shared_ptr<NativeState>*>(p);
@@ -320,7 +319,17 @@ class IbexRuntime final : public Runtime {
 
   Value getProperty(const Object& obj, const Value& name) override;
 
+  __attribute__((noinline)) bool hasPropertySlow(
+      const Object& obj,
+      const PropNameID& name,
+      const IbexPointerValue* np,
+      uint64_t objRaw);
+
   bool hasProperty(const Object& obj, const PropNameID& name) override;
+
+  __attribute__((noinline, cold)) bool hasPropertyStringSlow(
+      const Object& obj,
+      const IbexPointerValue* np);
 
   bool hasProperty(const Object& obj, const String& name) override;
 
@@ -464,6 +473,12 @@ class IbexRuntime final : public Runtime {
     }
   }
 
+  void clearFastHostObj(uint32_t slotId, HostObjectBox* box) noexcept {
+    if (slotId < fastHostObjs_.size() && fastHostObjs_[slotId] == box) {
+      fastHostObjs_[slotId] = nullptr;
+    }
+  }
+
  private:
   Value createErrorKind(uint32_t kind, const String& msg);
 
@@ -552,7 +567,18 @@ class IbexRuntime final : public Runtime {
 
   static constexpr size_t kAtomCacheMaxLen = 32u;
 
+  static constexpr size_t kNativeStateCacheSize = 64u;
+
   static constexpr uint32_t kInstanceOfCacheSize = 4u;
+
+  struct NativeStateShapeCacheEntry {
+    uint32_t shapeId{0};
+    uint32_t slot{UINT32_MAX}; // UINT32_MAX = known absent on this non-dict shape
+  };
+
+  __attribute__((always_inline)) static size_t hashShapeId(uint32_t shapeId) noexcept {
+    return (static_cast<size_t>(shapeId) * 2654435761u) & (kNativeStateCacheSize - 1u);
+  }
 
   struct AtomCacheEntry {
     uint32_t encodedAtom{0};
@@ -562,6 +588,8 @@ class IbexRuntime final : public Runtime {
     uint32_t icAddToShape{0};
     uint32_t icAddSlot{0};
     uint32_t icAddEpoch{0};
+    uint32_t icMissShapeId{0};
+    uint32_t icMissEpoch{0};
     uint8_t len{0};
     uint8_t bytes[kAtomCacheMaxLen]{};
   };
@@ -572,6 +600,8 @@ class IbexRuntime final : public Runtime {
     IbexPointerValue* pv = acquireAtomNode(e.encodedAtom);
     pv->icShapeId = e.icShapeId;
     pv->icSlotInfo = e.icSlotInfo;
+    pv->icMissShapeId = e.icMissShapeId;
+    pv->icMissEpoch = e.icMissEpoch;
     pv->atomCacheIdx = cacheIdx;
     return make<PropNameID>(pv);
   }
@@ -653,6 +683,8 @@ class IbexRuntime final : public Runtime {
     e.icAddToShape = 0;
     e.icAddSlot = 0;
     e.icAddEpoch = 0;
+    e.icMissShapeId = 0;
+    e.icMissEpoch = 0;
     e.len = static_cast<uint8_t>(len);
     if (len > 0) {
       std::memcpy(e.bytes, data, len);
@@ -911,6 +943,43 @@ class IbexRuntime final : public Runtime {
     }
   }
 
+  void registerFastHostObj(uint64_t raw, HostObjectBox* box) {
+    if (__builtin_expect((raw & fast::kPtagMask) == fast::kPtagObject, 1)) {
+      const uint8_t* cellRaw = cageBase_ + static_cast<uint32_t>(raw);
+      const auto* proxy = reinterpret_cast<const fast::ProxyCell*>(cellRaw);
+      if (proxy->header.kind() == fast::kKindProxy &&
+          (proxy->header.meta & fast::kFlagProxyHost) != 0 &&
+          proxy->header.extra == 0 && proxy->target != 0) {
+        const uint8_t* tRaw = cageBase_ + proxy->target;
+        const auto* tHdr = reinterpret_cast<const fast::CellHeader*>(tRaw);
+        if (tHdr->kind() == fast::kKindObject && tHdr->aux() >= 1u) {
+          uint32_t sv = 0;
+          std::memcpy(&sv, tRaw + sizeof(fast::ObjectCell), sizeof(sv));
+          if ((sv & fast::kStagMask) == fast::kStagSmi) {
+            int32_t idx = static_cast<int32_t>(sv) >> 3;
+            if (idx >= 0) {
+              uint32_t slotId = static_cast<uint32_t>(idx);
+              if (slotId >= fastHostObjs_.size()) {
+                fastHostObjs_.resize(static_cast<size_t>(slotId) + 1u, nullptr);
+              }
+              fastHostObjs_[slotId] = box;
+              box->fastSlotId = slotId;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  bool tryLookupNativeStateFast(
+      uint64_t objRaw,
+      bool& outHas,
+      void*& outPtr) const noexcept;
+
+  __attribute__((noinline)) bool lookupNativeStateSlow(
+      uint64_t objRaw,
+      void*& outPtr);
+
   union FastArgSlot {
     Value v;
     FastArgSlot() noexcept {}
@@ -1097,6 +1166,10 @@ class IbexRuntime final : public Runtime {
 
   std::vector<HostFunctionBox*> fastHostFns_;
 
+  std::vector<HostObjectBox*> fastHostObjs_;
+
+  NativeStateShapeCacheEntry nativeStateShapeCache_[kNativeStateCacheSize]{};
+
   FastArgSlot fastCallArgs_[HandlePool::kCbMaxDepth * 8];
 
   FastArgSlot fastCallThis_[HandlePool::kCbMaxDepth];
@@ -1111,6 +1184,14 @@ inline void destroyHostFunctionBox(void* p) {
   auto* box = static_cast<HostFunctionBox*>(p);
   if (box->fastOpId != UINT32_MAX && box->runtime != nullptr) {
     box->runtime->clearFastHostFn(box->fastOpId, box);
+  }
+  delete box;
+}
+
+inline void destroyHostObjectBox(void* p) {
+  auto* box = static_cast<HostObjectBox*>(p);
+  if (box->fastSlotId != UINT32_MAX && box->runtime != nullptr) {
+    box->runtime->clearFastHostObj(box->fastSlotId, box);
   }
   delete box;
 }
