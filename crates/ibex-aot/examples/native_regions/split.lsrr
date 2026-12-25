@@ -1,0 +1,55 @@
+// @ref LLP 0037.000.001#41-keep-a-frequent-path-through-a-join — decide in reverse postorder.
+// Zero leaves a block unchanged. A positive result names the 1-based
+// predecessor whose version will enter this copy.
+record Block:
+	start, stop, cost: u32
+record Incoming:
+	parent, count: u32
+// Charge original operations only. LLVM can add repair PHIs later.
+record Offer:
+	via, flow, visits, cost, forward: u32
+
+fn choose(x: Offer, bound, used, minimum: u32, split: bool) -> bool:
+	if x.via == 0 or x.flow < minimum or x.flow > x.visits: return false
+	if x.flow < x.visits - x.visits / 16: return false
+	if not split and x.forward < 2: return false
+	if x.cost == 0 or x.cost > bound: return false
+	return used <= bound - x.cost
+
+law budget(x: Offer, bound, used, limit: u32, split: bool):
+	if choose(x, bound, used, limit, split):
+		assert x.cost + used <= bound and x.cost > 0
+		assert x.flow >= limit and x.visits - x.flow <= x.visits / 16
+		assert split or x.forward >= 2
+
+// Include back edges in the denominator. Only strictly earlier sources
+// can own a copy. An unsorted or overflowing list contributes no proposal.
+fn proposal(edges: Incoming[], at, cost: u32) -> Offer:
+	let skip = Offer(via: 0, flow: 0, visits: 0, cost: 0, forward: 0)
+	var x = skip
+	x.cost = cost
+	var last: u32 = 0
+	for e, i in edges:
+		if e.parent <= last or e.count > 0xffffffff - x.visits: return skip
+		last = e.parent
+		x.visits += e.count
+		if e.parent > at: continue
+		x.forward = i + 1
+		if e.count > x.flow:
+			x.flow = e.count
+			x.via = e.parent
+	return x
+
+pub fn select_paths(blocks: Block[], incoming: Incoming[], bound, minimum: u32, edit via: u32[]) -> u32:
+	if via.len != blocks.len: return 0
+	var charged: u32 = 0
+	for b, i in blocks:
+		via[i] = 0
+		if b.start > b.stop or b.stop > incoming.len: continue
+		let x = proposal(incoming[b.start..<b.stop], i, b.cost)
+		if x.via == 0 or x.via > i: continue
+		let split = via[x.via - 1] != 0
+		if choose(x, bound, charged, minimum, split):
+			via[i] = x.via
+			charged += x.cost
+	return charged

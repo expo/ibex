@@ -1,0 +1,43 @@
+// @ref LLP 0037.000.001#41-keep-a-frequent-path-through-a-join — project every successor slot.
+// Abstraction boundary: each op number identifies exactly one checked body.
+// For n choices the host uses n-1 yes/no tests in order. Returns loop on a
+// terminal action. The branches commit no additional effects.
+record Link:
+	op, yes, no: u32
+
+pub fn routed(p, q: Link[], owner: u32[]) -> bool:
+	gives not result or q.len == owner.len and q.len != 0 and owner[0] == 0
+	gives each b, k in q: not result or owner[k] < p.len and b.op == p[owner[k]].op and b.yes < q.len and b.no < q.len and owner[b.yes] == p[owner[k]].yes and owner[b.no] == p[owner[k]].no
+	if q.len != owner.len or q.len == 0 or owner[0] != 0: return false
+	for b, i in q:
+		keep each z, k in q[0..<i]: owner[k] < p.len and z.op == p[owner[k]].op and z.yes < q.len and z.no < q.len and owner[z.yes] == p[owner[k]].yes and owner[z.no] == p[owner[k]].no
+		let n = owner[i]
+		if n >= p.len or b.op != p[n].op or b.yes >= q.len or b.no >= q.len: return false
+		if owner[b.yes] != p[n].yes or owner[b.no] != p[n].no: return false
+	return true
+
+fn projects(p, q: Link[], owner, decisions: u32[]) -> bool:
+	gives result
+	if not routed(p, q, owner): return true
+	var a: u32 = 0
+	var b: u32 = 0
+	for pick in decisions:
+		keep b < q.len and a == owner[b]
+		let right = q[b]
+		let left = p[owner[b]]
+		assert p[a] == left
+		assert left.op == right.op
+		a = left.yes if pick != 0 else left.no
+		b = right.yes if pick != 0 else right.no
+	return b < q.len and a == owner[b]
+
+law walk(p, q: Link[], owner, decisions: u32[]):
+	assert projects(p, q, owner, decisions)
+
+law loop(decisions: u32[]):
+	let b = Link(op: 7, yes: 0, no: 0)
+	let c = Link(op: 7, yes: 1, no: 0)
+	let back = Link(op: 7, yes: 0, no: 1)
+	let owner: u32[2] = [0, 0]
+	if routed([b], [c, back], owner):
+		assert projects([b], [c, back], owner, decisions)
