@@ -815,6 +815,7 @@ fn ignored_empty_request_ends_quietly_until_watched() {
         r#"
 import assert from "node:assert/strict";
 import http from "node:http";
+import {PassThrough} from "node:stream";
 import {once} from "node:events";
 import {setTimeout as sleep} from "node:timers/promises";
 const guard = setTimeout(() => { throw Error("request stalled"); }, 30000);
@@ -836,6 +837,13 @@ const cases = {
     res.end("x");
     process.nextTick(() => process.nextTick(() => watch(req, log)));
   }, ["close"]],
+  // A pipe that starts between the quiet end and close still finishes.
+  latePipe: [(req, res, log) => {
+    res.end("x");
+    process.nextTick(() => process.nextTick(() => {
+      req.pipe(new PassThrough()).on("finish", () => log.push("finish")).resume();
+    }));
+  }, ["finish"]],
   patched: [(req, res, log) => {
     const {emit} = req;
     req.emit = function (name, ...args) {
