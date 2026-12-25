@@ -199,6 +199,7 @@ impl Vm {
             inner.multi_package_caps,
         )?;
 
+        #[cfg(feature = "jit")]
         let nf = inner.header.num_functions as usize;
         let ns = inner.header.num_strings as usize;
         let no = inner.header.num_obj_tmpls as usize;
@@ -218,13 +219,19 @@ impl Vm {
                 bytes: inner.bytes.clone(),
                 header: inner.header,
                 funcs,
-                ics_storage: HashMap::new(),
+                ic_arena: crate::modules_rt::ic_arena::IcArena::default(),
                 consts: Arc::clone(&inner.consts),
-                mod_str_atoms: vec![0u32; ns],
-                obj_tmpls: vec![ObjTmplEntry::default(); no].into_boxed_slice(),
-                arr_tmpls: vec![ArrTmplEntry::default(); na].into_boxed_slice(),
+                // SAFETY: all-zero `u32`, `ObjTmplEntry`, and `ArrTmplEntry` match `Default`.
+                mod_str_atoms: unsafe {
+                    crate::modules_rt::ic_arena::alloc_zeroed_boxed_slice::<u32>(ns)
+                },
+                obj_tmpls: unsafe {
+                    crate::modules_rt::ic_arena::alloc_zeroed_boxed_slice::<ObjTmplEntry>(no)
+                },
+                arr_tmpls: unsafe {
+                    crate::modules_rt::ic_arena::alloc_zeroed_boxed_slice::<ArrTmplEntry>(na)
+                },
                 arr_tmpl_doubles: HashMap::new(),
-                verified: vec![false; nf],
                 verify_cache: VerifyCache::new(0),
                 preverified: true,
                 #[cfg(feature = "aot-turns")]
@@ -438,7 +445,7 @@ mod tests {
         assert!(!m.verify_cache.verified_child(parent));
         assert!(!vm.modules[b as usize].verify_cache.verified_child(child));
         assert!(m.funcs[child as usize].code.is_null());
-        assert!(!m.ics_storage.contains_key(&child));
+        assert!(m.funcs[child as usize].ics.is_null());
         let code = vm.ensure_verified_in(a, child).unwrap();
         assert!(!code.is_null());
         assert_eq!(code, vm.ensure_verified_in(a, child).unwrap());
@@ -490,14 +497,14 @@ mod tests {
         vm.ensure_verified_in(module, root).unwrap();
         let loaded = &vm.modules[module as usize];
         assert!(loaded.verify_cache.verified_child(leaf.into()));
-        assert!(!loaded.verified[leaf as usize]);
+        assert!(!loaded.is_verified(leaf as usize));
         assert!(!loaded.verify_cache.verified_child(middle.into()));
 
         let code = vm.ensure_verified_in(module, leaf.into()).unwrap();
         let loaded = &vm.modules[module as usize];
         // Rechecking as a root would replace the completed child entry.
         assert!(loaded.verify_cache.verified_child(leaf.into()));
-        assert!(loaded.verified[leaf as usize]);
+        assert!(loaded.is_verified(leaf as usize));
         assert!(!code.is_null());
         assert!(!loaded.funcs[leaf as usize].ics.is_null());
         let err = vm.ensure_verified_in(module, middle.into()).unwrap_err();
@@ -869,5 +876,54 @@ mod tests {
             Arc::<[u8]>::from(vec![0u8; 16]),
         ));
         assert!(err.is_err());
+    }
+
+    #[test]
+    fn lazy_func_exec_meta_preserves_flags_before_verification() {
+        let src = r#"
+            class Base { constructor(x) { this.x = x; } }
+            class Sub extends Base { constructor(x) { super(x + 1); } }
+            async function af() { return 1; }
+            function* gf() { yield 2; }
+            async function* agf() { yield 3; }
+            function add(a, b) { return a + b; }
+            const boundAdd = add.bind(null, 10);
+            const AsyncFunctionProto = Object.getPrototypeOf(async function(){});
+            const GeneratorFunctionProto = Object.getPrototypeOf(function*(){});
+            const AsyncGeneratorFunctionProto = Object.getPrototypeOf(async function*(){});
+            let ctorThrew = false;
+            try { Base(1); } catch (e) { ctorThrew = e instanceof TypeError; }
+            const sub = new Sub(41);
+            const sum = boundAdd(32);
+            globalThis.__lazy_res = [
+                ctorThrew,
+                Object.getPrototypeOf(af) === AsyncFunctionProto,
+                Object.getPrototypeOf(gf) === GeneratorFunctionProto,
+                Object.getPrototypeOf(agf) === AsyncGeneratorFunctionProto,
+                sub.x === 42,
+                sum === 42,
+                typeof af.prototype === "undefined",
+                typeof gf.prototype === "object",
+            ].join(",");
+        "#;
+        let ibc = ibex_compile::compile_source(
+            src,
+            &ibex_compile::CompileOptions {
+                is_script: true,
+                ..Default::default()
+            },
+        )
+        .expect("compile");
+        let mut vm = Vm::new(VmConfig {
+            lockdown: false,
+            ..Default::default()
+        })
+        .expect("vm");
+        let mid = vm.load_module_id(ibc).expect("load");
+        // All functions remain unverified and zeroed immediately after load.
+        assert!(vm.modules[mid as usize].funcs.iter().all(|f| f.code.is_null() && f.num_regs == 0));
+        vm.run_loaded_module_stepped().expect("run");
+        let ok = vm.get_global("__lazy_res");
+        assert_eq!(vm.format_value(ok), "true,true,true,true,true,true,true,true");
     }
 }

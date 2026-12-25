@@ -712,6 +712,16 @@ impl<'a> ModuleView<'a> {
         crate::pack_meta::decode_func_num_upvalues(self.bytes, &self.header, id)
     }
 
+    /// Decode only a function's `flags` word without reading the exception table.
+    pub fn function_flags(&self, id: u32) -> Option<u16> {
+        crate::pack_meta::decode_func_flags(self.bytes, &self.header, id)
+    }
+
+    /// Decode only a function's `num_regs` count without reading the exception table.
+    pub fn function_num_regs(&self, id: u32) -> Option<u16> {
+        crate::pack_meta::decode_func_num_regs(self.bytes, &self.header, id)
+    }
+
     pub fn function_code(&self, meta: &FunctionMeta) -> Option<&'a [u8]> {
         let rel_end = meta.code_off.checked_add(meta.code_len)?;
         if rel_end > self.header.code_len {

@@ -4,7 +4,6 @@ use super::await_executor;
 use super::initializer;
 #[cfg(all(not(feature = "jit"), target_arch = "aarch64", any(target_os = "macos", target_os = "ios", target_os = "android")))]
 use super::interpreter;
-use crate::abi::Pic4;
 use crate::vm::{Vm, VmError};
 use ibex_bc::{ModuleView, verify_function_cached};
 
@@ -35,7 +34,7 @@ impl Vm {
         if idx >= m.funcs.len() {
             return Err(VmError::Verify(format!("fn_id {fn_id} out of bounds")));
         }
-        if m.verified[idx] {
+        if !m.funcs[idx].code.is_null() {
             return Ok(m.funcs[idx].code);
         }
         let view = ModuleView { bytes: &m.bytes, header: m.header };
@@ -57,10 +56,16 @@ impl Vm {
             .function_code(&meta)
             .ok_or_else(|| VmError::Verify("code out of bounds".into()))?;
         let ptr = code.as_ptr();
-        if !m.ics_storage.contains_key(&fn_id) {
-            let mut ics = vec![Pic4::default(); (meta.num_ics as usize).max(1)].into_boxed_slice();
-            m.funcs[idx].ics = ics.as_mut_ptr();
-            m.ics_storage.insert(fn_id, ics);
+        {
+            let f = &mut m.funcs[idx];
+            f.num_regs = meta.num_regs;
+            f.num_params = meta.num_params;
+            f.num_upvalues = meta.num_upvalues;
+            f.num_ics = meta.num_ics;
+            f.flags = meta.flags;
+            if f.ics.is_null() {
+                f.ics = m.ic_arena.alloc(meta.num_ics as usize);
+            }
         }
         let classify = meta.exc_count == 0;
         #[cfg(feature = "jit")]
@@ -95,8 +100,9 @@ impl Vm {
                 f.pad1 = data;
             }
         }
+        #[cfg(ibex_direct_dispatch)]
+        crate::dispatch_map::init_verified_function(m, meta.code_off, meta.code_len);
         m.funcs[idx].code = ptr;
-        m.verified[idx] = true;
         Ok(ptr)
     }
 
@@ -118,10 +124,16 @@ impl Vm {
             .ok_or_else(|| format!("missing meta for fn#{fn_id}"))?;
         let code =
             view.function_code(&meta).ok_or_else(|| format!("fn#{fn_id} code out of bounds"))?;
-        if !m.ics_storage.contains_key(&fn_id) {
-            let mut ics = vec![Pic4::default(); (meta.num_ics as usize).max(1)].into_boxed_slice();
-            m.funcs[idx].ics = ics.as_mut_ptr();
-            m.ics_storage.insert(fn_id, ics);
+        {
+            let f = &mut m.funcs[idx];
+            f.num_regs = meta.num_regs;
+            f.num_params = meta.num_params;
+            f.num_upvalues = meta.num_upvalues;
+            f.num_ics = meta.num_ics;
+            f.flags = meta.flags;
+            if f.ics.is_null() {
+                f.ics = m.ic_arena.alloc(meta.num_ics as usize);
+            }
         }
         // @ref LLP 0037.000#42 — classify verified code, never bind captured values.
         // @ref LLP 0037.000#139 — classify only compiled entries here.
@@ -155,9 +167,11 @@ impl Vm {
                 }
             }
         }
-        m.funcs[idx].code = code.as_ptr();
+        let code_ptr = code.as_ptr();
+        #[cfg(ibex_direct_dispatch)]
+        crate::dispatch_map::init_verified_function(m, meta.code_off, meta.code_len);
+        m.funcs[idx].code = code_ptr;
         m.funcs[idx].aot_fn = Some(aot_fn);
-        m.verified[idx] = true;
         Ok(())
     }
 }

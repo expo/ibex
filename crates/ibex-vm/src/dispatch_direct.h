@@ -38,7 +38,7 @@ static inline void profile_resolved_call(
             memcpy(&id, cl + 4, 4);
             if (mod == 0 && id < vm->num_funcs) {
                 const FuncExecMeta *meta = vm->funcs + id;
-                if (retries && !meta->code && !(meta->flags & FUNC_FLAG_CLASS_CTOR)) return;
+                if (retries && !meta->code) return;
                 target = id;
             }
         }
@@ -157,7 +157,7 @@ IBEX_ALWAYS_INLINE uint32_t forwarded_closure_id(const VmState *vm, uint64_t tar
     memcpy(&mod, cl + OFF_CL_MOD_ID, 4);
     memcpy(&id, cl + 4, 4);
     if (mod != vm->cur_module_id || id >= vm->num_funcs
-        || (vm->funcs[id].flags & FUNC_FLAG_CLASS_CTOR)) return UINT32_MAX;
+        || (vm->funcs[id].code != NULL && (vm->funcs[id].flags & FUNC_FLAG_CLASS_CTOR))) return UINT32_MAX;
     return id;
 }
 

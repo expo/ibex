@@ -6,7 +6,7 @@
 //!
 //! @ref LLP 0006.001#3-native-lockdown--fast-pooled-realmtemplate-reset-replacing-preludejs-shims--per-call-mmap — pooled RealmTemplate reset
 
-use crate::abi::{ArrTmplEntry, DISPATCH_OK, FuncExecMeta, IbexAotFn, ObjTmplEntry, Pic4};
+use crate::abi::{ArrTmplEntry, DISPATCH_OK, FuncExecMeta, IbexAotFn, ObjTmplEntry};
 use crate::builtins::BuiltinId;
 use crate::cap_table::{CapCallback, CapSlot, CapTable};
 use crate::collections::SymbolTable;
@@ -655,9 +655,8 @@ impl Vm {
                 let verified_code_offsets = m
                     .funcs
                     .iter()
-                    .enumerate()
-                    .map(|(fi, f)| {
-                        if m.verified[fi] && !f.code.is_null() {
+                    .map(|f| {
+                        if !f.code.is_null() {
                             Some((f.code as usize) - base_ptr)
                         } else {
                             None
@@ -687,7 +686,7 @@ impl Vm {
                     bytes: m.bytes.clone(),
                     header: m.header,
                     consts: Arc::clone(&m.consts),
-                    mod_str_atoms: m.mod_str_atoms.clone(),
+                    mod_str_atoms: m.mod_str_atoms.to_vec(),
                     obj_tmpls_meta,
                     arr_tmpls_meta,
                     arr_tmpl_doubles: m.arr_tmpl_doubles.clone(),

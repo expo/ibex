@@ -911,7 +911,7 @@ fn llp0024_20_unread_results_still_run_out_of_memory() {
     let dir = TempDir::new("regexp-oom");
     let mut failed = 0;
     let mut cases = vec![format!("{fill} ''.replace(/^/, t); console.log(keep.length);")];
-    cases.extend([160, 200, 240, 280].map(|n| format!("{} re.exec(s); console.log(keep.length);", groups.replace("COUNT", &n.to_string()))));
+    cases.extend([130, 200, 240, 280].map(|n| format!("{} re.exec(s); console.log(keep.length);", groups.replace("COUNT", &n.to_string()))));
     for (i, src) in cases.iter().enumerate() {
         let ibc = compile_js(src);
         // An unoptimized build needs more than the stack of a test thread for that many groups.

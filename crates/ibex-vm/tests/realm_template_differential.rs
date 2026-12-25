@@ -1075,7 +1075,7 @@ fn check_child_rebinding(role: Option<u8>) {
     vm.reset_from_template(&template).unwrap();
 
     vm.register_aot_functions(hash, IBEX_AOT_ABI_VERSION, &[None, None]).unwrap();
-    vm.modules[0].verified[1] = false;
+    vm.modules[0].funcs[1].code = core::ptr::null();
     vm.verify_all_modules().unwrap();
     install_role(&mut vm);
     assert_eq!(vm.modules[0].funcs[1].pad0, proof);

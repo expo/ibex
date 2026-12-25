@@ -109,11 +109,11 @@ pub fn closure_async_gen_flags(vm: &Vm, ptr: HeapPtr32) -> (bool, bool) {
     };
     vm.modules
         .get(mod_id)
-        .and_then(|m| m.funcs.get(fn_id))
-        .map_or((false, false), |fm| {
+        .and_then(|m| m.function_flags(fn_id))
+        .map_or((false, false), |flags| {
             (
-                (fm.flags & ibex_bc::FUNC_FLAG_ASYNC) != 0,
-                (fm.flags & ibex_bc::FUNC_FLAG_GENERATOR) != 0,
+                (flags & ibex_bc::FUNC_FLAG_ASYNC) != 0,
+                (flags & ibex_bc::FUNC_FLAG_GENERATOR) != 0,
             )
         })
 }
@@ -1275,17 +1275,17 @@ pub fn closure_has_prototype(vm: &Vm, ptr: HeapPtr32) -> bool {
     };
     vm.modules
         .get(mod_id)
-        .and_then(|m| m.funcs.get(fn_id))
-        .is_none_or(|fm| {
-            if (fm.flags & (ibex_bc::FUNC_FLAG_CLASS_CTOR | ibex_bc::FUNC_FLAG_NO_PROTOTYPE)) != 0 {
+        .and_then(|m| m.function_flags(fn_id))
+        .is_none_or(|flags| {
+            if (flags & (ibex_bc::FUNC_FLAG_CLASS_CTOR | ibex_bc::FUNC_FLAG_NO_PROTOTYPE)) != 0 {
                 return false;
             }
-            let is_gen = (fm.flags & ibex_bc::FUNC_FLAG_GENERATOR) != 0;
-            let is_async = (fm.flags & ibex_bc::FUNC_FLAG_ASYNC) != 0;
+            let is_gen = (flags & ibex_bc::FUNC_FLAG_GENERATOR) != 0;
+            let is_async = (flags & ibex_bc::FUNC_FLAG_ASYNC) != 0;
             if is_gen {
                 return true;
             }
-            !is_async && (fm.flags & ibex_bc::FUNC_FLAG_NON_CONSTRUCTOR) == 0
+            !is_async && (flags & ibex_bc::FUNC_FLAG_NON_CONSTRUCTOR) == 0
         })
 }
 

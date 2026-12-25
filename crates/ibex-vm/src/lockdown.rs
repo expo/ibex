@@ -7,7 +7,6 @@
 //!
 //! @ref LLP 0006.005#1-zero-ambient-authority--hardened-primordials-native-lockdown — reachability-graph native lockdown
 
-use crate::abi::Pic4;
 use crate::object::read_own_slot;
 use crate::shape::PROP_ACCESSOR;
 use crate::vm::{Vm, VmError};
@@ -405,9 +404,7 @@ impl Vm {
     pub fn invalidate_all_pics(&mut self) {
         self.state.invalidate_relative_getter();
         for m in &mut self.modules {
-            for fn_ics in m.ics_storage.values_mut() {
-                fn_ics.fill(Pic4::default());
-            }
+            m.ic_arena.clear_all();
         }
         self.clear_dirty_caches();
         // @ref LLP 0007.019#2.2 — expire dormant plans on epoch rollover too.

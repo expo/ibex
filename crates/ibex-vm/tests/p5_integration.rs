@@ -94,7 +94,7 @@ globalThis.loadChunk = async function () {
     let before_v = vm.get_global("beforeVal");
     assert_eq!(vm.format_value(before_v), "105");
     // Before `loadChunk()` runs, lazy `chunk.mjs` functions MUST remain unverified!
-    let unverified_before = vm.modules[0].verified.iter().filter(|&&v| !v).count();
+    let unverified_before = vm.modules[0].funcs.iter().filter(|f| f.code.is_null()).count();
     assert!(
         unverified_before >= 2,
         "expected lazy chunk functions to stay unverified before import(), got {unverified_before}"
@@ -104,7 +104,7 @@ globalThis.loadChunk = async function () {
     let _p = vm.call_global("loadChunk", &[]).unwrap();
     vm.drain_microtasks_stepped_with_fuel(u64::MAX).unwrap();
 
-    let unverified_after = vm.modules[0].verified.iter().filter(|&&v| !v).count();
+    let unverified_after = vm.modules[0].funcs.iter().filter(|f| f.code.is_null()).count();
     assert!(
         unverified_after < unverified_before,
         "expected lazy chunk functions to verify on first import() call"

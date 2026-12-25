@@ -12,6 +12,7 @@ pub mod aot_typed_rt;
 pub mod aot_unit;
 pub mod array;
 pub mod array_generic;
+mod atom_index;
 pub mod aux_budget;
 pub mod bigint;
 pub mod builtin_ids;

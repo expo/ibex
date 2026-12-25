@@ -83,8 +83,8 @@ fn closure_module(vm: &Vm, value: Value) -> Option<u32> {
 /// A closure that is not a class constructor, whose call must throw.
 fn is_plain_function(vm: &Vm, value: Value) -> bool {
     closure(vm, value)
-        .and_then(|c| vm.modules.get(c.module_id as usize)?.funcs.get(c.header.extra as usize))
-        .is_some_and(|meta| meta.flags & ibex_bc::FUNC_FLAG_CLASS_CTOR == 0)
+        .and_then(|c| vm.modules.get(c.module_id as usize)?.function_flags(c.header.extra as usize))
+        .is_some_and(|flags| flags & ibex_bc::FUNC_FLAG_CLASS_CTOR == 0)
 }
 
 /// The slot after the staging queue. It roots the child of the callback that the C drain runs.
@@ -928,8 +928,8 @@ pub fn builtin_promise_ctor(vm: &mut Vm, args: &[Value]) -> Result<Value, Value>
             (cl.header.extra, cl.module_id)
         };
         let fn_flags = scope.vm_ref().modules.get(mod_id as usize)
-            .and_then(|m| m.funcs.get(fn_id as usize))
-            .map_or(0, |fm| fm.flags);
+            .and_then(|m| m.function_flags(fn_id as usize))
+            .unwrap_or(0);
         if (fn_flags & ibex_bc::FUNC_FLAG_CLASS_CTOR) == 0 {
             match scope.vm().ensure_verified_in(mod_id, fn_id) {
                 Ok(code_ptr) => {

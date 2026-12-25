@@ -770,7 +770,7 @@ pub unsafe extern "C" fn ibex_turn_matches(
     let vm = unsafe { &*s.vm_ptr.cast::<Vm>() };
     // Typed length depends on the intrinsic chain. A mutable realm stays generic.
     i32::from(vm.locked_down && vm.current_module().is_some_and(|m| {
-        (m.preverified || m.verified.get(owner as usize) == Some(&true))
+        (m.preverified || m.is_verified(owner as usize))
             && m.funcs.as_ptr() == s.funcs
             && {
                 // @ref LLP 0037.000#113 — bind both sides of the equality. An
