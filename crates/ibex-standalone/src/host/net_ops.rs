@@ -61,6 +61,10 @@ const MAX_PROXY_CONNECT_HEADER_BYTES: usize = 64 * 1024;
 const POOL_MAX_IDLE_PER_KEY: usize = 6;
 const POOL_MAX_TOTAL_IDLE: usize = 32;
 const POOL_IDLE_TTL: Duration = Duration::from_secs(60);
+// As in Node, expect an idle connection to stay open for 4 s, or for 2 s
+// less than its server says.
+const POOL_KEEP_ALIVE: Duration = Duration::from_secs(4);
+const POOL_KEEP_ALIVE_MARGIN: Duration = Duration::from_secs(2);
 
 /// Events delivered from the dedicated Tokio network thread to the single-threaded VM EventLoop.
 pub enum NetEvent {
@@ -739,6 +743,7 @@ type Http1Sender = hyper::client::conn::http1::SendRequest<RequestBody>;
 struct IdleConn {
     sender: Http1Sender,
     returned_at: Instant,
+    keep_alive: Duration,
 }
 
 #[derive(Default)]
@@ -748,12 +753,16 @@ struct ConnPool {
 }
 
 impl ConnPool {
-    fn take(&mut self, key: &PoolKey) -> Option<Http1Sender> {
+    // @ref LLP 0019.003#47-node-and-web-streams — the server can close an
+    // idle connection just as we reuse it. A request that we cannot repeat
+    // needs one that should stay open.
+    fn take(&mut self, key: &PoolKey, repeatable: bool) -> Option<Http1Sender> {
         let now = Instant::now();
         let queue = self.idle.get_mut(key)?;
         while let Some(entry) = queue.pop_back() {
             self.total_idle = self.total_idle.saturating_sub(1);
-            if now.duration_since(entry.returned_at) <= POOL_IDLE_TTL && !entry.sender.is_closed() {
+            let limit = if repeatable { POOL_IDLE_TTL } else { entry.keep_alive };
+            if now.duration_since(entry.returned_at) <= limit && !entry.sender.is_closed() {
                 if queue.is_empty() {
                     self.idle.remove(key);
                 }
@@ -764,7 +773,7 @@ impl ConnPool {
         None
     }
 
-    fn put(&mut self, key: PoolKey, sender: Http1Sender) {
+    fn put(&mut self, key: PoolKey, sender: Http1Sender, keep_alive: Duration) {
         if sender.is_closed() {
             return;
         }
@@ -805,6 +814,7 @@ impl ConnPool {
         q.push_back(IdleConn {
             sender,
             returned_at: now,
+            keep_alive,
         });
         self.total_idle += 1;
     }
@@ -814,26 +824,41 @@ thread_local! {
     static HTTP_CONN_POOL: RefCell<ConnPool> = RefCell::new(ConnPool::default());
 }
 
-fn pool_take(key: &PoolKey) -> Option<Http1Sender> {
-    HTTP_CONN_POOL.with(|p| p.borrow_mut().take(key))
+fn pool_take(key: &PoolKey, repeatable: bool) -> Option<Http1Sender> {
+    HTTP_CONN_POOL.with(|p| p.borrow_mut().take(key, repeatable))
 }
 
-fn pool_put(key: PoolKey, sender: Http1Sender) {
-    HTTP_CONN_POOL.with(|p| p.borrow_mut().put(key, sender));
+fn pool_put(key: PoolKey, sender: Http1Sender, keep_alive: Duration) {
+    HTTP_CONN_POOL.with(|p| p.borrow_mut().put(key, sender, keep_alive));
+}
+
+fn keep_alive(headers: &http::HeaderMap) -> Duration {
+    let timeout = headers.get("keep-alive").and_then(|v| {
+        v.to_str().ok()?.split(',').find_map(|field| {
+            let (name, value) = field.split_once('=')?;
+            let named = name.trim().eq_ignore_ascii_case("timeout");
+            named.then(|| value.trim().parse().ok())?
+        })
+    });
+    timeout.map_or(POOL_KEEP_ALIVE, |secs| {
+        Duration::from_secs(secs).min(POOL_IDLE_TTL).saturating_sub(POOL_KEEP_ALIVE_MARGIN)
+    })
 }
 
 struct PooledSender {
     key: PoolKey,
     sender: Option<Http1Sender>,
     reusable: bool,
+    keep_alive: Duration,
 }
 
 impl PooledSender {
-    fn new(key: PoolKey, sender: Http1Sender, reusable: bool) -> Self {
+    fn new(key: PoolKey, sender: Http1Sender, reusable: bool, keep_alive: Duration) -> Self {
         Self {
             key,
             sender: Some(sender),
             reusable,
+            keep_alive,
         }
     }
 
@@ -846,7 +871,7 @@ impl PooledSender {
             tokio::task::spawn_local(async move {
                 // Only re-pool once the connection task confirms it is ready for the next request.
                 if sender.ready().await.is_ok() && !sender.is_closed() {
-                    pool_put(key, sender);
+                    pool_put(key, sender, self.keep_alive);
                 }
             });
         }
@@ -968,7 +993,7 @@ async fn send_single_hop(
     url: &str,
     req_headers: &Headers,
     body_bytes: Option<Bytes>,
-    mut upload: Option<upload::Upload>,
+    upload: Option<upload::Upload>,
 ) -> Result<(u16, String, Headers, hyper::body::Incoming, PooledSender), String> {
     let uri: Uri = url
         .parse()
@@ -1018,12 +1043,20 @@ async fn send_single_hop(
         proxy: proxy.clone(),
     };
 
-    // A stale idle socket is harmless until send_request takes the body.
-    // Afterwards only a buffered body can be sent again.
-    let streaming = upload.is_some();
-    let (resp, sender, req_closes) = loop {
-        let (mut sender, pooled) = if policy.is_none()
-            && let Some(mut saved) = pool_take(&pool_key)
+    // @ref LLP 0019.003#47-node-and-web-streams — repeat only a request that
+    // changes nothing on the server, and only once.
+    let repeatable = upload.is_none() && matches!(method, "GET" | "HEAD" | "OPTIONS");
+    let build = |body| {
+        build_hyper_request(
+            method, scheme == "https", &req_target, &host_header, req_headers, body,
+        )
+    };
+    let buffered = || Either::Left(Full::new(body_bytes.clone().unwrap_or_default()));
+    let (mut hreq, req_closes) = build(upload.map_or_else(buffered, Either::Right))?;
+    let mut reuse = policy.is_none();
+    let (resp, sender) = loop {
+        let (mut sender, pooled) = if reuse
+            && let Some(mut saved) = pool_take(&pool_key, repeatable)
         {
             if saved.ready().await.is_err() {
                 continue;
@@ -1035,17 +1068,18 @@ async fn send_single_hop(
                 false,
             )
         };
-        let body = match upload.take() {
-            Some(reader) => Either::Right(reader),
-            None => Either::Left(Full::new(body_bytes.clone().unwrap_or_default())),
-        };
-        let (hreq, closes) = build_hyper_request(
-            method, scheme == "https", &req_target, &host_header, req_headers, body,
-        )?;
-        match sender.send_request(hreq).await {
-            Ok(resp) => break (resp, sender, closes),
-            Err(_) if pooled && !streaming => continue,
-            Err(e) => return Err(format!("HTTP request failed: {e}")),
+        match sender.try_send_request(hreq).await {
+            Ok(resp) => break (resp, sender),
+            Err(mut e) => match e.take_message() {
+                // Hyper had not started to write this request.
+                Some(unsent) if pooled => hreq = unsent,
+                // The server may have handled this one.
+                None if pooled && repeatable => {
+                    reuse = false;
+                    hreq = build(buffered())?.0;
+                }
+                _ => return Err(format!("HTTP request failed: {}", e.into_error())),
+            },
         }
     };
 
@@ -1067,6 +1101,7 @@ async fn send_single_hop(
         pool_key,
         sender,
         policy.is_none() && !req_closes && !resp_closes,
+        keep_alive(resp.headers()),
     );
     Ok((status, status_text, out_headers, resp.into_body(), pooled))
 }

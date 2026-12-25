@@ -842,6 +842,8 @@ mod addresses;
 mod client;
 #[path = "http_server/connections.rs"]
 mod connections;
+#[path = "http_server/fetch.rs"]
+mod fetch;
 #[path = "http_server/response.rs"]
 mod response;
 #[path = "http_server/websocket.rs"]
