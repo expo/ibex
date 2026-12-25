@@ -1178,3 +1178,35 @@ try {
 console.log('ok');
 "#);
 }
+
+/// `server | head -n 1` must end quietly even while connections are open.
+/// @ref LLP 0019.003#4-scheduling — a closed output leaves through the same path as process.exit.
+#[cfg(feature = "net")]
+#[test]
+fn closed_output_ends_a_program_with_open_connections() {
+    use std::io::{BufRead, BufReader, Read};
+    use std::process::Stdio;
+    let dir = TempDir::new("closed-output");
+    let entry = dir.0.join("main.mjs");
+    fs::write(&entry, r#"
+import http from 'node:http';
+import net from 'node:net';
+const server = http.createServer((req, res) => { req.resume(); res.end('ok'); });
+await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+const client = net.connect(server.address().port, '127.0.0.1');
+client.on('data', () => setInterval(() => console.log('open'), 1));
+client.write('GET / HTTP/1.1\r\nHost: localhost\r\n\r\n');
+setTimeout(() => process.exit(9), 20000);
+"#).unwrap();
+    for _ in 0..3 {
+        let mut child = Command::new(ibex_bin()).arg("--allow-all").arg(&entry)
+            .stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        let mut line = String::new();
+        // The reader closes the pipe when it goes out of scope.
+        BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+        assert_eq!(line, "open\n");
+        let mut errors = String::new();
+        child.stderr.take().unwrap().read_to_string(&mut errors).unwrap();
+        assert_eq!((child.wait().unwrap().code(), errors.as_str()), (Some(0), ""));
+    }
+}
