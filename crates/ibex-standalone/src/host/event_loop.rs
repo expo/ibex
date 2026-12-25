@@ -275,6 +275,18 @@ impl EventLoop {
         }
     }
 
+    // @ref LLP 0019.003#4-scheduling — free queued events before teardown.
+    /// Close the event queue for good. Drop the result before the thread
+    /// ends: a queued connection wakes its network task, which needs state
+    /// that the thread may already have destroyed.
+    #[must_use]
+    pub(super) fn close(&mut self) -> Receiver<HostEvent> {
+        self.shutdown_network();
+        let (tx, rx) = mpsc::channel();
+        self.tx = tx;
+        std::mem::replace(&mut self.rx, rx)
+    }
+
     pub fn reset(&mut self) {
         self.shutdown_network();
         *self = Self::new();
@@ -751,4 +763,17 @@ pub fn attach_signal_bridge(tx: Sender<HostEvent>, interrupt: ibex_vm::Interrupt
             }
         });
     }
+}
+
+#[test]
+fn a_closed_queue_keeps_no_events() {
+    let mut el = EventLoop::new();
+    let sender = el.sender();
+    sender.send(HostEvent::Broadcast).unwrap();
+    let old = el.close();
+    assert!(matches!(old.try_recv(), Ok(HostEvent::Broadcast)));
+    assert!(el.try_recv_event().is_none());
+    drop(old);
+    // The network thread frees what it sends from now on.
+    assert!(sender.send(HostEvent::Broadcast).is_err());
 }

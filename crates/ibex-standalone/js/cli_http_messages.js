@@ -88,6 +88,13 @@ export function init(host, handle) {
     for (let i = 0; i < Math.min(end,raw.length); i += 2) (fields[raw[i].toLowerCase()] ||= []).push(raw[i+1]);
     return fields;
   }
+  const emptyBody = Symbol("emptyBody");
+  const {emit} = EventEmitter.prototype;
+  function unwatched(req) {
+    return !req._eventsCount && req._eof && !req.readableLength && req.readableFlowing === null &&
+      !req._destroyed && !req.errored && req.emit === emit && req.read === read &&
+      req.resume === resume && !ctx.asyncTracking?.();
+  }
   class IncomingImpl extends Readable {
     get connection() { return this.socket; }
     set connection(socket) { this.socket = socket; }
@@ -106,6 +113,12 @@ export function init(host, handle) {
       if (!this._readingMore && !this._dumped) this._consuming = true;
       return super.read(size);
     }
+    // A handler can resume and pause before the prefetch has any bytes, and
+    // read the body after it has replied. Then no read(0) marks it above.
+    resume() {
+      if (!this._dumped) this._consuming = true;
+      return super.resume();
+    }
     get signal() {
       if (!this._ac) {
         this._ac = new AbortController();
@@ -115,10 +128,31 @@ export function init(host, handle) {
     }
     // @ref LLP 0019.003#5-http-server — an untouched request still
     // needs to reach EOF. A reader that stopped mid-body owns its demand.
-    _dump() {
+    _dump(unobserved = false) {
       if (this.destroyed || this._dumped || this._consuming || this._resumeScheduled) return;
       this._dumped = true;
-      this.removeAllListeners("data");
+      // @ref LLP 0019.003#5-http-server — nobody can see an empty request
+      // end and close when neither message has a listener. Set the final
+      // flags without the reads in between. Look again on each tick, since
+      // an earlier one can add a listener. It still gets the close event.
+      if (unobserved && this[emptyBody] && unwatched(this)) {
+        proc.nextTick(() => {
+          if (!unwatched(this)) {
+            this.prependListener("end",clearIncoming);
+            return this.resume();
+          }
+          clearIncoming.call(this);
+          this.readable = false;
+          this._ended = this._readableEnded = this.readableFlowing = true;
+          this._destroyed = this._closingStream = this.closed = true;
+          proc.nextTick(() => {
+            this._closeEmitted = true;
+            if (this._eventsCount) this.emit("close");
+          });
+        });
+        return true;
+      }
+      if (this.listenerCount("data")) this.removeAllListeners("data");
       this.resume();
     }
     // Few handlers read these, so build each on its first read, as Node does.
@@ -188,6 +222,9 @@ export function init(host, handle) {
       return this;
     }
   }
+
+  // The originals, so that a method replaced on the prototype still runs.
+  const {read, resume} = IncomingImpl.prototype;
 
   // @ref LLP 0019.003#5-http-server — a pipelined request may have
   // replaced this one while an earlier response waited for output.
@@ -459,8 +496,7 @@ export function init(host, handle) {
       return this;
     }
     getHeader(name) { return this._headers[headerKey(name)]; }
-    _headerPairs(unique) {
-      const keys = this.getHeaderNames();
+    _headerPairs(unique, keys = this.getHeaderNames()) {
       if (!keys.length) return keys;
       const pairs = [];
       for (const key of keys) {
@@ -502,7 +538,7 @@ export function init(host, handle) {
       }
     }
     flushHeaders() {
-      if (this.destroyed || this.writableEnded) return;
+      if (this._destroyed || this.writableEnded) return;
       if (!this.headersSent) this._implicitHeader();
       // An assigned stream observes each explicit flush as a write,
       // even when the header was already sent. Hyper only needs the head.
@@ -512,7 +548,7 @@ export function init(host, handle) {
     write(chunk, encoding, callback) {
       if (typeof encoding === "function") { callback = encoding; encoding = null; }
       const bytes = bodyBytes(chunk, encoding || undefined);
-      if (this.writableEnded || this.destroyed) return writeError(this, callback);
+      if (this.writableEnded || this._destroyed) return writeError(this, callback);
       if (this.strictContentLength) this._countBody(bytes.length, false);
       return this._writeBody(bytes, callback, chunk, encoding);
     }
@@ -615,7 +651,7 @@ export function init(host, handle) {
         if (!wrapped) this._chargeSocket(size);
         this._dispatch(item);
       }
-      return !this.writableNeedDrain && !this.destroyed;
+      return !this.writableNeedDrain && !this._destroyed;
     }
     _dispatch(item) {
       if (this._id === undefined) return this._writeAssigned(item);
@@ -651,7 +687,7 @@ export function init(host, handle) {
       this._blocked = this.writableNeedDrain = true;
       if (this._corkedHead) this._releaseHead(true);
       ack.then(ok => {
-        if (this.destroyed) return;
+        if (this._destroyed) return;
         if (!ok) return ctx.httpClientClosed(this._id);
         this.socket?._touch();
         this._blocked = false;
@@ -672,7 +708,7 @@ export function init(host, handle) {
         socket.writableNeedDrain = false;
         socket.emit("drain");
       }
-      if (!this.destroyed && !this.writableEnded && !this._blocked &&
+      if (!this._destroyed && !this.writableEnded && !this._blocked &&
           this.writableNeedDrain && !this.writableLength && this._nextWrite === this._queue.length) {
         this.writableNeedDrain = false;
         this.emit("drain");
@@ -680,7 +716,7 @@ export function init(host, handle) {
     }
     _flushOutput() {
       if (this._awaitSocket || (this._id === undefined && !this.socket)) return;
-      while (!this._blocked && !this.writableCorked && !this.destroyed && this._nextWrite < this._queue.length) {
+      while (!this._blocked && !this.writableCorked && !this._destroyed && this._nextWrite < this._queue.length) {
         const item = this._queue[this._nextWrite];
         this._queue[this._nextWrite++] = null;
         this.outputSize -= item.size;
@@ -696,7 +732,7 @@ export function init(host, handle) {
         this._queue = this._queue.slice(this._nextWrite);
         this._nextWrite = 0;
       }
-      if (this.writableEnded && !this._blocked && !this._queue.length && !this.destroyed && !this._finishing) {
+      if (this.writableEnded && !this._blocked && !this._queue.length && !this._destroyed && !this._finishing) {
         this._finishing = true;
         this._finish();
       }
@@ -728,8 +764,8 @@ export function init(host, handle) {
     end(chunk, encoding, callback) {
       if (typeof chunk === "function") { callback = chunk; chunk = undefined; }
       if (typeof encoding === "function") { callback = encoding; encoding = undefined; }
-      if (this.writableEnded || this.destroyed) {
-        if (this.destroyed && !this.writableFinished) {
+      if (this.writableEnded || this._destroyed) {
+        if (this._destroyed && !this.writableFinished) {
           if (callback) proc.nextTick(callback, this._writeFailure || error("ERR_STREAM_DESTROYED", "Cannot call end after a stream was destroyed"));
         } else if (chunk != null) writeError(this, callback);
         else if (callback) {
@@ -745,7 +781,7 @@ export function init(host, handle) {
       if (bytes) this._writeBody(bytes,undefined,chunk,encoding ?? null,true);
       else if (!this._headerQueued) this.flushHeaders();
       if (this.strictContentLength) this._countBody(0, true);
-      if (this.destroyed) return this;
+      if (this._destroyed) return this;
       this.writableEnded = true;
       this.writableNeedDrain = false;
       while (this.writableCorked) this.uncork();
@@ -784,27 +820,28 @@ export function init(host, handle) {
           this._writeFailure ??= err;
           this.destroy(err);
         }
-        else if (!this.destroyed) this._emitFinish();
+        else if (!this._destroyed) this._emitFinish();
       });
     }
     _emitFinish() {
       this.writableFinished = true;
       this.writableNeedDrain = false;
       if (this._endCallbacks.length) for (const cb of this._endCallbacks.splice(0)) cb.call(this,null);
-      if (this._server) this.req._dump();
+      const ending = this._server && this.req._dump(!this._eventsCount && !finished.hasSubscribers);
       if (this._server && finished.hasSubscribers) finished.publish({
         request:this.req, response:this, server:this._server, socket:this.req.socket,
       });
       if (this._id !== undefined) {
         this.socket = null;
         const req = this.req;
-        if (req.readableEnded) clearIncoming.call(req);
+        if (ending) {} // The request clears it when it ends.
+        else if (req.readableEnded) clearIncoming.call(req);
         else if (req.socket?.parser?.incoming === req) req.on("end", clearIncoming);
       }
       this.emit("finish");
     }
     destroy(err) {
-      if (this.destroyed) return this;
+      if (this._destroyed) return this;
       this.destroyed = true;
       this.errored = err;
       this._chunkGroup = undefined;
@@ -844,6 +881,7 @@ export function init(host, handle) {
   Object.defineProperty(OutgoingMessage.prototype, "constructor", {value:OutgoingMessage});
 
   const defaultHasHeader = OutgoingImpl.prototype.hasHeader;
+  const defaultHeaderNames = OutgoingImpl.prototype.getHeaderNames;
   function initResponse(res, req, options) {
     res.req = req;
     res.socket = null;
@@ -954,13 +992,13 @@ export function init(host, handle) {
       } else if (headers) {
         for (const k of Object.keys(headers)) this.setHeader(k, headers[k]);
       }
-      const pairs = this._headerPairs(this._server?._uniqueHeaders);
+      const names = this.getHeaderNames();
+      const pairs = this._headerPairs(this._server?._uniqueHeaders,names);
       // @ref LLP 0019.003#5-http-server — decide framing from the
       // committed fields. An empty array value emits no pairs but still
       // counts as a field. Preserve subclass lookups.
-      const empty = !pairs.length && this.hasHeader === defaultHasHeader &&
-        !Object.getOwnPropertyNames(this._headers).length;
       const fields = this.hasHeader === defaultHasHeader ? this._headers : null;
+      const empty = !names.length && fields !== null && this.getHeaderNames === defaultHeaderNames;
       const has = key => fields ? fields[key] !== undefined : this.hasHeader(key);
       if ((empty || !has("date")) && this.sendDate !== false) pairs.push(["Date", httpDate()]);
       this._hasBody = this.req.method !== "HEAD" && status !== 204 && status !== 304;
@@ -1011,13 +1049,12 @@ export function init(host, handle) {
       // invoking _implicitHeader. Keep the snapshot after Hyper takes the head.
       const framing = this.chunkedEncoding && !transfer
         ? "Transfer-Encoding: chunked\r\n" : "";
-      const lines = new Array(pairs.length);
-      const block = "HTTP/1.1 " + status + " " + this.statusMessage + "\r\n";
+      let block = "HTTP/1.1 " + status + " " + this.statusMessage + "\r\n";
       for (let i = 0; i < pairs.length; i++) {
         const pair = pairs[i];
-        lines[i] = pair[0] + ": " + pair[1] + "\r\n";
+        block += pair[0] + ": " + pair[1] + "\r\n";
       }
-      this._header = block + lines.join("") + framing + "\r\n";
+      this._header = block + framing + "\r\n";
       this.headersSent = true;
       return this;
     }
@@ -1104,7 +1141,7 @@ export function init(host, handle) {
   Object.defineProperty(ServerResponse.prototype, "constructor", {value:ServerResponse});
 
   ctx.httpMessages = {
-    METHODS, STATUS_CODES, validateHeaderName, validateHeaderValue,
+    emptyBody, METHODS, STATUS_CODES, validateHeaderName, validateHeaderValue,
     IncomingMessage, OutgoingMessage, ServerResponse, directWrites, forwardWrite,
   };
 }

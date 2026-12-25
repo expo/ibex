@@ -1,0 +1,25 @@
+[package]
+name = "ibex-jsi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Thin C ABI layer over ibex-vm for React Native JSI (facebook::jsi::Runtime)"
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[features]
+default = ["compiler", "intl", "web-apis"]
+compiler = ["dep:ibex-compile"]
+intl = ["ibex-vm/intl"]
+web-apis = ["ibex-vm/web-apis"]
+
+[dependencies]
+ibex-bc = { path = "../ibex-bc" }
+ibex-compile = { path = "../ibex-compile", optional = true }
+ibex-heap = { path = "../ibex-heap" }
+ibex-value = { path = "../ibex-value" }
+ibex-vm = { path = "../ibex-vm", features = ["host-native-state", "host-source-text", "native-buffers"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
