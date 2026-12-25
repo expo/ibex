@@ -382,10 +382,12 @@ impl Vm {
         self.inspect_thrown(self.roots.pending_exception)
     }
 
-    /// Record a newly rejected `Promise` with zero attached reactions.
+    /// Record a newly rejected `Promise` with zero attached reactions. `context` is its own async
+    /// context, or `undefined` for the current one.
     pub(crate) fn record_unhandled_rejection(
         &mut self,
         promise: HeapPtr32,
+        context: Value,
     ) -> Result<(), ibex_heap::OutOfMemory> {
         if self.heap.is_corrupt() {
             return Ok(());
@@ -396,8 +398,9 @@ impl Vm {
         }
         #[cfg(feature = "host-async-context")]
         if self.roots.rejection_events.is_some() {
-            return self.queue_rejection(promise);
+            return self.queue_rejection(promise, context);
         }
+        let _ = context;
         if self.roots.unhandled_rejections.len() < MAX_TRACKED_UNHANDLED_REJECTIONS {
             self.roots.unhandled_rejections.push(promise);
         } else {

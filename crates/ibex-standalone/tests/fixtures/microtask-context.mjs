@@ -26,9 +26,45 @@ process.on('uncaughtException', e => log.push(['uncaught', e.message]));
 a.run('t', () => { queueMicrotask(() => { throw new Error('boom'); }); queueMicrotask(() => log.push(['after', a.getStore()])); });
 await wait(); log.push(['restored', a.getStore()]);
 // a rejection keeps its context
-process.on('unhandledRejection', e => log.push(['rejected', e.message, a.getStore()]));
+process.on('unhandledRejection', e => typeof e === 'string' ? see(e) : log.push(['rejected', e.message, a.getStore()]));
 a.run('r', () => queueMicrotask(() => { Promise.reject(new Error('rej')); }));
 await wait();
+// a returned promise is adopted in the context that returned it
+a.run('ret', () => {
+  const p = Promise.resolve(1), same = async v => v;
+  same(p); new Promise(r => r(p));
+  Object.defineProperty(p, 'constructor', { get() { log.push(['adopt', a.getStore()]); return Promise; } });
+  same(Promise.reject(new Error('returned')));
+});
+await wait();
+// a job settles its promise in its own context, that of the `then` or the `resolve` that queued it
+const seen = [], see = name => { seen.push(`${name}:${a.getStore()}`); };
+const late = reason => { let reject; const p = new Promise((_, r) => { reject = r; }); setTimeout(() => a.run('late', reject, reason)); return p; };
+const afterReport = (name, queue) => { process.once('unhandledRejection', () => { a.run(name, queue); a.enterWith('stale'); }); Promise.reject('report'); };
+const settle = {
+  through: () => { Promise.reject('through').then(() => {}).then(() => {}); late('throughLate').finally(() => {}); },
+  thrown: () => { Promise.resolve().then(() => { throw 'thrown'; }); },
+  returned: () => { Promise.resolve().then(() => late('returned')); },
+  adopted: () => { new Promise(r => r(late('adopted'))); (async () => late('adoptedAsync'))(); },
+  thenable: () => { Promise.resolve().then(() => ({ then(r) { see('then'); r(); } })); },
+  getter: () => { Promise.resolve().then(() => ({ get then() { see('getter'); a.enterWith('leak'); } })); },
+  proxy: () => { Promise.resolve().then(() => new Proxy([], { get() { see('proxy'); } })); },
+  deep: () => { const m = new Map(); Object.defineProperty(m, 'then', { get() { see('deep'); throw 'deepThrow'; } }); Promise.resolve().then(() => m); },
+  // The promise settles in the context at the end of the callback.
+  entered: () => { Promise.resolve().then(() => { a.enterWith('in'); throw 'enteredThrow'; }); },
+  enteredReturn: () => { Promise.resolve().then(() => { a.enterWith('in'); return Promise.reject('enteredReturn'); }); },
+  enteredThen: () => { Promise.resolve().then(() => { a.enterWith('in'); return { get then() { see('enteredGetter'); a.enterWith('get'); return () => { see('enteredThen'); throw 'enteredThenThrow'; }; } }; }); },
+  scoped: () => { Promise.resolve().then(() => { a.run('in', () => {}); new AsyncResource('X').runInAsyncScope(() => a.enterWith('in')); throw 'scoped'; }); },
+  // A thenable can settle it in another context.
+  foreign: () => { Promise.resolve().then(() => ({ then(_, no) { a.run('in', no, 'foreign'); } })); },
+  foreignLate: () => { Promise.resolve().then(() => ({ then(yes) { Promise.resolve().then(() => a.run('late', yes, { get then() { see('foreignGetter'); throw 'foreignLate'; } })); } })); },
+  // A report that changes the context does not affect the next job.
+  reportJob: () => afterReport('job', () => { Promise.resolve().then(() => { throw 'afterReport'; }); }),
+  reportRead: () => afterReport('read', () => { const o = {}; Promise.resolve(o).then(); Object.defineProperty(o, 'then', { get() { throw 'afterReport'; } }); }),
+};
+for (const name in settle) { a.run(name, settle[name]); await wait(); }
+see('outside');
+log.push(['settled', ...seen]);
 // argument errors leave the context usable
 a.run('v', () => { try { queueMicrotask(5); } catch (e) { log.push([e.code, a.getStore()]); } Promise.resolve().then(() => log.push(['then', a.getStore()])); });
 await wait();
@@ -51,9 +87,17 @@ const expected = [
   ["after","t"],
   ["restored",null],
   ["rejected","rej","r"],
+  ["adopt","ret"],
+  ["adopt","ret"],
+  ["rejected","returned","ret"],
+  ["settled","through:through","throughLate:through","thrown:thrown","returned:returned","adopted:adopted","adoptedAsync:adopted",
+    "then:thenable","getter:getter","proxy:proxy","deep:deep","deepThrow:deep",
+    "enteredThrow:in","enteredReturn:in","enteredGetter:in","enteredThen:get","enteredThenThrow:get","scoped:scoped",
+    "foreign:in","foreignGetter:late","foreignLate:late","report:reportJob","afterReport:job","report:reportRead","afterReport:read","outside:undefined"],
   ["ERR_INVALID_ARG_TYPE","v"],
   ["then","v"],
   ["hooks",true,true,true,"b","a"],
 ];
+process.removeAllListeners('uncaughtException'); // the listener above would hide a failure
 assert.deepStrictEqual(JSON.parse(JSON.stringify(log)), expected);
 console.log("ok");
