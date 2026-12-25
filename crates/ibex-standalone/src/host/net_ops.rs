@@ -838,9 +838,10 @@ fn pool_put(key: PoolKey, sender: Http1Sender, keep_alive: Duration) {
 
 fn keep_alive(headers: &http::HeaderMap) -> Duration {
     let timeout = headers.get("keep-alive").and_then(|v| {
-        let value = v.to_str().ok()?.to_ascii_lowercase();
-        let (_, timeout) = value.split_once("timeout=")?;
-        timeout.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
+        v.to_str().ok()?.to_ascii_lowercase().split(',').find_map(|field| {
+            let timeout = field.trim_start().strip_prefix("timeout=")?;
+            timeout.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
+        })
     });
     timeout.map_or(POOL_KEEP_ALIVE, |secs| {
         Duration::from_secs(secs).min(POOL_IDLE_TTL).saturating_sub(POOL_KEEP_ALIVE_MARGIN)
