@@ -386,7 +386,7 @@ export function init(host, handle) {
 // @ref LLP 0019.003#5-http-server — a second consumer of the bounded HTTP/1 transport.
 function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
   const {EventEmitter, Buffer, modules, proc} = ctx;
-  const {METHODS, STATUS_CODES, validateHeaderName, validateHeaderValue,
+  const {emptyBody, METHODS, STATUS_CODES, validateHeaderName, validateHeaderValue,
     IncomingMessage, ServerResponse, OutgoingMessage, directWrites, forwardWrite} = ctx.httpMessages;
   const {uniqueHeaders,headerCount} = ctx.httpHeaders;
   const {channel, tracingChannel} = modules["node:diagnostics_channel"];
@@ -1194,7 +1194,10 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
             // The parser completes an empty message after dispatch.
             // A synchronous read(0) during dispatch only requests input.
             req._read = waitForEof;
-            req._destroy ??= destroyEmpty;
+            if (req._destroy === undefined) {
+              req._destroy = destroyEmpty;
+              req[emptyBody] = true;
+            }
             proc.nextTick(() => {
               req.complete = true;
               if (!req.destroyed) req.push(null);
