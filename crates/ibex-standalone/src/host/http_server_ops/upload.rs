@@ -35,6 +35,8 @@ struct Input {
 pub struct Slot {
     ahead: Mutex<Ahead>,
     demand: tokio::sync::Notify,
+    // The upload task has published the end, failed or been cancelled.
+    done: tokio::sync::Notify,
 }
 
 #[derive(Default)]
@@ -127,17 +129,21 @@ impl Ahead {
     }
 }
 
+impl Drop for Input {
+    fn drop(&mut self) {
+        self.slot.done.notify_one();
+    }
+}
+
 impl Slot {
     // @ref LLP 0019.003#5-http-server — Hyper can parse the next request,
     // and more after it, before the upload task runs again. Let that task
-    // publish the end first. It needs no more input and can ignore the window.
+    // publish the end first. Hyper has passed on the whole body, and none of
+    // the waits in that task outlast `complete`, so this cannot block.
     pub(super) async fn complete(&self) {
         self.ahead.lock().unwrap().complete = true;
         self.demand.notify_one();
-        // Hyper can poll a handler several times in one turn, which would end
-        // a plain yield too early. A new task normally runs after the woken
-        // one. If it runs first, the end is late but not lost.
-        let _ = tokio::spawn(async {}).await;
+        self.done.notified().await;
     }
 
     // The parts stay here until the VM handles the event, so that it can
@@ -151,13 +157,11 @@ impl Slot {
         Some(HostEvent::HttpServer(HttpServerEvent::Upload { id, slot }))
     }
 
-    // Wait for a read that finds no part ready, or until `more` permits the
-    // next part without one.
-    async fn admit(&self, more: impl Fn(&Ahead) -> bool) {
+    async fn until(&self, ready: impl Fn(&Ahead) -> bool) {
         loop {
             {
                 let mut ahead = self.ahead.lock().unwrap();
-                if ahead.starved() || more(&ahead) {
+                if ready(&ahead) {
                     return;
                 }
                 ahead.parked = true;
@@ -166,8 +170,10 @@ impl Slot {
         }
     }
 
+    // Wait for a read that finds no part ready. The rest of a complete body
+    // needs no read.
     async fn demanded(&self) {
-        self.admit(|_| false).await;
+        self.until(|ahead| ahead.complete || ahead.starved()).await;
     }
 
     // `finish` accompanies the end of the body.
@@ -343,8 +349,9 @@ impl Input {
         id: u64,
     ) -> Result<Option<hyper::body::Frame<Bytes>>, StatusCode> {
         self.slot
-            .admit(|ahead| {
+            .until(|ahead| {
                 ahead.complete
+                    || ahead.starved()
                     || ahead.bytes < self.window && ahead.parts.len() < READ_AHEAD_PARTS
             })
             .await;
@@ -374,19 +381,20 @@ impl Input {
         budget: &Arc<Semaphore>,
         len: usize,
     ) -> Result<OwnedSemaphorePermit, StatusCode> {
-        let mut units = len.div_ceil(BODY_BUDGET_UNIT);
+        let units = len.div_ceil(BODY_BUDGET_UNIT);
         if budget.available_permits() > READ_AHEAD_RESERVE + units
             && let Ok(permit) = budget.clone().try_acquire_many_owned(units as u32)
         {
             return Ok(permit);
         }
-        self.slot.admit(|ahead| ahead.complete).await;
+        self.slot.demanded().await;
         // What is left of a complete body is in memory already. Pass it on
         // without using the half of the budget that is kept for reads.
-        if self.slot.ahead.lock().unwrap().complete {
-            units = 0;
+        tokio::select! {
+            biased;
+            _ = self.slot.until(|ahead| ahead.complete) => reserve(budget, 0).await,
+            permit = reserve(budget, units) => permit,
         }
-        reserve(budget, units).await
     }
 
     fn trailers(&self, trailers: &http::HeaderMap) -> Vec<(String, String)> {
@@ -576,21 +584,65 @@ mod tests {
     use super::*;
     use futures_util::FutureExt;
 
+    fn input() -> Input {
+        Input {
+            capture: None,
+            slot: Default::default(),
+            window: READ_AHEAD,
+        }
+    }
+
     // @ref LLP 0019.003#5-http-server — frames that nobody has read stay out
     // of the half of the budget that is kept for reads.
     #[tokio::test]
     async fn unread_frames_leave_the_reserve_alone() {
-        let input = Input {
-            capture: None,
-            slot: Default::default(),
-            window: READ_AHEAD,
-        };
+        let input = input();
         let budget = Arc::new(Semaphore::new(READ_AHEAD_RESERVE));
         assert!(input.charge(&budget, 1).now_or_never().is_none());
         // The next request has started, so the rest of this body passes.
-        input.slot.complete().await;
+        assert!(input.slot.complete().now_or_never().is_none());
         let permit = input.charge(&budget, 1).now_or_never().unwrap().unwrap();
         assert_eq!(permit.num_permits(), 0);
         assert_eq!(budget.available_permits(), READ_AHEAD_RESERVE);
+    }
+
+    // @ref LLP 0019.003#5-http-server — a wakeup from the VM thread is in a
+    // queue that Tokio checks last. The next request still waits for the end.
+    #[tokio::test]
+    async fn next_request_waits_for_the_end() {
+        let input = input();
+        let slot = input.slot.clone();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let permit = reserve(&Arc::new(Semaphore::new(1)), 1).await.unwrap();
+        let part = Part::Data(Bytes::from_static(b"x"), permit);
+        slot.put(1, &tx, part, None).unwrap();
+        tokio::spawn(async move {
+            input.slot.until(|ahead| ahead.complete).await;
+            input.slot.put(1, &tx, Part::End(Vec::new()), None).unwrap();
+        });
+        tokio::task::yield_now().await;
+        let vm = slot.clone();
+        std::thread::spawn(move || drop(vm.take())).join().unwrap();
+        let next = tokio::spawn(async move {
+            slot.complete().await;
+            matches!(slot.take(), Some(Part::End(_)))
+        });
+        assert!(next.await.unwrap());
+    }
+
+    // A read that waits for the budget must not hold the next request. The
+    // upload task then stops without an end, as after a failure.
+    #[tokio::test]
+    async fn next_request_does_not_wait_for_the_budget() {
+        let input = input();
+        let slot = input.slot.clone();
+        slot.ahead.lock().unwrap().wanted = true;
+        let task = tokio::spawn(async move {
+            let budget = Arc::new(Semaphore::new(0));
+            input.charge(&budget, 1).await.unwrap().num_permits()
+        });
+        tokio::task::yield_now().await;
+        slot.complete().await;
+        assert_eq!(task.await.unwrap(), 0);
     }
 }
