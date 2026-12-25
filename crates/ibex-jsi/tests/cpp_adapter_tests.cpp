@@ -1198,6 +1198,110 @@ void testInlineFastPaths() {
   std::printf("[pass] testInlineFastPaths\n");
 }
 
+void testHostObjectEnumerationAndExternalMemoryPressure() {
+  struct CountingHostObject : jsi::HostObject {
+    std::atomic<int>* gets;
+    std::atomic<int>* drops;
+    CountingHostObject(std::atomic<int>* g, std::atomic<int>* d) : gets(g), drops(d) {}
+    ~CountingHostObject() override {
+      if (drops) {
+        drops->fetch_add(1, std::memory_order_seq_cst);
+      }
+    }
+    jsi::Value get(jsi::Runtime&, const jsi::PropNameID&) override {
+      int n = gets ? gets->fetch_add(1, std::memory_order_seq_cst) + 1 : 0;
+      return jsi::Value(n);
+    }
+    void set(jsi::Runtime&, const jsi::PropNameID&, const jsi::Value&) override {}
+    std::vector<jsi::PropNameID> getPropertyNames(jsi::Runtime& rt) override {
+      std::vector<jsi::PropNameID> names;
+      names.push_back(jsi::PropNameID::forAscii(rt, "a"));
+      names.push_back(jsi::PropNameID::forAscii(rt, "b"));
+      names.push_back(jsi::PropNameID::forAscii(rt, "c"));
+      return names;
+    }
+  };
+
+  auto rt = ibex::makeIbexRuntime();
+
+  // 1. HostObject enumeration and existence checks must not invoke HostObject::get.
+  std::atomic<int> gets{0};
+  std::atomic<int> hoDrops{0};
+  {
+    auto ho = jsi::Object::createFromHostObject(
+        *rt, std::make_shared<CountingHostObject>(&gets, &hoDrops));
+    assert(ho.hasProperty(*rt, "a"));
+    assert(ho.hasProperty(*rt, "missing"));
+    assert(gets.load(std::memory_order_seq_cst) == 0);
+
+    rt->global().setProperty(*rt, "__cho", ho);
+    auto ok = evalJs(
+        *rt,
+        "const ks = Object.keys(__cho);"
+        "const fi = []; for (const k in __cho) fi.push(k);"
+        "ks.join(',') === 'a,b,c' && fi.join(',') === 'a,b,c'"
+        " && ('a' in __cho) && Object.hasOwn(__cho, 'a')"
+        " && Object.prototype.hasOwnProperty.call(__cho, 'a')"
+        " && Object.prototype.propertyIsEnumerable.call(__cho, 'a')");
+    assert(ok.isBool() && ok.getBool());
+    assert(gets.load(std::memory_order_seq_cst) == 0);
+
+    auto readOk = evalJs(
+        *rt,
+        "const vs = Object.values(__cho);"
+        "const es = Object.entries(__cho);"
+        "const asgn = Object.assign({}, __cho);"
+        "const spr = { ...__cho };"
+        "vs.length === 3 && es.length === 3"
+        " && typeof asgn.a === 'number' && typeof spr.c === 'number'");
+    assert(readOk.isBool() && readOk.getBool());
+    // values(3) + entries(3) + assign(3) + spread(3) = 12.
+    assert(gets.load(std::memory_order_seq_cst) == 12);
+
+    auto descOk = evalJs(
+        *rt,
+        "const d = Object.getOwnPropertyDescriptor(__cho, 'a');"
+        "d && d.value === 13 && d.writable === true && d.enumerable === true && d.configurable === true");
+    assert(descOk.isBool() && descOk.getBool());
+    assert(gets.load(std::memory_order_seq_cst) == 13);
+
+    evalJs(*rt, "delete globalThis.__cho;");
+  }
+
+  // 2. External memory pressure on a few large HostObjects triggers reclamation automatically.
+  for (int i = 0; i < 8; ++i) {
+    auto ho = jsi::Object::createFromHostObject(
+        *rt, std::make_shared<CountingHostObject>(nullptr, &hoDrops));
+    rt->setExternalMemoryPressure(ho, 4u * 1024u * 1024u);
+  }
+  assert(hoDrops.load(std::memory_order_seq_cst) >= 4);
+
+  // 3. Off-thread dropped NativeState objects are drained and reclaimed when pressure hits threshold.
+  //    3 live objects * 4 MiB = 12 MiB (below the 16 MiB floor), dropped off-thread, then one more
+  //    4 MiB object crosses 16 MiB and drains remote drops before sweeping all 3 dead objects.
+  std::atomic<int> nsDrops{0};
+  std::vector<jsi::Object> offThreadObjs;
+  for (int i = 0; i < 3; ++i) {
+    jsi::Object obj(*rt);
+    obj.setNativeState(*rt, std::make_shared<TrackingNativeState>(&nsDrops));
+    rt->setExternalMemoryPressure(obj, 4u * 1024u * 1024u);
+    offThreadObjs.push_back(std::move(obj));
+  }
+  std::thread dropper([objs = std::move(offThreadObjs)]() mutable { objs.clear(); });
+  dropper.join();
+  {
+    jsi::Object trigger(*rt);
+    trigger.setNativeState(*rt, std::make_shared<TrackingNativeState>(&nsDrops));
+    rt->setExternalMemoryPressure(trigger, 4u * 1024u * 1024u);
+  }
+  assert(nsDrops.load(std::memory_order_seq_cst) >= 3);
+
+  rt.reset();
+  assert(hoDrops.load(std::memory_order_seq_cst) == 9);
+  assert(nsDrops.load(std::memory_order_seq_cst) == 4);
+  std::printf("[pass] testHostObjectEnumerationAndExternalMemoryPressure\n");
+}
+
 } // namespace
 
 int main() {
@@ -1210,6 +1314,7 @@ int main() {
   testFastExtCallReceiverWeakRefAndNativeState();
   testNativeStackOverflowThrowsRangeError();
   testInlineFastPaths();
+  testHostObjectEnumerationAndExternalMemoryPressure();
   std::printf("ALL C++ ADAPTER TESTS PASSED\n");
   return 0;
 }

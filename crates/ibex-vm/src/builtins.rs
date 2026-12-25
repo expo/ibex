@@ -248,9 +248,12 @@ fn call_builtin_inner(
                 o
             };
             if crate::proxy::is_proxy(scope.vm_ref(), ov) {
-                let d =
-                    crate::proxy::proxy_get_own_prop_desc(scope.vm(), ov.as_ptr().unwrap(), atom)?;
-                return Ok(Value::from_bool(!d.is_undefined()));
+                let p = ov.as_ptr().unwrap();
+                let has_own = match crate::proxy::host_proxy_own_prop_enumerable(scope.vm(), p, atom)? {
+                    Some(opt) => opt.is_some(),
+                    None => !crate::proxy::proxy_get_own_prop_desc(scope.vm(), p, atom)?.is_undefined(),
+                };
+                return Ok(Value::from_bool(has_own));
             }
             let k_val = if let Some(sym) = scope.vm_ref().roots.atoms.symbol_for_atom(atom) {
                 Value::from_symbol(sym)
@@ -1238,14 +1241,24 @@ fn builtin_copy_data_properties(vm: &mut Vm, args: &[Value]) -> Result<Value, Va
         let key_live = scope.get(h_k);
         let atom = crate::es2024_wave2::to_property_key_atom(scope.vm(), key_live)?;
         let src_now = scope.get(h_src);
-        let key_live = scope.get(h_k);
-        let desc =
-            crate::descriptor::builtin_get_own_property_descriptor(scope.vm(), src_now, key_live)?;
-        if desc.is_undefined() || desc.is_null() {
-            continue;
-        }
-        let ev = crate::object::get_prop_result(scope.vm(), desc, a_enum, None)?;
-        if !unsafe { value_to_bool(scope.vm_ref().heap.cage_base(), ev) } {
+        let is_enum = if crate::proxy::is_proxy(scope.vm_ref(), src_now) {
+            crate::proxy::proxy_own_prop_enumerable(scope.vm(), src_now.as_ptr().unwrap(), atom)?
+                == Some(true)
+        } else {
+            let key_live = scope.get(h_k);
+            let desc = crate::descriptor::builtin_get_own_property_descriptor(
+                scope.vm(),
+                src_now,
+                key_live,
+            )?;
+            if desc.is_undefined() || desc.is_null() {
+                false
+            } else {
+                let ev = crate::object::get_prop_result(scope.vm(), desc, a_enum, None)?;
+                unsafe { value_to_bool(scope.vm_ref().heap.cage_base(), ev) }
+            }
+        };
+        if !is_enum {
             continue;
         }
         let src_now = scope.get(h_src);

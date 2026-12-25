@@ -263,6 +263,22 @@ impl Drop for CppOwnerGuard {
 pub struct FallbackNativeState {
     pub weak: HostRoot,
     pub guard: CppOwnerGuard,
+    pub external_bytes: usize,
+}
+
+pub struct ExternalPressureRecord {
+    pub weak: HostRoot,
+    pub bytes: usize,
+}
+
+/// Per-object cap for advisory `setExternalMemoryPressure` amounts so totals cannot overflow.
+#[cfg(target_pointer_width = "64")]
+pub const MAX_OBJECT_EXTERNAL_BYTES: usize = 1usize << 38;
+#[cfg(not(target_pointer_width = "64"))]
+pub const MAX_OBJECT_EXTERNAL_BYTES: usize = 1usize << 28;
+
+pub fn compute_external_pressure_min_threshold(max_heap_bytes: usize) -> usize {
+    (max_heap_bytes / 4).clamp(512 * 1024, 16 * 1024 * 1024)
 }
 
 pub struct NativeBufferRecord {
@@ -307,6 +323,9 @@ pub struct IbexJsiRuntime {
     pub fallback_native_state_count: Cell<usize>,
     pub fallback_native_index: RefCell<HashMap<u32, usize>>,
     pub fallback_native_index_gc: Cell<u64>,
+    pub external_pressure_records: RefCell<Vec<ExternalPressureRecord>>,
+    pub external_pressure_index: RefCell<HashMap<u32, usize>>,
+    pub external_pressure_index_gc: Cell<u64>,
     pub fast_native_states: Rc<UnsafeCell<Vec<FastNativeStateEntry>>>,
     pub fast_native_states_ptr: Cell<*const FastNativeStateEntry>,
     pub fast_native_states_len: Cell<usize>,
@@ -316,9 +335,65 @@ pub struct IbexJsiRuntime {
     pub last_native_buf_gc: Cell<u64>,
     pub live_weak_resources: Cell<usize>,
     pub weak_sweep_threshold: Cell<usize>,
+    pub live_weak_external_bytes: Cell<usize>,
+    pub live_plain_external_bytes: Rc<Cell<usize>>,
+    pub external_pressure_min_threshold: usize,
+    pub external_pressure_threshold: Cell<usize>,
+    pub plain_midturn_threshold: Cell<usize>,
+    pub in_weak_sweep: Cell<bool>,
 }
 
 impl IbexJsiRuntime {
+    pub fn new(vm: Vm, error_brand_atom: u32, error_name_atom: u32) -> Self {
+        let ext_min = compute_external_pressure_min_threshold(vm.heap.max_heap_bytes);
+        Self {
+            vm: UnsafeCell::new(vm),
+            active_vm: Cell::new(ptr::null_mut()),
+            fast_view: UnsafeCell::new(IbexJsiFastView::EMPTY),
+            cached_proto_ptr: Cell::new(0),
+            cached_proto_shape: Cell::new(0),
+            cached_proto_gc: Cell::new(u64::MAX),
+            cb_root_handles: UnsafeCell::new(Vec::new()),
+            cb_slab_base: Cell::new(ptr::null_mut()),
+            cb_slab_count: Cell::new(0),
+            cb_slab_stride: Cell::new(0),
+            cb_depth: Cell::new(0),
+            native_entry_depth: Cell::new(0),
+            sink: IbexJsiHandleSink::new(),
+            drain_buf: RefCell::new(Vec::with_capacity(64)),
+            host_fn_buckets: UnsafeCell::new(Vec::new()),
+            host_obj_slots: UnsafeCell::new(Vec::new()),
+            host_obj_free: RefCell::new(Vec::new()),
+            host_obj_atom: Cell::new(0),
+            error_brand_atom: Cell::new(error_brand_atom),
+            error_name_atom: Cell::new(error_name_atom),
+            error_obj_shape: Cell::new(0),
+            host_obj_handler: RefCell::new(None),
+            fallback_native_states: RefCell::new(Vec::new()),
+            fallback_native_state_count: Cell::new(0),
+            fallback_native_index: RefCell::new(HashMap::new()),
+            fallback_native_index_gc: Cell::new(u64::MAX),
+            external_pressure_records: RefCell::new(Vec::new()),
+            external_pressure_index: RefCell::new(HashMap::new()),
+            external_pressure_index_gc: Cell::new(u64::MAX),
+            fast_native_states: Rc::new(UnsafeCell::new(Vec::new())),
+            fast_native_states_ptr: Cell::new(ptr::null()),
+            fast_native_states_len: Cell::new(0),
+            native_buffers_by_ext: RefCell::new(HashMap::new()),
+            native_buffers_empty: RefCell::new(Vec::new()),
+            last_major_gc: Cell::new(0),
+            last_native_buf_gc: Cell::new(0),
+            live_weak_resources: Cell::new(0),
+            weak_sweep_threshold: Cell::new(WEAK_SWEEP_MIN_THRESHOLD),
+            live_weak_external_bytes: Cell::new(0),
+            live_plain_external_bytes: Rc::new(Cell::new(0)),
+            external_pressure_min_threshold: ext_min,
+            external_pressure_threshold: Cell::new(ext_min),
+            plain_midturn_threshold: Cell::new(ext_min),
+            in_weak_sweep: Cell::new(false),
+        }
+    }
+
     #[inline(always)]
     pub fn from_vm_fast(vm: &Vm) -> Option<&'static IbexJsiRuntime> {
         let ptr = vm.host_ext.fast_ctx.cast::<IbexJsiRuntime>();
@@ -376,7 +451,7 @@ impl IbexJsiRuntime {
         if self.sink.has_pending() {
             self.drain_sink_cold();
         }
-        if self.vm_ref().heap.major_gcs != self.last_major_gc.get() {
+        if self.vm_ref().heap.major_gcs != self.last_major_gc.get() || self.weak_sweep_due() {
             self.maybe_sweep_weak_resources(false);
         }
         self.sweep_dead_native_buffers_if_gc();
@@ -502,7 +577,7 @@ impl IbexJsiRuntime {
         for &handle in handles {
             unpin_handle_in_vm(vm, handle);
         }
-        if vm.heap.major_gcs != self.last_major_gc.get() {
+        if vm.heap.major_gcs != self.last_major_gc.get() || self.weak_sweep_due() {
             self.maybe_sweep_weak_resources(false);
         }
     }
@@ -512,8 +587,145 @@ impl IbexJsiRuntime {
         let vm = self.vm_ref();
         vm.roots.active_frames == 0
             && self.active_vm.get().is_null()
+            && !self.in_weak_sweep.get()
             && vm.state.pad0 == 0
             && !vm.has_pending_microtasks()
+    }
+
+    #[inline]
+    pub fn total_external_bytes(&self) -> usize {
+        self.live_weak_external_bytes
+            .get()
+            .saturating_add(self.live_plain_external_bytes.get())
+    }
+
+    #[inline]
+    pub fn external_pressure_due(&self) -> bool {
+        let ext_thresh = self.external_pressure_threshold.get();
+        ext_thresh < usize::MAX && self.total_external_bytes() >= ext_thresh
+    }
+
+    #[inline]
+    pub fn weak_sweep_due(&self) -> bool {
+        self.live_weak_resources.get() >= self.weak_sweep_threshold.get()
+            || self.external_pressure_due()
+    }
+
+    #[inline]
+    pub fn adjust_weak_external_bytes(&self, old: usize, new: usize) {
+        let cur = self.live_weak_external_bytes.get();
+        self.live_weak_external_bytes
+            .set(cur.saturating_sub(old).saturating_add(new));
+    }
+
+    #[inline]
+    pub fn adjust_plain_external_bytes(&self, old: usize, new: usize) {
+        let cur = self.live_plain_external_bytes.get();
+        self.live_plain_external_bytes
+            .set(cur.saturating_sub(old).saturating_add(new));
+    }
+
+    /// O(1) amortized lookup into `external_pressure_records` using a GC-generation-tagged index.
+    pub fn find_external_pressure_record(&self, val: Value) -> Option<usize> {
+        let ptr = val.as_ptr()?;
+        let list = self.external_pressure_records.borrow();
+        if list.is_empty() {
+            return None;
+        }
+        let vm = self.vm_ref();
+        let gc_gen = vm.heap.minor_gcs.wrapping_add(vm.heap.major_gcs);
+        let mut idx_map = self.external_pressure_index.borrow_mut();
+        if self.external_pressure_index_gc.get() != gc_gen {
+            idx_map.clear();
+            for (i, entry) in list.iter().enumerate() {
+                if let Some(target) = vm
+                    .read_host_root(&entry.weak)
+                    .and_then(|w| vm.deref_weak_ref(w))
+                    && let Some(tp) = target.as_ptr()
+                {
+                    idx_map.insert(tp.raw(), i);
+                }
+            }
+            self.external_pressure_index_gc.set(gc_gen);
+        }
+        idx_map.get(&ptr.raw()).copied()
+    }
+
+    /// Remove and return any standalone external-pressure byte count tracked for `val` (used when
+    /// attaching `NativeState` or resetting pressure to zero). Does not allocate or trigger GC.
+    pub fn take_external_pressure_record(&self, val: Value) -> usize {
+        let Some(idx) = self.find_external_pressure_record(val) else {
+            return 0;
+        };
+        let item = self.external_pressure_records.borrow_mut().swap_remove(idx);
+        self.external_pressure_index_gc.set(u64::MAX);
+        self.external_pressure_index.borrow_mut().clear();
+        self.vm_mut().unpin_host_root(item.weak);
+        self.live_weak_resources
+            .set(self.live_weak_resources.get().saturating_sub(1));
+        self.adjust_weak_external_bytes(item.bytes, 0);
+        item.bytes
+    }
+
+    /// Trigger a full weak-resource sweep between turns when count or external byte pressure hits
+    /// its geometric threshold, or a mid-turn major GC when plain `NativeState` external pressure
+    /// exceeds `plain_midturn_threshold`.
+    ///
+    /// @ref LLP 0038#4-gc-reclamation-and-finalization -- external memory pressure reclamation
+    #[inline]
+    pub fn maybe_trigger_external_pressure_gc(&self) {
+        if self.in_weak_sweep.get() {
+            return;
+        }
+        if self.weak_sweep_due() && self.can_clear_weak_refs() {
+            self.sweep_at_threshold_cold();
+            return;
+        }
+        if !self.can_clear_weak_refs() {
+            let plain = self.live_plain_external_bytes.get();
+            let plain_thresh = self.plain_midturn_threshold.get();
+            if plain_thresh < usize::MAX && plain >= plain_thresh {
+                self.collect_plain_pressure_midturn_cold();
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn collect_plain_pressure_midturn_cold(&self) {
+        if self.sink.has_pending() {
+            self.drain_sink_cold();
+        }
+        if self.vm_mut().collect_major().is_ok() {
+            self.sweep_dead_native_buffers_if_gc();
+            self.update_plain_pressure_threshold_after_major();
+        }
+    }
+
+    pub fn update_plain_pressure_threshold_after_major(&self) {
+        let surviving_plain = self.live_plain_external_bytes.get();
+        let next_plain = surviving_plain
+            .saturating_mul(2)
+            .max(self.external_pressure_min_threshold);
+        self.plain_midturn_threshold.set(next_plain);
+        if self.live_weak_external_bytes.get() == 0 {
+            self.external_pressure_threshold.set(next_plain);
+        }
+    }
+
+    /// Return raw `Value` bits at the end of a top-level raw JS call, rooting `v` across any
+    /// deferred turn-boundary weak-resource sweep.
+    #[inline]
+    pub fn finish_raw_turn_value(&self, v: Value) -> u64 {
+        if self.weak_sweep_due() && self.can_clear_weak_refs() {
+            let saved = self.vm_mut().push_root(v);
+            self.maybe_sweep_weak_resources(false);
+            let live = self.vm_ref().root_at(saved);
+            self.vm_mut().pop_roots(saved);
+            live.raw()
+        } else {
+            v.raw()
+        }
     }
 
     /// Record a newly created WeakRef-tracked host resource (HostFunction, HostObject,
@@ -525,7 +737,7 @@ impl IbexJsiRuntime {
     pub fn on_weak_resource_added(&self) {
         let next = self.live_weak_resources.get().saturating_add(1);
         self.live_weak_resources.set(next);
-        if next >= self.weak_sweep_threshold.get() {
+        if self.weak_sweep_due() {
             self.sweep_at_threshold_cold();
         }
     }
@@ -554,43 +766,63 @@ impl IbexJsiRuntime {
             self.drain_sink_cold();
         }
         if self.can_clear_weak_refs()
-            && (had_pending || self.live_weak_resources.get() > 0)
+            && (had_pending
+                || self.live_weak_resources.get() > 0
+                || self.total_external_bytes() > 0)
             && self.vm_mut().clear_weak_refs().is_ok()
         {
             self.sweep_weak_resources_after_gc();
             return true;
         }
-        if had_pending {
-            let _ = self.vm_mut().collect_major();
+        if had_pending || self.live_plain_external_bytes.get() > 0 {
+            if self.vm_mut().collect_major().is_ok() {
+                self.sweep_dead_native_buffers_if_gc();
+                self.update_plain_pressure_threshold_after_major();
+            }
             return true;
         }
         false
     }
 
     pub fn sweep_weak_resources_after_gc(&self) {
+        struct SweepGuard<'a>(&'a Cell<bool>);
+        impl Drop for SweepGuard<'_> {
+            fn drop(&mut self) {
+                self.0.set(false);
+            }
+        }
+        self.in_weak_sweep.set(true);
+        let _guard = SweepGuard(&self.in_weak_sweep);
+
         let live_fns = self.sweep_dead_host_functions();
         let live_objs = self.sweep_dead_host_objects();
         let live_fb = self.sweep_dead_fallback_native_states();
         let live_bufs = self.sweep_dead_native_buffers();
-        let surviving = live_fns + live_objs + live_fb + live_bufs;
+        let live_ext = self.sweep_dead_external_pressure();
+        let surviving = live_fns + live_objs + live_fb + live_bufs + live_ext;
         self.live_weak_resources.set(surviving);
         self.weak_sweep_threshold
             .set(surviving.saturating_mul(2).max(WEAK_SWEEP_MIN_THRESHOLD));
+        let next_ext = self
+            .total_external_bytes()
+            .saturating_mul(2)
+            .max(self.external_pressure_min_threshold);
+        self.external_pressure_threshold.set(next_ext);
+        self.plain_midturn_threshold.set(next_ext);
         self.last_major_gc.set(self.vm_ref().heap.major_gcs);
     }
 
     pub fn maybe_sweep_weak_resources(&self, force: bool) {
         let major_count = self.vm_ref().heap.major_gcs;
-        if !force && major_count == self.last_major_gc.get() {
+        let due = self.weak_sweep_due();
+        if !force && !due && major_count == self.last_major_gc.get() {
             return;
         }
         // Never call clear_weak_refs while inside a nested JS frame or with pending microtasks.
         if !self.can_clear_weak_refs() {
             return;
         }
-        let needs_weak_gc =
-            force || self.live_weak_resources.get() >= self.weak_sweep_threshold.get();
-        if needs_weak_gc {
+        if force || due {
             if self.vm_mut().clear_weak_refs().is_ok() {
                 self.sweep_weak_resources_after_gc();
             }
@@ -605,16 +837,17 @@ impl IbexJsiRuntime {
     /// Check native stack headroom before entering a C++ `HostFunction` or `HostObject` hook.
     ///
     /// On outermost native entry (`active_frames == 0 && active_vm.is_null()`), refreshes
-    /// `(vm.state.native_low, vm.state.native_reserve)` for the calling thread so direct C++
-    /// host calls before any JS closure runs (or after serialized thread switches) compare
-    /// against the current thread's stack bounds. Falls back to a conservative depth limit when
-    /// platform stack bounds are unavailable (`native_reserve == 0`).
+    /// `(vm.state.native_low, vm.state.native_reserve)` for the calling thread via
+    /// [`ibex_vm::native_stack::reserve`] so direct C++ host calls before any JS closure runs
+    /// (or after serialized thread switches) compare against the current thread's stack bounds.
+    /// Falls back to a conservative depth limit when platform stack bounds are unavailable
+    /// (`native_reserve == 0`).
     #[inline(never)]
     pub(crate) fn check_native_stack(&self, vm: &mut Vm) -> bool {
         const MAX_NATIVE_REENTRIES: u32 = 2_047;
         const FALLBACK_NATIVE_REENTRIES: u32 = if cfg!(debug_assertions) { 32 } else { 64 };
         if vm.roots.active_frames == 0 && self.active_vm.get().is_null() {
-            (vm.state.native_low, vm.state.native_reserve) = current_thread_stack_reserve();
+            (vm.state.native_low, vm.state.native_reserve) = ibex_vm::native_stack::reserve();
         }
         let depth = self.native_entry_depth.get();
         if vm.state.native_reserve == 0 {
@@ -631,6 +864,7 @@ impl IbexJsiRuntime {
     fn sweep_dead_host_functions(&self) -> usize {
         let mut dead_roots = Vec::new();
         let mut dead_guards = Vec::new();
+        let mut freed_ext_bytes = 0usize;
         let mut surviving = 0usize;
         {
             let vm = self.vm_ref();
@@ -646,6 +880,7 @@ impl IbexJsiRuntime {
                         .is_none();
                     if is_dead {
                         if let Some(s) = slot.take() {
+                            freed_ext_bytes = freed_ext_bytes.saturating_add(s.external_bytes);
                             dead_roots.push(s.weak);
                             dead_guards.push(s.guard);
                             bucket.free_ops.push(op_idx as u16);
@@ -655,6 +890,9 @@ impl IbexJsiRuntime {
                     }
                 }
             }
+        }
+        if freed_ext_bytes > 0 {
+            self.adjust_weak_external_bytes(freed_ext_bytes, 0);
         }
         let vm = self.vm_mut();
         for r in dead_roots {
@@ -667,6 +905,7 @@ impl IbexJsiRuntime {
     fn sweep_dead_host_objects(&self) -> usize {
         let mut dead_roots = Vec::new();
         let mut dead_guards = Vec::new();
+        let mut freed_ext_bytes = 0usize;
         let mut surviving = 0usize;
         {
             let vm = self.vm_ref();
@@ -682,6 +921,7 @@ impl IbexJsiRuntime {
                     .is_none();
                 if is_dead {
                     if let Some(s) = slot.take() {
+                        freed_ext_bytes = freed_ext_bytes.saturating_add(s.external_bytes);
                         dead_roots.push(s.weak);
                         dead_guards.push(s.guard);
                         free_list.push(idx as u32);
@@ -690,6 +930,9 @@ impl IbexJsiRuntime {
                     surviving += 1;
                 }
             }
+        }
+        if freed_ext_bytes > 0 {
+            self.adjust_weak_external_bytes(freed_ext_bytes, 0);
         }
         let vm = self.vm_mut();
         for r in dead_roots {
@@ -702,6 +945,7 @@ impl IbexJsiRuntime {
     fn sweep_dead_fallback_native_states(&self) -> usize {
         let mut dead_roots = Vec::new();
         let mut dead_guards = Vec::new();
+        let mut freed_ext_bytes = 0usize;
         let surviving = {
             let vm = self.vm_ref();
             let mut list = self.fallback_native_states.borrow_mut();
@@ -713,6 +957,7 @@ impl IbexJsiRuntime {
                     .is_some();
                 if !alive {
                     let item = list.swap_remove(i);
+                    freed_ext_bytes = freed_ext_bytes.saturating_add(item.external_bytes);
                     dead_roots.push(item.weak);
                     dead_guards.push(item.guard);
                 } else {
@@ -722,6 +967,9 @@ impl IbexJsiRuntime {
             list.len()
         };
         self.fallback_native_state_count.set(surviving);
+        if freed_ext_bytes > 0 {
+            self.adjust_weak_external_bytes(freed_ext_bytes, 0);
+        }
         if !dead_roots.is_empty() {
             self.fallback_native_index_gc.set(u64::MAX);
             self.fallback_native_index.borrow_mut().clear();
@@ -732,6 +980,42 @@ impl IbexJsiRuntime {
         }
         drop(dead_guards);
         self.fallback_native_state_count.get()
+    }
+
+    fn sweep_dead_external_pressure(&self) -> usize {
+        let mut dead_roots = Vec::new();
+        let mut freed_ext_bytes = 0usize;
+        let surviving = {
+            let vm = self.vm_ref();
+            let mut list = self.external_pressure_records.borrow_mut();
+            let mut i = 0;
+            while i < list.len() {
+                let alive = vm
+                    .read_host_root(&list[i].weak)
+                    .and_then(|w| vm.deref_weak_ref(w))
+                    .is_some();
+                if !alive {
+                    let item = list.swap_remove(i);
+                    freed_ext_bytes = freed_ext_bytes.saturating_add(item.bytes);
+                    dead_roots.push(item.weak);
+                } else {
+                    i += 1;
+                }
+            }
+            list.len()
+        };
+        if freed_ext_bytes > 0 {
+            self.adjust_weak_external_bytes(freed_ext_bytes, 0);
+        }
+        if !dead_roots.is_empty() {
+            self.external_pressure_index_gc.set(u64::MAX);
+            self.external_pressure_index.borrow_mut().clear();
+            let vm = self.vm_mut();
+            for r in dead_roots {
+                vm.unpin_host_root(r);
+            }
+        }
+        surviving
     }
 
     fn sweep_dead_native_buffers(&self) -> usize {
@@ -1039,84 +1323,4 @@ pub fn destroy_runtime(mut boxed: Box<IbexJsiRuntime>) {
     // Detach host_native_state before dropping VM so no callbacks can touch backref.
     detach_runtime_backref(boxed.vm.get_mut());
     drop(boxed);
-}
-
-/// Free native stack headroom to keep for error construction and unwinding
-/// between checks: 2 MiB, or a quarter of a stack smaller than 8 MiB.
-const NATIVE_STACK_RESERVE: usize = 2 << 20;
-
-/// Low end of the calling thread's native stack and the reserve to keep free,
-/// matching `ibex_vm`'s native stack guard. Returns `(0, 0)` when stack bounds
-/// are unavailable or when running on an alternate stack.
-#[inline]
-fn current_thread_stack_reserve() -> (usize, usize) {
-    thread_local! {
-        static BOUNDS: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
-    }
-    #[cold]
-    #[inline(never)]
-    fn read(cell: &Cell<(usize, usize)>) -> (usize, usize) {
-        cell.set(current_thread_stack_bounds().unwrap_or((1, 1)));
-        cell.get()
-    }
-    let marker = 0u8;
-    let here = (&raw const marker).addr();
-    let (low, high) = BOUNDS.with(|cell| if cell.get().1 == 0 { read(cell) } else { cell.get() });
-    if (low..high).contains(&here) {
-        (low, NATIVE_STACK_RESERVE.min((high - low) / 4))
-    } else {
-        (0, 0)
-    }
-}
-
-#[cfg(target_vendor = "apple")]
-fn current_thread_stack_bounds() -> Option<(usize, usize)> {
-    // SAFETY: both calls query the current, live pthread. The returned
-    // address is the upper end of its downward-growing stack.
-    unsafe {
-        let thread = libc::pthread_self();
-        let high = libc::pthread_get_stackaddr_np(thread).addr();
-        Some((high.checked_sub(libc::pthread_get_stacksize_np(thread))?, high))
-    }
-}
-
-#[cfg(any(target_os = "linux", target_os = "android"))]
-fn current_thread_stack_bounds() -> Option<(usize, usize)> {
-    let mut attr = std::mem::MaybeUninit::uninit();
-    let mut base = ptr::null_mut();
-    let mut size = 0;
-    // SAFETY: initialize the attributes for this thread before querying
-    // their bounds, and destroy them on both success and failure.
-    unsafe {
-        if libc::pthread_getattr_np(libc::pthread_self(), attr.as_mut_ptr()) != 0 {
-            return None;
-        }
-        let status = libc::pthread_attr_getstack(attr.as_ptr(), &mut base, &mut size);
-        libc::pthread_attr_destroy(attr.as_mut_ptr());
-        if status != 0 || base.is_null() {
-            return None;
-        }
-    }
-    Some((base.addr(), base.addr().checked_add(size)?))
-}
-
-#[cfg(windows)]
-fn current_thread_stack_bounds() -> Option<(usize, usize)> {
-    unsafe extern "system" {
-        fn GetCurrentThreadStackLimits(low: *mut usize, high: *mut usize);
-    }
-    let (mut low, mut high) = (0, 0);
-    // SAFETY: the call only writes the two bounds of the calling thread's stack.
-    unsafe { GetCurrentThreadStackLimits(&mut low, &mut high) };
-    Some((low, high))
-}
-
-#[cfg(not(any(
-    target_vendor = "apple",
-    target_os = "linux",
-    target_os = "android",
-    windows
-)))]
-fn current_thread_stack_bounds() -> Option<(usize, usize)> {
-    None
 }

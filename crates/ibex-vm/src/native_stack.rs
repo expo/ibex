@@ -11,7 +11,7 @@ const RESERVE: usize = 2 << 20;
 /// Then only the fixed limits apply.
 // @ref LLP 0019.003#35-large-argument-lists — ask the running thread, since a host can create the VM on another.
 #[inline]
-pub(crate) fn reserve() -> (usize, usize) {
+pub fn reserve() -> (usize, usize) {
     thread_local! {
         static BOUNDS: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
     }
@@ -29,7 +29,7 @@ pub(crate) fn reserve() -> (usize, usize) {
 
 /// Whether the calling thread's native stack is nearly used up, or `None` if that is unknown.
 #[inline(never)]
-pub(crate) fn low() -> Option<bool> {
+pub fn low() -> Option<bool> {
     let marker = 0u8;
     let (low, reserve) = reserve();
     (reserve != 0).then(|| core::ptr::addr_of!(marker).addr().wrapping_sub(low) < reserve)

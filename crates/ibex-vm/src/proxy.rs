@@ -300,6 +300,95 @@ pub(crate) fn call_host_set(
         .map(|v| v == Value::TRUE)
 }
 
+/// Invoke a host proxy `has` hook with the same pre/post deadline, abort, OOM, and root-balance
+/// boundary checks as [`Vm::dispatch_native`].
+#[inline]
+pub(crate) fn call_host_has(
+    vm: &mut Vm,
+    hook: crate::host::NativeProxyHasFn,
+    ptr: HeapPtr32,
+    atom: u32,
+) -> Result<bool, Value> {
+    let depth = vm.roots.handles.len();
+    if vm.check_deadline() || vm.check_interrupt_abort() {
+        vm.mark_budget_exceeded();
+        return Err(Value::UNDEFINED);
+    }
+    let out = hook(vm, ptr, atom).map(Value::from_bool);
+    vm.finish_native_call(crate::builtins::BuiltinId::InvokeExternalNative, depth, out)
+        .map(|v| v == Value::TRUE)
+}
+
+/// Invoke a host proxy `own_prop_enumerable` hook with the same pre/post deadline, abort, OOM,
+/// and root-balance boundary checks as [`Vm::dispatch_native`].
+#[inline]
+pub(crate) fn call_host_own_prop_enumerable(
+    vm: &mut Vm,
+    hook: crate::host::NativeProxyOwnEnumFn,
+    ptr: HeapPtr32,
+    atom: u32,
+) -> Result<Option<bool>, Value> {
+    let depth = vm.roots.handles.len();
+    if vm.check_deadline() || vm.check_interrupt_abort() {
+        vm.mark_budget_exceeded();
+        return Err(Value::UNDEFINED);
+    }
+    let out = hook(vm, ptr, atom).map(|opt| match opt {
+        None => Value::UNDEFINED,
+        Some(false) => Value::FALSE,
+        Some(true) => Value::TRUE,
+    });
+    vm.finish_native_call(crate::builtins::BuiltinId::InvokeExternalNative, depth, out)
+        .map(|v| if v.is_undefined() { None } else { Some(v == Value::TRUE) })
+}
+
+#[inline]
+pub(crate) fn host_proxy_has_own_enum_hook(vm: &Vm, ptr: HeapPtr32) -> bool {
+    host_proxy_hooks(vm, ptr).is_some_and(|h| h.own_prop_enumerable.is_some())
+}
+
+/// Query `NativeProxyHooks::own_prop_enumerable` when installed on an unrevoked `FLAG_PROXY_HOST`
+/// proxy. Returns `Ok(None)` when the caller should fall back to `[[GetOwnProperty]]`.
+#[inline]
+pub(crate) fn host_proxy_own_prop_enumerable(
+    vm: &mut Vm,
+    ptr: HeapPtr32,
+    atom: u32,
+) -> Result<Option<Option<bool>>, Value> {
+    if let Some(hooks) = host_proxy_hooks(vm, ptr)
+        && let Some(hook) = hooks.own_prop_enumerable
+    {
+        return call_host_own_prop_enumerable(vm, hook, ptr, atom).map(Some);
+    }
+    Ok(None)
+}
+
+/// Check whether `atom` is an own property of `proxy_ptr` and whether it is enumerable:
+/// `Ok(None)` if absent, `Ok(Some(false))` if own non-enumerable, `Ok(Some(true))` if own
+/// enumerable. Uses `NativeProxyHooks::own_prop_enumerable` when installed; otherwise falls back
+/// to `proxy_get_own_prop_desc` + `ToBoolean(desc.enumerable)`.
+pub(crate) fn proxy_own_prop_enumerable(
+    vm: &mut Vm,
+    proxy_ptr: HeapPtr32,
+    atom: u32,
+) -> Result<Option<bool>, Value> {
+    if let Some(opt) = host_proxy_own_prop_enumerable(vm, proxy_ptr, atom)? {
+        return Ok(opt);
+    }
+    let desc = proxy_get_own_prop_desc(vm, proxy_ptr, atom)?;
+    if !desc.is_object() {
+        return Ok(None);
+    }
+    let mut scope = vm.root_scope();
+    let h_desc = scope.root(desc);
+    let a_enum = scope.vm().roots.atoms.intern("enumerable");
+    let dv = scope.get(h_desc);
+    let ev = crate::object::get_prop_result(scope.vm(), dv, a_enum, None)?;
+    Ok(Some(unsafe {
+        crate::string::value_to_bool(scope.vm_ref().heap.cage_base(), ev)
+    }))
+}
+
 /// ES2024 §10.5.8 `[[Get]](P, Receiver)`
 pub fn proxy_get(
     vm: &mut Vm,
@@ -511,6 +600,11 @@ pub(crate) fn verify_proxy_set_invariants(
 
 /// ES2024 §10.5.7 `[[HasProperty]](P)`
 pub fn proxy_has(vm: &mut Vm, proxy_ptr: HeapPtr32, atom: u32) -> Result<bool, Value> {
+    if let Some(hooks) = host_proxy_hooks(vm, proxy_ptr)
+        && let Some(has_hook) = hooks.has
+    {
+        return call_host_has(vm, has_hook, proxy_ptr, atom);
+    }
     let (target, handler) = proxy_parts(vm, proxy_ptr)?;
     let mut scope = vm.root_scope();
     let h_t = scope.root(Value::from_object(target));

@@ -1199,6 +1199,7 @@ bool IbexRuntime::instanceOf(const Object& o, const Function& f) {
 }
 
 void IbexRuntime::setExternalMemoryPressure(const Object& obj, size_t amount) {
+  pool_->drainRemoteDropsOnJsThread();
   ibex_jsi_set_external_memory_pressure(rt_, handleOf(obj), amount);
 }
 
