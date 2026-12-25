@@ -234,10 +234,12 @@ uint32_t ibex_jsi_eval_prepared(
     IbexJsiError* err);
 void ibex_jsi_prepared_free(IbexJsiPreparedScript* script);
 /* Begin asynchronous read-only mmap + parallel Stage-2 verification of an immutable `.ibc` or
- * `IBXB` bundle file on background threads so a subsequent `ibex_jsi_eval_buffer` /
- * `ibex_jsi_eval` call with identical bytes skips Stage-1 and Stage-2 verification on the JS
- * thread. Non-blocking; returns true if a prewarm job was started. The file must remain
- * immutable for the lifetime of any runtime that evaluates it. */
+ * `IBXB` bundle file on background threads so a subsequent `ibex_jsi_eval_buffer`,
+ * `ibex_jsi_eval`, `ibex_jsi_prepare_buffer`, or `ibex_jsi_prepare` call with byte-for-byte
+ * identical bytes reuses every chunk verified by the time it runs without blocking on unfinished
+ * workers during evaluation. Non-blocking and idempotent for the same unchanged file; returns
+ * true if a prewarm job is active. The file must remain immutable from this call through the
+ * lifetime of any runtime or prepared script that uses it. */
 bool ibex_jsi_prewarm_file(const char* path, size_t path_len);
 void ibex_jsi_clear_prewarm_cache(void);
 uint32_t ibex_jsi_queue_microtask(

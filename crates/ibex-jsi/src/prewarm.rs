@@ -1,14 +1,16 @@
-//! Parallel Stage-2 verification and asynchronous read-only bundle prewarming for `ibex-jsi`.
+//! Parallel Stage-2 verification for `prepare` and asynchronous read-only bundle prewarming
+//! for `ibex-jsi`.
 //!
-//! React Native apps shipping multi-chunk `IBXB` bundles have tens of milliseconds of idle
-//! multi-core headroom between `didFinishLaunching` / `createJSRuntimeFactory` and
-//! `evaluateJavaScript`. Prewarming maps the immutable `.ibc` / `IBXB` file read-only and
-//! Stage-1 + Stage-2 verifies every chunk in parallel into `VerifiedModule`s (which drop
-//! temporary `VerifyCache` tables immediately while keeping `FuncExecMeta` and `IcArena` lazy).
-//! When `ibex_jsi_eval_buffer` / `ibex_jsi_eval` later receives identical bytes (verified by
-//! exact byte-for-byte equality), it runs the pre-verified modules with zero Stage-2 overhead
-//! on the JS thread. Even without explicit prewarming, multi-chunk `IBXB` bundles pipeline
-//! Stage-2 verification across background cores while chunk 0 runs.
+//! Unprewarmed `ibex_jsi_eval` / `ibex_jsi_eval_buffer` calls keep `ibex-vm`'s lazy per-function
+//! verification (`LLP 0001 §3.4`) so partial-startup bundles pay zero cost for uncalled functions.
+//! For mobile apps shipping large precompiled `.ibc` / `IBXB` bundles, `ibex_jsi_prewarm_file`
+//! maps the immutable file read-only and Stage-1 + Stage-2 verifies chunks on background cores
+//! between `didFinishLaunching` and `evaluateJavaScript` (dropping temporary `VerifyCache` tables
+//! per chunk while keeping `FuncExecMeta` and `IcArena` lazy). When `eval` / `eval_buffer` later
+//! receives byte-for-byte identical bytes, it runs every already-verified chunk via
+//! `Vm::run_verified_script` without waiting on background workers and falls back lazily to
+//! `Vm::run_header_verified_script_bytes` for any chunk not yet ready. `prepare` / `prepare_buffer`
+//! also reuse a matching prewarm job and parallelize remaining chunks across scoped workers.
 //!
 //! @ref LLP 0038#1-architecture -- parallel multi-chunk verification and bundle prewarm
 
@@ -43,173 +45,34 @@ fn prewarm_worker_count(chunk_count: usize) -> usize {
     chunk_count.min(budget).clamp(1, MAX_PREWARM_WORKERS)
 }
 
-enum ChunkSlot {
-    Pending(HeaderVerifiedModule),
-    InProgress,
-    Ready(Result<VerifiedModule, String>),
-}
-
-type SharedChunkSlot = (Mutex<ChunkSlot>, Condvar);
-
-fn verify_slot(slot: &SharedChunkSlot) {
-    let hv = {
-        let mut guard = slot.0.lock().unwrap_or_else(|e| e.into_inner());
-        let state = std::mem::replace(&mut *guard, ChunkSlot::InProgress);
-        match state {
-            ChunkSlot::Pending(hv) => hv,
-            other => {
-                *guard = other;
-                return;
-            }
-        }
-    };
-    let res = VerifiedModule::from_header_verified(hv).map_err(|e| e.to_string());
-    let mut guard = slot.0.lock().unwrap_or_else(|e| e.into_inner());
-    *guard = ChunkSlot::Ready(res);
-    slot.1.notify_all();
-}
-
-fn wait_or_verify_slot(slot: &SharedChunkSlot) -> Result<VerifiedModule, String> {
-    let mut guard = slot.0.lock().unwrap_or_else(|e| e.into_inner());
-    loop {
-        match &*guard {
-            ChunkSlot::Ready(res) => return res.clone(),
-            ChunkSlot::Pending(_) => {
-                let ChunkSlot::Pending(hv) = std::mem::replace(&mut *guard, ChunkSlot::InProgress)
-                else {
-                    unreachable!();
-                };
-                drop(guard);
-                let res = VerifiedModule::from_header_verified(hv).map_err(|e| e.to_string());
-                let mut done = slot.0.lock().unwrap_or_else(|e| e.into_inner());
-                *done = ChunkSlot::Ready(res.clone());
-                slot.1.notify_all();
-                return res;
-            }
-            ChunkSlot::InProgress => {
-                guard = slot.1.wait(guard).unwrap_or_else(|e| e.into_inner());
-            }
+/// Spawn up to `extra_workers` scoped worker threads without panicking if the OS thread limit
+/// is reached; the caller runs the same work closure so remaining chunks still complete.
+fn spawn_scoped_workers<'scope, F>(
+    scope: &'scope std::thread::Scope<'scope, '_>,
+    extra_workers: usize,
+    worker_fn: F,
+) where
+    F: Fn() + Send + Sync + Copy + 'scope,
+{
+    for _ in 0..extra_workers {
+        if std::thread::Builder::new()
+            .spawn_scoped(scope, worker_fn)
+            .is_err()
+        {
+            break;
         }
     }
 }
 
-/// Stage-2 verify one or more Stage-1 header-verified chunks, using scoped worker threads
-/// when multiple chunks are present.
-pub(crate) fn verify_chunks_parallel(
-    chunks: Vec<HeaderVerifiedModule>,
-) -> Result<Vec<VerifiedModule>, String> {
-    if chunks.len() <= 1 {
-        return chunks
-            .into_iter()
-            .map(|hv| VerifiedModule::from_header_verified(hv).map_err(|e| e.to_string()))
-            .collect();
-    }
-    let slots: Vec<SharedChunkSlot> = chunks
-        .into_iter()
-        .map(|hv| (Mutex::new(ChunkSlot::Pending(hv)), Condvar::new()))
-        .collect();
-    let n = slots.len();
-    let workers = worker_count(n);
-    let next = AtomicUsize::new(0);
-    let failed = AtomicBool::new(false);
-
-    let run_worker = || {
-        while !failed.load(Ordering::Relaxed) {
-            let idx = next.fetch_add(1, Ordering::Relaxed);
-            if idx >= n {
-                break;
-            }
-            verify_slot(&slots[idx]);
-            let guard = slots[idx].0.lock().unwrap_or_else(|e| e.into_inner());
-            if matches!(&*guard, ChunkSlot::Ready(Err(_))) {
-                failed.store(true, Ordering::Relaxed);
-                break;
-            }
-        }
-    };
-
-    std::thread::scope(|scope| {
-        for _ in 1..workers {
-            scope.spawn(run_worker);
-        }
-        run_worker();
-    });
-
-    let mut out = Vec::with_capacity(n);
-    for slot in slots {
-        out.push(wait_or_verify_slot(&slot)?);
-    }
-    Ok(out)
+pub(crate) fn is_precompiled_magic(bytes: &[u8]) -> bool {
+    (bytes.len() >= IBXB_MAGIC.len() && bytes[..IBXB_MAGIC.len()] == IBXB_MAGIC)
+        || (bytes.len() >= IBC_MAGIC.len() && bytes[..IBC_MAGIC.len()] == IBC_MAGIC)
 }
 
-/// Evaluate multiple Stage-1 header-verified chunks while pipelining Stage-2 verification of
-/// later chunks on background cores (dropping temporary `VerifyCache` per chunk).
-pub(crate) unsafe fn eval_chunks_pipelined(
-    rt: &IbexJsiRuntime,
-    chunks: Vec<HeaderVerifiedModule>,
-    out: *mut IbexJsiValue,
-    err: *mut IbexJsiError,
-) -> u32 {
-    let n = chunks.len();
-    debug_assert!(n > 1);
-    let slots: Vec<SharedChunkSlot> = chunks
-        .into_iter()
-        .map(|hv| (Mutex::new(ChunkSlot::Pending(hv)), Condvar::new()))
-        .collect();
-    let workers = worker_count(n);
-    let next_bg = AtomicUsize::new(1);
-    let cancelled = AtomicBool::new(false);
-
-    std::thread::scope(|scope| {
-        for _ in 1..workers {
-            scope.spawn(|| {
-                while !cancelled.load(Ordering::Relaxed) {
-                    let idx = next_bg.fetch_add(1, Ordering::Relaxed);
-                    if idx >= n {
-                        break;
-                    }
-                    verify_slot(&slots[idx]);
-                }
-            });
-        }
-
-        let mut last_val = Value::UNDEFINED;
-        for slot in &slots {
-            let vm_mod = match wait_or_verify_slot(slot) {
-                Ok(m) => m,
-                Err(msg) => {
-                    cancelled.store(true, Ordering::Relaxed);
-                    return unsafe { set_native_error(err, &msg) };
-                }
-            };
-            match rt.vm_mut().run_verified_script(&vm_mod, false) {
-                Ok(v) => last_val = v,
-                Err(vm_err) => {
-                    cancelled.store(true, Ordering::Relaxed);
-                    return unsafe { set_vm_error(rt, err, vm_err) };
-                }
-            }
-        }
-        cancelled.store(true, Ordering::Relaxed);
-        unsafe { *out = rt.box_value(last_val) };
-        IBEX_JSI_OK
-    })
-}
-
-enum Stage1State {
-    Pending,
-    Ready(Result<Vec<Arc<SharedChunkSlot>>, String>),
-}
-
-struct PrewarmJob {
-    root: ModuleBytes,
-    stage1: (Mutex<Stage1State>, Condvar),
-    cancelled: AtomicBool,
-}
-
-static PREWARM_CACHE: Mutex<Option<Arc<PrewarmJob>>> = Mutex::new(None);
-
-fn decode_prewarm_chunks(root: &ModuleBytes) -> Result<Vec<HeaderVerifiedModule>, String> {
+/// Stage-1 header-verify an `IBC0` module or zero-copy sliced `IBXB` bundle.
+pub(crate) fn decode_precompiled_chunks(
+    root: &ModuleBytes,
+) -> Result<Vec<HeaderVerifiedModule>, String> {
     let data: &[u8] = root;
     if data.len() >= IBXB_MAGIC.len() && data[..IBXB_MAGIC.len()] == IBXB_MAGIC {
         let base = data.as_ptr() as usize;
@@ -234,28 +97,236 @@ fn decode_prewarm_chunks(root: &ModuleBytes) -> Result<Vec<HeaderVerifiedModule>
     Err("File is not precompiled IBC0 or IBXB bytecode".into())
 }
 
+enum SlotState {
+    Pending,
+    InProgress,
+    Ready(Result<VerifiedModule, String>),
+}
+
+struct PrewarmSlot {
+    hv: HeaderVerifiedModule,
+    state: Mutex<SlotState>,
+    cv: Condvar,
+}
+
+impl PrewarmSlot {
+    fn new(hv: HeaderVerifiedModule) -> Self {
+        Self {
+            hv,
+            state: Mutex::new(SlotState::Pending),
+            cv: Condvar::new(),
+        }
+    }
+}
+
+/// Ensures an `InProgress` slot is always resolved even if a worker thread unwinds on panic.
+struct SlotPanicGuard<'a> {
+    slot: &'a PrewarmSlot,
+    armed: bool,
+}
+
+impl<'a> SlotPanicGuard<'a> {
+    fn new(slot: &'a PrewarmSlot) -> Self {
+        Self { slot, armed: true }
+    }
+
+    fn finish(mut self, res: Result<VerifiedModule, String>) {
+        self.armed = false;
+        let mut guard = self.slot.state.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = SlotState::Ready(res);
+        self.slot.cv.notify_all();
+    }
+}
+
+impl Drop for SlotPanicGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut guard = self.slot.state.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = SlotState::Ready(Err("Bytecode verification worker panicked".into()));
+            self.slot.cv.notify_all();
+        }
+    }
+}
+
+fn verify_slot(slot: &PrewarmSlot) {
+    {
+        let mut guard = slot.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !matches!(*guard, SlotState::Pending) {
+            return;
+        }
+        *guard = SlotState::InProgress;
+    }
+    let panic_guard = SlotPanicGuard::new(slot);
+    let res = VerifiedModule::from_header_verified(slot.hv.clone()).map_err(|e| e.to_string());
+    panic_guard.finish(res);
+}
+
+fn wait_or_verify_slot(slot: &PrewarmSlot) -> Result<VerifiedModule, String> {
+    let mut guard = slot.state.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        match &*guard {
+            SlotState::Ready(res) => return res.clone(),
+            SlotState::Pending => {
+                *guard = SlotState::InProgress;
+                drop(guard);
+                let panic_guard = SlotPanicGuard::new(slot);
+                let res = VerifiedModule::from_header_verified(slot.hv.clone())
+                    .map_err(|e| e.to_string());
+                panic_guard.finish(res.clone());
+                return res;
+            }
+            SlotState::InProgress => {
+                guard = slot.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+    }
+}
+
+fn try_take_ready_ok(slot: &PrewarmSlot) -> Option<VerifiedModule> {
+    let guard = slot.state.lock().unwrap_or_else(|e| e.into_inner());
+    match &*guard {
+        SlotState::Ready(Ok(vm_mod)) => Some(vm_mod.clone()),
+        _ => None,
+    }
+}
+
+/// Stage-2 verify one or more Stage-1 header-verified chunks, using scoped worker threads
+/// when multiple chunks are present.
+pub(crate) fn verify_chunks_parallel(
+    chunks: Vec<HeaderVerifiedModule>,
+) -> Result<Vec<VerifiedModule>, String> {
+    if chunks.len() <= 1 {
+        return chunks
+            .into_iter()
+            .map(|hv| VerifiedModule::from_header_verified(hv).map_err(|e| e.to_string()))
+            .collect();
+    }
+    let slots: Vec<PrewarmSlot> = chunks.into_iter().map(PrewarmSlot::new).collect();
+    let n = slots.len();
+    let workers = worker_count(n);
+    let next = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+
+    let run_worker = || {
+        while !failed.load(Ordering::Relaxed) {
+            let idx = next.fetch_add(1, Ordering::Relaxed);
+            if idx >= n {
+                break;
+            }
+            verify_slot(&slots[idx]);
+            let guard = slots[idx].state.lock().unwrap_or_else(|e| e.into_inner());
+            if matches!(&*guard, SlotState::Ready(Err(_))) {
+                failed.store(true, Ordering::Relaxed);
+                break;
+            }
+        }
+    };
+
+    std::thread::scope(|scope| {
+        spawn_scoped_workers(scope, workers - 1, run_worker);
+        run_worker();
+    });
+
+    let mut out = Vec::with_capacity(n);
+    for slot in &slots {
+        out.push(wait_or_verify_slot(slot)?);
+    }
+    Ok(out)
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct FileIdentity {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(not(unix))]
+    path: String,
+    len: u64,
+    mtime: Option<std::time::SystemTime>,
+}
+
+fn file_identity(path_str: &str, meta: &std::fs::Metadata) -> FileIdentity {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let _ = path_str;
+        FileIdentity {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            len: meta.len(),
+            mtime: meta.modified().ok(),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        FileIdentity {
+            path: path_str.to_owned(),
+            len: meta.len(),
+            mtime: meta.modified().ok(),
+        }
+    }
+}
+
+enum Stage1State {
+    Pending,
+    Ready(Result<Vec<Arc<PrewarmSlot>>, String>),
+}
+
+struct PrewarmJob {
+    file_id: FileIdentity,
+    root: ModuleBytes,
+    stage1: (Mutex<Stage1State>, Condvar),
+    cancelled: AtomicBool,
+}
+
+/// Ensures `stage1` always transitions out of `Pending` even if the prewarm thread panics.
+struct Stage1PanicGuard<'a> {
+    job: &'a PrewarmJob,
+    armed: bool,
+}
+
+impl<'a> Stage1PanicGuard<'a> {
+    fn new(job: &'a PrewarmJob) -> Self {
+        Self { job, armed: true }
+    }
+
+    fn publish(mut self, res: Result<Vec<Arc<PrewarmSlot>>, String>) -> Option<Vec<Arc<PrewarmSlot>>> {
+        self.armed = false;
+        let mut g = self.job.stage1.0.lock().unwrap_or_else(|e| e.into_inner());
+        let cloned = res.as_ref().ok().cloned();
+        *g = Stage1State::Ready(res);
+        self.job.stage1.1.notify_all();
+        cloned
+    }
+}
+
+impl Drop for Stage1PanicGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut g = self.job.stage1.0.lock().unwrap_or_else(|e| e.into_inner());
+            *g = Stage1State::Ready(Err("Prewarm worker panicked".into()));
+            self.job.stage1.1.notify_all();
+        }
+    }
+}
+
+static PREWARM_CACHE: Mutex<Option<Arc<PrewarmJob>>> = Mutex::new(None);
+
 fn run_prewarm_job(job: Arc<PrewarmJob>) {
+    let stage1_guard = Stage1PanicGuard::new(&job);
     if job.cancelled.load(Ordering::Relaxed) {
-        let mut g = job.stage1.0.lock().unwrap_or_else(|e| e.into_inner());
-        *g = Stage1State::Ready(Err("Prewarm cancelled".into()));
-        job.stage1.1.notify_all();
+        stage1_guard.publish(Err("Prewarm cancelled".into()));
         return;
     }
-    let stage1_res = decode_prewarm_chunks(&job.root).map(|chunks| {
+    let stage1_res = decode_precompiled_chunks(&job.root).map(|chunks| {
         chunks
             .into_iter()
-            .map(|hv| Arc::new((Mutex::new(ChunkSlot::Pending(hv)), Condvar::new())))
+            .map(|hv| Arc::new(PrewarmSlot::new(hv)))
             .collect::<Vec<_>>()
     });
-    let slots = {
-        let mut g = job.stage1.0.lock().unwrap_or_else(|e| e.into_inner());
-        let cloned = stage1_res.as_ref().ok().cloned();
-        *g = Stage1State::Ready(stage1_res);
-        job.stage1.1.notify_all();
-        match cloned {
-            Some(s) => s,
-            None => return,
-        }
+    let Some(slots) = stage1_guard.publish(stage1_res) else {
+        return;
     };
     let n = slots.len();
     if n == 0 {
@@ -276,16 +347,14 @@ fn run_prewarm_job(job: Arc<PrewarmJob>) {
         run_worker();
     } else {
         std::thread::scope(|scope| {
-            for _ in 1..workers {
-                scope.spawn(run_worker);
-            }
+            spawn_scoped_workers(scope, workers - 1, run_worker);
             run_worker();
         });
     }
 }
 
 #[cfg(unix)]
-fn map_immutable_file(path: &std::path::Path) -> Option<ModuleBytes> {
+fn map_open_file(file: std::fs::File, len_u64: u64) -> Option<ModuleBytes> {
     use std::ffi::c_void;
     use std::os::unix::io::AsRawFd;
 
@@ -306,12 +375,6 @@ fn map_immutable_file(path: &std::path::Path) -> Option<ModuleBytes> {
         }
     }
 
-    let file = std::fs::File::open(path).ok()?;
-    let meta = file.metadata().ok()?;
-    if !meta.is_file() {
-        return None;
-    }
-    let len_u64 = meta.len();
     if len_u64 < 4 || len_u64 > isize::MAX as u64 {
         return None;
     }
@@ -337,17 +400,17 @@ fn map_immutable_file(path: &std::path::Path) -> Option<ModuleBytes> {
 }
 
 #[cfg(not(unix))]
-fn map_immutable_file(path: &std::path::Path) -> Option<ModuleBytes> {
-    let bytes = std::fs::read(path).ok()?;
+fn map_open_file(mut file: std::fs::File, len_u64: u64) -> Option<ModuleBytes> {
+    use std::io::Read;
+    if len_u64 < 4 || len_u64 > isize::MAX as u64 {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(len_u64 as usize);
+    file.read_to_end(&mut bytes).ok()?;
     if bytes.len() < 4 || bytes.len() > isize::MAX as usize {
         return None;
     }
     Some(ModuleBytes::from(bytes))
-}
-
-fn is_precompiled_magic(bytes: &[u8]) -> bool {
-    (bytes.len() >= IBXB_MAGIC.len() && bytes[..IBXB_MAGIC.len()] == IBXB_MAGIC)
-        || (bytes.len() >= IBC_MAGIC.len() && bytes[..IBC_MAGIC.len()] == IBC_MAGIC)
 }
 
 pub(crate) struct MatchedPrewarm(Arc<PrewarmJob>);
@@ -364,7 +427,8 @@ pub(crate) fn try_take_matching(incoming: &[u8]) -> Option<MatchedPrewarm> {
             .filter(|j| j.root.len() == incoming.len())
             .cloned()
     }?;
-    // Exact byte-for-byte authentication outside the global cache lock (~0.26 ms for 14.8 MB).
+    // Exact byte-for-byte authentication outside the global cache lock (~0.3-0.7 ms for 14.8 MB
+    // depending on page residency).
     if candidate.root.as_ref() != incoming {
         return None;
     }
@@ -378,7 +442,25 @@ pub(crate) fn try_take_matching(incoming: &[u8]) -> Option<MatchedPrewarm> {
     }
 }
 
+fn wait_stage1(job: &PrewarmJob) -> Result<Vec<Arc<PrewarmSlot>>, String> {
+    let mut guard = job.stage1.0.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        match &*guard {
+            Stage1State::Ready(res) => return res.clone(),
+            Stage1State::Pending => {
+                guard = job.stage1.1.wait(guard).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+    }
+}
+
 /// Execute a previously matched prewarm job on `rt`.
+///
+/// Chunks already Stage-2 verified by background workers run directly via `run_verified_script`
+/// (zero verification work and no `VerifyCache`). Any chunk still pending, in progress, or whose
+/// eager Stage-2 check failed (e.g. an invalid uncalled function) runs lazily via
+/// `run_header_verified_script_bytes` without blocking on background workers, matching unprewarmed
+/// evaluation semantics identically.
 pub(crate) unsafe fn eval_prewarm_job(
     rt: &IbexJsiRuntime,
     matched: MatchedPrewarm,
@@ -386,35 +468,23 @@ pub(crate) unsafe fn eval_prewarm_job(
     err: *mut IbexJsiError,
 ) -> u32 {
     let candidate = matched.0;
-    let slots = {
-        let mut guard = candidate.stage1.0.lock().unwrap_or_else(|e| e.into_inner());
-        loop {
-            match &*guard {
-                Stage1State::Ready(Ok(slots)) => break slots.clone(),
-                Stage1State::Ready(Err(msg)) => {
-                    return unsafe { set_native_error(err, msg) };
-                }
-                Stage1State::Pending => {
-                    guard = candidate
-                        .stage1
-                        .1
-                        .wait(guard)
-                        .unwrap_or_else(|e| e.into_inner());
-                }
-            }
+    let slots = match wait_stage1(&candidate) {
+        Ok(slots) => slots,
+        Err(msg) => {
+            candidate.cancelled.store(true, Ordering::Relaxed);
+            return unsafe { set_native_error(err, &msg) };
         }
     };
 
     let mut last_val = Value::UNDEFINED;
     for slot in &slots {
-        let vm_mod = match wait_or_verify_slot(slot) {
-            Ok(m) => m,
-            Err(msg) => {
-                candidate.cancelled.store(true, Ordering::Relaxed);
-                return unsafe { set_native_error(err, &msg) };
-            }
+        let step = if let Some(vm_mod) = try_take_ready_ok(slot) {
+            rt.vm_mut().run_verified_script(&vm_mod, false)
+        } else {
+            rt.vm_mut()
+                .run_header_verified_script_bytes(slot.hv.clone(), false, Value::UNDEFINED)
         };
-        match rt.vm_mut().run_verified_script(&vm_mod, false) {
+        match step {
             Ok(v) => last_val = v,
             Err(vm_err) => {
                 candidate.cancelled.store(true, Ordering::Relaxed);
@@ -422,12 +492,55 @@ pub(crate) unsafe fn eval_prewarm_job(
             }
         }
     }
+    candidate.cancelled.store(true, Ordering::Relaxed);
     unsafe { *out = rt.box_value(last_val) };
     IBEX_JSI_OK
 }
 
+/// Complete eager Stage-2 verification for a previously matched prewarm job (for `prepare`).
+pub(crate) fn prepare_prewarm_job(matched: MatchedPrewarm) -> Result<Vec<VerifiedModule>, String> {
+    let candidate = matched.0;
+    let slots = wait_stage1(&candidate)?;
+    let n = slots.len();
+    if n > 1 {
+        let workers = worker_count(n);
+        let next = AtomicUsize::new(0);
+        let failed = AtomicBool::new(false);
+        let run_worker = || {
+            while !failed.load(Ordering::Relaxed) {
+                let idx = next.fetch_add(1, Ordering::Relaxed);
+                if idx >= n {
+                    break;
+                }
+                verify_slot(&slots[idx]);
+                let guard = slots[idx].state.lock().unwrap_or_else(|e| e.into_inner());
+                if matches!(&*guard, SlotState::Ready(Err(_))) {
+                    failed.store(true, Ordering::Relaxed);
+                    break;
+                }
+            }
+        };
+        std::thread::scope(|scope| {
+            spawn_scoped_workers(scope, workers - 1, run_worker);
+            run_worker();
+        });
+    }
+    let mut out = Vec::with_capacity(n);
+    for slot in &slots {
+        match wait_or_verify_slot(slot) {
+            Ok(vm_mod) => out.push(vm_mod),
+            Err(msg) => {
+                candidate.cancelled.store(true, Ordering::Relaxed);
+                return Err(msg);
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Begin asynchronous read-only mmap + parallel Stage-2 verification of an immutable `.ibc` or
-/// `IBXB` bundle file on background threads. Returns `true` if prewarm started successfully.
+/// `IBXB` bundle file on background threads. Returns `true` if a prewarm job is running or already
+/// cached for the same unchanged file.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ibex_jsi_prewarm_file(path: *const c_char, path_len: usize) -> bool {
     if path.is_null() || path_len == 0 || path_len > isize::MAX as usize {
@@ -437,13 +550,33 @@ pub unsafe extern "C" fn ibex_jsi_prewarm_file(path: *const c_char, path_len: us
     let Ok(path_str) = std::str::from_utf8(bytes) else {
         return false;
     };
-    let Some(root) = map_immutable_file(std::path::Path::new(path_str)) else {
+    let Ok(file) = std::fs::File::open(std::path::Path::new(path_str)) else {
+        return false;
+    };
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    let fid = file_identity(path_str, &meta);
+    {
+        let guard = PREWARM_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if guard
+            .as_ref()
+            .is_some_and(|j| j.file_id == fid && !j.cancelled.load(Ordering::Relaxed))
+        {
+            return true;
+        }
+    }
+    let Some(root) = map_open_file(file, meta.len()) else {
         return false;
     };
     if !is_precompiled_magic(&root) {
         return false;
     }
     let job = Arc::new(PrewarmJob {
+        file_id: fid,
         root,
         stage1: (Mutex::new(Stage1State::Pending), Condvar::new()),
         cancelled: AtomicBool::new(false),
@@ -474,13 +607,38 @@ pub unsafe extern "C" fn ibex_jsi_clear_prewarm_cache() {
 #[cfg(all(test, feature = "compiler"))]
 mod tests {
     use super::*;
-    use crate::error::{IBEX_JSI_NUMBER, IbexJsiError, IbexJsiValue, ibex_jsi_error_free};
-    use crate::{ibex_jsi_eval_buffer, ibex_jsi_runtime_create, ibex_jsi_runtime_destroy};
+    use crate::error::{
+        IBEX_JSI_ERR_JS, IBEX_JSI_ERR_NATIVE, IBEX_JSI_NUMBER, IbexJsiError, IbexJsiValue,
+        ibex_jsi_error_free,
+    };
+    use crate::{
+        ibex_jsi_eval_buffer, ibex_jsi_eval_prepared, ibex_jsi_prepare_buffer,
+        ibex_jsi_prepared_free, ibex_jsi_runtime_create, ibex_jsi_runtime_destroy,
+    };
     use std::ffi::c_void;
     use std::sync::atomic::AtomicUsize;
 
+    /// Serialize unit tests that touch the process-global `PREWARM_CACHE`.
+    static TEST_PREWARM_LOCK: Mutex<()> = Mutex::new(());
+
+    unsafe extern "C" fn drop_counter(ctx: *mut c_void) {
+        unsafe { &*(ctx as *const AtomicUsize) }.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn unique_tmp_path(tag: &str) -> std::path::PathBuf {
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let mut p = std::env::temp_dir();
+        p.push(format!(
+            "ibex-jsi-{tag}-{}-{}.ibc",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        p
+    }
+
     #[test]
     fn prewarm_file_hits_matching_ibxb_and_misses_modified_bytes() {
+        let _lock = TEST_PREWARM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let c0 = ibex_compile::compile_source(
             "globalThis.__pw = 10;",
             &ibex_compile::CompileOptions::classic_script(),
@@ -492,20 +650,33 @@ mod tests {
         )
         .unwrap();
         let bundle = ibex_bc::bundle::encode_ibxb(&[c0.as_slice(), c1.as_slice()]).unwrap();
-        let mut path = std::env::temp_dir();
-        path.push(format!("ibex-jsi-prewarm-test-{}.ibc", std::process::id()));
+        let path = unique_tmp_path("prewarm-hit");
         std::fs::write(&path, &bundle).unwrap();
         let path_str = path.to_str().unwrap();
 
-        unsafe extern "C" fn drop_counter(ctx: *mut c_void) {
-            unsafe { &*(ctx as *const AtomicUsize) }.fetch_add(1, Ordering::SeqCst);
-        }
-
         unsafe {
+            ibex_jsi_clear_prewarm_cache();
             assert!(ibex_jsi_prewarm_file(
                 path_str.as_ptr().cast::<c_char>(),
                 path_str.len()
             ));
+            // Duplicate prewarm on the same unchanged file reuses the cached job without restart.
+            let job_before = PREWARM_CACHE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+                .expect("job cached");
+            assert!(ibex_jsi_prewarm_file(
+                path_str.as_ptr().cast::<c_char>(),
+                path_str.len()
+            ));
+            let job_after = PREWARM_CACHE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+                .expect("job still cached");
+            assert!(Arc::ptr_eq(&job_before, &job_after));
+
             let rt = ibex_jsi_runtime_create(0);
             assert!(!rt.is_null());
             let drops = AtomicUsize::new(0);
@@ -565,9 +736,218 @@ mod tests {
     }
 
     #[test]
+    fn prewarm_eviction_prepare_hit_throw_and_corrupt_files() {
+        let _lock = TEST_PREWARM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let b1 = ibex_compile::compile_source(
+            "11 + 22",
+            &ibex_compile::CompileOptions::classic_script(),
+        )
+        .unwrap();
+        let b2 = ibex_compile::compile_source(
+            "throw new TypeError('boom');",
+            &ibex_compile::CompileOptions::classic_script(),
+        )
+        .unwrap();
+        let p1 = unique_tmp_path("evict-1");
+        let p2 = unique_tmp_path("evict-2");
+        let p_corrupt = unique_tmp_path("corrupt");
+        std::fs::write(&p1, &b1).unwrap();
+        std::fs::write(&p2, &b2).unwrap();
+        let mut corrupt = b"IBC0".to_vec();
+        corrupt.extend_from_slice(&[0xff; 24]);
+        std::fs::write(&p_corrupt, &corrupt).unwrap();
+
+        unsafe {
+            ibex_jsi_clear_prewarm_cache();
+            let p1_s = p1.to_str().unwrap();
+            let p2_s = p2.to_str().unwrap();
+            let pc_s = p_corrupt.to_str().unwrap();
+
+            // 1. Eviction via second prewarm cancels first job; clear evicts second job.
+            assert!(ibex_jsi_prewarm_file(p1_s.as_ptr().cast(), p1_s.len()));
+            let first = PREWARM_CACHE.lock().unwrap().clone().unwrap();
+            assert!(ibex_jsi_prewarm_file(p2_s.as_ptr().cast(), p2_s.len()));
+            assert!(first.cancelled.load(Ordering::Relaxed));
+            assert!(try_take_matching(&b1).is_none());
+            ibex_jsi_clear_prewarm_cache();
+            assert!(try_take_matching(&b2).is_none());
+
+            // 2. prepare_buffer reuses prewarm hit and immediately drops incoming buffer.
+            assert!(ibex_jsi_prewarm_file(p1_s.as_ptr().cast(), p1_s.len()));
+            let rt = ibex_jsi_runtime_create(0);
+            let drops = AtomicUsize::new(0);
+            let mut err = IbexJsiError::EMPTY;
+            let prep = ibex_jsi_prepare_buffer(
+                rt,
+                b1.as_ptr(),
+                b1.len(),
+                Some(drop_counter),
+                (&raw const drops) as *mut c_void,
+                std::ptr::null(),
+                0,
+                &mut err,
+            );
+            assert!(!prep.is_null());
+            assert_eq!(drops.load(Ordering::SeqCst), 1);
+            let mut val = IbexJsiValue::UNDEFINED;
+            assert_eq!(ibex_jsi_eval_prepared(rt, prep, &mut val, &mut err), IBEX_JSI_OK);
+            assert_eq!(val.kind, IBEX_JSI_NUMBER);
+            assert_eq!(val.data.number, 33.0);
+            ibex_jsi_prepared_free(prep);
+
+            // 3. JS throw on prewarm hit returns IBEX_JSI_ERR_JS and drops external buffer once.
+            assert!(ibex_jsi_prewarm_file(p2_s.as_ptr().cast(), p2_s.len()));
+            let throw_drops = AtomicUsize::new(0);
+            let mut err_throw = IbexJsiError::EMPTY;
+            let st_throw = ibex_jsi_eval_buffer(
+                rt,
+                b2.as_ptr(),
+                b2.len(),
+                Some(drop_counter),
+                (&raw const throw_drops) as *mut c_void,
+                std::ptr::null(),
+                0,
+                &mut val,
+                &mut err_throw,
+            );
+            assert_eq!(st_throw, IBEX_JSI_ERR_JS);
+            assert_eq!(throw_drops.load(Ordering::SeqCst), 1);
+            ibex_jsi_error_free(&mut err_throw);
+
+            // 4. Corrupt prewarmed IBC file returns IBEX_JSI_ERR_NATIVE cleanly.
+            assert!(ibex_jsi_prewarm_file(pc_s.as_ptr().cast(), pc_s.len()));
+            let mut err_bad = IbexJsiError::EMPTY;
+            let st_bad = ibex_jsi_eval_buffer(
+                rt,
+                corrupt.as_ptr(),
+                corrupt.len(),
+                None,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                0,
+                &mut val,
+                &mut err_bad,
+            );
+            assert_eq!(st_bad, IBEX_JSI_ERR_NATIVE);
+            ibex_jsi_error_free(&mut err_bad);
+
+            ibex_jsi_error_free(&mut err);
+            ibex_jsi_clear_prewarm_cache();
+            ibex_jsi_runtime_destroy(rt);
+        }
+        let _ = std::fs::remove_file(&p1);
+        let _ = std::fs::remove_file(&p2);
+        let _ = std::fs::remove_file(&p_corrupt);
+    }
+
+    #[test]
+    fn prewarm_hit_matches_miss_on_invalid_uncalled_function_and_prepare_rejects() {
+        let _lock = TEST_PREWARM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // Build a valid IBC0 module whose entry returns 7 while an uncalled second function
+        // fails Stage-2 verification (invalid register index).
+        let mut mb = ibex_bc::ModuleBuilder::new();
+        let entry_name = mb.intern_string("entry");
+        let bad_name = mb.intern_string("bad");
+        let mut entry = ibex_bc::Emitter::new();
+        entry.emit_u8_i32(ibex_bc::Opcode::LoadI32, 0, 7);
+        entry.emit_u8(ibex_bc::Opcode::Ret, 0);
+        let mut bad = ibex_bc::Emitter::new();
+        bad.emit_u8(ibex_bc::Opcode::Ret, 200);
+        let entry_id = mb.add_function(ibex_bc::FuncBuild {
+            name_str: entry_name,
+            num_regs: 1,
+            num_params: 0,
+            num_ics: 0,
+            num_upvalues: 0,
+            flags: 0,
+            code: entry.finish(),
+            handlers: vec![],
+        });
+        mb.add_function(ibex_bc::FuncBuild {
+            name_str: bad_name,
+            num_regs: 1,
+            num_params: 0,
+            num_ics: 0,
+            num_upvalues: 0,
+            flags: 0,
+            code: bad.finish(),
+            handlers: vec![],
+        });
+        mb.set_entry(entry_id as u32);
+        let ibc = mb.finish();
+        let path = unique_tmp_path("bad-uncalled");
+        std::fs::write(&path, &ibc).unwrap();
+        let ps = path.to_str().unwrap();
+
+        unsafe {
+            ibex_jsi_clear_prewarm_cache();
+            let rt = ibex_jsi_runtime_create(0);
+            let mut val = IbexJsiValue::UNDEFINED;
+            let mut err = IbexJsiError::EMPTY;
+
+            // Miss: lazy eval succeeds because the invalid function is never called.
+            assert_eq!(
+                ibex_jsi_eval_buffer(
+                    rt,
+                    ibc.as_ptr(),
+                    ibc.len(),
+                    None,
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    0,
+                    &mut val,
+                    &mut err,
+                ),
+                IBEX_JSI_OK
+            );
+            assert_eq!(val.data.number, 7.0);
+
+            // Hit: wait for background Stage-2 to finish failing on func 1, then eval still
+            // matches miss semantics identically.
+            assert!(ibex_jsi_prewarm_file(ps.as_ptr().cast(), ps.len()));
+            let job = PREWARM_CACHE.lock().unwrap().clone().unwrap();
+            let slots = wait_stage1(&job).unwrap();
+            assert!(wait_or_verify_slot(&slots[0]).is_err());
+            assert_eq!(
+                ibex_jsi_eval_buffer(
+                    rt,
+                    ibc.as_ptr(),
+                    ibc.len(),
+                    None,
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    0,
+                    &mut val,
+                    &mut err,
+                ),
+                IBEX_JSI_OK
+            );
+            assert_eq!(val.data.number, 7.0);
+
+            // Prepare (eager): rejects the invalid uncalled function on prewarm hit.
+            assert!(ibex_jsi_prewarm_file(ps.as_ptr().cast(), ps.len()));
+            let prep = ibex_jsi_prepare_buffer(
+                rt,
+                ibc.as_ptr(),
+                ibc.len(),
+                None,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                0,
+                &mut err,
+            );
+            assert!(prep.is_null());
+            ibex_jsi_error_free(&mut err);
+            ibex_jsi_clear_prewarm_cache();
+            ibex_jsi_runtime_destroy(rt);
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
     fn prewarm_rejects_invalid_paths_and_non_bytecode() {
-        let mut path = std::env::temp_dir();
-        path.push(format!("ibex-jsi-nonbc-test-{}.js", std::process::id()));
+        let _lock = TEST_PREWARM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let path = unique_tmp_path("nonbc");
         std::fs::write(&path, b"console.log('hi');").unwrap();
         let path_str = path.to_str().unwrap();
         unsafe {

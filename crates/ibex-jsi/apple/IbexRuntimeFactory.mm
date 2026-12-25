@@ -72,4 +72,8 @@ void jsrt_prewarm_ibex_bundle_path(const char* file_path) {
   ibex_jsi_prewarm_file(file_path, std::strlen(file_path));
 }
 
+void jsrt_clear_ibex_prewarm_cache(void) {
+  ibex_jsi_clear_prewarm_cache();
+}
+
 } // extern "C"

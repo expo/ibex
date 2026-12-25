@@ -6,7 +6,7 @@ Prototype React Native JSI (`facebook::jsi::Runtime`) adapter over `ibex-vm`, ta
 
 - **`src/` + `include/ibex_jsi.h` (`IbexJSICore`):** Thin Rust `staticlib` exposing a flat C11 ABI over `ibex-vm`. Keeps all Rust code independent of React Native C++ headers and ABI.
 - **`cpp/IbexRuntime.{h,cpp}`:** Thin C++ `facebook::jsi::Runtime` subclass delegating to `ibex_jsi.h`, compiled against the consumer app's exact React Native JSI headers.
-- **`apple/IbexRuntimeFactory.{h,mm}`:** React Native 0.89 `JSRuntimeFactory` wrapper exposing `jsrt_create_ibex_factory()` for `RCTDefaultReactNativeFactoryDelegate` / `ExpoReactNativeFactoryDelegate`.
+- **`apple/IbexRuntimeFactory.{h,mm}`:** React Native 0.89 `JSRuntimeFactory` wrapper exposing `jsrt_create_ibex_factory()`, `jsrt_prewarm_ibex_bundle_path()`, and `jsrt_clear_ibex_prewarm_cache()` for `RCTDefaultReactNativeFactoryDelegate` / `ExpoReactNativeFactoryDelegate`.
 
 ## Building `IbexJSICore.xcframework`
 

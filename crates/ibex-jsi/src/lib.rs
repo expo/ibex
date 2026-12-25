@@ -23,8 +23,6 @@ use crate::error::{
 use crate::handles::{
     IbexJsiHandle, IbexJsiHandleSink, IbexJsiRuntime, RuntimeBackref, destroy_runtime,
 };
-use ibex_bc::bundle::{IBXB_MAGIC, decode_ibxb};
-use ibex_bc::format::IBC_MAGIC;
 use ibex_value::{HeapPtr32, Value};
 use ibex_vm::modules_rt::{HeaderVerifiedModule, ModuleBytes};
 use ibex_vm::vm::MicrotaskJob;
@@ -39,27 +37,6 @@ use std::sync::Arc;
 /// @ref LLP 0038#2-c-abi-ownership-rules -- shared immutable PreparedScript
 pub struct IbexJsiPreparedScript {
     modules: Vec<ibex_vm::VerifiedModule>,
-}
-
-fn decode_ibxb_chunks(
-    root: &ModuleBytes,
-) -> Result<Vec<HeaderVerifiedModule>, CompileOrVerifyError> {
-    let data: &[u8] = root;
-    let base = data.as_ptr() as usize;
-    let raw_chunks = decode_ibxb(data)
-        .map_err(|e| CompileOrVerifyError::Native(format!("Invalid IBXB bundle: {e}")))?;
-    let mut chunks = Vec::with_capacity(raw_chunks.len());
-    for (idx, slice) in raw_chunks.into_iter().enumerate() {
-        let off = (slice.as_ptr() as usize) - base;
-        let chunk = root
-            .slice(off..off + slice.len())
-            .ok_or_else(|| CompileOrVerifyError::Native(format!("IBXB chunk {idx} out of bounds")))?;
-        let hv = HeaderVerifiedModule::verify(chunk).map_err(|e| {
-            CompileOrVerifyError::Native(format!("Invalid IBC chunk {idx} in IBXB bundle: {e}"))
-        })?;
-        chunks.push(hv);
-    }
-    Ok(chunks)
 }
 
 fn compile_js_source_chunks(
@@ -100,14 +77,10 @@ fn compile_or_validate_ibc_chunks(
     data: &[u8],
     source_url: &str,
 ) -> Result<Vec<HeaderVerifiedModule>, CompileOrVerifyError> {
-    if data.len() >= IBXB_MAGIC.len() && data[..IBXB_MAGIC.len()] == IBXB_MAGIC {
+    if crate::prewarm::is_precompiled_magic(data) {
         let root = ModuleBytes::from(data);
-        return decode_ibxb_chunks(&root);
-    }
-    if data.len() >= IBC_MAGIC.len() && data[..IBC_MAGIC.len()] == IBC_MAGIC {
-        let hv = HeaderVerifiedModule::verify(ModuleBytes::from(data))
-            .map_err(|e| CompileOrVerifyError::Native(format!("Invalid IBC bytecode: {e}")))?;
-        return Ok(vec![hv]);
+        return crate::prewarm::decode_precompiled_chunks(&root)
+            .map_err(CompileOrVerifyError::Native);
     }
     compile_js_source_chunks(data, source_url)
 }
@@ -116,16 +89,11 @@ fn compile_or_validate_module_bytes(
     root: ModuleBytes,
     source_url: &str,
 ) -> Result<Vec<HeaderVerifiedModule>, CompileOrVerifyError> {
-    let data: &[u8] = &root;
-    if data.len() >= IBXB_MAGIC.len() && data[..IBXB_MAGIC.len()] == IBXB_MAGIC {
-        return decode_ibxb_chunks(&root);
+    if crate::prewarm::is_precompiled_magic(&root) {
+        return crate::prewarm::decode_precompiled_chunks(&root)
+            .map_err(CompileOrVerifyError::Native);
     }
-    if data.len() >= IBC_MAGIC.len() && data[..IBC_MAGIC.len()] == IBC_MAGIC {
-        let hv = HeaderVerifiedModule::verify(root)
-            .map_err(|e| CompileOrVerifyError::Native(format!("Invalid IBC bytecode: {e}")))?;
-        return Ok(vec![hv]);
-    }
-    compile_js_source_chunks(data, source_url)
+    compile_js_source_chunks(&root, source_url)
 }
 
 #[cfg_attr(not(feature = "compiler"), allow(dead_code))]
@@ -420,9 +388,6 @@ unsafe fn eval_chunks(
     out: *mut IbexJsiValue,
     err: *mut IbexJsiError,
 ) -> u32 {
-    if chunks.len() > 1 {
-        return unsafe { crate::prewarm::eval_chunks_pipelined(rt, chunks, out, err) };
-    }
     let mut last_val = Value::UNDEFINED;
     for ibc in chunks {
         match rt
@@ -557,6 +522,15 @@ pub unsafe extern "C" fn ibex_jsi_prepare(
     } else {
         unsafe { std::slice::from_raw_parts(data, len) }
     };
+    if let Some(job) = crate::prewarm::try_take_matching(bytes) {
+        return match crate::prewarm::prepare_prewarm_job(job) {
+            Ok(modules) => Box::into_raw(Box::new(IbexJsiPreparedScript { modules })),
+            Err(msg) => {
+                unsafe { set_native_error(err, &msg) };
+                ptr::null_mut()
+            }
+        };
+    }
     let url = read_source_url(source_url, source_url_len);
     let chunks = match compile_or_validate_ibc_chunks(bytes, &url) {
         Ok(chunks) => chunks,
@@ -602,6 +576,16 @@ pub unsafe extern "C" fn ibex_jsi_prepare_buffer(
         return ptr::null_mut();
     }
     let rt = unsafe { &*rt };
+    if let Some(job) = crate::prewarm::try_take_matching(&root) {
+        drop(root);
+        return match crate::prewarm::prepare_prewarm_job(job) {
+            Ok(modules) => Box::into_raw(Box::new(IbexJsiPreparedScript { modules })),
+            Err(msg) => {
+                unsafe { set_native_error(err, &msg) };
+                ptr::null_mut()
+            }
+        };
+    }
     let url = read_source_url(source_url, source_url_len);
     let chunks = match compile_or_validate_module_bytes(root, &url) {
         Ok(chunks) => chunks,
