@@ -79,6 +79,12 @@ const _: () = {
     assert!(offset_of!(ibex_heap::StringSliceCell, parent) == 20);
     assert!(CellKind::StringSlice as u8 == 23);
 
+    assert!(size_of::<ibex_heap::WeakRefCell>() == 24);
+    assert!(offset_of!(ibex_heap::WeakRefCell, proto) == 8);
+    assert!(offset_of!(ibex_heap::WeakRefCell, target) == 12);
+    assert!(offset_of!(ibex_heap::WeakRefCell, props) == 16);
+    assert!(CellKind::WeakRef as u8 == 22);
+
     assert!(size_of::<PromiseCell>() == 24);
     assert!(offset_of!(PromiseCell, proto) == 8);
     assert!(offset_of!(PromiseCell, result) == 12);

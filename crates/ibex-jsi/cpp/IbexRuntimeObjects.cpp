@@ -578,6 +578,20 @@ WeakObject IbexRuntime::createWeakObject(const Object& obj) {
 }
 
 Value IbexRuntime::lockWeakObject(const WeakObject& weak) {
+  const auto* pv = pointerOf(weak);
+  if (__builtin_expect(pv != nullptr, 1)) {
+    uint64_t raw = pv->rawValue;
+    if (__builtin_expect((raw & fast::kPtagMask) == fast::kPtagObject, 1)) {
+      const uint8_t* base = cageBase_;
+      const auto* wr =
+          reinterpret_cast<const fast::WeakRefCell*>(base + static_cast<uint32_t>(raw));
+      if (__builtin_expect(wr->header.kind() == fast::kKindWeakRef, 1)) {
+        uint64_t targetRaw = fast::unpackSmallValue(base, wr->target);
+        return targetRaw == fast::kEtagUndefined ? Value::undefined() : fromRawValue(targetRaw);
+      }
+      return Value::undefined();
+    }
+  }
   return fromOwnedCValue(ibex_jsi_weak_lock(rt_, handleOf(weak)));
 }
 
@@ -1350,19 +1364,54 @@ uint64_t IbexRuntime::fastExtCall(
     *out_status = 1;
     return fast::kEtagUndefined;
   }
-  const Value* cppThis;
-  if (__builtin_expect(this_raw == fast::kEtagUndefined, 1)) {
+  const Value* cppThis = nullptr;
+  bool needThisFrame = false;
+  if (this_raw == fast::kEtagUndefined) {
     cppThis = &rt->undefinedValue_;
   } else if (this_raw == (fast::kPtagObject | static_cast<uint64_t>(*fv->global_obj_ptr))) {
     cppThis = &rt->borrowedGlobalValue_;
   } else {
-    *out_status = 1;
-    return fast::kEtagUndefined;
+    needThisFrame = true;
+  }
+
+  bool needCbFrame = needThisFrame || argc > 0u;
+  size_t depth = 0;
+  size_t cbBase = 0;
+  uint32_t thisWrittenMask = 0;
+  if (needCbFrame) {
+    depth = *fv->cb_depth_ptr;
+    if (__builtin_expect(depth >= HandlePool::kCbMaxDepth, 0)) {
+      *out_status = 1;
+      return fast::kEtagUndefined;
+    }
+    *fv->cb_depth_ptr = depth + 1;
+    cbBase = depth * HandlePool::kCbSlotsPerFrame;
+    if (needThisFrame) {
+      FastArgSlot& thisSlot = rt->fastCallThis_[depth];
+      if (__builtin_expect((this_raw & fast::kPtagMask) == fast::kPtagObject, 1)) {
+        IbexPointerValue* sp = &rt->pool_->cbBorrowedNodes_[cbBase];
+        sp->rawValue = this_raw;
+        thisWrittenMask = 1u;
+        new (&thisSlot.v) Value(make<Object>(sp));
+      } else {
+        rt->writeFastArgSlot(thisSlot, this_raw, cbBase, thisWrittenMask, 1u);
+      }
+      cppThis = &thisSlot.v;
+    }
   }
 
   *fv->heap_nursery_ptr_ptr = *fv->nursery_ptr_ptr;
   void* prevVm = *fv->active_vm_ptr;
   *fv->active_vm_ptr = *static_cast<void* const*>(vm_state);
+
+  auto releaseThisFrame = [&]() noexcept {
+    if (needCbFrame) {
+      if (thisWrittenMask != 0u) {
+        rt->pool_->cbBorrowedNodes_[cbBase].rawValue = fast::kEtagUndefined;
+      }
+      *fv->cb_depth_ptr = depth;
+    }
+  };
 
   uint64_t retRaw = fast::kEtagUndefined;
   try {
@@ -1370,69 +1419,42 @@ uint64_t IbexRuntime::fastExtCall(
       FastArgSlot retSlot;
       new (&retSlot.v) Value(box->func(*rt, *cppThis, nullptr, 0));
       retRaw = rt->extractAndDestroyFastRet(retSlot);
+    } else if (__builtin_expect(argc <= 2u, 1)) {
+      FastArgSlot* argSlots = &rt->fastCallArgs_[depth * 8];
+      uint32_t writtenMask = 0;
+      rt->writeFastArgSlot(argSlots[0], args[0], cbBase + 1, writtenMask, 1u);
+      if (argc == 2u) {
+        rt->writeFastArgSlot(argSlots[1], args[1], cbBase + 2, writtenMask, 2u);
+      }
+      FastArgSlot retSlot;
+      try {
+        new (&retSlot.v) Value(box->func(*rt, *cppThis, &argSlots[0].v, argc));
+      } catch (...) {
+        if (writtenMask & 1u) rt->pool_->cbBorrowedNodes_[cbBase + 1].rawValue = fast::kEtagUndefined;
+        if (writtenMask & 2u) rt->pool_->cbBorrowedNodes_[cbBase + 2].rawValue = fast::kEtagUndefined;
+        throw;
+      }
+      if (writtenMask & 1u) rt->pool_->cbBorrowedNodes_[cbBase + 1].rawValue = fast::kEtagUndefined;
+      if (writtenMask & 2u) rt->pool_->cbBorrowedNodes_[cbBase + 2].rawValue = fast::kEtagUndefined;
+      retRaw = rt->extractAndDestroyFastRet(retSlot);
     } else {
-      size_t depth = *fv->cb_depth_ptr;
-      if (__builtin_expect(depth >= HandlePool::kCbMaxDepth, 0)) {
-        *fv->active_vm_ptr = prevVm;
-        *fv->nursery_ptr_ptr = *fv->heap_nursery_ptr_ptr;
-        *out_status = 1;
-        return fast::kEtagUndefined;
-      }
-      *fv->cb_depth_ptr = depth + 1;
-      if (__builtin_expect(argc <= 2u, 1)) {
-        FastArgSlot* argSlots = &rt->fastCallArgs_[depth * 8];
-        size_t cbBase = depth * HandlePool::kCbSlotsPerFrame;
-        uint32_t writtenMask = 0;
-        rt->writeFastArgSlot(argSlots[0], args[0], cbBase + 1, writtenMask, 1u);
-        if (argc == 2u) {
-          rt->writeFastArgSlot(argSlots[1], args[1], cbBase + 2, writtenMask, 2u);
-        }
-        FastArgSlot retSlot;
-        try {
-          new (&retSlot.v) Value(box->func(*rt, *cppThis, &argSlots[0].v, argc));
-        } catch (...) {
-          if (writtenMask != 0u) {
-            if (writtenMask & 1u) {
-              rt->pool_->cbBorrowedNodes_[cbBase + 1].rawValue = fast::kEtagUndefined;
-            }
-            if (writtenMask & 2u) {
-              rt->pool_->cbBorrowedNodes_[cbBase + 2].rawValue = fast::kEtagUndefined;
-            }
-          }
-          *fv->cb_depth_ptr = depth;
-          throw;
-        }
-        if (writtenMask != 0u) {
-          if (writtenMask & 1u) {
-            rt->pool_->cbBorrowedNodes_[cbBase + 1].rawValue = fast::kEtagUndefined;
-          }
-          if (writtenMask & 2u) {
-            rt->pool_->cbBorrowedNodes_[cbBase + 2].rawValue = fast::kEtagUndefined;
-          }
-        }
-        *fv->cb_depth_ptr = depth;
-        retRaw = rt->extractAndDestroyFastRet(retSlot);
-      } else {
-        try {
-          retRaw = invokeFastExtManyArgs(rt, box, *cppThis, args, argc, depth);
-        } catch (...) {
-          *fv->cb_depth_ptr = depth;
-          throw;
-        }
-        *fv->cb_depth_ptr = depth;
-      }
+      retRaw = invokeFastExtManyArgs(rt, box, *cppThis, args, argc, depth);
     }
+    releaseThisFrame();
   } catch (const JSError& e) {
+    releaseThisFrame();
     handleFastExtJsError(rt, e);
     *fv->active_vm_ptr = prevVm;
     *out_status = 0;
     return fast::kEtagUndefined;
   } catch (const std::exception& e) {
+    releaseThisFrame();
     handleFastExtStdError(rt, e);
     *fv->active_vm_ptr = prevVm;
     *out_status = 0;
     return fast::kEtagUndefined;
   } catch (...) {
+    releaseThisFrame();
     handleFastExtUnknownError(rt);
     *fv->active_vm_ptr = prevVm;
     *out_status = 0;

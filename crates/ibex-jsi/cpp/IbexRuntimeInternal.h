@@ -125,6 +125,10 @@ inline void destroyMutableBufferPtr(void* p) {
   delete static_cast<std::shared_ptr<MutableBuffer>*>(p);
 }
 
+inline void destroyConstBufferPtr(void* p) {
+  delete static_cast<std::shared_ptr<const Buffer>*>(p);
+}
+
 inline std::string takeBytes(IbexJsiBytes bytes) {
   std::string out;
   if (bytes.data != nullptr && bytes.len > 0) {
@@ -1094,6 +1098,8 @@ class IbexRuntime final : public Runtime {
   std::vector<HostFunctionBox*> fastHostFns_;
 
   FastArgSlot fastCallArgs_[HandlePool::kCbMaxDepth * 8];
+
+  FastArgSlot fastCallThis_[HandlePool::kCbMaxDepth];
 
   std::unique_ptr<IbexInstrumentation> instrumentation_;
 

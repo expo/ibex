@@ -701,6 +701,57 @@ pub unsafe extern "C" fn ibex_jsi_weak_lock(
     }
 }
 
+#[inline]
+fn native_state_has_val(rt: &IbexJsiRuntime, val: Value) -> bool {
+    let vm = rt.vm_ref();
+    if vm.host_data::<NativeStateBox>(val).is_some() {
+        return true;
+    }
+    if cell_kind(vm, val) == Some(CellKind::Object) || is_proxy(vm, val) {
+        return false;
+    }
+    rt.find_fallback_native_state(val).is_some()
+}
+
+#[inline]
+fn native_state_get_val(rt: &IbexJsiRuntime, val: Value) -> *mut c_void {
+    let vm = rt.vm_ref();
+    if let Some((slot, _)) = vm.host_data::<NativeStateBox>(val) {
+        return slot.guard.borrow().ptr;
+    }
+    if cell_kind(vm, val) == Some(CellKind::Object) || is_proxy(vm, val) {
+        return ptr::null_mut();
+    }
+    if let Some(idx) = rt.find_fallback_native_state(val) {
+        return rt.fallback_native_states.borrow()[idx].guard.ptr;
+    }
+    ptr::null_mut()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibex_jsi_fast_native_state_has_raw(
+    rt: *const IbexJsiRuntime,
+    obj_raw: u64,
+) -> bool {
+    if rt.is_null() {
+        return false;
+    }
+    let rt = unsafe { &*rt };
+    native_state_has_val(rt, Value(obj_raw))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibex_jsi_fast_native_state_get_raw(
+    rt: *const IbexJsiRuntime,
+    obj_raw: u64,
+) -> *mut c_void {
+    if rt.is_null() {
+        return ptr::null_mut();
+    }
+    let rt = unsafe { &*rt };
+    native_state_get_val(rt, Value(obj_raw))
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ibex_jsi_native_state_has(
     rt: *const IbexJsiRuntime,
@@ -713,17 +764,7 @@ pub unsafe extern "C" fn ibex_jsi_native_state_has(
     let Some(val) = rt.read_handle(obj) else {
         return false;
     };
-    let vm = rt.vm_ref();
-    if is_proxy(vm, val) {
-        return false;
-    }
-    if vm.host_data::<NativeStateBox>(val).is_some() {
-        return true;
-    }
-    if cell_kind(vm, val) == Some(CellKind::Object) {
-        return false;
-    }
-    rt.find_fallback_native_state(val).is_some()
+    native_state_has_val(rt, val)
 }
 
 #[unsafe(no_mangle)]
@@ -738,20 +779,7 @@ pub unsafe extern "C" fn ibex_jsi_native_state_get(
     let Some(val) = rt.read_handle(obj) else {
         return ptr::null_mut();
     };
-    let vm = rt.vm_ref();
-    if is_proxy(vm, val) {
-        return ptr::null_mut();
-    }
-    if let Some((slot, _)) = vm.host_data::<NativeStateBox>(val) {
-        return slot.guard.borrow().ptr;
-    }
-    if cell_kind(vm, val) == Some(CellKind::Object) {
-        return ptr::null_mut();
-    }
-    if let Some(idx) = rt.find_fallback_native_state(val) {
-        return rt.fallback_native_states.borrow()[idx].guard.ptr;
-    }
-    ptr::null_mut()
+    native_state_get_val(rt, val)
 }
 
 /// @ref LLP 0038#2-c-abi-ownership-rules -- caller retains `state_ptr` ownership on any error

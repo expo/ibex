@@ -63,6 +63,20 @@ Instrumentation& IbexRuntime::instrumentation() {
   return *instrumentation_;
 }
 
+namespace {
+inline bool isPrecompiledIbexBuffer(const Buffer& buffer) noexcept {
+  if (buffer.size() < 4) {
+    return false;
+  }
+  const uint8_t* p = buffer.data();
+  if (p == nullptr) {
+    return false;
+  }
+  return (p[0] == 'I' && p[1] == 'B' && p[2] == 'C' && p[3] == '0') ||
+      (p[0] == 'I' && p[1] == 'B' && p[2] == 'X' && p[3] == 'B');
+}
+} // namespace
+
 Value IbexRuntime::evaluateJavaScript(
  const std::shared_ptr<const Buffer>& buffer,
  const std::string& sourceURL) {
@@ -72,14 +86,29 @@ Value IbexRuntime::evaluateJavaScript(
   flushRetired();
   IbexJsiValue out{};
   IbexJsiError err{};
-  uint32_t st = ibex_jsi_eval(
-      rt_,
-      buffer->data(),
-      buffer->size(),
-      sourceURL.data(),
-      sourceURL.size(),
-      &out,
-      &err);
+  uint32_t st = IBEX_JSI_OK;
+  if (isPrecompiledIbexBuffer(*buffer)) {
+    auto* owner = new std::shared_ptr<const Buffer>(buffer);
+    st = ibex_jsi_eval_buffer(
+        rt_,
+        (*owner)->data(),
+        (*owner)->size(),
+        &destroyConstBufferPtr,
+        owner,
+        sourceURL.data(),
+        sourceURL.size(),
+        &out,
+        &err);
+  } else {
+    st = ibex_jsi_eval(
+        rt_,
+        buffer->data(),
+        buffer->size(),
+        sourceURL.data(),
+        sourceURL.size(),
+        &out,
+        &err);
+  }
   throwIfError(st, err);
   return fromOwnedCValue(out);
 }
@@ -91,13 +120,27 @@ std::shared_ptr<const PreparedJavaScript> IbexRuntime::prepareJavaScript(
     throw JSINativeException("prepareJavaScript buffer is null");
   }
   IbexJsiError err{};
-  IbexJsiPreparedScript* raw = ibex_jsi_prepare(
-      rt_,
-      buffer->data(),
-      buffer->size(),
-      sourceURL.data(),
-      sourceURL.size(),
-      &err);
+  IbexJsiPreparedScript* raw = nullptr;
+  if (isPrecompiledIbexBuffer(*buffer)) {
+    auto* owner = new std::shared_ptr<const Buffer>(buffer);
+    raw = ibex_jsi_prepare_buffer(
+        rt_,
+        (*owner)->data(),
+        (*owner)->size(),
+        &destroyConstBufferPtr,
+        owner,
+        sourceURL.data(),
+        sourceURL.size(),
+        &err);
+  } else {
+    raw = ibex_jsi_prepare(
+        rt_,
+        buffer->data(),
+        buffer->size(),
+        sourceURL.data(),
+        sourceURL.size(),
+        &err);
+  }
   if (raw == nullptr) {
     throwIfError(err.status != IBEX_JSI_OK ? err.status : IBEX_JSI_ERR_NATIVE, err);
   }
@@ -795,11 +838,11 @@ Object IbexRuntime::createObjectWithPrototype(const Value& prototype) {
 }
 
 bool IbexRuntime::hasNativeState(const Object& obj) {
-  return ibex_jsi_native_state_has(rt_, handleOf(obj));
+  return ibex_jsi_fast_native_state_has_raw(rt_, readPointerRaw(obj));
 }
 
 std::shared_ptr<NativeState> IbexRuntime::getNativeState(const Object& obj) {
-  void* raw = ibex_jsi_native_state_get(rt_, handleOf(obj));
+  void* raw = ibex_jsi_fast_native_state_get_raw(rt_, readPointerRaw(obj));
   if (raw == nullptr) {
     return nullptr;
   }

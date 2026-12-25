@@ -20,30 +20,48 @@ use crate::error::{
 use crate::handles::{
     IbexJsiHandle, IbexJsiHandleSink, IbexJsiRuntime, RuntimeBackref, destroy_runtime,
 };
+use ibex_bc::bundle::{IBXB_MAGIC, decode_ibxb};
 use ibex_bc::format::IBC_MAGIC;
 use ibex_value::{HeapPtr32, Value};
+use ibex_vm::modules_rt::ModuleBytes;
 use ibex_vm::vm::MicrotaskJob;
 use ibex_vm::{Vm, VmConfig};
 use std::cell::{Cell, RefCell, UnsafeCell};
-use std::ffi::c_char;
+use std::ffi::{c_char, c_void};
 use std::ptr;
 use std::sync::Arc;
 
-/// Immutable pre-verified `.ibc` module backing `jsi::PreparedJavaScript`.
+/// Immutable pre-verified `.ibc` module(s) backing `jsi::PreparedJavaScript`.
 /// Safe to execute repeatedly with zero bytecode cloning and across multiple `IbexJsiRuntime`s.
 ///
 /// @ref LLP 0038#2-c-abi-ownership-rules -- shared immutable PreparedScript
 pub struct IbexJsiPreparedScript {
-    module: ibex_vm::VerifiedModule,
+    modules: Vec<ibex_vm::VerifiedModule>,
 }
 
-fn compile_or_validate_ibc(data: &[u8], source_url: &str) -> Result<Vec<u8>, CompileOrVerifyError> {
-    if data.len() >= IBC_MAGIC.len() && data[..IBC_MAGIC.len()] == IBC_MAGIC {
-        ibex_bc::verify_module_header(data)
-            .map_err(|e| CompileOrVerifyError::Native(format!("Invalid IBC bytecode: {e}")))?;
-        return Ok(data.to_vec());
+fn decode_ibxb_chunks(root: &ModuleBytes) -> Result<Vec<ModuleBytes>, CompileOrVerifyError> {
+    let data: &[u8] = root;
+    let base = data.as_ptr() as usize;
+    let raw_chunks = decode_ibxb(data)
+        .map_err(|e| CompileOrVerifyError::Native(format!("Invalid IBXB bundle: {e}")))?;
+    let mut chunks = Vec::with_capacity(raw_chunks.len());
+    for (idx, slice) in raw_chunks.into_iter().enumerate() {
+        ibex_bc::verify_module_header(slice).map_err(|e| {
+            CompileOrVerifyError::Native(format!("Invalid IBC chunk {idx} in IBXB bundle: {e}"))
+        })?;
+        let off = (slice.as_ptr() as usize) - base;
+        let chunk = root
+            .slice(off..off + slice.len())
+            .ok_or_else(|| CompileOrVerifyError::Native(format!("IBXB chunk {idx} out of bounds")))?;
+        chunks.push(chunk);
     }
+    Ok(chunks)
+}
 
+fn compile_js_source_chunks(
+    data: &[u8],
+    source_url: &str,
+) -> Result<Vec<ModuleBytes>, CompileOrVerifyError> {
     #[cfg(feature = "compiler")]
     {
         let source = std::str::from_utf8(data).map_err(|_| {
@@ -54,17 +72,50 @@ fn compile_or_validate_ibc(data: &[u8], source_url: &str) -> Result<Vec<u8>, Com
         if !source_url.is_empty() {
             opts.filename = source_url.to_string();
         }
-        ibex_compile::compile_source(source, &opts)
-            .map_err(|e| CompileOrVerifyError::Syntax(e.to_string()))
+        let chunks = ibex_compile::compile_script_chunks(source, &opts)
+            .map_err(|e| CompileOrVerifyError::Syntax(e.to_string()))?;
+        Ok(chunks.into_iter().map(ModuleBytes::from).collect())
     }
 
     #[cfg(not(feature = "compiler"))]
     {
-        let _ = source_url;
+        let _ = (data, source_url);
         Err(CompileOrVerifyError::Native(
-            "ibex-jsi built without the `compiler` feature; only precompiled .ibc bytecode is supported".into(),
+            "ibex-jsi built without the `compiler` feature; only precompiled .ibc/.ibxb bytecode is supported".into(),
         ))
     }
+}
+
+fn compile_or_validate_ibc_chunks(
+    data: &[u8],
+    source_url: &str,
+) -> Result<Vec<ModuleBytes>, CompileOrVerifyError> {
+    if data.len() >= IBXB_MAGIC.len() && data[..IBXB_MAGIC.len()] == IBXB_MAGIC {
+        let root = ModuleBytes::from(data);
+        return decode_ibxb_chunks(&root);
+    }
+    if data.len() >= IBC_MAGIC.len() && data[..IBC_MAGIC.len()] == IBC_MAGIC {
+        ibex_bc::verify_module_header(data)
+            .map_err(|e| CompileOrVerifyError::Native(format!("Invalid IBC bytecode: {e}")))?;
+        return Ok(vec![ModuleBytes::from(data)]);
+    }
+    compile_js_source_chunks(data, source_url)
+}
+
+fn compile_or_validate_module_bytes(
+    root: ModuleBytes,
+    source_url: &str,
+) -> Result<Vec<ModuleBytes>, CompileOrVerifyError> {
+    let data: &[u8] = &root;
+    if data.len() >= IBXB_MAGIC.len() && data[..IBXB_MAGIC.len()] == IBXB_MAGIC {
+        return decode_ibxb_chunks(&root);
+    }
+    if data.len() >= IBC_MAGIC.len() && data[..IBC_MAGIC.len()] == IBC_MAGIC {
+        ibex_bc::verify_module_header(data)
+            .map_err(|e| CompileOrVerifyError::Native(format!("Invalid IBC bytecode: {e}")))?;
+        return Ok(vec![root]);
+    }
+    compile_js_source_chunks(data, source_url)
 }
 
 #[cfg_attr(not(feature = "compiler"), allow(dead_code))]
@@ -225,7 +276,7 @@ fn install_base64_globals(vm: &mut Vm) -> Result<(), ()> {
 pub unsafe extern "C" fn ibex_jsi_runtime_create(max_heap_bytes: usize) -> *mut IbexJsiRuntime {
     let cfg = VmConfig {
         lockdown: false,
-        adaptive_nursery: true,
+        adaptive_nursery: false,
         max_heap_bytes: if max_heap_bytes > 0 {
             max_heap_bytes
         } else {
@@ -242,8 +293,16 @@ pub unsafe extern "C" fn ibex_jsi_runtime_create(max_heap_bytes: usize) -> *mut 
     // reclaims unreachable entries promptly.
     // @ref LLP 0038#4-gc-reclamation-and-finalization -- high live NativeState ceiling
     vm.set_max_caps(1_048_576);
+    vm.set_cap_gc_floor(16_384);
     let ext_slack = (vm.heap.max_heap_bytes / 16).min(16 * 1024 * 1024);
     vm.heap.set_external_gc_slack(ext_slack);
+    // Proactively compact old gen and release retired semi-space pages on mobile/RN heaps
+    // so steady-state phys_footprint (including tenured NativeState/ShadowNode payloads)
+    // stays bounded without shrinking the hard OOM ceiling or firing during small commits.
+    let compact_floor = (vm.heap.max_heap_bytes / 16)
+        .clamp(16 * 1024 * 1024, 24 * 1024 * 1024)
+        .min(vm.heap.max_heap_bytes / 2);
+    vm.heap.set_old_compact_floor(compact_floor);
     let error_brand_atom = vm.roots.atoms.intern_internal("\0@error");
     let error_name_atom = vm.roots.atoms.intern_internal("Error");
     let _ = vm.get_atom_str_cell(error_name_atom);
@@ -477,6 +536,47 @@ pub unsafe extern "C" fn ibex_jsi_global(rt: *mut IbexJsiRuntime) -> IbexJsiHand
     rt.pin_value(global)
 }
 
+unsafe fn take_external_module_bytes(
+    data: *const u8,
+    len: usize,
+    drop_fn: Option<crate::host_bridge::IbexJsiDestroyFn>,
+    drop_ctx: *mut c_void,
+) -> Result<ModuleBytes, ()> {
+    if let Some(drop_fn) = drop_fn {
+        if (data.is_null() && len != 0) || len > isize::MAX as usize {
+            unsafe { drop_fn(drop_ctx) };
+            return Err(());
+        }
+        Ok(unsafe { ModuleBytes::from_external(data, len, drop_fn, drop_ctx) })
+    } else if (data.is_null() && len != 0) || len > isize::MAX as usize {
+        Err(())
+    } else {
+        let slice = if len == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(data, len) }
+        };
+        Ok(ModuleBytes::from(slice))
+    }
+}
+
+unsafe fn eval_chunks(
+    rt: &IbexJsiRuntime,
+    chunks: Vec<ModuleBytes>,
+    out: *mut IbexJsiValue,
+    err: *mut IbexJsiError,
+) -> u32 {
+    let mut last_val = Value::UNDEFINED;
+    for ibc in chunks {
+        match rt.vm_mut().run_script_bytes(ibc, false, Value::UNDEFINED) {
+            Ok(v) => last_val = v,
+            Err(vm_err) => return unsafe { set_vm_error(rt, err, vm_err) },
+        }
+    }
+    unsafe { *out = rt.box_value(last_val) };
+    IBEX_JSI_OK
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ibex_jsi_eval(
     rt: *mut IbexJsiRuntime,
@@ -487,7 +587,7 @@ pub unsafe extern "C" fn ibex_jsi_eval(
     out: *mut IbexJsiValue,
     err: *mut IbexJsiError,
 ) -> u32 {
-    if rt.is_null() || out.is_null() || (data.is_null() && len != 0) {
+    if rt.is_null() || out.is_null() || (data.is_null() && len != 0) || len > isize::MAX as usize {
         return unsafe { set_native_error(err, "Invalid argument to eval") };
     }
     let rt = unsafe { &*rt };
@@ -498,8 +598,8 @@ pub unsafe extern "C" fn ibex_jsi_eval(
         unsafe { std::slice::from_raw_parts(data, len) }
     };
     let url = read_source_url(source_url, source_url_len);
-    let ibc = match compile_or_validate_ibc(bytes, &url) {
-        Ok(ibc) => ibc,
+    let chunks = match compile_or_validate_ibc_chunks(bytes, &url) {
+        Ok(chunks) => chunks,
         Err(CompileOrVerifyError::Syntax(msg)) => {
             let js_err = rt.vm_mut().make_syntax_error(&msg);
             return unsafe { set_js_error(rt, err, js_err) };
@@ -508,13 +608,67 @@ pub unsafe extern "C" fn ibex_jsi_eval(
             return unsafe { set_native_error(err, &msg) };
         }
     };
-    match rt.vm_mut().run_script(ibc, false, Value::UNDEFINED) {
-        Ok(v) => {
-            unsafe { *out = rt.box_value(v) };
-            IBEX_JSI_OK
-        }
-        Err(vm_err) => unsafe { set_vm_error(rt, err, vm_err) },
+    unsafe { eval_chunks(rt, chunks, out, err) }
+}
+
+/// Evaluate precompiled `.ibc` / `IBXB` bytecode (or JS source when `compiler` is enabled)
+/// without copying an immutable external buffer.
+///
+/// Ownership: when `drop_fn` is non-null, Rust unconditionally takes ownership of `(drop_fn,
+/// drop_ctx)` on entry and invokes `drop_fn(drop_ctx)` once no loaded module references the
+/// buffer (or immediately before returning on any error, including invalid arguments).
+///
+/// @ref LLP 0038#2-c-abi-ownership-rules -- zero-copy external bytecode buffer ownership
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibex_jsi_eval_buffer(
+    rt: *mut IbexJsiRuntime,
+    data: *const u8,
+    len: usize,
+    drop_fn: Option<crate::host_bridge::IbexJsiDestroyFn>,
+    drop_ctx: *mut c_void,
+    source_url: *const c_char,
+    source_url_len: usize,
+    out: *mut IbexJsiValue,
+    err: *mut IbexJsiError,
+) -> u32 {
+    let Ok(root) = (unsafe { take_external_module_bytes(data, len, drop_fn, drop_ctx) }) else {
+        return unsafe { set_native_error(err, "Invalid argument to eval_buffer") };
+    };
+    if rt.is_null() || out.is_null() {
+        drop(root);
+        return unsafe { set_native_error(err, "Invalid argument to eval_buffer") };
     }
+    let rt = unsafe { &*rt };
+    rt.drain_released_handles();
+    let url = read_source_url(source_url, source_url_len);
+    let chunks = match compile_or_validate_module_bytes(root, &url) {
+        Ok(chunks) => chunks,
+        Err(CompileOrVerifyError::Syntax(msg)) => {
+            let js_err = rt.vm_mut().make_syntax_error(&msg);
+            return unsafe { set_js_error(rt, err, js_err) };
+        }
+        Err(CompileOrVerifyError::Native(msg)) => {
+            return unsafe { set_native_error(err, &msg) };
+        }
+    };
+    unsafe { eval_chunks(rt, chunks, out, err) }
+}
+
+unsafe fn prepare_chunks(
+    chunks: Vec<ModuleBytes>,
+    err: *mut IbexJsiError,
+) -> *mut IbexJsiPreparedScript {
+    let mut modules = Vec::with_capacity(chunks.len());
+    for ibc_bytes in chunks {
+        match ibex_vm::VerifiedModule::from_module_bytes(ibc_bytes) {
+            Ok(module) => modules.push(module),
+            Err(e) => {
+                unsafe { set_native_error(err, &e.to_string()) };
+                return ptr::null_mut();
+            }
+        }
+    }
+    Box::into_raw(Box::new(IbexJsiPreparedScript { modules }))
 }
 
 #[unsafe(no_mangle)]
@@ -526,7 +680,7 @@ pub unsafe extern "C" fn ibex_jsi_prepare(
     source_url_len: usize,
     err: *mut IbexJsiError,
 ) -> *mut IbexJsiPreparedScript {
-    if rt.is_null() || (data.is_null() && len != 0) {
+    if rt.is_null() || (data.is_null() && len != 0) || len > isize::MAX as usize {
         unsafe { set_native_error(err, "Invalid argument to prepare") };
         return ptr::null_mut();
     }
@@ -537,24 +691,64 @@ pub unsafe extern "C" fn ibex_jsi_prepare(
         unsafe { std::slice::from_raw_parts(data, len) }
     };
     let url = read_source_url(source_url, source_url_len);
-    match compile_or_validate_ibc(bytes, &url) {
-        Ok(ibc_bytes) => match ibex_vm::VerifiedModule::from_bytes(ibc_bytes) {
-            Ok(module) => Box::into_raw(Box::new(IbexJsiPreparedScript { module })),
-            Err(e) => {
-                unsafe { set_native_error(err, &e.to_string()) };
-                ptr::null_mut()
-            }
-        },
+    let chunks = match compile_or_validate_ibc_chunks(bytes, &url) {
+        Ok(chunks) => chunks,
         Err(CompileOrVerifyError::Syntax(msg)) => {
             let js_err = rt.vm_mut().make_syntax_error(&msg);
             unsafe { set_js_error(rt, err, js_err) };
-            ptr::null_mut()
+            return ptr::null_mut();
         }
         Err(CompileOrVerifyError::Native(msg)) => {
             unsafe { set_native_error(err, &msg) };
-            ptr::null_mut()
+            return ptr::null_mut();
         }
+    };
+    unsafe { prepare_chunks(chunks, err) }
+}
+
+/// Prepare precompiled `.ibc` / `IBXB` bytecode (or JS source when `compiler` is enabled)
+/// without copying an immutable external buffer.
+///
+/// Ownership: when `drop_fn` is non-null, Rust unconditionally takes ownership of `(drop_fn,
+/// drop_ctx)` on entry and invokes `drop_fn(drop_ctx)` once no prepared script or loaded module
+/// references the buffer (or immediately before returning on any error).
+///
+/// @ref LLP 0038#2-c-abi-ownership-rules -- zero-copy external bytecode buffer ownership
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibex_jsi_prepare_buffer(
+    rt: *mut IbexJsiRuntime,
+    data: *const u8,
+    len: usize,
+    drop_fn: Option<crate::host_bridge::IbexJsiDestroyFn>,
+    drop_ctx: *mut c_void,
+    source_url: *const c_char,
+    source_url_len: usize,
+    err: *mut IbexJsiError,
+) -> *mut IbexJsiPreparedScript {
+    let Ok(root) = (unsafe { take_external_module_bytes(data, len, drop_fn, drop_ctx) }) else {
+        unsafe { set_native_error(err, "Invalid argument to prepare_buffer") };
+        return ptr::null_mut();
+    };
+    if rt.is_null() {
+        drop(root);
+        unsafe { set_native_error(err, "Invalid argument to prepare_buffer") };
+        return ptr::null_mut();
     }
+    let rt = unsafe { &*rt };
+    let url = read_source_url(source_url, source_url_len);
+    let chunks = match compile_or_validate_module_bytes(root, &url) {
+        Ok(chunks) => chunks,
+        Err(CompileOrVerifyError::Syntax(msg)) => {
+            let js_err = rt.vm_mut().make_syntax_error(&msg);
+            unsafe { set_js_error(rt, err, js_err) };
+            return ptr::null_mut();
+        }
+        Err(CompileOrVerifyError::Native(msg)) => {
+            unsafe { set_native_error(err, &msg) };
+            return ptr::null_mut();
+        }
+    };
+    unsafe { prepare_chunks(chunks, err) }
 }
 
 #[unsafe(no_mangle)]
@@ -569,14 +763,16 @@ pub unsafe extern "C" fn ibex_jsi_eval_prepared(
     }
     let rt = unsafe { &*rt };
     rt.drain_released_handles();
-    let module = unsafe { &(*script).module };
-    match rt.vm_mut().run_verified_script(module, false) {
-        Ok(v) => {
-            unsafe { *out = rt.box_value(v) };
-            IBEX_JSI_OK
+    let modules = unsafe { &(*script).modules };
+    let mut last_val = Value::UNDEFINED;
+    for module in modules {
+        match rt.vm_mut().run_verified_script(module, false) {
+            Ok(v) => last_val = v,
+            Err(vm_err) => return unsafe { set_vm_error(rt, err, vm_err) },
         }
-        Err(vm_err) => unsafe { set_vm_error(rt, err, vm_err) },
     }
+    unsafe { *out = rt.box_value(last_val) };
+    IBEX_JSI_OK
 }
 
 #[unsafe(no_mangle)]
@@ -1128,5 +1324,140 @@ mod tests {
             ibex_jsi_runtime_destroy(rt);
             ibex_jsi_sink_free(sink);
         }
+    }
+
+    #[cfg(feature = "compiler")]
+    #[test]
+    fn zero_copy_eval_and_prepare_buffer_ibc_and_ibxb() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct BufCtx {
+            data: Box<[u8]>,
+            drops: *const AtomicUsize,
+        }
+        unsafe extern "C" fn drop_buf(ctx: *mut c_void) {
+            let b = unsafe { Box::from_raw(ctx.cast::<BufCtx>()) };
+            unsafe { (*b.drops).fetch_add(1, Ordering::SeqCst) };
+        }
+
+        let opts = ibex_compile::CompileOptions::classic_script();
+        let ibc1 = ibex_compile::compile_source("globalThis.__zcA = 20;", &opts).unwrap();
+        let ibc2 = ibex_compile::compile_source("globalThis.__zcA + 22", &opts).unwrap();
+        let ibxb = ibex_bc::bundle::encode_ibxb(&[ibc1.clone(), ibc2]).unwrap();
+
+        let drops_single = AtomicUsize::new(0);
+        let drops_ibxb = AtomicUsize::new(0);
+        let drops_bad = AtomicUsize::new(0);
+        let drops_null_rt = AtomicUsize::new(0);
+
+        unsafe {
+            let rt = ibex_jsi_runtime_create(0);
+            let mut err = IbexJsiError::EMPTY;
+            let mut out = IbexJsiValue::UNDEFINED;
+
+            // 1. Single zero-copy IBC0 eval: buffer stays alive while runtime holds the module.
+            let c1 = Box::new(BufCtx {
+                data: ibc1.into_boxed_slice(),
+                drops: &drops_single as *const AtomicUsize,
+            });
+            let (p1, l1) = (c1.data.as_ptr(), c1.data.len());
+            assert_eq!(
+                ibex_jsi_eval_buffer(
+                    rt,
+                    p1,
+                    l1,
+                    Some(drop_buf),
+                    Box::into_raw(c1).cast(),
+                    ptr::null(),
+                    0,
+                    &mut out,
+                    &mut err
+                ),
+                IBEX_JSI_OK
+            );
+            assert_eq!(drops_single.load(Ordering::SeqCst), 0);
+
+            // 2. Zero-copy IBXB v1 prepare + eval: chunks slice root buffer without copying.
+            let c2 = Box::new(BufCtx {
+                data: ibxb.into_boxed_slice(),
+                drops: &drops_ibxb as *const AtomicUsize,
+            });
+            let (p2, l2) = (c2.data.as_ptr(), c2.data.len());
+            let prep = ibex_jsi_prepare_buffer(
+                rt,
+                p2,
+                l2,
+                Some(drop_buf),
+                Box::into_raw(c2).cast(),
+                ptr::null(),
+                0,
+                &mut err,
+            );
+            assert!(!prep.is_null());
+            assert_eq!(drops_ibxb.load(Ordering::SeqCst), 0);
+            assert_eq!(
+                ibex_jsi_eval_prepared(rt, prep, &mut out, &mut err),
+                IBEX_JSI_OK
+            );
+            assert_eq!(out.kind, IBEX_JSI_NUMBER);
+            assert_eq!(out.data.number, 42.0);
+            ibex_jsi_prepared_free(prep);
+            // Runtime still holds loaded chunk modules referencing c2.
+            assert_eq!(drops_ibxb.load(Ordering::SeqCst), 0);
+
+            // 3. Invalid IBXB buffer must still invoke drop_fn exactly once on error.
+            let c3 = Box::new(BufCtx {
+                data: b"IBXB\x01\x00\x00\x00\x01\x00\x00\x00\xff\x00\x00\x00"
+                    .to_vec()
+                    .into_boxed_slice(),
+                drops: &drops_bad as *const AtomicUsize,
+            });
+            let (p3, l3) = (c3.data.as_ptr(), c3.data.len());
+            assert_ne!(
+                ibex_jsi_eval_buffer(
+                    rt,
+                    p3,
+                    l3,
+                    Some(drop_buf),
+                    Box::into_raw(c3).cast(),
+                    ptr::null(),
+                    0,
+                    &mut out,
+                    &mut err
+                ),
+                IBEX_JSI_OK
+            );
+            assert_eq!(drops_bad.load(Ordering::SeqCst), 1);
+            ibex_jsi_error_free(&mut err);
+
+            // 4. Invalid argument (null runtime) also invokes drop_fn without leaking.
+            let c4 = Box::new(BufCtx {
+                data: b"1+1".to_vec().into_boxed_slice(),
+                drops: &drops_null_rt as *const AtomicUsize,
+            });
+            let (p4, l4) = (c4.data.as_ptr(), c4.data.len());
+            assert_ne!(
+                ibex_jsi_eval_buffer(
+                    ptr::null_mut(),
+                    p4,
+                    l4,
+                    Some(drop_buf),
+                    Box::into_raw(c4).cast(),
+                    ptr::null(),
+                    0,
+                    &mut out,
+                    &mut err
+                ),
+                IBEX_JSI_OK
+            );
+            assert_eq!(drops_null_rt.load(Ordering::SeqCst), 1);
+
+            ibex_jsi_error_free(&mut err);
+            ibex_jsi_runtime_destroy(rt);
+        }
+
+        // After runtime teardown, both external buffers are dropped exactly once.
+        assert_eq!(drops_single.load(Ordering::SeqCst), 1);
+        assert_eq!(drops_ibxb.load(Ordering::SeqCst), 1);
     }
 }

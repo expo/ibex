@@ -66,6 +66,7 @@ static constexpr uint8_t kKindMap           = 16;
 static constexpr uint8_t kKindSet           = 17;
 static constexpr uint8_t kKindRegExp        = 20;
 static constexpr uint8_t kKindProxy         = 21;
+static constexpr uint8_t kKindWeakRef       = 22;
 static constexpr uint8_t kKindStringSlice   = 23;
 
 static constexpr uint16_t kElemPackedDouble = 0;
@@ -172,6 +173,14 @@ struct PromiseCell {
   uint32_t props;
 };
 
+struct WeakRefCell {
+  CellHeader header;
+  uint32_t proto;
+  uint32_t target;
+  uint32_t props;
+  uint32_t pad;
+};
+
 struct ArrayBufferCell {
   CellHeader header; // extra = byte_len
   uint32_t ext_id;
@@ -255,6 +264,11 @@ static_assert(offsetof(PromiseCell, proto) == 8, "PromiseCell::proto offset mism
 static_assert(offsetof(PromiseCell, result) == 12, "PromiseCell::result offset mismatch");
 static_assert(offsetof(PromiseCell, reactions) == 16, "PromiseCell::reactions offset mismatch");
 static_assert(offsetof(PromiseCell, props) == 20, "PromiseCell::props offset mismatch");
+
+static_assert(sizeof(WeakRefCell) == 24, "WeakRefCell size mismatch");
+static_assert(offsetof(WeakRefCell, proto) == 8, "WeakRefCell::proto offset mismatch");
+static_assert(offsetof(WeakRefCell, target) == 12, "WeakRefCell::target offset mismatch");
+static_assert(offsetof(WeakRefCell, props) == 16, "WeakRefCell::props offset mismatch");
 
 static_assert(sizeof(ArrayBufferCell) == 32, "ArrayBufferCell size mismatch");
 static_assert(offsetof(ArrayBufferCell, ext_id) == 8, "ArrayBufferCell::ext_id offset mismatch");

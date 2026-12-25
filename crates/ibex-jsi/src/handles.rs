@@ -550,14 +550,24 @@ impl IbexJsiRuntime {
         if !self.can_clear_weak_refs() {
             return;
         }
-        let has_weak_resources = self.live_weak_resources.get() > 0;
-        if force || has_weak_resources {
+        let needs_weak_gc =
+            force || self.live_weak_resources.get() >= self.weak_sweep_threshold.get();
+        if needs_weak_gc {
             if self.vm_mut().clear_weak_refs().is_ok() {
                 self.sweep_weak_resources_after_gc();
             }
         } else {
-            self.last_major_gc.set(self.vm_ref().heap.major_gcs);
+            self.sweep_weak_resources_after_gc();
         }
+    }
+
+    /// True if the calling thread's stack pointer has entered the VM's native stack reserve
+    /// (`LLP 0019.003 §3.5`), catching pure-native re-entrancy cycles that bypass JS closure entry.
+    #[inline(always)]
+    pub(crate) fn native_stack_low(vm: &Vm) -> bool {
+        let marker = 0u8;
+        let here = (&raw const marker).addr();
+        here.wrapping_sub(vm.state.native_low) < vm.state.native_reserve
     }
 
     fn sweep_dead_host_functions(&self) -> usize {

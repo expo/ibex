@@ -12,9 +12,11 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <pthread.h>
 #include <string>
 #include <thread>
 #include <vector>
@@ -426,6 +428,215 @@ void testSynchronousJsOnNonOwnerThreadPreservesOwnerHandles() {
   std::printf("[pass] testSynchronousJsOnNonOwnerThreadPreservesOwnerHandles\n");
 }
 
+void testFastExtCallReceiverWeakRefAndNativeState() {
+  ibex::IbexRuntimeConfig cfg;
+  cfg.bindToCreatingThread = true;
+  auto rt = ibex::makeIbexRuntime(cfg);
+
+  // 1. Non-global receiver `this` on 0-arg, 2-arg, 4-arg HostFunctions (fastExtCall path),
+  //    including GC inside callback and both JSError + std::runtime_error exceptions.
+  auto recv = jsi::Object(*rt);
+  recv.setProperty(*rt, "base", 100.0);
+
+  auto fn0 = jsi::Function::createFromHostFunction(
+      *rt,
+      jsi::PropNameID::forAscii(*rt, "getBase"),
+      0,
+      [](jsi::Runtime& r, const jsi::Value& thisVal, const jsi::Value*, size_t count) {
+        assert(count == 0);
+        assert(thisVal.isObject());
+        auto obj = thisVal.asObject(r);
+        r.instrumentation().collectGarbage("");
+        return obj.getProperty(r, "base");
+      });
+  auto fn2 = jsi::Function::createFromHostFunction(
+      *rt,
+      jsi::PropNameID::forAscii(*rt, "addWithBase"),
+      2,
+      [](jsi::Runtime& r, const jsi::Value& thisVal, const jsi::Value* args, size_t count) {
+        assert(count == 2);
+        double base = thisVal.asObject(r).getProperty(r, "base").asNumber();
+        return jsi::Value(base + args[0].asNumber() + args[1].asNumber());
+      });
+  auto fn4 = jsi::Function::createFromHostFunction(
+      *rt,
+      jsi::PropNameID::forAscii(*rt, "sum4"),
+      4,
+      [](jsi::Runtime& r, const jsi::Value& thisVal, const jsi::Value* args, size_t count) {
+        assert(count == 4);
+        double sum = thisVal.asObject(r).getProperty(r, "base").asNumber();
+        for (size_t i = 0; i < count; ++i) {
+          sum += args[i].asNumber();
+        }
+        return jsi::Value(sum);
+      });
+  auto fnThrowJs = jsi::Function::createFromHostFunction(
+      *rt,
+      jsi::PropNameID::forAscii(*rt, "throwJs"),
+      0,
+      [](jsi::Runtime& r, const jsi::Value& thisVal, const jsi::Value*, size_t) -> jsi::Value {
+        assert(thisVal.isObject());
+        throw jsi::JSError(r, "boom-js");
+      });
+  auto fnThrowStd = jsi::Function::createFromHostFunction(
+      *rt,
+      jsi::PropNameID::forAscii(*rt, "throwStd"),
+      1,
+      [](jsi::Runtime&, const jsi::Value& thisVal, const jsi::Value*, size_t) -> jsi::Value {
+        assert(thisVal.isObject());
+        throw std::runtime_error("boom-std");
+      });
+
+  recv.setProperty(*rt, "getBase", std::move(fn0));
+  recv.setProperty(*rt, "addWithBase", std::move(fn2));
+  recv.setProperty(*rt, "sum4", std::move(fn4));
+  recv.setProperty(*rt, "throwJs", std::move(fnThrowJs));
+  recv.setProperty(*rt, "throwStd", std::move(fnThrowStd));
+  rt->global().setProperty(*rt, "mod", std::move(recv));
+
+  auto r0 = evalJs(*rt, "mod.getBase()");
+  assert(r0.isNumber() && r0.asNumber() == 100.0);
+  auto r2 = evalJs(*rt, "mod.addWithBase(12, 30)");
+  assert(r2.isNumber() && r2.asNumber() == 142.0);
+  auto r4 = evalJs(*rt, "mod.sum4(1, 2, 3, 4)");
+  assert(r4.isNumber() && r4.asNumber() == 110.0);
+  auto rErr = evalJs(*rt, R"(
+    let a = "", b = "";
+    try { mod.throwJs(); } catch (e) { a = e.message; }
+    try { mod.throwStd(1); } catch (e) { b = String(e); }
+    a + "|" + b + "|" + mod.addWithBase(5, 6);
+  )");
+  assert(rErr.isString());
+  std::string errStr = rErr.asString(*rt).utf8(*rt);
+  assert(errStr.find("boom-js|") == 0);
+  assert(errStr.find("boom-std") != std::string::npos);
+  assert(errStr.ends_with("|111"));
+
+  // 2. Inline WeakObject::lock (live and cleared after GC) + cached NativeState fast path.
+  std::atomic<int> destroyed{0};
+  auto state = std::make_shared<TrackingNativeState>(&destroyed);
+  auto plain = jsi::Object(*rt);
+  assert(!plain.hasNativeState(*rt));
+
+  std::unique_ptr<jsi::WeakObject> weak;
+  {
+    auto target = jsi::Object(*rt);
+    target.setProperty(*rt, "k", 777);
+    target.setNativeState(*rt, state);
+    assert(target.hasNativeState(*rt));
+    assert(target.getNativeState(*rt).get() == state.get());
+    for (int i = 0; i < 8; ++i) {
+      assert(target.hasNativeState(*rt));
+      assert(target.getNativeState(*rt).get() == state.get());
+    }
+    weak = std::make_unique<jsi::WeakObject>(*rt, target);
+    auto lockedLive = weak->lock(*rt);
+    assert(lockedLive.isObject());
+    assert(lockedLive.asObject(*rt).getProperty(*rt, "k").asNumber() == 777.0);
+    assert(lockedLive.asObject(*rt).getNativeState(*rt).get() == state.get());
+  }
+  state.reset();
+  rt->instrumentation().collectGarbage("");
+  auto lockedDead = weak->lock(*rt);
+  assert(lockedDead.isUndefined());
+  assert(destroyed.load(std::memory_order_seq_cst) == 1);
+
+  std::printf("[pass] testFastExtCallReceiverWeakRefAndNativeState\n");
+}
+
+struct RecursiveHostObject final : public jsi::HostObject {
+  jsi::Value get(jsi::Runtime& r, const jsi::PropNameID& name) override {
+    return r.global().getPropertyAsObject(r, "__recHo").getProperty(r, name);
+  }
+};
+
+struct StackTestArgs {
+  jsi::Runtime* rt;
+  bool ok;
+  std::string failure;
+};
+
+void* runStackOverflowChecks(void* arg) {
+  auto* ctx = static_cast<StackTestArgs*>(arg);
+  jsi::Runtime& rt = *ctx->rt;
+  ibex::bindIbexRuntimeToCurrentThread(rt);
+
+  auto hostCall = jsi::Function::createFromHostFunction(
+      rt,
+      jsi::PropNameID::forAscii(rt, "hostCall"),
+      1,
+      [](jsi::Runtime& r, const jsi::Value&, const jsi::Value* args, size_t count) {
+        assert(count >= 1);
+        return args[0].asObject(r).asFunction(r).call(r, args[0]);
+      });
+  rt.global().setProperty(rt, "__hostCall", std::move(hostCall));
+
+  auto hostSelf = jsi::Function::createFromHostFunction(
+      rt,
+      jsi::PropNameID::forAscii(rt, "hostSelf"),
+      0,
+      [](jsi::Runtime& r, const jsi::Value&, const jsi::Value*, size_t) {
+        return r.global().getPropertyAsFunction(r, "__hostSelf").call(r);
+      });
+  rt.global().setProperty(rt, "__hostSelf", std::move(hostSelf));
+
+  auto recHo = jsi::Object::createFromHostObject(rt, std::make_shared<RecursiveHostObject>());
+  rt.global().setProperty(rt, "__recHo", std::move(recHo));
+
+  auto res = evalJs(rt, R"(
+    const cases = {
+      hostFnToJs: function r() { return __hostCall(r); },
+      hostFnSelf: function () { return __hostSelf(); },
+      hostObjSelf: function () { return __recHo.loop; },
+      toJSON: function r() { return JSON.stringify({ toJSON: r }); },
+      map: function r() { return [1].map(r); },
+    };
+    const bad = [];
+    for (const k in cases) {
+      for (let i = 0; i < 2; i++) {
+        let name = "none";
+        try { cases[k](); } catch (e) { name = e && e.name ? e.name : String(e); }
+        if (name !== "RangeError") bad.push(k + "#" + i + ":" + name);
+      }
+    }
+    if ([3, 1, 2].sort((a, b) => a - b).join(",") !== "1,2,3") bad.push("after");
+    bad.join(";") || "ok";
+  )");
+  if (!res.isString() || res.asString(rt).utf8(rt) != "ok") {
+    ctx->ok = false;
+    ctx->failure = res.isString() ? res.asString(rt).utf8(rt) : "non-string";
+  } else {
+    ctx->ok = true;
+  }
+  return nullptr;
+}
+
+void testNativeStackOverflowThrowsRangeError() {
+  // React Native iOS JS threads use 1 MiB; debug/sanitized frames are several times larger.
+  size_t stackBytes = 4u << 20;
+  if (const char* env = std::getenv("IBEX_JSI_TEST_STACK_BYTES")) {
+    unsigned long parsed = std::strtoul(env, nullptr, 10);
+    if (parsed >= (512u << 10)) {
+      stackBytes = static_cast<size_t>(parsed);
+    }
+  }
+  // Create runtime on main thread and execute on a dedicated JS thread, matching React Native.
+  auto rt = ibex::makeIbexRuntime();
+  StackTestArgs args{rt.get(), false, ""};
+  pthread_attr_t attr;
+  assert(pthread_attr_init(&attr) == 0);
+  assert(pthread_attr_setstacksize(&attr, stackBytes) == 0);
+  pthread_t tid;
+  assert(pthread_create(&tid, &attr, &runStackOverflowChecks, &args) == 0);
+  assert(pthread_attr_destroy(&attr) == 0);
+  assert(pthread_join(tid, nullptr) == 0);
+  if (!args.ok) {
+    std::fprintf(stderr, "stack overflow test failed (%zu B): %s\n", stackBytes, args.failure.c_str());
+    assert(false);
+  }
+  std::printf("[pass] testNativeStackOverflowThrowsRangeError (%zu KiB)\n", stackBytes / 1024u);
+}
+
 } // namespace
 
 int main() {
@@ -435,6 +646,8 @@ int main() {
   testSerialQueueUnboundMultiThreadNoLeaks();
   testOffThreadHandleDropsDuringGcDrainAndTeardown();
   testSynchronousJsOnNonOwnerThreadPreservesOwnerHandles();
+  testFastExtCallReceiverWeakRefAndNativeState();
+  testNativeStackOverflowThrowsRangeError();
   std::printf("ALL C++ ADAPTER TESTS PASSED\n");
   return 0;
 }

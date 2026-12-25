@@ -145,8 +145,9 @@ fn native_states_exceed_4096_released_and_live() {
         let sink = ibex_jsi_runtime_clone_sink(rt);
         let mut err = IbexJsiError::EMPTY;
 
-        // 1. 12,000 short-lived objects + NativeState released immediately via sink.
-        const RELEASED_COUNT: usize = 12_000;
+        // 1. 20,000 short-lived objects + NativeState released immediately via sink
+        //    (exceeds the 16,384 tenured cap GC floor even under IBEX_GC_STRESS=1).
+        const RELEASED_COUNT: usize = 20_000;
         for i in 0..RELEASED_COUNT {
             let mut obj_h = 0;
             assert_eq!(
@@ -202,7 +203,7 @@ fn native_states_exceed_4096_released_and_live() {
         ibex_jsi_sink_free(sink);
     }
 
-    assert_eq!(drops.load(Ordering::SeqCst), 12_000 + 6_000);
+    assert_eq!(drops.load(Ordering::SeqCst), 20_000 + 6_000);
 }
 
 #[test]
@@ -848,5 +849,158 @@ fn fallback_native_state_lookup_and_replace_on_non_plain_objects() {
         ibex_jsi_runtime_destroy(rt);
         assert_eq!(drops.load(Ordering::SeqCst), 64);
         ibex_jsi_sink_free(sink);
+    }
+}
+
+#[cfg(feature = "compiler")]
+#[test]
+fn endless_native_recursion_throws_range_error_on_small_and_large_stacks() {
+    use ibex_jsi::error::{
+        IBEX_JSI_BORROWED_FLAG, IBEX_JSI_OBJECT, IBEX_JSI_STRING, ibex_jsi_bytes_free,
+    };
+    use ibex_jsi::handles::IbexJsiRuntime;
+    use ibex_jsi::host_bridge::ibex_jsi_function_call;
+    use ibex_jsi::ibex_jsi_global;
+    use ibex_jsi::objects::ibex_jsi_object_set_prop;
+    use ibex_jsi::values::ibex_jsi_string_utf8;
+
+    // React Native iOS JS threads use 1 MiB; debug frames are several times larger.
+    const SMALL_STACK: usize = if cfg!(debug_assertions) {
+        4 << 20
+    } else {
+        1 << 20
+    };
+
+    unsafe extern "C" fn host_call_arg(
+        user_data: *mut c_void,
+        _this: IbexJsiValue,
+        args: *const IbexJsiValue,
+        argc: usize,
+        out_res: *mut IbexJsiValue,
+        out_err: *mut IbexJsiError,
+    ) {
+        let rt = user_data.cast::<IbexJsiRuntime>();
+        let arg0 = if argc > 0 && !args.is_null() {
+            unsafe { *args }
+        } else {
+            IbexJsiValue::UNDEFINED
+        };
+        let is_borrowed = (arg0.kind & IBEX_JSI_BORROWED_FLAG) != 0;
+        let base_kind = arg0.kind & !IBEX_JSI_BORROWED_FLAG;
+        let fn_h = if base_kind == IBEX_JSI_OBJECT {
+            unsafe { arg0.data.handle }
+        } else {
+            0
+        };
+        let mut call_err = IbexJsiError::EMPTY;
+        let mut ret = IbexJsiValue::UNDEFINED;
+        let st = unsafe {
+            ibex_jsi_function_call(rt, fn_h, IbexJsiValue::UNDEFINED, &arg0, 1, &mut ret, &mut call_err)
+        };
+        if fn_h != 0 && !is_borrowed {
+            let sink = unsafe { ibex_jsi_runtime_clone_sink(rt) };
+            unsafe { ibex_jsi_sink_release_handle(sink, fn_h) };
+            unsafe { ibex_jsi_sink_free(sink) };
+        }
+        if st != IBEX_JSI_OK {
+            unsafe { *out_err = call_err };
+        } else {
+            unsafe { *out_res = ret };
+        }
+    }
+
+    struct SendRt(*mut IbexJsiRuntime);
+    unsafe impl Send for SendRt {}
+
+    for stack in [SMALL_STACK, 16 << 20] {
+        // Create runtime on caller thread and run JS on a dedicated thread, as React Native does.
+        let rt = unsafe { ibex_jsi_runtime_create(0) };
+        let send_rt = SendRt(rt);
+        let result = std::thread::Builder::new()
+            .stack_size(stack)
+            .spawn(move || unsafe {
+                let rt = { send_rt }.0;
+                let sink = ibex_jsi_runtime_clone_sink(rt);
+                let mut err = IbexJsiError::EMPTY;
+                let mut fn_h = 0u64;
+                let name = b"hostCall";
+                let mut name_h = 0u64;
+                assert_eq!(
+                    ibex_jsi_propname_from_ascii(
+                        rt,
+                        name.as_ptr().cast(),
+                        name.len(),
+                        &mut name_h,
+                        &mut err,
+                    ),
+                    IBEX_JSI_OK
+                );
+                assert_ne!(name_h, 0);
+                assert_eq!(
+                    ibex_jsi_host_function_create(
+                        rt,
+                        name_h,
+                        1,
+                        rt.cast(),
+                        Some(host_call_arg),
+                        None,
+                        &mut fn_h,
+                        &mut err,
+                    ),
+                    IBEX_JSI_OK
+                );
+                let global_h = ibex_jsi_global(rt);
+                assert_eq!(
+                    ibex_jsi_object_set_prop(
+                        rt,
+                        global_h,
+                        name_h,
+                        IbexJsiValue::from_handle(IBEX_JSI_OBJECT, fn_h),
+                        &mut err,
+                    ),
+                    IBEX_JSI_OK
+                );
+                ibex_jsi_sink_release_handle(sink, name_h);
+                ibex_jsi_sink_release_handle(sink, fn_h);
+                ibex_jsi_sink_release_handle(sink, global_h);
+
+                let script = br#"
+                    const ways = {
+                        hostFn: function r() { return hostCall(r); },
+                        toJSON: function r() { return JSON.stringify({ toJSON: r }); },
+                        map: function r() { return [1].map(r); },
+                    };
+                    const bad = [];
+                    for (const k in ways) {
+                        for (let i = 0; i < 2; i++) {
+                            let errName = "none";
+                            try { ways[k](); } catch (e) { errName = e && e.name ? e.name : String(e); }
+                            if (errName !== "RangeError") bad.push(k + ":" + errName);
+                        }
+                    }
+                    if ([3, 1, 2].sort((a, b) => a - b).join(",") !== "1,2,3") bad.push("after");
+                    bad.join(";") || "ok";
+                "#;
+                let mut out = IbexJsiValue::UNDEFINED;
+                assert_eq!(
+                    ibex_jsi_eval(rt, script.as_ptr(), script.len(), ptr::null(), 0, &mut out, &mut err),
+                    IBEX_JSI_OK
+                );
+                assert_eq!(out.kind, IBEX_JSI_STRING);
+                let bytes = ibex_jsi_string_utf8(rt, out.data.handle);
+                let s = std::str::from_utf8(std::slice::from_raw_parts(bytes.data, bytes.len))
+                    .unwrap()
+                    .to_owned();
+                ibex_jsi_bytes_free(bytes);
+                ibex_jsi_sink_release_handle(sink, out.data.handle);
+                ibex_jsi_error_free(&mut err);
+                ibex_jsi_runtime_destroy(rt);
+                ibex_jsi_sink_free(sink);
+                s
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(result, "ok", "failed at stack size {stack}");
     }
 }

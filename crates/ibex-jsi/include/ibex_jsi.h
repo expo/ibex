@@ -189,10 +189,35 @@ uint32_t ibex_jsi_eval(
     size_t source_url_len,
     IbexJsiValue* out,
     IbexJsiError* err);
+/* Zero-copy evaluation for immutable external `.ibc` / `IBXB` buffers.
+ * When `drop_fn` is non-null, Rust unconditionally takes ownership of `(drop_fn, drop_ctx)`
+ * on entry and invokes `drop_fn(drop_ctx)` once no loaded module references the buffer
+ * (or immediately before returning on any error, including invalid arguments). */
+uint32_t ibex_jsi_eval_buffer(
+    IbexJsiRuntime* rt,
+    const uint8_t* data,
+    size_t len,
+    IbexJsiDestroyFn drop_fn,
+    void* drop_ctx,
+    const char* source_url,
+    size_t source_url_len,
+    IbexJsiValue* out,
+    IbexJsiError* err);
 IbexJsiPreparedScript* ibex_jsi_prepare(
     IbexJsiRuntime* rt,
     const uint8_t* data,
     size_t len,
+    const char* source_url,
+    size_t source_url_len,
+    IbexJsiError* err);
+/* Zero-copy preparation for immutable external `.ibc` / `IBXB` buffers.
+ * Same unconditional `(drop_fn, drop_ctx)` ownership rule as `ibex_jsi_eval_buffer`. */
+IbexJsiPreparedScript* ibex_jsi_prepare_buffer(
+    IbexJsiRuntime* rt,
+    const uint8_t* data,
+    size_t len,
+    IbexJsiDestroyFn drop_fn,
+    void* drop_ctx,
     const char* source_url,
     size_t source_url_len,
     IbexJsiError* err);
@@ -794,6 +819,12 @@ uint32_t ibex_jsi_fast_instance_of_raw(
     uint32_t* out_proto_slot,
     uint32_t* out_epoch,
     IbexJsiError* err);
+bool ibex_jsi_fast_native_state_has_raw(
+    const IbexJsiRuntime* rt,
+    uint64_t obj_raw);
+void* ibex_jsi_fast_native_state_get_raw(
+    const IbexJsiRuntime* rt,
+    uint64_t obj_raw);
 
 typedef uint64_t (*IbexJsiFastExtCallFn)(
     void* ctx,

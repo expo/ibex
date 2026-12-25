@@ -56,6 +56,9 @@ pub fn fast_host_object_get(
     atom: u32,
     _receiver: Value,
 ) -> Result<Value, Value> {
+    if IbexJsiRuntime::native_stack_low(vm) {
+        return Err(vm.make_range_error("Maximum call stack size exceeded"));
+    }
     let Some(rt) = IbexJsiRuntime::from_vm_fast(vm) else {
         return Err(vm.make_type_error("IbexJsiRuntime is no longer active"));
     };
@@ -104,6 +107,9 @@ pub fn fast_host_object_set(
     val: Value,
     receiver: Value,
 ) -> Result<bool, Value> {
+    if IbexJsiRuntime::native_stack_low(vm) {
+        return Err(vm.make_range_error("Maximum call stack size exceeded"));
+    }
     // If this HostObject sits on `receiver`'s prototype chain (as React Native's
     // TurboModuleBinding does with `jsRepresentation.__proto__ = hostObject`),
     // setting a property on `receiver` must define an own property on `receiver`
@@ -206,6 +212,9 @@ fn host_object_trap_dispatch(
     args: &[Value],
     op_id: u16,
 ) -> Result<Value, Value> {
+    if IbexJsiRuntime::native_stack_low(vm) {
+        return Err(vm.make_range_error("Maximum call stack size exceeded"));
+    }
     let Some(rt) = IbexJsiRuntime::from_vm_fast(vm) else {
         return Err(vm.make_type_error("IbexJsiRuntime is no longer active"));
     };
