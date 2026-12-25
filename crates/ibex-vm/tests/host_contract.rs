@@ -559,7 +559,15 @@ fn tier2_minor_gc_reclaims_young_callbacks_and_keeps_transitive_captures() {
     let mut vm = Vm::new(VmConfig::default()).unwrap();
     vm.heap.gc_stress = false;
     vm.run_module(compile_js(r#"
-        globalThis.early = Promise.withResolvers();
+        // Only the resolvers given to a thenable still use the callback table.
+        globalThis.deferred = () => {
+            const d = {};
+            d.promise = new Promise(settle => settle({
+                then(resolve, reject) { d.resolve = resolve; d.reject = reject; },
+            }));
+            return d;
+        };
+        globalThis.early = deferred();
         globalThis.calls = [];
         early.promise.then(v => calls.push(v));
     "#)).unwrap();
@@ -570,11 +578,10 @@ fn tier2_minor_gc_reclaims_young_callbacks_and_keeps_transitive_captures() {
     };
     minor(&mut vm);
     vm.run_module(compile_js(r#"
-        // Promise.withResolvers always takes the callback table path, including on JIT hosts.
-        for (let i = 0; i < 200; i++) Promise.withResolvers();
+        for (let i = 0; i < 200; i++) deferred();
         globalThis.key = {};
         globalThis.map = new WeakMap();
-        globalThis.last = Promise.withResolvers();
+        globalThis.last = deferred();
         const p = new Promise((resolve, reject) => {
             map.set(key, resolve.bind(null, last.promise));
             globalThis.lateReject = reject;
@@ -590,7 +597,7 @@ fn tier2_minor_gc_reclaims_young_callbacks_and_keeps_transitive_captures() {
     vm.run_module(compile_js(r#"
         early.resolve(10);
         map.get(key)();
-        for (let i = 0; i < 200; i++) Promise.withResolvers();
+        for (let i = 0; i < 200; i++) deferred();
     "#)).unwrap();
     minor(&mut vm);
     vm.run_module(compile_js(r#"

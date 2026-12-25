@@ -299,7 +299,8 @@ static int ibex_try_array_shift_fast(
     memcpy(&aproto, arr + 8, 4); memcpy(&st_off, arr + 12, 4); memcpy(&aprops, arr + 16, 4);
     if (__builtin_expect(aprops != 0u || aproto != vm->array_proto, 0)) return 0;
     if (alen == 0u) { *out_res = ETAG_UNDEFINED; return 1; }
-    if (alen > 64u || st_off == 0u) return 0;
+    /* The Rust path charges fuel for the move from 1,024 elements on. */
+    if (alen >= 1024u || st_off == 0u) return 0;
     uint32_t ek = ameta >> 16;
     uint8_t *st = cage + st_off;
     uint32_t st_len; memcpy(&st_len, st + 8, 4);

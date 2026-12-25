@@ -406,6 +406,30 @@ fn job_slice_renewal_matches_settlement_charge_and_fresh_grant() {
     }
 }
 
+/// @ref LLP 0007.020#24-asyncpromise-c-pipeline-dispatch_callincc-dispatchc-dispatch_fast_w18c-promisers-promise_es2024rs-abirs-dispatch_abih — both resolvers share one decision
+#[test]
+fn capability_resolvers_settle_once() {
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+    let ctor = Value::from_object(vm.roots.intrinsics.promise_ctor);
+    let inner = crate::promise_es2024::new_promise_capability(&mut vm, ctor).unwrap();
+    let held = vm.push_root(inner.promise);
+    vm.push_root(inner.resolve);
+    let outer = crate::promise_es2024::new_promise_capability(&mut vm, ctor).unwrap();
+    vm.push_root(outer.promise);
+    vm.push_root(outer.reject);
+    // Adopting a pending promise decides the outer one before it settles.
+    let adopted = vm.root_at(held);
+    vm.call_value(outer.resolve, Value::UNDEFINED, &[adopted]).unwrap();
+    let reject = vm.root_at(held + 3);
+    vm.call_value(reject, Value::UNDEFINED, &[Value::from_f64(9.0)]).unwrap();
+    let resolve = vm.root_at(held + 1);
+    vm.call_value(resolve, Value::UNDEFINED, &[Value::from_f64(4.0)]).unwrap();
+    drain_microtasks(&mut vm).unwrap();
+    let outer = vm.root_at(held + 2);
+    assert_eq!(promise_state_and_val(&vm, outer), (PROMISE_FULFILLED, Value::from_f64(4.0)));
+    vm.pop_roots(held);
+}
+
 #[test]
 fn finally_keeps_both_reactions_and_the_same_pause_boundaries() {
     let source = r#"
