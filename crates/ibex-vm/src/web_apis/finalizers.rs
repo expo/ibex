@@ -7,8 +7,8 @@ const REGISTER: u32 = 141;
 pub(super) const LAST: u32 = 142;
 const BRAND: &str = "FinalizationRegistryCells";
 
-pub(super) fn install(vm: &mut Vm) -> Result<HeapPtr32, OutOfMemory> {
-    install_class(
+pub(super) fn build_detached(vm: &mut Vm) -> Result<(HeapPtr32, HeapPtr32), OutOfMemory> {
+    install::build_class_detached(
         vm,
         "FinalizationRegistry",
         FIRST,

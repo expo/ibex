@@ -250,6 +250,9 @@ pub(crate) fn inherited_put(
                 }
                 return Ok(false);
             }
+            if cur == vm.roots.intrinsics.global_obj && vm.has_pending_lazy_global(atom) {
+                return Ok(false);
+            }
             if boxed_string_atom(vm, Value::from_object(cur), atom).is_some() {
                 return crate::object::reject_read_only(vm, receiver, atom, strict).map(|()| true);
             }

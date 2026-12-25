@@ -440,11 +440,9 @@ pub fn init_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
     let ac_props = unsafe { (*(vm.heap.ptr_to_raw(vm.roots.intrinsics.array_ctor) as *const ibex_heap::NativeFnCell)).props };
     if !ac_props.is_null() { crate::object::mark_as_prototype_chain(vm, ac_props); }
 
-    // Optional link-time ES2024 subsystems (dead-stripped under `--aot-size` when unreferenced)
+    // Optional link-time ES2024 subsystems (dead-stripped under `--aot-size` when unreferenced;
+    // `Date` is materialized lazily via `lazy_globals`).
     if let Some(h) = vm.subsystems.json {
-        (h.init)(vm)?;
-    }
-    if let Some(h) = vm.subsystems.date {
         (h.init)(vm)?;
     }
     if let Some(h) = vm.subsystems.regexp {
@@ -502,29 +500,9 @@ pub fn init_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
     def_method(vm, vm.roots.intrinsics.bigint_ctor, "asIntN", BuiltinId::BigIntAsIntN)?;
     def_method(vm, vm.roots.intrinsics.bigint_ctor, "asUintN", BuiltinId::BigIntAsUintN)?;
 
-    // Proxy & Reflect
+    // Proxy (`Reflect` is materialized lazily via `lazy_globals`)
     vm.roots.intrinsics.proxy_ctor = alloc_native_fn(vm, BuiltinId::ProxyCtor as u32, "Proxy", 0)?;
     def_method(vm, vm.roots.intrinsics.proxy_ctor, "revocable", BuiltinId::ProxyRevocable)?;
-
-    let op = vm.roots.intrinsics.object_proto;
-    vm.roots.intrinsics.reflect_obj = alloc_object_with_proto(vm, op, 16)?;
-    for (n, id) in [
-        ("get", BuiltinId::ReflectGet),
-        ("set", BuiltinId::ReflectSet),
-        ("has", BuiltinId::ReflectHas),
-        ("deleteProperty", BuiltinId::ReflectDelete),
-        ("apply", BuiltinId::ReflectApply),
-        ("getPrototypeOf", BuiltinId::ReflectGetProto),
-        ("setPrototypeOf", BuiltinId::ReflectSetPrototypeOf),
-        ("ownKeys", BuiltinId::ReflectOwnKeys),
-        ("construct", BuiltinId::ReflectConstruct),
-        ("defineProperty", BuiltinId::ReflectDefineProperty),
-        ("getOwnPropertyDescriptor", BuiltinId::ReflectGetOwnPropertyDescriptor),
-        ("isExtensible", BuiltinId::ReflectIsExtensible),
-        ("preventExtensions", BuiltinId::ReflectPreventExtensions),
-    ] {
-        def_method(vm, vm.roots.intrinsics.reflect_obj, n, id)?;
-    }
 
     // Errors
     let err_name = vm.alloc_ascii(b"Error")?;
@@ -587,30 +565,7 @@ pub fn init_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
         }
         def_prop_attrs(vm, ctor_live, "prototype", Value::from_object(proto_live), false, false, false)?;
     }
-    // EvalError, URIError, AggregateError (subclasses of Error / Error.prototype)
-    for (name, id) in [
-        ("EvalError", BuiltinId::EvalErrorCtor),
-        ("URIError", BuiltinId::URIErrorCtor),
-        ("AggregateError", BuiltinId::AggregateErrorCtor),
-    ] {
-        let ep = vm.roots.intrinsics.error_proto;
-        let sub_proto = alloc_object_with_proto(vm, ep, 4)?;
-        let r_sp = vm.push_root(Value::from_object(sub_proto));
-        let sub_name = vm.alloc_ascii(name.as_bytes())?;
-        def_non_enum_val(vm, vm.root_at(r_sp).as_ptr().unwrap(), "name", Value::from_string(sub_name))?;
-        let empty = vm.alloc_ascii(b"")?;
-        def_non_enum_val(vm, vm.root_at(r_sp).as_ptr().unwrap(), "message", Value::from_string(empty))?;
-        let ctor = alloc_native_fn(vm, id as u32, name, 0)?;
-        let r_ctor = vm.push_root(Value::from_object(ctor));
-        let _ = crate::object::set_prototype_of(vm, vm.root_at(r_ctor).as_ptr().unwrap(), vm.roots.intrinsics.error_ctor);
-        let sp_val = vm.root_at(r_sp);
-        def_prop_attrs(vm, vm.root_at(r_ctor).as_ptr().unwrap(), "prototype", sp_val, false, false, false)?;
-        let ctor_val = vm.root_at(r_ctor);
-        def_non_enum_val(vm, vm.root_at(r_sp).as_ptr().unwrap(), "constructor", ctor_val)?;
-        let ctor_val = vm.root_at(r_ctor);
-        def_non_enum_val(vm, vm.roots.intrinsics.global_obj, name, ctor_val)?;
-        vm.pop_roots(r_sp);
-    }
+    // EvalError, URIError, and AggregateError are materialized lazily via `lazy_globals`.
 
     // Optional TypedArray / ArrayBuffer / DataView subsystem
     if let Some(h) = vm.subsystems.typed_array {
@@ -659,11 +614,6 @@ pub fn init_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
     def_non_enum_val(vm, vm.roots.intrinsics.global_obj, "BigInt", v)?;
     let v = Value::from_object(vm.roots.intrinsics.proxy_ctor);
     def_non_enum_val(vm, vm.roots.intrinsics.global_obj, "Proxy", v)?;
-    let v = Value::from_object(vm.roots.intrinsics.reflect_obj);
-    def_non_enum_val(vm, vm.roots.intrinsics.global_obj, "Reflect", v)?;
-    if let Some(h) = vm.subsystems.uri_clone {
-        (h.init)(vm)?;
-    }
     def_method(vm, vm.roots.intrinsics.global_obj, "eval", BuiltinId::Eval)?;
     let v = Value::from_object(vm.roots.intrinsics.console_obj);
     def_val(vm, vm.roots.intrinsics.global_obj, "console", v)?;
@@ -723,10 +673,9 @@ pub fn init_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
         }
     }
 
-    #[cfg(feature = "intl")]
-    crate::intl_bridge::init_intl_intrinsics(vm)?;
     #[cfg(feature = "web-apis")]
-    crate::web_apis::init_web_api_intrinsics(vm)?;
+    crate::web_apis::legacy::install_string_methods(vm)?;
+    vm.lazy_globals_mask = crate::lazy_globals::initial_mask(vm);
 
     // Pre-intern the 8 static `typeof` strings for zero-alloc inline `TypeOf`
     for (i, name) in [
@@ -745,6 +694,62 @@ pub fn init_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
         vm.roots.intrinsics.typeof_strs[i] = vm.alloc_ascii(name.as_bytes())?;
     }
     Ok(())
+}
+
+impl Vm {
+    pub(crate) fn init_after_empty(
+        &mut self,
+        lockdown: bool,
+        lazy: bool,
+    ) -> Result<(), crate::vm::VmError> {
+        self.roots.atoms = crate::string::AtomTable::new();
+        self.roots.atoms.set_limit(self.heap.max_heap_bytes);
+        self.wk = crate::vm::WellKnownAtoms::intern_all(&mut self.roots.atoms);
+        self.shapes = crate::shape::ShapeTable::new();
+        init_intrinsics(self).map_err(|_| crate::vm::VmError::OutOfMemory)?;
+        if !lazy {
+            self.materialize_all_lazy_globals()
+                .map_err(|_| crate::vm::VmError::OutOfMemory)?;
+        }
+        if lockdown {
+            self.lockdown_intrinsics();
+        } else {
+            for p in [
+                self.roots.intrinsics.object_proto,
+                self.roots.intrinsics.array_proto,
+                self.roots.intrinsics.string_proto,
+                self.roots.intrinsics.function_proto,
+                self.roots.intrinsics.number_proto,
+                self.roots.intrinsics.boolean_proto,
+                self.roots.intrinsics.map_proto,
+                self.roots.intrinsics.set_proto,
+                self.roots.intrinsics.regexp_proto,
+                self.roots.intrinsics.promise_proto,
+                self.roots.intrinsics.uint8_array_proto,
+                self.roots.intrinsics.int32_array_proto,
+                self.roots.intrinsics.float64_array_proto,
+                self.roots.intrinsics.base_iter_proto,
+                self.roots.intrinsics.array_iter_proto,
+                self.roots.intrinsics.string_iter_proto,
+                self.roots.intrinsics.map_iter_proto,
+                self.roots.intrinsics.set_iter_proto,
+                self.roots.intrinsics.regexp_str_iter_proto,
+                crate::es2024_ops::async_fn_proto(self),
+                crate::es2024_ops::generator_fn_proto(self),
+                crate::es2024_ops::async_generator_fn_proto(self),
+            ] {
+                if !p.is_null() {
+                    crate::object::mark_as_prototype_chain(self, p);
+                }
+            }
+        }
+        self.sync_atom_aux_bytes()
+            .map_err(|_| crate::vm::VmError::OutOfMemory)?;
+        self.sync_kernel_aux_bytes()
+            .map_err(|_| crate::vm::VmError::OutOfMemory)?;
+        self.sync_state_from_heap();
+        Ok(())
+    }
 }
 
 /// Dispatch small ES2024 prototype / meta-property builtins (`Boolean.prototype.toString`,

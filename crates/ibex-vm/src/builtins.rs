@@ -179,7 +179,10 @@ fn call_builtin_inner(
                 if hdr.kind() == Some(CellKind::Object) {
                     let sh = hdr.extra;
                     let atom = crate::es2024_wave2::to_property_key_atom(vm, raw_key)?;
-                    if crate::pic_cache::has_own_shape_property(vm, sh, raw_key, atom) {
+                    if crate::pic_cache::has_own_shape_property(vm, sh, raw_key, atom)
+                        || (ptr == vm.roots.intrinsics.global_obj
+                            && vm.has_pending_lazy_global(atom))
+                    {
                         return Ok(Value::TRUE);
                     }
                     let is_boxed_idx = !vm.roots.atoms.is_hidden_atom(atom)

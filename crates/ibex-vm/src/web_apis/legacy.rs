@@ -26,29 +26,40 @@ const HTML: &[(&str, &str, &str)] = &[
 ];
 pub(super) const LAST: u32 = HTML_START + HTML.len() as u32 - 1;
 
-pub(super) fn install(vm: &mut Vm) -> Result<(), OutOfMemory> {
-    let method = |vm: &mut Vm, name: &str, cap: u32| {
-        let f = alloc_native_fn(vm, BuiltinId::WebApi as u32, name, cap)?;
-        let target = match cap {
-            ESCAPE | UNESCAPE => vm.roots.intrinsics.global_obj,
-            GET_YEAR => vm.roots.intrinsics.date_proto,
-            _ => vm.roots.intrinsics.string_proto,
-        };
-        def_non_enum_val(vm, target, name, Value::from_object(f))
+fn install_one(vm: &mut Vm, name: &str, cap: u32) -> Result<(), OutOfMemory> {
+    let f = alloc_native_fn(vm, BuiltinId::WebApi as u32, name, cap)?;
+    let target = match cap {
+        ESCAPE | UNESCAPE => vm.roots.intrinsics.global_obj,
+        GET_YEAR => vm.roots.intrinsics.date_proto,
+        _ => vm.roots.intrinsics.string_proto,
     };
-    method(vm, "escape", ESCAPE)?;
-    method(vm, "unescape", UNESCAPE)?;
+    def_non_enum_val(vm, target, name, Value::from_object(f))
+}
+
+pub(crate) fn install_escape(vm: &mut Vm) -> Result<(), OutOfMemory> {
+    install_one(vm, "escape", ESCAPE)
+}
+
+pub(crate) fn install_unescape(vm: &mut Vm) -> Result<(), OutOfMemory> {
+    install_one(vm, "unescape", UNESCAPE)
+}
+
+pub(crate) fn install_string_methods(vm: &mut Vm) -> Result<(), OutOfMemory> {
     for (i, &(name, _, _)) in HTML.iter().enumerate() {
-        method(vm, name, HTML_START + i as u32)?;
-    }
-    if !vm.roots.intrinsics.date_proto.is_null() {
-        method(vm, "getYear", GET_YEAR)?;
-        let proto = vm.roots.intrinsics.date_proto;
-        let key = vm.roots.atoms.intern("toUTCString");
-        let utc = crate::object::get_prop_by_atom(vm, Value::from_object(proto), key);
-        def_non_enum_val(vm, vm.roots.intrinsics.date_proto, "toGMTString", utc)?;
+        install_one(vm, name, HTML_START + i as u32)?;
     }
     Ok(())
+}
+
+pub(crate) fn install_date_methods(vm: &mut Vm, proto_r: usize) -> Result<(), OutOfMemory> {
+    let f = alloc_native_fn(vm, BuiltinId::WebApi as u32, "getYear", GET_YEAR)?;
+    let proto = vm.root_at(proto_r).as_ptr().unwrap();
+    def_non_enum_val(vm, proto, "getYear", Value::from_object(f))?;
+    let proto = vm.root_at(proto_r).as_ptr().unwrap();
+    let key = vm.roots.atoms.intern("toUTCString");
+    let utc = crate::object::get_prop_by_atom(vm, Value::from_object(proto), key);
+    let proto = vm.root_at(proto_r).as_ptr().unwrap();
+    def_non_enum_val(vm, proto, "toGMTString", utc)
 }
 
 fn escape(input: &[u16]) -> Vec<u16> {

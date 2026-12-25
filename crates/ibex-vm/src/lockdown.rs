@@ -449,6 +449,9 @@ impl Vm {
     /// `writable: false, configurable: false`, invalidate all PICs, and optionally freeze
     /// `globalThis` itself when `freeze_global_this == true` (for multi-package `JsSession`s).
     pub fn lockdown_intrinsics_with_options(&mut self, freeze_global_this: bool) {
+        // Continue hardening existing intrinsics even if materializing remaining lazy globals
+        // hits OOM (the VM's OOM flag remains set; returning early would leave primordials open).
+        let _ = self.materialize_all_lazy_globals();
         let mut visited = HashSet::new();
         let g = self.roots.intrinsics.global_obj;
         let all_intr: Vec<HeapPtr32> = self

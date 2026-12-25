@@ -1088,13 +1088,14 @@ print(total);
     // Verify Rust record_regexp_ctor_cache and C regexp_ctor_lookup stay in lockstep on
     // both BID_REGEXP_CTOR (170) and BID_REGEXP_LIT_TEST (410) slow-path calls:
     // ~148 unique literals + 72 dynamic nursery RegExp(...) calls across ~8,100 lookups
-    // (288 RegExpLitTest calls on 4 fast literals). The cache hashes string heap addresses,
-    // so the miss count moves with boot heap layout: 8..55 measured across 12 layouts. A
-    // Rust/C hash mismatch sends all 288 calls slow, so 100 still catches it.
+    // (288 RegExpLitTest calls on 4 fast literals). Both caches hash string heap addresses,
+    // so conflict miss counts move with boot heap layout (e.g. feature sets / intrinsic order):
+    // 8..55 measured on RegExpLitTest across layouts and ~700..1,000 on RegExpCtor. A Rust/C
+    // hash mismatch sends all ~8,100 / 288 calls slow, so 1,200 / 100 still catches it.
     let ctor_slow = vm.slow_stats.builtin_ids.get(&170).copied().unwrap_or(0);
     let lit_test_slow = vm.slow_stats.builtin_ids.get(&410).copied().unwrap_or(0);
     assert!(
-        ctor_slow > 0 && ctor_slow < 900,
+        ctor_slow > 0 && ctor_slow < 1200,
         "unexpected BID_REGEXP_CTOR (170) slow-path calls: {ctor_slow}"
     );
     assert!(

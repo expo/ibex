@@ -138,7 +138,7 @@ pub(crate) fn all_ta_protos_clean_for(vm: &Vm, atom: u32) -> bool {
     ];
     for p in protos {
         if p.is_null() {
-            return false;
+            continue;
         }
         let cell = unsafe { &*(vm.heap.ptr_to_raw(p) as *const ObjectCell) };
         if cell.header.kind() != Some(CellKind::Object)

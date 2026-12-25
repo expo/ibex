@@ -72,6 +72,7 @@ pub mod jit_rt;
 pub mod compact_slow;
 pub mod json;
 pub mod json_stringify;
+pub(crate) mod lazy_globals;
 pub mod lockdown;
 pub(crate) mod pic_cache;
 pub mod modules_rt;

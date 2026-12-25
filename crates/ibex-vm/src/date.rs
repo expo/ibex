@@ -695,6 +695,10 @@ pub fn construct_date_obj(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
         eval_date_args(vm, args, false)?
     };
     let a_ms = vm.wk.date_ms;
+    if vm.roots.intrinsics.date_proto.is_null() {
+        crate::subsystems_init::ensure_date_intrinsics_detached(vm)
+            .map_err(|_| vm.make_range_error("Out of memory"))?;
+    }
     let dp = vm.roots.intrinsics.date_proto;
     crate::object::mark_as_prototype_chain(vm, dp);
     let date_shape = if vm.date_obj_shape != 0 {
