@@ -141,7 +141,7 @@ pub fn read_own_prop_value(
 // ============================================================================
 
 pub fn freeze_object(vm: &mut Vm, ptr: HeapPtr32) {
-    let ptr = crate::lazy_globals::materialize_if_global(vm, ptr);
+    let Ok(ptr) = crate::lazy_globals::materialize_if_global(vm, ptr) else { return };
     let raw = vm.heap.ptr_to_raw(ptr);
     let hdr = unsafe { *(raw as *const CellHeader) };
     unsafe { (*(raw as *mut CellHeader)).meta |= FLAG_FROZEN; }
@@ -174,7 +174,7 @@ pub fn freeze_object(vm: &mut Vm, ptr: HeapPtr32) {
 }
 
 pub(crate) fn apply_integrity_flags(vm: &mut Vm, ptr: HeapPtr32, set_flags: u16, clear_attrs: u8) {
-    let ptr = crate::lazy_globals::materialize_if_global(vm, ptr);
+    let Ok(ptr) = crate::lazy_globals::materialize_if_global(vm, ptr) else { return };
     let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
     let target = if hdr.kind() == Some(CellKind::Object) {
         ptr
@@ -394,6 +394,9 @@ pub(crate) fn add_own_prop_with_attrs(
     let vm = scope.vm();
     let val_r = vm.push_root(slot_val);
     let obj_ptr = vm.root_at(obj_root).as_ptr().unwrap();
+    if obj_ptr == vm.roots.intrinsics.global_obj && vm.lazy_globals_mask != 0 {
+        vm.suppress_lazy_global(atom);
+    }
     let shape_id = unsafe { (*(vm.heap.ptr_to_raw(obj_ptr) as *const ObjectCell)).header.extra };
     let is_proto = vm.shapes.is_proto(shape_id);
     if vm.shapes.has_dictionary_storage(shape_id) {
@@ -1477,15 +1480,8 @@ pub fn has_own_property(vm: &mut Vm, target: Value, key: Value) -> bool {
             crate::es2024_ops::fn_has_implicit_prop(vm, ptr, atom) || aux_has(vm, ptr)
         }
         Some(CellKind::RegExp) => vm.roots.atoms.get_str(atom) == "lastIndex" || aux_has(vm, ptr),
-        Some(
-            CellKind::Promise
-            | CellKind::ArrayBuffer
-            | CellKind::Map
-            | CellKind::Set
-            | CellKind::WeakMap
-            | CellKind::WeakSet
-            | CellKind::WeakRef,
-        ) => aux_has(vm, ptr),
+        Some(CellKind::Promise | CellKind::ArrayBuffer | CellKind::Map | CellKind::Set
+            | CellKind::WeakMap | CellKind::WeakSet | CellKind::WeakRef) => aux_has(vm, ptr),
         _ => false,
     }
 }

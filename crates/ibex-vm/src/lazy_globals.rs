@@ -14,7 +14,7 @@
 
 use crate::builtins::BuiltinId;
 use crate::intrinsics::{def_method, def_non_enum_val, def_prop_attrs};
-use crate::object::{alloc_native_fn, alloc_object_with_proto, put_own_prop_unchecked};
+use crate::object::{alloc_native_fn, alloc_object_with_proto};
 use crate::vm::Vm;
 use ibex_heap::OutOfMemory;
 use ibex_value::Value;
@@ -266,8 +266,6 @@ fn install_lazy_bit(vm: &mut Vm, bit: u32) -> Result<(), OutOfMemory> {
         BIT_DATE => {
             if let Some(h) = vm.subsystems.date {
                 (h.init)(vm)?;
-                #[cfg(feature = "web-apis")]
-                crate::web_apis::legacy::install_date_methods(vm)?;
             }
         }
         BIT_REFLECT => init_reflect_intrinsic(vm)?,
@@ -294,7 +292,6 @@ fn install_lazy_bit(vm: &mut Vm, bit: u32) -> Result<(), OutOfMemory> {
         BIT_WEAKSET => init_weakset_intrinsic(vm)?,
         _ => {}
     }
-    let _ = put_own_prop_unchecked;
     Ok(())
 }
 
@@ -308,6 +305,24 @@ impl Vm {
             return false;
         };
         bit_for_name(name).is_some_and(|bit| (self.lazy_globals_mask & (1u32 << bit)) != 0)
+    }
+
+    /// Look up `name` in the atom table, interning it on demand when it matches a pending lazy
+    /// global so host reads (`Vm::get_global`, `ibex-seam`) do not miss uninterned lazy globals.
+    #[inline]
+    pub fn lookup_global_atom_for_read(&mut self, name: &str) -> Option<u32> {
+        if let Some(atom) = self.roots.atoms.lookup(name) {
+            return Some(atom);
+        }
+        if self.lazy_globals_mask != 0
+            && bit_for_name(name).is_some_and(|bit| (self.lazy_globals_mask & (1u32 << bit)) != 0)
+        {
+            let atom = self.roots.atoms.intern(name);
+            if !self.roots.atoms.is_oom() {
+                return Some(atom);
+            }
+        }
+        None
     }
 
     #[inline]
@@ -341,7 +356,10 @@ impl Vm {
             return Ok(false);
         }
         self.lazy_globals_mask &= !(1u32 << bit);
-        install_lazy_bit(self, bit)?;
+        if let Err(err) = install_lazy_bit(self, bit) {
+            self.lazy_globals_mask |= 1u32 << bit;
+            return Err(err);
+        }
         let g = self.roots.intrinsics.global_obj;
         let g_shape = unsafe { (*(self.heap.ptr_to_raw(g) as *const ibex_heap::ObjectCell)).header.extra };
         if self.shapes.is_dict(g_shape) {
@@ -361,7 +379,10 @@ impl Vm {
         while remaining != 0 {
             let bit = remaining.trailing_zeros();
             remaining &= remaining - 1;
-            install_lazy_bit(self, bit)?;
+            if let Err(err) = install_lazy_bit(self, bit) {
+                self.lazy_globals_mask |= remaining | (1u32 << bit);
+                return Err(err);
+            }
         }
         let g = self.roots.intrinsics.global_obj;
         if !g.is_null() {
@@ -393,12 +414,15 @@ impl Vm {
 /// If `ptr` is `globalThis` with pending lazy globals, materialize all of them and return the
 /// (possibly GC-relocated) `globalThis` pointer.
 #[inline]
-pub(crate) fn materialize_if_global(vm: &mut Vm, ptr: ibex_value::HeapPtr32) -> ibex_value::HeapPtr32 {
+pub(crate) fn materialize_if_global(
+    vm: &mut Vm,
+    ptr: ibex_value::HeapPtr32,
+) -> Result<ibex_value::HeapPtr32, OutOfMemory> {
     if ptr == vm.roots.intrinsics.global_obj && vm.lazy_globals_mask != 0 {
-        let _ = vm.materialize_all_lazy_globals();
-        vm.roots.intrinsics.global_obj
+        vm.materialize_all_lazy_globals()?;
+        Ok(vm.roots.intrinsics.global_obj)
     } else {
-        ptr
+        Ok(ptr)
     }
 }
 
@@ -667,5 +691,157 @@ mod tests {
         .unwrap();
         vm3.reset_from_template(&tmpl).unwrap();
         assert_eq!(vm3.lazy_globals_mask, 0);
+    }
+
+    #[test]
+    fn classic_decls_reflect_proxy_host_globals_and_for_in_honor_lazy_globals() {
+        // 1. Classic script `var` preserves lazy built-in; `function` suppresses it cleanly
+        // without duplicate names or clobbering on `Object.freeze(globalThis)`.
+        let (vm, val) = eval_lazy(
+            r#"
+            var Date;
+            var Reflect = Reflect || {};
+            function WeakSet() { return 77; }
+            if (typeof Date !== "function" || typeof Reflect.get !== "function") {
+                throw new Error("var clobbered lazy global");
+            }
+            if (WeakSet() !== 77) throw new Error("function decl failed");
+            const names = Object.getOwnPropertyNames(globalThis);
+            if (names.filter((n) => n === "WeakSet").length !== 1) {
+                throw new Error("duplicate WeakSet name");
+            }
+            Object.freeze(globalThis);
+            if (WeakSet() !== 77) throw new Error("freeze clobbered function WeakSet");
+            1
+            "#,
+            false,
+        );
+        assert_eq!(val.as_f64(), Some(1.0));
+        assert_eq!(vm.lazy_globals_mask, 0);
+
+        // 2. Reflect.get with distinct receiver, Proxy(globalThis), for..in shadowing,
+        // inherited set shadowing, and prototype-mutation resilience on TypedArray.
+        let (_vm, val) = eval_lazy(
+            r#"
+            const recv = {};
+            const dCtor = Reflect.get(globalThis, "Date", recv);
+            if (typeof dCtor !== "function") throw new Error("Reflect.get Date failed");
+            const proxy = new Proxy(globalThis, {});
+            if (typeof proxy.DataView !== "function") throw new Error("Proxy.DataView failed");
+
+            // Pending non-enumerable global shadows enumerable Object.prototype property in for..in
+            Object.defineProperty(Object.prototype, "Float16Array", {
+                value: 99, enumerable: true, configurable: true, writable: true
+            });
+            const seen = [];
+            for (const k in globalThis) {
+                if (k === "Float16Array") seen.push(k);
+            }
+            delete Object.prototype.Float16Array;
+            if (seen.length !== 0) throw new Error("for..in leaked shadowed lazy global");
+
+            // Inherited [[Set]] through Object.create(globalThis) stops at pending writable global
+            // and does not invoke Object.prototype setter.
+            let protoSetRan = false;
+            Object.defineProperty(Object.prototype, "Int8Array", {
+                set() { protoSetRan = true; }, configurable: true
+            });
+            const child = Object.create(globalThis);
+            child.Int8Array = 55;
+            delete Object.prototype.Int8Array;
+            if (protoSetRan || child.Int8Array !== 55) {
+                throw new Error("inherited set invoked Object.prototype setter");
+            }
+
+            // Mutating Uint8Array prototype before materializing Float32Array must still inherit
+            // intrinsic %TypedArray% and %TypedArray%.prototype.
+            const origTaCtor = Object.getPrototypeOf(Uint8Array);
+            const origTaProto = Object.getPrototypeOf(Uint8Array.prototype);
+            Object.setPrototypeOf(Uint8Array, null);
+            Object.setPrototypeOf(Uint8Array.prototype, null);
+            const f32 = new Float32Array([1.5]);
+            const f32Ok = Object.getPrototypeOf(Float32Array) === origTaCtor
+                && Object.getPrototypeOf(Float32Array.prototype) === origTaProto
+                && f32[0] === 1.5;
+            Object.setPrototypeOf(Uint8Array, origTaCtor);
+            Object.setPrototypeOf(Uint8Array.prototype, origTaProto);
+            if (!f32Ok) throw new Error("Float32Array inherited mutated Uint8Array proto");
+            2
+            "#,
+            false,
+        );
+        assert_eq!(val.as_f64(), Some(2.0));
+
+        // 3. Host `set_global` suppresses lazy bit so lockdown does not overwrite it;
+        // host `get_global` finds uninterned pending globals; detached `construct_date_obj`
+        // keeps a valid prototype even after `globalThis.Date` is replaced.
+        let mut vm_host = Vm::new(VmConfig {
+            lockdown: false,
+            lazy_intrinsics: true,
+            ..VmConfig::default()
+        })
+        .unwrap();
+        let date_val = vm_host.get_global("Date");
+        assert!(date_val.is_object(), "get_global should materialize uninterned Date");
+        vm_host.set_global("Reflect", Value::from_f64(123.0)).unwrap();
+        vm_host.lockdown_intrinsics();
+        assert_eq!(vm_host.get_global("Reflect").as_f64(), Some(123.0));
+
+        let mut vm_date = Vm::new(VmConfig {
+            lockdown: false,
+            lazy_intrinsics: true,
+            ..VmConfig::default()
+        })
+        .unwrap();
+        vm_date.set_global("Date", Value::from_f64(999.0)).unwrap();
+        let constructed = crate::date::construct_date_obj(&mut vm_date, &[Value::from_f64(0.0)])
+            .expect("construct_date_obj should allocate detached Date.prototype");
+        assert!(constructed.is_object());
+        assert!(!vm_date.roots.intrinsics.date_proto.is_null());
+        assert_eq!(vm_date.get_global("Date").as_f64(), Some(999.0));
+    }
+
+    #[cfg(feature = "web-apis")]
+    #[test]
+    fn lazy_url_search_params_ignores_mutated_proto_constructor() {
+        let (_vm, val) = eval_lazy(
+            r#"
+            const u = new URL("https://expo.dev/?k=v");
+            const uspProto = Object.getPrototypeOf(u.searchParams);
+            delete uspProto.constructor;
+            if (typeof URLSearchParams !== "function") {
+                throw new Error("URLSearchParams lost after proto.constructor delete");
+            }
+            const p = new URLSearchParams("a=1");
+            if (p.get("a") !== "1") throw new Error("new URLSearchParams failed");
+            1
+            "#,
+            false,
+        );
+        assert_eq!(val.as_f64(), Some(1.0));
+    }
+
+    #[test]
+    fn classify_shortcuts_false_executes_and_survives_template_reset() {
+        let src = r#"
+            function inner(a, b, c) { return a + b + c; }
+            function forward(...args) { return inner(...args); }
+            function maybeNull(x) { return x ?? 40; }
+            forward(1, 1, maybeNull(null))
+        "#;
+        let ibc = compile_source(src, &CompileOptions::classic_script()).unwrap();
+        let mut vm = Vm::new(VmConfig {
+            lockdown: false,
+            classify_shortcuts: false,
+            ..VmConfig::default()
+        })
+        .unwrap();
+        assert!(!vm.classify_shortcuts);
+        let tmpl = vm.capture_realm_template().unwrap();
+        let module = crate::VerifiedModule::from_bytes(ibc).unwrap();
+        assert_eq!(vm.run_verified_script(&module, false).unwrap().as_f64(), Some(42.0));
+        vm.reset_from_template(&tmpl).unwrap();
+        assert!(!vm.classify_shortcuts);
+        assert_eq!(vm.run_verified_script(&module, false).unwrap().as_f64(), Some(42.0));
     }
 }

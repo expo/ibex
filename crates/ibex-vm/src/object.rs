@@ -374,6 +374,9 @@ pub fn put_own_prop_with_attrs(
         }
         _ => return Ok(()),
     };
+    if obj_ptr == vm.roots.intrinsics.global_obj && vm.lazy_globals_mask != 0 {
+        vm.suppress_lazy_global(atom);
+    }
     let shape_id = unsafe { (*(vm.heap.ptr_to_raw(obj_ptr) as *const ObjectCell)).header.extra };
     let is_proto = vm.shapes.is_proto(shape_id);
     let mut extra_flags = 0u16;

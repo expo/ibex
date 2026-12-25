@@ -607,7 +607,7 @@ fn map_call_err(vm: &mut Vm, exc: Value) -> EmbedError {
 }
 
 fn lookup_fn_in(vm: &mut Vm, name: &str) -> Result<Value, EmbedError> {
-    let Some(atom) = vm.roots.atoms.lookup(name) else {
+    let Some(atom) = vm.lookup_global_atom_for_read(name) else {
         return Err(EmbedError::MissingFunction(name.to_owned()));
     };
     let global = Value::from_object(vm.roots.intrinsics.global_obj);

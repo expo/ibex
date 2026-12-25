@@ -176,6 +176,9 @@ pub(crate) fn set_property_for_dispatch(
                             }
                             break;
                         }
+                        if cur == vm.roots.intrinsics.global_obj && vm.has_pending_lazy_global(atom) {
+                            break;
+                        }
                         match crate::es2024_ops::boxed_string_key(vm, Value::from_object(cur), atom) {
                             Some((Some(_), _)) => return reject_read_only(vm, receiver, atom, strict),
                             Some((None, _)) => can_pic_add = false,

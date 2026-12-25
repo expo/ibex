@@ -420,7 +420,6 @@ pub struct PromiseHooks {
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub struct UriCloneHooks {
-    pub init: fn(&mut Vm) -> Result<(), OutOfMemory>,
     pub call_builtin: fn(&mut Vm, BuiltinId, &[Value]) -> Result<Value, Value>,
 }
 

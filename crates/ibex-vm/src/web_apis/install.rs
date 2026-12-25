@@ -3,15 +3,17 @@
 use super::*;
 use crate::intrinsics::def_non_enum_val;
 
+const CTOR_USP: usize = 7;
+
 fn ensure_protos_record(vm: &mut Vm) -> Result<HeapPtr32, OutOfMemory> {
     let global = Value::from_object(vm.roots.intrinsics.global_obj);
     if let Some(rec) = host_record(vm, global, PROTOS_RECORD) {
         return Ok(rec);
     }
-    let protos = alloc_array(vm, 7, ElementsKind::PackedValues)?;
+    let protos = alloc_array(vm, 8, ElementsKind::PackedValues)?;
     let r_protos = vm.push_root(Value::from_object(protos));
     array_push(vm, vm.root_at(r_protos).as_ptr().unwrap(), Value::from_i32(PROTOS_RECORD))?;
-    for _ in 0..6 {
+    for _ in 0..7 {
         array_push(vm, vm.root_at(r_protos).as_ptr().unwrap(), Value::UNDEFINED)?;
     }
     let global = Value::from_object(vm.roots.intrinsics.global_obj);
@@ -131,15 +133,19 @@ pub(crate) fn install_text_decoder(vm: &mut Vm) -> Result<(), OutOfMemory> {
     attach_class_on_global(vm, "TextDecoder", PROTO_TEXT_DECODER, proto, ctor)
 }
 
-fn ensure_usp_proto(vm: &mut Vm) -> Result<HeapPtr32, OutOfMemory> {
+fn ensure_usp_proto(vm: &mut Vm) -> Result<(HeapPtr32, HeapPtr32), OutOfMemory> {
     let global = Value::from_object(vm.roots.intrinsics.global_obj);
     if let Some(rec) = host_record(vm, global, PROTOS_RECORD) {
-        let existing = array_get(vm, rec, PROTO_USP);
-        if let Some(p) = existing.as_ptr().filter(|_| existing.is_object()) {
-            return Ok(p);
+        let existing_p = array_get(vm, rec, PROTO_USP);
+        let existing_c = array_get(vm, rec, CTOR_USP);
+        if let (Some(p), Some(c)) = (
+            existing_p.as_ptr().filter(|_| existing_p.is_object()),
+            existing_c.as_ptr().filter(|_| existing_c.is_object()),
+        ) {
+            return Ok((p, c));
         }
     }
-    let (proto, _ctor) = build_class_detached(
+    let (proto, ctor) = build_class_detached(
         vm,
         "URLSearchParams",
         WA_USP_CTOR,
@@ -161,6 +167,7 @@ fn ensure_usp_proto(vm: &mut Vm) -> Result<HeapPtr32, OutOfMemory> {
         Some(WA_USP_ENTRIES),
     )?;
     let r_usp = vm.push_root(Value::from_object(proto));
+    let r_ctor = vm.push_root(Value::from_object(ctor));
     let getter = alloc_native_fn(vm, BuiltinId::WebApi as u32, "get size", WA_USP_GET_SIZE)?;
     let pair =
         crate::descriptor::alloc_accessor_pair(vm, Value::from_object(getter), Value::UNDEFINED)?;
@@ -172,17 +179,18 @@ fn ensure_usp_proto(vm: &mut Vm) -> Result<HeapPtr32, OutOfMemory> {
     put_own_prop_with_attrs(vm, usp_proto, a_size, pair, attrs)?;
     let usp_proto = vm.root_at(r_usp).as_ptr().unwrap();
     store_proto_slot(vm, PROTO_USP, usp_proto)?;
+    let usp_ctor = vm.root_at(r_ctor).as_ptr().unwrap();
+    store_proto_slot(vm, CTOR_USP, usp_ctor)?;
     let usp_proto = vm.root_at(r_usp).as_ptr().unwrap();
+    let usp_ctor = vm.root_at(r_ctor).as_ptr().unwrap();
     vm.pop_roots(r_usp);
-    Ok(usp_proto)
+    Ok((usp_proto, usp_ctor))
 }
 
 pub(crate) fn install_url_search_params(vm: &mut Vm) -> Result<(), OutOfMemory> {
-    let proto = ensure_usp_proto(vm)?;
-    let a_ctor = vm.roots.atoms.intern("constructor");
-    let ctor_val = crate::object::get_prop_by_atom(vm, Value::from_object(proto), a_ctor);
+    let (_proto, ctor) = ensure_usp_proto(vm)?;
     let g = vm.roots.intrinsics.global_obj;
-    def_non_enum_val(vm, g, "URLSearchParams", ctor_val)
+    def_non_enum_val(vm, g, "URLSearchParams", Value::from_object(ctor))
 }
 
 pub(crate) fn install_url(vm: &mut Vm) -> Result<(), OutOfMemory> {

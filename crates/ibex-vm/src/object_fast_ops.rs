@@ -424,6 +424,9 @@ pub(crate) fn fast_own_prop_desc(vm: &Vm, target: Value, atom: u32) -> FastOwnPr
             {
                 return FastOwnProp::Fallback;
             }
+            if ptr == vm.roots.intrinsics.global_obj && vm.has_pending_lazy_global(atom) {
+                return FastOwnProp::Fallback;
+            }
             FastOwnProp::Absent
         }
         Some(CellKind::Array) => {

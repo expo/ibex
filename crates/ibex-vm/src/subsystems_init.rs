@@ -180,7 +180,13 @@ pub static JSON_HOOKS: JsonHooks = JsonHooks {
 // 2. Date subsystem
 // ---------------------------------------------------------------------------
 
-fn init_date_subsys(vm: &mut Vm) -> Result<(), OutOfMemory> {
+/// Allocate `Date.prototype` and the intrinsic `Date` constructor into `vm.roots.intrinsics`
+/// without attaching `Date` on `globalThis` (so `construct_date_obj` still has a valid prototype
+/// even if user code replaced or deleted `globalThis.Date` before materialization).
+pub(crate) fn ensure_date_intrinsics_detached(vm: &mut Vm) -> Result<(), OutOfMemory> {
+    if !vm.roots.intrinsics.date_proto.is_null() {
+        return Ok(());
+    }
     let op = vm.roots.intrinsics.object_proto;
     vm.roots.intrinsics.date_proto = alloc_object_with_proto(vm, op, 8)?;
     for (n, id) in [
@@ -248,6 +254,14 @@ fn init_date_subsys(vm: &mut Vm) -> Result<(), OutOfMemory> {
     def_method(vm, vm.roots.intrinsics.date_obj, "now", BuiltinId::DateNow)?;
     def_method(vm, vm.roots.intrinsics.date_obj, "UTC", BuiltinId::DateUtc)?;
     def_method(vm, vm.roots.intrinsics.date_obj, "parse", BuiltinId::DateParse)?;
+    #[cfg(feature = "web-apis")]
+    crate::web_apis::legacy::install_date_methods(vm)?;
+    crate::object::mark_as_prototype_chain(vm, vm.roots.intrinsics.date_proto);
+    Ok(())
+}
+
+fn init_date_subsys(vm: &mut Vm) -> Result<(), OutOfMemory> {
+    ensure_date_intrinsics_detached(vm)?;
     let v = Value::from_object(vm.roots.intrinsics.date_obj);
     def_non_enum_val(vm, vm.roots.intrinsics.global_obj, "Date", v)
 }
@@ -598,11 +612,23 @@ fn init_typed_array_subsys(vm: &mut Vm) -> Result<(), OutOfMemory> {
     if !ta_c_props.is_null() {
         crate::object::mark_as_prototype_chain(vm, ta_c_props);
     }
+    // Stash immutable intrinsic `%TypedArray%` and `%TypedArray%.prototype` refs in hidden
+    // internal atoms on `array_buffer_proto` so lazy secondary TypedArray constructors remain
+    // unaffected if user code mutates `Object.setPrototypeOf(Uint8Array, ...)`.
+    let a_ta_ctor = vm.roots.atoms.intern_internal(TA_CTOR_KEY);
+    let a_ta_proto = vm.roots.atoms.intern_internal(TA_PROTO_KEY);
+    let abp = vm.roots.intrinsics.array_buffer_proto;
+    crate::object::put_own_prop_unchecked(vm, abp, a_ta_ctor, vm.root_at(r_ta_ctor))?;
+    let abp = vm.roots.intrinsics.array_buffer_proto;
+    crate::object::put_own_prop_unchecked(vm, abp, a_ta_proto, vm.root_at(r_ta_proto))?;
     let v = Value::from_object(vm.roots.intrinsics.array_buffer_ctor);
     def_non_enum_val(vm, vm.roots.intrinsics.global_obj, "ArrayBuffer", v)?;
     vm.pop_roots(r_ta_proto);
     Ok(())
 }
+
+const TA_CTOR_KEY: &str = "__ibex_ta_ctor__";
+const TA_PROTO_KEY: &str = "__ibex_ta_proto__";
 
 const EXTRA_TA_SPECS: [(&str, BuiltinId, f64); 9] = [
     ("Int8Array", BuiltinId::Int8ArrayCtor, 1.0),
@@ -623,8 +649,19 @@ pub(crate) fn ensure_extra_ta_slot(vm: &mut Vm, slot: usize) -> Result<HeapPtr32
         return Ok(existing);
     }
     let (n, id, bpe) = EXTRA_TA_SPECS[slot];
-    let ta_ctor = crate::object::prototype_of(vm, Value::from_object(vm.roots.intrinsics.uint8_array_ctor));
-    let ta_proto = crate::object::prototype_of(vm, Value::from_object(vm.roots.intrinsics.uint8_array_proto));
+    let a_ta_ctor = vm.roots.atoms.intern_internal(TA_CTOR_KEY);
+    let a_ta_proto = vm.roots.atoms.intern_internal(TA_PROTO_KEY);
+    let abp = Value::from_object(vm.roots.intrinsics.array_buffer_proto);
+    let ta_ctor = crate::object::get_prop_by_atom(vm, abp, a_ta_ctor)
+        .as_ptr()
+        .unwrap_or_else(|| {
+            crate::object::prototype_of(vm, Value::from_object(vm.roots.intrinsics.uint8_array_ctor))
+        });
+    let ta_proto = crate::object::get_prop_by_atom(vm, abp, a_ta_proto)
+        .as_ptr()
+        .unwrap_or_else(|| {
+            crate::object::prototype_of(vm, Value::from_object(vm.roots.intrinsics.uint8_array_proto))
+        });
     let r_ta_ctor = vm.push_root(Value::from_object(ta_ctor));
     let r_ta_proto = vm.push_root(Value::from_object(ta_proto));
     let ctor = alloc_native_fn(vm, id as u32, n, 0)?;
@@ -1330,21 +1367,7 @@ pub static PROMISE_HOOKS: PromiseHooks = PromiseHooks {
 // 7. URI encoding & structuredClone subsystem
 // ---------------------------------------------------------------------------
 
-fn init_uri_clone_subsys(vm: &mut Vm) -> Result<(), OutOfMemory> {
-    for (n, id) in [
-        ("encodeURI", BuiltinId::EncodeURI),
-        ("decodeURI", BuiltinId::DecodeURI),
-        ("encodeURIComponent", BuiltinId::EncodeURIComponent),
-        ("decodeURIComponent", BuiltinId::DecodeURIComponent),
-        ("structuredClone", BuiltinId::StructuredClone),
-    ] {
-        def_method(vm, vm.roots.intrinsics.global_obj, n, id)?;
-    }
-    Ok(())
-}
-
 pub static URI_CLONE_HOOKS: UriCloneHooks = UriCloneHooks {
-    init: init_uri_clone_subsys,
     call_builtin: crate::builtins_extra::dispatch_uri_or_clone,
 };
 

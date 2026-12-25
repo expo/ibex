@@ -827,6 +827,8 @@ pub fn set_integrity_level(vm: &mut Vm, val: Value, freeze: bool) -> Result<Valu
 
     match hdr.kind() {
         Some(CellKind::Object) => {
+            let ptr = crate::lazy_globals::materialize_if_global(scope.vm(), ptr)
+                .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
             if freeze {
                 freeze_object(scope.vm(), ptr);
             } else {
@@ -945,6 +947,8 @@ pub fn builtin_prevent_extensions_es2024(vm: &mut Vm, val: Value) -> Result<Valu
     let mut scope = vm.root_scope();
     let h_v = scope.root(val);
     if hdr.kind() == Some(CellKind::Object) {
+        let ptr = crate::lazy_globals::materialize_if_global(scope.vm(), ptr)
+            .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
         prevent_extensions(scope.vm(), ptr);
     } else {
         let props = ensure_aux_props(scope.vm(), ptr)

@@ -62,13 +62,6 @@ pub(crate) fn install_date_methods(vm: &mut Vm) -> Result<(), OutOfMemory> {
     Ok(())
 }
 
-pub(super) fn install(vm: &mut Vm) -> Result<(), OutOfMemory> {
-    install_escape(vm)?;
-    install_unescape(vm)?;
-    install_string_methods(vm)?;
-    install_date_methods(vm)
-}
-
 fn escape(input: &[u16]) -> Vec<u16> {
     const HEX: &[u8] = b"0123456789ABCDEF";
     let mut out = Vec::with_capacity(input.len());

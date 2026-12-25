@@ -114,18 +114,6 @@ fn def_wa_method(
     put_own_prop_with_attrs(vm, t_live, atom, Value::from_object(fn_ptr), attrs)
 }
 
-/// Register `TextEncoder`, `TextDecoder`, `URLSearchParams`, `URL`, `Headers`, and
-/// `FinalizationRegistry` on `globalThis` (eager path).
-pub fn init_web_api_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
-    legacy::install(vm)?;
-    install_text_encoder(vm)?;
-    install_text_decoder(vm)?;
-    install_url_search_params(vm)?;
-    install_url(vm)?;
-    install_headers(vm)?;
-    install_finalization_registry(vm)
-}
-
 /// The record of tag `tag` stored under `key` in `VmRoots::host_slots`, if there is one.
 fn host_record(vm: &Vm, key: Value, tag: i32) -> Option<HeapPtr32> {
     let wm = vm.roots.host_slots;

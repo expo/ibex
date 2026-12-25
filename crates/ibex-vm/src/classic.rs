@@ -145,6 +145,8 @@ fn declare(vm: &mut Vm, source: Value) -> Result<Value, Value> {
             return Err(vm.make_range_error("Out of memory"));
         }
         let property = own(vm, global, atom);
+        let is_pending_lazy = property.is_none() && vm.has_pending_lazy_global(atom);
+        let exists = property.is_some() || is_pending_lazy;
         let restricted = property.is_some_and(|d| d.attrs & PROP_CONFIGURABLE == 0);
         let lex = matches!(kind, b'l' | b'c');
         if lexical(vm, atom).is_some() || (lex && restricted) {
@@ -152,7 +154,7 @@ fn declare(vm: &mut Vm, source: Value) -> Result<Value, Value> {
                 vm.make_syntax_error(&format!("Identifier '{name}' has already been declared"))
             );
         }
-        if !lex && property.is_none() && !descriptor::is_object_extensible(vm, global) {
+        if !lex && !exists && !descriptor::is_object_extensible(vm, global) {
             return Err(vm.make_type_error("global object is not extensible"));
         }
         let attrs = PROP_ENUMERABLE | PROP_WRITABLE;
@@ -162,7 +164,7 @@ fn declare(vm: &mut Vm, source: Value) -> Result<Value, Value> {
         {
             return Err(vm.make_type_error(&format!("Cannot declare global function '{name}'")));
         }
-        if lex || property.is_none() || (kind == b'f' && !restricted) {
+        if lex || !exists || (kind == b'f' && !restricted) {
             entries.push((kind, atom));
         }
     }
