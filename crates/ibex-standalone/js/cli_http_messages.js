@@ -92,8 +92,8 @@ export function init(host, handle) {
   const {emit} = EventEmitter.prototype;
   function unwatched(req) {
     return !req._eventsCount && req._eof && !req.readableLength && req.readableFlowing === null &&
-      !req._destroyed && !req.errored && req.emit === emit && req.read === IncomingImpl.prototype.read &&
-      req.resume === Readable.prototype.resume && !ctx.asyncTracking?.();
+      !req._destroyed && !req.errored && req.emit === emit && req.read === read &&
+      req.resume === resume && !ctx.asyncTracking?.();
   }
   class IncomingImpl extends Readable {
     get connection() { return this.socket; }
@@ -222,6 +222,9 @@ export function init(host, handle) {
       return this;
     }
   }
+
+  // The originals, so that a method replaced on the prototype still runs.
+  const {read, resume} = IncomingImpl.prototype;
 
   // @ref LLP 0019.003#5-http-server — a pipelined request may have
   // replaced this one while an earlier response waited for output.

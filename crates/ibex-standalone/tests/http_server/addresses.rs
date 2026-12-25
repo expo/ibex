@@ -874,6 +874,18 @@ for (const name of Object.keys(cases)) {
   assert.ok(reply.writableFinished && reply.closed, name);
   assert.equal(parser.incoming, null, name);
 }
+// A method replaced on the prototype still runs for an ignored request.
+for (const name of ["resume", "read", "emit"]) {
+  const proto = http.IncomingMessage.prototype, own = Object.getOwnPropertyDescriptor(proto, name);
+  const original = proto[name];
+  let calls = 0;
+  proto[name] = function (...args) { if (this.url === "/ignored") calls++; return original.apply(this, args); };
+  const [res] = await once(http.get({port:server.address().port, host:"127.0.0.1", path:"/ignored", agent}), "response");
+  for await (const chunk of res);
+  await sleep(20);
+  if (own) Object.defineProperty(proto, name, own); else delete proto[name];
+  assert.ok(calls > 0, name);
+}
 agent.destroy();
 await new Promise(resolve => server.close(resolve));
 clearTimeout(guard);
