@@ -95,6 +95,7 @@ pub enum NetEvent {
 struct StreamPullGate {
     credit: AtomicUsize,
     notify: Notify,
+    waited_us: AtomicU64,
 }
 
 impl StreamPullGate {
@@ -102,6 +103,7 @@ impl StreamPullGate {
         Self {
             credit: AtomicUsize::new(0),
             notify: Notify::new(),
+            waited_us: AtomicU64::new(0),
         }
     }
 
@@ -149,7 +151,9 @@ impl StreamPullGate {
             if self.credit.load(Ordering::Acquire) > 0 {
                 return;
             }
+            let start = Instant::now();
             notified.await;
+            self.waited_us.fetch_add(start.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
     }
 }
@@ -834,11 +838,9 @@ fn pool_put(key: PoolKey, sender: Http1Sender, keep_alive: Duration) {
 
 fn keep_alive(headers: &http::HeaderMap) -> Duration {
     let timeout = headers.get("keep-alive").and_then(|v| {
-        v.to_str().ok()?.split(',').find_map(|field| {
-            let (name, value) = field.split_once('=')?;
-            let named = name.trim().eq_ignore_ascii_case("timeout");
-            named.then(|| value.trim().parse().ok())?
-        })
+        let value = v.to_str().ok()?.to_ascii_lowercase();
+        let (_, timeout) = value.split_once("timeout=")?;
+        timeout.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
     });
     timeout.map_or(POOL_KEEP_ALIVE, |secs| {
         Duration::from_secs(secs).min(POOL_IDLE_TTL).saturating_sub(POOL_KEEP_ALIVE_MARGIN)
@@ -1252,7 +1254,7 @@ async fn run_fetch_task(cmd: NetTaskCmd) {
         break (status, status_text, headers, body, pooled);
     };
 
-    let (status, status_text, headers, mut body, pooled) = res;
+    let (status, status_text, headers, mut body, mut pooled) = res;
     let content_enc = headers
         .get("content-encoding")
         .ok()
@@ -1385,6 +1387,9 @@ async fn run_fetch_task(cmd: NetTaskCmd) {
                     }
                 }
                 drop(body);
+                // The server can be idle since before JS read the body.
+                let waited = pull_gate.waited_us.load(Ordering::Relaxed);
+                pooled.keep_alive = pooled.keep_alive.saturating_sub(Duration::from_micros(waited));
                 pooled.return_if_reusable();
                 let _ = event_tx.send(HostEvent::Net(NetEvent::Close { id }));
                 return;

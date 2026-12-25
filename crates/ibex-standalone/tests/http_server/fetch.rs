@@ -16,7 +16,8 @@ const server = createServer((req,res)=>{
   req.resume().on("end",()=>{
     if (req.url==="/lost") return req.socket.destroy();
     if (req.url==="/brief") res.setHeader("keep-alive","timeout=2");
-    res.end();
+    if (req.url==="/late") res.setHeader("keep-alive","timeout=3;max=9");
+    res.end("x");
   });
 });
 server.listen(0,"127.0.0.1",async()=>{
@@ -39,6 +40,13 @@ server.listen(0,"127.0.0.1",async()=>{
   // The server says that it closes an idle connection soon.
   for (const method of ["GET","GET","POST"]) await send(method,"/brief");
   assert.deepEqual(seen.map(n=>n-seen[0]),[0,0,1]);
+  // The server is idle while the body waits for us.
+  seen = [];
+  const late = await fetch(base+"/late");
+  await new Promise(done=>setTimeout(done,1200));
+  await late.text();
+  for (let i=0;i<2;i++) await send("POST","/late");
+  assert.deepEqual(seen.map(n=>n-seen[0]),[0,1,1]);
   console.log("ok");
   process.exit();
 });
