@@ -26,7 +26,7 @@ const STUB = process.env.IBEX_STUB || path.join(REPO, "target/release/ibex-stub"
 const AOT_RT = process.env.IBEX_AOT_RT || path.join(REPO, "target/release/libibex_standalone_aot_rt.a");
 
 if (!fs.existsSync(IBEX)) {
-  console.error(`missing ibex binary at ${IBEX}; build with: cargo build --release --bin ibex --features net,sqlite`);
+  console.error(`missing ibex binary at ${IBEX}; build with: cargo build --release --bin ibex --features net,sqlite,intl,wasm`);
   process.exit(2);
 }
 

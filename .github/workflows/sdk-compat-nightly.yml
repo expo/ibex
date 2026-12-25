@@ -21,9 +21,10 @@ jobs:
           node-version: 24
       - uses: Swatinem/rust-cache@v2
 
-      - name: Build release ibex & ibex-stub (+net,+sqlite)
+      - name: Build release ibex, ibex-stub and the AOT runtime (+net,+sqlite,+intl,+wasm)
         run: |
-          cargo build --release -p ibex-standalone --features net,sqlite --bin ibex --bin ibex-stub
+          cargo build --release -p ibex-standalone --features net,sqlite,intl,wasm --bin ibex --bin ibex-stub
+          cargo build --release -p ibex-standalone-aot-rt --features net,sqlite,intl,wasm
 
       - name: Run dogfood coding agent self-test
         run: |

@@ -162,8 +162,9 @@ to try the [experimental Node-API loader](./llp/0019.003-node-compatibility.rfc.
 in source mode. Native code runs with the process's full permissions.
 The loader exports the 155 stable Node-API 10 functions checked against
 Node 26.7.0. Addon behavior is still experimental. Packaged executables
-cannot load addons. Add the separate `intl` feature for applications such
-as Pi that use Unicode emoji properties of strings.
+cannot load addons. Pi needs two more features: `intl` for `Intl` and
+Unicode emoji properties of strings, and `wasm` because its HTTP client
+parses responses with WebAssembly.
 
 To try Vite with an existing trusted project, build the standalone runner
 from this repository, then switch to the project with dependencies installed.
