@@ -20,11 +20,13 @@ JSRuntimeFactoryRef jsrt_create_ibex_factory_with_heap_limit(size_t max_heap_byt
 /// `.ibc` or `IBXB` bundle file on background threads (for example, call from
 /// `application(_:didFinishLaunchingWithOptions:)` or `createJSRuntimeFactory()` with
 /// `bundleURL.path`). Idempotent for the same unchanged file; safe no-op for null or non-bytecode
-/// paths. The file must remain immutable from this call through the lifetime of any runtime that
-/// evaluates it.
+/// paths. The file must remain immutable from this call while the job stays cached (until evicted
+/// or cleared and any active workers finish exiting) and through the lifetime of any runtime or
+/// prepared script that uses it.
 void jsrt_prewarm_ibex_bundle_path(const char* file_path);
 
-/// Cancels and evicts any cached bundle prewarm started by `jsrt_prewarm_ibex_bundle_path`.
+/// Evicts any cached bundle prewarm started by `jsrt_prewarm_ibex_bundle_path` and signals
+/// asynchronous cancellation (returns before active background workers finish exiting).
 void jsrt_clear_ibex_prewarm_cache(void);
 
 #ifdef __cplusplus

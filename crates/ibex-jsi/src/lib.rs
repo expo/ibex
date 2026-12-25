@@ -490,17 +490,24 @@ pub unsafe extern "C" fn ibex_jsi_eval_buffer(
     unsafe { eval_chunks(rt, chunks, out, err) }
 }
 
-unsafe fn prepare_chunks(
-    chunks: Vec<HeaderVerifiedModule>,
+unsafe fn into_prepared_script(
+    res: Result<Vec<ibex_vm::VerifiedModule>, String>,
     err: *mut IbexJsiError,
 ) -> *mut IbexJsiPreparedScript {
-    match crate::prewarm::verify_chunks_parallel(chunks) {
+    match res {
         Ok(modules) => Box::into_raw(Box::new(IbexJsiPreparedScript { modules })),
         Err(msg) => {
             unsafe { set_native_error(err, &msg) };
             ptr::null_mut()
         }
     }
+}
+
+unsafe fn prepare_chunks(
+    chunks: Vec<HeaderVerifiedModule>,
+    err: *mut IbexJsiError,
+) -> *mut IbexJsiPreparedScript {
+    unsafe { into_prepared_script(crate::prewarm::verify_chunks_parallel(chunks), err) }
 }
 
 #[unsafe(no_mangle)]
@@ -523,13 +530,7 @@ pub unsafe extern "C" fn ibex_jsi_prepare(
         unsafe { std::slice::from_raw_parts(data, len) }
     };
     if let Some(job) = crate::prewarm::try_take_matching(bytes) {
-        return match crate::prewarm::prepare_prewarm_job(job) {
-            Ok(modules) => Box::into_raw(Box::new(IbexJsiPreparedScript { modules })),
-            Err(msg) => {
-                unsafe { set_native_error(err, &msg) };
-                ptr::null_mut()
-            }
-        };
+        return unsafe { into_prepared_script(crate::prewarm::prepare_prewarm_job(job), err) };
     }
     let url = read_source_url(source_url, source_url_len);
     let chunks = match compile_or_validate_ibc_chunks(bytes, &url) {
@@ -578,13 +579,7 @@ pub unsafe extern "C" fn ibex_jsi_prepare_buffer(
     let rt = unsafe { &*rt };
     if let Some(job) = crate::prewarm::try_take_matching(&root) {
         drop(root);
-        return match crate::prewarm::prepare_prewarm_job(job) {
-            Ok(modules) => Box::into_raw(Box::new(IbexJsiPreparedScript { modules })),
-            Err(msg) => {
-                unsafe { set_native_error(err, &msg) };
-                ptr::null_mut()
-            }
-        };
+        return unsafe { into_prepared_script(crate::prewarm::prepare_prewarm_job(job), err) };
     }
     let url = read_source_url(source_url, source_url_len);
     let chunks = match compile_or_validate_module_bytes(root, &url) {

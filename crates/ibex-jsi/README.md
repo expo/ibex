@@ -28,6 +28,9 @@ import ReactAppDependencyProvider
 
 class ReactNativeDelegate: ExpoReactNativeFactoryDelegate {
   override func createJSRuntimeFactory() -> JSRuntimeFactoryRef {
+    if let url = bundleURL(), url.isFileURL {
+      jsrt_prewarm_ibex_bundle_path(url.path)
+    }
     return jsrt_create_ibex_factory()
   }
 }

@@ -100,6 +100,7 @@ pub(crate) fn decode_precompiled_chunks(
 enum SlotState {
     Pending,
     InProgress,
+    Skipped,
     Ready(Result<VerifiedModule, String>),
 }
 
@@ -166,7 +167,7 @@ fn wait_or_verify_slot(slot: &PrewarmSlot) -> Result<VerifiedModule, String> {
     loop {
         match &*guard {
             SlotState::Ready(res) => return res.clone(),
-            SlotState::Pending => {
+            SlotState::Pending | SlotState::Skipped => {
                 *guard = SlotState::InProgress;
                 drop(guard);
                 let panic_guard = SlotPanicGuard::new(slot);
@@ -182,12 +183,54 @@ fn wait_or_verify_slot(slot: &PrewarmSlot) -> Result<VerifiedModule, String> {
     }
 }
 
-fn try_take_ready_ok(slot: &PrewarmSlot) -> Option<VerifiedModule> {
-    let guard = slot.state.lock().unwrap_or_else(|e| e.into_inner());
+fn take_ready_or_skip(slot: &PrewarmSlot) -> Option<VerifiedModule> {
+    let mut guard = slot.state.lock().unwrap_or_else(|e| e.into_inner());
     match &*guard {
         SlotState::Ready(Ok(vm_mod)) => Some(vm_mod.clone()),
-        _ => None,
+        SlotState::Pending => {
+            *guard = SlotState::Skipped;
+            None
+        }
+        SlotState::InProgress | SlotState::Skipped | SlotState::Ready(Err(_)) => None,
     }
+}
+
+fn verify_slots_parallel<S: std::borrow::Borrow<PrewarmSlot> + Sync>(
+    slots: &[S],
+) -> Result<Vec<VerifiedModule>, String> {
+    let n = slots.len();
+    if n > 1 {
+        let workers = worker_count(n);
+        let next = AtomicUsize::new(0);
+        let failed = AtomicBool::new(false);
+
+        let run_worker = || {
+            while !failed.load(Ordering::Relaxed) {
+                let idx = next.fetch_add(1, Ordering::Relaxed);
+                if idx >= n {
+                    break;
+                }
+                let slot = slots[idx].borrow();
+                verify_slot(slot);
+                let guard = slot.state.lock().unwrap_or_else(|e| e.into_inner());
+                if matches!(&*guard, SlotState::Ready(Err(_))) {
+                    failed.store(true, Ordering::Relaxed);
+                    break;
+                }
+            }
+        };
+
+        std::thread::scope(|scope| {
+            spawn_scoped_workers(scope, workers - 1, run_worker);
+            run_worker();
+        });
+    }
+
+    let mut out = Vec::with_capacity(n);
+    for slot in slots {
+        out.push(wait_or_verify_slot(slot.borrow())?);
+    }
+    Ok(out)
 }
 
 /// Stage-2 verify one or more Stage-1 header-verified chunks, using scoped worker threads
@@ -202,36 +245,7 @@ pub(crate) fn verify_chunks_parallel(
             .collect();
     }
     let slots: Vec<PrewarmSlot> = chunks.into_iter().map(PrewarmSlot::new).collect();
-    let n = slots.len();
-    let workers = worker_count(n);
-    let next = AtomicUsize::new(0);
-    let failed = AtomicBool::new(false);
-
-    let run_worker = || {
-        while !failed.load(Ordering::Relaxed) {
-            let idx = next.fetch_add(1, Ordering::Relaxed);
-            if idx >= n {
-                break;
-            }
-            verify_slot(&slots[idx]);
-            let guard = slots[idx].state.lock().unwrap_or_else(|e| e.into_inner());
-            if matches!(&*guard, SlotState::Ready(Err(_))) {
-                failed.store(true, Ordering::Relaxed);
-                break;
-            }
-        }
-    };
-
-    std::thread::scope(|scope| {
-        spawn_scoped_workers(scope, workers - 1, run_worker);
-        run_worker();
-    });
-
-    let mut out = Vec::with_capacity(n);
-    for slot in &slots {
-        out.push(wait_or_verify_slot(slot)?);
-    }
-    Ok(out)
+    verify_slots_parallel(&slots)
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -478,7 +492,7 @@ pub(crate) unsafe fn eval_prewarm_job(
 
     let mut last_val = Value::UNDEFINED;
     for slot in &slots {
-        let step = if let Some(vm_mod) = try_take_ready_ok(slot) {
+        let step = if let Some(vm_mod) = take_ready_or_skip(slot) {
             rt.vm_mut().run_verified_script(&vm_mod, false)
         } else {
             rt.vm_mut()
@@ -501,41 +515,9 @@ pub(crate) unsafe fn eval_prewarm_job(
 pub(crate) fn prepare_prewarm_job(matched: MatchedPrewarm) -> Result<Vec<VerifiedModule>, String> {
     let candidate = matched.0;
     let slots = wait_stage1(&candidate)?;
-    let n = slots.len();
-    if n > 1 {
-        let workers = worker_count(n);
-        let next = AtomicUsize::new(0);
-        let failed = AtomicBool::new(false);
-        let run_worker = || {
-            while !failed.load(Ordering::Relaxed) {
-                let idx = next.fetch_add(1, Ordering::Relaxed);
-                if idx >= n {
-                    break;
-                }
-                verify_slot(&slots[idx]);
-                let guard = slots[idx].state.lock().unwrap_or_else(|e| e.into_inner());
-                if matches!(&*guard, SlotState::Ready(Err(_))) {
-                    failed.store(true, Ordering::Relaxed);
-                    break;
-                }
-            }
-        };
-        std::thread::scope(|scope| {
-            spawn_scoped_workers(scope, workers - 1, run_worker);
-            run_worker();
-        });
-    }
-    let mut out = Vec::with_capacity(n);
-    for slot in &slots {
-        match wait_or_verify_slot(slot) {
-            Ok(vm_mod) => out.push(vm_mod),
-            Err(msg) => {
-                candidate.cancelled.store(true, Ordering::Relaxed);
-                return Err(msg);
-            }
-        }
-    }
-    Ok(out)
+    verify_slots_parallel(&slots).inspect_err(|_| {
+        candidate.cancelled.store(true, Ordering::Relaxed);
+    })
 }
 
 /// Begin asynchronous read-only mmap + parallel Stage-2 verification of an immutable `.ibc` or
@@ -938,8 +920,182 @@ mod tests {
             );
             assert!(prep.is_null());
             ibex_jsi_error_free(&mut err);
+
+            // Multi-chunk IBXB: valid chunk 0 + invalid-uncalled chunk 1.
+            // `prepare_buffer` rejects both without and with prewarm, while `eval_buffer`
+            // succeeds on both and returns chunk 1's entry value (7).
+            let good_c0 = ibex_compile::compile_source(
+                "globalThis.__mc_ok = 1;",
+                &ibex_compile::CompileOptions::classic_script(),
+            )
+            .unwrap();
+            let ibxb = ibex_bc::bundle::encode_ibxb(&[good_c0.as_slice(), ibc.as_slice()]).unwrap();
+            let ibxb_path = unique_tmp_path("ibxb-bad-uncalled");
+            std::fs::write(&ibxb_path, &ibxb).unwrap();
+            let ibxb_ps = ibxb_path.to_str().unwrap();
+
+            // Multi-chunk prepare miss: rejects invalid chunk 1 in `verify_slots_parallel`.
+            ibex_jsi_clear_prewarm_cache();
+            let prep_miss = ibex_jsi_prepare_buffer(
+                rt,
+                ibxb.as_ptr(),
+                ibxb.len(),
+                None,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                0,
+                &mut err,
+            );
+            assert!(prep_miss.is_null());
+            ibex_jsi_error_free(&mut err);
+
+            // Multi-chunk prepare hit: rejects invalid chunk 1 in `prepare_prewarm_job`.
+            assert!(ibex_jsi_prewarm_file(ibxb_ps.as_ptr().cast(), ibxb_ps.len()));
+            let prep_hit = ibex_jsi_prepare_buffer(
+                rt,
+                ibxb.as_ptr(),
+                ibxb.len(),
+                None,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                0,
+                &mut err,
+            );
+            assert!(prep_hit.is_null());
+            ibex_jsi_error_free(&mut err);
+
+            // Multi-chunk eval miss and prewarm hit both return chunk 1's entry value (7).
+            ibex_jsi_clear_prewarm_cache();
+            assert_eq!(
+                ibex_jsi_eval_buffer(
+                    rt,
+                    ibxb.as_ptr(),
+                    ibxb.len(),
+                    None,
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    0,
+                    &mut val,
+                    &mut err,
+                ),
+                IBEX_JSI_OK
+            );
+            assert_eq!(val.data.number, 7.0);
+
+            assert!(ibex_jsi_prewarm_file(ibxb_ps.as_ptr().cast(), ibxb_ps.len()));
+            let job2 = PREWARM_CACHE.lock().unwrap().clone().unwrap();
+            let slots2 = wait_stage1(&job2).unwrap();
+            assert!(wait_or_verify_slot(&slots2[0]).is_ok());
+            assert!(wait_or_verify_slot(&slots2[1]).is_err());
+            assert_eq!(
+                ibex_jsi_eval_buffer(
+                    rt,
+                    ibxb.as_ptr(),
+                    ibxb.len(),
+                    None,
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    0,
+                    &mut val,
+                    &mut err,
+                ),
+                IBEX_JSI_OK
+            );
+            assert_eq!(val.data.number, 7.0);
+
+            // Multi-chunk Stage-1 corrupt chunk 1 returns "Invalid IBC chunk 1" on miss and hit.
+            let bad_stage1_ibxb =
+                ibex_bc::bundle::encode_ibxb(&[good_c0.as_slice(), b"NOT_IBC".as_slice()]).unwrap();
+            let bad_s1_path = unique_tmp_path("ibxb-bad-stage1");
+            std::fs::write(&bad_s1_path, &bad_stage1_ibxb).unwrap();
+            let bad_s1_ps = bad_s1_path.to_str().unwrap();
+
+            ibex_jsi_clear_prewarm_cache();
+            assert_eq!(
+                ibex_jsi_eval_buffer(
+                    rt,
+                    bad_stage1_ibxb.as_ptr(),
+                    bad_stage1_ibxb.len(),
+                    None,
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    0,
+                    &mut val,
+                    &mut err,
+                ),
+                IBEX_JSI_ERR_NATIVE
+            );
+            let msg_miss = std::str::from_utf8(std::slice::from_raw_parts(
+                err.message.cast::<u8>(),
+                err.message_len,
+            ))
+            .unwrap();
+            assert!(msg_miss.contains("Invalid IBC chunk 1"), "unexpected error: {msg_miss}");
+            ibex_jsi_error_free(&mut err);
+
+            assert!(ibex_jsi_prewarm_file(bad_s1_ps.as_ptr().cast(), bad_s1_ps.len()));
+            assert_eq!(
+                ibex_jsi_eval_buffer(
+                    rt,
+                    bad_stage1_ibxb.as_ptr(),
+                    bad_stage1_ibxb.len(),
+                    None,
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    0,
+                    &mut val,
+                    &mut err,
+                ),
+                IBEX_JSI_ERR_NATIVE
+            );
+            let msg_hit = std::str::from_utf8(std::slice::from_raw_parts(
+                err.message.cast::<u8>(),
+                err.message_len,
+            ))
+            .unwrap();
+            assert!(msg_hit.contains("Invalid IBC chunk 1"), "unexpected error: {msg_hit}");
+            ibex_jsi_error_free(&mut err);
+
+            // Multi-chunk JS throw in chunk 0 on prewarm hit aborts before chunk 1 runs.
+            let throw_c0 = ibex_compile::compile_source(
+                "globalThis.__after_throw = 0; throw new Error('chunk0 boom');",
+                &ibex_compile::CompileOptions::classic_script(),
+            )
+            .unwrap();
+            let set_c1 = ibex_compile::compile_source(
+                "globalThis.__after_throw = 1;",
+                &ibex_compile::CompileOptions::classic_script(),
+            )
+            .unwrap();
+            let throw_ibxb =
+                ibex_bc::bundle::encode_ibxb(&[throw_c0.as_slice(), set_c1.as_slice()]).unwrap();
+            let throw_path = unique_tmp_path("ibxb-chunk0-throw");
+            std::fs::write(&throw_path, &throw_ibxb).unwrap();
+            let throw_ps = throw_path.to_str().unwrap();
+
+            assert!(ibex_jsi_prewarm_file(throw_ps.as_ptr().cast(), throw_ps.len()));
+            assert_eq!(
+                ibex_jsi_eval_buffer(
+                    rt,
+                    throw_ibxb.as_ptr(),
+                    throw_ibxb.len(),
+                    None,
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    0,
+                    &mut val,
+                    &mut err,
+                ),
+                IBEX_JSI_ERR_JS
+            );
+            ibex_jsi_error_free(&mut err);
+            assert_eq!((&*rt).vm_mut().get_global("__after_throw").as_f64(), Some(0.0));
+
             ibex_jsi_clear_prewarm_cache();
             ibex_jsi_runtime_destroy(rt);
+            let _ = std::fs::remove_file(&ibxb_path);
+            let _ = std::fs::remove_file(&bad_s1_path);
+            let _ = std::fs::remove_file(&throw_path);
         }
         let _ = std::fs::remove_file(&path);
     }
@@ -964,5 +1120,24 @@ mod tests {
             ibex_jsi_clear_prewarm_cache();
         }
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn take_ready_or_skip_marks_pending_slot_skipped_for_background_workers() {
+        let ibc = ibex_compile::compile_source(
+            "1 + 2",
+            &ibex_compile::CompileOptions::classic_script(),
+        )
+        .unwrap();
+        let hv = HeaderVerifiedModule::verify(ModuleBytes::from(ibc)).unwrap();
+        let slot = PrewarmSlot::new(hv);
+        assert!(take_ready_or_skip(&slot).is_none());
+        assert!(matches!(*slot.state.lock().unwrap(), SlotState::Skipped));
+        // Background worker must skip a passed slot rather than verifying it.
+        verify_slot(&slot);
+        assert!(matches!(*slot.state.lock().unwrap(), SlotState::Skipped));
+        // Explicit `wait_or_verify_slot` can still verify a skipped slot if ever requested.
+        assert!(wait_or_verify_slot(&slot).is_ok());
+        assert!(take_ready_or_skip(&slot).is_some());
     }
 }
