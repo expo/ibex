@@ -38,7 +38,7 @@ static inline void profile_resolved_call(
             memcpy(&id, cl + 4, 4);
             if (mod == 0 && id < vm->num_funcs) {
                 const FuncExecMeta *meta = vm->funcs + id;
-                if (retries && !meta->code && !(meta->flags & FUNC_FLAG_CLASS_CTOR)) return;
+                if (retries && !meta->code) return;
                 target = id;
             }
         }

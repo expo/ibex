@@ -2,14 +2,89 @@
 //! changes to the wire code. A missing table selects the ordinary interpreter.
 //! @ref LLP 0001#3.4 — direct threading and bounded auxiliary storage.
 use crate::abi::VmState;
-use crate::modules_rt::ic_arena::try_alloc_zeroed_boxed_slice;
 use crate::slow::vm_from_state;
 use crate::vm::Vm;
+use std::alloc::{Layout, alloc_zeroed, dealloc};
+use std::ptr::NonNull;
 use std::sync::OnceLock;
 
 /// Process-wide initial direct-threading handler table (`ready[op] ? L_observe : targets[op]`)
 /// published once by `ibex_dispatch_enter` via `ibex_dispatch_map_init_verified`.
 static DISPATCH_INITIAL: OnceLock<[usize; 256]> = OnceLock::new();
+
+/// Raw-pointer-owned zeroed `usize` buffer for ARM64 direct-threading maps.
+///
+/// Storing a `NonNull<usize>` directly (rather than `Box<[usize]>`) preserves raw-pointer
+/// provenance across moves and avoids creating `&mut [usize]` over the whole map while an
+/// outer C dispatcher holds a `bias` pointer into it.
+pub(crate) struct DispatchWords {
+    ptr: NonNull<usize>,
+    len: usize,
+}
+
+// SAFETY: `DispatchWords` owns its heap allocation exclusively; only the owning VM accesses it.
+unsafe impl Send for DispatchWords {}
+
+impl DispatchWords {
+    fn try_alloc_zeroed(len: usize) -> Option<Self> {
+        if len == 0 {
+            return None;
+        }
+        let layout = Layout::array::<usize>(len).ok()?;
+        // SAFETY: `len > 0` and `size_of::<usize>() > 0`.
+        let raw = unsafe { alloc_zeroed(layout) }.cast::<usize>();
+        let ptr = NonNull::new(raw)?;
+        Some(Self { ptr, len })
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub(crate) fn as_ptr(&self) -> *const usize {
+        self.ptr.as_ptr()
+    }
+
+    #[inline]
+    pub(crate) fn as_mut_ptr(&self) -> *mut usize {
+        self.ptr.as_ptr()
+    }
+
+    #[inline]
+    pub(crate) fn read(&self, idx: usize) -> Option<usize> {
+        if idx >= self.len {
+            return None;
+        }
+        // SAFETY: `idx < self.len` and the allocation is valid for `self.len` words.
+        Some(unsafe { *self.ptr.as_ptr().add(idx) })
+    }
+
+    #[inline]
+    fn write(&self, idx: usize, val: usize) {
+        debug_assert!(idx < self.len);
+        // SAFETY: `idx < self.len` and no concurrent reader/writer aliases this slot.
+        unsafe { *self.ptr.as_ptr().add(idx) = val };
+    }
+
+    #[cfg(test)]
+    pub(crate) fn as_slice(&self) -> &[usize] {
+        // SAFETY: tests only inspect the map while no C dispatcher is executing.
+        unsafe { core::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
+    }
+}
+
+impl Drop for DispatchWords {
+    fn drop(&mut self) {
+        if self.len == 0 {
+            return;
+        }
+        let layout = Layout::array::<usize>(self.len).expect("valid DispatchWords layout");
+        // SAFETY: allocated with `alloc_zeroed(layout)` in `try_alloc_zeroed`.
+        unsafe { dealloc(self.ptr.as_ptr().cast::<u8>(), layout) };
+    }
+}
 
 #[derive(Default)]
 pub(crate) enum DispatchMap {
@@ -18,10 +93,10 @@ pub(crate) enum DispatchMap {
     /// Large modules (`code_len > LARGE_MODULE_CODE_BYTES`) defer direct-threading
     /// allocation until they cross `LARGE_MODULE_WARMUP_ENTRIES` invocations so cold
     /// startup chunks (e.g. Metro `__d` registration chunks) do not dirty multi-MiB
-    /// dispatch maps or starve hot chunks out of `MAX_MAP_BYTES`.
+    /// dispatch maps or starve hot chunks out of `VmConfig::max_dispatch_map_bytes`.
     Warming(u16),
     Ordinary,
-    Live(Box<[usize]>),
+    Live(DispatchWords),
 }
 
 impl DispatchMap {
@@ -77,7 +152,7 @@ fn sorted_disjoint_bodies(size: usize, functions: impl Iterator<Item = (u32, u32
 }
 
 fn fill_function_slice(
-    words: &mut [usize],
+    words: &DispatchWords,
     code: &[u8],
     code_off: u32,
     code_len: u32,
@@ -97,11 +172,11 @@ fn fill_function_slice(
     }
     // Identical shared bodies (proven by `disjoint_bodies`) must not be reinitialized
     // once populated, as the interpreter may have promoted handlers in place.
-    if !overwrite && words[1 + off] != 0 {
+    if !overwrite && words.read(1 + off).unwrap_or(0) != 0 {
         return;
     }
     for i in off..end {
-        words[1 + i] = init[code[i] as usize];
+        words.write(1 + i, init[code[i] as usize]);
     }
 }
 
@@ -112,10 +187,10 @@ pub(crate) fn init_verified_function(
     code_off: u32,
     code_len: u32,
 ) {
-    let DispatchMap::Live(words) = &mut m.dispatch_map else {
+    let DispatchMap::Live(words) = &m.dispatch_map else {
         return;
     };
-    if words.first().copied().unwrap_or(0) == 0 {
+    if words.read(0).unwrap_or(0) == 0 {
         return;
     }
     let Some(init) = DISPATCH_INITIAL.get() else {
@@ -218,7 +293,7 @@ impl Vm {
         // or resize a live allocation while an outer dispatcher may hold it.
         match &mut m.dispatch_map {
             DispatchMap::Live(words) => {
-                let extra = *words.get(size + 1)?;
+                let extra = words.read(size + 1)?;
                 let actual = (words.len() - size - 2) * size_of::<usize>();
                 return (extra == actual).then_some((words.as_mut_ptr(), code, size));
             }
@@ -242,12 +317,11 @@ impl Vm {
         let bytes = map_bytes(size, self.dispatch_map_bytes, max, free, self.max_dispatch_map_bytes)?;
         self.heap.charge_aux(bytes).ok()?;
         let count = bytes / size_of::<usize>();
-        // SAFETY: `usize` permits an all-zero bit pattern; `calloc` keeps large maps demand-zeroed.
-        let Some(mut words) = (unsafe { try_alloc_zeroed_boxed_slice::<usize>(count) }) else {
+        let Some(words) = DispatchWords::try_alloc_zeroed(count) else {
             self.heap.release_aux(bytes);
             return None;
         };
-        words[size + 1] = (count - size - 2) * size_of::<usize>();
+        words.write(size + 1, (count - size - 2) * size_of::<usize>());
         let view = m.view();
         let bodies = (0..m.num_functions()).map(|i| {
             let f = view.function_meta(i as u32).unwrap();
@@ -260,9 +334,11 @@ impl Vm {
                     let f = view.function_meta(i as u32).unwrap();
                     (f.code_off, f.code_len)
                 });
-                let ok = disjoint_bodies(&mut words[1..=size], bodies);
+                // SAFETY: `words` is freshly allocated and not yet exposed to C; `1 + size < count`.
+                let scratch = unsafe { core::slice::from_raw_parts_mut(words.as_mut_ptr().add(1), size) };
+                let ok = disjoint_bodies(scratch, bodies);
                 if ok {
-                    words[1..=size].fill(0);
+                    scratch.fill(0);
                 }
                 ok
             }
@@ -304,10 +380,10 @@ pub(crate) unsafe extern "C" fn ibex_dispatch_map_init_verified(
         return;
     };
     let view = ibex_bc::ModuleView { bytes: &m.bytes, header: m.header };
-    let DispatchMap::Live(words) = &mut m.dispatch_map else {
+    let DispatchMap::Live(words) = &m.dispatch_map else {
         return;
     };
-    let overwrite = words[0] != 0;
+    let overwrite = words.read(0).unwrap_or(0) != 0;
     for (fid, f) in m.funcs.iter().enumerate() {
         if !f.code.is_null()
             && let Some(meta) = view.function_meta(fid as u32)
@@ -315,7 +391,7 @@ pub(crate) unsafe extern "C" fn ibex_dispatch_map_init_verified(
             fill_function_slice(words, code, meta.code_off, meta.code_len, &init_slice, overwrite);
         }
     }
-    words[0] = targets;
+    words.write(0, targets);
 }
 
 /// # Safety
@@ -522,10 +598,11 @@ mod tests {
         let DispatchMap::Live(words) = &vm.modules[mid as usize].dispatch_map else {
             panic!("expected Live dispatch map for small module");
         };
-        assert_ne!(words[0], 0);
+        let slice = words.as_slice();
+        assert_ne!(slice[0], 0);
         // Unverified functions must stay zeroed so demand-zeroed pages stay untouched.
-        assert!(words[1 + unused_off..1 + unused_off + unused_len].iter().all(|&w| w == 0));
-        assert_eq!(words[1 + lazy_off], 0);
+        assert!(slice[1 + unused_off..1 + unused_off + unused_len].iter().all(|&w| w == 0));
+        assert_eq!(slice[1 + lazy_off], 0);
 
         // Calling `lazy` verifies it on demand and populates its dispatch slice cleanly.
         let call_ibc = ibex_compile::compile_source(
@@ -542,8 +619,9 @@ mod tests {
         let DispatchMap::Live(words) = &vm.modules[mid as usize].dispatch_map else {
             panic!("expected Live dispatch map");
         };
-        assert_ne!(words[1 + lazy_off], 0);
-        assert!(words[1 + unused_off..1 + unused_off + unused_len].iter().all(|&w| w == 0));
+        let slice = words.as_slice();
+        assert_ne!(slice[1 + lazy_off], 0);
+        assert!(slice[1 + unused_off..1 + unused_off + unused_len].iter().all(|&w| w == 0));
     }
 
     #[test]

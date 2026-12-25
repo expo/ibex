@@ -241,7 +241,7 @@ impl Vm {
                 // template-shape PICs stay hot across resets!
                 //
                 // @ref LLP 0007.004#22-selective-pic-pruning-on-shapetablerewind_to-cratesibex-vmsrcrealm_templaters — preserve template & synth PICs
-                // @ref LLP 0007.014#22-unverified-function-pic-skip-in-realmtemplatereset-realm_templaters — skip unverified functions whose PICs are guaranteed empty
+                // @ref LLP 0007.014#22-unverified-function-pic-skip-in-realmtemplatereset-realm_templaters — IcArena allocates Pic4 slots only for verified functions, so pruning visits only verified PICs
                 if prune_ics {
                     m.ic_arena.for_each_pic_mut(|pic| {
                         for e in &mut pic.entries {

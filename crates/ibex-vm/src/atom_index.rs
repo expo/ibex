@@ -43,51 +43,62 @@ impl AtomIndexMap {
         self.hasher.hash_one(s) as usize
     }
 
+    /// Probe for `key`, returning `Ok(id)` on hit or `Err((hash, empty_slot))` on miss so
+    /// callers can insert into `empty_slot` directly without re-hashing or re-probing.
     #[inline]
-    pub(crate) fn get(&self, names: &[String], key: &str) -> Option<u32> {
+    pub(crate) fn probe(&self, names: &[String], key: &str) -> Result<u32, (usize, usize)> {
+        let hash = self.hash_str(key);
         if self.buckets.is_empty() {
-            return None;
+            return Err((hash, 0));
         }
         let mask = self.buckets.len() - 1;
-        let mut idx = self.hash_str(key) & mask;
+        let mut idx = hash & mask;
         loop {
             let entry = self.buckets[idx];
             if entry == EMPTY {
-                return None;
+                return Err((hash, idx));
             }
             if names[entry as usize] == key {
-                return Some(entry);
+                return Ok(entry);
             }
             idx = (idx + 1) & mask;
         }
     }
 
     #[inline]
-    pub(crate) fn contains_key(&self, names: &[String], key: &str) -> bool {
-        self.get(names, key).is_some()
+    pub(crate) fn get(&self, names: &[String], key: &str) -> Option<u32> {
+        self.probe(names, key).ok()
     }
 
-    pub(crate) fn insert(&mut self, names: &[String], id: u32) {
+    /// Insert a new unique `id` at the slot returned by [`Self::probe`], rehashing only if
+    /// inserting would exceed the 0.70 load factor.
+    #[inline]
+    pub(crate) fn insert_at(&mut self, names: &[String], hash: usize, empty_idx: usize, id: u32) {
         debug_assert_ne!(id, EMPTY);
         if (self.len + 1) * 10 > self.buckets.len() * 7 {
             let new_cap = (self.buckets.len() * 2).max(16);
             self.rehash(names, new_cap);
+            let mask = self.buckets.len() - 1;
+            let mut idx = hash & mask;
+            while self.buckets[idx] != EMPTY {
+                debug_assert_ne!(names[self.buckets[idx] as usize], names[id as usize]);
+                idx = (idx + 1) & mask;
+            }
+            self.buckets[idx] = id;
+            self.len += 1;
+            return;
         }
+        debug_assert_eq!(self.buckets[empty_idx], EMPTY);
+        self.buckets[empty_idx] = id;
+        self.len += 1;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert(&mut self, names: &[String], id: u32) {
         let key = &names[id as usize];
-        let mask = self.buckets.len() - 1;
-        let mut idx = self.hash_str(key) & mask;
-        loop {
-            let entry = self.buckets[idx];
-            if entry == EMPTY {
-                self.buckets[idx] = id;
-                self.len += 1;
-                return;
-            }
-            if names[entry as usize] == *key {
-                self.buckets[idx] = id;
-                return;
-            }
-            idx = (idx + 1) & mask;
+        match self.probe(names, key) {
+            Ok(_) => {}
+            Err((hash, slot)) => self.insert_at(names, hash, slot, id),
         }
     }
 

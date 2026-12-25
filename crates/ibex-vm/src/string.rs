@@ -774,30 +774,33 @@ impl AtomTable {
         kind: AtomKind,
     ) -> Result<(), crate::vm::VmError> {
         let id = self.names.len() as u32;
-        match kind {
-            AtomKind::JsString => {
-                if self.by_name.contains_key(&self.names, &s) {
+        let probe_slot = match kind {
+            AtomKind::JsString => match self.by_name.probe(&self.names, &s) {
+                Ok(_) => {
                     return Err(crate::vm::VmError::Verify(
                         "duplicate IBS0 JsString atom key".into(),
                     ));
                 }
-            }
-            AtomKind::Internal => {
-                if self.by_internal.contains_key(&self.names, &s) {
+                Err(slot) => Some(slot),
+            },
+            AtomKind::Internal => match self.by_internal.probe(&self.names, &s) {
+                Ok(_) => {
                     return Err(crate::vm::VmError::Verify(
                         "duplicate IBS0 Internal atom key".into(),
                     ));
                 }
-            }
+                Err(slot) => Some(slot),
+            },
             AtomKind::Symbol(sym) => {
                 if self.by_symbol.contains_key(&sym) {
                     return Err(crate::vm::VmError::Verify(
                         "duplicate IBS0 Symbol atom key".into(),
                     ));
                 }
+                None
             }
-            AtomKind::Private => {}
-        }
+            AtomKind::Private => None,
+        };
         self.allocated_bytes = self
             .allocated_bytes
             .saturating_add(Self::entry_cost(s.len()));
@@ -805,8 +808,14 @@ impl AtomTable {
         self.kinds.push(kind);
         self.cells.push(cell);
         match kind {
-            AtomKind::JsString => self.by_name.insert(&self.names, id),
-            AtomKind::Internal => self.by_internal.insert(&self.names, id),
+            AtomKind::JsString => {
+                let (hash, slot) = probe_slot.unwrap();
+                self.by_name.insert_at(&self.names, hash, slot, id);
+            }
+            AtomKind::Internal => {
+                let (hash, slot) = probe_slot.unwrap();
+                self.by_internal.insert_at(&self.names, hash, slot, id);
+            }
             AtomKind::Symbol(sym) => {
                 self.by_symbol.insert(sym, id);
             }
@@ -851,9 +860,10 @@ impl AtomTable {
 
     /// Intern a VM-internal named slot (`\0#...` / `\0@...`), completely disjoint from JS string keys.
     pub fn intern_internal(&mut self, s: &str) -> u32 {
-        if let Some(id) = self.by_internal.get(&self.names, s) {
-            return id;
-        }
+        let (hash, slot) = match self.by_internal.probe(&self.names, s) {
+            Ok(id) => return id,
+            Err(miss) => miss,
+        };
         let delta = Self::entry_cost(s.len());
         if self.oom
             || (self.max_bytes > 0 && self.allocated_bytes.saturating_add(delta) > self.max_bytes)
@@ -864,7 +874,7 @@ impl AtomTable {
         let id = self.names.len() as u32;
         self.names.push(s.to_owned());
         self.kinds.push(AtomKind::Internal);
-        self.by_internal.insert(&self.names, id);
+        self.by_internal.insert_at(&self.names, hash, slot, id);
         self.cells.push(HeapPtr32::NULL);
         self.allocated_bytes = self.allocated_bytes.saturating_add(delta);
         id
@@ -978,10 +988,13 @@ impl AtomTable {
 
     /// Fallible, cap-checked JS string atom interning charged directly to `heap.charge_aux(...)`.
     pub fn try_intern(&mut self, heap: &mut Heap, s: &str) -> Result<u32, OutOfMemory> {
-        if let Some(id) = self.by_name.get(&self.names, s) {
-            self.sync_to_heap(heap)?;
-            return Ok(id);
-        }
+        let (hash, slot) = match self.by_name.probe(&self.names, s) {
+            Ok(id) => {
+                self.sync_to_heap(heap)?;
+                return Ok(id);
+            }
+            Err(miss) => miss,
+        };
         if self.oom {
             return Err(OutOfMemory);
         }
@@ -994,7 +1007,7 @@ impl AtomTable {
         let id = self.names.len() as u32;
         self.names.push(s.to_owned());
         self.kinds.push(AtomKind::JsString);
-        self.by_name.insert(&self.names, id);
+        self.by_name.insert_at(&self.names, hash, slot, id);
         self.cells.push(HeapPtr32::NULL);
         self.allocated_bytes = self.allocated_bytes.saturating_add(delta);
         self.charged_bytes = self.allocated_bytes;
@@ -1004,9 +1017,10 @@ impl AtomTable {
     /// Intern a public JS string property key (strictly `AtomKind::JsString`, disjoint from
     /// internal slots and symbols).
     pub fn intern(&mut self, s: &str) -> u32 {
-        if let Some(id) = self.by_name.get(&self.names, s) {
-            return id;
-        }
+        let (hash, slot) = match self.by_name.probe(&self.names, s) {
+            Ok(id) => return id,
+            Err(miss) => miss,
+        };
         let delta = Self::entry_cost(s.len());
         if self.oom
             || (self.max_bytes > 0 && self.allocated_bytes.saturating_add(delta) > self.max_bytes)
@@ -1017,7 +1031,7 @@ impl AtomTable {
         let id = self.names.len() as u32;
         self.names.push(s.to_owned());
         self.kinds.push(AtomKind::JsString);
-        self.by_name.insert(&self.names, id);
+        self.by_name.insert_at(&self.names, hash, slot, id);
         self.cells.push(HeapPtr32::NULL);
         self.allocated_bytes = self.allocated_bytes.saturating_add(delta);
         id

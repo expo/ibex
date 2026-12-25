@@ -248,10 +248,11 @@ fn threaded_integer_plans_rebind_after_kind_changes_detachment_and_nested_calls(
             panic!("missing map")
         };
         let tail = module.header.code_len as usize + 1;
-        assert_eq!(words[tail], THREADED_BYTES);
+        let slice = words.as_slice();
+        assert_eq!(slice[tail], THREADED_BYTES);
         // A long plan contains labels beyond the first two compact
         // allocations. Check the tail as well as the leading masks.
-        let plans = &words[tail + 1..];
+        let plans = &slice[tail + 1..];
         let split = 2 * INTEGER_BYTES / size_of::<usize>();
         assert!(plans[..split].iter().any(|&word| word != 0));
         assert!(plans[split..].iter().any(|&word| word != 0));
@@ -280,9 +281,10 @@ fn integer_plan_belongs_to_the_verified_module() {
             panic!("missing map")
         };
         let tail = m.header.code_len as usize + 1;
-        assert_eq!(words[tail], INTEGER_BYTES, "code bytes {}", tail - 1);
-        assert!(words[tail + 1..].iter().any(|&word| word != 0));
-        words[tail + 1..].to_vec()
+        let slice = words.as_slice();
+        assert_eq!(slice[tail], INTEGER_BYTES, "code bytes {}", tail - 1);
+        assert!(slice[tail + 1..].iter().any(|&word| word != 0));
+        slice[tail + 1..].to_vec()
     };
 
     let first = load(&mut vm, 3);
@@ -496,7 +498,7 @@ fn cursor_admission_preserves_aliases_on_both_forward_arms() {
                 panic!("missing map")
             };
             let site = 1 + module.function_meta(0).unwrap().code_off as usize + start;
-            let info = words[site + 1];
+            let info = words.as_slice()[site + 1];
             let resume = if step { ret } else { add };
             assert_eq!((info >> 16) & 0xffff, resume - start);
             assert_eq!((info >> 32) & 0xffff, get - start);
