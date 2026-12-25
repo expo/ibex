@@ -90,6 +90,9 @@ static constexpr uint32_t kEptIndexMask     = 0x007fffffu;
 static constexpr uint32_t kEptGenShift      = 23u;
 static constexpr uint32_t kEptGenMask       = 0xffu;
 
+static constexpr uint32_t kBuiltinInvokeHostCap        = 7u;
+static constexpr uint32_t kBuiltinInvokeExternalNative = 459u;
+
 struct CellHeader {
   uint32_t meta;
   uint32_t extra;
@@ -203,6 +206,26 @@ struct TypedArrayCell {
   uint32_t pad;
 };
 
+struct NativeFnCell {
+  CellHeader header; // aux = gen_tag/arity, extra = builtin_id
+  uint32_t proto;
+  uint32_t bound_cap;
+  uint32_t props;
+  uint32_t name_str;
+};
+
+struct ProxyCell {
+  CellHeader header; // aux = is_callable, extra = revoked
+  uint32_t target;
+  uint32_t handler;
+};
+
+struct FastNativeStateEntry {
+  void* ptr;
+  uint16_t gen_tag;
+  uint8_t _pad[6];
+};
+
 struct BigIntCell {
   CellHeader header; // aux = 0 for inline i64
   int64_t inline_i64;
@@ -284,6 +307,20 @@ static_assert(offsetof(TypedArrayCell, proto) == 20, "TypedArrayCell::proto offs
 static_assert(offsetof(TypedArrayCell, ept_handle) == 24, "TypedArrayCell::ept_handle offset mismatch");
 static_assert(offsetof(TypedArrayCell, props) == 32, "TypedArrayCell::props offset mismatch");
 
+static_assert(sizeof(NativeFnCell) == 24, "NativeFnCell size mismatch");
+static_assert(offsetof(NativeFnCell, proto) == 8, "NativeFnCell::proto offset mismatch");
+static_assert(offsetof(NativeFnCell, bound_cap) == 12, "NativeFnCell::bound_cap offset mismatch");
+static_assert(offsetof(NativeFnCell, props) == 16, "NativeFnCell::props offset mismatch");
+static_assert(offsetof(NativeFnCell, name_str) == 20, "NativeFnCell::name_str offset mismatch");
+
+static_assert(sizeof(ProxyCell) == 16, "ProxyCell size mismatch");
+static_assert(offsetof(ProxyCell, target) == 8, "ProxyCell::target offset mismatch");
+static_assert(offsetof(ProxyCell, handler) == 12, "ProxyCell::handler offset mismatch");
+
+static_assert(sizeof(FastNativeStateEntry) == sizeof(void*) + 8, "FastNativeStateEntry size mismatch");
+static_assert(offsetof(FastNativeStateEntry, ptr) == 0, "FastNativeStateEntry::ptr offset mismatch");
+static_assert(offsetof(FastNativeStateEntry, gen_tag) == sizeof(void*), "FastNativeStateEntry::gen_tag offset mismatch");
+
 static_assert(sizeof(BigIntCell) == 24, "BigIntCell size mismatch");
 static_assert(offsetof(BigIntCell, inline_i64) == 8, "BigIntCell::inline_i64 offset mismatch");
 static_assert(offsetof(BigIntCell, ept_handle) == 16, "BigIntCell::ept_handle offset mismatch");
@@ -294,7 +331,7 @@ static_assert(offsetof(EptEntry, byte_len) == sizeof(void*), "EptEntry::byte_len
 static_assert(offsetof(EptEntry, tag_flags) == sizeof(void*) + 4, "EptEntry::tag_flags offset mismatch");
 
 static constexpr size_t kPtr = sizeof(void*);
-static_assert(sizeof(IbexJsiFastView) == 31 * kPtr + 16, "IbexJsiFastView size mismatch");
+static_assert(sizeof(IbexJsiFastView) == 35 * kPtr + 16, "IbexJsiFastView size mismatch");
 static_assert(offsetof(IbexJsiFastView, host_roots_ptr) == 0 * kPtr);
 static_assert(offsetof(IbexJsiFastView, host_roots_len) == 1 * kPtr);
 static_assert(offsetof(IbexJsiFastView, host_root_stride) == 2 * kPtr);
@@ -326,10 +363,14 @@ static_assert(offsetof(IbexJsiFastView, heap_oom_ptr) == 27 * kPtr);
 static_assert(offsetof(IbexJsiFastView, heap_corrupt_ptr) == 28 * kPtr);
 static_assert(offsetof(IbexJsiFastView, atoms_oom_ptr) == 29 * kPtr);
 static_assert(offsetof(IbexJsiFastView, remembered_overflow_ptr) == 30 * kPtr);
-static_assert(offsetof(IbexJsiFastView, default_obj_shape) == 31 * kPtr + 0);
-static_assert(offsetof(IbexJsiFastView, then_encoded_atom) == 31 * kPtr + 4);
-static_assert(offsetof(IbexJsiFastView, global_slot_idx) == 31 * kPtr + 8);
-static_assert(offsetof(IbexJsiFastView, _pad) == 31 * kPtr + 12);
+static_assert(offsetof(IbexJsiFastView, uint8_array_proto_ptr) == 31 * kPtr);
+static_assert(offsetof(IbexJsiFastView, native_state_slots_ptr) == 32 * kPtr);
+static_assert(offsetof(IbexJsiFastView, native_state_slots_len_ptr) == 33 * kPtr);
+static_assert(offsetof(IbexJsiFastView, fallback_native_state_count_ptr) == 34 * kPtr);
+static_assert(offsetof(IbexJsiFastView, default_obj_shape) == 35 * kPtr + 0);
+static_assert(offsetof(IbexJsiFastView, then_encoded_atom) == 35 * kPtr + 4);
+static_assert(offsetof(IbexJsiFastView, global_slot_idx) == 35 * kPtr + 8);
+static_assert(offsetof(IbexJsiFastView, _pad) == 35 * kPtr + 12);
 
 static constexpr size_t kHostRootStride = 24u;
 

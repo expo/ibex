@@ -140,9 +140,11 @@ export function init(host, handle) {
       dest.on("unpipe", cleanup);
       listenFirst(dest,error);
       dest.once("close", detach).once("finish", detach);
+      // A source that has ended can still have its close event to come. That
+      // must not detach the destination before it ends.
       if (this.readableEnded) proc.nextTick(end);
-      else this.once("end", end);
-      this.once("close", closeSource).on("data", data);
+      else this.once("end", end).once("close", closeSource);
+      this.on("data", data);
       dest.emit("pipe", this);
       if (active && dest.writableNeedDrain) block();
       else if (active && !waiting.size && !this.readableFlowing) this.resume();

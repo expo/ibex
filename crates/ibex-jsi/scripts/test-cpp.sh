@@ -36,7 +36,7 @@ fetch_and_verify() {
   local name="$1"
   local expected="$2"
   local dest="$3"
-  curl -fsSL "${RN_BASE_URL}/${name}" -o "$dest"
+  curl -fsSL --retry 5 --retry-all-errors "${RN_BASE_URL}/${name}" -o "$dest"
   local actual
   actual="$(sha256_file "$dest")"
   if [[ "$actual" != "$expected" ]]; then
@@ -85,6 +85,7 @@ COMMON_INCLUDES=(
 IBEX_SOURCES=(
   "$REPO_ROOT/crates/ibex-jsi/tests/cpp_adapter_tests.cpp"
   "$REPO_ROOT/crates/ibex-jsi/cpp/IbexRuntime.cpp"
+  "$REPO_ROOT/crates/ibex-jsi/cpp/IbexRuntimeHost.cpp"
   "$REPO_ROOT/crates/ibex-jsi/cpp/IbexRuntimeObjects.cpp"
 )
 

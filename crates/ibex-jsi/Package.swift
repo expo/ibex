@@ -68,6 +68,7 @@ let package = Package(
       ],
       sources: [
         "cpp/IbexRuntime.cpp",
+        "cpp/IbexRuntimeHost.cpp",
         "cpp/IbexRuntimeObjects.cpp",
         "apple/IbexRuntimeFactory.mm",
       ],
