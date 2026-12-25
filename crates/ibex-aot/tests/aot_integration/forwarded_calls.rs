@@ -732,3 +732,52 @@ fn fixed_view_lookups_keep_the_subclass_and_the_live_receiver() {
         &[(&["--no-lockdown"], "5 12 7 23 5 12\n9 33 7 12 1")],
     );
 }
+
+#[test]
+fn uncompiled_class_constructor_throws_typeerror_without_new() {
+    let ibc = compile_js(
+        r#"
+        let ran = 0;
+        class Base {
+            constructor(x) {
+                ran += 1;
+                this.x = x;
+            }
+        }
+        class Sub extends Base {
+            constructor(x) {
+                ran += 10;
+                super(x + 1);
+            }
+        }
+        function callDirect(x) { return Base(x); }
+        function callDerived(x) { return Sub(x); }
+        function callParam(fn, x) { return fn(x); }
+        function callMethod(o, x) { return o.ctor(x); }
+        const holder = { ctor: Base };
+        const results = [];
+        for (const attempt of [
+            () => callDirect(1),
+            () => callDerived(2),
+            () => callParam(Base, 3),
+            () => callMethod(holder, 4),
+        ]) {
+            try {
+                attempt();
+                results.push("ok");
+            } catch (e) {
+                results.push(e.constructor.name);
+            }
+        }
+        const sub = new Sub(40);
+        print(results.join(","), ran, sub.x);
+        "#,
+    );
+    // Compile only the call sites; Base and Sub constructors remain uncompiled and unverified
+    // until first called so the AOT call path must verify before testing FUNC_FLAG_CLASS_CTOR.
+    assert_selected_fuel_parity(
+        &ibc,
+        &[b"callDirect", b"callDerived", b"callParam", b"callMethod"],
+        &[(&["--no-lockdown"], "TypeError,TypeError,TypeError,TypeError 11 41")],
+    );
+}

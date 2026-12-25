@@ -846,13 +846,13 @@ pub(super) fn emit_call(
         out, ctx, inst_idx, dst, &format!("r{this_r}"), &(0..argc).map(|i| base + 2 + i).collect::<Vec<_>>(), live_after, hint,
     );
     let _ = writeln!(out, "              FuncExecMeta *_cfm = &vm->funcs[_cfid];");
-    let _ = writeln!(out, "              if (__builtin_expect((_cfm->flags & FUNC_FLAG_CLASS_CTOR) == 0u, 1)) {{");
     let _ = writeln!(out, "              if (__builtin_expect(_cfm->code == NULL, 0)) {{");
     let _ = writeln!(out, "                  vm->fp = fp; vm->cur_ip = fm->code + {pc}u;");
     let _ = writeln!(out, "                  const uint8_t *_vc = ibex_slow_verify_fn(vm, _cfid);");
     let _ = writeln!(out, "                  if (!_vc) {{ SAVE_BUDGET(); return vm->status; }}");
     let _ = writeln!(out, "                  _cfm = &vm->funcs[_cfid];");
     let _ = writeln!(out, "              }}");
+    let _ = writeln!(out, "              if (__builtin_expect((_cfm->flags & FUNC_FLAG_CLASS_CTOR) == 0u, 1)) {{");
     let _ = writeln!(out, "              CallFrame *_nxt = fp + 1; uint64_t *_nr = fp->regs + fp->num_regs; uint16_t _nregs = _cfm->num_regs;");
     let _ = writeln!(out, "              uint16_t _fregs = {argc}u > (uint32_t)_nregs ? (uint16_t){argc}u : _nregs;");
     let _ = writeln!(out, "              if (__builtin_expect(_nxt >= vm->frames_end || (size_t)(vm->reg_stack_end - _nr) < (size_t)_fregs || vm->aot_depth >= IBEX_AOT_MAX_DEPTH, 0)) {{");
@@ -1023,13 +1023,13 @@ pub(crate) fn emit_ordinary_call(
     // arguments. Its fallback enters the ordinary frame with that cursor.
     let direct = walk.is_none() && register_call::begin(out, ctx, inst_idx, dst, "_tv", args, live_after, hint);
     let _ = writeln!(out, "              FuncExecMeta *_cfm = &vm->funcs[_cfid];");
-    let _ = writeln!(out, "              if (__builtin_expect((_cfm->flags & FUNC_FLAG_CLASS_CTOR) == 0u, 1)) {{");
     let _ = writeln!(out, "              if (__builtin_expect(_cfm->code == NULL, 0)) {{");
     let _ = writeln!(out, "                  vm->fp = fp; vm->cur_ip = fm->code + {pc}u;");
     let _ = writeln!(out, "                  const uint8_t *_vc = ibex_slow_verify_fn(vm, _cfid);");
     let _ = writeln!(out, "                  if (!_vc) {{ SAVE_BUDGET(); return vm->status; }}");
     let _ = writeln!(out, "                  _cfm = &vm->funcs[_cfid];");
     let _ = writeln!(out, "              }}");
+    let _ = writeln!(out, "              if (__builtin_expect((_cfm->flags & FUNC_FLAG_CLASS_CTOR) == 0u, 1)) {{");
     let _ = writeln!(out, "              CallFrame *_nxt = fp + 1; uint64_t *_nr = fp->regs + fp->num_regs; uint16_t _nregs = _cfm->num_regs;");
     let _ = writeln!(out, "              uint16_t _fregs = {argc}u > (uint32_t)_nregs ? (uint16_t){argc}u : _nregs;");
     let _ = writeln!(out, "              if (__builtin_expect(_nxt >= vm->frames_end || (size_t)(vm->reg_stack_end - _nr) < (size_t)_fregs || vm->aot_depth >= IBEX_AOT_MAX_DEPTH, 0)) {{");
