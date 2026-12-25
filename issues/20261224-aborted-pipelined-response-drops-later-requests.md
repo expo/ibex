@@ -21,6 +21,16 @@ request 30 ms after the first two. Node prints `ok`. Ibex handles `/first` and
 
 The unchanged test sometimes fails with status 2 on the Windows stub job. It
 did so at 66445833 and c2f42d72, and passed in the other runs of 23 and 24
-December. The cause there is not known. A slow machine is unlikely: 6,000 runs
+December. A slow machine is unlikely: 6,000 runs
 under load on an arm64 Mac all passed, and the slowest took 131 ms against a
 guard of 3,000 ms. Print `seen` when the guard fires before changing its limit.
+
+**Trace, 25 December.** The failure is a race, and it also happens on Linux x64. With 40
+copies running at once and the guard raised to 25 seconds, 6 of 1,000 runs of
+`main` never handled `/last`. The other 994 finished within 3 seconds.
+
+In all five hangs that I traced, `/first` had finished before `/abort` reached
+its handler. `res.destroy()` then closed the connection before `/last` was
+dispatched, although the client had sent all three requests in one write. Most
+runs in that order still pass. The client got the reply to `/first`, and
+no connection was left open.
