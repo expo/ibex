@@ -556,8 +556,6 @@ impl Vm {
                 capability_resolver: _host_preserved_resolver,
                 function_compiler: _host_preserved_function_compiler,
                 eval_compiler: _host_preserved_eval,
-                #[cfg(feature = "host-source-text")]
-                spread_stack_available: _host_preserved_stack_check,
                 profiler: _host_preserved_profiler,
                 #[cfg(feature = "pgo-calls")]
                 call_observer: _host_preserved_call_observer,

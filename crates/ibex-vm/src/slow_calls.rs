@@ -1200,7 +1200,7 @@ pub unsafe extern "C" fn ibex_slow_call_builtin(
 
 impl Vm {
     // @ref LLP 0032.003#2.3 — return to the builtin before it must
-    // consult the host for remaining native stack space.
+    // check the remaining native stack space.
     #[doc(hidden)]
     pub const SPREAD_STACK_GUARD: (usize, u32) = (
         core::mem::offset_of!(Vm, nested_rust_depth),
@@ -1209,17 +1209,21 @@ impl Vm {
 }
 
 // @ref LLP 0019.003#35-large-argument-lists — generated hooks cross module
-// boundaries. The depth includes unrelated Rust callbacks too. Only hosts
-// that can verify native headroom may go beyond the conservative fallback.
+// boundaries. The depth includes unrelated Rust callbacks too. Only threads
+// with known stack bounds may go beyond the conservative fallback.
 impl Vm {
-    /// Whether this thread's native stack is nearly used up, if the host can tell.
-    /// Otherwise only the fixed limits apply.
+    /// Watch the stack of the thread that now enters this VM. Nested entries stay on it.
     #[inline]
-    pub(crate) fn native_stack_low(&self) -> Option<bool> {
-        #[cfg(feature = "host-source-text")]
-        return self.spread_stack_available.map(|available| !available());
-        #[cfg(not(feature = "host-source-text"))]
-        None
+    pub(crate) fn watch_native_stack(&mut self) {
+        (self.state.native_low, self.state.native_reserve) = crate::native_stack::reserve();
+    }
+
+    /// Whether another nested entry from native code could overflow this thread's stack.
+    #[inline(always)]
+    pub(crate) fn native_stack_low(&self) -> bool {
+        let marker = 0u8;
+        let here = core::ptr::addr_of!(marker).addr();
+        here.wrapping_sub(self.state.native_low) < self.state.native_reserve
     }
 }
 
@@ -1227,7 +1231,7 @@ fn spread_stack_exhausted(vm: &Vm) -> bool {
     if vm.nested_rust_depth < Vm::SPREAD_STACK_GUARD.1 {
         return false;
     }
-    vm.native_stack_low().unwrap_or(true)
+    crate::native_stack::low().unwrap_or(true)
 }
 
 /// Unwind call frames looking for a matching `ExceptionHandler` in `[entry_fp ..= fp]`.

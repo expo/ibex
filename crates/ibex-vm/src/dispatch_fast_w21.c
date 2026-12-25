@@ -6,6 +6,7 @@
  *      for `Array.prototype.sort(50)` with GC-rooted backing arrays (zero Rust FFI per comparison).
  */
 #include "dispatch_abi.h"
+#include "dispatch_native_stack.h"
 #include "dispatch_direct.h"
 #include "dispatch_fast_inline.h"
 #include <math.h>
@@ -160,7 +161,7 @@ int ibex_try_proxy_set_fast(
     CallFrame *cfp = hfp + 1;
     uint64_t *hregs = fp->regs + fp->num_regs;
     uint16_t cnregs = cfm->num_regs < 4u ? 4u : cfm->num_regs;
-    if (__builtin_expect(cfp >= vm->frames_end || (size_t)(vm->reg_stack_end - hregs) < (size_t)(3u + cnregs), 0)) return 0;
+    if (__builtin_expect(cfp >= vm->frames_end || ibex_native_stack_low(vm) || (size_t)(vm->reg_stack_end - hregs) < (size_t)(3u + cnregs), 0)) return 0;
 
     CallFrame *prev_entry_fp = vm->entry_fp;
     const uint8_t *prev_cur_ip = vm->cur_ip;
@@ -620,7 +621,7 @@ int ibex_try_array_sort_fast(
     CallFrame *cfp = hfp + 1;
     uint64_t *hregs = fp->regs + fp->num_regs;
     uint16_t cnregs = cfm->num_regs < 2u ? 2u : cfm->num_regs;
-    if (__builtin_expect(cfp >= vm->frames_end || (size_t)(vm->reg_stack_end - hregs) < (size_t)(4u + cnregs), 0)) return 0;
+    if (__builtin_expect(cfp >= vm->frames_end || ibex_native_stack_low(vm) || (size_t)(vm->reg_stack_end - hregs) < (size_t)(4u + cnregs), 0)) return 0;
 
     /* Short sorts can scatter directly from one snapshot on writeback.
      * Only merging needs a second GC-rooted array. */

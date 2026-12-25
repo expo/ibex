@@ -39,6 +39,9 @@ ibex-bc = { path = "../ibex-bc" }
 ibex-heap = { path = "../ibex-heap" }
 ibex-intl = { path = "../ibex-intl", optional = true }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [target.'cfg(windows)'.dependencies]
 getrandom = { version = "0.3", optional = true }
 

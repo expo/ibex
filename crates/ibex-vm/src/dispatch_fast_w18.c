@@ -6,6 +6,7 @@
 
 #include "ibex_isa_gen.h"
 #include "dispatch_abi.h"
+#include "dispatch_native_stack.h"
 #include "dispatch_fast_inline.h"
 #if defined(__linux__) && defined(__x86_64__)
 #include <sys/mman.h>

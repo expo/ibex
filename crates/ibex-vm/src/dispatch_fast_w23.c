@@ -11,6 +11,7 @@
  *      bool formatting for `String(x)` and `str + x` / `x + str`.
  */
 #include "dispatch_abi.h"
+#include "dispatch_native_stack.h"
 #include "dispatch_fast_inline.h"
 #include <math.h>
 #include <string.h>
@@ -402,7 +403,7 @@ int ibex_try_coll_foreach_fast(
         || (cfm->aot_fn != NULL && vm->aot_depth >= IBEX_AOT_MAX_DEPTH), 0)) return 0;
 
     uint32_t cb_nregs = (cfm->num_regs > 3u) ? (uint32_t)cfm->num_regs : 3u;
-    if (__builtin_expect(fp + 2 >= vm->frames_end
+    if (__builtin_expect(fp + 2 >= vm->frames_end || ibex_native_stack_low(vm)
         || (size_t)(vm->reg_stack_end - (fp->regs + fp->num_regs)) < 4u + (size_t)cb_nregs, 0)) return 0;
 
     uint32_t is_map = (nbid == BID_MAP_FOR_EACH);
@@ -836,7 +837,7 @@ int ibex_try_iter_close_closure_fast(
     uint16_t cnregs = cfm->num_regs;
     CallFrame *cfp = fp + 1;
     uint64_t *cregs = fp->regs + fp->num_regs;
-    if (__builtin_expect(cfp >= vm->frames_end
+    if (__builtin_expect(cfp >= vm->frames_end || ibex_native_stack_low(vm)
         || (size_t)(vm->reg_stack_end - cregs) < (size_t)cnregs, 0)) return 0;
 
     if (cnregs > 0u) fill_undef_regs(cregs, 0u, cnregs);
@@ -1070,7 +1071,7 @@ int ibex_try_array_append_iterable_w24(
         || (nfm->aot_fn != NULL && vm->aot_depth >= IBEX_AOT_MAX_DEPTH)) return 0;
 
     uint16_t nnregs = nfm->num_regs;
-    if (__builtin_expect(fp + 2 >= vm->frames_end
+    if (__builtin_expect(fp + 2 >= vm->frames_end || ibex_native_stack_low(vm)
         || (size_t)(vm->reg_stack_end - (fp->regs + fp->num_regs)) < 3u + (size_t)nnregs, 0)) return 0;
 
     /* Root (dst, iter, next_fn) on a synthetic holder frame while stepping generator! */
