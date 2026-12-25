@@ -184,79 +184,98 @@ pub static JSON_HOOKS: JsonHooks = JsonHooks {
 /// without attaching `Date` on `globalThis` (so `construct_date_obj` still has a valid prototype
 /// even if user code replaced or deleted `globalThis.Date` before materialization).
 pub(crate) fn ensure_date_intrinsics_detached(vm: &mut Vm) -> Result<(), OutOfMemory> {
-    if !vm.roots.intrinsics.date_proto.is_null() {
+    if !vm.roots.intrinsics.date_obj.is_null() {
         return Ok(());
     }
     let op = vm.roots.intrinsics.object_proto;
-    vm.roots.intrinsics.date_proto = alloc_object_with_proto(vm, op, 8)?;
-    for (n, id) in [
-        ("getTime", BuiltinId::DateGetTime),
-        ("valueOf", BuiltinId::DateGetTime),
-        ("getUTCFullYear", BuiltinId::DateGetUtcFullYear),
-        ("getUTCMonth", BuiltinId::DateGetUtcMonth),
-        ("getUTCDate", BuiltinId::DateGetUtcDate),
-        ("getUTCDay", BuiltinId::DateGetUtcDay),
-        ("getUTCHours", BuiltinId::DateGetUtcHours),
-        ("getUTCMinutes", BuiltinId::DateGetUtcMinutes),
-        ("getUTCSeconds", BuiltinId::DateGetUtcSeconds),
-        ("getUTCMilliseconds", BuiltinId::DateGetUtcMilliseconds),
-        ("getFullYear", BuiltinId::DateGetFullYear),
-        ("getMonth", BuiltinId::DateGetMonth),
-        ("getDate", BuiltinId::DateGetDate),
-        ("getDay", BuiltinId::DateGetDay),
-        ("getHours", BuiltinId::DateGetHours),
-        ("getMinutes", BuiltinId::DateGetMinutes),
-        ("getSeconds", BuiltinId::DateGetSeconds),
-        ("getMilliseconds", BuiltinId::DateGetMilliseconds),
-        ("getTimezoneOffset", BuiltinId::DateGetTimezoneOffset),
-        ("setTime", BuiltinId::DateSetTime),
-        ("setUTCMilliseconds", BuiltinId::DateSetUtcMilliseconds),
-        ("setUTCSeconds", BuiltinId::DateSetUtcSeconds),
-        ("setUTCMinutes", BuiltinId::DateSetUtcMinutes),
-        ("setUTCHours", BuiltinId::DateSetUtcHours),
-        ("setUTCDate", BuiltinId::DateSetUtcDate),
-        ("setUTCMonth", BuiltinId::DateSetUtcMonth),
-        ("setUTCFullYear", BuiltinId::DateSetUtcFullYear),
-        ("setMilliseconds", BuiltinId::DateSetMilliseconds),
-        ("setSeconds", BuiltinId::DateSetSeconds),
-        ("setMinutes", BuiltinId::DateSetMinutes),
-        ("setHours", BuiltinId::DateSetHours),
-        ("setDate", BuiltinId::DateSetDate),
-        ("setMonth", BuiltinId::DateSetMonth),
-        ("setFullYear", BuiltinId::DateSetFullYear),
-        ("toISOString", BuiltinId::DateToISOString),
-        ("toUTCString", BuiltinId::DateToUtcString),
-        ("toDateString", BuiltinId::DateToDateString),
-        ("toTimeString", BuiltinId::DateToTimeString),
-        ("toString", BuiltinId::DateToString),
-        ("toJSON", BuiltinId::DateToJson),
-        ("toLocaleString", BuiltinId::DateToLocaleString),
-        ("toLocaleDateString", BuiltinId::DateToLocaleDateString),
-        ("toLocaleTimeString", BuiltinId::DateToLocaleTimeString),
-    ] {
-        def_method(vm, vm.roots.intrinsics.date_proto, n, id)?;
-    }
-    let sym_toprim_k =
-        crate::collections::symbol_to_prop_key(crate::collections::SYM_TO_PRIMITIVE);
-    let fn_dtp = alloc_native_fn(
-        vm,
-        BuiltinId::DateToPrimitive as u32,
-        "[Symbol.toPrimitive]",
-        0,
-    )?;
-    let dp = vm.roots.intrinsics.date_proto;
-    def_prop_attrs(vm, dp, &sym_toprim_k, Value::from_object(fn_dtp), false, false, true)?;
-    vm.roots.intrinsics.date_obj = alloc_native_fn(vm, BuiltinId::DateCtor as u32, "Date", 0)?;
-    let dp = vm.roots.intrinsics.date_proto;
-    def_prop_attrs(vm, vm.roots.intrinsics.date_obj, "prototype", Value::from_object(dp), false, false, false)?;
-    let dobj = vm.roots.intrinsics.date_obj;
-    def_non_enum_val(vm, dp, "constructor", Value::from_object(dobj))?;
-    def_method(vm, vm.roots.intrinsics.date_obj, "now", BuiltinId::DateNow)?;
-    def_method(vm, vm.roots.intrinsics.date_obj, "UTC", BuiltinId::DateUtc)?;
-    def_method(vm, vm.roots.intrinsics.date_obj, "parse", BuiltinId::DateParse)?;
-    #[cfg(feature = "web-apis")]
-    crate::web_apis::legacy::install_date_methods(vm)?;
-    crate::object::mark_as_prototype_chain(vm, vm.roots.intrinsics.date_proto);
+    let dp = alloc_object_with_proto(vm, op, 8)?;
+    let r_dp = vm.push_root(Value::from_object(dp));
+    let res: Result<(HeapPtr32, HeapPtr32), OutOfMemory> = (|| {
+        for (n, id) in [
+            ("getTime", BuiltinId::DateGetTime),
+            ("valueOf", BuiltinId::DateGetTime),
+            ("getUTCFullYear", BuiltinId::DateGetUtcFullYear),
+            ("getUTCMonth", BuiltinId::DateGetUtcMonth),
+            ("getUTCDate", BuiltinId::DateGetUtcDate),
+            ("getUTCDay", BuiltinId::DateGetUtcDay),
+            ("getUTCHours", BuiltinId::DateGetUtcHours),
+            ("getUTCMinutes", BuiltinId::DateGetUtcMinutes),
+            ("getUTCSeconds", BuiltinId::DateGetUtcSeconds),
+            ("getUTCMilliseconds", BuiltinId::DateGetUtcMilliseconds),
+            ("getFullYear", BuiltinId::DateGetFullYear),
+            ("getMonth", BuiltinId::DateGetMonth),
+            ("getDate", BuiltinId::DateGetDate),
+            ("getDay", BuiltinId::DateGetDay),
+            ("getHours", BuiltinId::DateGetHours),
+            ("getMinutes", BuiltinId::DateGetMinutes),
+            ("getSeconds", BuiltinId::DateGetSeconds),
+            ("getMilliseconds", BuiltinId::DateGetMilliseconds),
+            ("getTimezoneOffset", BuiltinId::DateGetTimezoneOffset),
+            ("setTime", BuiltinId::DateSetTime),
+            ("setUTCMilliseconds", BuiltinId::DateSetUtcMilliseconds),
+            ("setUTCSeconds", BuiltinId::DateSetUtcSeconds),
+            ("setUTCMinutes", BuiltinId::DateSetUtcMinutes),
+            ("setUTCHours", BuiltinId::DateSetUtcHours),
+            ("setUTCDate", BuiltinId::DateSetUtcDate),
+            ("setUTCMonth", BuiltinId::DateSetUtcMonth),
+            ("setUTCFullYear", BuiltinId::DateSetUtcFullYear),
+            ("setMilliseconds", BuiltinId::DateSetMilliseconds),
+            ("setSeconds", BuiltinId::DateSetSeconds),
+            ("setMinutes", BuiltinId::DateSetMinutes),
+            ("setHours", BuiltinId::DateSetHours),
+            ("setDate", BuiltinId::DateSetDate),
+            ("setMonth", BuiltinId::DateSetMonth),
+            ("setFullYear", BuiltinId::DateSetFullYear),
+            ("toISOString", BuiltinId::DateToISOString),
+            ("toUTCString", BuiltinId::DateToUtcString),
+            ("toDateString", BuiltinId::DateToDateString),
+            ("toTimeString", BuiltinId::DateToTimeString),
+            ("toString", BuiltinId::DateToString),
+            ("toJSON", BuiltinId::DateToJson),
+            ("toLocaleString", BuiltinId::DateToLocaleString),
+            ("toLocaleDateString", BuiltinId::DateToLocaleDateString),
+            ("toLocaleTimeString", BuiltinId::DateToLocaleTimeString),
+        ] {
+            let dp = vm.root_at(r_dp).as_ptr().unwrap();
+            def_method(vm, dp, n, id)?;
+        }
+        let sym_toprim_k =
+            crate::collections::symbol_to_prop_key(crate::collections::SYM_TO_PRIMITIVE);
+        let fn_dtp = alloc_native_fn(
+            vm,
+            BuiltinId::DateToPrimitive as u32,
+            "[Symbol.toPrimitive]",
+            0,
+        )?;
+        let dp = vm.root_at(r_dp).as_ptr().unwrap();
+        def_prop_attrs(vm, dp, &sym_toprim_k, Value::from_object(fn_dtp), false, false, true)?;
+        let dobj = alloc_native_fn(vm, BuiltinId::DateCtor as u32, "Date", 0)?;
+        let r_dobj = vm.push_root(Value::from_object(dobj));
+        let dp = vm.root_at(r_dp).as_ptr().unwrap();
+        let d = vm.root_at(r_dobj).as_ptr().unwrap();
+        def_prop_attrs(vm, d, "prototype", Value::from_object(dp), false, false, false)?;
+        let dp = vm.root_at(r_dp).as_ptr().unwrap();
+        let d = vm.root_at(r_dobj).as_ptr().unwrap();
+        def_non_enum_val(vm, dp, "constructor", Value::from_object(d))?;
+        for (n, id) in [
+            ("now", BuiltinId::DateNow),
+            ("UTC", BuiltinId::DateUtc),
+            ("parse", BuiltinId::DateParse),
+        ] {
+            let d = vm.root_at(r_dobj).as_ptr().unwrap();
+            def_method(vm, d, n, id)?;
+        }
+        #[cfg(feature = "web-apis")]
+        crate::web_apis::legacy::install_date_methods(vm, r_dp)?;
+        let dp = vm.root_at(r_dp).as_ptr().unwrap();
+        let d = vm.root_at(r_dobj).as_ptr().unwrap();
+        crate::object::mark_as_prototype_chain(vm, dp);
+        Ok((dp, d))
+    })();
+    vm.pop_roots(r_dp);
+    let (dp, dobj) = res?;
+    vm.roots.intrinsics.date_proto = dp;
+    vm.roots.intrinsics.date_obj = dobj;
     Ok(())
 }
 

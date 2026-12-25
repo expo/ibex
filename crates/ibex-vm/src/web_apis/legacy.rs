@@ -51,15 +51,15 @@ pub(crate) fn install_string_methods(vm: &mut Vm) -> Result<(), OutOfMemory> {
     Ok(())
 }
 
-pub(crate) fn install_date_methods(vm: &mut Vm) -> Result<(), OutOfMemory> {
-    if !vm.roots.intrinsics.date_proto.is_null() {
-        install_one(vm, "getYear", GET_YEAR)?;
-        let proto = vm.roots.intrinsics.date_proto;
-        let key = vm.roots.atoms.intern("toUTCString");
-        let utc = crate::object::get_prop_by_atom(vm, Value::from_object(proto), key);
-        def_non_enum_val(vm, vm.roots.intrinsics.date_proto, "toGMTString", utc)?;
-    }
-    Ok(())
+pub(crate) fn install_date_methods(vm: &mut Vm, proto_r: usize) -> Result<(), OutOfMemory> {
+    let f = alloc_native_fn(vm, BuiltinId::WebApi as u32, "getYear", GET_YEAR)?;
+    let proto = vm.root_at(proto_r).as_ptr().unwrap();
+    def_non_enum_val(vm, proto, "getYear", Value::from_object(f))?;
+    let proto = vm.root_at(proto_r).as_ptr().unwrap();
+    let key = vm.roots.atoms.intern("toUTCString");
+    let utc = crate::object::get_prop_by_atom(vm, Value::from_object(proto), key);
+    let proto = vm.root_at(proto_r).as_ptr().unwrap();
+    def_non_enum_val(vm, proto, "toGMTString", utc)
 }
 
 fn escape(input: &[u16]) -> Vec<u16> {

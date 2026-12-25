@@ -741,16 +741,24 @@ mod tests {
             if (seen.length !== 0) throw new Error("for..in leaked shadowed lazy global");
 
             // Inherited [[Set]] through Object.create(globalThis) stops at pending writable global
-            // and does not invoke Object.prototype setter.
-            let protoSetRan = false;
+            // and does not invoke Object.prototype setter, and does not record a stale PIC_ADD
+            // that would bypass the setter after `delete globalThis.Int8Array`.
+            let protoSetHits = 0;
             Object.defineProperty(Object.prototype, "Int8Array", {
-                set() { protoSetRan = true; }, configurable: true
+                set() { protoSetHits++; }, configurable: true
             });
-            const child = Object.create(globalThis);
-            child.Int8Array = 55;
-            delete Object.prototype.Int8Array;
-            if (protoSetRan || child.Int8Array !== 55) {
+            function assignInherited(o) { o.Int8Array = 55; }
+            const child1 = Object.create(globalThis);
+            assignInherited(child1);
+            if (protoSetHits !== 0 || child1.Int8Array !== 55) {
                 throw new Error("inherited set invoked Object.prototype setter");
+            }
+            delete globalThis.Int8Array;
+            const child2 = Object.create(globalThis);
+            assignInherited(child2);
+            delete Object.prototype.Int8Array;
+            if (protoSetHits !== 1 || Object.hasOwn(child2, "Int8Array")) {
+                throw new Error("stale PIC_ADD bypassed Object.prototype setter after delete");
             }
 
             // Mutating Uint8Array prototype before materializing Float32Array must still inherit
@@ -819,6 +827,40 @@ mod tests {
             false,
         );
         assert_eq!(val.as_f64(), Some(1.0));
+    }
+
+    #[cfg(feature = "web-apis")]
+    #[test]
+    fn web_api_class_descriptors_match_between_eager_and_lazy() {
+        let src = r#"
+            const names = [
+                "TextEncoder",
+                "TextDecoder",
+                "URLSearchParams",
+                "URL",
+                "Headers",
+                "FinalizationRegistry",
+            ];
+            for (const name of names) {
+                const d = Object.getOwnPropertyDescriptor(globalThis, name);
+                if (!d || typeof d.value !== "function"
+                    || d.writable !== true || d.enumerable !== false || d.configurable !== true) {
+                    throw new Error("unexpected descriptor for " + name);
+                }
+            }
+            names.length
+        "#;
+        let ibc = compile_source(src, &CompileOptions::classic_script()).unwrap();
+        let module = crate::VerifiedModule::from_bytes(ibc).unwrap();
+        for lazy in [false, true] {
+            let mut vm = Vm::new(VmConfig {
+                lockdown: false,
+                lazy_intrinsics: lazy,
+                ..VmConfig::default()
+            })
+            .unwrap();
+            assert_eq!(vm.run_verified_script(&module, false).unwrap().as_f64(), Some(6.0));
+        }
     }
 
     #[test]

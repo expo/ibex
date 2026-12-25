@@ -103,13 +103,13 @@ pub struct VmConfig {
     /// @ref LLP 0001#3.4 — direct threading and bounded auxiliary storage.
     pub max_dispatch_map_bytes: usize,
     /// Run first-call bytecode pattern classifiers in `ensure_verified_in` (default `true`;
-    /// set to `false` on cold-launch-sensitive mobile JSI runtimes so one-shot initialization
+    /// set to `false` on cold-launch-sensitive embeddings so one-shot initialization
     /// functions skip full-body bytecode scans).
     pub classify_shortcuts: bool,
     /// Defer installation of heavy, rarely-used global namespaces and constructors (`Intl`, Web
     /// API classes, `DataView`, secondary `TypedArray`s, `Date`, `Reflect`, `EvalError`,
     /// `URIError`, `AggregateError`, URI/clone helpers, and `WeakSet`) until first access on
-    /// `globalThis` when `lockdown` is `false` (default `false`; enabled on mobile JSI runtimes).
+    /// `globalThis` when `lockdown` is `false` (default `false`).
     pub lazy_intrinsics: bool,
 }
 

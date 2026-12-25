@@ -177,6 +177,9 @@ pub(crate) fn set_property_for_dispatch(
                             break;
                         }
                         if cur == vm.roots.intrinsics.global_obj && vm.has_pending_lazy_global(atom) {
+                            // Deleting a pending lazy global clears its bit without changing
+                            // globalThis's shape or proto_epoch, so a cached PIC_ADD would go stale.
+                            can_pic_add = false;
                             break;
                         }
                         match crate::es2024_ops::boxed_string_key(vm, Value::from_object(cur), atom) {
