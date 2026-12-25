@@ -1,0 +1,41 @@
+// @ref LLP 0037.000.001#44-tell-frame-storage-from-the-heap — arm64 C ABI only.
+// Base kinds are 1 for VmState and 2 for CallFrame. Offsets are bytes.
+// Answers are 0 for unknown, 1 for the cage and 2 for VM storage.
+// Use loaded only for pointer loads. A call proves no location by itself.
+record Base:
+	kind, offset: u32
+
+pub fn loaded(field: Base) -> u32:
+	if field.kind == 1:
+		if field.offset == 8: return 1
+		if field.offset == 32 or field.offset == 40 or field.offset == 48 or field.offset == 56: return 2
+		if field.offset == 64 or field.offset == 72: return 2
+	if field.kind == 2 and (field.offset == 8 or field.offset == 24): return 2
+	return 0
+
+pub fn join(a, b: u32) -> u32:
+	return a if a == b and a <= 2 else 0
+
+law agreement(a, b: u32):
+	let x = join(a, b)
+	assert x == 0 or x == a and x == b and x <= 2
+
+law cage(field: Base):
+	if loaded(field) == 1:
+		assert field.kind == 1 and field.offset == 8
+
+pub fn classify(field: Base, base: u32) -> u32:
+	let direct = field.kind == 1 or field.kind == 2
+	if direct:
+		if base == 1: return 0
+		return 2
+	return base if base < 3 else 0
+
+law access(field: Base, base: u32):
+	let tag = classify(field, base)
+	if tag == 1:
+		assert base == 1 and field.kind != 1 and field.kind != 2
+	if tag == 2:
+		assert base == 2 or (base != 1 and (field.kind == 1 or field.kind == 2))
+	if base == 1 and (field.kind == 1 or field.kind == 2):
+		assert tag == 0
