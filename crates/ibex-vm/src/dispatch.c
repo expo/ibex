@@ -23,6 +23,7 @@
 #endif
 #include "dispatch_direct.h"
 #include "dispatch_fast_inline.h"
+#include "dispatch_mega_put.h"
 #include "dispatch_host_leaf.h"
 #include "dispatch_string_unit.h"
 #include "dispatch_ctor_inline.h"
