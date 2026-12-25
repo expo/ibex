@@ -22,8 +22,10 @@ and keep the [Laser S planner](0037.000.001-native-regions-across-calls.rfc.md#1
 offline. The [first scope](0037.000.001-native-regions-across-calls.rfc.md#11-the-first-scope-misses-the-coverage-threshold)
 covers too little elapsed time to justify lowering it. The
 [representation-first proposal](0037.000.002-representation-first-engine.rfc.md#1-decision-requested)
-asks whether one layout can survive calls, branches and collection.
-Measure how much real work can use it before committing to a new engine.
+starts with ordinary objects. Measure the value of keeping field
+facts across calls and branches on all ten programs. Defer a
+different heap layout and collector until the ordinary version
+leaves enough measurable work to justify them.
 Keep optimized C11 as the control and native Bun as the external target.
 The four stages below still govern backend migration.
 
