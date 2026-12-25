@@ -243,7 +243,8 @@ void ibex_jsi_prepared_free(IbexJsiPreparedScript* script);
  * teardown. Non-blocking and idempotent for the same unchanged file; returns true if a prewarm
  * job is active. The file must remain immutable from this call while the job remains cached (even
  * if never consumed by a runtime, until evicted or cleared and any active workers finish exiting)
- * and through the lifetime of any runtime or prepared script that uses it. */
+ * and through the lifetime of any runtime or prepared script that uses it. Runtime teardown does
+ * not wait for active workers, so they can read the file until they finish their current chunk. */
 bool ibex_jsi_prewarm_file(const char* path, size_t path_len);
 /* Evict the unconsumed cached prewarm job and signal asynchronous cancellation. Returns
  * immediately without waiting for active background workers to finish their current chunk and
