@@ -67,5 +67,13 @@ for (const [name, make] of Object.entries(receivers)) {
   p = new Point(5); assert.deepEqual({...p}, {y: 1}); }
 { const a = []; for (let i = 0; i < 3000; i++) a[i] = i; assert.equal(a.length, 3000); a.length = 2; assert.deepEqual(a, [0, 1]); Object.freeze(a); a[2] = 1; a.length = 0; assert.deepEqual(a, [0, 1]); }
 assert.throws(() => { "use strict"; Object.freeze({a: 1}).a = 2; }, TypeError);
+// A direct call to a small function keeps that function's own strictness.
+{ const frozen = Object.freeze({a: 1});
+  function strictPut(o, k, v) { "use strict"; o[k] = v; } function strictField(o, v) { "use strict"; o.a = v; }
+  function loosePut(o, k, v) { o[k] = v; } const looseField = (o, v) => { o.a = v; };
+  assert.throws(() => strictPut(frozen, "a", 2), TypeError); assert.throws(() => { strictField(frozen, 2); }, TypeError);
+  class Caller { static loose() { loosePut(frozen, "a", 2); looseField(frozen, 2); } static strict() { strictField(frozen, 2); } }
+  Caller.loose(); assert.throws(() => Caller.strict(), TypeError);
+  (() => { "use strict"; loosePut(frozen, "a", 2); looseField(frozen, 2); })(); assert.equal(frozen.a, 1); }
 assert(rejected > 100, "rejected stores");
 console.log("ok");
