@@ -1,41 +1,160 @@
 //! @ref LLP 0019.003#5-http-server — pull Node request frames on Readable
 //! demand. The Web listener still validates the entire body before dispatch.
 use super::*;
+use std::collections::VecDeque;
 use std::sync::mpsc::Sender;
 
+// Read this far ahead of the application, so that most reads need no
+// network turn. Half the listener's budget stays free for real demand.
+const READ_AHEAD: usize = 64 * 1024;
+const READ_AHEAD_PARTS: usize = 16;
+const READ_AHEAD_RESERVE: usize = MAX_GLOBAL_BODY_PERMITS / 2;
+
 pub(super) struct Reader {
-    demand: tokio_mpsc::Sender<()>,
+    slot: Arc<Slot>,
+    tx: Sender<HostEvent>,
+    id: u64,
     // Removing the pending request also cancels a blocked socket read.
     _lifetime: oneshot::Sender<()>,
     pub handoff: Option<oneshot::Sender<Upgrade>>,
 }
 
 pub(super) struct Source {
-    capture: Option<Arc<Mutex<pipeline::TrailerCapture>>>,
-    demand: tokio_mpsc::Receiver<()>,
+    input: Input,
     cancel: oneshot::Receiver<()>,
 }
 
-pub(super) fn channel(capture: Option<Arc<Mutex<pipeline::TrailerCapture>>>) -> (Reader, Source) {
-    let (demand, rx) = tokio_mpsc::channel(1);
+struct Input {
+    capture: Option<Arc<Mutex<pipeline::TrailerCapture>>>,
+    slot: Arc<Slot>,
+    window: usize,
+}
+
+/// Input that Hyper has decoded before the VM asked for it.
+#[derive(Default)]
+struct Slot {
+    ahead: Mutex<Ahead>,
+    demand: tokio::sync::Notify,
+}
+
+#[derive(Default)]
+struct Ahead {
+    parts: VecDeque<Part>,
+    bytes: usize,
+    // The VM asked for a part and none was ready.
+    wanted: bool,
+    // The network thread needs a wakeup before it can continue.
+    parked: bool,
+    finish: Option<Finish>,
+}
+
+// Publish the end before releasing the last exchange guard. This runs
+// where the end is delivered, or when the request is cancelled. A failed
+// upload never creates one.
+struct Finish {
+    conn: Arc<HttpConnection>,
+    id: u64,
+    tx: Sender<HostEvent>,
+    _active: Arc<InFlight>,
+}
+
+impl Drop for Finish {
+    fn drop(&mut self) {
+        self.conn.received(self.id, &self.tx);
+    }
+}
+
+pub(super) fn channel(
+    capture: Option<Arc<Mutex<pipeline::TrailerCapture>>>,
+    id: u64,
+    tx: Sender<HostEvent>,
+    ahead: bool,
+) -> (Reader, Source) {
+    let slot = Arc::new(Slot::default());
     let (stop, cancel) = oneshot::channel();
     (
         Reader {
-            demand,
+            slot: slot.clone(),
+            tx,
+            id,
             _lifetime: stop,
             handoff: None,
         },
         Source {
-            demand: rx,
+            input: Input {
+                capture,
+                slot,
+                window: if ahead { READ_AHEAD } else { 0 },
+            },
             cancel,
-            capture,
         },
     )
 }
 
 impl Reader {
     pub fn pull(&self) {
-        let _ = self.demand.try_send(());
+        let mut ahead = self.slot.ahead.lock().unwrap();
+        let part = ahead.parts.pop_front();
+        ahead.wanted = part.is_none();
+        let mut finish = None;
+        if let Some(part) = part {
+            match &part {
+                Part::Data(data, _) => ahead.bytes -= data.len(),
+                Part::End(_) => finish = ahead.finish.take(),
+            }
+            let _ = self
+                .tx
+                .send(HostEvent::HttpServer(HttpServerEvent::Upload { id: self.id, part }));
+        }
+        let wake = std::mem::take(&mut ahead.parked);
+        drop(ahead);
+        drop(finish);
+        if wake {
+            self.slot.demand.notify_one();
+        }
+    }
+}
+
+impl Slot {
+    // Wait for a read that finds no part ready, or for room to read ahead.
+    async fn admit(&self, window: usize) {
+        loop {
+            {
+                let mut ahead = self.ahead.lock().unwrap();
+                if ahead.wanted || ahead.bytes < window && ahead.parts.len() < READ_AHEAD_PARTS {
+                    return;
+                }
+                ahead.parked = true;
+            }
+            self.demand.notified().await;
+        }
+    }
+
+    async fn demanded(&self) {
+        self.admit(0).await;
+    }
+
+    // `finish` accompanies the end of the body.
+    fn put(
+        &self,
+        id: u64,
+        tx: &Sender<HostEvent>,
+        part: Part,
+        finish: Option<Finish>,
+    ) -> Result<(), StatusCode> {
+        let mut ahead = self.ahead.lock().unwrap();
+        if std::mem::take(&mut ahead.wanted) {
+            drop(ahead);
+            return tx
+                .send(HostEvent::HttpServer(HttpServerEvent::Upload { id, part }))
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE);
+        }
+        if let Part::Data(data, _) = &part {
+            ahead.bytes += data.len();
+        }
+        ahead.parts.push_back(part);
+        ahead.finish = finish;
+        Ok(())
     }
 }
 
@@ -145,66 +264,120 @@ async fn next_frame(
     frame.transpose().map_err(|_| StatusCode::BAD_REQUEST)
 }
 
+impl Input {
+    // Reading ahead must not act on a peer's half-close or report a failure
+    // before the application has asked for that part of the body.
+    async fn next(
+        &self,
+        body: &mut Incoming,
+        conn: &HttpConnection,
+        id: u64,
+    ) -> Result<Option<hyper::body::Frame<Bytes>>, StatusCode> {
+        self.slot.admit(self.window).await;
+        if hyper::body::Body::is_end_stream(body) {
+            return Ok(None);
+        }
+        let early = tokio::select! {
+            biased;
+            frame = body.frame() => Some(frame.transpose()),
+            _ = conn.upload_eof(id) => None,
+        };
+        match early {
+            Some(Ok(frame)) => Ok(frame),
+            Some(Err(_)) => {
+                self.slot.demanded().await;
+                Err(StatusCode::BAD_REQUEST)
+            }
+            None => {
+                self.slot.demanded().await;
+                next_frame(body, conn, id, self.capture.is_some()).await
+            }
+        }
+    }
+
+    async fn charge(
+        &self,
+        cfg: &ServerConfig,
+        len: usize,
+    ) -> Result<OwnedSemaphorePermit, StatusCode> {
+        let units = len.div_ceil(BODY_BUDGET_UNIT);
+        if cfg.body_budget.available_permits() > READ_AHEAD_RESERVE + units
+            && let Ok(permit) = cfg.body_budget.clone().try_acquire_many_owned(units as u32)
+        {
+            return Ok(permit);
+        }
+        self.slot.demanded().await;
+        reserve(cfg, units).await
+    }
+
+    fn trailers(&self, trailers: &http::HeaderMap) -> Vec<(String, String)> {
+        let fields = self
+            .capture
+            .as_ref()
+            .and_then(|c| c.lock().unwrap().fields(trailers));
+        match fields {
+            Some(fields) => fields.0,
+            None => trailers
+                .iter()
+                .map(|(k, v)| {
+                    (
+                        k.to_string(),
+                        v.as_bytes().iter().copied().map(char::from).collect(),
+                    )
+                })
+                .collect(),
+        }
+    }
+
+    async fn read(
+        &self,
+        cfg: &ServerConfig,
+        mut body: Incoming,
+        id: u64,
+        tx: &Sender<HostEvent>,
+        conn: &HttpConnection,
+    ) -> Result<Part, StatusCode> {
+        while let Some(frame) = self.next(&mut body, conn, id).await? {
+            match frame.into_data() {
+                Ok(data) => {
+                    let permit = self.charge(cfg, data.len()).await?;
+                    self.slot.put(id, tx, Part::Data(data, permit), None)?;
+                }
+                Err(frame) => {
+                    let trailers = frame.into_trailers().map_err(|_| StatusCode::BAD_REQUEST)?;
+                    return Ok(Part::End(self.trailers(&trailers)));
+                }
+            }
+        }
+        Ok(Part::End(Vec::new()))
+    }
+}
+
 impl Source {
     async fn pump(
-        mut self,
+        self,
         active: Arc<InFlight>,
-        mut body: Incoming,
+        body: Incoming,
         id: u64,
         tx: Sender<HostEvent>,
         conn: Arc<HttpConnection>,
     ) -> Result<(), StatusCode> {
-        let send = |part| {
-            tx.send(HostEvent::HttpServer(HttpServerEvent::Upload { id, part }))
-                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
-        };
-        let cfg = &active.config;
-        let read = async {
-            while self.demand.recv().await.is_some() {
-                let frame = next_frame(&mut body, &conn, id, self.capture.is_some()).await?;
-                let Some(frame) = frame else {
-                    return send(Part::End(Vec::new()));
-                };
-                match frame.into_data() {
-                    Ok(data) => {
-                        let permit = reserve(cfg, data.len().div_ceil(BODY_BUDGET_UNIT)).await?;
-                        send(Part::Data(data, permit))?;
-                    }
-                    Err(frame) => {
-                        let trailers =
-                            frame.into_trailers().map_err(|_| StatusCode::BAD_REQUEST)?;
-                        let fields = self
-                            .capture
-                            .as_ref()
-                            .and_then(|c| c.lock().unwrap().fields(&trailers));
-                        let pairs = match fields {
-                            Some(fields) => fields.0,
-                            None => trailers
-                                .iter()
-                                .map(|(k, v)| {
-                                    (
-                                        k.to_string(),
-                                        v.as_bytes().iter().copied().map(char::from).collect(),
-                                    )
-                                })
-                                .collect(),
-                        };
-                        return send(Part::End(pairs));
-                    }
-                }
-            }
-            Ok(())
-        };
-        tokio::select! {
+        let end = tokio::select! {
             biased;
-            _ = &mut self.cancel => (),
-            result = read => result?,
-        }
+            _ = self.cancel => None,
+            end = self.input.read(&active.config, body, id, &tx, &conn) => Some(end?),
+        };
         // A completed response may have released the other reference.
-        // Publish the end before dropping the last exchange guard.
-        conn.received(id, &tx);
-        drop(active);
-        Ok(())
+        let finish = Finish {
+            conn,
+            id,
+            tx: tx.clone(),
+            _active: active,
+        };
+        match end {
+            Some(end) => self.input.slot.put(id, &tx, end, Some(finish)),
+            None => Ok(()),
+        }
     }
 
     pub(super) async fn respond(
@@ -216,7 +389,7 @@ impl Source {
         mut response: oneshot::Receiver<OutboundResponse>,
         conn: Arc<HttpConnection>,
     ) -> Result<Result<OutboundResponse, oneshot::error::RecvError>, StatusCode> {
-        let chunked = self.capture.is_some();
+        let chunked = self.input.capture.is_some();
         let mut pump = Box::pin(self.pump(active, incoming, id, tx.clone(), conn.clone()));
         tokio::select! {
             biased;

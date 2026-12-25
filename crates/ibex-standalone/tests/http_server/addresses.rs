@@ -908,3 +908,68 @@ server.listen(0,'127.0.0.1',()=>{
         &format!("[{view},{view}]\n"),
     );
 }
+
+// @ref LLP 0019.003#5-http-server — reading ahead of the application is
+// bounded. Its deadline ends with the body, not with the response.
+#[test]
+fn uploads_read_ahead_within_a_bound() {
+    check_http_client(
+        "read_ahead.mjs",
+        r#"
+import assert from "node:assert/strict";
+import http from "node:http";
+import net from "node:net";
+import {once} from "node:events";
+import {setTimeout as delay} from "node:timers/promises";
+const guard = setTimeout(() => { throw Error("upload stalled"); }, 8000);
+const size = 8 << 20;
+const server = http.createServer({highWaterMark:1024,requestTimeout:300,headersTimeout:300,
+  connectionsCheckingInterval:20}, async (req, res) => {
+  const events = [];
+  req.on("aborted", () => events.push("aborted"));
+  if (req.url === "/large") {
+    // Nothing reads yet, so the peer must be held back.
+    await delay(100);
+    const early = req.socket.bytesRead;
+    await delay(50);
+    assert.equal(req.socket.bytesRead, early);
+    assert(early > 0 && early < 1 << 20, String(early));
+  }
+  let n = 0;
+  for await (const chunk of req) n += chunk.length;
+  // The whole request arrived in time. Its deadline no longer applies.
+  if (req.url === "/slow") await delay(500);
+  res.end(JSON.stringify([n, req.complete, events]));
+});
+server.listen(0, "127.0.0.1");
+await once(server, "listening");
+const {port} = server.address();
+async function send(path, head, body) {
+  const peer = net.connect({port, host:"127.0.0.1"}).setEncoding("utf8");
+  let text = "";
+  peer.on("data", chunk => { text += chunk; });
+  peer.write(`POST ${path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n${head}\r\n\r\n`);
+  peer.write(body);
+  await once(peer, "end");
+  peer.destroy();
+  return text;
+}
+const fixed = n => `Content-Length: ${n}`;
+const tiny = "1\r\nx\r\n".repeat(3000) + "0\r\n\r\n";
+const cases = [
+  ["/large", fixed(size), Buffer.alloc(size, 97), size],
+  ["/slow", fixed(5), Buffer.from("hello"), 5],
+  ["/chunks", "Transfer-Encoding: chunked", Buffer.from(tiny), 3000],
+];
+for (const [path, head, body, n] of cases) {
+  const text = await send(path, head, body);
+  assert.match(text, /^HTTP\/1.1 200 OK/, path + text);
+  assert(text.includes(JSON.stringify([n, true, []])), path + text);
+}
+await new Promise(resolve => server.close(resolve));
+clearTimeout(guard);
+console.log("ok");
+"#,
+        "ok\n",
+    );
+}

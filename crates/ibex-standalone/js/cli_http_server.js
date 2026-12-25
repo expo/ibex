@@ -722,8 +722,9 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
     this._cancelBody = undefined;
   }
 
-  // @ref LLP 0019.003#5-http-server — each _read permits one more Hyper
-  // frame. Pausing or reaching the high water mark stops the next pull.
+  // @ref LLP 0019.003#5-http-server — each _read delivers one more Hyper
+  // frame. Pausing or reaching the high water mark stops the next pull,
+  // and the network thread then stops within its read-ahead window.
   function startUpload(req, state, id) {
     state.upload = req;
     req._uploadId = id;

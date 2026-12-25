@@ -273,7 +273,9 @@ impl HttpConnection {
             if s.upload_eof {
                 let _ = tx.send(HostEvent::HttpServer(HttpServerEvent::PeerEnd { id: self.id }));
             }
-            true
+            // This often runs on the VM thread. A complete upload only
+            // cancels a deadline, and `wait` checks that when it fires.
+            s.upload_eof
         });
     }
 
@@ -314,7 +316,12 @@ impl HttpConnection {
                     } else {
                         std::future::pending::<()>().await
                     }
-                } => return if state.committed { Action::Close } else { Action::Timeout },
+                } => {
+                    let now = *self.state.borrow();
+                    if limits.deadline(now).is_some_and(|end| end <= Instant::now()) {
+                        return if now.committed { Action::Close } else { Action::Timeout };
+                    }
+                }
             }
         }
     }
