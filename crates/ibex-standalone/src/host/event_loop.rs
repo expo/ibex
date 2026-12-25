@@ -140,7 +140,8 @@ pub struct EventLoop {
     /// ones that have finished and are not subtracted yet.
     #[cfg(feature = "net")]
     in_flight_http_requests: Cell<usize>,
-    /// Events for input that arrived before everything still in `rx`.
+    /// Events to run before those in `rx`, such as the last frames of an
+    /// upload before the next request on its connection.
     #[cfg(feature = "net")]
     early: RefCell<VecDeque<HostEvent>>,
     #[cfg(feature = "net")]

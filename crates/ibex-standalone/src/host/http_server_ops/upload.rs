@@ -110,8 +110,8 @@ impl Reader {
                 self.slot.demand.notify_one();
             }
         } else if let Some(event) = self.slot.event(&mut ahead, self.id) {
-            // Once the end is ready, later requests can already be queued.
-            // The few parts left arrived before them.
+            // Once the end is ready, later requests on this connection can
+            // already be queued. The few parts left arrived before them.
             if ahead.finish.is_some() {
                 EVENT_LOOP.with_borrow(|el| el.run_early(event));
             } else {
@@ -135,7 +135,8 @@ impl Slot {
         self.ahead.lock().unwrap().complete = true;
         self.demand.notify_one();
         // Hyper can poll a handler several times in one turn, which would end
-        // a plain yield too early. A new task runs after the woken one.
+        // a plain yield too early. A new task normally runs after the woken
+        // one. If it runs first, the end is late but not lost.
         let _ = tokio::spawn(async {}).await;
     }
 
@@ -150,15 +151,13 @@ impl Slot {
         Some(HostEvent::HttpServer(HttpServerEvent::Upload { id, slot }))
     }
 
-    // Wait for a read that finds no part ready, or for room to read ahead.
-    async fn admit(&self, window: usize) {
+    // Wait for a read that finds no part ready, or until `more` permits the
+    // next part without one.
+    async fn admit(&self, more: impl Fn(&Ahead) -> bool) {
         loop {
             {
                 let mut ahead = self.ahead.lock().unwrap();
-                if ahead.starved()
-                    || ahead.complete
-                    || ahead.bytes < window && ahead.parts.len() < READ_AHEAD_PARTS
-                {
+                if ahead.starved() || more(&ahead) {
                     return;
                 }
                 ahead.parked = true;
@@ -168,7 +167,7 @@ impl Slot {
     }
 
     async fn demanded(&self) {
-        self.admit(0).await;
+        self.admit(|_| false).await;
     }
 
     // `finish` accompanies the end of the body.
@@ -340,7 +339,12 @@ impl Input {
         conn: &HttpConnection,
         id: u64,
     ) -> Result<Option<hyper::body::Frame<Bytes>>, StatusCode> {
-        self.slot.admit(self.window).await;
+        self.slot
+            .admit(|ahead| {
+                ahead.complete
+                    || ahead.bytes < self.window && ahead.parts.len() < READ_AHEAD_PARTS
+            })
+            .await;
         if hyper::body::Body::is_end_stream(body) {
             return Ok(None);
         }
@@ -557,4 +561,21 @@ fn deliver_part(vm: &mut Vm, root: usize, id: u64, part: Part) -> Result<bool, V
         .call_value(callback, Value::UNDEFINED, &args)
         .map_err(|exc| VmError::Thrown(scope.vm().format_value(exc)))?;
     Ok(room == Value::TRUE)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures_util::FutureExt;
+
+    // @ref LLP 0019.003#5-http-server — `charge` waits here before it uses
+    // the half of the budget that is kept for reads.
+    #[tokio::test]
+    async fn a_complete_body_still_waits_for_a_read_to_use_the_reserve() {
+        let slot = Slot::default();
+        slot.complete().await;
+        assert!(slot.demanded().now_or_never().is_none());
+        slot.ahead.lock().unwrap().wanted = true;
+        assert!(slot.demanded().now_or_never().is_some());
+    }
 }
