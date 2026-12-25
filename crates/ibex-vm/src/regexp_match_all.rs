@@ -12,7 +12,12 @@ use ibex_value::{HeapPtr32, SmallValue, Value};
 
 /// The flags of `rx` if `matchAll` may start it here.
 pub(super) fn plain_flags(vm: &mut Vm, rx: Value, text: Value) -> Option<u32> {
-    if !text.is_string() || !is_plain_fast_regexp(vm, rx) {
+    // A change of `RegExp` itself need not end the cached check of its prototype. As `split` does,
+    // look at the species every time.
+    if !text.is_string()
+        || !is_plain_fast_regexp(vm, rx)
+        || !crate::object_fast::has_default_regexp_species(vm)
+    {
         return None;
     }
     // SAFETY: the test above established the kind of the cell.

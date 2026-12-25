@@ -95,6 +95,26 @@ fn match_all_starts_like_the_ordinary_algorithm() {
     );
 }
 
+// The expected line is Node's.
+#[test]
+fn match_all_notices_a_replaced_species_after_a_first_call() {
+    let out = eval(
+        r#"
+        const found = [], walk = () => { try { return [..."aba".matchAll(/a/g)].map(m => m[0]).join(""); } catch (e) { return e.name; } };
+        const old = Object.getOwnPropertyDescriptor(RegExp, Symbol.species);
+        const set = desc => { found.push(walk()); Object.defineProperty(RegExp, Symbol.species, { configurable: true, ...desc }); found.push(walk()); };
+        // The first call caches the check of RegExp.prototype, which a change of RegExp itself need not end.
+        set({ value: function () { return /b/g; } });
+        set({ value: () => /b/g });
+        set({ value: undefined });
+        Object.defineProperty(RegExp, Symbol.species, old);
+        found.push(walk(), delete RegExp[Symbol.species], walk());
+        globalThis.__out = found.join(" ");
+        "#,
+    );
+    assert_eq!(out, "aa b b TypeError TypeError aa aa true aa");
+}
+
 #[test]
 fn function_replacers_widen_only_when_a_piece_needs_it() {
     let out = eval(
