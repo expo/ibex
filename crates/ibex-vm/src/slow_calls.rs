@@ -373,16 +373,23 @@ unsafe fn call_native(
         && crate::collections::collections_builtins::is_intrinsic_native(
             vm, Value(callee_raw), BuiltinId::StringReplace,
         )
-        && unsafe { unused_result(vm, dispatch, BuiltinId::StringReplace) }
         && let Some(trial) = vm.regexp_trial
-        && (trial.replace)(
-            vm, Value(this_raw), Value(unsafe { *args_ptr }), Value(unsafe { *args_ptr.add(1) }),
-        ).is_some()
     {
-        vm.slow_stats.record_native_call(BuiltinId::StringReplace as u32);
-        // As in dispatch_native, a synchronization failure publishes OOM.
-        let _ = vm.sync_atom_aux_bytes();
-        return Value::UNDEFINED.raw();
+        let [rx, template] = unsafe { [Value(*args_ptr), Value(*args_ptr.add(1))] };
+        let out = if unsafe { unused_result(vm, dispatch, BuiltinId::StringReplace) }
+            && (trial.replace)(vm, Value(this_raw), rx, template).is_some()
+        {
+            Some(Value::UNDEFINED)
+        } else if rx.is_object() && template.is_string() {
+            (trial.direct)(vm, BuiltinId::StringReplace as u32, Value(this_raw), [rx, template], false)
+        } else {
+            None
+        };
+        if let Some(out) = out {
+            vm.slow_stats.record_native_call(BuiltinId::StringReplace as u32);
+            // Matching creates no atoms, so nothing needs a sync.
+            return out.raw();
+        }
     }
     // @ref LLP 0003#2 — only the single-argument intrinsic may skip its output.
     if argc == 1

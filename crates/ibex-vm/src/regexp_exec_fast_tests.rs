@@ -283,3 +283,63 @@ fn short_matches_keep_every_capture_and_step_and_never_alias() {
     scratch.reset_for_reuse();
     assert_eq!(Arc::weak_count(&re) + Arc::weak_count(&alt) + Arc::weak_count(&many), 0);
 }
+
+#[test]
+fn outer_runs_agree_with_the_general_engine() {
+    use crate::regexp::{FLAG_G, FLAG_M, FLAG_S, FLAG_U, FLAG_Y, compile_regexp};
+    use crate::regexp_fast::FastMatcher;
+    for (source, flags, leading) in [
+        (r"\/+$", 0, false),
+        (r"\s+$", FLAG_U, false),
+        (r"[^b]+$", FLAG_G, false),
+        (r".+$", 0, false),
+        (r".+$", FLAG_S, false),
+        (r"^\s+|\s+$", FLAG_G, true),
+        (r"^[/ ]+|[ /]+$", 0, true),
+        (r"^\W+|\W+$", FLAG_G, true),
+    ] {
+        let fast = compile_regexp(source, flags).unwrap();
+        assert!(
+            matches!(fast.fast_matcher, FastMatcher::TrailingRun { leading: l, .. } if l == leading),
+            "{source}"
+        );
+        let mut plain = compile_regexp(source, flags).unwrap();
+        plain.fast_matcher = FastMatcher::None;
+        plain.dfa = None;
+        // Every text of up to five of these characters.
+        let set = b" /b\n\xa0";
+        for n in 0..=5u32 {
+            for mut code in 0..set.len().pow(n) {
+                let text: Vec<u8> = (0..n)
+                    .map(|_| {
+                        let c = set[code % set.len()];
+                        code /= set.len();
+                        c
+                    })
+                    .collect();
+                let input = RegExpInput::Latin1(&text);
+                for start in 0..=text.len() + 1 {
+                    let span = |r: &CompiledRegExp| r.exec_at(input, start).unwrap().map(|m| (m.start, m.end));
+                    assert_eq!(span(&fast), span(&plain), "{source} {text:?} {start}");
+                }
+                for global in [true, false] {
+                    let caps = |r: &CompiledRegExp| r.exec_all_flat_budgeted(input, global, 100_000).0.unwrap().caps;
+                    assert_eq!(caps(&fast), caps(&plain), "{source} {text:?}");
+                }
+            }
+        }
+    }
+    // These need more than the two scans.
+    for (source, flags) in [
+        (r"\s+$", FLAG_M),
+        (r"\s+$", FLAG_Y),
+        (r"\s*$", 0),
+        (r"\s+?$", 0),
+        (r"(\s+)$", 0),
+        (r"^\s+|\d+$", 0),
+        (r"\s+$|^\s+", 0),
+    ] {
+        let re = compile_regexp(source, flags).unwrap();
+        assert!(!matches!(re.fast_matcher, FastMatcher::TrailingRun { .. }), "{source}");
+    }
+}

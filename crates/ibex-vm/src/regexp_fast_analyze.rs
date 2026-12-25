@@ -32,6 +32,7 @@ pub(crate) fn analyze_fast_matcher(
     if num_captures == 1 && !multiline {
         if !icase && flags & FLAG_Y == 0
             && let Some(matcher) = extract_delimited_suffix(ast, flags)
+                .or_else(|| extract_trailing_run(ast, flags))
         {
             return (matcher, req_byte);
         }
@@ -602,10 +603,42 @@ fn extract_delimited_suffix(ast: &Ast, flags: u32) -> Option<FastMatcher> {
     if *delimiter >= 128 {
         return None;
     }
+    Some(FastMatcher::DelimitedSuffix {
+        delimiter: *delimiter as u8,
+        latin1_mask: latin1_atom_mask(inner, flags)?,
+        min_len: *min,
+    })
+}
+
+// `C+$` and `^C+|C+$`, where both runs repeat the same characters.
+fn extract_trailing_run(ast: &Ast, flags: u32) -> Option<FastMatcher> {
+    let run = |ast: &Ast| match ast {
+        Ast::Repeat { inner, min: 1, max: None, greedy: true } => latin1_atom_mask(inner, flags),
+        _ => None,
+    };
+    let trailing = |ast: &Ast| match ast {
+        Ast::Seq(seq) => match seq.as_slice() {
+            [atom, Ast::AnchorEnd] => run(atom),
+            _ => None,
+        },
+        _ => None,
+    };
+    if let Some(latin1_mask) = trailing(ast) {
+        return Some(FastMatcher::TrailingRun { latin1_mask, leading: false });
+    }
+    let Ast::Alt(branches) = ast else { return None };
+    let [Ast::Seq(first), last] = branches.as_slice() else { return None };
+    let [Ast::AnchorStart, atom] = first.as_slice() else { return None };
+    let latin1_mask = trailing(last)?;
+    (run(atom)? == latin1_mask).then_some(FastMatcher::TrailingRun { latin1_mask, leading: true })
+}
+
+// Which one-byte characters an atom of a case-sensitive pattern matches.
+fn latin1_atom_mask(atom: &Ast, flags: u32) -> Option<[u64; 4]> {
     let mut latin1_mask = [0u64; 4];
     for byte in 0..=u8::MAX {
         let unit = u16::from(byte);
-        let member = match inner.as_ref() {
+        let member = match atom {
             Ast::Dot => flags & crate::regexp::FLAG_S != 0 || !matches!(byte, b'\r' | b'\n'),
             Ast::Digit(neg) => is_digit(unit) != *neg,
             Ast::Word(neg) => is_word(unit) != *neg,
@@ -618,11 +651,7 @@ fn extract_delimited_suffix(ast: &Ast, flags: u32) -> Option<FastMatcher> {
             latin1_mask[usize::from(byte / 64)] |= 1u64 << (byte % 64);
         }
     }
-    Some(FastMatcher::DelimitedSuffix {
-        delimiter: *delimiter as u8,
-        latin1_mask,
-        min_len: *min,
-    })
+    Some(latin1_mask)
 }
 
 fn extract_unanchored_class_run(ast: &Ast, icase: bool) -> Option<([u64; 2], bool)> {

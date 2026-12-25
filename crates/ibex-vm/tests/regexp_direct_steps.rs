@@ -5,8 +5,12 @@ use ibex_compile::{CompileOptions, compile_source};
 use ibex_vm::{Vm, VmConfig};
 
 fn eval(src: &str) -> String {
+    eval_with(src, 2_000_000_000)
+}
+
+fn eval_with(src: &str, fuel_budget: u64) -> String {
     let ibc = compile_source(src, &CompileOptions::default()).expect("compile");
-    let mut vm = Vm::new(VmConfig { lockdown: false, fuel_budget: 2_000_000_000, ..VmConfig::default() }).expect("vm");
+    let mut vm = Vm::new(VmConfig { lockdown: false, fuel_budget, ..VmConfig::default() }).expect("vm");
     let _ = vm.run_module(ibc).expect("run");
     let v = vm.get_global("__out");
     vm.format_value(v)
@@ -136,4 +140,35 @@ fn function_replacers_widen_only_when_a_piece_needs_it() {
         "#,
     );
     assert_eq!(out, "true");
+}
+
+// The expected text is Node's. Without a fuel limit the interpreter tries the direct call first.
+#[test]
+fn template_replacements_agree_with_and_without_the_direct_call() {
+    let src = r##"
+        const out = [], say = f => { try { out.push(JSON.stringify(f())); } catch (e) { out.push(e.name); } };
+        const re = /(\w)(\d+)?-?/g, one = /b+/;
+        for (const to of ["", "x", "[$&]", "$1$2$3", "$$$`$'", "$<n>$", "π"]) for (const text of ["", "a1-b22", "bb", "é1b", "日b1"]) {
+            re.lastIndex = 2;
+            say(() => [text.replace(re, to), re.lastIndex, text.replace(one, to), text.replace(/(?<n>b)/, to), text.replace(/b/y, to)]);
+        }
+        say(() => " a b \n".replace(/^\s+|\s+$/g, "_") + "/usr//".replace(/\/+$/, ""));
+        const odd = /b/; odd.lastIndex = { valueOf() { out.push("index"); return 0; } };
+        say(() => "abc".replace(odd, "x"));
+        const froze = Object.freeze(/b/g);
+        say(() => "abc".replace(froze, "x"));
+        const own = /b/; own.exec = () => null;
+        say(() => "abc".replace(own, "x"));
+        const exec = RegExp.prototype.exec;
+        RegExp.prototype.exec = function (s) { out.push("exec"); return exec.call(this, s); };
+        say(() => "abc".replace(/b/, "x"));
+        RegExp.prototype.exec = exec;
+        say(() => "abc".replace(/b/, "x"));
+        RegExp.prototype[Symbol.replace] = () => "mine";
+        say(() => "abc".replace(/b/, "x"));
+        globalThis.__out = out.join(" ");
+        "##;
+    let expected = r##"["",0,"","",""] ["",0,"a1-22","a1-22","a1-b22"] ["",0,"","b","b"] ["é",0,"é1","é1","é1b"] ["日",0,"日1","日1","日b1"] ["",0,"","",""] ["xx",0,"a1-x22","a1-x22","a1-b22"] ["xx",0,"x","xb","xb"] ["éxx",0,"é1x","é1x","é1b"] ["日x",0,"日x1","日x1","日b1"] ["",0,"","",""] ["[a1-][b22]",0,"a1-[b]22","a1-[b]22","a1-b22"] ["[b][b]",0,"[bb]","[b]b","[b]b"] ["é[1][b]",0,"é1[b]","é1[b]","é1b"] ["日[b1]",0,"日[b]1","日[b]1","日b1"] ["",0,"","",""] ["a1$3b22$3",0,"a1-$1$2$322","a1-b$2$322","a1-b22"] ["b$3b$3",0,"$1$2$3","b$2$3b","$1$2$3b"] ["é1$3b$3",0,"é1$1$2$3","é1b$2$3","é1b"] ["日b1$3",0,"日$1$2$31","日b$2$31","日b1"] ["",0,"","",""] ["$b22$a1-",0,"a1-$a1-2222","a1-$a1-2222","a1-b22"] ["$b$b",0,"$","$bb","$bb"] ["é$éb$é1",0,"é1$é1","é1$é1","é1b"] ["日$日",0,"日$日11","日$日11","日b1"] ["",0,"","",""] ["$<n>$$<n>$",0,"a1-$<n>$22","a1-b$22","a1-b22"] ["$<n>$$<n>$",0,"$<n>$","b$b","$<n>$b"] ["é$<n>$$<n>$",0,"é1$<n>$","é1b$","é1b"] ["日$<n>$",0,"日$<n>$1","日b$1","日b1"] ["",0,"","",""] ["ππ",0,"a1-π22","a1-π22","a1-b22"] ["ππ",0,"π","πb","πb"] ["éππ",0,"é1π","é1π","é1b"] ["日π",0,"日π1","日π1","日b1"] "_a b_/usr" index "axc" TypeError "abc" exec "axc" "axc" "mine""##;
+    assert_eq!(eval_with(src, u64::MAX), expected);
+    assert_eq!(eval(src), expected);
 }
