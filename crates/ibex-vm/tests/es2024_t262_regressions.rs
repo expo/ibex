@@ -183,6 +183,25 @@ fn dataview_detached_and_oob_ordering() {
 }
 
 #[test]
+fn built_in_methods_are_not_enumerable() {
+    let out = eval_str(
+        r#"
+        const found = [];
+        for (const name of Object.getOwnPropertyNames(globalThis)) {
+            const C = globalThis[name];
+            if (typeof C !== "function") continue;
+            for (const o of [C, C.prototype]) if (o) for (const key of Reflect.ownKeys(o)) {
+                if (Object.getOwnPropertyDescriptor(o, key).enumerable) found.push(name + "." + String(key));
+            }
+        }
+        for (const key in new DataView(new ArrayBuffer(8))) found.push(key);
+        return found.join();
+        "#,
+    );
+    assert_eq!(out, "");
+}
+
+#[test]
 fn typed_array_array_buffer_and_iterator_es2024_edge_cases() {
     let out = eval_str(
         r#"

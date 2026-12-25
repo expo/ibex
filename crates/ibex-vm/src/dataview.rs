@@ -161,15 +161,6 @@ fn to_bigint_64(vm: &mut Vm, v: Value) -> Result<u64, Value> {
     Ok(if bi.neg { mag.wrapping_neg() } else { mag })
 }
 
-fn def_method(vm: &mut Vm, target: HeapPtr32, name: &str, id: BuiltinId) -> Result<(), OutOfMemory> {
-    let mut scope = vm.root_scope();
-    let h_target = scope.root(Value::from_object(target));
-    let fn_ptr = alloc_native_fn(scope.vm(), id as u32, name, 0)?;
-    let atom = scope.vm().roots.atoms.intern(name);
-    let t_live = scope.get_ptr(h_target);
-    put_own_prop_unchecked(scope.vm(), t_live, atom, Value::from_object(fn_ptr))
-}
-
 /// Register `globalThis.DataView` and `DataView.prototype` during `init_intrinsics`.
 pub fn init_dataview_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
     let mut scope = vm.root_scope();
@@ -209,7 +200,7 @@ pub fn init_dataview_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
         ("setBigUint64", BuiltinId::DataViewSetBigUint64),
     ] {
         let p = scope.get_ptr(h_proto);
-        def_method(scope.vm(), p, name, id)?;
+        crate::intrinsics::def_method(scope.vm(), p, name, id)?;
     }
 
     let tag_s = scope.vm().alloc_ascii(b"DataView")?;
