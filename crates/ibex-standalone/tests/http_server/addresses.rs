@@ -1151,3 +1151,51 @@ console.log("ok");
     assert!(out.status.success(), "{out:?}");
     assert_eq!(String::from_utf8(out.stdout).unwrap(), "ok\n");
 }
+
+// @ref LLP 0019.003#5-http-server — an early reply lets the client send
+// more requests. They must not overtake the end of the upload.
+#[test]
+fn upload_ends_before_the_next_request() {
+    check_http_client(
+        "upload_order.cjs",
+        r#"const assert = require('node:assert/strict');
+const http = require('node:http');
+const net = require('node:net');
+const guard = setTimeout(()=>process.exit(2),20000);
+let log;
+const server = http.createServer((req,res)=>{
+  if (req.method==='POST') {
+    req.on('end',()=>{
+      assert.equal(req.complete,true);
+      assert.deepEqual(req.trailers,{'x-sum':'1'});
+      log.push('end');
+    });
+    req.on('close',()=>log.push('close'));
+    if (req.url==='/resume') req.resume();
+  } else log.push(req.url);
+  res.end('ok');
+});
+server.listen(0,'127.0.0.1',async()=>{
+  const get = path => 'GET '+path+' HTTP/1.1\r\nHost: localhost\r\n\r\n';
+  // Fewer and more frames than the server reads ahead of the application.
+  for (const frames of [12,100]) for (const path of ['/ignore','/resume']) for (let i=0;i<20;i++) {
+    log = [];
+    await new Promise((resolve,reject)=>{
+      const socket = net.connect(server.address().port,'127.0.0.1');
+      let text = '', sent = false;
+      socket.on('error',reject);
+      socket.on('data',chunk=>{
+        text += chunk;
+        if (!sent) sent = true,socket.write(get('/next')+get('/last'));
+        if (text.split('HTTP/1.1 200').length===4) socket.destroy(),resolve();
+      });
+      socket.write('POST '+path+' HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n'+
+        '1\r\nx\r\n'.repeat(frames)+'0\r\nX-Sum: 1\r\n\r\n');
+    });
+    assert.deepEqual(log,['end','close','/next','/last'],frames+path);
+  }
+  server.close(()=>{clearTimeout(guard);console.log('ok')});
+});"#,
+        "ok\n",
+    );
+}

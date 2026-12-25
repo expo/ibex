@@ -45,6 +45,8 @@ struct Ahead {
     wanted: bool,
     // An event telling the VM to take parts is in its queue.
     notified: bool,
+    // Hyper has decoded the whole body, because the next request has started.
+    complete: bool,
     // The network thread needs a wakeup before it can continue.
     parked: bool,
     finish: Option<Finish>,
@@ -94,6 +96,10 @@ pub(super) fn channel(
 }
 
 impl Reader {
+    pub fn slot(&self) -> std::sync::Weak<Slot> {
+        Arc::downgrade(&self.slot)
+    }
+
     pub fn pull(&self) {
         let mut ahead = self.slot.ahead.lock().unwrap();
         ahead.wanted = true;
@@ -103,8 +109,14 @@ impl Reader {
             if wake {
                 self.slot.demand.notify_one();
             }
-        } else {
-            let _ = self.slot.notify(&mut ahead, self.id, &self.tx);
+        } else if let Some(event) = self.slot.event(&mut ahead, self.id) {
+            // Once the end is ready, later requests can already be queued.
+            // The few parts left arrived before them.
+            if ahead.finish.is_some() {
+                EVENT_LOOP.with_borrow(|el| el.run_early(event));
+            } else {
+                let _ = self.tx.send(event);
+            }
         }
     }
 }
@@ -116,21 +128,26 @@ impl Ahead {
 }
 
 impl Slot {
+    // @ref LLP 0019.003#5-http-server — Hyper can parse the next request,
+    // and more after it, before the upload task runs again. Let that task
+    // publish the end first. It needs no more input and can ignore the window.
+    pub(super) async fn complete(&self) {
+        self.ahead.lock().unwrap().complete = true;
+        self.demand.notify_one();
+        // Hyper can poll a handler several times in one turn, which would end
+        // a plain yield too early. A new task runs after the woken one.
+        let _ = tokio::spawn(async {}).await;
+    }
+
     // The parts stay here until the VM handles the event, so that it can
     // take those that arrive in the meantime as well. The event keeps them
     // alive if the connection breaks first.
-    fn notify(
-        self: &Arc<Self>,
-        ahead: &mut Ahead,
-        id: u64,
-        tx: &Sender<HostEvent>,
-    ) -> Result<(), StatusCode> {
+    fn event(self: &Arc<Self>, ahead: &mut Ahead, id: u64) -> Option<HostEvent> {
         if std::mem::replace(&mut ahead.notified, true) {
-            return Ok(());
+            return None;
         }
         let slot = self.clone();
-        tx.send(HostEvent::HttpServer(HttpServerEvent::Upload { id, slot }))
-            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+        Some(HostEvent::HttpServer(HttpServerEvent::Upload { id, slot }))
     }
 
     // Wait for a read that finds no part ready, or for room to read ahead.
@@ -138,7 +155,10 @@ impl Slot {
         loop {
             {
                 let mut ahead = self.ahead.lock().unwrap();
-                if ahead.starved() || ahead.bytes < window && ahead.parts.len() < READ_AHEAD_PARTS {
+                if ahead.starved()
+                    || ahead.complete
+                    || ahead.bytes < window && ahead.parts.len() < READ_AHEAD_PARTS
+                {
                     return;
                 }
                 ahead.parked = true;
@@ -165,8 +185,9 @@ impl Slot {
             ahead.bytes += data.len();
         }
         ahead.parts.push_back(part);
-        if ahead.wanted {
-            self.notify(&mut ahead, id, tx)?;
+        if ahead.wanted && let Some(event) = self.event(&mut ahead, id) {
+            tx.send(event)
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         }
         // The application is already waiting for this end. Stop the
         // request deadline now, even if the VM thread is busy.

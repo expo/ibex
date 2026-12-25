@@ -580,6 +580,7 @@ impl Listener {
             exhausted: AtomicBool::new(false),
             state: watch::channel(State::new()).0,
             upgrade: Mutex::new(None),
+            upload: Default::default(),
             close: tokio::sync::Notify::new(),
         });
         let dispatch = tokio::select! {
