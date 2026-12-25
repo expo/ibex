@@ -237,14 +237,18 @@ void ibex_jsi_prepared_free(IbexJsiPreparedScript* script);
  * `IBXB` bundle file on background threads so a subsequent `ibex_jsi_eval_buffer`,
  * `ibex_jsi_eval`, `ibex_jsi_prepare_buffer`, or `ibex_jsi_prepare` call with byte-for-byte
  * identical bytes reuses every chunk verified by the time it runs without blocking on unfinished
- * workers during evaluation. Non-blocking and idempotent for the same unchanged file; returns
- * true if a prewarm job is active. The file must remain immutable from this call while the job
- * remains cached (even if never consumed by a runtime, until evicted or cleared and any active
- * workers finish exiting) and through the lifetime of any runtime or prepared script that uses
- * it. */
+ * workers during evaluation. For chunks still pending or in progress at eval time, eval hands off
+ * a live background verification handle so background workers may continue verifying after eval
+ * returns and upgrade the loaded module in place until completion, eval error, or runtime
+ * teardown. Non-blocking and idempotent for the same unchanged file; returns true if a prewarm
+ * job is active. The file must remain immutable from this call while the job remains cached (even
+ * if never consumed by a runtime, until evicted or cleared and any active workers finish exiting)
+ * and through the lifetime of any runtime or prepared script that uses it. */
 bool ibex_jsi_prewarm_file(const char* path, size_t path_len);
-/* Evict the cached prewarm job and signal asynchronous cancellation. Returns immediately without
- * waiting for active background workers to finish their current chunk and release the mapping. */
+/* Evict the unconsumed cached prewarm job and signal asynchronous cancellation. Returns
+ * immediately without waiting for active background workers to finish their current chunk and
+ * release the mapping. Does not cancel a job already claimed by a runtime; runtime teardown
+ * cancels claimed jobs. */
 void ibex_jsi_clear_prewarm_cache(void);
 uint32_t ibex_jsi_queue_microtask(
     IbexJsiRuntime* rt,

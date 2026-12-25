@@ -8,9 +8,13 @@
 //! between `didFinishLaunching` and `evaluateJavaScript` (dropping temporary `VerifyCache` tables
 //! per chunk while keeping `FuncExecMeta` and `IcArena` lazy). When `eval` / `eval_buffer` later
 //! receives byte-for-byte identical bytes, it runs every already-verified chunk via
-//! `Vm::run_verified_script` without waiting on background workers and falls back lazily to
-//! `Vm::run_header_verified_script_bytes` for any chunk not yet ready. `prepare` / `prepare_buffer`
-//! also reuse a matching prewarm job and parallelize remaining chunks across scoped workers.
+//! `Vm::run_verified_script` without waiting on background workers, hands off still-pending or
+//! in-progress chunks via `BgVerifiedModule` (`Vm::run_bg_verified_script_bytes`) so live loaded
+//! modules upgrade to `preverified` in place once background workers finish (cancelling unfinished
+//! work on eval error or runtime teardown), and falls back lazily to
+//! `Vm::run_header_verified_script_bytes` for any chunk whose eager Stage-2 check failed.
+//! `prepare` / `prepare_buffer` also reuse a matching prewarm job and parallelize remaining chunks
+//! across scoped workers.
 //!
 //! @ref LLP 0038#1-architecture -- parallel multi-chunk verification and bundle prewarm
 
@@ -30,8 +34,8 @@ const MAX_PREWARM_WORKERS: usize = 4;
 
 #[cfg(target_vendor = "apple")]
 fn set_prewarm_thread_qos() {
-    // Run background prewarm on Apple Efficiency cores (`QOS_CLASS_UTILITY`) so
-    // UIKit launch and JS initialization keep both Performance cores uncontended.
+    // Run background Stage-2 prewarm at `QOS_CLASS_UTILITY`, below UIKit launch and JS
+    // initialization. This is a scheduler hint that favors Efficiency cores, not a core affinity.
     unsafe {
         libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0);
     }
@@ -51,8 +55,8 @@ fn prewarm_worker_count(chunk_count: usize) -> usize {
     let avail = std::thread::available_parallelism()
         .map(usize::from)
         .unwrap_or(2);
-    // Keep worker count bounded (on Apple Silicon, up to 4 `QOS_CLASS_UTILITY` workers fill
-    // the 4 Efficiency cores while leaving the Performance cores free for UIKit and JS).
+    // Keep background prewarm bounded to at most 4 workers at `QOS_CLASS_UTILITY` so the
+    // scheduler can favor Efficiency cores and limit contention with UIKit launch and JS.
     let budget = avail.saturating_sub(1).max(1);
     chunk_count.min(budget).clamp(1, MAX_PREWARM_WORKERS)
 }
@@ -208,20 +212,6 @@ fn classify_slot_for_eval(slot: &PrewarmSlot) -> EvalSlotAction {
     }
 }
 
-/// Build the chunk verification order for background prewarming: prioritize the entry chunk
-/// (`n - 1`, which launches startup execution in `IBXB` bundles) followed by chunks `0..n - 1`
-/// in bundle order (where React/RN runtime and startup modules live ahead of lazily-visited
-/// screens).
-fn prewarm_schedule_order(n: usize) -> Vec<usize> {
-    if n <= 1 {
-        return (0..n).collect();
-    }
-    let mut order = Vec::with_capacity(n);
-    order.push(n - 1);
-    order.extend(0..n - 1);
-    order
-}
-
 fn verify_slots_parallel<S: std::borrow::Borrow<PrewarmSlot> + Sync>(
     slots: &[S],
 ) -> Result<Vec<VerifiedModule>, String> {
@@ -355,7 +345,8 @@ impl Drop for Stage1PanicGuard<'_> {
 static PREWARM_CACHE: Mutex<Option<Arc<PrewarmJob>>> = Mutex::new(None);
 
 fn run_prewarm_job(job: Arc<PrewarmJob>) {
-    set_prewarm_thread_qos();
+    // Keep default QoS during Stage-1 header verification because `eval` and `prepare` wait on
+    // `wait_stage1`. Workers lower to `QOS_CLASS_UTILITY` in `run_worker` once Stage-2 begins.
     let stage1_guard = Stage1PanicGuard::new(&job);
     if job.cancelled.load(Ordering::Relaxed) {
         stage1_guard.publish(Err("Prewarm cancelled".into()));
@@ -374,17 +365,16 @@ fn run_prewarm_job(job: Arc<PrewarmJob>) {
     if n == 0 {
         return;
     }
-    let order = prewarm_schedule_order(slots.len());
     let workers = prewarm_worker_count(n);
     let next = AtomicUsize::new(0);
     let run_worker = || {
         set_prewarm_thread_qos();
         while !job.cancelled.load(Ordering::Relaxed) {
-            let pos = next.fetch_add(1, Ordering::Relaxed);
-            if pos >= n {
+            let idx = next.fetch_add(1, Ordering::Relaxed);
+            if idx >= n {
                 break;
             }
-            verify_slot(&slots[order[pos]]);
+            verify_slot(&slots[idx]);
         }
     };
     if workers <= 1 {
@@ -501,10 +491,12 @@ fn wait_stage1(job: &PrewarmJob) -> Result<Vec<Arc<PrewarmSlot>>, String> {
 /// Execute a previously matched prewarm job on `rt`.
 ///
 /// Chunks already Stage-2 verified by background workers run directly via `run_verified_script`
-/// (zero verification work and no `VerifyCache`). Any chunk still pending, in progress, or whose
-/// eager Stage-2 check failed (e.g. an invalid uncalled function) runs lazily via
-/// `run_header_verified_script_bytes` without blocking on background workers, matching unprewarmed
-/// evaluation semantics identically.
+/// (zero verification work and no `VerifyCache`). Chunks still pending or in progress hand off
+/// through `BgVerifiedModule` (`run_bg_verified_script_bytes`) without blocking, allowing the live
+/// `LoadedModule` to upgrade to `preverified` once background verification finishes while tracking
+/// cancellation on `rt` for teardown or eval errors. Chunks whose eager Stage-2 check failed (e.g.
+/// an invalid uncalled function) fall back lazily via `run_header_verified_script_bytes`, matching
+/// unprewarmed evaluation semantics identically.
 pub(crate) unsafe fn eval_prewarm_job(
     rt: &IbexJsiRuntime,
     matched: MatchedPrewarm,
@@ -1201,10 +1193,198 @@ mod tests {
         assert!(vm.modules[0].preverified);
     }
 
+    fn make_pending_prewarm_job(chunks: &[&[u8]]) -> (Vec<u8>, Arc<PrewarmJob>) {
+        let bytes = if chunks.len() == 1 {
+            chunks[0].to_vec()
+        } else {
+            ibex_bc::bundle::encode_ibxb(chunks).unwrap()
+        };
+        let root = ModuleBytes::from(bytes.clone());
+        let hvs = decode_precompiled_chunks(&root).unwrap();
+        let slots: Vec<Arc<PrewarmSlot>> = hvs
+            .into_iter()
+            .map(|hv| Arc::new(PrewarmSlot::new(hv)))
+            .collect();
+        let job = Arc::new(PrewarmJob {
+            file_id: FileIdentity {
+                #[cfg(unix)]
+                dev: 0,
+                #[cfg(unix)]
+                ino: 0,
+                #[cfg(not(unix))]
+                path: String::new(),
+                len: bytes.len() as u64,
+                mtime: None,
+            },
+            root,
+            stage1: (Mutex::new(Stage1State::Ready(Ok(slots))), Condvar::new()),
+            cancelled: Arc::new(AtomicBool::new(false)),
+        });
+        (bytes, job)
+    }
+
     #[test]
-    fn prewarm_schedule_order_prioritizes_entry_then_bundle_order() {
-        assert_eq!(prewarm_schedule_order(0), Vec::<usize>::new());
-        assert_eq!(prewarm_schedule_order(1), vec![0]);
-        assert_eq!(prewarm_schedule_order(5), vec![4, 0, 1, 2, 3]);
+    fn live_bg_cancel_lifecycle_registers_cancels_on_destroy_throw_and_prunes() {
+        let _lock = TEST_PREWARM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let ok_a = ibex_compile::compile_source(
+            "globalThis.__bg_a = 10; 10",
+            &ibex_compile::CompileOptions::classic_script(),
+        )
+        .unwrap();
+        let ok_b = ibex_compile::compile_source(
+            "globalThis.__bg_b = 20; 20",
+            &ibex_compile::CompileOptions::classic_script(),
+        )
+        .unwrap();
+        let ok_c = ibex_compile::compile_source(
+            "globalThis.__bg_c = 30; 30",
+            &ibex_compile::CompileOptions::classic_script(),
+        )
+        .unwrap();
+        let boom = ibex_compile::compile_source(
+            "throw new Error('later chunk boom');",
+            &ibex_compile::CompileOptions::classic_script(),
+        )
+        .unwrap();
+
+        unsafe {
+            ibex_jsi_clear_prewarm_cache();
+
+            // 1. Successful eval with pending slots registers the cancel token, leaves
+            // `cancelled == false` (even if `clear_prewarm_cache` is called later), and
+            // `ibex_jsi_runtime_destroy` sets `cancelled == true`.
+            let rt1 = ibex_jsi_runtime_create(0);
+            let (bytes1, job1) = make_pending_prewarm_job(&[ok_a.as_slice()]);
+            let worker_ref1 = Arc::clone(&job1);
+            *PREWARM_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some(job1);
+
+            let mut val = IbexJsiValue::UNDEFINED;
+            let mut err = IbexJsiError::EMPTY;
+            assert_eq!(
+                ibex_jsi_eval_buffer(
+                    rt1,
+                    bytes1.as_ptr(),
+                    bytes1.len(),
+                    None,
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    0,
+                    &mut val,
+                    &mut err,
+                ),
+                IBEX_JSI_OK
+            );
+            assert_eq!(val.data.number, 10.0);
+            assert_eq!((&*rt1).active_prewarm_cancels.borrow().len(), 1);
+            assert!(Arc::ptr_eq(
+                &(&*rt1).active_prewarm_cancels.borrow()[0],
+                &worker_ref1.cancelled
+            ));
+            assert!(!worker_ref1.cancelled.load(Ordering::Relaxed));
+
+            // Clearing the prewarm cache does not stop a job already claimed by a runtime.
+            ibex_jsi_clear_prewarm_cache();
+            assert!(!worker_ref1.cancelled.load(Ordering::Relaxed));
+
+            ibex_jsi_runtime_destroy(rt1);
+            assert!(worker_ref1.cancelled.load(Ordering::Relaxed));
+
+            // 2. Throw in a later chunk cancels the job immediately and registers nothing.
+            let rt2 = ibex_jsi_runtime_create(0);
+            let (throw_bytes, throw_job) =
+                make_pending_prewarm_job(&[ok_a.as_slice(), boom.as_slice()]);
+            let throw_cancel = Arc::clone(&throw_job.cancelled);
+            *PREWARM_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some(throw_job);
+
+            assert_eq!(
+                ibex_jsi_eval_buffer(
+                    rt2,
+                    throw_bytes.as_ptr(),
+                    throw_bytes.len(),
+                    None,
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    0,
+                    &mut val,
+                    &mut err,
+                ),
+                IBEX_JSI_ERR_JS
+            );
+            ibex_jsi_error_free(&mut err);
+            assert!(throw_cancel.load(Ordering::Relaxed));
+            assert!((&*rt2).active_prewarm_cancels.borrow().is_empty());
+
+            // 3. A second eval prunes tokens of already-finished jobs (strong_count == 1)
+            // while retaining still-live tokens (strong_count > 1).
+            let (done_bytes, done_job) = make_pending_prewarm_job(&[ok_a.as_slice()]);
+            let done_weak = Arc::downgrade(&done_job.cancelled);
+            *PREWARM_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some(done_job);
+            assert_eq!(
+                ibex_jsi_eval_buffer(
+                    rt2,
+                    done_bytes.as_ptr(),
+                    done_bytes.len(),
+                    None,
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    0,
+                    &mut val,
+                    &mut err,
+                ),
+                IBEX_JSI_OK
+            );
+            assert_eq!((&*rt2).active_prewarm_cancels.borrow().len(), 1);
+            assert!(done_weak.upgrade().is_some());
+
+            let (live_bytes_b, live_job_b) = make_pending_prewarm_job(&[ok_b.as_slice()]);
+            let live_worker_b = Arc::clone(&live_job_b);
+            *PREWARM_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some(live_job_b);
+            assert_eq!(
+                ibex_jsi_eval_buffer(
+                    rt2,
+                    live_bytes_b.as_ptr(),
+                    live_bytes_b.len(),
+                    None,
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    0,
+                    &mut val,
+                    &mut err,
+                ),
+                IBEX_JSI_OK
+            );
+            assert!(done_weak.upgrade().is_none());
+            assert_eq!((&*rt2).active_prewarm_cancels.borrow().len(), 1);
+            assert!(Arc::ptr_eq(
+                &(&*rt2).active_prewarm_cancels.borrow()[0],
+                &live_worker_b.cancelled
+            ));
+
+            let (live_bytes_c, live_job_c) = make_pending_prewarm_job(&[ok_c.as_slice()]);
+            let live_worker_c = Arc::clone(&live_job_c);
+            *PREWARM_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some(live_job_c);
+            assert_eq!(
+                ibex_jsi_eval_buffer(
+                    rt2,
+                    live_bytes_c.as_ptr(),
+                    live_bytes_c.len(),
+                    None,
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    0,
+                    &mut val,
+                    &mut err,
+                ),
+                IBEX_JSI_OK
+            );
+            assert_eq!((&*rt2).active_prewarm_cancels.borrow().len(), 2);
+            assert!(!live_worker_b.cancelled.load(Ordering::Relaxed));
+            assert!(!live_worker_c.cancelled.load(Ordering::Relaxed));
+
+            ibex_jsi_runtime_destroy(rt2);
+            assert!(live_worker_b.cancelled.load(Ordering::Relaxed));
+            assert!(live_worker_c.cancelled.load(Ordering::Relaxed));
+            ibex_jsi_clear_prewarm_cache();
+        }
     }
 }
