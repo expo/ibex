@@ -163,6 +163,7 @@ impl Vm {
         self.descriptor_shapes = [0; 2];
         self.state.match_props_shape = 0;
         self.date_obj_shape = 0;
+        self.match_all_shape = 0;
         self.fast_array_iter_epoch = 0;
         self.construct_targets.clear();
         self.join.clear();
@@ -584,6 +585,7 @@ impl Vm {
                 match_props_shape: _match_props_reset,
                 descriptor_shapes: _descriptor_shapes_reset,
                 date_obj_shape: _date_obj_shape_reset,
+                match_all_shape: _match_all_shape_reset,
                 fast_array_iter_epoch: _fast_arr_epoch_reset,
                 for_in_obj_proto_epoch,
                 for_in_obj_proto_clean,

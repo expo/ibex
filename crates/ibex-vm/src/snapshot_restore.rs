@@ -458,6 +458,7 @@ pub fn restore_snapshot_with_caps(
     vm.symbols = symbols;
     vm.shapes = shapes;
     vm.descriptor_shapes = [0; 2];
+    vm.match_all_shape = 0;
     vm.roots.promise_settled = promise_settled;
     vm.roots.combinator_remaining = combinator_remaining;
     vm.roots.bound_preset_bytes = crate::aux_budget::bound_callbacks_preset_bytes(&bound_callbacks);

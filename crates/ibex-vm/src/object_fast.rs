@@ -169,6 +169,7 @@ fn check_regexp_proto_clean_slow(vm: &mut Vm) -> bool {
     let a_test = vm.roots.atoms.intern("test");
     let a_sym_rep = vm.roots.atoms.intern_symbol(crate::collections::SYM_REPLACE);
     let a_sym_mat = vm.roots.atoms.intern_symbol(crate::collections::SYM_MATCH);
+    let a_sym_all = vm.roots.atoms.intern_symbol(crate::collections::SYM_MATCH_ALL);
     let a_sym_spl = vm.roots.atoms.intern_symbol(crate::collections::SYM_SPLIT);
     let a_sym_sea = vm.roots.atoms.intern_symbol(crate::symbol::SYM_SEARCH);
     for (atom, bid) in [
@@ -176,6 +177,7 @@ fn check_regexp_proto_clean_slow(vm: &mut Vm) -> bool {
         (a_test, BuiltinId::RegExpTest),
         (a_sym_rep, BuiltinId::RegExpSymbolReplace),
         (a_sym_mat, BuiltinId::RegExpSymbolMatch),
+        (a_sym_all, BuiltinId::RegExpSymbolMatchAll),
         (a_sym_spl, BuiltinId::RegExpSymbolSplit),
         (a_sym_sea, BuiltinId::RegExpSymbolSearch),
     ] {

@@ -41,6 +41,60 @@ fn match_all_notices_replaced_methods() {
     assert_eq!(out, "11,223 0,1,2,3 11,223 3 11,223 33 11,223 333 1 false  true true TypeError");
 }
 
+// @ref LLP 0003#2 — the shortcut for an unchanged expression. The expected line is Node's.
+#[test]
+fn match_all_starts_like_the_ordinary_algorithm() {
+    let out = eval(
+        r#"
+        const log = [];
+        const walk = it => { const seen = []; for (const m of it) seen.push(m[0] + m.index); return seen.join(); };
+        // The iterator copies the expression with its lastIndex and leaves the original alone.
+        const re = /\d/g; re.lastIndex = 2;
+        const it = "1a2b3".matchAll(re); re.lastIndex = 5;
+        log.push(walk(it), re.lastIndex, walk("aab".matchAll(/a/gy)), walk("a\u00e9b".matchAll(/./gu)));
+        re.lastIndex = -3; log.push(walk("1a2".matchAll(re)), re.lastIndex);
+        re.lastIndex = "1"; log.push(walk("1a2".matchAll(re)), typeof re.lastIndex);
+        // Its state stays writable when frozen and stays in place when properties come and go.
+        log.push(walk(Object.freeze("a1b2".matchAll(/\d/g))));
+        const busy = "a1b2".matchAll(/\d/g);
+        for (let i = 0; i < 40; i++) busy["p" + i] = i;
+        for (let i = 0; i < 40; i += 2) delete busy["p" + i];
+        log.push(walk(busy), Object.keys(busy).length, Object.getOwnPropertyNames("".matchAll(/a/g)).length);
+        const all = RegExp.prototype[Symbol.matchAll];
+        log.push([...all.call(/a/, "aaa")].length, [...all.call(/1/g, 212)].length);
+        try { "a".matchAll(/a/); } catch (e) { log.push(e.name); }
+        // Garbage collections between steps move the text, the expression and the iterator.
+        let kept = [], sum = 0;
+        for (const m of "k1 k22 k333 ".repeat(40).matchAll(/k(\d+)/g)) {
+            for (let i = 0; i < 4000; i++) kept = [kept.length, i + "x"];
+            sum += +m[1];
+        }
+        log.push(sum);
+        // Every method the shortcut skips is used again once it is replaced.
+        const proto = RegExp.prototype, seen = [];
+        const swap = (key, desc, run) => {
+            const old = Object.getOwnPropertyDescriptor(proto, key);
+            Object.defineProperty(proto, key, { configurable: true, ...desc(old) }); run(); Object.defineProperty(proto, key, old);
+        };
+        const run = () => seen.push(walk("a1".matchAll(/\d/g)));
+        swap("flags", old => ({ get() { seen.push("flags"); return old.get.call(this); } }), run);
+        swap(Symbol.matchAll, old => ({ value(s) { seen.push("all"); return old.value.call(this, s); } }), run);
+        swap(Symbol.match, () => ({ get() { seen.push("match"); } }), run);
+        swap("constructor", () => ({ get() { seen.push("ctor"); return undefined; } }), run);
+        const species = Object.getOwnPropertyDescriptor(RegExp, Symbol.species);
+        Object.defineProperty(RegExp, Symbol.species, { configurable: true, get() { seen.push("species"); return RegExp; } });
+        run(); Object.defineProperty(RegExp, Symbol.species, species); run();
+        log.push(seen.join("/"));
+        globalThis.__out = log.join(" ");
+        "#,
+    );
+    assert_eq!(
+        out,
+        "22,34 5 a0,a1 a0,é1,b2 10,22 -3 22 string 11,23 11,23 20 0 1 1 TypeError 14240 \
+         flags/flags/11/all/11/match/match/11/ctor/11/species/11/11"
+    );
+}
+
 #[test]
 fn function_replacers_widen_only_when_a_piece_needs_it() {
     let out = eval(
