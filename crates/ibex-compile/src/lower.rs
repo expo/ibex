@@ -228,9 +228,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                 | Unit::AsyncRejected => self.compile_async_helper(unit)?,
                 Unit::AsyncGenNext
                 | Unit::AsyncGenReturn
-                | Unit::AsyncGenThrow
-                | Unit::AsyncGenExecutor
-                | Unit::AsyncGenStep => self.compile_async_gen_helper(unit)?,
+                | Unit::AsyncGenThrow => self.compile_async_gen_helper(unit)?,
                 _ => unreachable!(),
             }
             self.ir.typeof_strs = typeof_string_ids(self.module);
@@ -273,6 +271,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                 SynthId::ModulesArray | SynthId::ScriptImport
                     | SynthId::ResumableSpill(_)
                     | SynthId::ResumableThis(_)
+                    | SynthId::AsyncGenRecord(_)
                     | SynthId::AsyncRawParam(_, _)
                     | SynthId::AsyncRawRest(_)
             ) {

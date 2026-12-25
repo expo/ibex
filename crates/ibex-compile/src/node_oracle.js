@@ -14,6 +14,7 @@ function executeIbc(blob, widths) {
   const globals = Object.create(globalThis);
   globals.globalThis = globals;
   const lexicals = new Map(), uninitialized = Symbol();
+  const settlers = new WeakMap(); // the functions of each request of an async generator
   function readGlobal(name) {
     const binding = lexicals.get(name);
     if (binding) {
@@ -287,6 +288,22 @@ function executeIbc(blob, widths) {
               }
               case 590:r[a]=!lexicals.has(ba[0])&&Reflect.deleteProperty(globals,ba[0]);break;
               case 591:Reflect.set(Object(ba[0]),ba[1],ba[2]);r[a]=undefined;break;
+              case 601:{ // AsyncGenRequest
+                let settle;
+                const [record,value,mode]=ba, promise=new Promise((...fs)=>{settle=fs;});
+                settlers.set(promise,settle);
+                if(record[0]===undefined)record[0]=promise;
+                else{const node=[mode,value,promise,undefined];if(record[2])record[2][3]=node;else record[1]=node;record[2]=node;}
+                r[a]=promise;break;
+              }
+              case 602:Promise.resolve(ba[1]).then(ba[0][3],ba[0][4]);r[a]=undefined;break; // AsyncGenAwait
+              case 603:{ // AsyncGenSettle
+                const [record,value]=ba;
+                settlers.get(record[0])[ba.length-2](value);
+                const next=record[1];
+                record[0]=next?.[2];record[1]=next?.[3];if(!record[1])record[2]=undefined;
+                r[a]=next;break;
+              }
               case 594:r[a]=lexicals.has(ba[0])||ba[0] in globals;break;
               default:throw Error('unsupported builtin '+bid);
             }

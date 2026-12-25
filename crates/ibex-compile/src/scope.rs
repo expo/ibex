@@ -51,8 +51,6 @@ pub(crate) struct AsyncGenHelpers {
     pub next: u16,
     pub ret: u16,
     pub throw: u16,
-    pub executor: u16,
-    pub step: u16,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -189,8 +187,6 @@ pub(crate) enum Unit<'a> {
     AsyncGenNext,
     AsyncGenReturn,
     AsyncGenThrow,
-    AsyncGenExecutor,
-    AsyncGenStep,
     ModuleExportGetter(u16),
 }
 
@@ -205,6 +201,8 @@ pub(crate) enum SynthId {
     ResumableSpill(u16),
     /// Captured `this` value for non-arrow resumable function `u16`.
     ResumableThis(u16),
+    /// Request record of async generator `u16` (`async_gen.rs`).
+    AsyncGenRecord(u16),
     /// Deferred raw incoming parameter `param_idx` for async function `outer_id`.
     AsyncRawParam(u16, u16),
     /// Deferred raw rest array for async function `outer_id`.
@@ -275,8 +273,6 @@ impl<'a> Unit<'a> {
             Self::AsyncGenNext => "next",
             Self::AsyncGenReturn => "return",
             Self::AsyncGenThrow => "throw",
-            Self::AsyncGenExecutor => "<async_gen_executor>",
-            Self::AsyncGenStep => "<async_gen_step>",
             Self::ModuleExportGetter(_) => "<export_get>",
         }
     }
@@ -296,8 +292,6 @@ impl<'a> Unit<'a> {
             Self::AsyncStep => Some((2, 6)),
             Self::AsyncFulfilled | Self::AsyncRejected => Some((1, 1)),
             Self::AsyncGenNext | Self::AsyncGenReturn | Self::AsyncGenThrow => Some((1, 1)),
-            Self::AsyncGenExecutor => Some((2, 3)),
-            Self::AsyncGenStep => Some((2, 5)),
             _ => None,
         }
     }

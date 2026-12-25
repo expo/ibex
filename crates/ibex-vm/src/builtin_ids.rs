@@ -537,6 +537,9 @@ pub enum BuiltinId {
     WithHasBinding = 598,
     RegExpUnicodeSetsGetter = 599,
     HostLeaf = 600,
+    AsyncGenRequest = 601,
+    AsyncGenAwait = 602,
+    AsyncGenSettle = 603,
 }
 
 impl BuiltinId {
@@ -1051,6 +1054,9 @@ impl BuiltinId {
             598 => Self::WithHasBinding,
             599 => Self::RegExpUnicodeSetsGetter,
             600 => Self::HostLeaf,
+            601 => Self::AsyncGenRequest,
+            602 => Self::AsyncGenAwait,
+            603 => Self::AsyncGenSettle,
             _ => Self::Noop,
         }
     }

@@ -530,7 +530,7 @@ fn sync_iterator_values_keep_order_and_fuel() {
 /// Run `source` in the batched, ordinary and resumed drains, which must agree on `answer` and fuel,
 /// and in the C drain of a host event.
 #[cfg(test)]
-fn run_all_drains(source: &str) -> String {
+pub(super) fn run_all_drains(source: &str) -> String {
     let bytes = ibex_compile::compile_source(source, &Default::default()).unwrap();
     let run = |grant, ordinary| {
         let mut vm = Vm::new(crate::VmConfig {

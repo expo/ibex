@@ -270,6 +270,7 @@ fn synth_must_stay_in_reg(synth: SynthId) -> bool {
             | SynthId::ResumableState(_)
             | SynthId::ResumableSpill(_)
             | SynthId::ResumableThis(_)
+            | SynthId::AsyncGenRecord(_)
             | SynthId::AsyncRawRest(_)
             | SynthId::DerivedRawThis(_)
             | SynthId::ArrowNewTarget(_)

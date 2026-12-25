@@ -807,6 +807,9 @@ fn dispatch_cell_layout_h_offsets_and_builtin_ids_match_rust() {
         ("BID_PROMISE_RESOLVE_DIRECT", BuiltinId::PromiseResolveDirect as u32),
         ("BID_PROMISE_REJECT_DIRECT", BuiltinId::PromiseRejectDirect as u32),
         ("BID_HOST_LEAF", BuiltinId::HostLeaf as u32),
+        ("BID_ASYNC_GEN_REQUEST", BuiltinId::AsyncGenRequest as u32),
+        ("BID_ASYNC_GEN_AWAIT", BuiltinId::AsyncGenAwait as u32),
+        ("BID_ASYNC_GEN_SETTLE", BuiltinId::AsyncGenSettle as u32),
         ("BID_SLOPPY_SET", BuiltinId::SloppySet as u32),
         ("FLAG_STR_ASCII", ibex_heap::FLAG_STR_ASCII),
     ];

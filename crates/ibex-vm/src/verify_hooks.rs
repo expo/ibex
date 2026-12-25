@@ -165,6 +165,7 @@ impl Vm {
         }
         // Unwrap synthetic `<async_step>` (upval[0] = driver directly) or
         // `<async_fulfilled>`/`<async_rejected>` -> upval[0] `step` -> upval[0] `ResumableDriver`.
+        // The step of an async generator is its driver.
         if cl.header.aux() == 0 {
             return Some(initial);
         }
@@ -198,6 +199,17 @@ impl Vm {
         let step_hdr = unsafe { *(self.heap.ptr_to_raw(step_ptr) as *const CellHeader) };
         if step_hdr.kind() != Some(CellKind::Closure) || step_hdr.aux() == 0 {
             return Some(initial);
+        }
+        if step_ptr != ptr {
+            let step_cl = unsafe { &*(self.heap.ptr_to_raw(step_ptr) as *const ClosureCell) };
+            let step = self.resolve_frame(RawFrame {
+                mod_id: step_cl.module_id,
+                fn_id: step_cl.header.extra,
+                pc: 0,
+            });
+            if step.fn_name != "<async_step>" {
+                return Some(step);
+            }
         }
         let driver_sv = unsafe {
             let base = (self.heap.ptr_to_raw(step_ptr) as *const u8)

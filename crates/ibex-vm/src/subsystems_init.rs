@@ -1159,6 +1159,9 @@ fn call_promise_subsys(
         BuiltinId::AsyncFromSyncFulfill => {
             crate::promise_es2024::builtin_async_from_sync_fulfill(vm, args, bound_cap)
         }
+        BuiltinId::AsyncGenRequest => crate::promise::async_gen::request(vm, args),
+        BuiltinId::AsyncGenAwait => crate::promise::async_gen::await_value(vm, args),
+        BuiltinId::AsyncGenSettle => crate::promise::async_gen::settle(vm, args),
         BuiltinId::PromiseResolveDirect => {
             let promise = HeapPtr32::new(bound_cap);
             if promise.is_null() {

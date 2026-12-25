@@ -288,7 +288,7 @@ pub fn analyze_required_subsystems(view: &ModuleView<'_>) -> RequiredSubsystems 
                     315 => req.date = true,                  // DateCtor
                     400..=403 => req.collections = true,     // PrivateBrand* (WeakMap fallback)
                     406 => req.typed_array = true,           // InternalBytesFromHex
-                    572 | 573 => req.promise = true,         // AwaitPromiseThen, AsyncFromSyncFulfill
+                    572 | 573 | 601..=603 => req.promise = true, // AwaitPromiseThen, AsyncFromSyncFulfill, AsyncGen*
                     _ => {}
                 },
                 _ => {}

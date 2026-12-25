@@ -822,6 +822,12 @@ L_enter_construct: ;
                 regs[dst] = awr;
                 NEXT_AT(ip + OP_LEN_CALL_BUILTIN);
             }
+        } else if (bid >= BID_ASYNC_GEN_REQUEST && bid <= BID_ASYNC_GEN_SETTLE) {
+            uint64_t result;
+            if (__builtin_expect(ibex_try_async_gen_fast(vm, cage, bid, &regs[base], argc, &result), 1)) {
+                regs[dst] = result;
+                NEXT_AT(ip + OP_LEN_CALL_BUILTIN);
+            }
         } else if (bid == BID_FOR_IN_KEYS || bid == BID_TAG_ARGUMENTS_OBJ || bid == BID_REGEXP_LIT_TEST || bid == BID_REGEXP_CTOR || bid == BID_CREATE_DATA_PROPERTY || bid == BID_ARRAY_APPEND_ITERABLE || bid == BID_REFLECT_GET || bid == BID_COPY_DATA_PROPERTIES || bid == BID_OBJECT_ASSIGN || bid == BID_ITER_REST) {
 #ifdef IBEX_FAST_NUMERIC_STEPS
             if (bid == BID_FOR_IN_KEYS && fp->fn_id < vm->num_funcs &&

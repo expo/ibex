@@ -170,8 +170,6 @@ pub fn is_cold_runtime_glue(name: &str) -> bool {
             | "<async_fulfilled>"
             | "<async_rejected>"
             | "<async_tail_executor>"
-            | "<async_gen_executor>"
-            | "<async_gen_step>"
             | "__toESM"
             | "__commonJS"
             | "__export"
@@ -243,6 +241,16 @@ fn collect_seam_fallback_fns(
     fallbacks
 }
 
+/// The backward jumps of a function. An async generator ends with a jump to its next request,
+/// which is not a loop of its body.
+fn body_backedges(fa: &crate::analyze::FuncAnalysis) -> usize {
+    use crate::analyze::DecodedOp;
+    let targets = fa.insts.iter().filter_map(|i| i.op.jump_target().filter(|&t| t <= i.pc));
+    let settles = |i: &crate::analyze::Inst| matches!(i.op, DecodedOp::CallBuiltin { bid: 603, .. });
+    let request = fa.insts.last().filter(|_| fa.insts.iter().any(settles)).and_then(|i| i.op.jump_target());
+    targets.filter(|&t| Some(t) != request).count()
+}
+
 /// Automatically select loop-bearing compute kernels and their hot helper callees from an
 /// `.ibc` module for selective AOT, leaving cold OO/setup glue in bytecode to avoid bloat.
 pub fn auto_select_manifest(ibc: &[u8]) -> Result<SelectionManifest, String> {
@@ -283,12 +291,9 @@ pub fn auto_select_manifest(ibc: &[u8]) -> Result<SelectionManifest, String> {
         }
         let mut compute = 0u64;
         let mut char_ops = 0u64;
-        let mut backedge_count = 0u32;
+        let backedge_count = body_backedges(fa);
         let mut call_count = 0u32;
         for inst in &fa.insts {
-            if inst.op.jump_target().is_some_and(|t| t <= inst.pc) {
-                backedge_count += 1;
-            }
             if matches!(
                 inst.op,
                 DecodedOp::IncAndJLessN { .. }
@@ -394,7 +399,7 @@ pub fn auto_select_manifest(ibc: &[u8]) -> Result<SelectionManifest, String> {
         let code_len = fa.meta.code_len as u64;
         let density = ((compute * 256) / code_len.max(64)).min(240);
         // @ref LLP 0007.023#24-aot-inline_prim_to_f64--inline-mathminmax--density-weighted---aot-select-auto-num_optrs-emitrs-dispatch_fast_inlineh-selectrs — size-density weighted AOT auto-select
-        if fa.has_loops {
+        if backedge_count > 0 {
             if large_module {
                 // On large libraries (>96 fns), pack compact compute/scanner loops by value-per-byte
                 // and skip host/call-dominated I/O loops (`LLP 0026.000` §2.2).
@@ -453,7 +458,7 @@ pub fn auto_select_manifest(ibc: &[u8]) -> Result<SelectionManifest, String> {
     }
     if seed_fns.is_empty() && !large_module {
         for (fn_id, fa) in fas.iter().enumerate() {
-            if is_selectable(fn_id, fa) && fa.has_loops {
+            if is_selectable(fn_id, fa) && body_backedges(fa) > 0 {
                 base_scores[fn_id] = (fa.counted_loops.len() as u64) * 1000 + 200;
                 seed_fns.insert(fn_id);
             }
@@ -499,6 +504,7 @@ pub fn auto_select_manifest(ibc: &[u8]) -> Result<SelectionManifest, String> {
         let mut next_frontier = BTreeSet::new();
         for (fn_id, fa) in fas.iter().enumerate() {
             let is_direct = direct_ids.contains(&fn_id);
+            let backedges = body_backedges(fa);
             let hop_cap = if hop == 0 && is_direct { 2048 } else { max_len };
             if visited.contains(&fn_id)
                 || !is_selectable(fn_id, fa)
@@ -512,15 +518,15 @@ pub fn auto_select_manifest(ibc: &[u8]) -> Result<SelectionManifest, String> {
                 // Skip thin call-forwarding shims (`hrtimeMs`, `writeOut`, `sleepMs`) and
                 // host-call-dominated I/O loops (`walkSorted`) during large-module expansion.
                 let is_thin_shim =
-                    !fa.has_loops && calls >= 1 && c <= (calls as u64) * 6 && fa.insts.len() <= 24;
-                let is_io_loop = fa.has_loops && c < (calls as u64).saturating_mul(12);
+                    backedges == 0 && calls >= 1 && c <= (calls as u64) * 6 && fa.insts.len() <= 24;
+                let is_io_loop = backedges > 0 && c < (calls as u64).saturating_mul(12);
                 if is_thin_shim || is_io_loop {
                     continue;
                 }
             }
             let n = &names[fn_id];
             if is_direct || (!n.is_empty() && called_names.contains(n)) {
-                let bonus = if hop == 0 && is_direct && fa.has_loops {
+                let bonus = if hop == 0 && is_direct && backedges > 0 {
                     1200
                 } else {
                     match hop {
@@ -853,7 +859,7 @@ pub fn selection_weights(
         let Some(m) = manifest else {
             // Without a profile prefer loops, then larger bytecode bodies.
             let fa = crate::analyze::analyze_function(view, id)?;
-            let bonus = if fa.has_loops { 1_000_000 } else { 0 };
+            let bonus = if body_backedges(&fa) > 0 { 1_000_000 } else { 0 };
             weights.push(bonus + u64::from(fa.meta.code_len).max(1));
             continue;
         };
@@ -1263,9 +1269,7 @@ mod tests {
             })
             .collect();
         assert!(
-            !selected_names.contains("<async_gen_step>")
-                && !selected_names.contains("<async_tail_executor>")
-                && !selected_names.contains("<async_gen_executor>"),
+            !selected_names.contains("<async_tail_executor>"),
             "cold async glue must never be auto-selected: {selected_names:?}"
         );
         assert!(
@@ -1298,6 +1302,10 @@ mod tests {
             "expected 0 candidates when only cold glue exists: {:?}",
             manifest.weights
         );
+        // A loop in the body of a generator is hot.
+        let hot = src.replace("yield x;", "let s = 0; for (let i = 0; i < x; i++) s = (s + i * 3) | 0; yield s;");
+        let hot = ibex_compile::compile_source(&hot, &Default::default()).expect("compile_source");
+        assert!(!auto_select_manifest(&hot).expect("auto_select_manifest").weights.is_empty());
         let (report, obj) = plan_selective_aot_with_obj(
             &ibc,
             Some(&manifest),
