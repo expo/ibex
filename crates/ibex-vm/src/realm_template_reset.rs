@@ -674,6 +674,7 @@ impl Vm {
                 obj_tmpl_slots: _obj_tmpl_slots_restored,
                 obj_tmpl_slots_young,
                 in_minor_gc,
+                in_gc,
                 pending_exception,
                 microtasks,
                 rust_microtasks_len,
@@ -720,6 +721,7 @@ impl Vm {
             *jit_root_active_len = 0;
             *lean_active_len = 0;
             *in_minor_gc = false;
+            *in_gc = false;
             mod_strings_young.clear();
             obj_tmpl_slots_young.clear();
             jit_root_stack.fill(Value::UNDEFINED);

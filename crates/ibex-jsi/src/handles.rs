@@ -341,14 +341,14 @@ pub struct IbexJsiRuntime {
     pub external_pressure_threshold: Cell<usize>,
     pub plain_midturn_threshold: Cell<usize>,
     pub in_weak_sweep: Cell<bool>,
-    pub in_gc: Cell<bool>,
+    pub in_gc: Rc<Cell<bool>>,
 }
 
-struct SweepGuard<'a>(&'a Cell<bool>, bool);
+pub(crate) struct SweepGuard<'a>(&'a Cell<bool>, bool);
 
 impl<'a> SweepGuard<'a> {
     #[inline]
-    fn enter(flag: &'a Cell<bool>) -> Self {
+    pub(crate) fn enter(flag: &'a Cell<bool>) -> Self {
         let prev = flag.replace(true);
         Self(flag, prev)
     }
@@ -408,7 +408,7 @@ impl IbexJsiRuntime {
             external_pressure_threshold: Cell::new(ext_min),
             plain_midturn_threshold: Cell::new(ext_min),
             in_weak_sweep: Cell::new(false),
-            in_gc: Cell::new(false),
+            in_gc: Rc::new(Cell::new(false)),
         }
     }
 

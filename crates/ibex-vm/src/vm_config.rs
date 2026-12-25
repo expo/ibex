@@ -638,6 +638,7 @@ impl RootVisitor for VmRoots {
     }
 
     fn begin_minor_gc(&mut self) {
+        self.in_gc = true;
         self.in_minor_gc = true;
         self.callback_gc.begin_minor(self.bound_callbacks.len());
     }
@@ -655,6 +656,7 @@ impl RootVisitor for VmRoots {
     fn finish_minor_gc(&mut self) -> (usize, Vec<u32>) {
         self.cap_table.sweep_unpromoted_young();
         self.in_minor_gc = false;
+        self.in_gc = false;
         self.mod_strings_young.clear();
         self.obj_tmpl_slots_young.clear();
         let gc = &mut self.callback_gc;
@@ -693,6 +695,7 @@ impl RootVisitor for VmRoots {
     }
 
     fn begin_major_gc(&mut self) {
+        self.in_gc = true;
         self.in_minor_gc = false;
         self.cap_table.begin_gc_mark();
         self.live_object_shapes.clear();
@@ -748,6 +751,7 @@ impl RootVisitor for VmRoots {
         );
         self.bound_preset_bytes =
             crate::aux_budget::bound_callbacks_preset_bytes(&self.bound_callbacks);
+        self.in_gc = false;
     }
 }
 
@@ -773,12 +777,22 @@ pub fn laser_arith_dispatch_active() -> bool {
 
 impl crate::vm::Vm {
     /// Run a compacting major GC (without clearing `WeakRef`s) at a rooted native safepoint,
-    /// including while a JS frame is active (such as inside a `HostFunction` or `HostObject`
-    /// callback). Refuses collection while the VM is fuel-paused or heap-poisoned.
+    /// including while a JS frame or synchronous microtask drain is active (such as inside a
+    /// `HostFunction` or `HostObject` callback). Refuses collection while fuel-paused, already
+    /// inside a GC, or heap-poisoned.
     pub fn collect_major_at_safepoint(&mut self) -> Result<(), crate::vm::VmError> {
-        if self.state.pad0 != crate::fuel::TURN_IDLE || !self.state.paused_regs.is_null() {
+        if !matches!(
+            self.state.pad0,
+            crate::fuel::TURN_IDLE | crate::fuel::TURN_DRAINING_SYNC
+        ) || !self.state.paused_regs.is_null()
+        {
             return Err(crate::vm::VmError::Internal(
                 "cannot run collect_major_at_safepoint while fuel-paused".into(),
+            ));
+        }
+        if self.roots.in_gc {
+            return Err(crate::vm::VmError::Internal(
+                "cannot run collect_major_at_safepoint re-entrantly during GC".into(),
             ));
         }
         if self.heap.is_poisoned() {

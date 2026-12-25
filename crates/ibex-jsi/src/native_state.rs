@@ -9,7 +9,7 @@
 use crate::error::{IBEX_JSI_OK, IbexJsiError, set_js_error, set_native_error};
 use crate::handles::{
     CppOwnerGuard, ExternalPressureRecord, FallbackNativeState, FastNativeStateEntry,
-    IbexJsiHandle, IbexJsiRuntime, MAX_OBJECT_EXTERNAL_BYTES,
+    IbexJsiHandle, IbexJsiRuntime, MAX_OBJECT_EXTERNAL_BYTES, SweepGuard,
 };
 use crate::host_bridge::{IbexJsiDestroyFn, find_host_fn_slot};
 use crate::host_object::read_host_obj_slot_id;
@@ -32,6 +32,7 @@ pub struct NativeStateBox {
     pub cap_gen: Cell<u16>,
     pub external_bytes: Cell<usize>,
     pub plain_ext_bytes: Rc<Cell<usize>>,
+    pub in_gc: Rc<Cell<bool>>,
     pub fast_table: Rc<UnsafeCell<Vec<FastNativeStateEntry>>>,
 }
 
@@ -53,6 +54,15 @@ impl Drop for NativeStateBox {
                 entry.gen_tag = 0;
             }
         }
+        // Keep `in_gc` set while invoking the C++ destructor so any accidental re-entrant
+        // `setExternalMemoryPressure` or `collectGarbage` during VM allocation-driven minor/major
+        // GC returns before touching `&Vm` or starting a nested collection.
+        let _gc_guard = SweepGuard::enter(&self.in_gc);
+        let guard = std::mem::replace(
+            &mut *self.guard.borrow_mut(),
+            CppOwnerGuard::new(ptr::null_mut(), None),
+        );
+        drop(guard);
     }
 }
 
@@ -283,6 +293,7 @@ pub unsafe extern "C" fn ibex_jsi_native_state_set(
             cap_gen: Cell::new(0),
             external_bytes: Cell::new(0),
             plain_ext_bytes: Rc::clone(&rt.live_plain_external_bytes),
+            in_gc: Rc::clone(&rt.in_gc),
             fast_table: Rc::clone(&rt.fast_native_states),
         };
         let relocated = match rt.vm_mut().attach_host_data(val, empty, Value::UNDEFINED) {
@@ -392,8 +403,6 @@ pub(crate) fn set_external_memory_pressure(
             rt.adjust_weak_external_bytes(old, amount);
             if amount > old {
                 rt.maybe_trigger_external_pressure_gc();
-            } else if amount < old {
-                rt.relax_external_pressure_thresholds();
             }
             return;
         }
@@ -415,8 +424,6 @@ pub(crate) fn set_external_memory_pressure(
             rt.adjust_weak_external_bytes(old, amount);
             if amount > old {
                 rt.maybe_trigger_external_pressure_gc();
-            } else if amount < old {
-                rt.relax_external_pressure_thresholds();
             }
             return;
         }
@@ -432,8 +439,6 @@ pub(crate) fn set_external_memory_pressure(
         rt.adjust_plain_external_bytes(old, amount);
         if amount > old {
             rt.maybe_trigger_external_pressure_gc();
-        } else if amount < old {
-            rt.relax_external_pressure_thresholds();
         }
         return;
     }
@@ -449,14 +454,12 @@ pub(crate) fn set_external_memory_pressure(
         rt.adjust_weak_external_bytes(old, amount);
         if amount > old {
             rt.maybe_trigger_external_pressure_gc();
-        } else if amount < old {
-            rt.relax_external_pressure_thresholds();
         }
         return;
     }
 
     // 5. ArrayBuffer and TypedArray backing stores are already charged directly to
-    //    `Heap::charge_aux` (including native `MutableBuffer`s) and reclaimed on any minor or
+    //    `Heap::external_bytes` (including native `MutableBuffer`s) and reclaimed on any minor or
     //    major GC. Wrapping them in a standalone `WeakRef` here would pin their backing stores
     //    until a between-turn `clear_weak_refs()` checkpoint.
     if matches!(
@@ -469,9 +472,7 @@ pub(crate) fn set_external_memory_pressure(
     // 6. Any other JS object (including plain objects before `setNativeState`).
     if let Some(idx) = rt.find_external_pressure_record(val) {
         if amount == 0 {
-            if rt.take_external_pressure_record(val) > 0 {
-                rt.relax_external_pressure_thresholds();
-            }
+            let _ = rt.take_external_pressure_record(val);
             return;
         }
         let old = {
@@ -483,8 +484,6 @@ pub(crate) fn set_external_memory_pressure(
         rt.adjust_weak_external_bytes(old, amount);
         if amount > old {
             rt.maybe_trigger_external_pressure_gc();
-        } else if amount < old {
-            rt.relax_external_pressure_thresholds();
         }
         return;
     }

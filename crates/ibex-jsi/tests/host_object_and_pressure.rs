@@ -633,6 +633,36 @@ fn external_memory_pressure_midturn_plain_reclaim_and_deferred_weak_sweep() {
             plain_drops.load(Ordering::SeqCst)
         );
 
+        // 1b. Mid-turn plain NativeState reclamation ALSO works inside synchronous microtask
+        //     drains (`Promise.resolve().then(...)` / post-`await` continuations, where
+        //     `pad0 == TURN_DRAINING_SYNC`).
+        let drops_before_microtask = plain_drops.load(Ordering::SeqCst);
+        plain_drops_in_loop.store(0, Ordering::SeqCst);
+        let microtask_src = b"Promise.resolve().then(() => { for (let i = 0; i < 8; i++) allocNative(0); }); 1";
+        assert_eq!(
+            ibex_jsi_eval(
+                rt,
+                microtask_src.as_ptr(),
+                microtask_src.len(),
+                ptr::null(),
+                0,
+                &mut out,
+                &mut err,
+            ),
+            IBEX_JSI_OK
+        );
+        let mut drained = false;
+        assert_eq!(
+            ibex_jsi_drain_microtasks(rt, -1, &mut drained, &mut err),
+            IBEX_JSI_OK
+        );
+        assert!(
+            plain_drops_in_loop.load(Ordering::SeqCst) >= drops_before_microtask + 3,
+            "plain NativeState objects must reclaim inside microtask drain, before={}, in_loop={}",
+            drops_before_microtask,
+            plain_drops_in_loop.load(Ordering::SeqCst)
+        );
+
         // 2. Mid-turn HostObjects: deferred while active_frames > 0, then swept automatically at
         //    the end of the eval turn without any explicit GC call.
         let ho_loop = b"for (let i = 0; i < 8; i++) allocNative(1); 1";
@@ -791,6 +821,45 @@ fn external_memory_pressure_reentrant_destructor_preserves_accounting() {
         ibex_jsi_runtime_collect_garbage(rt);
         assert_eq!(plain_reentrant_drops.load(Ordering::SeqCst), 4);
         assert_eq!(rt_ref.total_external_bytes(), 1024 * 1024);
+
+        // Also trigger a VM allocation-driven minor/major GC (NOT started by ibex-jsi) so
+        // `NativeStateBox::drop`'s own `in_gc` guard handles re-entrant pressure/GC calls safely.
+        let alloc_gc_drops = AtomicUsize::new(0);
+        for _ in 0..4 {
+            let mut h = 0;
+            assert_eq!(ibex_jsi_object_create(rt, &mut h, &mut err), IBEX_JSI_OK);
+            let data = Box::into_raw(Box::new(ReentrantCtx {
+                rt,
+                survivor_handle: plain_survivor,
+                drops: &alloc_gc_drops as *const AtomicUsize,
+            }));
+            assert_eq!(
+                ibex_jsi_native_state_set(rt, h, data.cast(), Some(plain_reentrant_destroy), &mut err),
+                IBEX_JSI_OK
+            );
+            ibex_jsi_release_handles_batch(rt, &h, 1);
+        }
+        // Allocate enough temporary nursery objects to trigger a VM-initiated minor GC (and if
+        // `IBEX_GC_STRESS=1` already tenured the objects during setup, invoke `Vm::collect_major`
+        // directly without going through `ibex-jsi`'s GC wrapper).
+        for _ in 0..200_000 {
+            let mut tmp = 0;
+            if ibex_jsi_object_create(rt, &mut tmp, &mut err) != IBEX_JSI_OK {
+                break;
+            }
+            ibex_jsi_release_handles_batch(rt, &tmp, 1);
+            if alloc_gc_drops.load(Ordering::SeqCst) >= 4 {
+                break;
+            }
+        }
+        if alloc_gc_drops.load(Ordering::SeqCst) < 4 {
+            assert!(rt_ref.vm_mut().collect_major().is_ok());
+        }
+        assert!(
+            alloc_gc_drops.load(Ordering::SeqCst) >= 4,
+            "expected VM-initiated GC to drop dead NativeStateBoxes"
+        );
+        assert_eq!(rt_ref.total_external_bytes(), 1024 * 1024);
         ibex_jsi_release_handles_batch(rt, &plain_survivor, 1);
 
         ibex_jsi_error_free(&mut err);
@@ -806,7 +875,9 @@ fn external_memory_pressure_relaxes_thresholds_and_updates_index_on_removal() {
         let mut err = IbexJsiError::EMPTY;
         let floor = rt_ref.external_pressure_min_threshold;
 
-        // 1. Live 64 MiB peak ratchets threshold to 128 MiB; resetting to 0 relaxes back to floor.
+        // 1. Live 64 MiB peak ratchets threshold to >= 64 MiB. Resetting to 0 must NOT drop
+        //    the threshold immediately (avoiding per-cycle major GC thrashing on create/release
+        //    loops); a subsequent normal major GC relaxes it back to floor.
         let mut live = Vec::new();
         for _ in 0..8 {
             let mut h = 0;
@@ -815,7 +886,8 @@ fn external_memory_pressure_relaxes_thresholds_and_updates_index_on_removal() {
             live.push(h);
         }
         assert_eq!(rt_ref.total_external_bytes(), 64 * 1024 * 1024);
-        assert!(rt_ref.external_pressure_threshold.get() >= 64 * 1024 * 1024);
+        let peak_threshold = rt_ref.external_pressure_threshold.get();
+        assert!(peak_threshold >= 64 * 1024 * 1024);
 
         // Reset in mixed order (first, middle, last) to exercise O(1) swap_remove index updates.
         for idx in [0usize, 3, 7, 1, 5, 2, 6, 4] {
@@ -823,6 +895,14 @@ fn external_memory_pressure_relaxes_thresholds_and_updates_index_on_removal() {
         }
         assert_eq!(rt_ref.total_external_bytes(), 0);
         assert_eq!(rt_ref.live_weak_resources.get(), 0);
+        assert_eq!(
+            rt_ref.external_pressure_threshold.get(),
+            peak_threshold,
+            "pressure reset alone must not immediately drop threshold"
+        );
+        // Normal major GC relaxes the elevated threshold back down to floor.
+        assert!(rt_ref.vm_mut().collect_major().is_ok());
+        rt_ref.maybe_sweep_weak_resources(false);
         assert_eq!(rt_ref.external_pressure_threshold.get(), floor);
         assert_eq!(rt_ref.plain_midturn_threshold.get(), floor);
 
