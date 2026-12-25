@@ -23,5 +23,20 @@ The unchanged test also failed at times on the Windows stub job. The three
 requests arrived in one read, but the network thread sent them to the VM one by
 one, and `/abort` could close the connection before `/last` was sent. On a Dell
 XPS 17 limited to one core about half of the runs failed, on two cores 20% and
-on four cores 1%. Requests from one read are now delivered as one event, so only
-the case above remains.
+on four cores 1%. Consecutive requests without a body are now delivered as one
+event.
+
+A request with a body still ends such a group, so the loss also happens within
+one write. The handler destroys the response to `/x`, and all requests arrive
+together:
+
+| Requests | Node 26.15 handles | Ibex handles |
+|---|---|---|
+| `GET /1, GET /x, GET /2, GET /3` | all | all |
+| `GET /1, POST /x, GET /2, GET /3` | all | `/1 /x` |
+| `GET /1, GET /x, POST /2, GET /3` | all | `/1 /x` |
+| `GET /1, GET /x, GET /2, POST /3, GET /4` | all | `/1 /x /2` |
+
+If `/x` is the first request, its response has the socket. Node then closes the
+connection and handles nothing after it. Ibex still handles the rest of the
+group, for example all of `GET /x, GET /2, GET /3`.
