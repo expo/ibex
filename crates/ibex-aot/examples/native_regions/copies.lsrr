@@ -1,0 +1,53 @@
+// @ref LLP 0037.000.001#37-choose-shared-function-copies — rank constant arguments.
+// Rewriting is independent of the weight. The host may only redirect
+// calls to a copy of their actual callee with a matching signature.
+const LIMIT = 3
+
+fn fits(cost: u32, room: u32, existing: u32) -> bool:
+	return cost > 0 and cost <= room and existing < LIMIT
+
+fn merit(visits: u32, fixed: u32, size: u32) -> u64:
+	if size < 12 or size > 6500 or visits < 16384 or fixed == 0: return 0
+	let args: u32 = fixed if fixed < 3 else 3
+	return (u64(visits) * u64(args) << 12) / u64(size)
+
+law no_wrap(size: u32, room: u32, existing: u32):
+	if fits(size, room, existing):
+		let left = room - size
+		assert left < room and left + size == room
+		assert existing + 1 <= LIMIT
+
+law no_gain(visits: u32, fixed: u32, size: u32):
+	if size == 0 or visits < 16384 or fixed == 0:
+		assert merit(visits, fixed, size) == 0
+
+// Order is one-based, zero for unselected groups. A zero return
+// rejects the entire proposal. The host owns disjoint scratch arrays.
+pub fn choose(cost: u32[], visits: u32[], fixed: u32[], owner: u32[], budget: u32, edit order: u32[], edit copies: u32[]) -> u32:
+	let n = cost.len
+	if n > 4096 or order.len != n or visits.len != n or fixed.len != n or owner.len != n: return 0
+	for k in 0..<copies.len: copies[k] = 0
+	for i in 0..<n:
+		if owner[i] >= copies.len: return 0
+		order[i] = 0
+	var room = budget
+	for seq in 0..<n:
+		var best = n
+		var rank: u64 = 0
+		for i in 0..<n:
+			if order[i] != 0: continue
+			let k = owner[i]
+			if k >= copies.len: return 0
+			if not fits(cost[i], room, copies[k]): continue
+			let price = merit(visits[i], fixed[i], cost[i])
+			if price > rank:
+				rank = price
+				best = i
+		if best == n: break
+		if best >= n: return 0
+		let k = owner[best]
+		if k >= copies.len or copies[k] >= LIMIT or cost[best] > room: return 0
+		room -= cost[best]
+		copies[k] += 1
+		order[best] = seq + 1
+	return 1

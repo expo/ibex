@@ -1,0 +1,174 @@
+// @ref LLP 0037.000.001#38-restart-only-before-effects — closure over CFG edges.
+// A profile may start a path. It cannot abandon a committed path.
+const ABSENT = 0
+const CLEAN = 1
+const COMMITTED = 2
+
+fn leave(level: u32, effect: bool) -> u32:
+	if level == ABSENT: return ABSENT
+	if effect or level == COMMITTED: return COMMITTED
+	return CLEAN
+
+fn send(level: u32, effect: bool, frequent: bool) -> u32:
+	let next = leave(level, effect)
+	if next == COMMITTED or frequent: return next
+	return ABSENT
+
+law retain(level: u32, effect: bool, frequent: bool):
+	if level == COMMITTED or (effect and level != ABSENT):
+		assert send(level, effect, frequent) == COMMITTED
+
+law restart(level: u32, effect: bool, frequent: bool):
+	if level > ABSENT and level <= COMMITTED and send(level, effect, frequent) == ABSENT:
+		assert level == CLEAN and not effect and not frequent
+
+law grows(a: u32, b: u32, effect: bool, frequent: bool):
+	if a <= b and b <= COMMITTED:
+		assert send(a, effect, frequent) <= send(b, effect, frequent)
+
+// Block 0 is the only entry. Inputs and outputs are disjoint.
+// A zero return rejects the proposal, including partially written output.
+pub fn closure(starts: u32[], dest: u32[], weight: u64[], effects: u32[], cut: u64, edit level: u32[]) -> u32:
+	let n = level.len
+	if n == 0 or effects.len != n or starts.len == 0 or starts.len - 1 != n: return 0
+	if weight.len != dest.len or starts[0] != 0 or starts[n] != dest.len: return 0
+	for i in 0..<n:
+		if starts[i] > starts[i+1] or starts[i+1] > dest.len: return 0
+		level[i] = ABSENT
+	for j in 0..<dest.len:
+		if dest[j] >= n: return 0
+	level[0] = CLEAN
+	for pass_no in 0..<128:
+		var changed = false
+		for i in 0..<n:
+			let here = level[i]
+			if here == ABSENT: continue
+			let lo = starts[i]
+			let hi = starts[i + 1]
+			if hi > dest.len or hi < lo: return 0
+			for edge in lo..<hi:
+				let k = dest[edge]
+				if k >= n: return 0
+				let candidate = send(here, effects[i] != 0, weight[edge] >= cut)
+				if candidate > level[k]:
+					level[k] = candidate
+					changed = true
+		if not changed: return pass_no + 1
+	return 0
+
+// @ref LLP 0037.000.001#39-select-paths-after-linking — a frequency only sets a price.
+fn credit(entries: u32, exits: u64) -> u64:
+	if entries < 4096 or exits > u64(entries) / 8: return 0
+	return u64(entries) - exits * 4
+
+law discount(entries: u32, exits: u64):
+	let saved = credit(entries, exits)
+	if saved > 0:
+		assert entries >= 4096 and exits <= u64(entries) / 8
+		assert saved * 2 >= u64(entries) and saved <= u64(entries)
+
+fn fits(words: u32, room: u32, visits: u32) -> bool:
+	return words >= 3 and words <= room and visits >= 4096
+
+law affordable(words: u32, room: u32, visits: u32):
+	if fits(words, room, visits):
+		assert room - words < room and visits >= 4096
+
+// Choose a mask with a return and at least one restart. The host
+// must check the resulting graph independently before using it.
+pub fn select_paths(starts: u32[], dest: u32[], weight: u64[], effects: u32[], flow: u32[], words: u32[], returns: u32[], entries: u32, edit level: u32[], edit best: u32[]) -> u32:
+	let n = level.len
+	if n == 0 or n > 6500 or n != words.len or n != returns.len or n != best.len: return 0
+	if entries < 4096 or flow.len != dest.len or dest.len > 65536: return 0
+	if starts.len != n + 1: return 0
+	var full: u32 = 0
+	for i in 0..<n:
+		if full > 6500 or words[i] == 0 or words[i] > 6500 - full: return 0
+		full += words[i]
+	var high: u64 = 0
+	var chosen: u32 = 0
+	var divisor: u32 = 1
+	for step in 0..<8:
+		if divisor == 0 or divisor > 128: return 0
+		divisor *= 2
+		let floor = u64(entries) / u64(divisor)
+		if closure(starts, dest, weight, effects, floor, edit level) == 0: return 0
+		var size: u32 = 0
+		var exits: u64 = 0
+		var restart = false
+		var done = false
+		for i in 0..<n:
+			if level[i] == ABSENT: continue
+			if size > 6500 or words[i] > 6500 - size: return 0
+			size += words[i]
+			if returns[i] != 0: done = true
+			let lo = starts[i]
+			let hi = starts[i+1]
+			if hi > dest.len or lo > hi: return 0
+			for j in lo..<hi:
+				let k = dest[j]
+				if k >= n: return 0
+				if level[k] == ABSENT:
+					restart = true
+					if j >= flow.len or exits > 281474976710656: return 0
+					exits += u64(flow[j])
+		if not restart or not done or size > 384: continue
+		if full > 6500 or size * 5 > full * 4: continue
+		let rank = (credit(entries, exits) << 16) / (u64(size) + 32)
+		if rank > high:
+			high = rank
+			chosen = size + 2
+			for i in 0..<n: best[i] = level[i]
+	return chosen
+
+// LLVM can assign one edge more visits than the entire profiled
+// target received. Ignore that edge and share the remaining credit.
+fn eligible(visits: u32, entries: u32) -> u32:
+	if visits < 4096 or visits > entries: return 0
+	return visits
+
+law conservative(visits: u32, entries: u32):
+	let value = eligible(visits, entries)
+	assert value <= visits and value <= entries
+	if visits > entries or visits < 4096: assert value == 0
+
+pub fn apportion(entries: u32, edit hits: u32[]) -> u32:
+	if hits.len > 4096: return 0
+	var total: u64 = 0
+	for i in 0..<hits.len:
+		let keep = eligible(hits[i], entries)
+		hits[i] = keep
+		if total > 17592186044416: return 0
+		total += u64(keep)
+	if total <= u64(entries): return 1
+	if total == 0: return 0
+	var room = entries
+	for i in 0..<hits.len:
+		let part = u64(hits[i]) * u64(entries) / total
+		if part > u64(room) or part > u64(hits[i]): return 0
+		let n = u32(part)
+		hits[i] = eligible(n, entries)
+		room -= n
+	return 1
+
+// Pass a row per site for inline copies or per group for shared
+// copies. Return zero to discard the proposal, including output.
+pub fn select_calls(words: u32[], visits: u32[], budget: u32, edit order: u32[]) -> u32:
+	let n = words.len
+	if n > 4096 or visits.len != n or order.len != n: return 0
+	for i in 0..<n: order[i] = 0
+	var room = budget
+	for seq in 0..<n:
+		var best = n
+		var high: u64 = 0
+		for i in 0..<n:
+			if order[i] != 0 or not fits(words[i], room, visits[i]): continue
+			let price = (u64(visits[i]) << 16) / (u64(words[i]) + 18)
+			if price > high:
+				high = price
+				best = i
+		if best == n: break
+		if best >= n or words[best] > room: return 0
+		room -= words[best]
+		order[best] = seq + 1
+	return 1
