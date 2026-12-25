@@ -1,0 +1,76 @@
+// @ref LLP 0037.000.001#35-price-the-inputs-to-guards — diagnostic only.
+// ARM64 X0..X30, SP and NZCV. The host supplies a conservative
+// decoder. An exit outside the function demands all 33 bits.
+const ALU = 1
+const LOAD = 2
+const PREDICTED = 5
+
+fn can_drop(needed: u64, defs: u64, kind: u32, loads: bool) -> bool:
+	if kind != ALU and (kind != LOAD or not loads): return false
+	return defs != 0 and (needed & defs) == 0
+
+fn before(needed: u64, uses: u64, defs: u64, kind: u32, loads: bool) -> u64:
+	if can_drop(needed, defs, kind, loads): return needed
+	return uses | (needed & ~defs)
+
+law grow(small: u64, large: u64, uses: u64, defs: u64, kind: u32, loads: bool):
+	if (small & ~large) == 0:
+		let a = before(small, uses, defs, kind, loads)
+		let b = before(large, uses, defs, kind, loads)
+		assert (a & ~b) == 0
+
+law keep(needed: u64, uses: u64, defs: u64, kind: u32, loads: bool):
+	let demand = before(needed, uses, defs, kind, loads)
+	assert ((needed & ~defs) & ~demand) == 0
+	if can_drop(needed, defs, kind, loads):
+		assert kind == ALU or (kind == LOAD and loads)
+		assert (defs & needed) == 0 and demand == needed
+	else: assert (uses & ~demand) == 0
+
+// Each block has one successor or two. A block index equal to
+// the number of blocks denotes an exit for first and no edge for
+// second. Only a final predicted conditional with a real target
+// and a real fallthrough may lose a successor in the estimate.
+pub fn price(starts: u32[], first: u32[], second: u32[], uses: u64[], defs: u64[], kind: u32[], assume_fallthrough: bool, loads: bool, edit entry: u64[], edit dropped: u32[]) -> u32:
+	let n = entry.len
+	if n == 0 or n >= starts.len or starts.len - 1 != n: return 0
+	if first.len != n or second.len != n: return 0
+	if uses.len != kind.len or defs.len != kind.len or dropped.len != kind.len: return 0
+	if starts[0] != 0 or starts[n] != kind.len: return 0
+	for i in 0..<n:
+		if starts[i] >= starts[i + 1] or starts[i + 1] > kind.len: return 0
+		if first[i] > n or second[i] > n: return 0
+		entry[i] = 0
+	for pass_no in 0..<128:
+		var changed = false
+		var i = n
+		while i > 0:
+			i -= 1
+			let lo = starts[i]
+			let hi = starts[i + 1]
+			if lo >= hi or hi > kind.len: return 0
+			let skip = assume_fallthrough and kind[hi - 1] == PREDICTED
+			let f = first[i]
+			let t = second[i]
+			if kind[hi - 1] == PREDICTED and (f != i + 1 or f >= n or t >= n or t == f): return 0
+			var need: u64 = 0x1ffffffff
+			if f < n: need = entry[f]
+			if t < n and not skip: need = need | entry[t]
+			var j = hi
+			while j > lo:
+				j -= 1
+				if j >= kind.len: return 0
+				if kind[j] > PREDICTED or ((defs[j] | uses[j]) >> 33) != 0: return 0
+				if kind[j] == PREDICTED and (j + 1 != hi or defs[j] != 0): return 0
+				dropped[j] = 0
+				if skip and j + 1 == hi:
+					dropped[j] = 1
+					continue
+				if can_drop(need, defs[j], kind[j], loads): dropped[j] = 1
+				need = before(need, uses[j], defs[j], kind[j], loads)
+			if (entry[i] & ~need) != 0: return 0
+			if entry[i] != need:
+				entry[i] = need
+				changed = true
+		if not changed: return pass_no + 1
+	return 0

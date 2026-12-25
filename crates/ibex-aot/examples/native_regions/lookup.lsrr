@@ -1,0 +1,43 @@
+// @ref LLP 0037.000.001#36-find-the-first-cached-shape — compare all lanes.
+// Four shapes from four live and fully initialized PicEntry records.
+// The host checks the capacity and shape and respects the returned
+// entry's kind and epoch. A priority of zero denotes a miss.
+fn priority(key: u32, value: u32, weight: u32) -> u32:
+	if value == key: return weight
+	return 0
+
+fn high(a: u32, b: u32) -> u32:
+	if a > b: return a
+	return b
+
+pub fn pick(key: u32, a: u32, b: u32, c: u32, d: u32) -> u32:
+	let left = high(priority(key, a, 4), priority(key, b, 3))
+	let right = high(priority(key, c, 2), priority(key, d, 1))
+	return 4 - high(left, right)
+
+pub fn probe(words: u32[], key: u32) -> u32:
+	if words.len != 16: return 4
+	return pick(key, words[0], words[4], words[8], words[12])
+
+law ordered(key: u32, a: u32, b: u32, c: u32, d: u32):
+	let hit = pick(key, a, b, c, d)
+	if a == key: assert hit == 0
+	else if b == key: assert hit == 1
+	else if c == key: assert hit == 2
+	else if d == key: assert hit == 3
+	else: assert hit == 4
+
+law duplicate(key: u32, a: u32, b: u32):
+	let hit = pick(key, a, key, key, b)
+	if a != key: assert hit == 1
+	else: assert hit == 0
+
+law shape_words(words: u32[], key: u32):
+	let hit = probe(words, key)
+	if words.len != 16: assert hit == 4
+	else:
+		assert hit <= 4
+		if hit < 4: assert words[hit * 4] == key
+		else:
+			assert words[0] != key and words[4] != key
+			assert words[8] != key and words[12] != key
