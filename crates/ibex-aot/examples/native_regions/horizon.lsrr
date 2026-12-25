@@ -1,0 +1,57 @@
+// @ref LLP 0037.000.001#38-restart-only-before-effects — closure over CFG edges.
+// A profile may start a path. It cannot abandon a committed path.
+const ABSENT = 0
+const CLEAN = 1
+const COMMITTED = 2
+
+fn leave(level: u32, effect: bool) -> u32:
+	if level == ABSENT: return ABSENT
+	if effect or level == COMMITTED: return COMMITTED
+	return CLEAN
+
+fn send(level: u32, effect: bool, frequent: bool) -> u32:
+	let next = leave(level, effect)
+	if next == COMMITTED or frequent: return next
+	return ABSENT
+
+law retain(level: u32, effect: bool, frequent: bool):
+	if level == COMMITTED or (effect and level != ABSENT):
+		assert send(level, effect, frequent) == COMMITTED
+
+law restart(level: u32, effect: bool, frequent: bool):
+	if level > ABSENT and level <= COMMITTED and send(level, effect, frequent) == ABSENT:
+		assert level == CLEAN and not effect and not frequent
+
+law grows(a: u32, b: u32, effect: bool, frequent: bool):
+	if a <= b and b <= COMMITTED:
+		assert send(a, effect, frequent) <= send(b, effect, frequent)
+
+// Block 0 is the only entry. Inputs and outputs are disjoint.
+// A zero return rejects the proposal, including partially written output.
+pub fn closure(starts: u32[], dest: u32[], weight: u64[], effects: u32[], cut: u64, edit level: u32[]) -> u32:
+	let n = level.len
+	if n == 0 or effects.len != n or starts.len == 0 or starts.len - 1 != n: return 0
+	if weight.len != dest.len or starts[0] != 0 or starts[n] != dest.len: return 0
+	for i in 0..<n:
+		if starts[i] > starts[i+1] or starts[i+1] > dest.len: return 0
+		level[i] = ABSENT
+	for j in 0..<dest.len:
+		if dest[j] >= n: return 0
+	level[0] = CLEAN
+	for pass_no in 0..<128:
+		var changed = false
+		for i in 0..<n:
+			let here = level[i]
+			if here == ABSENT: continue
+			let lo = starts[i]
+			let hi = starts[i + 1]
+			if hi > dest.len or hi < lo: return 0
+			for edge in lo..<hi:
+				let k = dest[edge]
+				if k >= n: return 0
+				let candidate = send(here, effects[i] != 0, weight[edge] >= cut)
+				if candidate > level[k]:
+					level[k] = candidate
+					changed = true
+		if not changed: return pass_no + 1
+	return 0
