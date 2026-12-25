@@ -20,7 +20,10 @@ SSA becomes the default.
 sets the application goals. Finish the [bounded Ibex3 comparison](0037.000.000-ibex4-execution-architecture.rfc.md#7-choose-an-architecture-before-integrating-it)
 and keep the [Laser S planner](0037.000.001-native-regions-across-calls.rfc.md#10-run-the-first-laser-s-planner-offline)
 offline. The [first scope](0037.000.001-native-regions-across-calls.rfc.md#11-the-first-scope-misses-the-coverage-threshold)
-covers too little elapsed time to justify lowering it.
+covers too little elapsed time to justify lowering it. The
+[representation-first proposal](0037.000.002-representation-first-engine.rfc.md#1-decision-requested)
+asks whether one layout can survive calls, branches and collection.
+Measure how much real work can use it before committing to a new engine.
 Keep optimized C11 as the control and native Bun as the external target.
 The four stages below still govern backend migration.
 
