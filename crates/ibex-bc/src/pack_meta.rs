@@ -171,19 +171,21 @@ fn find_exc_func_stream_off(
     Some((stream_off, rel))
 }
 
-pub(crate) fn decode_func_handlers(
+pub(crate) fn decode_func_handlers_into(
     bytes: &[u8],
     hdr: &IbcHeader,
     func_id: u32,
-) -> Option<Vec<ExceptionHandler>> {
+    out: &mut Vec<ExceptionHandler>,
+) -> Option<()> {
+    out.clear();
     let Some((stream_off, rel)) = find_exc_func_stream_off(bytes, hdr, func_id) else {
-        return Some(Vec::new());
+        return Some(());
     };
     let stream_len = rd_u32(bytes, hdr.exc_off as usize + 4) as usize;
     let stream = bytes.get(stream_off..stream_off.checked_add(stream_len)?)?;
     let mut pos = rel;
     let count = decode_uleb(stream, &mut pos)? as usize;
-    let mut out = Vec::with_capacity(count.min(64));
+    out.reserve(count.min(64));
     for _ in 0..count {
         let try_start = decode_uleb(stream, &mut pos)?;
         let try_len = decode_uleb(stream, &mut pos)?;
@@ -197,6 +199,16 @@ pub(crate) fn decode_func_handlers(
             pad: 0,
         });
     }
+    Some(())
+}
+
+pub(crate) fn decode_func_handlers(
+    bytes: &[u8],
+    hdr: &IbcHeader,
+    func_id: u32,
+) -> Option<Vec<ExceptionHandler>> {
+    let mut out = Vec::new();
+    decode_func_handlers_into(bytes, hdr, func_id, &mut out)?;
     Some(out)
 }
 
@@ -360,6 +372,50 @@ pub(crate) fn verify_funcs(bytes: &[u8], hdr: &IbcHeader) -> Result<usize, Verif
 }
 
 pub(crate) fn decode_func_meta(bytes: &[u8], hdr: &IbcHeader, id: u32) -> Option<FunctionMeta> {
+    decode_func_meta_inner(bytes, hdr, id, true)
+}
+
+pub(crate) fn decode_func_meta_no_exc(
+    bytes: &[u8],
+    hdr: &IbcHeader,
+    id: u32,
+) -> Option<FunctionMeta> {
+    decode_func_meta_inner(bytes, hdr, id, false)
+}
+
+pub(crate) fn decode_func_num_upvalues(bytes: &[u8], hdr: &IbcHeader, id: u32) -> Option<u16> {
+    if id >= hdr.num_functions {
+        return None;
+    }
+    let small_off = (hdr.funcs_off as usize)
+        .checked_add((id as usize).checked_mul(SMALL_FUNC_META_SIZE)?)?;
+    let b = bytes.get(small_off..small_off.checked_add(SMALL_FUNC_META_SIZE)?)?;
+    let w0 = rd_u32(b, 0);
+    if (w0 & (1u32 << 31)) == 0 {
+        let w2 = rd_u32(b, 8);
+        Some(((w2 >> 14) & 0x3f) as u16)
+    } else {
+        let ov_idx = (w0 & 0x7fff_ffff) as usize;
+        let ov_hdr_off = (hdr.funcs_off as usize)
+            .checked_add((hdr.num_functions as usize).checked_mul(SMALL_FUNC_META_SIZE)?)?;
+        let ov_count = rd_u32(bytes.get(ov_hdr_off..ov_hdr_off.checked_add(4)?)?, 0) as usize;
+        if ov_idx >= ov_count {
+            return None;
+        }
+        let off = ov_hdr_off
+            .checked_add(4)?
+            .checked_add(ov_idx.checked_mul(OVERFLOW_FUNC_META_SIZE)?)?;
+        let ob = bytes.get(off..off.checked_add(OVERFLOW_FUNC_META_SIZE)?)?;
+        Some(rd_u16(ob, 18))
+    }
+}
+
+fn decode_func_meta_inner(
+    bytes: &[u8],
+    hdr: &IbcHeader,
+    id: u32,
+    include_exc_count: bool,
+) -> Option<FunctionMeta> {
     if id >= hdr.num_functions {
         return None;
     }
@@ -437,7 +493,7 @@ pub(crate) fn decode_func_meta(bytes: &[u8], hdr: &IbcHeader, id: u32) -> Option
             )
         };
 
-    let exc_count = if has_exc {
+    let exc_count = if include_exc_count && has_exc {
         decode_func_exc_count(bytes, hdr, id)
     } else {
         0

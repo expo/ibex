@@ -2,19 +2,42 @@
 
 use super::*;
 
+#[derive(Clone, Copy)]
+struct DemandMap<'a> {
+    local: Option<&'a FxU32Map<CachedDemands>>,
+    cache: Option<&'a VerifyCache>,
+}
+
+impl<'a> DemandMap<'a> {
+    const EMPTY: Self = Self {
+        local: None,
+        cache: None,
+    };
+
+    #[inline(always)]
+    fn get(&self, fn_id: u32) -> Option<UpvalDemands> {
+        if let Some(m) = self.local
+            && let Some(e) = m.get(&fn_id)
+        {
+            return Some(e.demands);
+        }
+        self.cache.and_then(|c| c.get(fn_id))
+    }
+}
+
 fn is_closure_initialized(
     fn_id: u32,
     cell_init: UpvalMask,
-    child_demands: &HashMap<u32, UpvalDemands>,
+    child_demands: DemandMap<'_>,
 ) -> bool {
-    let req = child_demands.get(&fn_id).copied().unwrap_or_default().cell;
+    let req = child_demands.get(fn_id).unwrap_or_default().cell;
     req.is_subset_of(cell_init)
 }
 
 fn join_distinct_reg_types(
     a: RegType,
     b: RegType,
-    child_demands: &HashMap<u32, UpvalDemands>,
+    child_demands: DemandMap<'_>,
 ) -> RegType {
     debug_assert_ne!(a, b);
     let a_init = match a {
@@ -81,6 +104,29 @@ fn op_can_throw_catchable(op: Opcode) -> bool {
     )
 }
 
+/// Fast Pass-4 entry when `decoded` borrows `STRUCT_SCRATCH` directly and every
+/// referenced child closure (if any) is already present in `cache`.
+pub(super) fn analyze_single_borrowed(
+    module: &ModuleView<'_>,
+    func_id: u32,
+    decoded: &DecodedView<'_>,
+    cache: Option<&VerifyCache>,
+) -> Result<UpvalDemands, VerifyError> {
+    let dm = DemandMap { local: None, cache };
+    ANALYZE_SCRATCH.with(|cell| {
+        if let Ok(mut borrowed) = cell.try_borrow_mut() {
+            let guard = AnalyzeScratchGuard(&mut borrowed);
+            analyze_fn_types(module, func_id, decoded, dm, true, guard.0)
+        } else {
+            let mut local = AnalyzeScratch::default();
+            analyze_fn_types(module, func_id, decoded, dm, true, &mut local)
+        }
+    })
+}
+
+const TD_COMPLETE: u8 = 1;
+const TD_IN_WL: u8 = 2;
+
 /// Pass 4: Prove heap-operand and closure-layout invariants across all reachable paths.
 pub(super) fn verify_heap_operands(
     module: &ModuleView<'_>,
@@ -88,8 +134,8 @@ pub(super) fn verify_heap_operands(
     decoded: &DecodedFunction,
     mut cache: Option<&mut VerifyCache>,
 ) -> Result<UpvalDemands, VerifyError> {
-    if !decoded.needs_type_analysis {
-        if decoded.num_upvalues > 0
+    if !decoded.meta.needs_type_analysis {
+        if decoded.meta.num_upvalues > 0
             && let Some(c) = cache.as_deref_mut()
         {
             c.set(func_id, UpvalDemands::default(), false);
@@ -111,103 +157,237 @@ fn verify_heap_operands_with_scratch(
     module: &ModuleView<'_>,
     func_id: u32,
     decoded: &DecodedFunction,
-    cache: Option<&mut VerifyCache>,
+    mut cache: Option<&mut VerifyCache>,
     scratch: &mut AnalyzeScratch,
 ) -> Result<UpvalDemands, VerifyError> {
-    let mut child_demands: HashMap<u32, UpvalDemands> = HashMap::new();
-    let mut newly_converged: Vec<(u32, UpvalDemands, bool)> = Vec::new();
+    let mut used_in_place = false;
+    match verify_heap_operands_impl(
+        module,
+        func_id,
+        decoded,
+        cache.as_deref_mut(),
+        scratch,
+        true,
+        &mut used_in_place,
+    ) {
+        Ok(demands) => Ok(demands),
+        Err(_) if used_in_place => {
+            // Replay in canonical BFS + reverse-fn_id worklist order so invalid
+            // bytecode produces identical error-kind precedence without paying
+            // clone cost on valid modules.
+            let mut replay_flag = false;
+            verify_heap_operands_impl(
+                module,
+                func_id,
+                decoded,
+                cache,
+                scratch,
+                false,
+                &mut replay_flag,
+            )
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn verify_heap_operands_impl(
+    module: &ModuleView<'_>,
+    func_id: u32,
+    decoded: &DecodedFunction,
+    cache: Option<&mut VerifyCache>,
+    scratch: &mut AnalyzeScratch,
+    allow_in_place: bool,
+    used_in_place: &mut bool,
+) -> Result<UpvalDemands, VerifyError> {
+    let mut child_demands: FxU32Map<CachedDemands> = FxU32Map::default();
+    let mut newly_converged: Vec<(u32, CachedDemands)> = Vec::new();
+    let mut reaches_root = false;
     if !decoded.closure_targets.is_empty() {
         // Discover reachable uncached closure targets that declare upvalues and compute their
         // upvalue-kind demands to a monotone fixpoint using a bottom-up dependency worklist.
-        let mut target_decoded: HashMap<u32, (DecodedFunction, bool)> = HashMap::new();
-        let mut dependents: HashMap<u32, Vec<u32>> = HashMap::new();
-        let mut reaches_root = false;
+        let mut target_decoded: FxU32Map<(DecodedFunction, u8)> = FxU32Map::default();
+        let mut dependents: FxU32Map<Vec<u32>> = FxU32Map::default();
         let mut queue: VecDeque<u32> = VecDeque::new();
         for &tid in &decoded.closure_targets {
             if tid == func_id {
                 reaches_root = true;
-                if decoded.num_upvalues > 0 {
+                if decoded.meta.num_upvalues > 0 {
                     dependents.entry(func_id).or_default().push(func_id);
                 }
                 continue;
             }
-            if !module.function_meta(tid).is_some_and(|m| m.num_upvalues > 0) {
+            if !module.function_num_upvalues(tid).is_some_and(|n| n > 0) {
                 continue;
             }
-            if decoded.num_upvalues > 0 {
+            if decoded.meta.num_upvalues > 0 {
                 dependents.entry(tid).or_default().push(func_id);
             }
-            if let Some(d) = cache.as_deref().and_then(|c| c.get(tid)) {
-                child_demands.insert(tid, d);
-            } else {
-                queue.push_back(tid);
+            if cache.as_deref().is_some_and(|c| c.get(tid).is_some()) {
+                continue;
             }
+            queue.push_back(tid);
         }
         while let Some(tid) = queue.pop_front() {
             if tid == func_id {
                 reaches_root = true;
                 continue;
             }
-            if target_decoded.contains_key(&tid) || child_demands.contains_key(&tid) {
+            if target_decoded.contains_key(&tid)
+                || child_demands.contains_key(&tid)
+                || cache.as_deref().is_some_and(|c| c.get(tid).is_some())
+            {
                 continue;
             }
-            let td = verify_function_structure(module, tid)?;
+            // Borrow `STRUCT_SCRATCH` to decode `tid`; when `allow_in_place` is set, resolve
+            // leaf/ready children immediately in place without cloning `DecodedFunction`.
+            let owned: Option<DecodedFunction> =
+                with_verified_structure(module, tid, |td_meta, td_scratch| {
+                    if allow_in_place {
+                        if !td_meta.needs_type_analysis {
+                            *used_in_place = true;
+                            let entry = CachedDemands {
+                                demands: UpvalDemands::default(),
+                                verified_child: true,
+                            };
+                            child_demands.insert(tid, entry);
+                            if cache.is_some() {
+                                newly_converged.push((tid, entry));
+                            }
+                            return Ok(None);
+                        }
+                        let all_resolved = td_scratch.closure_targets.iter().all(|&sub| {
+                            sub != func_id
+                                && (child_demands.contains_key(&sub)
+                                    || cache.as_deref().is_some_and(|c| c.get(sub).is_some()))
+                        });
+                        if all_resolved {
+                            let dm = if td_scratch.closure_targets.is_empty() {
+                                DemandMap::EMPTY
+                            } else {
+                                DemandMap {
+                                    local: Some(&child_demands),
+                                    cache: cache.as_deref(),
+                                }
+                            };
+                            let ready = cache.is_some()
+                                && td_scratch.closure_targets.iter().all(|target| {
+                                    child_demands
+                                        .get(target)
+                                        .is_some_and(|e| e.verified_child)
+                                        || cache.as_deref().is_some_and(|c| c.verified_child(*target))
+                                });
+                            let view = td_scratch.as_view(td_meta, module);
+                            let mut complete = false;
+                            let analyzed =
+                                match analyze_fn_types(module, tid, &view, dm, ready, scratch) {
+                                    Ok(d) => {
+                                        complete = ready;
+                                        Some(d)
+                                    }
+                                    Err(error) if ready && error.kind == "inst.closure_uninit" => {
+                                        analyze_fn_types(module, tid, &view, dm, false, scratch).ok()
+                                    }
+                                    // Preserve exact structural-first and reverse-fn_id Pass-4 error
+                                    // precedence on invalid bytecode by deferring failing children to
+                                    // the full discovery + sorted worklist pass.
+                                    Err(_) => None,
+                                };
+                            if let Some(demands) = analyzed {
+                                *used_in_place = true;
+                                let entry = CachedDemands {
+                                    demands,
+                                    verified_child: complete,
+                                };
+                                child_demands.insert(tid, entry);
+                                if cache.is_some() {
+                                    newly_converged.push((tid, entry));
+                                }
+                                return Ok(None);
+                            }
+                        }
+                    }
+                    Ok(Some(td_scratch.clone_decoded(td_meta)))
+                })?;
+            let Some(td) = owned else { continue };
             for &sub in &td.closure_targets {
                 if sub == func_id {
                     reaches_root = true;
                     dependents.entry(func_id).or_default().push(tid);
-                } else if module.function_meta(sub).is_some_and(|m| m.num_upvalues > 0) {
+                } else if module.function_num_upvalues(sub).is_some_and(|n| n > 0) {
                     dependents.entry(sub).or_default().push(tid);
-                    if !target_decoded.contains_key(&sub) && !child_demands.contains_key(&sub) {
-                        if let Some(d) = cache.as_deref().and_then(|c| c.get(sub)) {
-                            child_demands.insert(sub, d);
-                        } else {
-                            queue.push_back(sub);
-                        }
+                    if !target_decoded.contains_key(&sub)
+                        && !child_demands.contains_key(&sub)
+                        && !cache.as_deref().is_some_and(|c| c.get(sub).is_some())
+                    {
+                        queue.push_back(sub);
                     }
                 }
             }
-            target_decoded.insert(tid, (td, false));
+            target_decoded.insert(tid, (td, 0));
         }
 
         // Worklist fixpoint seeded in reverse fn_id order (inner closures first -> 1 pass on DAGs).
-        if !target_decoded.is_empty() || (decoded.num_upvalues > 0 && reaches_root) {
+        if !target_decoded.is_empty() || (decoded.meta.num_upvalues > 0 && reaches_root) {
             let mut ids: Vec<u32> = target_decoded.keys().copied().collect();
             ids.sort_unstable_by(|a, b| b.cmp(a));
-            if decoded.num_upvalues > 0 && reaches_root {
+            let mut root_in_wl = false;
+            if decoded.meta.num_upvalues > 0 && reaches_root {
                 ids.push(func_id);
+                root_in_wl = true;
             }
             let mut wl: VecDeque<u32> = VecDeque::with_capacity(ids.len());
-            let mut in_wl: HashMap<u32, bool> = HashMap::with_capacity(ids.len());
             for &id in &ids {
                 wl.push_back(id);
-                in_wl.insert(id, true);
+                if let Some((_, flags)) = target_decoded.get_mut(&id) {
+                    *flags |= TD_IN_WL;
+                }
             }
             while let Some(id) = wl.pop_front() {
-                in_wl.insert(id, false);
-                let d = if id == func_id { decoded } else { &target_decoded[&id].0 };
+                if id == func_id {
+                    root_in_wl = false;
+                } else if let Some((_, flags)) = target_decoded.get_mut(&id) {
+                    *flags &= !TD_IN_WL;
+                }
+                let d = if id == func_id {
+                    decoded
+                } else {
+                    &target_decoded[&id].0
+                };
                 // @ref LLP 0007.012#2.3 — only certify a subtree bottom-up.
                 // A cycle or unfinished dependency keeps the ordinary demand pass.
                 let ready = !reaches_root
                     && cache.is_some()
                     && d.closure_targets.iter().all(|target| {
-                        target_decoded.get(target).is_some_and(|(_, complete)| *complete)
+                        target_decoded
+                            .get(target)
+                            .is_some_and(|(_, f)| (*f & TD_COMPLETE) != 0)
+                            || child_demands
+                                .get(target)
+                                .is_some_and(|e| e.verified_child)
                             || cache.as_deref().is_some_and(|c| c.verified_child(*target))
                     });
-                let cur = match analyze_fn_types(module, id, d, &child_demands, ready, scratch) {
+                let dm = DemandMap {
+                    local: Some(&child_demands),
+                    cache: cache.as_deref(),
+                };
+                let d_view = d.as_view(module);
+                let cur = match analyze_fn_types(module, id, &d_view, dm, ready, scratch) {
                     Ok(demands) => {
-                        if ready && let Some((_, complete)) = target_decoded.get_mut(&id) {
-                            *complete = true;
+                        if ready && let Some((_, flags)) = target_decoded.get_mut(&id) {
+                            *flags |= TD_COMPLETE;
                         }
                         demands
                     }
                     // Delay incomplete-closure diagnostics until first entry, as before.
                     Err(error) if ready && error.kind == "inst.closure_uninit" => {
-                        analyze_fn_types(module, id, d, &child_demands, false, scratch)?
+                        analyze_fn_types(module, id, &d_view, dm, false, scratch)?
                     }
                     Err(error) => return Err(error),
                 };
-                let prev = child_demands.get(&id).copied().unwrap_or_default();
+                let prev = child_demands
+                    .get(&id)
+                    .map(|e| e.demands)
+                    .unwrap_or_default();
                 let next = prev.union(cur);
                 if !next.cell.bitand(next.value).is_empty() {
                     return Err(VerifyError::new(
@@ -216,11 +396,24 @@ fn verify_heap_operands_with_scratch(
                     ));
                 }
                 if next != prev {
-                    child_demands.insert(id, next);
+                    child_demands.insert(
+                        id,
+                        CachedDemands {
+                            demands: next,
+                            verified_child: false,
+                        },
+                    );
                     if let Some(deps) = dependents.get(&id) {
                         for &dep in deps {
-                            if !in_wl.get(&dep).copied().unwrap_or(false) {
-                                in_wl.insert(dep, true);
+                            if dep == func_id {
+                                if !root_in_wl {
+                                    root_in_wl = true;
+                                    wl.push_back(dep);
+                                }
+                            } else if let Some((_, flags)) = target_decoded.get_mut(&dep)
+                                && (*flags & TD_IN_WL) == 0
+                            {
+                                *flags |= TD_IN_WL;
                                 wl.push_back(dep);
                             }
                         }
@@ -229,19 +422,33 @@ fn verify_heap_operands_with_scratch(
             }
             if cache.is_some() {
                 newly_converged.reserve(target_decoded.len());
-                for (&tid, (_, complete)) in &target_decoded {
-                    newly_converged.push((tid, child_demands.get(&tid).copied().unwrap_or_default(), *complete));
+                for (&tid, (_, flags)) in &target_decoded {
+                    newly_converged.push((
+                        tid,
+                        CachedDemands {
+                            demands: child_demands
+                                .get(&tid)
+                                .map(|e| e.demands)
+                                .unwrap_or_default(),
+                            verified_child: (*flags & TD_COMPLETE) != 0,
+                        },
+                    ));
                 }
             }
         }
     }
 
-    let my_demands = analyze_fn_types(module, func_id, decoded, &child_demands, true, scratch)?;
+    let dm = DemandMap {
+        local: (!child_demands.is_empty()).then_some(&child_demands),
+        cache: cache.as_deref(),
+    };
+    let root_view = decoded.as_view(module);
+    let my_demands = analyze_fn_types(module, func_id, &root_view, dm, true, scratch)?;
     if let Some(c) = cache {
-        for (tid, d, complete) in newly_converged {
-            c.set(tid, d, complete);
+        for (tid, entry) in newly_converged {
+            c.set(tid, entry.demands, entry.verified_child && !reaches_root);
         }
-        if decoded.num_upvalues > 0 {
+        if decoded.meta.num_upvalues > 0 {
             c.set(func_id, my_demands, false);
         }
     }
@@ -465,7 +672,7 @@ impl<'a> RegState<'a> {
 // ordinary JS value gate needs to be inlined at every call site.
 struct OperandChecks<'a> {
     func_id: u32,
-    child_demands: &'a HashMap<u32, UpvalDemands>,
+    child_demands: DemandMap<'a>,
     enforce_complete: bool,
 }
 
@@ -583,20 +790,15 @@ impl OperandChecks<'_> {
 fn analyze_fn_types(
     module: &ModuleView<'_>,
     func_id: u32,
-    decoded: &DecodedFunction,
-    child_demands: &HashMap<u32, UpvalDemands>,
+    decoded: &DecodedView<'_>,
+    child_demands: DemandMap<'_>,
     enforce_complete: bool,
     scratch: &mut AnalyzeScratch,
 ) -> Result<UpvalDemands, VerifyError> {
     if !decoded.needs_type_analysis {
         return Ok(UpvalDemands::default());
     }
-    let meta = module
-        .function_meta(func_id)
-        .ok_or_else(|| VerifyError::new("func.id", format!("bad function id {func_id}")))?;
-    let code = module
-        .function_code(&meta)
-        .ok_or_else(|| VerifyError::new("func.code", "code range out of bounds"))?;
+    let code = decoded.code;
 
     let n_insts = decoded.inst_pcs.len();
     let nr = decoded.num_regs;
@@ -716,7 +918,7 @@ fn analyze_fn_types(
             // throw a catchable JS exception. Strictly infallible opcodes (e.g. GetUpval,
             // SetClosureUpval, Mov, Load*, Jmp*) cannot enter a catch handler mid-initialization.
             if !decoded.handlers.is_empty() && op_can_throw_catchable(op) {
-                for &(ts, te, hidx, exc_reg) in &decoded.handlers {
+                for &(ts, te, hidx, exc_reg) in decoded.handlers {
                     if pc >= ts && pc < te {
                         let prev = *state.get(exc_reg as usize);
                         state.set(exc_reg as usize, RegType::Any);
@@ -1030,7 +1232,7 @@ fn analyze_fn_types(
                         (ins[2] as u32, ins[3] as usize)
                     };
                     let uv_ty = *state.get(uv_reg);
-                    let req = child_demands.get(&target_fn).copied().unwrap_or_default();
+                    let req = child_demands.get(target_fn).unwrap_or_default();
                     let mut cell_init = UpvalMask::default();
                     if req.cell.contains(0) {
                         checks.cell(pc, uv_ty, &mut my_demands)?;
@@ -1070,7 +1272,7 @@ fn analyze_fn_types(
                                     ),
                                 ));
                             }
-                            let req = child_demands.get(&target_fn).copied().unwrap_or_default();
+                            let req = child_demands.get(target_fn).unwrap_or_default();
                             if req.cell.contains(uv_idx) {
                                 checks.cell(pc, val_ty, &mut my_demands)?;
                                 cell_init.set(uv_idx);
@@ -1155,12 +1357,12 @@ fn analyze_fn_types(
                                 ),
                             ));
                         };
-                        if meta.package_str != u32::MAX && pkg_sid != meta.package_str {
+                        if decoded.package_str != u32::MAX && pkg_sid != decoded.package_str {
                             return Err(VerifyError::new(
                                 "inst.cap_package",
                                 format!(
                                     "fn {func_id} pc {pc}: HostCapResolve package_str {pkg_sid} does not match function package_str {}",
-                                    meta.package_str
+                                    decoded.package_str
                                 ),
                             ));
                         }

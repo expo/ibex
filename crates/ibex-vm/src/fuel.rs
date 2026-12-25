@@ -663,6 +663,19 @@ impl Vm {
         self.exec_loaded_module_stepped(mod_id, prev_mod, reentrant, checkpoint, entry_argument)
     }
 
+    pub(crate) fn run_header_verified_stepped_with(
+        &mut self,
+        module: crate::modules_rt::HeaderVerifiedModule,
+        checkpoint: bool,
+        entry_argument: Option<usize>,
+        init: impl FnOnce(&mut crate::modules_rt::LoadedModule),
+    ) -> Result<RunOutcome, VmError> {
+        let (reentrant, prev_mod) = self.prepare_run_module();
+        let mod_id = self.load_header_verified_module_id(module)?;
+        init(&mut self.modules[mod_id as usize]);
+        self.exec_loaded_module_stepped(mod_id, prev_mod, reentrant, checkpoint, entry_argument)
+    }
+
     /// Load and execute a pre-verified [`crate::VerifiedModule`] with resumable fuel stepping,
     /// enforcing all per-VM admission gates while skipping redundant bytecode verification.
     pub fn run_verified_module_stepped(

@@ -24,7 +24,7 @@ use crate::handles::{
 use ibex_bc::bundle::{IBXB_MAGIC, decode_ibxb};
 use ibex_bc::format::IBC_MAGIC;
 use ibex_value::{HeapPtr32, Value};
-use ibex_vm::modules_rt::ModuleBytes;
+use ibex_vm::modules_rt::{HeaderVerifiedModule, ModuleBytes};
 use ibex_vm::vm::MicrotaskJob;
 use ibex_vm::{Vm, VmConfig};
 use std::cell::{Cell, RefCell, UnsafeCell};
@@ -41,21 +41,23 @@ pub struct IbexJsiPreparedScript {
     modules: Vec<ibex_vm::VerifiedModule>,
 }
 
-fn decode_ibxb_chunks(root: &ModuleBytes) -> Result<Vec<ModuleBytes>, CompileOrVerifyError> {
+fn decode_ibxb_chunks(
+    root: &ModuleBytes,
+) -> Result<Vec<HeaderVerifiedModule>, CompileOrVerifyError> {
     let data: &[u8] = root;
     let base = data.as_ptr() as usize;
     let raw_chunks = decode_ibxb(data)
         .map_err(|e| CompileOrVerifyError::Native(format!("Invalid IBXB bundle: {e}")))?;
     let mut chunks = Vec::with_capacity(raw_chunks.len());
     for (idx, slice) in raw_chunks.into_iter().enumerate() {
-        ibex_bc::verify_module_header(slice).map_err(|e| {
-            CompileOrVerifyError::Native(format!("Invalid IBC chunk {idx} in IBXB bundle: {e}"))
-        })?;
         let off = (slice.as_ptr() as usize) - base;
         let chunk = root
             .slice(off..off + slice.len())
             .ok_or_else(|| CompileOrVerifyError::Native(format!("IBXB chunk {idx} out of bounds")))?;
-        chunks.push(chunk);
+        let hv = HeaderVerifiedModule::verify(chunk).map_err(|e| {
+            CompileOrVerifyError::Native(format!("Invalid IBC chunk {idx} in IBXB bundle: {e}"))
+        })?;
+        chunks.push(hv);
     }
     Ok(chunks)
 }
@@ -63,7 +65,7 @@ fn decode_ibxb_chunks(root: &ModuleBytes) -> Result<Vec<ModuleBytes>, CompileOrV
 fn compile_js_source_chunks(
     data: &[u8],
     source_url: &str,
-) -> Result<Vec<ModuleBytes>, CompileOrVerifyError> {
+) -> Result<Vec<HeaderVerifiedModule>, CompileOrVerifyError> {
     #[cfg(feature = "compiler")]
     {
         let source = std::str::from_utf8(data).map_err(|_| {
@@ -76,7 +78,13 @@ fn compile_js_source_chunks(
         }
         let chunks = ibex_compile::compile_script_chunks(source, &opts)
             .map_err(|e| CompileOrVerifyError::Syntax(e.to_string()))?;
-        Ok(chunks.into_iter().map(ModuleBytes::from).collect())
+        let mut verified = Vec::with_capacity(chunks.len());
+        for ibc in chunks {
+            let hv = HeaderVerifiedModule::verify(ModuleBytes::from(ibc))
+                .map_err(|e| CompileOrVerifyError::Native(format!("Invalid compiled IBC: {e}")))?;
+            verified.push(hv);
+        }
+        Ok(verified)
     }
 
     #[cfg(not(feature = "compiler"))]
@@ -91,15 +99,15 @@ fn compile_js_source_chunks(
 fn compile_or_validate_ibc_chunks(
     data: &[u8],
     source_url: &str,
-) -> Result<Vec<ModuleBytes>, CompileOrVerifyError> {
+) -> Result<Vec<HeaderVerifiedModule>, CompileOrVerifyError> {
     if data.len() >= IBXB_MAGIC.len() && data[..IBXB_MAGIC.len()] == IBXB_MAGIC {
         let root = ModuleBytes::from(data);
         return decode_ibxb_chunks(&root);
     }
     if data.len() >= IBC_MAGIC.len() && data[..IBC_MAGIC.len()] == IBC_MAGIC {
-        ibex_bc::verify_module_header(data)
+        let hv = HeaderVerifiedModule::verify(ModuleBytes::from(data))
             .map_err(|e| CompileOrVerifyError::Native(format!("Invalid IBC bytecode: {e}")))?;
-        return Ok(vec![ModuleBytes::from(data)]);
+        return Ok(vec![hv]);
     }
     compile_js_source_chunks(data, source_url)
 }
@@ -107,15 +115,15 @@ fn compile_or_validate_ibc_chunks(
 fn compile_or_validate_module_bytes(
     root: ModuleBytes,
     source_url: &str,
-) -> Result<Vec<ModuleBytes>, CompileOrVerifyError> {
+) -> Result<Vec<HeaderVerifiedModule>, CompileOrVerifyError> {
     let data: &[u8] = &root;
     if data.len() >= IBXB_MAGIC.len() && data[..IBXB_MAGIC.len()] == IBXB_MAGIC {
         return decode_ibxb_chunks(&root);
     }
     if data.len() >= IBC_MAGIC.len() && data[..IBC_MAGIC.len()] == IBC_MAGIC {
-        ibex_bc::verify_module_header(data)
+        let hv = HeaderVerifiedModule::verify(root)
             .map_err(|e| CompileOrVerifyError::Native(format!("Invalid IBC bytecode: {e}")))?;
-        return Ok(vec![root]);
+        return Ok(vec![hv]);
     }
     compile_js_source_chunks(data, source_url)
 }
@@ -577,13 +585,16 @@ unsafe fn take_external_module_bytes(
 
 unsafe fn eval_chunks(
     rt: &IbexJsiRuntime,
-    chunks: Vec<ModuleBytes>,
+    chunks: Vec<HeaderVerifiedModule>,
     out: *mut IbexJsiValue,
     err: *mut IbexJsiError,
 ) -> u32 {
     let mut last_val = Value::UNDEFINED;
     for ibc in chunks {
-        match rt.vm_mut().run_script_bytes(ibc, false, Value::UNDEFINED) {
+        match rt
+            .vm_mut()
+            .run_header_verified_script_bytes(ibc, false, Value::UNDEFINED)
+        {
             Ok(v) => last_val = v,
             Err(vm_err) => return unsafe { set_vm_error(rt, err, vm_err) },
         }
@@ -670,12 +681,12 @@ pub unsafe extern "C" fn ibex_jsi_eval_buffer(
 }
 
 unsafe fn prepare_chunks(
-    chunks: Vec<ModuleBytes>,
+    chunks: Vec<HeaderVerifiedModule>,
     err: *mut IbexJsiError,
 ) -> *mut IbexJsiPreparedScript {
     let mut modules = Vec::with_capacity(chunks.len());
-    for ibc_bytes in chunks {
-        match ibex_vm::VerifiedModule::from_module_bytes(ibc_bytes) {
+    for ibc in chunks {
+        match ibex_vm::VerifiedModule::from_header_verified(ibc) {
             Ok(module) => modules.push(module),
             Err(e) => {
                 unsafe { set_native_error(err, &e.to_string()) };

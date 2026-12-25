@@ -258,7 +258,7 @@ pub(super) fn rematerialize(ir: &mut Ir, params: u16, temp_start: u16) {
                     match inst {
                         Instruction::Bytes(b) if !b.is_empty() => {
                             for &p in operands(b).0 {
-                                captures[b[p] as usize] = None;
+                                captures[b[usize::from(p)] as usize] = None;
                             }
                         }
                         Instruction::Branch { op, regs, .. } => {
@@ -334,7 +334,7 @@ pub(super) fn rematerialize(ir: &mut Ir, params: u16, temp_start: u16) {
         match &mut inst {
             Instruction::Bytes(b) if !b.is_empty() => {
                 for &p in operands(b).0 {
-                    rewrite(&mut b[p]);
+                    rewrite(&mut b[usize::from(p)]);
                 }
             }
             Instruction::Branch { op, regs, .. } => {

@@ -132,7 +132,7 @@ impl Cells {
                 closure = matches!(op, NewClosure | NewClosure8).then(|| (i, b[1]));
             }
             for &j in reads {
-                let r = b[j];
+                let r = b[usize::from(j)];
                 if !candidates.contains(r) {
                     continue;
                 }

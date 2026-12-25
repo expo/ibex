@@ -467,7 +467,7 @@ pub(crate) fn forward_fresh_literals(
                     }
 
                     let (reads, write) = operands(b);
-                    let reads_obj = reads.iter().any(|&pos| b[pos] == obj_reg);
+                    let reads_obj = reads.iter().any(|&pos| b[usize::from(pos)] == obj_reg);
 
                     if reads_obj {
                         if is_obj_lit

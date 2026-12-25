@@ -378,11 +378,11 @@ mod tests {
 
             // Verify reg_offsets agrees with spec.operands.
             let (reads, write) = spec::reg_offsets(spec.op);
-            let expected_reads: Vec<usize> = spec
+            let expected_reads: Vec<u8> = spec
                 .operands
                 .iter()
                 .filter(|o| o.kind.is_reg_read())
-                .map(|o| o.byte_offset as usize)
+                .map(|o| o.byte_offset)
                 .collect();
             let expected_write: Option<usize> = spec
                 .operands

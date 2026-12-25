@@ -658,34 +658,38 @@ const fn build_by_byte() -> [Option<&'static OpcodeSpec>; 256] {
 const BY_BYTE: [Option<&'static OpcodeSpec>; 256] = build_by_byte();
 
 /// Precomputed register-operand byte offsets (reads and optional write) for O(1) liveness.
+/// Compact 6-byte entry (`[RegOffsets; 256]` = 1,536 B instead of 14,336 B).
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 struct RegOffsets {
-    reads: [usize; 4],
-    read_len: usize,
-    write: Option<usize>,
+    reads: [u8; 4],
+    read_len: u8,
+    /// `0` = no register write (byte offset `0` is always the opcode byte).
+    write: u8,
 }
 
 const fn build_reg_offsets() -> [RegOffsets; 256] {
-    let empty = RegOffsets { reads: [0; 4], read_len: 0, write: None };
+    let empty = RegOffsets { reads: [0; 4], read_len: 0, write: 0 };
     let mut table = [empty; 256];
     let mut i = 0;
     while i < OPCODE_SPECS.len() {
         let s = &OPCODE_SPECS[i];
-        let mut reads = [0usize; 4];
-        let mut read_len = 0usize;
-        let mut write = None;
+        let mut reads = [0u8; 4];
+        let mut read_len = 0u8;
+        let mut write = 0u8;
         let mut j = 0;
         while j < s.operands.len() {
             let o = &s.operands[j];
-            let pos = o.byte_offset as usize;
+            let pos = o.byte_offset;
             if o.kind.is_reg_read() {
-                assert!(read_len < 4, "More than 4 read registers in opcode");
-                reads[read_len] = pos;
+                assert!((read_len as usize) < 4, "More than 4 read registers in opcode");
+                assert!(pos != 0, "Register read offset cannot be 0");
+                reads[read_len as usize] = pos;
                 read_len += 1;
             }
             if o.kind.is_reg_write() {
-                assert!(write.is_none(), "More than 1 write register in opcode");
-                write = Some(pos);
+                assert!(write == 0, "More than 1 write register in opcode");
+                assert!(pos != 0, "Register write offset cannot be 0");
+                write = pos;
             }
             j += 1;
         }
@@ -715,7 +719,8 @@ pub const fn spec_for_op(op: Opcode) -> &'static OpcodeSpec {
 /// Note: for `Call`/`Construct` and `CallBuiltin`, the caller still accounts for the
 /// contiguous register window (`base..base+2+argc` or `base..base+argc`).
 #[inline]
-pub fn reg_offsets(op: Opcode) -> (&'static [usize], Option<usize>) {
+pub fn reg_offsets(op: Opcode) -> (&'static [u8], Option<usize>) {
     let entry = &REG_OFFSETS[op as usize];
-    (&entry.reads[..entry.read_len], entry.write)
+    let write = (entry.write != 0).then_some(entry.write as usize);
+    (&entry.reads[..entry.read_len as usize], write)
 }

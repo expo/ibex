@@ -94,18 +94,20 @@ impl Vm {
     ///
     /// @ref LLP 0001#34-bytecode-isa-and-musttail-dispatch -- IBXB sequential execution
     pub fn run_bundle(&mut self, bytes: &[u8]) -> Result<Value, VmError> {
-        let chunks = ibex_bc::decode_ibxb(bytes).map_err(|e| VmError::Verify(e.to_string()))?;
-        for chunk in &chunks {
-            let view =
-                ibex_bc::verify_module_header(chunk).map_err(|e| VmError::Verify(e.to_string()))?;
-            self.admit_module_view(chunk, &view)?;
+        let raw_chunks = ibex_bc::decode_ibxb(bytes).map_err(|e| VmError::Verify(e.to_string()))?;
+        let mut verified = Vec::with_capacity(raw_chunks.len());
+        for chunk in raw_chunks {
+            let hv = HeaderVerifiedModule::verify(ModuleBytes::from(chunk))
+                .map_err(|e| VmError::Verify(e.to_string()))?;
+            self.admit_module_view(hv.bytes(), &hv.view())?;
+            verified.push(hv);
         }
-        let last_idx = chunks.len() - 1;
+        let last_idx = verified.len() - 1;
         let mut result = Value::UNDEFINED;
-        for (idx, chunk) in chunks.into_iter().enumerate() {
+        for (idx, chunk) in verified.into_iter().enumerate() {
             let checkpoint = idx == last_idx;
             result = self.run_module_once(|vm| {
-                vm.run_module_stepped_with(chunk.to_vec(), checkpoint, None, |_| {})
+                vm.run_header_verified_stepped_with(chunk, checkpoint, None, |_| {})
             })?;
         }
         Ok(result)
@@ -146,6 +148,24 @@ impl Vm {
         let root = (!argument.is_undefined()).then(|| self.push_root(argument));
         let result = self.run_module_once(|vm| {
             vm.run_module_bytes_stepped_with(ibc_bytes, checkpoint, root, |_| {})
+        });
+        if let Some(root) = root {
+            self.pop_roots(root);
+        }
+        result
+    }
+
+    /// Execute a Stage-1 header-verified script without re-running `verify_module_header`.
+    #[cfg(feature = "host-source-text")]
+    pub fn run_header_verified_script_bytes(
+        &mut self,
+        module: HeaderVerifiedModule,
+        checkpoint: bool,
+        argument: Value,
+    ) -> Result<Value, VmError> {
+        let root = (!argument.is_undefined()).then(|| self.push_root(argument));
+        let result = self.run_module_once(|vm| {
+            vm.run_header_verified_stepped_with(module, checkpoint, root, |_| {})
         });
         if let Some(root) = root {
             self.pop_roots(root);
