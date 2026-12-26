@@ -61,11 +61,10 @@ Add `crates/ibex-jsi` as a local Swift package (with `apple/Products/IbexJSICore
 
 ## Using in an Expo SDK 59 / React Native 0.89 Android app
 
-In `android/gradle.properties`, match `reactNativeArchitectures` to the prebuilt slices (for example `arm64-v8a` for devices or `arm64-v8a,x86_64` when also using x86_64 emulators) and disable Hermes bytecode compilation for release builds:
+In `android/gradle.properties`, match `reactNativeArchitectures` to the prebuilt slices (for example `arm64-v8a` for devices or `arm64-v8a,x86_64` when also using x86_64 emulators). Keep `hermesEnabled=true`: libraries such as `react-native-worklets` link against `libhermesvm.so`, and React Native excludes it from the APK when Hermes is disabled; `jsBundleAssetPath` below selects the `.ibc` asset instead of the default Hermes bundle.
 
 ```properties
 reactNativeArchitectures=arm64-v8a
-hermesEnabled=false
 ```
 
 In `android/settings.gradle`:
@@ -121,3 +120,5 @@ override fun onCreate() {
   ApplicationLifecycleDispatcher.onApplicationCreate(this)
 }
 ```
+
+Note: `ExpoReactHostFactory` consults host handlers before falling back to `jsBundleAssetPath`. When `expo-updates` is enabled in a release app, `UpdatesPackage` supplies its own launch bundle and overrides `jsBundleAssetPath`, so these release steps do not support `expo-updates` yet.
