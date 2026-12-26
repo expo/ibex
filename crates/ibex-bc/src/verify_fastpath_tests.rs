@@ -812,6 +812,17 @@ fn fast_reg_type_roundtrip_wide_dedup_and_verify_core_parity() {
     assert_eq!(big_pool.len(), 0);
     assert!(!big_pool.is_indexed());
 
+    // Reuse after `clear()` must not see stale index entries. Reverse order moves every type
+    // to a new position so any retained index entry would fail the round-trip assertion.
+    for _ in 0..rounds {
+        for &rt in distinct_wide.iter().rev() {
+            let fast = FastRegType::from_reg_type(rt, &mut big_pool);
+            assert_eq!(fast.to_reg_type(&big_pool), rt);
+        }
+    }
+    assert!(big_pool.is_indexed());
+    assert!(big_pool.len() <= WideTypePool::INDEX_THRESHOLD + distinct_wide.len());
+
     // Exhaustive `js` and `cell` parity against `verify_core` across boundary upvalues
     // for both `enforce_complete = false` and `enforce_complete = true`.
     let mut cache = VerifyCache::new(4);

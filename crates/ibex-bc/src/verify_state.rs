@@ -78,8 +78,8 @@ impl std::hash::Hash for WideTypeKey {
 #[derive(Default)]
 pub(crate) struct WideTypePool {
     entries: Vec<RegType>,
-    index: std::collections::HashMap<WideTypeKey, u32>,
-    indexed: bool,
+    /// `None` until `entries` reaches `INDEX_THRESHOLD`.
+    index: Option<std::collections::HashMap<WideTypeKey, u32>>,
 }
 
 impl WideTypePool {
@@ -90,17 +90,7 @@ impl WideTypePool {
     pub(crate) fn clear(&mut self) {
         if !self.entries.is_empty() {
             self.entries.clear();
-            if self.indexed {
-                self.indexed = false;
-                // `HashMap::clear` is O(capacity), so drop oversized tables between functions.
-                if self.index.capacity() > ANALYZE_SMALL_CAP_LIMIT {
-                    self.index = std::collections::HashMap::new();
-                } else {
-                    self.index.clear();
-                }
-            }
-        } else {
-            debug_assert!(!self.indexed);
+            self.index = None;
         }
     }
 
@@ -109,24 +99,21 @@ impl WideTypePool {
         if self.entries.capacity() > max_cap {
             self.entries = Vec::new();
         }
-        if self.index.capacity() > max_cap {
-            self.index = std::collections::HashMap::new();
-        }
     }
 
     #[cold]
     #[inline(never)]
-    fn promote_to_index(&mut self) {
-        debug_assert!(!self.indexed);
-        for (i, &rt) in self.entries.iter().enumerate() {
-            self.index.entry(WideTypeKey(rt)).or_insert(i as u32);
+    fn build_index(entries: &[RegType]) -> std::collections::HashMap<WideTypeKey, u32> {
+        let mut map = std::collections::HashMap::new();
+        for (i, &rt) in entries.iter().enumerate() {
+            map.entry(WideTypeKey(rt)).or_insert(i as u32);
         }
-        self.indexed = true;
+        map
     }
 
     #[inline]
     pub(crate) fn intern(&mut self, rt: RegType) -> u32 {
-        if !self.indexed {
+        if self.index.is_none() {
             let start = self.entries.len().saturating_sub(Self::RECENT);
             if let Some(pos) = self.entries[start..]
                 .iter()
@@ -139,14 +126,16 @@ impl WideTypePool {
                 self.entries.push(rt);
                 return idx;
             }
-            self.promote_to_index();
         }
-        if let Some(&idx) = self.index.get(&WideTypeKey(rt)) {
+        let index = self
+            .index
+            .get_or_insert_with(|| Self::build_index(&self.entries));
+        if let Some(&idx) = index.get(&WideTypeKey(rt)) {
             return idx;
         }
         let idx = self.entries.len() as u32;
         self.entries.push(rt);
-        self.index.insert(WideTypeKey(rt), idx);
+        index.insert(WideTypeKey(rt), idx);
         idx
     }
 
@@ -157,7 +146,7 @@ impl WideTypePool {
 
     #[cfg(test)]
     pub(crate) fn is_indexed(&self) -> bool {
-        self.indexed
+        self.index.is_some()
     }
 }
 
