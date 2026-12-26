@@ -88,8 +88,15 @@ impl Vm {
         {
             return None;
         }
+        // This reads all of `VmState` twice, too slow for every entry of a program.
         #[cfg(debug_assertions)]
-        self.assert_state_synced();
+        {
+            use std::sync::atomic::{AtomicU32, Ordering};
+            static ENTRIES: AtomicU32 = AtomicU32::new(0);
+            if cfg!(test) || ENTRIES.fetch_add(1, Ordering::Relaxed).is_multiple_of(64) {
+                self.assert_state_synced();
+            }
+        }
         #[cfg(test)]
         tests::record_entry();
 
