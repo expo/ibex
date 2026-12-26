@@ -103,7 +103,7 @@ jobs:
           cp target/release-size/libibex_standalone_aot_rt-sqlite.a "$STAGE/"
           cp target/release-size/libibex_standalone_aot_rt.a "$STAGE/"
           cp target/release/ibex "$STAGE/"
-          (cd "$STAGE" && (shasum -a 256 * 2>/dev/null || sha256sum *) > SHA256SUMS.txt)
+          (cd "$STAGE" && (shasum -a 256 ibex* lib* 2>/dev/null || sha256sum ibex* lib*) > SHA256SUMS.txt)
           ls -lh "$STAGE"
           tar -czf "dist/ibex-stubs-${{ matrix.target }}.tar.gz" -C dist "${{ matrix.target }}"
 
