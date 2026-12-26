@@ -362,9 +362,15 @@ pub(crate) fn builtin_object_assign(vm: &mut Vm, args: &[Value]) -> Result<Value
 
 /// ES2024 §7.2.2 `IsArray(argument)` — unwraps `Proxy` chain and throws `TypeError` if revoked.
 pub fn is_array_es2024(vm: &mut Vm, mut val: Value) -> Result<bool, Value> {
-    for _ in 0..64 {
+    let mut hops = 0u32;
+    loop {
         if !val.is_object() {
             return Ok(false);
+        }
+        hops += 1;
+        if hops == 64 {
+            vm.charge_runtime_fuel(64).map_err(|_| Value::UNDEFINED)?;
+            hops = 0;
         }
         let ptr = val.as_ptr().unwrap();
         let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
@@ -384,7 +390,6 @@ pub fn is_array_es2024(vm: &mut Vm, mut val: Value) -> Result<bool, Value> {
             _ => return Ok(false),
         }
     }
-    Ok(false)
 }
 
 /// ES2024 §7.3.14 `Construct(F, argumentsList)` supporting `Closure`, `NativeFn`, `BoundFn`, and `Proxy`.

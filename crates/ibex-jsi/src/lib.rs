@@ -651,6 +651,7 @@ pub unsafe extern "C" fn ibex_jsi_queue_microtask(
         child: HeapPtr32::NULL,
         is_reject: false,
         host: true,
+        is_failure_handler: false,
     };
     match rt.vm_mut().enqueue_microtask(job) {
         Ok(()) => IBEX_JSI_OK,

@@ -32,7 +32,7 @@ pub use context::{leave_async_context, replace_async_context, set_async_context}
 
 const FAILURE_HANDLER: &str = "\0@microtaskFailure";
 
-/// Give each error thrown by a [`queue_host_callback`] job to `handler`.
+/// Give each uncaught error thrown by a childless microtask job to `handler`.
 pub fn set_failure_handler(vm: &mut Vm, handler: Value) -> Result<(), OutOfMemory> {
     let atom = vm.roots.atoms.intern_internal(FAILURE_HANDLER);
     let global = vm.roots.intrinsics.global_obj;
@@ -66,6 +66,7 @@ pub fn queue_host_callback(vm: &mut Vm, callback: Value) -> Result<bool, OutOfMe
         child: HeapPtr32::NULL,
         is_reject: false,
         host: true,
+        is_failure_handler: false,
     })?;
     Ok(true)
 }
@@ -106,6 +107,7 @@ fn report_failure(vm: &mut Vm, error: Value) -> Result<bool, OutOfMemory> {
         child: HeapPtr32::NULL,
         is_reject: false,
         host: false,
+        is_failure_handler: true,
     })?;
     Ok(true)
 }
@@ -132,6 +134,7 @@ pub(crate) fn enqueue_callback(vm: &mut Vm, job: MicrotaskJob) -> Result<(), Out
         return scope.vm().enqueue_microtask(MicrotaskJob {
             callback, arg, child, is_reject: job.is_reject,
             host: job.host,
+            is_failure_handler: job.is_failure_handler,
         });
     }
     vm.enqueue_microtask(job)
@@ -285,6 +288,7 @@ pub fn settle_promise(
                 child,
                 is_reject,
                 host: false,
+                is_failure_handler: false,
             })?;
             i += 3;
         }
@@ -321,6 +325,7 @@ pub fn resolve_promise(vm: &mut Vm, promise: HeapPtr32, val: Value) -> Result<()
                 child: promise,
                 is_reject: false,
                 host: false,
+                is_failure_handler: false,
             });
         }
     }
@@ -349,6 +354,7 @@ pub fn resolve_promise(vm: &mut Vm, promise: HeapPtr32, val: Value) -> Result<()
                 child: HeapPtr32::NULL,
                 is_reject: false,
                 host: false,
+                is_failure_handler: false,
             })?;
             return Ok(());
         }
@@ -487,6 +493,7 @@ pub fn perform_promise_then(
             child: child_live,
             is_reject,
             host: false,
+            is_failure_handler: false,
         })?;
         return Ok(());
     }
@@ -628,9 +635,6 @@ fn is_js_invoking_native_job(vm: &Vm, cb: Value) -> bool {
     )
 }
 
-/// Added to a failure status of the C drain when the host queued the job.
-const HOST_JOB: i32 = 0x100;
-
 unsafe extern "C" {
     fn ibex_try_drain_c_microtasks_fast(
         vm: *mut crate::abi::VmState,
@@ -720,7 +724,7 @@ pub(crate) fn drain_microtasks_stepped(
             vm.settle_fuel_slice();
             vm.sync_heap_from_state();
             if rc < 0 {
-                vm.record_failed_entry(-rc & !HOST_JOB);
+                vm.record_failed_entry(-rc);
             }
             (vm.state.entry_fp, vm.state.fp, vm.state.cur_ip) = (prev_entry_fp, prev_fp, prev_ip);
             vm.roots.active_frames = 0;
@@ -732,7 +736,7 @@ pub(crate) fn drain_microtasks_stepped(
                 continue;
             }
             if rc < 0 {
-                let st = -rc & !HOST_JOB;
+                let st = -rc;
                 if st == crate::abi::DISPATCH_THROW {
                     let exc = vm.state.exception;
                     clear_throw_status(vm);
@@ -741,7 +745,7 @@ pub(crate) fn drain_microtasks_stepped(
                             .map_err(|_| VmError::OutOfMemory)?;
                         continue;
                     }
-                    if -rc & HOST_JOB != 0 && report_failure(vm, exc).map_err(|_| VmError::OutOfMemory)? {
+                    if report_failure(vm, exc).map_err(|_| VmError::OutOfMemory)? {
                         continue;
                     }
                     vm.roots.pending_exception = exc;
@@ -836,7 +840,7 @@ pub(crate) fn drain_microtasks_stepped(
                             let child_live = scope.get_ptr(hc);
                             settle_promise(scope.vm(), child_live, PROMISE_REJECTED, exc)
                                 .map_err(|_| VmError::OutOfMemory)?;
-                        } else if !job.host
+                        } else if job.is_failure_handler
                             || !report_failure(scope.vm(), exc).map_err(|_| VmError::OutOfMemory)?
                         {
                             scope.vm().roots.pending_exception = exc;
@@ -850,7 +854,7 @@ pub(crate) fn drain_microtasks_stepped(
                     scope.vm().nested_rust_depth += 1;
                 }
                 take_left_context(scope.vm(), None);
-                let res = scope.vm().call_value(cb, Value::UNDEFINED, &[arg]);
+                let res = scope.vm().call_value(cb, Value::UNDEFINED, &[arg][usize::from(job.host)..]);
                 if allow_pause {
                     scope.vm().nested_rust_depth -= 1;
                 }
@@ -879,6 +883,10 @@ pub(crate) fn drain_microtasks_stepped(
                             let child_live = scope.get_ptr(hc);
                             settle_promise(scope.vm(), child_live, PROMISE_REJECTED, e)
                                 .map_err(|_| VmError::OutOfMemory)?;
+                        } else if !job.is_failure_handler
+                            && report_failure(scope.vm(), e).map_err(|_| VmError::OutOfMemory)?
+                        {
+                            continue;
                         } else {
                             scope.vm().roots.pending_exception = e;
                             let msg = scope.vm().format_thrown(e);
@@ -1358,6 +1366,7 @@ pub fn builtin_queue_microtask(vm: &mut Vm, args: &[Value]) -> Result<Value, Val
         child: HeapPtr32::NULL,
         is_reject: false,
         host: false,
+        is_failure_handler: false,
     })
     .map_err(|_| vm.make_range_error("Out of memory"))?;
     Ok(Value::UNDEFINED)

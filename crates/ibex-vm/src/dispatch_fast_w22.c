@@ -412,7 +412,7 @@ int32_t ibex_try_drain_c_microtasks_fast(VmState *vm, CallFrame *base_fp, uint64
                     return 2;
                 }
                 vm->status = st;
-                return -(st | (job.pad ? 0x100 : 0)); /* HOST_JOB in promise.rs */
+                return -st;
             }
         }
 

@@ -159,6 +159,7 @@ fn queue_live(vm: &mut Vm, roots: std::ops::Range<usize>) -> Result<(), OutOfMem
                     child: HeapPtr32::NULL,
                     is_reject: false,
                     host: false,
+                    is_failure_handler: false,
                 })?;
                 remove(vm, root, i)?;
             }

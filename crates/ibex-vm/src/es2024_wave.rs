@@ -1211,8 +1211,14 @@ fn builtin_function_has_instance(vm: &mut Vm, this: Value, v: Value) -> Result<V
         return Ok(Value::FALSE);
     }
     let mut ctor = this;
+    let mut hops = 0u32;
     // Unwrap BoundFunction target chain per OrdinaryHasInstance step 2.
-    for _ in 0..64 {
+    loop {
+        hops += 1;
+        if hops == 64 {
+            vm.charge_runtime_fuel(64).map_err(|_| Value::UNDEFINED)?;
+            hops = 0;
+        }
         let Some(ptr) = ctor.as_ptr() else { break };
         let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
         if hdr.kind() != Some(CellKind::NativeFn) {

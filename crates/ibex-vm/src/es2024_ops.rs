@@ -228,9 +228,12 @@ pub(crate) fn inherited_put(
     vm: &mut Vm, receiver: Value, atom: u32, val: Value, strict: bool,
 ) -> Result<bool, Value> {
     let mut cur = crate::object::prototype_of(vm, receiver);
-    for _ in 0..64 {
-        if cur.is_null() {
-            return Ok(false);
+    let mut hops = 0u32;
+    while !cur.is_null() {
+        hops += 1;
+        if hops == 64 {
+            vm.charge_runtime_fuel(64).map_err(|_| Value::UNDEFINED)?;
+            hops = 0;
         }
         let hdr = unsafe { *(vm.heap.ptr_to_raw(cur) as *const CellHeader) };
         if hdr.kind() == Some(CellKind::Object) {
@@ -1307,9 +1310,15 @@ pub(crate) fn fn_has_implicit_prop(vm: &Vm, ptr: HeapPtr32, atom: u32) -> bool {
 
 /// ES2024 §7.3.22 `GetFunctionRealm` revocation check for `GetPrototypeFromConstructor`.
 fn check_function_realm(vm: &mut Vm, mut val: Value) -> Result<(), Value> {
-    for _ in 0..64 {
+    let mut hops = 0u32;
+    loop {
         if !val.is_object() {
             return Ok(());
+        }
+        hops += 1;
+        if hops == 64 {
+            vm.charge_runtime_fuel(64).map_err(|_| Value::UNDEFINED)?;
+            hops = 0;
         }
         let ptr = val.as_ptr().unwrap();
         let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
@@ -1340,7 +1349,6 @@ fn check_function_realm(vm: &mut Vm, mut val: Value) -> Result<(), Value> {
             _ => return Ok(()),
         }
     }
-    Ok(())
 }
 
 /// Lazily materialize `fn.prototype` with `writable: true, enumerable: false, configurable: false`

@@ -369,7 +369,13 @@ pub fn builtin_reflect(vm: &mut Vm, op: u8, args: &[Value]) -> Result<Value, Val
                 return get_prop_result(scope.vm(), tv, atom, None);
             }
             let h_cur = scope.root(tv);
-            for _ in 0..64u32 {
+            let mut hops = 0u32;
+            loop {
+                hops += 1;
+                if hops == 64 {
+                    scope.vm().charge_runtime_fuel(64).map_err(|_| Value::UNDEFINED)?;
+                    hops = 0;
+                }
                 let cur = scope.get(h_cur);
                 if !cur.is_object() { return Ok(Value::UNDEFINED); }
                 if is_proxy(scope.vm_ref(), cur) {
@@ -413,7 +419,6 @@ pub fn builtin_reflect(vm: &mut Vm, op: u8, args: &[Value]) -> Result<Value, Val
                 if next_p.is_null() { return Ok(Value::UNDEFINED); }
                 scope.set(h_cur, Value::from_object(next_p));
             }
-            Ok(Value::UNDEFINED)
         }
         1 => {
             // Reflect.set(target, prop, value, receiver?) — ES2024 §10.1.9.2 OrdinarySetWithOwnDescriptor
@@ -441,7 +446,13 @@ pub fn builtin_reflect(vm: &mut Vm, op: u8, args: &[Value]) -> Result<Value, Val
             let h_cur = scope.root(scope.get(h_t));
             let mut found_desc = Value::UNDEFINED;
             let mut allow_shadow = false;
-            for _ in 0..64 {
+            let mut hops = 0u32;
+            loop {
+                hops += 1;
+                if hops == 64 {
+                    scope.vm().charge_runtime_fuel(64).map_err(|_| Value::UNDEFINED)?;
+                    hops = 0;
+                }
                 let cur = scope.get(h_cur);
                 if !cur.is_object() {
                     break;

@@ -688,3 +688,55 @@ process.nextTick = original;
         "end/close",
     );
 }
+
+#[test]
+fn custom_promise_capability_errors_route_to_uncaught_exception() {
+    check(
+        "cap-uncaught.mjs",
+        r#"
+import { AsyncLocalStorage } from 'node:async_hooks';
+const als = new AsyncLocalStorage();
+const seen = [];
+process.on('uncaughtException', e => seen.push('caught:' + e.message));
+const as = (p, C) => { p.constructor = { [Symbol.species]: C }; return p; };
+const C = class {
+  constructor(ex) {
+    ex(() => { throw new Error('resolve'); }, () => { throw new Error('reject'); });
+  }
+};
+as(Promise.resolve(1), C).then(x => x);
+as(Promise.reject(1), C).then(x => x);
+als.run('ctx', () => as(Promise.resolve(1), C).then(x => x));
+setTimeout(() => as(Promise.resolve(1), C).then(x => x), 5);
+setTimeout(() => console.log(seen.concat('end').join(' ')), 40);
+"#,
+        &[],
+        &[],
+        0,
+        "caught:resolve caught:reject caught:resolve caught:resolve end",
+    );
+
+    // Without an uncaughtException listener, the process still exits with status 1.
+    let dir = TempDir::new("cap_unhandled");
+    let script = dir.path().join("cap-unhandled.mjs");
+    std::fs::write(
+        &script,
+        r#"
+const as = (p, C) => { p.constructor = { [Symbol.species]: C }; return p; };
+const C = class {
+  constructor(ex) {
+    ex(() => { throw new Error('boom-cap'); }, () => {});
+  }
+};
+setTimeout(() => as(Promise.resolve(1), C).then(x => x), 5);
+"#,
+    )
+    .unwrap();
+    let out = crate::compat::trusted(Command::new(ibex_bin()))
+        .arg(script)
+        .output()
+        .expect("run ibex");
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("boom-cap"), "stderr: {stderr}");
+}

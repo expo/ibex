@@ -463,3 +463,137 @@ fn regexp_utf16_required_byte_and_zero_len_replace_parity() {
     );
     assert_eq!(out, "true|prefix \u{2030} [12345] suffix|true|12345|clean|0|padded|1,2,3|1:42");
 }
+
+#[test]
+fn deep_prototype_chains_beyond_64_preserve_setters_readonly_reflect_and_proxy_unwrapping() {
+    let out = run_js_with_cfg(
+        r#"
+        const results = [];
+        for (const make of [() => new Map(), () => new Set(), () => [], () => function () {}]) {
+            let hit = 0;
+            let o = { set x(v) { hit += v; } };
+            for (let i = 0; i < 70; i++) o = Object.setPrototypeOf(make(), o);
+            o.x = 3;
+
+            let ro = Object.defineProperty({}, "y", { value: 11, writable: false });
+            for (let i = 0; i < 70; i++) ro = Object.setPrototypeOf(make(), ro);
+            let threw = false;
+            try { ro.y = 22; } catch (e) { threw = e instanceof TypeError; }
+            const rg = Reflect.get(ro, "y", {});
+            const rs = Reflect.set(ro, "y", 33, ro);
+            results.push([hit, Object.hasOwn(o, "x"), ro.y, threw, rg, rs].join(","));
+        }
+
+        // Deep bound revoked proxy (> 64 hops) in GetFunctionRealm (`new f()`).
+        const rev = Proxy.revocable(function () {}, {});
+        let boundRev = rev.proxy;
+        for (let i = 0; i < 70; i++) boundRev = boundRev.bind();
+        rev.revoke();
+        let revThrew = false;
+        try { new boundRev(); } catch (e) { revThrew = e instanceof TypeError; }
+
+        // Deep nested proxy (> 64 hops) in `Array.isArray` and `typeof` / `is_callable`.
+        let arrProxy = [];
+        let fnProxy = function () { return 9; };
+        for (let i = 0; i < 70; i++) {
+            arrProxy = new Proxy(arrProxy, {});
+            fnProxy = new Proxy(fnProxy, {});
+        }
+        const isArr = Array.isArray(arrProxy);
+        const fnCall = fnProxy();
+
+        // Deep bound constructor (> 64 hops) in `instanceof`.
+        function Base() {}
+        const inst = new Base();
+        let boundBase = Base;
+        for (let i = 0; i < 70; i++) boundBase = boundBase.bind();
+        const isInst = inst instanceof boundBase;
+
+        print(results.join("|") + "|" + [revThrew, isArr, fnCall, isInst].join(","));
+        "#,
+        VmConfig {
+            lockdown: false,
+            ..VmConfig::default()
+        },
+    );
+    assert_eq!(
+        out,
+        "3,false,11,true,11,false|3,false,11,true,11,false|3,false,11,true,11,false|3,false,11,true,11,false|true,true,9,true"
+    );
+}
+
+#[test]
+fn custom_promise_capability_throw_routes_to_failure_handler_without_looping() {
+    let mut vm = Vm::new(VmConfig { lockdown: false, ..VmConfig::default() }).unwrap();
+    let logs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let logs_cb = Arc::clone(&logs);
+    vm.print_sink = Some(Box::new(move |line| {
+        logs_cb.lock().unwrap().push(line.to_owned());
+    }));
+
+    let setup_bc = compile_source(
+        r#"
+        globalThis.__onFail = (e) => {
+            print("caught:" + e.message);
+            if (e.message === "fatal") throw e;
+        };
+        "#,
+        &CompileOptions::default(),
+    )
+    .unwrap();
+    vm.run_module(setup_bc).unwrap();
+    let handler = vm.get_global("__onFail");
+    ibex_vm::promise::set_failure_handler(&mut vm, handler).unwrap();
+
+    let cap_bc = compile_source(
+        r#"
+        const as = (p, C) => { p.constructor = { [Symbol.species]: C }; return p; };
+        const C = class {
+            constructor(ex) {
+                ex(
+                    () => { throw new Error("resolve"); },
+                    () => { throw new Error("reject"); }
+                );
+            }
+        };
+        const BoundC = class {
+            constructor(ex) {
+                const fn = () => { throw new Error("bound"); };
+                ex(fn.bind(null), () => {});
+            }
+        };
+        as(Promise.resolve(1), C).then(x => x);
+        as(Promise.reject(1), C).then(x => x);
+        as(Promise.resolve(1), BoundC).then(x => x);
+        Promise.resolve().then(() => print("after"));
+        "#,
+        &CompileOptions::default(),
+    )
+    .unwrap();
+    vm.run_module(cap_bc).unwrap();
+    assert_eq!(
+        logs.lock().unwrap().join(","),
+        "caught:resolve,caught:reject,caught:bound,after"
+    );
+
+    // When the failure handler itself re-throws, the drain stops instead of recursing.
+    let fatal_bc = compile_source(
+        r#"
+        const as = (p, C) => { p.constructor = { [Symbol.species]: C }; return p; };
+        const FatalC = class {
+            constructor(ex) { ex(() => { throw new Error("fatal"); }, () => {}); }
+        };
+        as(Promise.resolve(1), FatalC).then(x => x);
+        "#,
+        &CompileOptions::default(),
+    )
+    .unwrap();
+    let err = vm.run_module(fatal_bc).unwrap_err();
+    assert!(matches!(err, ibex_vm::VmError::Thrown(_)), "got: {err}");
+    let report = vm.inspect_pending_exception();
+    assert_eq!(
+        report.message.as_deref(),
+        Some("fatal"),
+        "expected fatal throw from failure handler, got: {report:?}"
+    );
+}

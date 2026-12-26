@@ -380,9 +380,9 @@ export function init(host, handle) {
         } : () => { run(); });
       },
     };
-    // Outside an async context the VM queues a plain function as it is. The
-    // second argument here installs what the wrapper above does on a throw.
-    if (host.leaf && ctx.standalone) host.asyncContext(undefined,err => { ctx.uncaught(err); });
+    // Route uncaught errors from childless microtask jobs (queue_host_callback,
+    // custom promise capabilities, FinalizationRegistry) through ctx.uncaught.
+    if (ctx.standalone) host.asyncContext(undefined,err => { ctx.uncaught(err); });
     globalThis.queueMicrotask = Object.freeze(host.leaf && ctx.standalone ?
       host.leaf(queueMicrotask,"queueMicrotask","queueMicrotask") : queueMicrotask);
   }

@@ -228,6 +228,7 @@ fn flush_reserved_jobs(vm: &mut Vm) -> Result<(), OutOfMemory> {
             child: job.child,
             is_reject: false,
             host: job.pad != 0,
+            is_failure_handler: false,
         });
     }
     vm.roots.rust_microtasks_len = vm.roots.microtasks.len() as u32;
@@ -477,7 +478,7 @@ pub(super) fn drain_verified_jobs(
                         .map_err(|_| VmError::OutOfMemory)?;
                     continue;
                 }
-                if job.host && report_failure(vm, exc).map_err(|_| VmError::OutOfMemory)? {
+                if !job.is_failure_handler && report_failure(vm, exc).map_err(|_| VmError::OutOfMemory)? {
                     continue;
                 }
                 vm.roots.pending_exception = exc;
@@ -1084,6 +1085,7 @@ mod native_cases {
                     child: HeapPtr32::NULL,
                     is_reject: false,
                     host: false,
+                    is_failure_handler: false,
                 })
                 .unwrap();
             }

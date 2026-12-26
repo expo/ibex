@@ -815,6 +815,7 @@ mod tests {
                 child: HeapPtr32::NULL,
                 is_reject: false,
                 host: false,
+                is_failure_handler: false,
             })
             .unwrap();
             assert_eq!(vm.roots.rust_microtasks_len as usize, vm.roots.microtasks.len());

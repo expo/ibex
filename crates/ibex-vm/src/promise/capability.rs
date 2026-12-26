@@ -61,5 +61,6 @@ pub(super) fn settle_capability(
         child: HeapPtr32::NULL,
         is_reject: false,
         host: false,
+        is_failure_handler: false,
     })
 }
