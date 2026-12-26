@@ -253,11 +253,7 @@ fn ta_includes(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value, Va
     }
     let target = search_live.as_f64().unwrap();
     let range = start..scan_end.max(start);
-    Ok(Value::from_bool(if target.is_nan() {
-        elements::has_nan(vm, ptr, range)
-    } else {
-        elements::index_of(vm, ptr, range, false, target).is_some()
-    }))
+    Ok(Value::from_bool(elements::index_of(vm, ptr, range, false, target).is_some()))
 }
 
 fn ta_join(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value, Value> {
@@ -276,17 +272,19 @@ fn ta_join(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value, Value>
     };
     if !crate::typed_array::is_bigint_typed_array(kind) && covered >= len {
         let mut out = Vec::with_capacity(len.saturating_mul(4));
-        for (i, n) in elements::numbers(scope.vm_ref(), ptr, len).into_iter().enumerate() {
-            if i > 0 {
-                out.extend_from_slice(sep.as_bytes());
+        elements::for_ranges(scope.vm_ref(), ptr, len, |at, chunk| {
+            for (i, &n) in chunk.iter().enumerate() {
+                if at + i > 0 {
+                    out.extend_from_slice(sep.as_bytes());
+                }
+                let whole = n as i32;
+                if f64::from(whole) == n {
+                    crate::json::write_i64(&mut out, whole.into());
+                } else {
+                    out.extend_from_slice(crate::string::format_js_f64(n, &mut crate::string::F64FmtBuffer::new()).as_bytes());
+                }
             }
-            let whole = n as i32;
-            if f64::from(whole) == n {
-                crate::json::write_i64(&mut out, whole.into());
-            } else {
-                out.extend_from_slice(crate::string::format_js_f64(n, &mut crate::string::F64FmtBuffer::new()).as_bytes());
-            }
-        }
+        });
         // SAFETY: a separator and numbers are both UTF-8.
         let out = unsafe { String::from_utf8_unchecked(out) };
         let s = scope.vm().alloc_str(&out).map_err(|_| scope.vm().make_range_error("Out of memory"))?;
@@ -441,13 +439,13 @@ fn subtracts(code: *const u8) -> Option<bool> {
 pub(crate) fn sort_numbers_by(vm: &mut Vm, items: &mut [f64], cmp_fn: Value) -> Result<(), Value> {
     let fast = resolve_fast_closure(vm, cmp_fn);
     if let Some(descending) = fast.and_then(|(_, _, code)| subtracts(code))
-        && !items.iter().any(|n| n.is_nan())
+        // `-0` and `+0` are equal here, and have to keep their order.
+        && !items.iter().any(|n| n.is_nan() || n.to_bits() == (-0.0f64).to_bits())
     {
-        // Equal numbers, such as `-0` and `+0`, keep their order.
-        items.sort_by(|a, b| {
-            let order = a.partial_cmp(b).unwrap_or(core::cmp::Ordering::Equal);
-            if descending { order.reverse() } else { order }
-        });
+        elements::sort_numbers(items);
+        if descending {
+            items.reverse();
+        }
         return Ok(());
     }
     let mut scope = vm.root_scope();
