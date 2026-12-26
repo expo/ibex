@@ -681,13 +681,13 @@ export function init(standalone = false, heapLimit = 0x7fffffff) {
       const hidden = !!options?.showHidden;
       for (const key of hidden ? Object.getOwnPropertyNames(this) : Object.keys(this)) {
         if (/^(?:0|[1-9]\d*)$/.test(key) && Number(key) < length) continue;
-        Object.defineProperty(extras,key,Object.getOwnPropertyDescriptor(this,key));
+        Object.defineProperty(extras,key,{...Object.getOwnPropertyDescriptor(this,key),enumerable:true});
         any = true;
       }
       for (const sym of Object.getOwnPropertySymbols(this)) {
         const d = Object.getOwnPropertyDescriptor(this,sym);
         if (!d || !hidden && !d.enumerable) continue;
-        Object.defineProperty(extras,sym,d);
+        Object.defineProperty(extras,sym,{...d,enumerable:true});
         any = true;
       }
       if (any) {

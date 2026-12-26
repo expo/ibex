@@ -140,8 +140,66 @@ eNonStr.stack = 'Error: m\n    at old:1:1';
 eNonStr.stack = 42;
 assert.ok(!inspect(eNonStr).includes('at old:1:1'));
 
+// Custom error setting own this.name / enumerable class field message does not collapse past depth
+class NamedErr extends Error {
+  constructor(m) { super(m); this.name = 'NamedErr'; }
+}
+const eNamed = new NamedErr('keep me');
+eNamed.stack = 'NamedErr: keep me\n    at f:1:1';
+assert.equal(inspect(eNamed), 'NamedErr: keep me\n    at f:1:1');
+assert.match(inspect({ a: { b: { c: eNamed } } }), /c: NamedErr: keep me\n\s+at f:1:1/);
+
+const eDiffName = new Error('m');
+eDiffName.name = 'Diff';
+eDiffName.stack = 'Custom\n    at f:1:1';
+assert.equal(inspect(eDiffName), "Custom\n    at f:1:1 {\n  name: 'Diff'\n}");
+
+class FieldMsgErr extends Error { message = 'fld'; }
+const eFieldMsg = new FieldMsgErr();
+eFieldMsg.stack = 'FieldMsgErr: fld\n    at f:1:1';
+assert.equal(inspect(eFieldMsg), 'FieldMsgErr: fld\n    at f:1:1');
+
+// Non-native Error.prototype object with data-property stack containing `{` and extra field
+const eProto = Object.create(Error.prototype);
+Object.defineProperty(eProto, 'message', { value: 'm' });
+Object.defineProperty(eProto, 'stack', { value: 'Error: m {a}\n    at f:1:1' });
+assert.equal(inspect(eProto), 'Error: m {a}\n    at f:1:1');
+eProto.x = 1;
+assert.equal(inspect(eProto), 'Error: m {a}\n    at f:1:1 {\n  x: 1\n}');
+
+// AggregateError [errors], [cause] after symbols, null-prototype Error, and DOMException
+const ae = new AggregateError(['a'], 'agg', { cause: 5 });
+ae.stack = 'AggregateError: agg\n    at f:1:1';
+ae[Symbol('q')] = 1;
+ae.x = 2;
+assert.equal(inspect(ae), "AggregateError: agg\n    at f:1:1 {\n  x: 2,\n  Symbol(q): 1,\n  [cause]: 5,\n  [errors]: [ 'a' ]\n}");
+
+const eNull = Object.setPrototypeOf(new Error('m'), null);
+eNull.stack = 'Error: m\n    at f:1:1';
+assert.equal(inspect(eNull), '[Error: null prototype]: m\n    at f:1:1');
+
+const domErr = new DOMException('m', 'AbortError');
+assert.equal(domErr.code, 20);
+assert.ok(!inspect(domErr).includes('code: 20'));
+assert.ok(!inspect({ a: { b: { c: AbortSignal.abort().reason } } }).includes('[DOMException]'));
+
+// Built-in Error subclass showHidden does not include inherited [name]
+assert.ok(!inspect(new TypeError('t'), { showHidden: true }).includes("[name]: 'TypeError'"));
+
+// TypedArray multiline grouping, empty typed array past depth limit, and Buffer showHidden
+const u24 = inspect(new Uint8Array(24));
+assert.ok(u24.split('\n').length <= 6, u24);
+assert.equal(inspect(new Uint8Array(24), { compact: false }).split('\n').length, 26);
+assert.equal(inspect({ a: { b: { c: new Uint8Array(0) } } }), '{ a: { b: { c: Uint8Array(0) [] } } }');
+assert.equal(inspect(new Uint8Array(0), { showHidden: true, depth: -1 }), '[Uint8Array]');
+
+const bHid = Buffer.from([1]);
+Object.defineProperty(bHid, 'h', { value: 1, enumerable: false });
+Object.defineProperty(bHid, Symbol('h'), { value: 1, enumerable: false });
+assert.equal(inspect(bHid, { showHidden: true }), '<Buffer 01, h: 1, Symbol(h): 1>');
+
 // Plain-tree fast path and descriptor walk must agree across options
-for (const val of [dExtra, { d: dExtra }, dNull, rExtra, uExtra, eCode]) {
+for (const val of [new Date(0), { d: new Date(0) }, new Map([[1, new Date(0)]]), dExtra, { d: dExtra }, dNull, rExtra, uExtra, eCode]) {
   for (const opt of [{}, { depth: 0 }, { colors: true }]) {
     assert.equal(inspect(val, opt), inspect(val, { ...opt, getters: true }));
   }

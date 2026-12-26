@@ -122,8 +122,8 @@ export function init(host, handle) {
   function errorHeader(value, native = false) {
     if (value === null || typeof value !== "object" || host.isProxy(value)) return;
     const desc = Object.getOwnPropertyDescriptor(value,"message");
-    if (desc ? typeof desc.value !== "string" || desc.enumerable : !native && !host.isNativeError(value)) return;
-    const msg = desc ? desc.value : "";
+    if (!native && (desc ? typeof desc.value !== "string" || desc.enumerable : !host.isNativeError(value))) return;
+    const msg = typeof desc?.value === "string" ? desc.value : "";
     let name, found = native;
     for (let obj = value, i = 0; obj && i < 32; obj = Object.getPrototypeOf(obj), i++) {
       if (host.isProxy(obj)) break;
@@ -132,11 +132,18 @@ export function init(host, handle) {
     }
     if (!found) return;
     const stack = Object.getOwnPropertyDescriptor(value,"stack");
-    const label = typeof name?.value === "string" ? name.value : "Error";
-    const baseTitle = label + (msg ? ": " + msg : "");
+    const rawLabel = typeof name?.value === "string" ? name.value : "Error";
+    const nullProto = Object.getPrototypeOf(value) === null;
+    const displayLabel = nullProto ? "["+rawLabel+": null prototype]" : rawLabel;
+    const baseTitle = displayLabel + (msg ? ": " + msg : "");
     const cached = stack?.value ?? stacks.get(stack?.get) ?? stackFormatters.get(stack?.get)?.(baseTitle);
-    const title = typeof cached === "string" && cached ? cached : baseTitle;
-    return { title, label, hideStack: typeof stack?.value === "string" && !!stack.value };
+    let title = typeof cached === "string" && cached ? cached : baseTitle;
+    if (nullProto && title !== baseTitle && title.startsWith(rawLabel)) {
+      const next = title[rawLabel.length];
+      if (next === ":" || next === "\n" || next === undefined)
+        title = displayLabel + title.slice(rawLabel.length);
+    }
+    return { title, label: rawLabel };
   }
   function errorText(value, text, level = 0) {
     const info = errorHeader(value);
@@ -419,11 +426,19 @@ export function init(host, handle) {
         keys = showHidden ? Object.getOwnPropertyNames(val) : Object.keys(val);
       }
       if (errInfo && !showHidden) {
-        if (errInfo.hideStack) keys = keys.filter(k => k !== "stack");
-        if (Object.hasOwn(val,"cause") && !keys.includes("cause")) keys.push("cause");
+        keys = keys.filter(k => {
+          if (k !== "name" && k !== "message" && k !== "stack") return true;
+          const d = Object.getOwnPropertyDescriptor(val,k);
+          if (!d || !("value" in d)) return true;
+          return typeof d.value === "string" && !errInfo.title.includes(d.value);
+        });
       }
       for (const key of Object.getOwnPropertySymbols(val))
         if (showHidden || Object.getOwnPropertyDescriptor(val,key)?.enumerable) keys.push(key);
+      if (errInfo && !showHidden) {
+        if (Object.hasOwn(val,"cause") && !keys.includes("cause")) keys.push("cause");
+        if (Object.hasOwn(val,"errors") && !keys.includes("errors")) keys.push("errors");
+      }
       if (isGenerator) {
         keys = keys.filter(k => {
           if (k !== "next" && k !== "return" && k !== "throw" && k !== Symbol.asyncIterator) return true;
@@ -434,12 +449,12 @@ export function init(host, handle) {
           return false;
         });
       }
-      if (level > maxDepth && (size || keys.length || cursor || isPromise || isTypedArray || isRegExp)) {
+      if (level > maxDepth && (size || keys.length || cursor || isPromise || isTypedArray && showHidden || isRegExp)) {
         if (fn) return paint(tag,"special");
         if (isRegExp) return tag;
         if (isDate) return paint(!proto ? "[Date: null prototype]" : "["+(name || "Date")+"]","special");
         if (isTypedArray) return paint(!proto ? "["+taBase+": null prototype]" : "["+(name && name !== taBase ? name+" ["+taBase+"]" : taBase)+"]","special");
-        if (errInfo) return paint(!proto ? "[Error: null prototype]" : "["+(name && name !== "Object" ? name : errInfo.label)+"]","special");
+        if (errInfo) return paint(!proto ? "["+errInfo.label+": null prototype]" : "["+(name && name !== "Object" ? name : errInfo.label)+"]","special");
         if (cursor) return paint(kind <= 4 ? "[Object [Map Iterator]]" : "[Object [Set Iterator]]","special");
         if (isPromise) return paint(!proto ? "[Promise: null prototype]" : "["+(name && name !== "Promise" ? name+" [Promise]" : "Promise")+"]","special");
         if (isCollection) {
@@ -455,6 +470,7 @@ export function init(host, handle) {
         fields.push(part);
       }
       const available = () => nodes > 0 && remaining > 0;
+      let taElemCount = 0;
       if (array) {
         // A run of holes consumes one display slot. Bound the scan even
         // when the last occupied index is billions of elements away.
@@ -475,6 +491,7 @@ export function init(host, handle) {
         let index = 0;
         for (; index < size && index < 10000 && fields.length < items && available(); index++)
           add(render(val[index],level+1));
+        taElemCount = fields.length;
         if (index < size) add("... "+(size-index)+" more item"+(size-index===1?"":"s"));
         if (showHidden && available()) {
           const bpe = taBase.startsWith("Big") || taBase === "Float64Array" ? 8 :
@@ -510,8 +527,8 @@ export function init(host, handle) {
       let count = 0;
       function append(owner,key) {
         const d = Object.getOwnPropertyDescriptor(owner,key);
-        const allowCause = errInfo && owner === val && key === "cause";
-        if (!d || !showHidden && !d.enumerable && !allowCause || owner !== val && typeof d.value === "function") return;
+        const allowHidden = errInfo && owner === val && (key === "cause" || key === "errors");
+        if (!d || !showHidden && !d.enumerable && !allowHidden || owner !== val && typeof d.value === "function") return;
         count++;
         add(property(key,d)+": "+field(val,d,level+1));
       }
@@ -551,6 +568,28 @@ export function init(host, handle) {
       if (compact !== false && !flat.includes("\n") &&
           (colors ? stripVTControlCharacters(flat) : flat).length + level*2 + (compact === true ? 0 : 9) <= width) return flat;
       const indent = "\n"+"  ".repeat(level);
+      if (isTypedArray && compact !== false && taElemCount > 1) {
+        const elems = fields.slice(0,taElemCount), rest = fields.slice(taElemCount);
+        let maxW = 0;
+        for (let i = 0; i < elems.length; i++) {
+          const w = (colors ? stripVTControlCharacters(elems[i]) : elems[i]).length;
+          if (w > maxW) maxW = w;
+        }
+        const avail = Math.max(1,width-(level+1)*2);
+        const maxCols = Math.max(1,Math.floor((avail+2)/(maxW+2)));
+        const cols = Math.ceil(elems.length/Math.ceil(elems.length/maxCols));
+        const lines = [];
+        for (let i = 0; i < elems.length; i += cols) {
+          let row = "";
+          for (let j = i, end = Math.min(i+cols,elems.length); j < end; j++) {
+            const s = elems[j], w = (colors ? stripVTControlCharacters(s) : s).length;
+            row += (j > i ? ", " : "") + (maxW > w ? " ".repeat(maxW-w)+s : s);
+          }
+          lines.push(row);
+        }
+        for (let i = 0; i < rest.length; i++) lines.push(rest[i]);
+        return open+indent+"  "+lines.join(","+indent+"  ")+indent+close;
+      }
       return open+indent+"  "+fields.join(","+indent+"  ")+indent+close;
     }
 
@@ -598,8 +637,11 @@ export function init(host, handle) {
   // %s deliberately allows user conversion. Keep this path separate
   // from inspect(), which must never call an ordinary toString getter.
   const inspectPrototypes = new Set([Object.prototype, Array.prototype, Date.prototype,
-    RegExp.prototype, Error.prototype, Number.prototype, String.prototype,
-    Boolean.prototype, Symbol.prototype, BigInt.prototype]);
+    RegExp.prototype, Error.prototype, TypeError.prototype, RangeError.prototype,
+    ReferenceError.prototype, SyntaxError.prototype, URIError.prototype, EvalError.prototype,
+    AggregateError.prototype, Number.prototype, String.prototype,
+    Boolean.prototype, Symbol.prototype, BigInt.prototype,
+    ...(typeof DOMException === "function" ? [DOMException.prototype] : [])]);
   function hasConversion(value, key) {
     for (let p = value, i = 0; p && i < 64; p = Object.getPrototypeOf(p), i++) {
       if (host.isProxy?.(p)) return false;

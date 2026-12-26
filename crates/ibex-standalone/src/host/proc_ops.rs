@@ -442,6 +442,24 @@ fn collection_kind(vm: &Vm, value: Value, kind: ibex_heap::CellKind) -> Option<I
     })
 }
 
+fn inherits_error_proto(vm: &Vm, value: Value) -> bool {
+    let error_proto = vm.roots.intrinsics.error_proto;
+    let mut cur = ibex_vm::es2024_ops::prototype_of(vm, value);
+    for _ in 0..32 {
+        if cur.is_null() {
+            return false;
+        }
+        if cur == error_proto {
+            return true;
+        }
+        if ibex_vm::proxy::is_proxy(vm, Value::from_object(cur)) {
+            return false;
+        }
+        cur = ibex_vm::es2024_ops::prototype_of(vm, Value::from_object(cur));
+    }
+    false
+}
+
 fn inspect_container(vm: &mut Vm, value: Value, detailed: bool, limit: usize) -> Option<InspectContainer> {
     use ibex_heap::{CellHeader, CellKind};
     use ibex_vm::array::{array_get, array_has, array_len};
@@ -484,6 +502,9 @@ fn inspect_container(vm: &mut Vm, value: Value, detailed: bool, limit: usize) ->
                     "[object Error]" => Some(InspectContainer::Error),
                     _ => None,
                 };
+            }
+            if inherits_error_proto(vm, value) {
+                return Some(InspectContainer::Properties);
             }
             if detailed {
                 return Some(InspectContainer::Properties);
