@@ -39,6 +39,9 @@ export function init(host, handle) {
   // it, and looking up a missing name on `ctx` would be slow in every callback.
   const domains = ctx.domains = {resume:undefined, link:undefined, callback:undefined, listening:undefined};
   const hooks = new Set();
+  const promiseFrames = new WeakMap();
+  const promiseStack = [];
+  const readFrame = Symbol();
   let nextId = 1;
   const root = {id:1, trigger:0, resource:{}, stores:new Map(), dispatch:undefined};
   let current = root;
@@ -76,7 +79,7 @@ export function init(host, handle) {
   }
   // The VM and the host call this for promise jobs, reads of `then`, rejection
   // reports and native callbacks. As in `run`, avoid Reflect.apply.
-  function runJob(frame, fn, args) {
+  function runJobDirect(frame, fn, args) {
     const saved = current;
     if (saved !== frame) activate(frame);
     try {
@@ -88,6 +91,21 @@ export function init(host, handle) {
       if (current !== saved) activate(saved);
     }
   }
+  function runJobHooked(frame, fn, args) {
+    if (fn === readFrame) return frame;
+    const top = promiseStack.length ? promiseStack[promiseStack.length - 1] : undefined;
+    if (top && top.frame === frame && !top.enteredCb) {
+      top.enteredCb = true;
+      try {
+        domains.resume?.(top.saved);
+        return args.length === 1 ? fn(args[0]) : fn(...args);
+      } finally {
+        if (current !== top.entered) host.asyncContext(current.dispatch,true);
+      }
+    }
+    return runJobDirect(frame, fn, args);
+  }
+  let runJob = runJobDirect;
   function validate(fn, name = "fn") {
     if (typeof fn !== "function")
       throw Object.assign(new TypeError('The "' + name + '" argument must be of type function'), {code:"ERR_INVALID_ARG_TYPE"});
@@ -166,6 +184,66 @@ export function init(host, handle) {
       if (fn) fn(...args);
     }
   }
+  function promiseInfo(promise) {
+    let info = promiseFrames.get(promise);
+    if (!info) {
+      info = {id:++nextId, trigger:current.id};
+      promiseFrames.set(promise, info);
+    }
+    return info;
+  }
+  function promiseHook(event, promise, arg) {
+    if (event === 0) {
+      const trigger = arg !== undefined ? promiseInfo(arg).id : current.id;
+      const id = ++nextId;
+      promiseFrames.set(promise, {id, trigger});
+      if (hooks.size) {
+        try { notify("init", id, "PROMISE", trigger, promise); }
+        catch (err) { ctx.uncaught(err); }
+      }
+      return;
+    }
+    if (event === 1) {
+      const info = promiseInfo(promise);
+      const captured = typeof arg === "function" && runJob === runJobHooked ? arg(readFrame) : undefined;
+      const saved = current;
+      const entered = {
+        id:info.id,
+        trigger:info.trigger,
+        resource:promise,
+        stores:captured ? captured.stores : saved.stores,
+        dispatch:undefined,
+      };
+      promiseStack.push({saved, entered, id:info.id, frame:captured, enteredCb:false});
+      activate(entered);
+      if (hooks.size) {
+        try { notify("before", info.id); }
+        catch (err) { ctx.uncaught(err); }
+      }
+      return;
+    }
+    if (event === 2) {
+      const entry = promiseStack.pop();
+      if (!entry) return;
+      try {
+        if (hooks.size) {
+          try { notify("after", entry.id); }
+          catch (err) { ctx.uncaught(err); }
+        }
+      } finally {
+        if (current !== entry.saved) activate(entry.saved);
+        if (!hooks.size && !promiseStack.length) runJob = runJobDirect;
+      }
+      return;
+    }
+    if (event === 3) {
+      const info = promiseInfo(promise);
+      if (hooks.size) {
+        try { notify("promiseResolve", info.id); }
+        catch (err) { ctx.uncaught(err); }
+      }
+    }
+  }
   function createHook(options) {
     const callbacks = {};
     for (const name of ["init","before","after","destroy","promiseResolve"]) {
@@ -174,8 +252,24 @@ export function init(host, handle) {
       callbacks[name] = options[name];
     }
     return {
-      enable() { enable(); hooks.add(callbacks); return this; },
-      disable() { hooks.delete(callbacks); return this; },
+      enable() {
+        enable();
+        const first = !hooks.size;
+        hooks.add(callbacks);
+        if (first) {
+          runJob = runJobHooked;
+          host.asyncContext(promiseHook, false);
+        }
+        return this;
+      },
+      disable() {
+        hooks.delete(callbacks);
+        if (!hooks.size) {
+          if (!promiseStack.length) runJob = runJobDirect;
+          host.asyncContext(undefined, false);
+        }
+        return this;
+      },
     };
   }
   const wrap = Symbol();
@@ -411,7 +505,13 @@ export function init(host, handle) {
     return dispatch;
   };
   installCapture(ctx,AsyncLocalStorage);
-  ctx.restoreContext = () => { if (enabled) activate(current); };
+  ctx.restoreContext = () => {
+    if (enabled) activate(current);
+    if (hooks.size) {
+      runJob = runJobHooked;
+      host.asyncContext(promiseHook, false);
+    }
+  };
   // @ref LLP 0019.003#43-async-context — pool events run in the context of the pool's creation.
   class EventEmitterAsyncResource extends ctx.EventEmitter {
     constructor(options = {}) {

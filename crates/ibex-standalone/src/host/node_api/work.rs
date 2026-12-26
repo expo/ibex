@@ -122,7 +122,7 @@ pub(super) fn next_id() -> Option<usize> {
 }
 
 pub(super) fn capture_context(vm: &mut Vm) -> Option<HostRoot> {
-    let atom = vm.state.async_context_atom;
+    let atom = vm.state.async_context_atom & !ibex_vm::promise::PROMISE_HOOK_FLAG;
     if atom == 0 {
         return None;
     }

@@ -589,6 +589,11 @@ pub fn dispatch_proc(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Valu
                 ibex_vm::promise::leave_async_context(vm, dispatch);
                 return Ok(Value::UNDEFINED);
             }
+            if args.get(1).and_then(|v| v.as_bool()) == Some(false) {
+                ibex_vm::promise::set_promise_hook(vm, dispatch)
+                    .map_err(|_| throw_io(vm, "Cannot install a promise lifecycle hook"))?;
+                return Ok(Value::UNDEFINED);
+            }
             if let Some(&handler) = args.get(1) {
                 ibex_vm::promise::set_failure_handler(vm, handler)
                     .map_err(|_| throw_io(vm, "Cannot install a microtask failure handler"))?;

@@ -14,6 +14,7 @@ pub(super) struct Options {
 #[cfg(not(feature = "jit"))]
 pub(super) fn select(vm: &Vm, allow_pause: bool) -> Option<Options> {
     if !allow_pause
+        || promise_hooks_active(vm)
         || vm.state.fuel_remaining_u64 != u64::MAX
         || (vm.state.c_microtasks_len == 0 && vm.roots.microtasks.is_empty())
     {
@@ -31,6 +32,7 @@ pub(super) fn select(vm: &Vm, allow_pause: bool) -> Option<Options> {
 #[cfg(feature = "jit")]
 pub(super) fn select(vm: &Vm, allow_pause: bool) -> Option<Options> {
     if !allow_pause
+        || promise_hooks_active(vm)
         || vm.jit_compile_hook.is_none()
         || vm.state.fuel_remaining_u64 != u64::MAX
         || std::env::var_os("IBEX_JIT_NO_STAGED").is_some()

@@ -740,3 +740,187 @@ setTimeout(() => as(Promise.resolve(1), C).then(x => x), 5);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("boom-cap"), "stderr: {stderr}");
 }
+
+#[test]
+fn async_hooks_promise_lifecycle_events() {
+    check(
+        "promise-hooks.mjs",
+        r#"
+import assert from 'node:assert/strict';
+import ah from 'node:async_hooks';
+
+// 1. init, before, after, promiseResolve, asyncIds, and executionAsyncResource
+const pMap = new Map();
+const events = [];
+const h1 = ah.createHook({
+  init(id, type, triggerId, resource) {
+    if (type !== 'PROMISE') return;
+    assert.ok(resource instanceof Promise);
+    pMap.set(resource, { id, triggerId });
+    events.push(['init', id, triggerId]);
+  },
+  before(id) {
+    if ([...pMap.values()].some(v => v.id === id)) events.push(['before', id, ah.executionAsyncId()]);
+  },
+  after(id) {
+    if ([...pMap.values()].some(v => v.id === id)) events.push(['after', id, ah.executionAsyncId()]);
+  },
+  promiseResolve(id) {
+    if ([...pMap.values()].some(v => v.id === id)) events.push(['resolve', id, ah.executionAsyncId()]);
+  },
+}).enable();
+
+const rootId = ah.executionAsyncId();
+let thenExec, thenTrig, thenRes;
+const p1 = new Promise(resolve => resolve(42));
+const p2 = p1.then(v => {
+  assert.equal(v, 42);
+  thenExec = ah.executionAsyncId();
+  thenTrig = ah.triggerAsyncId();
+  thenRes = ah.executionAsyncResource();
+  return v + 1;
+});
+assert.equal(await p2, 43);
+h1.disable();
+
+const i1 = pMap.get(p1), i2 = pMap.get(p2);
+assert.ok(i1 && i2);
+assert.equal(i1.triggerId, rootId);
+assert.equal(i2.triggerId, i1.id);
+assert.equal(thenExec, i2.id);
+assert.equal(thenTrig, i1.id);
+assert.equal(thenRes, p2);
+const p2Evs = events.filter(e => e[1] === i2.id).map(e => e[0]);
+assert.deepEqual(p2Evs, ['init', 'before', 'resolve', 'after']);
+// resolve(p2) runs inside p2's own execution scope before after(p2).
+const p2ResEv = events.find(e => e[0] === 'resolve' && e[1] === i2.id);
+assert.equal(p2ResEv[2], i2.id);
+
+// 2. Passthrough .then(), throwing callback + .catch(), reject + double-settle
+const resCounts = new Map();
+const h2 = ah.createHook({
+  init(id, type, _, resource) { if (type === 'PROMISE') resCounts.set(resource, { id, count: 0 }); },
+  promiseResolve(id) {
+    for (const entry of resCounts.values()) if (entry.id === id) entry.count++;
+  },
+}).enable();
+
+const r1 = Promise.reject(new Error('r1')); r1.catch(() => {});
+const r2 = new Promise((_, rej) => rej(new Error('r2'))); r2.catch(() => {});
+const r3 = new Promise((res, rej) => { res(1); res(2); rej(3); });
+const r4 = new Promise((res, rej) => { rej('x'); res(1); }); r4.catch(() => {});
+const wr = Promise.withResolvers();
+wr.resolve(9);
+const allP = Promise.all([Promise.resolve(1), Promise.resolve(2)]);
+assert.deepEqual(await allP, [1, 2]);
+const thrown = Promise.resolve(1).then().then(() => { throw new Error('boom'); }).catch(e => e.message);
+assert.equal(await thrown, 'boom');
+assert.equal(await wr.promise, 9);
+await new Promise(r => setImmediate(r));
+h2.disable();
+
+for (const p of [r1, r2, r3, r4, wr.promise, allP, thrown]) {
+  assert.equal(resCounts.get(p)?.count, 1);
+}
+
+// 3. AsyncLocalStorage + enterWith + disable between registration and execution
+const als = new ah.AsyncLocalStorage();
+const stores = [];
+const h3 = ah.createHook({
+  before(id) { stores.push(['before', als.getStore()]); },
+  after(id) { stores.push(['after', als.getStore()]); },
+}).enable();
+await als.run('outer', () => Promise.resolve(1).then(() => {
+  stores.push(['cb', als.getStore()]);
+  als.enterWith('inner');
+}));
+h3.disable();
+const cbIdx = stores.findIndex(e => e[0] === 'cb');
+assert.deepEqual(stores[cbIdx - 1], ['before', 'outer']);
+assert.deepEqual(stores[cbIdx], ['cb', 'outer']);
+assert.deepEqual(stores[cbIdx + 1], ['after', 'inner']);
+
+// Disabling a hook between .then() registration and settlement keeps ALS intact.
+let resolveLate, lateStore;
+const lateP = new Promise(r => { resolveLate = r; });
+const lateEvents = [];
+const hLate = ah.createHook({
+  before() { lateEvents.push('before'); },
+  after() { lateEvents.push('after'); },
+  promiseResolve() { lateEvents.push('resolve'); },
+}).enable();
+const lateChild = als.run('kept', () => lateP.then(() => { lateStore = als.getStore(); }));
+hLate.disable();
+resolveLate(1);
+await lateChild;
+assert.equal(lateStore, 'kept');
+assert.deepEqual(lateEvents, []);
+
+// 4. Promise created before enable, resolved after enable; disable inside callback
+let resolvePre;
+const pre = new Promise(r => { resolvePre = r; });
+const preChild = pre.then(v => v * 2);
+const preEvs = [];
+const hPre = ah.createHook({
+  before(id) { preEvs.push(['before', id]); },
+  after(id) { preEvs.push(['after', id]); },
+  promiseResolve(id) { preEvs.push(['resolve', id]); },
+}).enable();
+resolvePre(5);
+assert.equal(await preChild, 10);
+hPre.disable();
+assert.ok(preEvs.some(e => e[0] === 'resolve'));
+assert.ok(preEvs.some(e => e[0] === 'before'));
+assert.ok(preEvs.some(e => e[0] === 'after'));
+
+const disEvs = [];
+const hDis = ah.createHook({
+  init(_, t) { if (t === 'PROMISE') disEvs.push('init'); },
+  before() { disEvs.push('before'); },
+  after() { disEvs.push('after'); },
+  promiseResolve() { disEvs.push('resolve'); },
+}).enable();
+await Promise.resolve(1).then(() => { disEvs.push('disabling'); hDis.disable(); });
+await Promise.resolve(2).then(x => x + 1);
+assert.equal(disEvs.at(-1), 'disabling');
+
+// 5. Multiple hooks, await primitive, async generator, subclass, and reentrancy
+const hAEvs = [], hBEvs = [];
+let reentrantDepth = 0, reentrantHits = 0;
+const hA = ah.createHook({
+  init(_, t) {
+    if (t !== 'PROMISE') return;
+    hAEvs.push('init');
+    if (reentrantDepth === 0) {
+      reentrantDepth++;
+      Promise.resolve(77);
+      reentrantDepth--;
+      reentrantHits++;
+    }
+  },
+}).enable();
+const hB = ah.createHook({
+  init(_, t) { if (t === 'PROMISE') hBEvs.push('init'); },
+  promiseResolve() { hBEvs.push('resolve'); },
+}).enable();
+async function awaitPrim() { return (await 123) + 1; }
+assert.equal(await awaitPrim(), 124);
+class Sub extends Promise {}
+assert.equal(await Sub.resolve(3).then(x => x + 4), 7);
+async function* gen() { yield await 10; }
+for await (const v of gen()) assert.equal(v, 10);
+hA.disable();
+const bCountBefore = hBEvs.length;
+await Promise.resolve(1).then(x => x);
+assert.ok(hBEvs.length > bCountBefore);
+hB.disable();
+assert.ok(hAEvs.length > 0 && reentrantHits > 0);
+
+console.log('ok');
+"#,
+        &[],
+        &[],
+        0,
+        "ok",
+    );
+}

@@ -291,6 +291,9 @@ int ibex_try_adopt_promise_fast(VmState *vm, uint8_t *cage, uint32_t inner, uint
 /* @ref LLP 0007.021#2.5 — an async function that did not suspend returns a new promise that is
  * resolved with `val`. */
 static int complete_async_value(VmState *vm, uint8_t *cage, uint64_t val, uint64_t *out_val) {
+#ifdef IBEX_HOST_ASYNC_CONTEXT
+    if (__builtin_expect((int32_t)vm->async_context_atom < 0, 0)) return 0;
+#endif
     if (vm->gc_stress != 0u) return 0;
     uint32_t meta = CELL_PROMISE | (1u << 16), sv = SV_UNDEFINED;
     if ((val & PTAG_MASK) == PTAG_OBJECT && !ibex_is_cached_non_thenable_obj(vm, cage, (uint32_t)val)) {
@@ -312,6 +315,9 @@ static int complete_async_value(VmState *vm, uint8_t *cage, uint64_t val, uint64
 /* `for await` over a sync iterator: return a pending promise and queue the job that resolves it
  * with `{ value, done }`. Handles a value that is not thenable and an unmodified fulfilled promise. */
 static int await_sync_value(VmState *vm, uint8_t *cage, uint64_t val, uint64_t done, uint64_t *out_val) {
+#ifdef IBEX_HOST_ASYNC_CONTEXT
+    if (__builtin_expect((int32_t)vm->async_context_atom < 0, 0)) return 0;
+#endif
     if (vm->gc_stress != 0u || vm->iter_result_shape == 0u || vm->c_microtasks_len >= vm->c_microtasks_cap
         || (done != ETAG_TRUE && done != ETAG_FALSE && done != ETAG_UNDEFINED)) return 0;
     if ((val & PTAG_MASK) == PTAG_OBJECT && !ibex_is_cached_non_thenable_obj(vm, cage, (uint32_t)val)) {
@@ -981,6 +987,9 @@ int ibex_try_ta_fill_byte_fast(
 
 /* Resolve a pending promise for the job that owns it. Returns 0 without any effect on a miss. */
 int ibex_try_resolve_child_fast(VmState *vm, uint8_t *cage, uint32_t p_off, uint64_t val) {
+#ifdef IBEX_HOST_ASYNC_CONTEXT
+    if (__builtin_expect((int32_t)vm->async_context_atom < 0, 0)) return 0;
+#endif
     uint8_t *p = cage + p_off;
     uint32_t p_meta; memcpy(&p_meta, p, 4);
     if (__builtin_expect((p_meta & 0xffu) != CELL_PROMISE || p_meta >> 16 != 0u, 0)) return 0;
@@ -1032,6 +1041,9 @@ static void set_element(VmState *vm, uint8_t *cage, uint32_t *elements, uint32_t
 /* The common paths for the requests of an async generator. promise/async_gen.rs describes the
  * record and has the other paths. Returns 0 without any effect on a miss. */
 int ibex_try_async_gen_fast(VmState *vm, uint8_t *cage, uint32_t bid, const uint64_t *args, uint32_t argc, uint64_t *out) {
+#ifdef IBEX_HOST_ASYNC_CONTEXT
+    if (__builtin_expect((int32_t)vm->async_context_atom < 0, 0)) return 0;
+#endif
     uint32_t *record = plain_elements(cage, args[0], 5u);
     if (vm->gc_stress != 0u || record == NULL) return 0;
     if (bid == BID_ASYNC_GEN_AWAIT) {

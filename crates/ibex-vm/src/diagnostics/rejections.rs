@@ -62,11 +62,12 @@ impl Vm {
         promise: HeapPtr32,
         context: Value,
     ) -> Result<(), OutOfMemory> {
-        let context = if self.state.async_context_atom == 0 || !context.is_undefined() {
+        let atom = self.state.async_context_atom & !crate::promise::PROMISE_HOOK_FLAG;
+        let context = if atom == 0 || !context.is_undefined() {
             context
         } else {
             let global = Value::from_object(self.roots.intrinsics.global_obj);
-            read_data_prop_inert(self, global, self.state.async_context_atom)
+            read_data_prop_inert(self, global, atom)
                 .unwrap_or(Value::UNDEFINED)
         };
         self.reserve_rejection(|e| &mut e.pending)?;

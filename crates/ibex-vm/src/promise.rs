@@ -24,11 +24,18 @@ pub(crate) use capability::capability_child;
 use capability::settle_capability;
 
 mod context;
-use context::{async_context, bind_to, keep_context, read_then, release_context, take_left_context};
+use context::{
+    enter_promise_before, keep_context, leave_promise_after, notify_promise_init,
+    notify_promise_resolve, read_then, take_left_context, thenable_job,
+};
+pub(crate) use context::{alloc_promise_with_parent, promise_hooks_active};
 #[cfg(feature = "host-async-context")]
 use context::bind_context;
 #[cfg(feature = "host-async-context")]
-pub use context::{leave_async_context, replace_async_context, set_async_context};
+pub use context::{
+    PROMISE_HOOK_FLAG, leave_async_context, replace_async_context, set_async_context,
+    set_promise_hook,
+};
 
 const FAILURE_HANDLER: &str = "\0@microtaskFailure";
 
@@ -159,9 +166,9 @@ pub const PROMISE_PENDING: u16 = 0;
 pub const PROMISE_FULFILLED: u16 = 1;
 pub const PROMISE_REJECTED: u16 = 2;
 
-/// Allocate a new pending `PromiseCell` (fast nursery bump path avoids full VmState sync).
+/// Allocate a new pending `PromiseCell` without firing promise hooks (used for internal sentinels).
 #[inline]
-pub fn alloc_promise(vm: &mut Vm) -> Result<HeapPtr32, OutOfMemory> {
+pub(crate) fn alloc_promise_raw(vm: &mut Vm) -> Result<HeapPtr32, OutOfMemory> {
     let sz = core::mem::size_of::<PromiseCell>() as u32;
     let ptr = if vm.can_nursery_bump() && vm.state.nursery_ptr + sz <= vm.state.nursery_end {
         let off = vm.state.nursery_ptr;
@@ -181,6 +188,13 @@ pub fn alloc_promise(vm: &mut Vm) -> Result<HeapPtr32, OutOfMemory> {
         (*cell).props = HeapPtr32::NULL;
     }
     Ok(ptr)
+}
+
+/// Allocate a new pending `PromiseCell` and notify promise `init` hooks if active.
+#[inline]
+pub fn alloc_promise(vm: &mut Vm) -> Result<HeapPtr32, OutOfMemory> {
+    let ptr = alloc_promise_raw(vm)?;
+    Ok(notify_promise_init(vm, ptr, Value::UNDEFINED))
 }
 
 #[inline]
@@ -295,6 +309,7 @@ pub fn settle_promise(
     } else if state == PROMISE_REJECTED {
         vm.record_unhandled_rejection(p_live, vm.unpack_small_value(context))?;
     }
+    notify_promise_resolve(vm, p_live);
     Ok(())
 }
 
@@ -363,38 +378,6 @@ pub fn resolve_promise(vm: &mut Vm, promise: HeapPtr32, val: Value) -> Result<()
         return settle_promise(scope.vm(), p_live, PROMISE_FULFILLED, v_live);
     }
     settle_promise(vm, promise, PROMISE_FULFILLED, val)
-}
-
-/// Make the function that runs `PromiseResolveThenableJob` for `promise` in its async context.
-fn thenable_job(
-    vm: &mut Vm,
-    promise: HeapPtr32,
-    thenable: Value,
-    then_fn: Value,
-) -> Result<Value, OutOfMemory> {
-    let mut scope = vm.root_scope();
-    let h_promise = scope.root(Value::from_object(promise));
-    let h_val = scope.root(thenable);
-    let h_then = scope.root(then_fn);
-    let (res_fn, rej_fn) = make_resolver_pair(scope.vm(), promise)?;
-    let h_res = scope.root(res_fn);
-    let h_rej = scope.root(rej_fn);
-    let helper_fn = alloc_native_fn(scope.vm(), BuiltinId::PromiseResolve as u32, "", 1)?;
-    let h_helper = scope.root(Value::from_object(helper_fn));
-    let job_fn = alloc_native_fn(scope.vm(), BuiltinId::BoundCallback as u32, "", u32::MAX)?;
-    let bound = BoundCallback::BoundFn {
-        target: scope.get(h_helper),
-        this_arg: scope.get(h_val),
-        preset_args: vec![scope.get(h_then), scope.get(h_res), scope.get(h_rej)],
-    };
-    scope.vm().attach_bound_callback(job_fn, bound);
-    let promise = scope.get_ptr(h_promise);
-    let kept = release_context(scope.vm(), promise);
-    let context = kept.unwrap_or_else(|| async_context(scope.vm()));
-    if context.is_undefined() {
-        return Ok(Value::from_object(job_fn));
-    }
-    bind_to(scope.vm(), context, Value::from_object(job_fn))
 }
 
 /// Whether the job that adopts `inner` can attach a reaction directly. Other code can have
@@ -677,6 +660,7 @@ pub(crate) fn drain_microtasks_stepped(
             return Ok(stop);
         }
         if !allow_pause
+            && !promise_hooks_active(vm)
             && vm.roots.microtasks.is_empty()
             && vm.state.c_microtasks_len != 0
             && vm.roots.active_frames == 0
@@ -787,11 +771,22 @@ pub(crate) fn drain_microtasks_stepped(
         let h_cb = scope.root(job.callback);
         let h_arg = scope.root(job.arg);
         let mut h_child = (!job.child.is_null()).then(|| scope.root(Value::from_object(job.child)));
+        let h_hook = h_child
+            .and_then(|hc| {
+                let c = scope.get_ptr(hc);
+                enter_promise_before(scope.vm(), c)
+            })
+            .map(|h| scope.root(h));
 
         if direct {
-            let inner = job.callback.as_ptr().unwrap();
-            perform_promise_then(scope.vm(), inner, Value::UNDEFINED, Value::UNDEFINED, job.child)
+            let inner = scope.get_ptr(h_cb);
+            let child_live = scope.get_ptr(h_child.unwrap());
+            perform_promise_then(scope.vm(), inner, Value::UNDEFINED, Value::UNDEFINED, child_live)
                 .map_err(|_| VmError::OutOfMemory)?;
+            if let Some(hh) = h_hook {
+                let hook = scope.get(hh);
+                leave_promise_after(scope.vm(), hook);
+            }
             continue;
         }
         if adopts {
@@ -888,6 +883,10 @@ pub(crate) fn drain_microtasks_stepped(
                         {
                             continue;
                         } else {
+                            if let Some(hh) = h_hook {
+                                let hook = scope.get(hh);
+                                leave_promise_after(scope.vm(), hook);
+                            }
                             scope.vm().roots.pending_exception = e;
                             let msg = scope.vm().format_thrown(e);
                             return Err(VmError::Thrown(msg));
@@ -903,6 +902,10 @@ pub(crate) fn drain_microtasks_stepped(
             } else {
                 resolve_promise(scope.vm(), child_live, arg).map_err(|_| VmError::OutOfMemory)?;
             }
+        }
+        if let Some(hh) = h_hook {
+            let hook = scope.get(hh);
+            leave_promise_after(scope.vm(), hook);
         }
     }
     if allow_pause && vm.pause_pending {
@@ -997,7 +1000,7 @@ pub fn builtin_promise_resolve(vm: &mut Vm, args: &[Value]) -> Result<Value, Val
     if is_promise(vm, val) {
         return Ok(val);
     }
-    if !val.is_object() {
+    if !val.is_object() && !promise_hooks_active(vm) {
         let mut scope = vm.root_scope();
         let h_val = scope.root(val);
         let p = alloc_promise(scope.vm()).map_err(|_| scope.vm().make_range_error("Out of memory"))?;
@@ -1044,7 +1047,7 @@ pub fn builtin_promise_then(vm: &mut Vm, this: Value, args: &[Value]) -> Result<
     let h_this = scope.root(this);
     let h_f = scope.root(args.first().copied().unwrap_or(Value::UNDEFINED));
     let h_r = scope.root(args.get(1).copied().unwrap_or(Value::UNDEFINED));
-    let child = alloc_promise(scope.vm()).map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+    let child = alloc_promise_with_parent(scope.vm(), this).map_err(|_| scope.vm().make_range_error("Out of memory"))?;
     let h_child = scope.root(Value::from_object(child));
 
     let p_live = scope.get_ptr(h_this);

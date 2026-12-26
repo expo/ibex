@@ -264,6 +264,9 @@ pub struct Vm {
     /// @ref LLP 0020.027#32-single-audited-dispatcher-cratesibex-seamsrcc_leafrs — per-VM leaf registry
     pub host_seam_registry: Option<Box<dyn core::any::Any>>,
     pub host_ext: crate::host::VmHostExt,
+    /// Internal global atom index of the active `async_hooks` promise lifecycle callback (`0` when inactive).
+    #[cfg(feature = "host-async-context")]
+    pub(crate) promise_hook_atom: u32,
     /// Opt-in runtime JIT compile callback (`0 B` when `jit` feature is disabled, `LLP 0029` §3.5).
     #[cfg(feature = "jit")]
     pub jit_compile_hook: Option<crate::jit_rt::JitCompileHook>,
@@ -683,6 +686,8 @@ impl Vm {
             subsystems,
             host_seam_registry: None,
             host_ext: crate::host::VmHostExt::default(),
+            #[cfg(feature = "host-async-context")]
+            promise_hook_atom: 0,
             #[cfg(feature = "jit")]
             jit_compile_hook: None,
             #[cfg(feature = "jit")]
