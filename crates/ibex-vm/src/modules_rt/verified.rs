@@ -37,6 +37,15 @@ impl Vm {
         if !m.funcs[idx].code.is_null() {
             return Ok(m.funcs[idx].code);
         }
+        if !m.preverified
+            && m.bg_verified
+                .as_ref()
+                .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+        {
+            m.preverified = true;
+            m.bg_verified = None;
+            m.verify_cache = ibex_bc::VerifyCache::new(0);
+        }
         let view = ModuleView { bytes: &m.bytes, header: m.header };
         // @ref LLP 0007.012#2.3 — reuse the complete child proof in this
         // module only. First entry still installs caches and publishes code.
@@ -49,9 +58,12 @@ impl Vm {
             verify_function_cached(&view, fn_id, &mut m.verify_cache)
                 .map_err(|e| VmError::Verify(e.to_string()))?;
         }
-        let meta = view
-            .function_meta(fn_id)
-            .ok_or_else(|| VmError::Verify(format!("missing meta for fn#{fn_id}")))?;
+        let meta = if self.classify_shortcuts {
+            view.function_meta(fn_id)
+        } else {
+            view.function_meta_no_exc(fn_id)
+        }
+        .ok_or_else(|| VmError::Verify(format!("missing meta for fn#{fn_id}")))?;
         let code = view
             .function_code(&meta)
             .ok_or_else(|| VmError::Verify("code out of bounds".into()))?;

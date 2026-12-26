@@ -8,6 +8,9 @@
 #[path = "shape_hash.rs"]
 mod hash;
 pub use hash::*;
+#[path = "shape_transitions.rs"]
+mod transitions;
+pub use transitions::*;
 
 pub const SHAPE_FLAG_IMMUTABLE_PROTO: u16 = 1 << 0;
 pub const SHAPE_FLAG_FROZEN: u16 = 1 << 1;
@@ -62,105 +65,6 @@ pub struct ShapeEnumCache {
     pub all_enum_data_no_proto: bool,
     /// True iff this shape has the internal `\0@prim` property (boxed primitive).
     pub has_boxed_prim: bool,
-}
-
-/// Compact outgoing transition storage on a [`Shape`].
-///
-/// Most non-root shapes have 0 or 1 child (linear property chains); storing up to one
-/// transition inline avoids heap allocation/deallocation on every shape created and rewound
-/// during request turns while shrinking `Shape` from 64 to 56 bytes.
-///
-/// @ref LLP 0007.014#21-compact-shapetransitions-shallow-derive_with_attrs_cleared--pre-marked-web-prototypes-shapers-ibex-web-core — inline single-child transitions
-#[derive(Clone, Debug, Default)]
-pub enum ShapeTransitions {
-    #[default]
-    Empty,
-    One([(u32, u8, u32); 1]),
-    Many(Box<Vec<(u32, u8, u32)>>),
-}
-
-impl ShapeTransitions {
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        match self {
-            Self::Empty => true,
-            Self::One(_) => false,
-            Self::Many(v) => v.is_empty(),
-        }
-    }
-
-    #[inline]
-    pub fn len(&self) -> usize {
-        match self {
-            Self::Empty => 0,
-            Self::One(_) => 1,
-            Self::Many(v) => v.len(),
-        }
-    }
-
-    #[inline]
-    pub fn as_slice(&self) -> &[(u32, u8, u32)] {
-        match self {
-            Self::Empty => &[],
-            Self::One(arr) => arr.as_slice(),
-            Self::Many(v) => v.as_slice(),
-        }
-    }
-
-    #[inline]
-    pub fn push(&mut self, entry: (u32, u8, u32)) {
-        match self {
-            Self::Empty => *self = Self::One([entry]),
-            Self::One(arr) => {
-                let first = arr[0];
-                let mut v = Vec::with_capacity(4);
-                v.push(first);
-                v.push(entry);
-                *self = Self::Many(Box::new(v));
-            }
-            Self::Many(v) => v.push(entry),
-        }
-    }
-
-    #[inline]
-    pub fn truncate(&mut self, len: usize) {
-        match self {
-            Self::Empty => {}
-            Self::One(_) => {
-                if len == 0 {
-                    *self = Self::Empty;
-                }
-            }
-            Self::Many(v) => {
-                v.truncate(len);
-                if v.is_empty() {
-                    *self = Self::Empty;
-                } else if v.len() == 1 {
-                    *self = Self::One([v[0]]);
-                }
-            }
-        }
-    }
-
-    #[inline]
-    pub fn retain<F: FnMut(&(u32, u8, u32)) -> bool>(&mut self, mut f: F) {
-        match self {
-            Self::Empty => {}
-            Self::One(arr) => {
-                if !f(&arr[0]) {
-                    *self = Self::Empty;
-                }
-            }
-            Self::Many(v) => {
-                v.retain(f);
-                if v.is_empty() {
-                    *self = Self::Empty;
-                } else if v.len() == 1 {
-                    *self = Self::One([v[0]]);
-                }
-            }
-        }
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -584,7 +488,7 @@ impl ShapeTable {
             || root.prop_count != 0
             || root.flags != shape.flags
             || root.transitions.len() > DICT_PROPERTY_THRESHOLD as usize
-            || !root.transitions.as_slice().contains(&(key, PROP_DEFAULT, id))
+            || root.transitions.lookup(key, PROP_DEFAULT) != Some(id)
         {
             return None;
         }
@@ -767,11 +671,12 @@ impl ShapeTable {
             return None;
         }
         // Enforce the limit even when another receiver already created this edge.
-        for &(k, a, child) in self.shapes[parent_id as usize].transitions.as_slice() {
-            if k == key && a == attrs {
-                let slot = self.shapes[child as usize].slot;
-                return Some((child, slot));
-            }
+        if let Some(child) = self.shapes[parent_id as usize]
+            .transitions
+            .lookup(key, attrs)
+        {
+            let slot = self.shapes[child as usize].slot;
+            return Some((child, slot));
         }
         let mut parent_flags = self.shapes[parent_id as usize].flags;
         if (attrs & PROP_ACCESSOR) != 0 {
@@ -814,8 +719,22 @@ impl ShapeTable {
                         (parent_count as usize) + 4,
                         FxBuildHasher,
                     );
-                    for (k, d) in self.own_keys_in_order(parent_id) {
-                        map.insert(k, d);
+                    let mut cur = parent_id;
+                    while cur > 1 {
+                        let sh = &self.shapes[cur as usize];
+                        if let Some(ref amap) = sh.prop_map {
+                            for (&k, &d) in amap.iter() {
+                                map.entry(k).or_insert(d);
+                            }
+                            break;
+                        }
+                        if sh.key != u32::MAX {
+                            map.entry(sh.key).or_insert(PropDesc {
+                                slot: sh.slot,
+                                attrs: sh.attrs,
+                            });
+                        }
+                        cur = sh.parent;
                     }
                     map.insert(key, PropDesc { slot, attrs });
                     Some(Box::new(map))

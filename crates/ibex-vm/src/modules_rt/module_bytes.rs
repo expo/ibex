@@ -338,6 +338,53 @@ impl HeaderVerifiedModule {
     }
 }
 
+/// A Stage-1 [`HeaderVerifiedModule`] paired with a private whole-module Stage-2 completion
+/// flag. Calling [`Self::verify`] eagerly Stage-2 verifies the exact same immutable module bytes
+/// and publishes completion so any `LoadedModule` running lazily from a clone can upgrade to
+/// `preverified = true` without blocking or `unsafe`.
+///
+/// @ref LLP 0001#34-bytecode-isa-and-musttail-dispatch -- safe async Stage-2 verification handoff
+#[derive(Clone, Debug)]
+pub struct BgVerifiedModule {
+    hv: HeaderVerifiedModule,
+    verified: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl BgVerifiedModule {
+    pub fn new(hv: HeaderVerifiedModule) -> Self {
+        Self {
+            hv,
+            verified: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
+    }
+
+    #[inline]
+    pub fn header_verified(&self) -> &HeaderVerifiedModule {
+        &self.hv
+    }
+
+    #[inline]
+    pub fn is_verified(&self) -> bool {
+        self.verified.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn into_parts(
+        self,
+    ) -> (HeaderVerifiedModule, Arc<std::sync::atomic::AtomicBool>) {
+        (self.hv, self.verified)
+    }
+
+    /// Eagerly Stage-2 verify every function in this module and publish completion to any
+    /// `LoadedModule` holding a clone of this handle.
+    pub fn verify(&self) -> Result<crate::VerifiedModule, crate::vm::VmError> {
+        let vm_mod = crate::VerifiedModule::from_header_verified(self.hv.clone())?;
+        self.verified
+            .store(true, std::sync::atomic::Ordering::Release);
+        Ok(vm_mod)
+    }
+}
+
 impl From<Vec<u8>> for ModuleBytes {
     fn from(v: Vec<u8>) -> Self {
         let buf: Arc<[u8]> = Arc::from(v.into_boxed_slice());

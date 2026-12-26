@@ -12,7 +12,7 @@
 use crate::abi::{ArrTmplEntry, ObjTmplEntry};
 use crate::modules_rt::{LoadedModule, ModuleBytes};
 use crate::vm::{Vm, VmError};
-use ibex_bc::{CapManifest, IbcHeader, VerifyCache, verify_function_cached};
+use ibex_bc::{CapManifest, IbcHeader, VerifyCache, verify_module_all};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
@@ -122,24 +122,34 @@ impl VerifiedModule {
         } else {
             HashSet::new()
         };
-        let mut verify_cache = VerifyCache::new(nf);
-        for i in 0..nf {
-            let meta = view
-                .function_meta(i as u32)
-                .ok_or_else(|| VmError::Verify(format!("missing meta for fn#{i}")))?;
-            if check_pkgs
-                && meta.package_str != u32::MAX
-                && let Some(p) = view.string_to_rust(meta.package_str)
-            {
-                distinct_pkgs.insert(p);
+        if verify {
+            verify_module_all(&view).map_err(|e| VmError::Verify(e.to_string()))?;
+            if check_pkgs {
+                for i in 0..nf {
+                    let meta = view
+                        .function_meta_no_exc(i as u32)
+                        .ok_or_else(|| VmError::Verify(format!("missing meta for fn#{i}")))?;
+                    if meta.package_str != u32::MAX
+                        && let Some(p) = view.string_to_rust(meta.package_str)
+                    {
+                        distinct_pkgs.insert(p);
+                    }
+                }
             }
-            // @ref LLP 0007.012#2.3 — only a complete child proof from this traversal counts.
-            if verify && !verify_cache.verified_child(i as u32) {
-                verify_function_cached(&view, i as u32, &mut verify_cache)
-                    .map_err(|e| VmError::Verify(e.to_string()))?;
-            }
-            if view.function_code(&meta).is_none() {
-                return Err(VmError::Verify(format!("fn#{i} code out of bounds")));
+        } else {
+            for i in 0..nf {
+                let meta = view
+                    .function_meta_no_exc(i as u32)
+                    .ok_or_else(|| VmError::Verify(format!("missing meta for fn#{i}")))?;
+                if check_pkgs
+                    && meta.package_str != u32::MAX
+                    && let Some(p) = view.string_to_rust(meta.package_str)
+                {
+                    distinct_pkgs.insert(p);
+                }
+                if view.function_code(&meta).is_none() {
+                    return Err(VmError::Verify(format!("fn#{i} code out of bounds")));
+                }
             }
         }
 
@@ -234,6 +244,7 @@ impl Vm {
                 arr_tmpl_doubles: HashMap::new(),
                 verify_cache: VerifyCache::new(0),
                 preverified: true,
+                bg_verified: None,
                 #[cfg(feature = "aot-turns")]
                 turn_image: Default::default(),
                 entry_func: inner.entry_func,
@@ -925,5 +936,144 @@ mod tests {
         vm.run_loaded_module_stepped().expect("run");
         let ok = vm.get_global("__lazy_res");
         assert_eq!(vm.format_value(ok), "true,true,true,true,true,true,true,true");
+    }
+
+    #[test]
+    fn bg_verified_module_failed_verify_stays_lazy_and_rejects_bad_fn() {
+        // fn#0 (entry) is valid and returns 7; fn#1 (uncalled) escapes a raw UpvalCell.
+        let mut mb = ModuleBuilder::new();
+        let n0 = mb.intern_string("main");
+        let n1 = mb.intern_string("bad");
+
+        let mut e0 = Emitter::new();
+        e0.emit_u8_i8(Opcode::LoadI8, 0, 7);
+        e0.emit_u8(Opcode::Ret, 0);
+        let f0 = mb.add_function(FuncBuild {
+            name_str: n0,
+            num_regs: 1,
+            num_params: 0,
+            num_ics: 0,
+            num_upvalues: 0,
+            flags: 0,
+            code: e0.finish(),
+            handlers: vec![],
+        });
+
+        let mut e1 = Emitter::new();
+        e1.emit_u8(Opcode::LoadZero, 0);
+        e1.emit_u8_u8(Opcode::NewCell, 1, 0);
+        e1.emit_u8(Opcode::Ret, 1);
+        let f1 = mb.add_function(FuncBuild {
+            name_str: n1,
+            num_regs: 2,
+            num_params: 0,
+            num_ics: 0,
+            num_upvalues: 0,
+            flags: 0,
+            code: e1.finish(),
+            handlers: vec![],
+        });
+        mb.set_entry(u32::from(f0));
+        let bytes = mb.finish();
+
+        let hv = crate::modules_rt::HeaderVerifiedModule::verify(bytes.into()).unwrap();
+        let bg = crate::modules_rt::BgVerifiedModule::new(hv);
+        let mut vm = Vm::new(VmConfig::default()).unwrap();
+        let res = vm
+            .run_bg_verified_script_bytes(bg.clone(), false, Value::UNDEFINED)
+            .unwrap();
+        assert_eq!(res.as_f64(), Some(7.0));
+        assert!(!vm.modules[0].preverified);
+
+        assert!(bg.verify().is_err());
+        assert!(!bg.is_verified());
+        assert!(!vm.modules[0].preverified);
+        assert!(vm.ensure_verified_in(0, u32::from(f1)).is_err());
+        assert!(!vm.modules[0].preverified);
+    }
+
+    #[test]
+    fn bg_verified_module_late_verify_upgrades_preverified_and_clears_flag() {
+        let mut mb = ModuleBuilder::new();
+        let n0 = mb.intern_string("main");
+        let n1 = mb.intern_string("helper");
+
+        let mut e0 = Emitter::new();
+        e0.emit_u8_i8(Opcode::LoadI8, 0, 11);
+        e0.emit_u8(Opcode::Ret, 0);
+        let f0 = mb.add_function(FuncBuild {
+            name_str: n0,
+            num_regs: 1,
+            num_params: 0,
+            num_ics: 0,
+            num_upvalues: 0,
+            flags: 0,
+            code: e0.finish(),
+            handlers: vec![],
+        });
+
+        let mut e1 = Emitter::new();
+        e1.emit_u8_i8(Opcode::LoadI8, 0, 42);
+        e1.emit_u8(Opcode::Ret, 0);
+        let f1 = mb.add_function(FuncBuild {
+            name_str: n1,
+            num_regs: 1,
+            num_params: 0,
+            num_ics: 0,
+            num_upvalues: 0,
+            flags: 0,
+            code: e1.finish(),
+            handlers: vec![],
+        });
+        mb.set_entry(u32::from(f0));
+        let bytes = mb.finish();
+
+        let hv = crate::modules_rt::HeaderVerifiedModule::verify(bytes.into()).unwrap();
+        let bg = crate::modules_rt::BgVerifiedModule::new(hv);
+        let mut vm = Vm::new(VmConfig::default()).unwrap();
+        let res = vm
+            .run_bg_verified_script_bytes(bg.clone(), false, Value::UNDEFINED)
+            .unwrap();
+        assert_eq!(res.as_f64(), Some(11.0));
+        assert!(!vm.modules[0].preverified);
+        assert!(vm.modules[0].bg_verified.is_some());
+
+        bg.verify().unwrap();
+        assert!(bg.is_verified());
+        vm.ensure_verified_in(0, u32::from(f1)).unwrap();
+        assert!(vm.modules[0].preverified);
+        assert!(vm.modules[0].bg_verified.is_none());
+    }
+
+    #[test]
+    fn fast_descriptor_validation_preserves_get_before_set_error_order() {
+        let src = r#"
+            function check(desc) {
+                try {
+                    Object.defineProperty({}, 'x', desc);
+                    return 'ok';
+                } catch (e) {
+                    return e.message;
+                }
+            }
+            globalThis.__desc_order = check({ get: 1, set: 1 }) + '|' + check({ set: 1, get: 1 });
+        "#;
+        let ibc = ibex_compile::compile_source(
+            src,
+            &ibex_compile::CompileOptions {
+                is_script: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut vm = Vm::new(VmConfig {
+            lockdown: false,
+            ..Default::default()
+        })
+        .unwrap();
+        vm.run_module(ibc).unwrap();
+        let val = vm.get_global("__desc_order");
+        let got = vm.format_value(val);
+        assert_eq!(got, "Getter must be a function|Getter must be a function");
     }
 }

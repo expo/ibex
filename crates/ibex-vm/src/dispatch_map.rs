@@ -113,7 +113,8 @@ impl DispatchMap {
 ///
 /// Returns `Some(true)` if proven disjoint (or identically shared) without touching the
 /// demand-zeroed dispatch map, `Some(false)` if invalid, or `None` if unsorted so the
-/// caller falls back to [`disjoint_bodies`].
+/// caller tries [`sorted_vec_disjoint_bodies`] (bounded by `free / 4`) before falling
+/// back to [`disjoint_bodies`].
 fn sorted_disjoint_bodies(size: usize, functions: impl Iterator<Item = (u32, u32)>) -> Option<bool> {
     let mut has_prev = false;
     let mut prev_off = 0usize;
@@ -147,6 +148,54 @@ fn sorted_disjoint_bodies(size: usize, functions: impl Iterator<Item = (u32, u32
         has_prev = true;
         prev_off = off;
         prev_end = end;
+    }
+    Some(true)
+}
+
+/// Zero-write disjointness check for modules with out-of-order or deduplicated function bodies
+/// (e.g. `ibex-bc` exact bytecode body deduplication, where identical bodies share an earlier
+/// `code_off`). Allocates only a temporary `(code_off, code_len)` slice bounded by `max_bytes`
+/// so untouched pages of demand-zeroed `DispatchWords` remain unallocated in physical RAM.
+fn sorted_vec_disjoint_bodies(
+    size: usize,
+    nf: usize,
+    max_bytes: usize,
+    functions: impl Iterator<Item = (u32, u32)>,
+) -> Option<bool> {
+    let needed = nf.checked_mul(size_of::<(u32, u32)>())?;
+    if needed > max_bytes {
+        return None;
+    }
+    let mut spans: Vec<(u32, u32)> = Vec::new();
+    spans.try_reserve_exact(nf).ok()?;
+    for (offset, length) in functions {
+        let Some(end) = offset.checked_add(length) else {
+            return Some(false);
+        };
+        if end as usize > size {
+            return Some(false);
+        }
+        if length != 0 {
+            spans.push((offset, length));
+        }
+    }
+    spans.sort_unstable();
+    let mut prev: Option<(usize, usize)> = None;
+    for (offset, length) in spans {
+        let off = offset as usize;
+        let end = off + length as usize;
+        if let Some((poff, pend)) = prev {
+            if off == poff {
+                if end != pend {
+                    return Some(false);
+                }
+                continue;
+            }
+            if off < pend {
+                return Some(false);
+            }
+        }
+        prev = Some((off, end));
     }
     Some(true)
 }
@@ -209,8 +258,9 @@ pub(crate) fn init_verified_function(
 // @ref LLP 0007.012#2.3 — verification proves instruction boundaries within
 // each body. Here one table spans *all* bodies. Equal spans can share the
 // same handlers, but a partial overlap could let an operand word serve as a
-// jump target. Prove disjointness before publishing anything. Use the map
-// itself as scratch so no temporary vector depends on the function count.
+// jump target. Prove disjointness before publishing anything. Used as the
+// final fallback when both `sorted_disjoint_bodies` and the `free / 4`-bounded
+// `sorted_vec_disjoint_bodies` check decline, using the map itself as scratch.
 fn disjoint_bodies(ends: &mut [usize], functions: impl Iterator<Item = (u32, u32)>) -> bool {
     for (offset, length) in functions {
         let Some(end) = offset.checked_add(length) else {
@@ -324,14 +374,20 @@ impl Vm {
         words.write(size + 1, (count - size - 2) * size_of::<usize>());
         let view = m.view();
         let bodies = (0..m.num_functions()).map(|i| {
-            let f = view.function_meta(i as u32).unwrap();
+            let f = view.function_meta_no_exc(i as u32).unwrap();
             (f.code_off, f.code_len)
         });
-        let valid = match sorted_disjoint_bodies(size, bodies) {
-            Some(ok) => ok,
-            None => {
+        let valid = sorted_disjoint_bodies(size, bodies)
+            .or_else(|| {
                 let bodies = (0..m.num_functions()).map(|i| {
-                    let f = view.function_meta(i as u32).unwrap();
+                    let f = view.function_meta_no_exc(i as u32).unwrap();
+                    (f.code_off, f.code_len)
+                });
+                sorted_vec_disjoint_bodies(size, m.num_functions(), free / 4, bodies)
+            })
+            .unwrap_or_else(|| {
+                let bodies = (0..m.num_functions()).map(|i| {
+                    let f = view.function_meta_no_exc(i as u32).unwrap();
                     (f.code_off, f.code_len)
                 });
                 // SAFETY: `words` is freshly allocated and not yet exposed to C; `1 + size < count`.
@@ -341,8 +397,7 @@ impl Vm {
                     scratch.fill(0);
                 }
                 ok
-            }
-        };
+            });
         if !valid {
             self.heap.release_aux(bytes);
             return None;
@@ -386,7 +441,7 @@ pub(crate) unsafe extern "C" fn ibex_dispatch_map_init_verified(
     let overwrite = words.read(0).unwrap_or(0) != 0;
     for (fid, f) in m.funcs.iter().enumerate() {
         if !f.code.is_null()
-            && let Some(meta) = view.function_meta(fid as u32)
+            && let Some(meta) = view.function_meta_no_exc(fid as u32)
         {
             fill_function_slice(words, code, meta.code_off, meta.code_len, &init_slice, overwrite);
         }
@@ -703,6 +758,39 @@ mod tests {
         }
         assert!(vm.map_dispatch().is_some(), "expected promotion after warmup");
         assert!(vm.dispatch_map_bytes > 0);
+    }
+
+    #[test]
+    fn sorted_vec_disjoint_bodies_accepts_exact_dedup_and_rejects_overlaps() {
+        // Exact deduplicated identical bodies (same offset and length) are allowed.
+        let dedup = [(0u32, 12u32), (12, 8), (0, 12), (20, 4), (24, 0)];
+        assert_eq!(
+            sorted_vec_disjoint_bodies(32, dedup.len(), 1024, dedup.into_iter()),
+            Some(true)
+        );
+        // Same start offset with different length must be rejected.
+        let mismatch = [(0u32, 12u32), (0, 10)];
+        assert_eq!(
+            sorted_vec_disjoint_bodies(32, mismatch.len(), 1024, mismatch.into_iter()),
+            Some(false)
+        );
+        // Partial overlap must be rejected.
+        let overlap = [(0u32, 12u32), (8, 8)];
+        assert_eq!(
+            sorted_vec_disjoint_bodies(32, overlap.len(), 1024, overlap.into_iter()),
+            Some(false)
+        );
+        // Out-of-bounds body must be rejected.
+        let oob = [(28u32, 8u32)];
+        assert_eq!(
+            sorted_vec_disjoint_bodies(32, oob.len(), 1024, oob.into_iter()),
+            Some(false)
+        );
+        // Budget cap respected (`nf * 8 > max_bytes` returns `None`).
+        assert_eq!(
+            sorted_vec_disjoint_bodies(32, 4, 16, [(0u32, 4u32); 4].into_iter()),
+            None
+        );
     }
 }
 

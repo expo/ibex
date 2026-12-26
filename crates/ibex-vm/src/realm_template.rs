@@ -82,7 +82,7 @@ pub(super) struct ModuleTemplate {
     declared_caps: HashSet<(String, String)>,
     mod_strings: Vec<HeapPtr32>,
     mod_strings_live: Vec<u32>,
-    obj_tmpl_slots: std::collections::HashMap<u16, Box<[SmallValue]>>,
+    obj_tmpl_slots: crate::shape::FxHashMap<u16, Box<[SmallValue]>>,
 }
 
 /// Reusable, immutable snapshot of a compacted intrinsic (or module-warmed) realm for
@@ -697,7 +697,10 @@ impl Vm {
                     #[cfg(feature = "ssa-abi")]
                     edit_rows: m.edit_rows.clone(),
                     entry_func: m.entry_func,
-                    preverified: m.preverified,
+                    preverified: m.preverified
+                        || m.bg_verified
+                            .as_ref()
+                            .is_some_and(|f| f.load(std::sync::atomic::Ordering::Acquire)),
                     declared_caps: m.declared_caps.clone(),
                     mod_strings: self.roots.mod_strings[mid].clone(),
                     mod_strings_live: self.roots.mod_strings_live.get(mid).cloned().unwrap_or_default(),

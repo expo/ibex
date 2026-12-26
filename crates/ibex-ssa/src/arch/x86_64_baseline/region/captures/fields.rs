@@ -255,11 +255,7 @@ pub(super) fn select(
             .shapes
             .get(vm.shapes.root_shape_id())
             .transitions
-            .as_slice()
-            .iter()
-            .find_map(|&(atom, attrs, next)| {
-                (atom == child && attrs == ibex_vm::shape::PROP_DEFAULT).then_some(next)
-            });
+            .lookup(child, ibex_vm::shape::PROP_DEFAULT);
         Some(Pair {
             shape,
             single,

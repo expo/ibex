@@ -173,6 +173,32 @@ impl Vm {
         result
     }
 
+    /// Execute a [`BgVerifiedModule`] lazily without blocking while seamlessly upgrading the
+    /// loaded module to `preverified = true` once background Stage-2 verification finishes.
+    pub fn run_bg_verified_script_bytes(
+        &mut self,
+        module: BgVerifiedModule,
+        checkpoint: bool,
+        argument: Value,
+    ) -> Result<Value, VmError> {
+        let (hv, flag) = module.into_parts();
+        let root = (!argument.is_undefined()).then(|| self.push_root(argument));
+        let result = self.run_module_once(|vm| {
+            vm.run_header_verified_stepped_with(hv, checkpoint, root, |m| {
+                if flag.load(std::sync::atomic::Ordering::Acquire) {
+                    m.preverified = true;
+                    m.verify_cache = VerifyCache::new(0);
+                } else {
+                    m.bg_verified = Some(flag);
+                }
+            })
+        });
+        if let Some(root) = root {
+            self.pop_roots(root);
+        }
+        result
+    }
+
     /// @ref LLP 0019.003#6-source-loader — attach original text before the entry runs,
     /// including when a computed require loads another graph reentrantly.
     #[cfg(feature = "host-source-text")]

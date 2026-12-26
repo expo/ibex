@@ -667,7 +667,11 @@ pub unsafe extern "C" fn ibex_slow_new_object_buf(state: *mut VmState, tmpl_id: 
             raw.add(core::mem::size_of::<ibex_heap::ObjectCell>()) as *mut SmallValue,
             entry.inline_cap as usize,
         );
-        let src = &vm.roots.obj_tmpl_slots[mid][&(tmpl_id as u16)];
+        debug_assert!(!entry.slots.is_null());
+        // SAFETY: `ensure_obj_template` succeeded, so `entry.slots` points at the `inline_cap`
+        // slots of the `Box<[SmallValue]>` owned by `roots.obj_tmpl_slots` (which never replaces
+        // an existing box on map growth or object allocation).
+        let src = core::slice::from_raw_parts(entry.slots, entry.inline_cap as usize);
         dst.copy_from_slice(src);
     }
     if !vm.heap.is_nursery(ptr) {

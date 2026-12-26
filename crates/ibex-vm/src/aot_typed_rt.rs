@@ -220,7 +220,11 @@ pub unsafe extern "C" fn ibex_aot_ty_child(state: *mut VmState, shape: u32, sid:
     if !vm.shapes.is_valid_id(shape) {
         return 0;
     }
-    vm.shapes.get(shape).transitions.as_slice().iter().find(|t| t.0 == atom && t.1 == crate::shape::PROP_DEFAULT).map_or(0, |t| t.2)
+    vm.shapes
+        .get(shape)
+        .transitions
+        .lookup(atom, crate::shape::PROP_DEFAULT)
+        .unwrap_or(0)
 }
 
 /// 1 when assigning `sid` on an instance whose prototype chain starts at `proto` just adds an

@@ -53,7 +53,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 mod module_bytes;
-pub use module_bytes::{HeaderVerifiedModule, ModuleBytes, WeakModuleBytes};
+pub use module_bytes::{BgVerifiedModule, HeaderVerifiedModule, ModuleBytes, WeakModuleBytes};
 mod profile;
 pub use profile::RuntimeProfile;
 
@@ -184,9 +184,12 @@ pub struct LoadedModule {
     pub arr_tmpls: Box<[ArrTmplEntry]>,
     pub arr_tmpl_doubles: HashMap<u16, Arc<[f64]>>,
     pub verify_cache: VerifyCache,
-    /// True only when an AOT standalone binary has passed compile-time whole-module
-    /// `verify_function_cached` + startup `fnv1a64` content-hash authentication.
+    /// True once every function in this module is known to have passed Stage-2 verification:
+    /// a `VerifiedModule`, a finished [`BgVerifiedModule`] handoff, or an AOT binary with
+    /// startup `fnv1a64` content-hash authentication. Skips lazy per-function verification.
     pub preverified: bool,
+    /// Optional whole-module Stage-2 completion flag from [`BgVerifiedModule`].
+    pub(crate) bg_verified: Option<Arc<std::sync::atomic::AtomicBool>>,
     // @ref LLP 0037.000#113 — compare immutable bytes once per loaded module.
     #[cfg(feature = "aot-turns")]
     pub(crate) turn_image: std::sync::OnceLock<(usize, ModuleBytes)>,
@@ -229,6 +232,7 @@ pub struct LoadedModule {
 mod access;
 mod execution;
 pub(crate) mod ic_arena;
+mod templates;
 use ic_arena::{IcArena, alloc_zeroed_boxed_slice};
 
 impl Vm {
@@ -405,7 +409,9 @@ impl Vm {
         let mod_id = self.modules.len() as u32;
         self.roots.mod_strings.push(vec![HeapPtr32::NULL; num_strings]);
         self.roots.mod_strings_live.push(Vec::new());
-        self.roots.obj_tmpl_slots.push(HashMap::new());
+        self.roots
+            .obj_tmpl_slots
+            .push(crate::shape::FxHashMap::default());
         self.modules.push(loaded);
         self.activate_module(mod_id);
         mod_id
@@ -497,6 +503,7 @@ impl Vm {
                 arr_tmpl_doubles: HashMap::new(),
                 verify_cache: VerifyCache::new(nf),
                 preverified: false,
+                bg_verified: None,
                 #[cfg(feature = "aot-turns")]
                 turn_image: Default::default(),
                 entry_func,
@@ -534,28 +541,22 @@ impl Vm {
         if let Some(atom) = self.modules[mid].mod_str_atom(idx) {
             return Some(atom);
         }
-        let mut short_buf = [0u8; 256];
-        let raw = self.modules[mid].copy_or_ref_string_entry(mod_str_id, &mut short_buf);
-        let atom = match raw {
-            access::ModStrRef::Short(len) => {
-                let s = core::str::from_utf8(&short_buf[..len]).unwrap_or("");
-                self.roots.atoms.try_intern(&mut self.heap, s).ok()?
-            }
-            access::ModStrRef::Long(bytes, start, end, is_two_byte) => {
-                let raw_slice = &bytes[start..end];
-                if !is_two_byte {
-                    let s = core::str::from_utf8(raw_slice).unwrap_or("");
-                    self.roots.atoms.try_intern(&mut self.heap, s).ok()?
-                } else {
-                    let units: Vec<u16> = raw_slice
-                        .as_chunks::<2>()
-                        .0
-                        .iter()
-                        .map(|&c| u16::from_le_bytes(c))
-                        .collect();
-                    self.roots.atoms.try_intern_utf16(&mut self.heap, &units).ok()?
-                }
-            }
+        let se = self.modules[mid]
+            .view()
+            .string_entry(mod_str_id)
+            .expect("verified str id");
+        let atom = if !se.is_two_byte {
+            let s = core::str::from_utf8(se.raw).unwrap_or("");
+            self.roots.atoms.try_intern(&mut self.heap, s).ok()?
+        } else {
+            let units: Vec<u16> = se
+                .raw
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&c| u16::from_le_bytes(c))
+                .collect();
+            self.roots.atoms.try_intern_utf16(&mut self.heap, &units).ok()?
         };
         self.modules[mid].set_mod_str_atom(idx, atom);
         Some(atom)
@@ -613,115 +614,6 @@ impl Vm {
         };
         self.roots.set_mod_string(mid, idx, ptr);
         Ok(ptr)
-    }
-
-    /// Lazily materialize an object literal template for inline `NewObjectWithBuffer`.
-    pub fn ensure_obj_template(&mut self, tmpl_id: u16) -> Result<(), OutOfMemory> {
-        let mid = self.active_module as usize;
-        let idx = tmpl_id as usize;
-        if self.modules[mid].obj_tmpls[idx].ready != 0 {
-            return Ok(());
-        }
-        let entries = {
-            let m = &self.modules[mid];
-            m.view().obj_template(tmpl_id).expect("verified obj tmpl")
-        };
-        let mut shape_id = self.shapes.root_shape_id();
-        let slot_count = entries.len() as u16;
-        let inline_cap = slot_count.max(4);
-        let alloc_bytes = ibex_heap::object_size(inline_cap) as u32;
-        let saved = self.roots.handles.len();
-        for (str_id, lit) in entries {
-            let Some(atom) = self.resolve_mod_atom(str_id) else {
-                self.pop_roots(saved);
-                return Err(OutOfMemory);
-            };
-            if let Some((next_shape, _slot)) =
-                self.shapes.transition_add(shape_id, atom, crate::shape::PROP_DEFAULT)
-            {
-                shape_id = next_shape;
-            }
-            let val = match lit {
-                LiteralConst::Undefined => Value::UNDEFINED,
-                LiteralConst::Null => Value::NULL,
-                LiteralConst::Bool(b) => Value::from_bool(b),
-                LiteralConst::F64(n) => Value::from_f64(n),
-                LiteralConst::Str(sid) => {
-                    let sptr = self.get_mod_string(sid)?;
-                    Value::from_string(sptr)
-                }
-            };
-            self.push_root(val);
-        }
-        let boxed = vec![SmallValue::EMPTY; inline_cap as usize].into_boxed_slice();
-        let slots_ptr = boxed.as_ptr();
-        self.roots.obj_tmpl_slots[mid].insert(tmpl_id, boxed);
-        for i in 0..(slot_count as usize) {
-            let val = self.root_at(saved + i);
-            let sv = match self.pack_small_value(val) {
-                Ok(sv) => sv,
-                Err(e) => {
-                    self.roots.obj_tmpl_slots[mid].remove(&tmpl_id);
-                    self.pop_roots(saved);
-                    return Err(e);
-                }
-            };
-            self.roots.obj_tmpl_slots[mid]
-                .get_mut(&tmpl_id)
-                .unwrap()[i] = sv;
-            if sv.as_ptr().is_some_and(|p| self.heap.is_nursery(p))
-                && self.roots.obj_tmpl_slots_young.last() != Some(&(mid as u32, tmpl_id))
-            {
-                self.roots.obj_tmpl_slots_young.push((mid as u32, tmpl_id));
-            }
-        }
-        self.pop_roots(saved);
-        self.modules[mid].obj_tmpls[idx] = ObjTmplEntry {
-            slots: slots_ptr,
-            shape_id,
-            inline_cap,
-            slot_count,
-            alloc_bytes,
-            ready: 1,
-        };
-        Ok(())
-    }
-
-    /// Lazily materialize an all-numeric array literal template for inline `NewArrayWithBuffer`.
-    pub fn ensure_arr_template(&mut self, tmpl_id: u16) {
-        let mid = self.active_module as usize;
-        let idx = tmpl_id as usize;
-        if self.modules[mid].arr_tmpls[idx].ready != 0 {
-            return;
-        }
-        let entries = {
-            let m = &self.modules[mid];
-            m.view().arr_template(tmpl_id).expect("verified arr tmpl")
-        };
-        let m = &mut self.modules[mid];
-        if entries.len() <= 16 && entries.iter().all(|e| matches!(e, LiteralConst::F64(_))) {
-            let mut doubles = Vec::with_capacity(entries.len());
-            for e in entries {
-                if let LiteralConst::F64(n) = e {
-                    doubles.push(n);
-                }
-            }
-            let elem_count = doubles.len() as u32;
-            let cap = elem_count.max(4);
-            let da_bytes = ((16u32 + cap * 8u32) + 7u32) & !7u32;
-            let boxed: Arc<[f64]> = Arc::from(doubles.into_boxed_slice());
-            let ptr = boxed.as_ptr();
-            m.arr_tmpl_doubles.insert(tmpl_id, boxed);
-            m.arr_tmpls[idx] = ArrTmplEntry {
-                doubles: ptr,
-                elem_count,
-                cap,
-                da_bytes,
-                ready: 1,
-            };
-        } else {
-            m.arr_tmpls[idx].ready = 2;
-        }
     }
 
     pub fn lookup_exception_handler(&self, fn_id: u32, pc: u32) -> Option<ExceptionHandler> {

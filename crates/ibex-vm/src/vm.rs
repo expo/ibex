@@ -60,7 +60,7 @@ pub struct VmRoots {
     pub(crate) mod_strings: Vec<Vec<HeapPtr32>>,
     pub(crate) mod_strings_live: Vec<Vec<u32>>,
     pub(crate) mod_strings_young: Vec<(u32, u32)>,
-    pub(crate) obj_tmpl_slots: Vec<std::collections::HashMap<u16, Box<[SmallValue]>>>,
+    pub(crate) obj_tmpl_slots: Vec<crate::shape::FxHashMap<u16, Box<[SmallValue]>>>,
     pub(crate) obj_tmpl_slots_young: Vec<(u32, u16)>,
     pub(crate) in_minor_gc: bool,
     pub(crate) in_gc: bool,

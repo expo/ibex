@@ -358,25 +358,66 @@ pub(crate) fn try_fast_parse_descriptor(
     }
     let sh = hdr.extra;
     let cage = vm.heap.cage_base();
-    let (has_enumerable, enumerable) = match vm.shapes.lookup(sh, vm.wk.enumerable) {
-        Some(d) => (true, unsafe { value_to_bool(cage, read_own_slot(vm, dp, d.slot)) }),
+    let (mut enum_slot, mut cfg_slot, mut val_slot, mut writ_slot, mut get_slot, mut set_slot) =
+        (None, None, None, None, None, None);
+    let sh_ref = vm.shapes.get(sh);
+    if !vm.shapes.is_dict(sh) && sh_ref.prop_map.is_none() && sh_ref.prop_count <= 6 {
+        // Single-pass walk over the 1..=6 shape chain to collect descriptor slots without
+        // 6 separate shape lookups; validation still runs in specification order below.
+        let wk_enum = vm.wk.enumerable;
+        let wk_cfg = vm.wk.configurable;
+        let wk_val = vm.wk.value;
+        let wk_writ = vm.wk.writable;
+        let wk_get = vm.wk.get;
+        let wk_set = vm.wk.set;
+        let mut cur = sh;
+        while cur > 1 {
+            let s = vm.shapes.get(cur);
+            let k = s.key;
+            let slot = s.slot;
+            cur = s.parent;
+            if k == wk_enum {
+                enum_slot = Some(slot);
+            } else if k == wk_cfg {
+                cfg_slot = Some(slot);
+            } else if k == wk_val {
+                val_slot = Some(slot);
+            } else if k == wk_writ {
+                writ_slot = Some(slot);
+            } else if k == wk_get {
+                get_slot = Some(slot);
+            } else if k == wk_set {
+                set_slot = Some(slot);
+            }
+        }
+    } else {
+        enum_slot = vm.shapes.lookup(sh, vm.wk.enumerable).map(|d| d.slot);
+        cfg_slot = vm.shapes.lookup(sh, vm.wk.configurable).map(|d| d.slot);
+        val_slot = vm.shapes.lookup(sh, vm.wk.value).map(|d| d.slot);
+        writ_slot = vm.shapes.lookup(sh, vm.wk.writable).map(|d| d.slot);
+        get_slot = vm.shapes.lookup(sh, vm.wk.get).map(|d| d.slot);
+        set_slot = vm.shapes.lookup(sh, vm.wk.set).map(|d| d.slot);
+    }
+
+    let (has_enumerable, enumerable) = match enum_slot {
+        Some(slot) => (true, unsafe { value_to_bool(cage, read_own_slot(vm, dp, slot)) }),
         None => (false, false),
     };
-    let (has_configurable, configurable) = match vm.shapes.lookup(sh, vm.wk.configurable) {
-        Some(d) => (true, unsafe { value_to_bool(cage, read_own_slot(vm, dp, d.slot)) }),
+    let (has_configurable, configurable) = match cfg_slot {
+        Some(slot) => (true, unsafe { value_to_bool(cage, read_own_slot(vm, dp, slot)) }),
         None => (false, false),
     };
-    let (has_value, value) = match vm.shapes.lookup(sh, vm.wk.value) {
-        Some(d) => (true, read_own_slot(vm, dp, d.slot)),
+    let (has_value, value) = match val_slot {
+        Some(slot) => (true, read_own_slot(vm, dp, slot)),
         None => (false, Value::UNDEFINED),
     };
-    let (has_writable, writable) = match vm.shapes.lookup(sh, vm.wk.writable) {
-        Some(d) => (true, unsafe { value_to_bool(cage, read_own_slot(vm, dp, d.slot)) }),
+    let (has_writable, writable) = match writ_slot {
+        Some(slot) => (true, unsafe { value_to_bool(cage, read_own_slot(vm, dp, slot)) }),
         None => (false, false),
     };
-    let (has_get, get) = match vm.shapes.lookup(sh, vm.wk.get) {
-        Some(d) => {
-            let g = read_own_slot(vm, dp, d.slot);
+    let (has_get, get) = match get_slot {
+        Some(slot) => {
+            let g = read_own_slot(vm, dp, slot);
             if !g.is_undefined() && !is_callable(vm, g) {
                 return Err(vm.make_type_error("Getter must be a function"));
             }
@@ -384,13 +425,13 @@ pub(crate) fn try_fast_parse_descriptor(
         }
         None => (false, Value::UNDEFINED),
     };
-    let (has_set, set) = match vm.shapes.lookup(sh, vm.wk.set) {
-        Some(d) => {
-            let s = read_own_slot(vm, dp, d.slot);
-            if !s.is_undefined() && !is_callable(vm, s) {
+    let (has_set, set) = match set_slot {
+        Some(slot) => {
+            let sv = read_own_slot(vm, dp, slot);
+            if !sv.is_undefined() && !is_callable(vm, sv) {
                 return Err(vm.make_type_error("Setter must be a function"));
             }
-            (true, s)
+            (true, sv)
         }
         None => (false, Value::UNDEFINED),
     };

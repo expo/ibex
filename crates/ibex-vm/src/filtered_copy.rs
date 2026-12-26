@@ -53,10 +53,7 @@ fn layout(vm: &Vm, source: u32, proto: u32, excluded: &[u32]) -> Option<u64> {
             .shapes
             .get(result)
             .transitions
-            .as_slice()
-            .iter()
-            .find(|&&(k, attrs, _)| k == atom && attrs == PROP_DEFAULT)?
-            .2;
+            .lookup(atom, PROP_DEFAULT)?;
         if vm.shapes.lookup(result, atom)?.slot != count {
             return None;
         }
