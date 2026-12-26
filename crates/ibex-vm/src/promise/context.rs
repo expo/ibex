@@ -44,12 +44,12 @@ pub fn set_promise_hook(vm: &mut Vm, hook: Value) -> Result<(), OutOfMemory> {
     Ok(())
 }
 
-/// Whether `async_hooks` promise lifecycle hooks are active in this realm.
+/// Whether `async_hooks` promise lifecycle hooks are active (or a deferred `after` is pending).
 #[inline(always)]
 pub(crate) fn promise_hooks_active(vm: &Vm) -> bool {
     #[cfg(feature = "host-async-context")]
     {
-        vm.promise_hook_atom != 0
+        vm.promise_hook_atom != 0 || vm.deferred_hook_active
     }
     #[cfg(not(feature = "host-async-context"))]
     {

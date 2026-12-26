@@ -105,9 +105,17 @@ function installSuppressedError() {
 function installFinalizers(handle, schedule) {
   const active = new Set();
   const Ref = WeakRef, Group = Set, Index = WeakMap;
+  let promiseSweep;
+  let syncFinalize;
+  if (handle._ctx) {
+    handle._ctx.setPromiseSweep = fn => {
+      promiseSweep = fn;
+      syncFinalize();
+    };
+  }
   function disarm(state) {
     if (!state.cells.size) active.delete(state.owner);
-    if (!active.size) handle.onFinalize = undefined;
+    syncFinalize();
   }
   class FinalizationRegistry {
     #state;
@@ -133,7 +141,13 @@ function installFinalizers(handle, schedule) {
           });
         }
       }
-      if (!active.size) handle.onFinalize = undefined;
+      promiseSweep?.();
+      syncFinalize();
+    }
+    static {
+      syncFinalize = () => {
+        handle.onFinalize = (active.size || promiseSweep) ? FinalizationRegistry.#sweep : undefined;
+      };
     }
     constructor(cleanup) {
       if (typeof cleanup !== "function") throw new TypeError("Expected a cleanup callback");
@@ -155,7 +169,7 @@ function installFinalizers(handle, schedule) {
       state.cells.add(cell);
       if (state.cells.size === 1) {
         active.add(state.owner);
-        handle.onFinalize = FinalizationRegistry.#sweep;
+        syncFinalize();
       }
     }
     unregister(token) {

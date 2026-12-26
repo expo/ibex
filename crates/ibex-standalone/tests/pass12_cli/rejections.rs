@@ -994,11 +994,15 @@ for (const [, did] of paDerived) {
 const paOutRes = detailEvs.find(e => e[0] === 'resolve' && e[1] === paOutId);
 assert.ok(paOutRes && paOutRes[2] !== rootId);
 
-// 7. destroy callback drains collected promise asyncIds on weak-ref sweep
+// 7. destroy callback drains collected promise asyncIds on weak-ref sweep without TickObject spam
 const liveIds = new Set();
 let destroyedCount = 0;
+let tickInits = 0;
 const hDes = ah.createHook({
-  init(id, t) { if (t === 'PROMISE') liveIds.add(id); },
+  init(id, t) {
+    if (t === 'PROMISE') liveIds.add(id);
+    if (t === 'TickObject') tickInits++;
+  },
   destroy(id) {
     if (liveIds.delete(id)) destroyedCount++;
   },
@@ -1007,6 +1011,7 @@ for (let i = 0; i < 32; i++) await Promise.resolve(i);
 process.once('beforeExit', () => {
   hDes.disable();
   assert.ok(destroyedCount > 0, 'expected promise destroy events after GC sweep');
+  assert.equal(tickInits, 0, 'promise destroy sweep must not emit TickObject init events');
   console.log('ok');
 });
 "#,
@@ -1054,6 +1059,79 @@ setTimeout(() => {
         0,
         "ok",
     );
+
+    // 8b. Disabling a hook inside a subclass reaction with a closure `resolve` must still finish
+    // the deferred `after` before the next ordinary job runs (no leaked deferred_hook_active).
+    check(
+        "promise-hooks-subclass-disable-closure-resolve.mjs",
+        r#"
+import assert from 'node:assert/strict';
+import ah from 'node:async_hooks';
+
+class ClosureSub extends Promise {
+  constructor(ex) {
+    super((res, rej) => ex(v => res(v), rej));
+  }
+}
+const als = new ah.AsyncLocalStorage();
+const rootId = ah.executionAsyncId();
+let nextExec = -1, nextStore = 'unset';
+const h = ah.createHook({ before() {}, after() {} }).enable();
+const p = als.run('sub-store', () => Object.setPrototypeOf(Promise.resolve(1), ClosureSub.prototype).then(v => {
+  h.disable();
+  return v + 1;
+}));
+const q = Promise.resolve(10).then(() => {
+  nextExec = ah.executionAsyncId();
+  nextStore = als.getStore();
+});
+assert.equal(await p, 2);
+await q;
+assert.equal(nextExec, rootId);
+assert.equal(nextStore, undefined);
+console.log('ok');
+"#,
+        &[],
+        &[],
+        0,
+        "ok",
+    );
+
+    // 8c. Subclass capability `resolve` throwing while `after` allocates under GC stress must
+    // preserve the rooted error object intact.
+    {
+        let dir = TempDir::new("promise_hook_cap_throw_gc");
+        let entry = dir.path().join("cap-throw.mjs");
+        std::fs::write(
+            &entry,
+            r#"
+import ah from 'node:async_hooks';
+class ThrowingSub extends Promise {
+  constructor(ex) {
+    super((res, rej) => ex(() => { throw new Error('cap-gc-boom'); }, rej));
+  }
+}
+let afterRan = 0;
+const junk = [];
+ah.createHook({
+  after() {
+    afterRan++;
+    for (let i = 0; i < 32; i++) junk.push({ i, s: 'alloc-' + i });
+  },
+}).enable();
+Object.setPrototypeOf(Promise.resolve(1), ThrowingSub.prototype).then(() => 2);
+"#,
+        )
+        .unwrap();
+        let out = crate::compat::trusted(Command::new(ibex_bin()))
+            .env("IBEX_GC_STRESS", "1")
+            .arg(&entry)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("cap-gc-boom"), "{out:?}");
+    }
 
     // 9. Throws from promise hook callbacks are fatal, even with uncaughtException registered.
     for (name, script) in [

@@ -833,7 +833,9 @@ pub(crate) fn drain_microtasks_stepped(
                                 .map_err(|_| VmError::OutOfMemory)?;
                         } else {
                             let hook_val = h_hook.map(|hh| scope.get(hh));
+                            let h_exc = scope.root(exc);
                             finish_job_hook(scope.vm(), hook_val);
+                            let exc = scope.get(h_exc);
                             if job.is_failure_handler
                                 || !report_failure(scope.vm(), exc).map_err(|_| VmError::OutOfMemory)?
                             {
@@ -882,7 +884,9 @@ pub(crate) fn drain_microtasks_stepped(
                                 .map_err(|_| VmError::OutOfMemory)?;
                         } else {
                             let hook_val = h_hook.map(|hh| scope.get(hh));
+                            let h_e = scope.root(e);
                             finish_job_hook(scope.vm(), hook_val);
+                            let e = scope.get(h_e);
                             if !job.is_failure_handler
                                 && report_failure(scope.vm(), e).map_err(|_| VmError::OutOfMemory)?
                             {

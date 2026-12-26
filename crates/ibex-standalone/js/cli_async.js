@@ -42,8 +42,8 @@ export function init(host, handle) {
   const promiseFrames = new WeakMap();
   const promiseStack = [];
   const readFrame = Symbol();
-  const Registry = globalThis.FinalizationRegistry;
-  let promiseRegistry;
+  const Ref = globalThis.WeakRef;
+  const trackedPromises = new Set();
   let destroyHooks = 0;
   let hookFailed = false;
   let nextId = 1;
@@ -190,22 +190,31 @@ export function init(host, handle) {
   }
   function fatalHook(err) {
     // Match Node: an error thrown from an async_hooks promise callback is fatal.
-    if (hookFailed || !ctx.standalone) return;
+    if (hookFailed) return;
     hookFailed = true;
     hooks.clear();
     destroyHooks = 0;
     host.asyncContext(undefined, false);
     try {
       console.error(err?.stack ?? err);
-      ctx.proc.exit(1);
-    } finally { host.exit(1); }
+      if (ctx.standalone) ctx.proc.exit(1);
+    } finally {
+      if (ctx.standalone) host.exit(1);
+    }
+  }
+  function sweepPromises() {
+    for (const entry of trackedPromises) {
+      if (entry.ref.deref() !== undefined) continue;
+      trackedPromises.delete(entry);
+      if (destroyHooks) deferDestroy(entry.id);
+    }
+    if (!trackedPromises.size) ctx.setPromiseSweep?.(undefined);
   }
   function trackPromiseDestroy(promise, id) {
-    if (!destroyHooks || !Registry) return;
-    promiseRegistry ??= new Registry(asyncId => {
-      if (destroyHooks) deferDestroy(asyncId);
-    });
-    promiseRegistry.register(promise, id);
+    if (!destroyHooks || !Ref || !ctx.setPromiseSweep) return;
+    const first = !trackedPromises.size;
+    trackedPromises.add({ref:new Ref(promise), id});
+    if (first) ctx.setPromiseSweep(sweepPromises);
   }
   function promiseInfo(promise) {
     let info = promiseFrames.get(promise);
