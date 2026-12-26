@@ -8,15 +8,14 @@ use crate::builtin_ids::BuiltinId;
 use crate::coerce::{to_number, to_string_val};
 use crate::string::value_to_bool;
 use crate::proxy::is_callable;
+use crate::typed_array::elements;
 use crate::typed_array::{
     is_typed_array_detached, require_typed_array, typed_array_effective_len,
-    typed_array_elem_size, typed_array_get_f64, typed_array_get_val, typed_array_set_f64,
-    typed_array_set_val,
+    typed_array_elem_size, typed_array_get_val, typed_array_set_val,
 };
 use crate::vm::Vm;
 use ibex_heap::{TypedArrayCell, TypedArrayKind};
-use ibex_value::{HeapPtr32, Value};
-use std::cmp::Ordering;
+use ibex_value::Value;
 
 pub fn dispatch(
     vm: &mut Vm,
@@ -63,15 +62,6 @@ fn to_int_or_inf(vm: &mut Vm, v: Value) -> Result<f64, Value> {
     }
 }
 
-fn get_elem_checked(vm: &mut Vm, ptr: HeapPtr32, idx: usize) -> Result<Value, Value> {
-    let ta = unsafe { &*(vm.heap.ptr_to_raw(ptr) as *const TypedArrayCell) };
-    if is_typed_array_detached(vm, ta) {
-        Ok(Value::UNDEFINED)
-    } else {
-        typed_array_get_val(vm, ptr, idx)
-    }
-}
-
 fn ta_at(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value, Value> {
     let (_, _, len) = require_typed_array(vm, this_val, "at")?;
     let saved = vm.push_root(this_val);
@@ -83,7 +73,7 @@ fn ta_at(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value, Value> {
     if k < 0.0 || k >= len as f64 || !k.is_finite() {
         return Ok(Value::UNDEFINED);
     }
-    get_elem_checked(vm, ptr, k as usize)
+    typed_array_get_val(vm, ptr, k as usize)
 }
 
 fn ta_index_of(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value, Value> {
@@ -140,12 +130,8 @@ fn ta_index_of(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value, Va
     if target.is_nan() {
         return Ok(Value::from_f64(-1.0));
     }
-    for i in start..len {
-        if typed_array_get_f64(vm, ptr, i) == target {
-            return Ok(Value::from_f64(i as f64));
-        }
-    }
-    Ok(Value::from_f64(-1.0))
+    let at = elements::index_of(vm, ptr, start..len, false, target);
+    Ok(Value::from_f64(at.map_or(-1.0, |i| i as f64)))
 }
 
 fn ta_last_index_of(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value, Value> {
@@ -202,12 +188,8 @@ fn ta_last_index_of(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Valu
     if target.is_nan() {
         return Ok(Value::from_f64(-1.0));
     }
-    for i in (0..=(k as usize)).rev() {
-        if typed_array_get_f64(vm, ptr, i) == target {
-            return Ok(Value::from_f64(i as f64));
-        }
-    }
-    Ok(Value::from_f64(-1.0))
+    let at = elements::index_of(vm, ptr, 0..k as usize + 1, true, target);
+    Ok(Value::from_f64(at.map_or(-1.0, |i| i as f64)))
 }
 
 fn ta_includes(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value, Value> {
@@ -270,17 +252,16 @@ fn ta_includes(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value, Va
         return Ok(Value::FALSE);
     }
     let target = search_live.as_f64().unwrap();
-    for i in start..scan_end {
-        let v = typed_array_get_f64(vm, ptr, i);
-        if (target.is_nan() && v.is_nan()) || v == target {
-            return Ok(Value::TRUE);
-        }
-    }
-    Ok(Value::FALSE)
+    let range = start..scan_end.max(start);
+    Ok(Value::from_bool(if target.is_nan() {
+        elements::has_nan(vm, ptr, range)
+    } else {
+        elements::index_of(vm, ptr, range, false, target).is_some()
+    }))
 }
 
 fn ta_join(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value, Value> {
-    let (_, _, len) = require_typed_array(vm, this_val, "join")?;
+    let (_, kind, len) = require_typed_array(vm, this_val, "join")?;
     let mut scope = vm.root_scope();
     let h_this = scope.root(this_val);
     let sep = match args.first().copied() {
@@ -289,6 +270,28 @@ fn ta_join(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value, Value>
         Some(v) => to_string_val(scope.vm(), v)?,
     };
     let mut out = String::with_capacity(len.saturating_mul(4));
+    let ptr = scope.get_ptr(h_this);
+    let covered = unsafe {
+        typed_array_effective_len(scope.vm_ref(), &*(scope.vm_ref().heap.ptr_to_raw(ptr) as *const TypedArrayCell))
+    };
+    if !crate::typed_array::is_bigint_typed_array(kind) && covered >= len {
+        let mut out = Vec::with_capacity(len.saturating_mul(4));
+        for (i, n) in elements::numbers(scope.vm_ref(), ptr, len).into_iter().enumerate() {
+            if i > 0 {
+                out.extend_from_slice(sep.as_bytes());
+            }
+            let whole = n as i32;
+            if f64::from(whole) == n {
+                crate::json::write_i64(&mut out, whole.into());
+            } else {
+                out.extend_from_slice(crate::string::format_js_f64(n, &mut crate::string::F64FmtBuffer::new()).as_bytes());
+            }
+        }
+        // SAFETY: a separator and numbers are both UTF-8.
+        let out = unsafe { String::from_utf8_unchecked(out) };
+        let s = scope.vm().alloc_str(&out).map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+        return Ok(Value::from_string(s));
+    }
     for i in 0..len {
         if i > 0 {
             out.push_str(&sep);
@@ -361,7 +364,10 @@ fn ta_copy_within(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value,
 }
 
 fn ta_reverse(vm: &mut Vm, this_val: Value) -> Result<Value, Value> {
-    let (_, _, len) = require_typed_array(vm, this_val, "reverse")?;
+    let (ptr, _, len) = require_typed_array(vm, this_val, "reverse")?;
+    if elements::reverse(vm, ptr, len) {
+        return Ok(this_val);
+    }
     let mut scope = vm.root_scope();
     let h_this = scope.root(this_val);
     for i in 0..(len / 2) {
@@ -380,28 +386,78 @@ fn ta_reverse(vm: &mut Vm, this_val: Value) -> Result<Value, Value> {
     Ok(scope.get(h_this))
 }
 
-#[inline]
-fn compare_ta_numeric(a: f64, b: f64) -> Ordering {
-    match (a.is_nan(), b.is_nan()) {
-        (true, true) => Ordering::Equal,
-        (true, false) => Ordering::Greater,
-        (false, true) => Ordering::Less,
-        (false, false) => {
-            if a < b {
-                Ordering::Less
-            } else if a > b {
-                Ordering::Greater
-            } else if a == 0.0 {
-                match (a.is_sign_negative(), b.is_sign_negative()) {
-                    (true, false) => Ordering::Less,
-                    (false, true) => Ordering::Greater,
-                    _ => Ordering::Equal,
-                }
+/// Sort by a comparison function, which sees the pairs in the order that V8 shows them.
+fn sort_by<T: Copy>(
+    items: &mut [T],
+    mut in_order: impl FnMut(T, T) -> Result<bool, Value>,
+) -> Result<(), Value> {
+    fn merge<T: Copy>(
+        source: &mut [T],
+        target: &mut [T],
+        in_order: &mut impl FnMut(T, T) -> Result<bool, Value>,
+    ) -> Result<(), Value> {
+        let (len, mid) = (source.len(), source.len() / 2);
+        if mid > 1 {
+            merge(&mut target[..mid], &mut source[..mid], in_order)?;
+        }
+        if len - mid > 1 {
+            merge(&mut target[mid..], &mut source[mid..], in_order)?;
+        }
+        let (mut left, mut right) = (0, mid);
+        for out in target {
+            if left < mid && (right == len || in_order(source[left], source[right])?) {
+                *out = source[left];
+                left += 1;
             } else {
-                Ordering::Equal
+                *out = source[right];
+                right += 1;
             }
         }
+        Ok(())
     }
+    if items.len() < 2 {
+        return Ok(());
+    }
+    merge(&mut items.to_vec(), items, &mut in_order)
+}
+
+/// Whether a verified function only returns `a - b` (`false`) or `b - a` (`true`).
+///
+/// @ref LLP 0019.003#34-array-sorting — the same comparators as for arrays
+fn subtracts(code: *const u8) -> Option<bool> {
+    use ibex_bc::Opcode;
+    // SAFETY: verified code holds whole instructions, and one always follows a subtraction.
+    let at = |i: usize| unsafe { *code.add(i) };
+    if at(0) != Opcode::Sub as u8 || at(4) != Opcode::Ret as u8 || at(1) != at(5) {
+        return None;
+    }
+    match (at(2), at(3)) {
+        (0, 1) => Some(false),
+        (1, 0) => Some(true),
+        _ => None,
+    }
+}
+
+pub(crate) fn sort_numbers_by(vm: &mut Vm, items: &mut [f64], cmp_fn: Value) -> Result<(), Value> {
+    let fast = resolve_fast_closure(vm, cmp_fn);
+    if let Some(descending) = fast.and_then(|(_, _, code)| subtracts(code))
+        && !items.iter().any(|n| n.is_nan())
+    {
+        // Equal numbers, such as `-0` and `+0`, keep their order.
+        items.sort_by(|a, b| {
+            let order = a.partial_cmp(b).unwrap_or(core::cmp::Ordering::Equal);
+            if descending { order.reverse() } else { order }
+        });
+        return Ok(());
+    }
+    let mut scope = vm.root_scope();
+    let h_cmp = scope.root(cmp_fn);
+    sort_by(items, |a, b| {
+        let cmp = scope.get(h_cmp);
+        let res = call_iter_cb(scope.vm(), fast, cmp, Value::UNDEFINED, &[Value::from_f64(a), Value::from_f64(b)])?;
+        let d = to_number(scope.vm(), res)?;
+        Ok(d.is_nan() || d <= 0.0)
+    })
 }
 
 pub(crate) fn sort_bigint_typed_array(
@@ -445,59 +501,27 @@ pub(crate) fn sort_bigint_typed_array(
             vals.sort_unstable();
         }
     } else {
-        let n = vals.len();
-        let mut buf = vec![0u64; n];
-        let mut width = 1usize;
-        while width < n {
-            let mut start = 0;
-            while start < n {
-                let mid = (start + width).min(n);
-                let end = (start + 2 * width).min(n);
-                let (mut l, mut r, mut k) = (start, mid, start);
-                while l < mid && r < end {
-                    let a_bi = if signed {
-                        crate::bigint::BigIntVal::from_i64(vals[l] as i64)
-                    } else {
-                        crate::bigint::BigIntVal::from_u64(vals[l])
-                    };
-                    let b_bi = if signed {
-                        crate::bigint::BigIntVal::from_i64(vals[r] as i64)
-                    } else {
-                        crate::bigint::BigIntVal::from_u64(vals[r])
-                    };
-                    let a_val = crate::bigint::alloc_bigint(scope.vm(), &a_bi)
-                        .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
-                    let h_a = scope.root(a_val);
-                    let b_val = crate::bigint::alloc_bigint(scope.vm(), &b_bi)
-                        .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
-                    let a_live = scope.get(h_a);
-                    let cmp_live = scope.get(h_cmp);
-                    let res = scope.vm().call_value(cmp_live, Value::UNDEFINED, &[a_live, b_val])?;
-                    let d = to_number(scope.vm(), res)?;
-                    if d.is_nan() || d <= 0.0 {
-                        buf[k] = vals[l];
-                        l += 1;
-                    } else {
-                        buf[k] = vals[r];
-                        r += 1;
-                    }
-                    k += 1;
-                }
-                while l < mid {
-                    buf[k] = vals[l];
-                    l += 1;
-                    k += 1;
-                }
-                while r < end {
-                    buf[k] = vals[r];
-                    r += 1;
-                    k += 1;
-                }
-                vals[start..end].copy_from_slice(&buf[start..end]);
-                start += 2 * width;
+        let big = |bits: u64| {
+            if signed {
+                crate::bigint::BigIntVal::from_i64(bits as i64)
+            } else {
+                crate::bigint::BigIntVal::from_u64(bits)
             }
-            width *= 2;
-        }
+        };
+        sort_by(&mut vals, |a, b| {
+            let cmp_live = scope.get(h_cmp);
+            let mut scope = scope.vm().root_scope();
+            let h_cmp = scope.root(cmp_live);
+            let a_val = crate::bigint::alloc_bigint(scope.vm(), &big(a))
+                .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+            let h_a = scope.root(a_val);
+            let b_val = crate::bigint::alloc_bigint(scope.vm(), &big(b))
+                .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+            let (a_live, cmp_live) = (scope.get(h_a), scope.get(h_cmp));
+            let res = scope.vm().call_value(cmp_live, Value::UNDEFINED, &[a_live, b_val])?;
+            let d = to_number(scope.vm(), res)?;
+            Ok(d.is_nan() || d <= 0.0)
+        })?;
     }
     let live_dst = scope.get(h_dst);
     let dst_ptr = live_dst.as_ptr().unwrap();
@@ -527,68 +551,20 @@ fn ta_sort(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value, Value>
     if matches!(kind, TypedArrayKind::BigInt64 | TypedArrayKind::BigUint64) {
         return sort_bigint_typed_array(vm, this_val, this_val, kind, len, cmp_fn);
     }
-    let mut vals: Vec<f64> = (0..len).map(|i| typed_array_get_f64(vm, ptr, i)).collect();
-    if cmp_fn.is_undefined() {
-        vals.sort_by(|a, b| compare_ta_numeric(*a, *b));
-        for (i, v) in vals.into_iter().enumerate() {
-            typed_array_set_f64(vm, ptr, i, v);
-        }
+    if cmp_fn.is_undefined() && elements::sort(vm, ptr, len) {
         return Ok(this_val);
     }
-    // Stable insertion/merge sort when a JS comparefn is supplied
-    let saved = vm.push_root(this_val);
-    let r_cmp = vm.push_root(cmp_fn);
-    let mut buf = vec![0.0; len];
-    let mut width = 1usize;
-    while width < len {
-        let mut start = 0;
-        while start < len {
-            let mid = (start + width).min(len);
-            let end = (start + 2 * width).min(len);
-            let (mut l, mut r, mut k) = (start, mid, start);
-            while l < mid && r < end {
-                let cmp_live = vm.root_at(r_cmp);
-                let res = vm
-                    .call_value(
-                        cmp_live,
-                        Value::UNDEFINED,
-                        &[Value::from_f64(vals[l]), Value::from_f64(vals[r])],
-                    )
-                    .inspect_err(|_| vm.pop_roots(saved))?;
-                let d = to_number(vm, res).inspect_err(|_| vm.pop_roots(saved))?;
-                if d.is_nan() || d <= 0.0 {
-                    buf[k] = vals[l];
-                    l += 1;
-                } else {
-                    buf[k] = vals[r];
-                    r += 1;
-                }
-                k += 1;
-            }
-            while l < mid {
-                buf[k] = vals[l];
-                l += 1;
-                k += 1;
-            }
-            while r < end {
-                buf[k] = vals[r];
-                r += 1;
-                k += 1;
-            }
-            vals[start..end].copy_from_slice(&buf[start..end]);
-            start += 2 * width;
-        }
-        width *= 2;
+    let mut vals = elements::numbers(vm, ptr, len);
+    let mut scope = vm.root_scope();
+    let h_this = scope.root(this_val);
+    if cmp_fn.is_undefined() {
+        // Only a shared buffer gets here. Sort a private copy.
+        elements::sort_numbers(&mut vals);
+    } else {
+        sort_numbers_by(scope.vm(), &mut vals, cmp_fn)?;
     }
-    let live_this = vm.root_at(saved);
-    let ptr_live = live_this.as_ptr().unwrap();
-    vm.pop_roots(saved);
-    let ta = unsafe { &*(vm.heap.ptr_to_raw(ptr_live) as *const TypedArrayCell) };
-    if !is_typed_array_detached(vm, ta) {
-        for (i, v) in vals.into_iter().enumerate() {
-            typed_array_set_f64(vm, ptr_live, i, v);
-        }
-    }
+    let live_this = scope.get(h_this);
+    elements::store_numbers(scope.vm_ref(), live_this.as_ptr().unwrap(), 0, &vals);
     Ok(live_this)
 }
 
@@ -612,7 +588,7 @@ fn ta_for_each(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value, Va
     let r_this = vm.push_root(this_arg);
     for i in 0..len {
         let ta_val = vm.root_at(saved);
-        let elem = get_elem_checked(vm, ta_val.as_ptr().unwrap(), i)
+        let elem = typed_array_get_val(vm, ta_val.as_ptr().unwrap(), i)
             .inspect_err(|_| vm.pop_roots(saved))?;
         let ta_val = vm.root_at(saved);
         let cb_live = vm.root_at(r_cb);
@@ -643,7 +619,7 @@ fn ta_map(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value, Value> 
     let h_out = scope.root(out);
     for i in 0..len {
         let ta_val = scope.get(h_this);
-        let elem = get_elem_checked(scope.vm(), ta_val.as_ptr().unwrap(), i)?;
+        let elem = typed_array_get_val(scope.vm(), ta_val.as_ptr().unwrap(), i)?;
         let ta_val = scope.get(h_this);
         let cb_live = scope.get(h_cb);
         let th_live = scope.get(h_ta);
@@ -662,28 +638,39 @@ fn ta_filter(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value, Valu
     let h_this = scope.root(this_val);
     let h_cb = scope.root(cb);
     let h_ta = scope.root(this_arg);
-    let mut kept = Vec::new();
+    let bigint = crate::typed_array::is_bigint_typed_array(kind);
+    let (mut kept, mut numbers) = (Vec::new(), Vec::new());
     for i in 0..len {
         let ta_val = scope.get(h_this);
-        let elem = get_elem_checked(scope.vm(), ta_val.as_ptr().unwrap(), i)?;
-        let h_el = scope.root(elem);
+        let elem = typed_array_get_val(scope.vm(), ta_val.as_ptr().unwrap(), i)?;
+        let h_el = bigint.then(|| scope.root(elem));
         let ta_val = scope.get(h_this);
         let cb_live = scope.get(h_cb);
         let th_live = scope.get(h_ta);
         let keep = call_iter_cb(scope.vm(), fast, cb_live, th_live, &[elem, Value::from_f64(i as f64), ta_val])?;
         if is_truthy(scope.vm_ref(), keep) {
-            kept.push(h_el);
+            match h_el {
+                Some(h) => kept.push(h),
+                // An element that is gone reads as `undefined`, which converts to `NaN`.
+                None => numbers.push(elem.as_f64().unwrap_or(f64::NAN)),
+            }
         }
     }
+    let count = kept.len() + numbers.len();
     let tv = scope.get(h_this);
     let out = crate::typed_array_es2024::typed_array_species_create(
         scope.vm(),
         tv,
         kind,
-        &[Value::from_f64(kept.len() as f64)],
-        Some(kept.len()),
+        &[Value::from_f64(count as f64)],
+        Some(count),
     )?;
     let h_out = scope.root(out);
+    if !numbers.is_empty() {
+        let out_ptr = scope.get_ptr(h_out);
+        crate::typed_array::require_typed_array_writable(scope.vm(), out_ptr)?;
+        elements::store_numbers(scope.vm_ref(), out_ptr, 0, &numbers);
+    }
     for (i, hv) in kept.into_iter().enumerate() {
         let v = scope.get(hv);
         let out_ptr = scope.get_ptr(h_out);
@@ -701,7 +688,7 @@ fn ta_every(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value, Value
     let r_this = vm.push_root(this_arg);
     for i in 0..len {
         let ta_val = vm.root_at(saved);
-        let elem = get_elem_checked(vm, ta_val.as_ptr().unwrap(), i)
+        let elem = typed_array_get_val(vm, ta_val.as_ptr().unwrap(), i)
             .inspect_err(|_| vm.pop_roots(saved))?;
         let ta_val = vm.root_at(saved);
         let cb_live = vm.root_at(r_cb);
@@ -726,7 +713,7 @@ fn ta_some(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value, Value>
     let r_this = vm.push_root(this_arg);
     for i in 0..len {
         let ta_val = vm.root_at(saved);
-        let elem = get_elem_checked(vm, ta_val.as_ptr().unwrap(), i)
+        let elem = typed_array_get_val(vm, ta_val.as_ptr().unwrap(), i)
             .inspect_err(|_| vm.pop_roots(saved))?;
         let ta_val = vm.root_at(saved);
         let cb_live = vm.root_at(r_cb);
@@ -764,7 +751,7 @@ fn ta_find(
     for step in 0..len {
         let i = if reverse { len - 1 - step } else { step };
         let ta_val = vm.root_at(saved);
-        let elem = get_elem_checked(vm, ta_val.as_ptr().unwrap(), i)
+        let elem = typed_array_get_val(vm, ta_val.as_ptr().unwrap(), i)
             .inspect_err(|_| vm.pop_roots(saved))?;
         let r_elem = vm.push_root(elem);
         let ta_val = vm.root_at(saved);
@@ -824,7 +811,7 @@ fn ta_reduce(
     for step in start_step..len {
         let i = if right { len - 1 - step } else { step };
         let ta_val = vm.root_at(saved);
-        let elem = get_elem_checked(vm, ta_val.as_ptr().unwrap(), i)
+        let elem = typed_array_get_val(vm, ta_val.as_ptr().unwrap(), i)
             .inspect_err(|_| vm.pop_roots(saved))?;
         let ta_val = vm.root_at(saved);
         let acc = vm.root_at(r_acc);

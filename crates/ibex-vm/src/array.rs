@@ -313,6 +313,21 @@ pub(crate) fn array_get_dense(vm: &Vm, arr_ptr: HeapPtr32, idx: usize) -> Option
     None
 }
 
+/// The elements of an array that stores only unboxed numbers.
+pub(crate) fn packed_doubles(vm: &Vm, arr_ptr: HeapPtr32) -> Option<&[f64]> {
+    let arr = unsafe { &*(vm.heap.ptr_to_raw(arr_ptr) as *const ArrayCell) };
+    if arr.header.kind() != Some(CellKind::Array) || arr.header.aux() != ElementsKind::PackedDouble as u16 || arr.storage.is_null() {
+        return None;
+    }
+    let raw = vm.heap.ptr_to_raw(arr.storage);
+    // SAFETY: a packed array's storage holds `len` numbers right after its header.
+    unsafe {
+        let len = (*(raw as *const DoubleArrayCell)).len as usize;
+        (len == arr.header.extra as usize)
+            .then(|| core::slice::from_raw_parts(raw.add(core::mem::size_of::<DoubleArrayCell>()).cast(), len))
+    }
+}
+
 /// Delete an array element at `idx`, creating a hole (`SmallValue::EMPTY`) without shrinking `length`.
 pub fn array_delete(vm: &mut Vm, arr_ptr: HeapPtr32, idx: usize) -> Result<bool, OutOfMemory> {
     let (kind, len) = unsafe {
