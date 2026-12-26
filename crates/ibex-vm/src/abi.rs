@@ -191,7 +191,7 @@ impl CapFastEntry {
 }
 
 /// 32-byte (64-bit) C-visible RegExp fast-path metadata entry (`kind`: 0=none, 1=single ASCII class,
-/// 2=anchored first-ASCII reject, 3=single ASCII literal byte, ..., 9=anchored ASCII literal set, 21=delimited suffix).
+/// 2=anchored first-ASCII reject, 3=single ASCII literal byte, ..., 19=XML attributes, 21=delimited suffix).
 #[repr(C)]
 #[derive(Copy, Clone, Debug)]
 pub struct RegExpFastEntry {
@@ -201,16 +201,16 @@ pub struct RegExpFastEntry {
     /// This entry proves a Latin-1 replacement miss with a flat scan cost.
     pub flat_replace: u16,
     pub aux: u32,
-    pub lit_ptr: *const u8,
+    pub automaton: *const core::sync::atomic::AtomicPtr<u16>, // regexp_automaton.rs table, or null
 }
 
 impl Default for RegExpFastEntry {
     fn default() -> Self {
-        Self { mask_lo: 0, mask_hi: 0, kind: 0, flat_replace: 0, aux: 0, lit_ptr: core::ptr::null() }
+        Self { mask_lo: 0, mask_hi: 0, kind: 0, flat_replace: 0, aux: 0, automaton: core::ptr::null() }
     }
 }
 
-// SAFETY: `lit_ptr` either is null or points to immutable `Arc<[u8]>` bytes owned by `RegExpCache`.
+// SAFETY: `automaton` either is null or points into a program that `RegExpCache` owns.
 unsafe impl Send for RegExpFastEntry {}
 unsafe impl Sync for RegExpFastEntry {}
 
@@ -349,7 +349,7 @@ pub struct JitLoop {
 }
 
 /// Current AOT ABI version verified at module registration time.
-pub const IBEX_AOT_ABI_VERSION: u32 = 17;
+pub const IBEX_AOT_ABI_VERSION: u32 = 18;
 
 /// Maximum native C-stack recursion depth for AOT functions (protects 512 KiB iOS stacks).
 pub const AOT_MAX_DEPTH: u32 = 256;
@@ -1206,7 +1206,7 @@ pub struct VmState {
     pub lean_sp: *mut u32,
     pub lean_base: *mut u32,
     pub lean_end: *mut u32,
-    /// Lowest native stack address for compact AOT frames, and the module that owns the slots.
+    /// Lowest native stack address for compact AOT frames, and the module owning the slots (`forget_compact_sites`).
     pub lean_limit: usize,
     pub lean_owner: *const core::ffi::c_void,
     pub lean_deep_chain: u32, // A property lookup has paid fuel for a long prototype chain.

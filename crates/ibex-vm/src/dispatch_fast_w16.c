@@ -503,13 +503,13 @@ static int ibex_try_regexp_read(
     uint8_t *re = cage + (uint32_t)rx;
     if (re[0] != CELL_REGEXP || rd_u32(re + 8) != vm->regexp_proto || rd_u32(re + 24) != 0u) return 0;
     uint32_t id = rd_u32(re + 4), flags = rd_u32(re + 16), last = rd_u32(re + 20);
-    if ((flags & 32u) || (last & 7u) != STAG_SMI || id >= vm->num_regexp_fast) return 0;
+    if ((last & 7u) != STAG_SMI || id >= vm->num_regexp_fast) return 0;
     const RegExpFastEntry *entry = &vm->regexp_fast[id];
-    if ((rd_u32(re) & FLAG_FROZEN) || (bid == BID_STRING_MATCH && (flags & 1u))) return 0;
-    int update = test && (flags & 1u);
+    if ((rd_u32(re) & FLAG_FROZEN) || (bid == BID_STRING_MATCH && (flags & 33u))) return 0;
+    int update = test && (flags & 33u);
     uint32_t start = update && (int32_t)last > 0 ? last >> 3 : 0u;
     RegExpScan span;
-    int hit = ibex_regexp_scan(vm, cage, entry, flags, text, start, &span);
+    int hit = ibex_regexp_scan(vm, cage, entry, flags, text, start, update || bid == BID_STRING_SEARCH, &span);
     if (hit < 0 || (hit && bid == BID_STRING_MATCH)) return 0;
     ibex_charge_regexp_scan(vm, span);
     if (update) {

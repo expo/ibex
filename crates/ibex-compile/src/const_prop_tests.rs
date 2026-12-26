@@ -544,24 +544,33 @@ globalThis.__RESULT = ASYNC_TAG + ":" + readAsyncTag();
 }
 
 #[test]
-fn propagates_const_after_side_effect_for_safe_closures_and_unreachable_hoisted_fns() {
-    let src = r#"
+fn propagates_literals_after_side_effect_for_safe_closures_and_unreachable_hoisted_fns() {
+    for kind in ["const", "let", "var"] {
+        let src = r#"
 let log = [];
 function sideEffect() { log.push("init"); return 1; }
 function outer() {
   const dynamicVal = sideEffect();
-  const TAG = 7;
-  const NAME = "item";
+  KIND TAG = 7;
+  KIND NAME = "item";
   const arrow = (x) => TAG + x;
   function helper(x) { return NAME + ":" + (TAG + x); }
   return dynamicVal + ":" + arrow(3) + ":" + helper(4) + ":" + log.length;
 }
 function benchMain() { return outer(); }
-"#;
-    let bytes = compile_and_verify(src);
-    assert_eq!(fn_meta_by_name(&bytes, "arrow").num_upvalues, 0);
-    assert_eq!(fn_meta_by_name(&bytes, "helper").num_upvalues, 0);
-    assert_eq!(run_script(src).unwrap(), "1:10:item:11:1");
+"#
+        .replace("KIND", kind);
+        let bytes = compile_and_verify(&src);
+        assert_eq!(fn_meta_by_name(&bytes, "arrow").num_upvalues, 0);
+        assert_eq!(fn_meta_by_name(&bytes, "helper").num_upvalues, 0);
+        assert_eq!(run_script(&src).unwrap(), "1:10:item:11:1");
+
+        let dep = format!("globalThis.started = 1;\n{kind} TAG = \"tag\";\nexport const readTag = () => TAG;");
+        let entry = r#"import { readTag } from "./dep.mjs"; globalThis.__RESULT = readTag();"#;
+        let bytes = compile_esm_graph(entry, &[("dep.mjs", &dep)]).unwrap();
+        assert_eq!(fn_meta_by_name(&bytes, "readTag").num_upvalues, 0);
+        assert_eq!(run_esm_graph(entry, &[("dep.mjs", &dep)]).unwrap(), "tag");
+    }
 }
 
 #[test]
@@ -1059,7 +1068,7 @@ function benchMain() { return make()()(); }
 }
 
 #[test]
-fn numeric_var_captures_observe_hoisting_writes_and_shared_bindings() {
+fn literal_captures_observe_hoisting_writes_and_shared_bindings() {
     let source = r#"
 function early() {
   function read() { return n; }
@@ -1096,11 +1105,17 @@ function param(n) {
   n = 12;
   return read();
 }
+function tooEarly() {
+  const read = () => n;
+  try { read(); } catch (e) { var error = e.name; }
+  let n = "text";
+  return [error, read()];
+}
 function benchMain() {
-  return [early().join("/"), written(), branch(false)(), branch(true)(), duplicate(), loopWrite(), param(0)].join("|");
+  return [early().join("/"), written(), branch(false)(), branch(true)(), duplicate(), loopWrite(), param(0), tooEarly().join("/")].join("|");
 }
 "#;
-    assert_eq!(run_script(source).unwrap(), "undefined/7|9|undefined|3|2|10|12");
+    assert_eq!(run_script(source).unwrap(), "undefined/7|9|undefined|3|2|10|12|ReferenceError/text");
 }
 
 #[test]

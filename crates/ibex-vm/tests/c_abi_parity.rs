@@ -749,6 +749,7 @@ fn dispatch_cell_layout_h_offsets_and_builtin_ids_match_rust() {
         ("BID_WEAKSET_HAS", BuiltinId::WeakSetHas as u32),
         ("BID_SYMBOL_FOR", BuiltinId::SymbolFor as u32),
         ("BID_REFLECT_GET", BuiltinId::ReflectGet as u32),
+        ("BID_FUNCTION_BIND", BuiltinId::FunctionBind as u32),
         ("BID_REFLECT_APPLY", BuiltinId::ReflectApply as u32),
         ("BID_OBJECT_IS", BuiltinId::ObjectIs as u32),
         ("BID_ARRAY_UNSHIFT", BuiltinId::ArrayUnshift as u32),

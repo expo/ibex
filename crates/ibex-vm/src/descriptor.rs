@@ -1266,16 +1266,12 @@ fn descriptor_from_obj(vm: &mut Vm, props_ptr: HeapPtr32, atom: u32) -> Result<V
 
 /// Implicit own `name` and `length` properties on `ClosureCell` and `NativeFnCell`.
 pub fn fn_implicit_prop(vm: &mut Vm, ptr: HeapPtr32, kind: CellKind, atom: u32) -> Option<Value> {
-    if atom != vm.wk.name && atom != vm.wk.length {
-        return None;
-    }
+    fn_implicit_is_present(vm, ptr, atom).then(|| fn_first_prop(vm, ptr, kind, atom))?
+}
+
+/// The value of such a property until somebody deletes or replaces it.
+pub(crate) fn fn_first_prop(vm: &mut Vm, ptr: HeapPtr32, kind: CellKind, atom: u32) -> Option<Value> {
     let raw = vm.heap.ptr_to_raw(ptr);
-    let hdr = unsafe { *(raw as *const CellHeader) };
-    if (atom == vm.wk.name && (hdr.flags() & FLAG_FN_NAME_DELETED) != 0)
-        || (atom == vm.wk.length && (hdr.flags() & FLAG_FN_LENGTH_DELETED) != 0)
-    {
-        return None;
-    }
     match kind {
         CellKind::Closure => {
             let (fn_id, mod_id) = unsafe {
@@ -1314,10 +1310,13 @@ pub fn fn_implicit_prop(vm: &mut Vm, ptr: HeapPtr32, kind: CellKind, atom: u32) 
             Some(Value::from_string(s_ptr))
         }
         CellKind::NativeFn => {
-            let (nf_name, bid, bcap) = unsafe {
+            let (nf_name, bid, bcap, aux) = unsafe {
                 let nf = &*(raw as *const NativeFnCell);
-                (nf.name_str, nf.header.extra, nf.bound_cap)
+                (nf.name_str, nf.header.extra, nf.bound_cap, nf.header.aux())
             };
+            if nf_name.is_null() && bid == crate::builtin_ids::BuiltinId::BoundCallback as u32 {
+                return vm.bound_first_prop(bcap, atom);
+            }
             if atom == vm.wk.name {
                 let s_ptr = if nf_name.is_null() {
                     vm.get_empty_str().unwrap_or(vm.roots.empty_str)
@@ -1350,7 +1349,7 @@ pub fn fn_implicit_prop(vm: &mut Vm, ptr: HeapPtr32, kind: CellKind, atom: u32) 
             } else if b == crate::builtin_ids::BuiltinId::IteratorHelperOp {
                 crate::iter_helpers::iter_helper_op_length(bcap)
             } else if b == crate::builtin_ids::BuiltinId::InvokeExternalNative {
-                return Some(Value::from_f64(hdr.aux() as f64));
+                return Some(Value::from_f64(aux as f64));
             } else {
                 b.spec_length()
             };

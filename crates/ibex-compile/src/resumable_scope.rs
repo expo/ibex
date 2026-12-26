@@ -318,10 +318,14 @@ impl<'a> Analysis<'a> {
                 // Each block, loop or catch binding owned by a resumable function that is
                 // captured by a nested closure needs a per-iteration box-in-cell so each loop
                 // iteration captures its own fresh binding without mutating the driver's upval.
+                // The outermost scope runs once in each activation, whose cells are fresh.
                 // Named expressions already allocate a fresh recursion cell in Lower::closure.
                 // Preserve that representation across suspension and nested captures.
+                let scope = self.scoping.symbol_scope_id(sym);
                 if !self.self_bindings.contains(&sym)
                     && self.fresh_on_scope_entry(sym)
+                    && scope != self.scoping.root_scope_id()
+                    && !self.scoping.scope_flags(scope).is_function()
                     && captors
                         .get(&sym)
                         .is_some_and(|ids| ids.iter().any(|&id| id != outer_id && id != driver_id))

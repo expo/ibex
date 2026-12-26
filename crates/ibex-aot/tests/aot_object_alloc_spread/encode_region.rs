@@ -122,6 +122,7 @@ fn profile(ibc: &[u8]) -> (ibex_aot::EmitOptions, u32) {
     }
     let emit = ibex_aot::EmitOptions {
         pgo_feedback: Some(Arc::new(fb)),
+        ordinary: true,
         ..Default::default()
     };
     (emit, id("write"))

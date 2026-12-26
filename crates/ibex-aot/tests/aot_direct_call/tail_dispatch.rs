@@ -179,6 +179,7 @@ fn ownership_proof_expires_before_the_callback() {
         .insert((entry, (call.pc + call.len - 1) as u32), (target, 4096));
     let opts = EmitOptions {
         pgo_feedback: Some(Arc::new(profile)),
+        ordinary: true,
         ..Default::default()
     };
     let code = emit_c_module_with_options(&ibc, &opts).unwrap();
@@ -276,7 +277,8 @@ fn captured_cell_follows_writes_and_relocation() {
                 == Some("read")
         })
         .unwrap();
-    let code = emit_c_module_with_options(&ibc, &EmitOptions::default()).unwrap();
+    let ordinary = EmitOptions { ordinary: true, ..Default::default() };
+    let code = emit_c_module_with_options(&ibc, &ordinary).unwrap();
     let (_, body) = code.split_once(&format!("ibex_aot_fn_{id}_body(")).unwrap();
     let (body, _) = body.split_once("\n}").unwrap();
     let cell = "PTAG_CELL | (uint64_t)(_sv & ~STAG_MASK)";
@@ -306,7 +308,8 @@ fn identity_decoder_preserves_all_payload_bits() {
     );
     let (expected, fuel) = interpret_with_lockdown(&ibc, false);
     assert_eq!(expected, "true false\nfalse true false true");
-    let mut code = emit_c_module_with_options(&ibc, &EmitOptions::default()).unwrap();
+    let ordinary = EmitOptions { ordinary: true, ..Default::default() };
+    let mut code = emit_c_module_with_options(&ibc, &ordinary).unwrap();
     assert!(code.contains(" = aot_unpack_identity(cage, _sv);"));
     // Host capabilities can't be synthesized by a JS fixture. Cover both
     // discriminator states at each payload bit and with all bits set.

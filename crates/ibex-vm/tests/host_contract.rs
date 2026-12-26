@@ -756,7 +756,7 @@ fn regexp_inside_nested_overdraw_respects_overdraw_and_never_throws_catchable_ra
         globalThis.caught = "none";
         [1].map(() => {
             try {
-                /(a+)+b/.exec("aaaaaaaaaaaaaaaaaaaaaaaa!");
+                /(a+)+b\1/.exec("aaaaaaaaaaaaaaaaaaaaaaaa!");
                 return 1;
             } catch (e) {
                 globalThis.caught = e.name;

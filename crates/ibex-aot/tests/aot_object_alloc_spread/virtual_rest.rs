@@ -83,13 +83,14 @@ probe();
             }
         }
     }
+    let ordinary = ibex_aot::EmitOptions { ordinary: true, ..Default::default() };
     let options = ibex_aot::EmitOptions {
         pgo_feedback: Some(Arc::new(feedback)),
-        ..Default::default()
+        ..ordinary.clone()
     };
     let direct = "=vr_result; budget-=3u;";
     let both = "budget-=7u; SAVE_BUDGET();";
-    let plain = ibex_aot::emit_c_module(&ibc).unwrap();
+    let plain = ibex_aot::emit_c_module_with_options(&ibc, &ordinary).unwrap();
     assert!(!plain.contains(direct) && !plain.contains(both));
     let code = ibex_aot::emit_c_module_with_options(&ibc, &options).unwrap();
     assert!(code.contains(direct));

@@ -93,7 +93,7 @@ fn callback_traversal_retains_values_and_resumes_after_effects() {
             .count(),
         5
     );
-    let emit = ibex_aot::EmitOptions::default();
+    let emit = ibex_aot::EmitOptions { ordinary: true, ..Default::default() };
     let code = ibex_aot::emit_c_module_with_options(&ibc, &emit).unwrap();
     assert!(code.contains("/* callback traversal */"));
     // A missing register entry would force every traversal down the ordinary path.

@@ -908,7 +908,7 @@ fn proxy_over_an_expensive_native_pauses_like_a_direct_call() {
     let spent = ["regexp.test", "regexp.probe"].map(|call| {
         let code = ibex_compile::compile_source(
             &r#"
-            const regexp = /(a+)+b/;
+            const regexp = /(a+)+b\1/;
             regexp.probe = new Proxy(RegExp.prototype.test, {});
             let n = 0;
             for (let i = 0; i < 900; ++i) n += i;

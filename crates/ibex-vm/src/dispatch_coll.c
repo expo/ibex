@@ -706,17 +706,6 @@ int ibex_try_add_str_fast(
     return 0;
 }
 
-/* Keep in sync with record_regexp_ctor_cache. GC may clear individual ways.
- * @ref LLP 0003#2-pure-rust-regexp-engine-cratesibex-vmsrcregexprs — 4-way set-associative regexp_ctor_cache */
-static inline const RegExpCtorEntry *regexp_ctor_lookup(const VmState *vm, uint32_t pat, uint32_t flg) {
-    uint32_t hash = ((pat >> 3) * 2654435761u) ^ ((flg >> 3) * 2246822519u);
-    const RegExpCtorEntry *group = vm->regexp_ctor_cache + ((hash >> 24) & 252u);
-    for (unsigned i = 0; i < 4; ++i) {
-        if (group[i].pat_str == pat && group[i].flags_str == flg) return &group[i];
-    }
-    return NULL;
-}
-
 /* Shared C fast path for RegExpLitTest (410) using regexp_ctor_cache + RegExpFastEntry. */
 static int ibex_try_regexp_lit_test_fast(
     VmState *vm,
@@ -740,7 +729,7 @@ static int ibex_try_regexp_lit_test_fast(
     if ((re_e->flags & (1u | 32u)) != 0u || re_e->compiled_id >= vm->num_regexp_fast) return 0;
     const RegExpFastEntry *fe = &vm->regexp_fast[re_e->compiled_id];
     RegExpScan span;
-    int hit = ibex_regexp_scan(vm, cage, fe, re_e->flags, inp_v, 0u, &span);
+    int hit = ibex_regexp_scan(vm, cage, fe, re_e->flags, inp_v, 0u, 0, &span);
     if (hit < 0) return 0;
     ibex_charge_regexp_scan(vm, span);
     *out_val = hit ? ETAG_TRUE : ETAG_FALSE;

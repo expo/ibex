@@ -910,12 +910,6 @@ impl<'a> Analysis<'a> {
         // call-result and length facts through accumulators.
         result.numeric = opt::number_locals(&result, &nodes);
         result.facts = Facts::new(&result, &nodes, &initialized_aliases);
-        if !result.facts.captured_numbers.is_empty() {
-            result.captured.retain(|s| !result.facts.captured_numbers.contains_key(s));
-            for captures in &mut result.upvalues {
-                captures.retain(|s| !result.facts.captured_numbers.contains_key(s));
-            }
-        }
         result.numeric = opt::number_locals(&result, &nodes);
         result.finalize_raw_arguments(&nodes);
         result.finalize_resumables();

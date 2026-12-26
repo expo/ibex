@@ -2,7 +2,7 @@
 //! shared zero-safepoint native builtin fast paths (`ibex_try_call_native_fast`), and shared
 //! compact IC helpers (`compact_ics`) under UBSan, `IBEX_GC_STRESS=1`, and `--step-fuel`.
 
-use ibex_aot::{CompileAotOptions, compile_aot_binary};
+use ibex_aot::{CompileAotOptions, EmitOptions, compile_aot_binary, compile_aot_binary_with_emit};
 use ibex_compile::{CompileOptions, compile_source};
 use ibex_vm::{Vm, VmConfig};
 use std::env::consts::EXE_EXTENSION;
@@ -1201,7 +1201,7 @@ fn check_stepped(ibc: &[u8], name: &str, ubsan: bool) {
     let dir = TempDir::new(name);
     let (output, fuel) = run_interpreted(ibc);
     let bin = dir.path().join("program").with_extension(EXE_EXTENSION);
-    compile_aot_binary(
+    compile_aot_binary_with_emit(
         ibc,
         &bin,
         &CompileAotOptions {
@@ -1209,6 +1209,7 @@ fn check_stepped(ibc: &[u8], name: &str, ubsan: bool) {
             ubsan,
             ..Default::default()
         },
+        &EmitOptions { ordinary: true, ..Default::default() },
     )
     .unwrap();
     for (step, stress) in [
@@ -1422,6 +1423,8 @@ mod in_op;
 mod lazy_captures;
 #[path = "aot_fastpaths/compact_calls.rs"]
 mod compact_calls;
+#[path = "aot_fastpaths/compact_loops.rs"]
+mod compact_loops;
 #[path = "aot_fastpaths/deep_calls.rs"]
 mod deep_calls;
 #[path = "aot_fastpaths/prop_access.rs"]

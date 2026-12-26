@@ -44,6 +44,24 @@ pub unsafe extern "C" fn ibex_aot_ambiguous_shape(state: *mut VmState, shape: u3
     u32::from(shapes.is_dict(shape) || shapes.is_iterator(shape))
 }
 
+/// Collect the nursery for compact code.
+/// @ref LLP 0024#242-property-access — its sites keep nothing that can still move
+///
+/// # Safety
+/// The state belongs to this active VM, and its root slots hold all that the caller still needs.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibex_aot_settle(state: *mut VmState) {
+    let mut guard = unsafe { vm_from_state(state) };
+    let vm: &mut Vm = &mut guard;
+    vm.sync_heap_from_state();
+    let (minor, major) = (vm.heap.minor_gcs, vm.heap.major_gcs);
+    match vm.heap.collect_minor(&mut vm.roots) {
+        Ok(()) => vm.after_gc_caches(minor, major),
+        Err(_) => vm.state.status = crate::abi::DISPATCH_OOM,
+    }
+    vm.sync_state_from_heap();
+}
+
 /// Like [`ibex_aot_ty_allowed`] for compact code, which also needs its root slots.
 /// @ref LLP 0024#24-compact-calling-convention-2026-12-22 — a VM that never enters compact code has none
 ///
@@ -62,6 +80,22 @@ pub unsafe extern "C" fn ibex_aot_lean_allowed(state: *mut VmState) -> u32 {
         (vm.state.lean_sp, vm.state.lean_base, vm.state.lean_end) = (base, base, unsafe { base.add(SLOTS) });
     }
     vm.aot_serial
+}
+
+/// `super(...)` from compact code, where no frame tells `new.target`.
+/// @ref LLP 0024#243-which-functions-and-modules — a parent outside compact code can ask for it
+///
+/// # Safety
+/// As for `ibex_slow_call_builtin`, and `target` is a live value.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibex_aot_super(state: *mut VmState, bid: u32, args: *const u64, argc: u32, target: u64) -> u64 {
+    let mut vm = unsafe { vm_from_state(state) };
+    let (fp, root) = (vm.state.fp as usize, vm.push_root(Value(target)));
+    vm.construct_targets.push((fp, root));
+    let ret = unsafe { crate::slow::ibex_slow_call_builtin(state, bid, args, argc) };
+    vm.construct_targets.pop();
+    vm.pop_roots(root);
+    ret
 }
 
 #[cold]

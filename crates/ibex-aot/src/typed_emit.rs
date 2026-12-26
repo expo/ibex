@@ -86,6 +86,8 @@ pub(crate) struct Graph {
     pub(crate) decls: String,
     /// Everything else. A build with several C files compiles it once.
     pub(crate) code: String,
+    /// How many functions it holds.
+    pub(crate) members: usize,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -101,7 +103,7 @@ fn emit(
     cert: Option<(&CertPlan, &BTreeMap<u32, Body>)>,
     sites: &Sites,
 ) -> Graph {
-    let mut graph = Graph { roots: roots.iter().map(|&id| {
+    let mut graph = Graph { members: live.len(), roots: roots.iter().map(|&id| {
         let b = &bodies[&id];
         (id, !plan.owner.contains_key(&id) && b.num.is_none() && (b.has_dyn || b.callees.contains(&id)))
     }).collect(), decls: include_str!("typed_entry.h").to_owned(),

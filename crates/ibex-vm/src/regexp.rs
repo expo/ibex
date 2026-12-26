@@ -154,7 +154,7 @@ pub struct CharClass {
     pub negated: bool,
     pub ascii_bits: [u64; 2], // Fast 128-bit ASCII lookup table!
     /// The whole answer for units below 256 under the flags of the program.
-    latin1: [u64; 4],
+    pub(crate) latin1: [u64; 4],
     pub ranges: Vec<(u16, u16)>,
     pub astral_ranges: Vec<(u32, u32)>,
     /// Sorted, disjoint canonical code-point ranges (`>= 128`) built once at compile time for `/i` and `/iu`.
@@ -595,6 +595,7 @@ pub struct CompiledRegExp {
     pub(crate) fast_matcher: crate::regexp_fast::FastMatcher,
     pub(crate) required_ascii_byte: Option<u8>,
     pub(crate) dfa: Option<crate::regexp_dfa::AsciiDfa>,
+    pub(crate) automaton: crate::regexp_automaton::Lazy,
     pub(crate) alphabet: Option<alphabet::Alphabet>,
 }
 
@@ -781,7 +782,6 @@ pub enum RegExpError {
 pub struct RegExpCache {
     pub programs: Vec<Arc<CompiledRegExp>>,
     pub fast_table: Vec<crate::abi::RegExpFastEntry>,
-    pub packed_lits: Vec<Arc<[u8]>>,
     pub by_key: HashMap<(String, u32), u32>,
     /// Fast FNV-1a bucket index `(hash, flags) -> program ids` avoiding `String` alloc on cache hit.
     pub by_hash: crate::shape::FxHashMap<(u64, u32), Vec<u32>>,
@@ -828,13 +828,14 @@ impl RegExpCache {
             .saturating_add(compiled.named_groups.capacity().saturating_mul(32))
             .saturating_add(compiled.literal_prefix.capacity())
             .saturating_add(compiled.dfa.as_ref().map_or(0, |d| d.tracked_bytes()))
+            .saturating_add(crate::regexp_automaton::Automaton::BYTES)
             .saturating_add(128)
             // @ref LLP 0003#2 — reconcile the optional alphabet with the program cache.
             .saturating_add(size_of_val(&compiled.alphabet))
             .saturating_add(compiled.alphabet.as_ref().map_or(0, alphabet::Alphabet::bytes));
         let id = self.programs.len() as u32;
         self.fast_table
-            .push(crate::fast_paths_w21::build_regexp_fast_entry_w21(&compiled, &mut self.packed_lits));
+            .push(crate::fast_paths_w21::build_regexp_fast_entry_w21(&compiled));
         self.programs.push(compiled.clone());
         self.tracked_bytes = self.tracked_bytes.saturating_add(prog_bytes);
         self.by_key.insert((source.to_string(), flags), id);
@@ -1435,6 +1436,7 @@ pub fn compile_regexp(source: &str, flags: u32) -> Result<CompiledRegExp, String
         fast_matcher,
         required_ascii_byte,
         dfa: None,
+        automaton: Default::default(),
         alphabet: None,
     };
     compiled.dfa = crate::regexp_dfa::build_ascii_dfa(&compiled);

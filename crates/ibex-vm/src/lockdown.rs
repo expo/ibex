@@ -403,6 +403,7 @@ impl Vm {
     /// `PIC_OWN_INLINE` / `PIC_OWN_OVERFLOW` / `by_val_put` entry can bypass frozen attributes.
     pub fn invalidate_all_pics(&mut self) {
         self.state.invalidate_relative_getter();
+        self.forget_compact_sites();
         for m in &mut self.modules {
             m.ic_arena.clear_all();
         }

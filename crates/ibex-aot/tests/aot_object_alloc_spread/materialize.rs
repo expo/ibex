@@ -38,7 +38,7 @@ print(invoke(()=>({first:42}),left,right,obj,1).first, saved.third, q.fourth, r.
     let c = if inline {
         profiled(&ibc)
     } else {
-        ibex_aot::emit_c_module(&ibc).unwrap()
+        ibex_aot::emit_c_module_with_options(&ibc, &ibex_aot::EmitOptions { ordinary: true, ..Default::default() }).unwrap()
     };
     assert_eq!(c.contains("/* packed builder */"), inline);
     assert!(c.contains("goto restore_record_"));
@@ -124,6 +124,7 @@ fn profiled(ibc: &[u8]) -> String {
         ibc,
         &ibex_aot::EmitOptions {
             pgo_feedback: Some(Arc::new(feedback)),
+            ordinary: true,
             ..Default::default()
         },
     )

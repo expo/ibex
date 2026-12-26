@@ -93,6 +93,7 @@ fn recheck_layout_after_effects() {
     }
     let opts = ibex_aot::EmitOptions {
         pgo_feedback: Some(Arc::new(fb)),
+        ordinary: true,
         ..Default::default()
     };
     let mut code = ibex_aot::emit_c_module_with_options(&ibc, &opts).unwrap();

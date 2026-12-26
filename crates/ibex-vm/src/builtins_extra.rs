@@ -272,6 +272,9 @@ pub fn call_builtin_extra(
                 return Err(vm.make_type_error("Bind must be called on a function"));
             }
             let this_arg = args.first().copied().unwrap_or(Value::UNDEFINED);
+            if let Some(bound) = vm.bind_plain(this, this_arg, args.get(1..).unwrap_or_default()) {
+                return Ok(bound);
+            }
             let preset_len = args.len().saturating_sub(1);
             let saved = vm.push_root(this);
             vm.push_root(this_arg);

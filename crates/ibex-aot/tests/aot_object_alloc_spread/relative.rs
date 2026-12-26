@@ -125,7 +125,8 @@ fn relative_getter_rechecks_dependencies_on_each_read() {
     let ibc = compile_js(SOURCE);
     let expected = run_interpreted(&ibc, false, false);
     assert_eq!(expected.0, "3,2,10,11,12,13,23,24,14,2,15,2,16,17,20,21");
-    let code = ibex_aot::emit_c_module(&ibc)
+    let options = ibex_aot::EmitOptions { ordinary: true, ..Default::default() };
+    let code = ibex_aot::emit_c_module_with_options(&ibc, &options)
         .unwrap()
         .replace("ibex_aot_compact_get_id_slow(vm, fp,", "traced_get(vm, fp,");
     let decl = "extern int32_t ibex_aot_compact_get_id_slow(";

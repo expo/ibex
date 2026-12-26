@@ -32,15 +32,15 @@ print(out + rest([1, 2, 3]) + rest(new Set([4, 5])));
 
 /// Compare output and fuel with the interpreter, also under GC stress and with a pause every 7 ticks.
 pub(super) fn check_parity(name: &str, src: &str) {
-    check_parity_stepped(name, src, "7");
+    check_parity_stepped(name, src, "7", false);
 }
 
-pub(super) fn check_parity_stepped(name: &str, src: &str, step: &str) {
+pub(super) fn check_parity_stepped(name: &str, src: &str, step: &str, ordinary: bool) {
     let (dir, rt) = (TempDir::new(name), ensure_aot_rt_lib());
     let ibc = compile_js(src);
     let (interp_out, interp_fuel) = run_interpreted(&ibc);
     let bin = dir.path().join(name).with_extension(EXE_EXTENSION);
-    compile_aot_binary(
+    compile_aot_binary_with_emit(
         &ibc,
         &bin,
         &CompileAotOptions {
@@ -48,6 +48,7 @@ pub(super) fn check_parity_stepped(name: &str, src: &str, step: &str) {
             ubsan: true,
             ..Default::default()
         },
+        &EmitOptions { ordinary, ..Default::default() },
     )
     .unwrap();
     for (args, gc_stress) in [(&["--print-fuel"][..], false), (&[][..], true), (&["--step-fuel", step][..], false)] {

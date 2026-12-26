@@ -161,7 +161,7 @@ fn verify_aot_parity(tag: &str, src: &str, step_slice: u64) -> String {
             ubsan: true,
             ..CompileAotOptions::default()
         },
-        &EmitOptions::default(),
+        &EmitOptions { ordinary: true, ..Default::default() },
     )
     .expect("AOT UBSan compile failed");
     let (aot_out, aot_fuel) = run_aot_bin(&bin_ub, false, None);
@@ -185,7 +185,7 @@ fn verify_aot_parity(tag: &str, src: &str, step_slice: u64) -> String {
             ubsan: false,
             ..CompileAotOptions::default()
         },
-        &EmitOptions::default(),
+        &EmitOptions { ordinary: true, ..Default::default() },
     )
     .expect("AOT -O2 compile failed");
     let (opt_out, opt_fuel) = run_aot_bin(&bin_opt, false, None);
@@ -721,6 +721,7 @@ console.log(acc);
     assert!(selected > 64 && selected * 2 <= nf);
     let sel_opts = EmitOptions {
         compile_mask: Some(mask),
+        ordinary: true,
         ..EmitOptions::default()
     };
     let sel_c = emit_c_module_with_options(&ibc, &sel_opts).expect("selective emit");
@@ -749,6 +750,7 @@ console.log(acc);
     });
     let pgo_opts = EmitOptions {
         pgo_feedback: Some(fb),
+        ordinary: true,
         ..EmitOptions::default()
     };
     let pgo_c = emit_c_module_with_options(&ibc, &pgo_opts).expect("pgo emit");
@@ -1202,7 +1204,7 @@ print(out.join(","));
             ubsan: true,
             ..CompileAotOptions::default()
         },
-        &EmitOptions::default(),
+        &EmitOptions { ordinary: true, ..Default::default() },
     )
     .expect("sharded fast_ctor UBSan compile failed");
     let (s_out, s_aot_fuel) = run_aot_bin(&s_bin, false, None);
@@ -1294,7 +1296,7 @@ fn aot_machine_code_per_site_stays_small() {
             "let up = 1; up++; globalThis.f = function (o, s) {{ {decls} {stmts} return s + up + {sum}; }};"
         ));
         let opts = CompileAotOptions { no_cache: true, ..CompileAotOptions::default() };
-        ibex_aot::measure_aot_object_text(&ibc, &opts, &EmitOptions::default())
+        ibex_aot::measure_aot_object_text(&ibc, &opts, &EmitOptions { ordinary: true, ..Default::default() })
             .expect("measure .text")
             .total_text_bytes
     };

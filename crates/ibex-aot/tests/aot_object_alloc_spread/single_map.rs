@@ -77,6 +77,7 @@ print(log.join(","));
     );
     let options = ibex_aot::EmitOptions {
         pgo_feedback: Some(Arc::new(feedback)),
+        ordinary: true,
         ..Default::default()
     };
     let marker = "ibex_aot_single_map(vm, fp,";

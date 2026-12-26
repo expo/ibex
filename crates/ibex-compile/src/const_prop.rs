@@ -11,8 +11,8 @@
 //! Exported module bindings (`export const X = 1`) keep their cell and TDZ check for
 //! `Unit::ModuleExportGetter` so external/circular importers observe exact ES2024 live
 //! binding and TDZ semantics, while TDZ-safe internal reads emit the literal directly
-//! without capturing `X` as an upvalue. A captured function-local `var` with a numeric literal
-//! may use the same path when its only declaration is in a pure function-body prefix and it has no writes.
+//! without capturing `X` as an upvalue. A captured `let` or `var` declared once at the top level
+//! of a function body or module takes the same path when it has no writes.
 
 use std::{cmp::Reverse, collections::BinaryHeap};
 
@@ -545,11 +545,8 @@ impl<'a> Analysis<'a> {
                         && let Some(sym) = id.symbol_id.get()
                         && let Some(init) = &decl.init
                         && (vd.kind == VariableDeclarationKind::Const
-                            || (vd.kind == VariableDeclarationKind::Var
-                                && is_fn_body
-                                && prefix_pure
-                                && self.captured.contains(&sym)
-                                && matches!(init, Expression::NumericLiteral(_))))
+                            || ((is_fn_body || is_program && self.is_module)
+                                && self.captured.contains(&sym)))
                     {
                         let sym_scope = self.scoping.symbol_scope_id(sym);
                         let scope_ok = (sym_scope == block_scope || sym_scope == owner_fn_scope)
