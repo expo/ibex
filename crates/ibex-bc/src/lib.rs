@@ -180,8 +180,8 @@ pub use opcode::Opcode;
 pub use spec::{OPCODE_SPECS, OpcodeFlags, OpcodeSpec, OperandKind, OperandSpec};
 pub use verify::{
     UpvalDemands, VerifyCache, VerifyError, is_allowed_call_builtin, verify_function,
-    verify_function_cached, verify_function_demands_cached, verify_module_header,
-    verify_module_header_rust,
+    verify_function_cached, verify_function_demands_cached, verify_module_all,
+    verify_module_header, verify_module_header_rust,
 };
 #[cfg(all(feature = "laser-bc-stage1", not(miri)))]
 pub use verify::verify_module_header_laser;

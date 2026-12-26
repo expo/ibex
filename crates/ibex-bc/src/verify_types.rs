@@ -2,8 +2,17 @@
 
 use super::*;
 
+#[path = "verify_state.rs"]
+#[cfg_attr(test, allow(dead_code))]
+pub(super) mod state;
+pub(super) use state::AnalyzeScratch;
+use state::{
+    ANALYZE_SCRATCH, AnalyzeScratchGuard, FastRegType, OperandChecks, RegColumns, RegMasks,
+    RegState, TAG_CELL, TAG_CLOSURE_SMALL, TAG_CONST_STR, WideTypePool,
+};
+
 #[derive(Clone, Copy)]
-struct DemandMap<'a> {
+pub(super) struct DemandMap<'a> {
     local: Option<&'a FxU32Map<CachedDemands>>,
     cache: Option<&'a VerifyCache>,
 }
@@ -13,6 +22,14 @@ impl<'a> DemandMap<'a> {
         local: None,
         cache: None,
     };
+
+    #[cfg(test)]
+    pub(super) const fn with_cache(cache: &'a VerifyCache) -> Self {
+        Self {
+            local: None,
+            cache: Some(cache),
+        }
+    }
 
     #[inline(always)]
     fn get(&self, fn_id: u32) -> Option<UpvalDemands> {
@@ -25,7 +42,7 @@ impl<'a> DemandMap<'a> {
     }
 }
 
-fn is_closure_initialized(
+pub(super) fn is_closure_initialized(
     fn_id: u32,
     cell_init: UpvalMask,
     child_demands: DemandMap<'_>,
@@ -55,55 +72,6 @@ fn join_distinct_reg_types(
     join_reg_type_core(a, b, a_init, b_init)
 }
 
-fn op_can_throw_catchable(op: Opcode) -> bool {
-    !matches!(
-        op,
-        Opcode::LoadUndef
-            | Opcode::LoadNull
-            | Opcode::LoadTrue
-            | Opcode::LoadFalse
-            | Opcode::LoadZero
-            | Opcode::LoadOne
-            | Opcode::LoadThis
-            | Opcode::LoadI8
-            | Opcode::LoadI16
-            | Opcode::LoadI32
-            | Opcode::LoadConstF64
-            | Opcode::LoadStr
-            | Opcode::LoadStr8
-            | Opcode::LoadStr16
-            | Opcode::LoadGlobal
-            | Opcode::Mov
-            | Opcode::Jmp
-            | Opcode::Jmp8
-            | Opcode::Jmp32
-            | Opcode::JTrue
-            | Opcode::JTrue8
-            | Opcode::JFalse
-            | Opcode::JFalse8
-            | Opcode::JNullish
-            | Opcode::JNullish8
-            | Opcode::JNotNullish
-            | Opcode::JNotNullish8
-            | Opcode::JTypeOf
-            | Opcode::JTypeOf8
-            | Opcode::Ret
-            | Opcode::RetUndef
-            | Opcode::LoadCell
-            | Opcode::StoreCell
-            | Opcode::GetUpval
-            | Opcode::GetUpvals
-            | Opcode::SetClosureUpval
-            | Opcode::NewCell
-            | Opcode::NewClosure
-            | Opcode::NewClosure0
-            | Opcode::NewClosure0_8
-            | Opcode::NewClosure8
-            | Opcode::NewClosure1
-            | Opcode::NewClosure1_8
-    )
-}
-
 /// Fast Pass-4 entry when `decoded` borrows `STRUCT_SCRATCH` directly and every
 /// referenced child closure (if any) is already present in `cache`.
 pub(super) fn analyze_single_borrowed(
@@ -112,16 +80,26 @@ pub(super) fn analyze_single_borrowed(
     decoded: &DecodedView<'_>,
     cache: Option<&VerifyCache>,
 ) -> Result<UpvalDemands, VerifyError> {
-    let dm = DemandMap { local: None, cache };
     ANALYZE_SCRATCH.with(|cell| {
         if let Ok(mut borrowed) = cell.try_borrow_mut() {
             let guard = AnalyzeScratchGuard(&mut borrowed);
-            analyze_fn_types(module, func_id, decoded, dm, true, guard.0)
+            analyze_single_borrowed_with_scratch(module, func_id, decoded, cache, guard.0)
         } else {
             let mut local = AnalyzeScratch::default();
-            analyze_fn_types(module, func_id, decoded, dm, true, &mut local)
+            analyze_single_borrowed_with_scratch(module, func_id, decoded, cache, &mut local)
         }
     })
+}
+
+pub(super) fn analyze_single_borrowed_with_scratch(
+    module: &ModuleView<'_>,
+    func_id: u32,
+    decoded: &DecodedView<'_>,
+    cache: Option<&VerifyCache>,
+    scratch: &mut AnalyzeScratch,
+) -> Result<UpvalDemands, VerifyError> {
+    let dm = DemandMap { local: None, cache };
+    analyze_fn_types(module, func_id, decoded, dm, true, scratch)
 }
 
 const TD_COMPLETE: u8 = 1;
@@ -153,7 +131,7 @@ pub(super) fn verify_heap_operands(
     })
 }
 
-fn verify_heap_operands_with_scratch(
+pub(super) fn verify_heap_operands_with_scratch(
     module: &ModuleView<'_>,
     func_id: u32,
     decoded: &DecodedFunction,
@@ -455,338 +433,6 @@ fn verify_heap_operands_impl(
     Ok(my_demands)
 }
 
-#[derive(Default)]
-struct AnalyzeScratch {
-    leader_states: RegColumns,
-    leader_masks: Vec<RegMasks>,
-    leader_visited: Vec<bool>,
-    in_worklist: Vec<bool>,
-    worklist: VecDeque<usize>,
-    state_regs: Vec<RegType>,
-    initial: Vec<Option<InitialType>>,
-}
-
-const ANALYZE_SLOTS_CAP_LIMIT: usize = 4096;
-const ANALYZE_SMALL_CAP_LIMIT: usize = 512;
-
-impl AnalyzeScratch {
-    fn trim(&mut self) {
-        self.leader_states.slots.clear();
-        if self.leader_states.slots.capacity() > ANALYZE_SLOTS_CAP_LIMIT {
-            self.leader_states.slots = Vec::new();
-        }
-        self.leader_states.offsets.clear();
-        if self.leader_states.offsets.capacity() > ANALYZE_SMALL_CAP_LIMIT {
-            self.leader_states.offsets = Vec::new();
-        }
-        self.leader_states.next = 0;
-        self.leader_states.leaders = 0;
-        self.leader_masks.clear();
-        if self.leader_masks.capacity() > ANALYZE_SMALL_CAP_LIMIT {
-            self.leader_masks = Vec::new();
-        }
-        self.leader_visited.clear();
-        if self.leader_visited.capacity() > ANALYZE_SMALL_CAP_LIMIT {
-            self.leader_visited = Vec::new();
-        }
-        self.in_worklist.clear();
-        if self.in_worklist.capacity() > ANALYZE_SMALL_CAP_LIMIT {
-            self.in_worklist = Vec::new();
-        }
-        self.worklist.clear();
-        if self.worklist.capacity() > ANALYZE_SMALL_CAP_LIMIT {
-            self.worklist = VecDeque::new();
-        }
-        self.state_regs.clear();
-        if self.state_regs.capacity() > ANALYZE_SMALL_CAP_LIMIT {
-            self.state_regs = Vec::new();
-        }
-        self.initial.clear();
-        if self.initial.capacity() > ANALYZE_SMALL_CAP_LIMIT {
-            self.initial = Vec::new();
-        }
-    }
-}
-
-struct AnalyzeScratchGuard<'a>(&'a mut AnalyzeScratch);
-
-impl Drop for AnalyzeScratchGuard<'_> {
-    fn drop(&mut self) {
-        self.0.trim();
-    }
-}
-
-std::thread_local! {
-    static ANALYZE_SCRATCH: std::cell::RefCell<AnalyzeScratch> =
-        std::cell::RefCell::new(AnalyzeScratch::default());
-}
-
-// @ref LLP 0007.012#2.3 — allocate a block-entry column only when a
-// register first needs a type that cannot be represented by the masks.
-// A mask marks valid entries, so no reset of the flat buffer is needed.
-#[derive(Default)]
-struct RegColumns {
-    slots: Vec<RegType>,
-    offsets: Vec<usize>,
-    next: usize,
-    leaders: usize,
-}
-
-impl RegColumns {
-    fn reset(&mut self, regs: usize, leaders: usize) {
-        self.offsets.clear();
-        self.offsets.resize(regs, usize::MAX);
-        self.next = 0;
-        self.leaders = leaders;
-    }
-
-    #[inline]
-    fn get(&self, reg: usize, leader: usize) -> &RegType {
-        debug_assert_ne!(self.offsets[reg], usize::MAX);
-        &self.slots[self.offsets[reg] + leader]
-    }
-
-    #[inline]
-    fn set(&mut self, reg: usize, leader: usize, ty: RegType) {
-        let offset = &mut self.offsets[reg];
-        if *offset == usize::MAX {
-            *offset = self.next;
-            self.next += self.leaders;
-            if self.slots.len() < self.next {
-                self.slots.resize(self.next, RegType::Any);
-            }
-        }
-        self.slots[*offset + leader] = ty;
-    }
-}
-
-// @ref LLP 0007.012#2.3 — the first simple type seen for each register
-// is stable for one analysis. A remembered bit encodes that exact type,
-// including the upvalue index. All other non-Any types use the flat buffer.
-#[derive(Clone, Copy, Default)]
-struct RegMasks {
-    non_any: [u64; 4],
-    remembered: [u64; 4],
-}
-
-#[derive(Copy, Clone, PartialEq, Eq)]
-enum InitialType {
-    Cell,
-    Object,
-    Upval(u8),
-}
-
-impl InitialType {
-    fn ty(self) -> RegType {
-        match self {
-            Self::Cell => RegType::Cell,
-            Self::Object => RegType::Object,
-            Self::Upval(u) => RegType::Upval(u),
-        }
-    }
-}
-
-struct RegState<'a> {
-    regs: &'a mut [RegType],
-    masks: RegMasks,
-    initial: &'a mut [Option<InitialType>],
-}
-
-impl<'a> RegState<'a> {
-    fn reset(
-        buf: &'a mut Vec<RegType>,
-        initial_buf: &'a mut Vec<Option<InitialType>>,
-        nr: usize,
-        single_block: bool,
-    ) -> Self {
-        buf.clear();
-        buf.resize(nr, RegType::Any);
-        initial_buf.clear();
-        if !single_block {
-            initial_buf.resize(nr, None);
-        }
-        Self {
-            regs: buf.as_mut_slice(),
-            masks: RegMasks::default(),
-            initial: initial_buf.as_mut_slice(),
-        }
-    }
-    #[inline(always)]
-    fn get(&self, r: usize) -> &RegType { &self.regs[r] }
-    #[inline(always)]
-    fn set(&mut self, r: usize, ty: RegType) {
-        // @ref LLP 0007.012#2.3 — Any already has both mask bits clear.
-        if matches!(ty, RegType::Any) && matches!(self.regs[r], RegType::Any) {
-            return;
-        }
-        self.regs[r] = ty;
-        if self.initial.is_empty() {
-            return;
-        }
-        let bit = 1u64 << (r & 63);
-        let word = r >> 6;
-        self.masks.remembered[word] &= !bit;
-        if matches!(ty, RegType::Any) {
-            self.masks.non_any[word] &= !bit;
-            return;
-        }
-        self.masks.non_any[word] |= bit;
-        let tag = match ty {
-            RegType::Cell => InitialType::Cell,
-            RegType::Object => InitialType::Object,
-            RegType::Upval(u) => InitialType::Upval(u),
-            _ => return,
-        };
-        if *self.initial[r].get_or_insert(tag) == tag {
-            self.masks.remembered[word] |= bit;
-        }
-    }
-    #[inline(always)]
-    fn load_from(&mut self, src: &RegColumns, lid: usize, masks: RegMasks) {
-        let RegMasks { non_any: src_mask, remembered: known } = masks;
-        for (w, &sm) in src_mask[..self.regs.len().div_ceil(64)].iter().enumerate() {
-            let mut clear = self.masks.non_any[w] & !sm;
-            while clear != 0 {
-                self.regs[(w << 6) | (clear.trailing_zeros() as usize)] = RegType::Any;
-                clear &= clear - 1;
-            }
-            let mut restore = known[w] & !self.masks.remembered[w];
-            while restore != 0 {
-                let r = (w << 6) | (restore.trailing_zeros() as usize);
-                self.regs[r] = self.initial[r].expect("remembered register").ty();
-                restore &= restore - 1;
-            }
-            let mut copy = sm & !known[w];
-            while copy != 0 {
-                let r = (w << 6) | (copy.trailing_zeros() as usize);
-                self.regs[r] = *src.get(r, lid);
-                copy &= copy - 1;
-            }
-        }
-        self.masks = masks;
-    }
-}
-
-// @ref LLP 0007.012#2.3 — Capturing the PC in per-instruction closures
-// forced stack stores even for opcodes with no operand checks. Only the
-// ordinary JS value gate needs to be inlined at every call site.
-struct OperandChecks<'a> {
-    func_id: u32,
-    child_demands: DemandMap<'a>,
-    enforce_complete: bool,
-}
-
-impl OperandChecks<'_> {
-    #[inline(always)]
-    fn js(&self, pc: usize, ty: &RegType, demands: &mut UpvalDemands) -> Result<(), VerifyError> {
-        if matches!(ty, RegType::Any | RegType::ConstStr(_) | RegType::Object)
-            && matches!(
-                check_js_val_operand_kind(*ty, demands.cell, self.enforce_complete, true),
-                JsValCheckResult::Ok
-            )
-        {
-            Ok(())
-        } else {
-            self.js_slow(pc, ty, demands)
-        }
-    }
-
-    #[inline(never)]
-    fn js_slow(
-        &self,
-        pc: usize,
-        ty: &RegType,
-        demands: &mut UpvalDemands,
-    ) -> Result<(), VerifyError> {
-        let func_id = self.func_id;
-        let closure_init = match *ty {
-            RegType::Closure {
-                fn_id: cfn,
-                cell_init,
-                ..
-            } => is_closure_initialized(cfn, cell_init, self.child_demands),
-            _ => true,
-        };
-        match check_js_val_operand_kind(*ty, demands.cell, self.enforce_complete, closure_init) {
-            JsValCheckResult::Ok => Ok(()),
-            JsValCheckResult::DemandUpvalValue(u) => {
-                demands.value.set(u);
-                Ok(())
-            }
-            JsValCheckResult::DemandUpvalValues(m) => {
-                demands.value = demands.value.bitor(m);
-                Ok(())
-            }
-            JsValCheckResult::UpvalConflict(u) => Err(VerifyError::new(
-                "inst.upval_type",
-                format!("fn {func_id} pc {pc}: upval {u} used as both cell and value"),
-            )),
-            JsValCheckResult::UpvalMaskConflict => Err(VerifyError::new(
-                "inst.upval_type",
-                format!("fn {func_id} pc {pc}: merged upvalue used as both cell and value"),
-            )),
-            JsValCheckResult::CellEscape => Err(VerifyError::new(
-                "inst.cell_escape",
-                format!("fn {func_id} pc {pc}: UpvalCell cannot be used as a JS value"),
-            )),
-            JsValCheckResult::ClosureUninit => Err(VerifyError::new(
-                "inst.closure_uninit",
-                format!("fn {func_id} pc {pc}: uninitialized closure escaped"),
-            )),
-            JsValCheckResult::ClosureMissingCells(cfn) => Err(VerifyError::new(
-                "inst.closure_uninit",
-                format!("fn {func_id} pc {pc}: closure for fn {cfn} missing cell upvalues"),
-            )),
-        }
-    }
-
-    fn cell(&self, pc: usize, ty: RegType, demands: &mut UpvalDemands) -> Result<(), VerifyError> {
-        let func_id = self.func_id;
-        match check_cell_operand_kind(ty, demands.value) {
-            CellCheckResult::OkCell => Ok(()),
-            CellCheckResult::DemandUpvalCell(u) => {
-                demands.cell.set(u);
-                Ok(())
-            }
-            CellCheckResult::UpvalConflict(u) => Err(VerifyError::new(
-                "inst.upval_type",
-                format!("fn {func_id} pc {pc}: upval {u} used as both cell and value"),
-            )),
-            CellCheckResult::WrongType => Err(VerifyError::new(
-                "inst.cell_type",
-                format!("fn {func_id} pc {pc}: expected UpvalCell operand"),
-            )),
-        }
-    }
-
-    fn capture(&self, pc: usize, ty: RegType) -> Result<(), VerifyError> {
-        let func_id = self.func_id;
-        match ty {
-            RegType::Conflict => Err(VerifyError::new(
-                "inst.cell_escape",
-                format!("fn {func_id} pc {pc}: conflicting cell/value type cannot be captured"),
-            )),
-            RegType::UninitClosure => Err(VerifyError::new(
-                "inst.closure_uninit",
-                format!("fn {func_id} pc {pc}: uninitialized closure escaped"),
-            )),
-            RegType::Closure {
-                fn_id: cfn,
-                cell_init,
-                ..
-            } if self.enforce_complete
-                && !is_closure_initialized(cfn, cell_init, self.child_demands) =>
-            {
-                Err(VerifyError::new(
-                    "inst.closure_uninit",
-                    format!("fn {func_id} pc {pc}: closure for fn {cfn} missing cell upvalues"),
-                ))
-            }
-            _ => Ok(()),
-        }
-    }
-}
-
 fn analyze_fn_types(
     module: &ModuleView<'_>,
     func_id: u32,
@@ -798,43 +444,158 @@ fn analyze_fn_types(
     if !decoded.needs_type_analysis {
         return Ok(UpvalDemands::default());
     }
-    let code = decoded.code;
+    if !decoded.has_jumps && decoded.handlers.is_empty() {
+        analyze_fn_types_inner::<true, true>(
+            module,
+            func_id,
+            decoded,
+            child_demands,
+            enforce_complete,
+            scratch,
+        )
+    } else if decoded.num_regs <= 64 {
+        analyze_fn_types_inner::<false, true>(
+            module,
+            func_id,
+            decoded,
+            child_demands,
+            enforce_complete,
+            scratch,
+        )
+    } else {
+        analyze_fn_types_inner::<false, false>(
+            module,
+            func_id,
+            decoded,
+            child_demands,
+            enforce_complete,
+            scratch,
+        )
+    }
+}
 
+fn analyze_fn_types_inner<const SINGLE_BLOCK: bool, const NARROW_REGS: bool>(
+    module: &ModuleView<'_>,
+    func_id: u32,
+    decoded: &DecodedView<'_>,
+    child_demands: DemandMap<'_>,
+    enforce_complete: bool,
+    scratch: &mut AnalyzeScratch,
+) -> Result<UpvalDemands, VerifyError> {
+    let code = decoded.code;
     let n_insts = decoded.inst_pcs.len();
     let nr = decoded.num_regs;
     let nl = decoded.num_leaders;
-    let single_block = !decoded.has_jumps && decoded.handlers.is_empty();
     let leader_states = &mut scratch.leader_states;
     let leader_masks = &mut scratch.leader_masks;
+    let leader_masks_narrow = &mut scratch.leader_masks_narrow;
     let leader_visited = &mut scratch.leader_visited;
     let in_worklist = &mut scratch.in_worklist;
     let worklist = &mut scratch.worklist;
-    worklist.clear();
-    if !single_block {
+    let wide = &mut scratch.wide_types;
+    wide.clear();
+    if !SINGLE_BLOCK {
+        worklist.clear();
         // @ref LLP 0007.012#23-per-module-upvaldemands-cache--sparse-bitset-dataflow-verifyrs-modules_rtrs — only masked registers are live in reused snapshots
         leader_states.reset(nr, nl);
-        leader_masks.clear();
-        leader_masks.resize(nl, RegMasks::default());
+        if NARROW_REGS {
+            leader_masks_narrow.clear();
+            leader_masks_narrow.resize(nl, (0u64, 0u64));
+        } else {
+            leader_masks.clear();
+            leader_masks.resize(nl, RegMasks::default());
+        }
         leader_visited.clear();
         leader_visited.resize(nl, false);
         in_worklist.clear();
         in_worklist.resize(nl, false);
         leader_visited[0] = true;
         in_worklist[0] = true;
+        worklist.push_back(0usize);
     }
-    worklist.push_back(0usize);
     let mut my_demands = UpvalDemands::default();
-    let mut state = RegState::reset(&mut scratch.state_regs, &mut scratch.initial, nr, single_block);
+    let mut state = RegState::<NARROW_REGS>::reset(
+        &mut scratch.state_regs,
+        &mut scratch.initial,
+        nr,
+        SINGLE_BLOCK,
+    );
 
     let join_into = |target_idx: usize,
-                     incoming: &RegState,
+                     incoming: &RegState<'_, NARROW_REGS>,
                      leader_states: &mut RegColumns,
                      leader_masks: &mut [RegMasks],
+                     leader_masks_narrow: &mut [(u64, u64)],
                      leader_visited: &mut [bool],
                      in_worklist: &mut [bool],
-                     worklist: &mut VecDeque<usize>| {
-        debug_assert!(!single_block, "join_into called on single_block function");
+                     worklist: &mut VecDeque<usize>,
+                     wide: &mut WideTypePool| {
+        debug_assert!(!SINGLE_BLOCK, "join_into called on single_block function");
         let lid = decoded.leader_id[target_idx] as usize;
+        if NARROW_REGS {
+            if !leader_visited[lid] {
+                leader_visited[lid] = true;
+                let inc_na = incoming.masks.non_any[0];
+                let inc_rem = incoming.masks.remembered[0];
+                leader_masks_narrow[lid] = (inc_na, inc_rem);
+                let mut m = inc_na & !inc_rem;
+                while m != 0 {
+                    let r = m.trailing_zeros() as usize;
+                    leader_states.set(r, lid, incoming.regs[r]);
+                    m &= m - 1;
+                }
+                if !in_worklist[lid] {
+                    in_worklist[lid] = true;
+                    worklist.push_back(target_idx);
+                }
+            } else {
+                let (dm, known) = &mut leader_masks_narrow[lid];
+                let identical = *known & incoming.masks.remembered[0];
+                let mut active = (*dm | incoming.masks.non_any[0]) & !identical;
+                if active == 0 {
+                    return;
+                }
+                let mut changed = false;
+                while active != 0 {
+                    let r = active.trailing_zeros() as usize;
+                    active &= active - 1;
+                    let bit = 1u64 << r;
+                    let old = if *known & bit != 0 {
+                        incoming.initial[r].expect("remembered register").fast_ty()
+                    } else if *dm & bit != 0 {
+                        leader_states.get(r, lid)
+                    } else {
+                        FastRegType::ANY
+                    };
+                    let new = incoming.regs[r];
+                    if old == new {
+                        continue;
+                    }
+                    let old_rt = old.to_reg_type(wide);
+                    let new_rt = new.to_reg_type(wide);
+                    if old_rt == new_rt {
+                        continue;
+                    }
+                    let joined = join_distinct_reg_types(old_rt, new_rt, child_demands);
+                    if joined != old_rt {
+                        *known &= !bit;
+                        if matches!(joined, RegType::Any) {
+                            *dm &= !bit;
+                        } else {
+                            let jfast = FastRegType::from_reg_type(joined, wide);
+                            leader_states.set(r, lid, jfast);
+                            *dm |= bit;
+                        }
+                        changed = true;
+                    }
+                }
+                if changed && !in_worklist[lid] {
+                    in_worklist[lid] = true;
+                    worklist.push_back(target_idx);
+                }
+            }
+            return;
+        }
         if !leader_visited[lid] {
             leader_visited[lid] = true;
             leader_masks[lid] = incoming.masks;
@@ -866,23 +627,29 @@ fn analyze_fn_types(
                     // without a remembered bit in this snapshot.
                     let bit = 1u64 << b;
                     let old = if known[w] & bit != 0 {
-                        &incoming.initial[r].expect("remembered register").ty()
+                        incoming.initial[r].expect("remembered register").fast_ty()
                     } else if *dm & bit != 0 {
                         leader_states.get(r, lid)
                     } else {
-                        &RegType::Any
+                        FastRegType::ANY
                     };
-                    let new = &incoming.regs[r];
+                    let new = incoming.regs[r];
                     if old == new {
                         continue;
                     }
-                    let joined = join_distinct_reg_types(*old, *new, child_demands);
-                    if joined != *old {
+                    let old_rt = old.to_reg_type(wide);
+                    let new_rt = new.to_reg_type(wide);
+                    if old_rt == new_rt {
+                        continue;
+                    }
+                    let joined = join_distinct_reg_types(old_rt, new_rt, child_demands);
+                    if joined != old_rt {
                         known[w] &= !bit;
                         if matches!(joined, RegType::Any) {
                             *dm &= !bit;
                         } else {
-                            leader_states.set(r, lid, joined);
+                            let jfast = FastRegType::from_reg_type(joined, wide);
+                            leader_states.set(r, lid, jfast);
                             *dm |= bit;
                         }
                         changed = true;
@@ -901,37 +668,58 @@ fn analyze_fn_types(
         child_demands,
         enforce_complete,
     };
-    while let Some(mut idx) = worklist.pop_front() {
-        if !single_block {
-            let lid = decoded.leader_id[idx] as usize;
+    let mut single_done = false;
+    loop {
+        let mut idx = if SINGLE_BLOCK {
+            if single_done {
+                break;
+            }
+            single_done = true;
+            0usize
+        } else {
+            let Some(i) = worklist.pop_front() else {
+                break;
+            };
+            let lid = decoded.leader_id[i] as usize;
             in_worklist[lid] = false;
-            state.load_from(leader_states, lid, leader_masks[lid]);
-        }
+            if NARROW_REGS {
+                state.load_from_narrow(leader_states, lid, leader_masks_narrow[lid]);
+            } else {
+                state.load_from(leader_states, lid, leader_masks[lid]);
+            }
+            i
+        };
+        let mut pc = if SINGLE_BLOCK {
+            0usize
+        } else {
+            decoded.inst_pcs[idx] as usize
+        };
         loop {
-            let pc = decoded.inst_pcs[idx] as usize;
-            let spec = verify_spec(code[pc]).unwrap();
-            let op = spec.op;
-            let len = spec.byte_len as usize;
+            let meta4 = verify_specs::PASS4_META[code[pc] as usize];
+            let op = meta4.op;
+            let len = meta4.byte_len as usize;
             let ins = &code[pc..pc + len];
 
             // Propagate exception edges from pre-instruction state for instructions that can
             // throw a catchable JS exception. Strictly infallible opcodes (e.g. GetUpval,
             // SetClosureUpval, Mov, Load*, Jmp*) cannot enter a catch handler mid-initialization.
-            if !decoded.handlers.is_empty() && op_can_throw_catchable(op) {
+            if !SINGLE_BLOCK && !decoded.handlers.is_empty() && meta4.can_throw != 0 {
                 for &(ts, te, hidx, exc_reg) in decoded.handlers {
                     if pc >= ts && pc < te {
-                        let prev = *state.get(exc_reg as usize);
-                        state.set(exc_reg as usize, RegType::Any);
+                        let prev = state.get(exc_reg as usize);
+                        state.set::<SINGLE_BLOCK>(exc_reg as usize, FastRegType::ANY);
                         join_into(
                             hidx,
                             &state,
                             leader_states,
                             leader_masks,
+                            leader_masks_narrow,
                             leader_visited,
                             in_worklist,
                             worklist,
+                            wide,
                         );
-                        state.set(exc_reg as usize, prev);
+                        state.set::<SINGLE_BLOCK>(exc_reg as usize, prev);
                     }
                 }
             }
@@ -944,7 +732,7 @@ fn analyze_fn_types(
                     falls_through = false;
                 }
                 Opcode::Ret | Opcode::Throw => {
-                    checks.js(pc, state.get(ins[1] as usize), &mut my_demands)?;
+                    checks.js(pc, state.get(ins[1] as usize), wide, &mut my_demands)?;
                     falls_through = false;
                 }
                 Opcode::LoadUndef
@@ -959,53 +747,56 @@ fn analyze_fn_types(
                 | Opcode::LoadI32
                 | Opcode::LoadConstF64
                 | Opcode::GetGlobalById
-                | Opcode::GetGlobalById8 => {
-                    state.set(ins[1] as usize, RegType::Any);
-                }
-                Opcode::LoadStr => {
-                    state.set(ins[1] as usize, RegType::ConstStr(rd_u32(ins, 2)));
-                }
-                Opcode::LoadStr16 => {
-                    state.set(ins[1] as usize, RegType::ConstStr(rd_u16(ins, 2) as u32));
-                }
-                Opcode::LoadStr8 => {
-                    state.set(ins[1] as usize, RegType::ConstStr(ins[2] as u32));
-                }
-                Opcode::LoadGlobal
+                | Opcode::GetGlobalById8
+                | Opcode::LoadGlobal
                 | Opcode::NewArray
                 | Opcode::NewArray8
                 | Opcode::NewArrayWithBuffer
                 | Opcode::NewArrayWithBuffer8 => {
-                    state.set(ins[1] as usize, RegType::Any);
+                    state.set::<SINGLE_BLOCK>(ins[1] as usize, FastRegType::ANY);
                 }
-                Opcode::NewRestArray => {
-                    // NewRestArray reads incoming frame slots `fp->regs[start..fp->argc]`, where
-                    // `argc` can exceed `num_params` and reach any frame register >= `start`.
-                    // Prove no `UpvalCell` or uninitialized closure can leak into the rest array.
-                    let start = (ins[2] as usize).min(decoded.num_regs);
-                    for ty in &state.regs[start..decoded.num_regs] {
-                        checks.js(pc, ty, &mut my_demands)?;
+                Opcode::LoadStr | Opcode::LoadStr16 | Opcode::LoadStr8 => {
+                    if decoded.has_cap_resolve {
+                        let sid = match op {
+                            Opcode::LoadStr => rd_u32(ins, 2),
+                            Opcode::LoadStr16 => rd_u16(ins, 2) as u32,
+                            Opcode::LoadStr8 => ins[2] as u32,
+                            _ => unreachable!(),
+                        };
+                        state.set::<SINGLE_BLOCK>(ins[1] as usize, FastRegType::const_str(sid));
+                    } else {
+                        state.set::<SINGLE_BLOCK>(ins[1] as usize, FastRegType::ANY);
                     }
-                    state.set(ins[1] as usize, RegType::Any);
                 }
                 Opcode::NewObject
                 | Opcode::NewObjectWithBuffer
                 | Opcode::NewObjectWithBuffer8 => {
-                    state.set(ins[1] as usize, RegType::Object);
+                    state.set::<SINGLE_BLOCK>(
+                        ins[1] as usize,
+                        if decoded.has_put_own_by_slot {
+                            FastRegType::OBJECT
+                        } else {
+                            FastRegType::ANY
+                        },
+                    );
                 }
                 Opcode::NewObjectWithProto => {
-                    checks.js(pc, state.get(ins[2] as usize), &mut my_demands)?;
-                    state.set(ins[1] as usize, RegType::Object);
+                    checks.js(pc, state.get(ins[2] as usize), wide, &mut my_demands)?;
+                    state.set::<SINGLE_BLOCK>(
+                        ins[1] as usize,
+                        if decoded.has_put_own_by_slot {
+                            FastRegType::OBJECT
+                        } else {
+                            FastRegType::ANY
+                        },
+                    );
                 }
                 Opcode::Mov => {
-                    let src_ty = *state.get(ins[2] as usize);
-                    state.set(ins[1] as usize, src_ty);
+                    let src_ty = state.get(ins[2] as usize);
+                    state.set::<SINGLE_BLOCK>(ins[1] as usize, src_ty);
                 }
-                Opcode::IncDec => {
-                    checks.js(pc, state.get(ins[2] as usize), &mut my_demands)?;
-                    state.set(ins[1] as usize, RegType::Any);
-                }
-                Opcode::Neg
+                Opcode::IncDec
+                | Opcode::Neg
                 | Opcode::BitNot
                 | Opcode::Not
                 | Opcode::TypeOf
@@ -1021,40 +812,12 @@ fn analyze_fn_types(
                 | Opcode::DeleteById
                 | Opcode::IterOpen
                 | Opcode::GetByIdx
-                | Opcode::GetByIdx16 => {
-                    checks.js(pc, state.get(ins[2] as usize), &mut my_demands)?;
-                    state.set(ins[1] as usize, RegType::Any);
-                }
-                Opcode::ArrayPush
-                | Opcode::PutById
-                | Opcode::PutById8
-                | Opcode::PutByIdx
-                | Opcode::PutByIdx16 => {
-                    checks.js(pc, state.get(ins[1] as usize), &mut my_demands)?;
-                    checks.js(pc, state.get(ins[2] as usize), &mut my_demands)?;
-                }
-                Opcode::PutGlobalById
-                | Opcode::PutGlobalById8
-                | Opcode::IterClose
-                | Opcode::RequireObject => {
-                    checks.js(pc, state.get(ins[1] as usize), &mut my_demands)?;
-                }
-                Opcode::DefineOwn => {
-                    checks.js(pc, state.get(ins[1] as usize), &mut my_demands)?;
-                    checks.js(pc, state.get(ins[2] as usize), &mut my_demands)?;
-                    checks.js(pc, state.get(ins[3] as usize), &mut my_demands)?;
-                }
-                Opcode::PutOwnBySlot => {
-                    let obj_ty = *state.get(ins[1] as usize);
-                    if !is_valid_put_own_by_slot_obj(obj_ty) {
-                        return Err(VerifyError::new(
-                            "inst.object_type",
-                            format!(
-                                "fn {func_id} pc {pc}: PutOwnBySlot requires verified ordinary object"
-                            ),
-                        ));
-                    }
-                    checks.js(pc, state.get(ins[3] as usize), &mut my_demands)?;
+                | Opcode::GetByIdx16
+                | Opcode::Call0
+                | Opcode::CallProp0
+                | Opcode::CallProp0_8 => {
+                    checks.js(pc, state.get(ins[2] as usize), wide, &mut my_demands)?;
+                    state.set::<SINGLE_BLOCK>(ins[1] as usize, FastRegType::ANY);
                 }
                 Opcode::Add
                 | Opcode::AddN
@@ -1082,87 +845,172 @@ fn analyze_fn_types(
                 | Opcode::GetByVal
                 | Opcode::DeleteByVal
                 | Opcode::InstanceOf
-                | Opcode::In => {
-                    checks.js(pc, state.get(ins[2] as usize), &mut my_demands)?;
-                    checks.js(pc, state.get(ins[3] as usize), &mut my_demands)?;
-                    state.set(ins[1] as usize, RegType::Any);
+                | Opcode::In
+                | Opcode::Call1
+                | Opcode::CallProp1
+                | Opcode::CallProp1_8
+                | Opcode::CallThis0 => {
+                    let t1 = state.get(ins[2] as usize);
+                    let t2 = state.get(ins[3] as usize);
+                    if (t1.tag | t2.tag) >= TAG_CELL {
+                        checks.js(pc, t1, wide, &mut my_demands)?;
+                        checks.js(pc, t2, wide, &mut my_demands)?;
+                    }
+                    state.set::<SINGLE_BLOCK>(ins[1] as usize, FastRegType::ANY);
                 }
-                Opcode::PutByVal => {
-                    checks.js(pc, state.get(ins[1] as usize), &mut my_demands)?;
-                    checks.js(pc, state.get(ins[2] as usize), &mut my_demands)?;
-                    checks.js(pc, state.get(ins[3] as usize), &mut my_demands)?;
+                Opcode::Call2 | Opcode::CallProp2 | Opcode::CallProp2_8 | Opcode::CallThis1 => {
+                    let t1 = state.get(ins[2] as usize);
+                    let t2 = state.get(ins[3] as usize);
+                    let t3 = state.get(ins[4] as usize);
+                    if (t1.tag | t2.tag | t3.tag) >= TAG_CELL {
+                        checks.js(pc, t1, wide, &mut my_demands)?;
+                        checks.js(pc, t2, wide, &mut my_demands)?;
+                        checks.js(pc, t3, wide, &mut my_demands)?;
+                    }
+                    state.set::<SINGLE_BLOCK>(ins[1] as usize, FastRegType::ANY);
                 }
-                Opcode::Jmp => {
+                Opcode::Call3 | Opcode::CallThis2 => {
+                    let t1 = state.get(ins[2] as usize);
+                    let t2 = state.get(ins[3] as usize);
+                    let t3 = state.get(ins[4] as usize);
+                    let t4 = state.get(ins[5] as usize);
+                    if (t1.tag | t2.tag | t3.tag | t4.tag) >= TAG_CELL {
+                        checks.js(pc, t1, wide, &mut my_demands)?;
+                        checks.js(pc, t2, wide, &mut my_demands)?;
+                        checks.js(pc, t3, wide, &mut my_demands)?;
+                        checks.js(pc, t4, wide, &mut my_demands)?;
+                    }
+                    state.set::<SINGLE_BLOCK>(ins[1] as usize, FastRegType::ANY);
+                }
+                Opcode::PutGlobalById
+                | Opcode::PutGlobalById8
+                | Opcode::IterClose
+                | Opcode::RequireObject => {
+                    checks.js(pc, state.get(ins[1] as usize), wide, &mut my_demands)?;
+                }
+                Opcode::ArrayPush
+                | Opcode::PutById
+                | Opcode::PutById8
+                | Opcode::PutByIdx
+                | Opcode::PutByIdx16 => {
+                    let t1 = state.get(ins[1] as usize);
+                    let t2 = state.get(ins[2] as usize);
+                    if (t1.tag | t2.tag) >= TAG_CELL {
+                        checks.js(pc, t1, wide, &mut my_demands)?;
+                        checks.js(pc, t2, wide, &mut my_demands)?;
+                    }
+                }
+                Opcode::DefineOwn | Opcode::PutByVal => {
+                    let t1 = state.get(ins[1] as usize);
+                    let t2 = state.get(ins[2] as usize);
+                    let t3 = state.get(ins[3] as usize);
+                    if (t1.tag | t2.tag | t3.tag) >= TAG_CELL {
+                        checks.js(pc, t1, wide, &mut my_demands)?;
+                        checks.js(pc, t2, wide, &mut my_demands)?;
+                        checks.js(pc, t3, wide, &mut my_demands)?;
+                    }
+                }
+                Opcode::NewRestArray => {
+                    // NewRestArray reads incoming frame slots `fp->regs[start..fp->argc]`, where
+                    // `argc` can exceed `num_params` and reach any frame register >= `start`.
+                    // Prove no `UpvalCell` or uninitialized closure can leak into the rest array.
+                    let start = (ins[2] as usize).min(decoded.num_regs);
+                    for &ty in &state.regs[start..decoded.num_regs] {
+                        checks.js(pc, ty, wide, &mut my_demands)?;
+                    }
+                    state.set::<SINGLE_BLOCK>(ins[1] as usize, FastRegType::ANY);
+                }
+                Opcode::PutOwnBySlot => {
+                    let obj_ty = state.get(ins[1] as usize);
+                    if !is_valid_put_own_by_slot_obj(obj_ty.to_reg_type(wide)) {
+                        return Err(VerifyError::new(
+                            "inst.object_type",
+                            format!(
+                                "fn {func_id} pc {pc}: PutOwnBySlot requires verified ordinary object"
+                            ),
+                        ));
+                    }
+                    checks.js(pc, state.get(ins[3] as usize), wide, &mut my_demands)?;
+                }
+                Opcode::Jmp if !SINGLE_BLOCK => {
                     let rel = i16::from_le_bytes([ins[1], ins[2]]) as isize;
                     let tgt = ((pc as isize) + rel) as usize;
                     jump_target = Some(decoded.boundaries.index(tgt).unwrap());
                     falls_through = false;
                 }
-                Opcode::Jmp8 => {
+                Opcode::Jmp8 if !SINGLE_BLOCK => {
                     let rel = (ins[1] as i8) as isize;
                     let tgt = ((pc as isize) + rel) as usize;
                     jump_target = Some(decoded.boundaries.index(tgt).unwrap());
                     falls_through = false;
                 }
-                Opcode::Jmp32 => {
+                Opcode::Jmp32 if !SINGLE_BLOCK => {
                     let rel = i32::from_le_bytes([ins[1], ins[2], ins[3], ins[4]]) as isize;
                     let tgt = ((pc as isize) + rel) as usize;
                     jump_target = Some(decoded.boundaries.index(tgt).unwrap());
                     falls_through = false;
                 }
-                Opcode::JTrue | Opcode::JFalse | Opcode::JNullish | Opcode::JNotNullish => {
-                    checks.js(pc, state.get(ins[1] as usize), &mut my_demands)?;
+                Opcode::JTrue | Opcode::JFalse | Opcode::JNullish | Opcode::JNotNullish
+                    if !SINGLE_BLOCK =>
+                {
+                    checks.js(pc, state.get(ins[1] as usize), wide, &mut my_demands)?;
                     let rel = i16::from_le_bytes([ins[2], ins[3]]) as isize;
                     let tgt = ((pc as isize) + rel) as usize;
                     jump_target = Some(decoded.boundaries.index(tgt).unwrap());
                 }
-                Opcode::JTrue8 | Opcode::JFalse8 | Opcode::JNullish8 | Opcode::JNotNullish8 => {
-                    checks.js(pc, state.get(ins[1] as usize), &mut my_demands)?;
+                Opcode::JTrue8 | Opcode::JFalse8 | Opcode::JNullish8 | Opcode::JNotNullish8
+                    if !SINGLE_BLOCK =>
+                {
+                    checks.js(pc, state.get(ins[1] as usize), wide, &mut my_demands)?;
                     let rel = (ins[2] as i8) as isize;
                     let tgt = ((pc as isize) + rel) as usize;
                     jump_target = Some(decoded.boundaries.index(tgt).unwrap());
                 }
-                Opcode::JLess | Opcode::JLessN | Opcode::JLeN | Opcode::JStrictEq | Opcode::JStrictNeq => {
-                    checks.js(pc, state.get(ins[1] as usize), &mut my_demands)?;
-                    checks.js(pc, state.get(ins[2] as usize), &mut my_demands)?;
+                Opcode::JLess | Opcode::JLessN | Opcode::JLeN | Opcode::JStrictEq | Opcode::JStrictNeq
+                    if !SINGLE_BLOCK =>
+                {
+                    checks.js(pc, state.get(ins[1] as usize), wide, &mut my_demands)?;
+                    checks.js(pc, state.get(ins[2] as usize), wide, &mut my_demands)?;
                     let tgt = ((pc as isize) + i16::from_le_bytes([ins[3], ins[4]]) as isize) as usize;
                     jump_target = Some(decoded.boundaries.index(tgt).unwrap());
                 }
-                Opcode::JLess8 | Opcode::JLessN8 | Opcode::JLeN8 | Opcode::JStrictEq8 | Opcode::JStrictNeq8 => {
-                    checks.js(pc, state.get(ins[1] as usize), &mut my_demands)?;
-                    checks.js(pc, state.get(ins[2] as usize), &mut my_demands)?;
+                Opcode::JLess8 | Opcode::JLessN8 | Opcode::JLeN8 | Opcode::JStrictEq8 | Opcode::JStrictNeq8
+                    if !SINGLE_BLOCK =>
+                {
+                    checks.js(pc, state.get(ins[1] as usize), wide, &mut my_demands)?;
+                    checks.js(pc, state.get(ins[2] as usize), wide, &mut my_demands)?;
                     let tgt = ((pc as isize) + (ins[3] as i8) as isize) as usize;
                     jump_target = Some(decoded.boundaries.index(tgt).unwrap());
                 }
-                Opcode::JStrictEqI8 | Opcode::JStrictNeqI8 | Opcode::JTypeOf => {
-                    checks.js(pc, state.get(ins[1] as usize), &mut my_demands)?;
+                Opcode::JStrictEqI8 | Opcode::JStrictNeqI8 | Opcode::JTypeOf if !SINGLE_BLOCK => {
+                    checks.js(pc, state.get(ins[1] as usize), wide, &mut my_demands)?;
                     let tgt = ((pc as isize) + i16::from_le_bytes([ins[3], ins[4]]) as isize) as usize;
                     jump_target = Some(decoded.boundaries.index(tgt).unwrap());
                 }
-                Opcode::JStrictEqI8_8 | Opcode::JStrictNeqI8_8 | Opcode::JTypeOf8 => {
-                    checks.js(pc, state.get(ins[1] as usize), &mut my_demands)?;
+                Opcode::JStrictEqI8_8 | Opcode::JStrictNeqI8_8 | Opcode::JTypeOf8 if !SINGLE_BLOCK => {
+                    checks.js(pc, state.get(ins[1] as usize), wide, &mut my_demands)?;
                     let tgt = ((pc as isize) + (ins[3] as i8) as isize) as usize;
                     jump_target = Some(decoded.boundaries.index(tgt).unwrap());
                 }
-                Opcode::IncAndJLessN => {
-                    checks.js(pc, state.get(ins[1] as usize), &mut my_demands)?;
-                    checks.js(pc, state.get(ins[2] as usize), &mut my_demands)?;
-                    state.set(ins[1] as usize, RegType::Any);
+                Opcode::IncAndJLessN if !SINGLE_BLOCK => {
+                    checks.js(pc, state.get(ins[1] as usize), wide, &mut my_demands)?;
+                    checks.js(pc, state.get(ins[2] as usize), wide, &mut my_demands)?;
+                    state.set::<SINGLE_BLOCK>(ins[1] as usize, FastRegType::ANY);
                     let rel = i16::from_le_bytes([ins[3], ins[4]]) as isize;
                     let tgt = ((pc as isize) + rel) as usize;
                     jump_target = Some(decoded.boundaries.index(tgt).unwrap());
                 }
-                Opcode::IncAndJLessN8 => {
-                    checks.js(pc, state.get(ins[1] as usize), &mut my_demands)?;
-                    checks.js(pc, state.get(ins[2] as usize), &mut my_demands)?;
-                    state.set(ins[1] as usize, RegType::Any);
+                Opcode::IncAndJLessN8 if !SINGLE_BLOCK => {
+                    checks.js(pc, state.get(ins[1] as usize), wide, &mut my_demands)?;
+                    checks.js(pc, state.get(ins[2] as usize), wide, &mut my_demands)?;
+                    state.set::<SINGLE_BLOCK>(ins[1] as usize, FastRegType::ANY);
                     let rel = (ins[3] as i8) as isize;
                     let tgt = ((pc as isize) + rel) as usize;
                     jump_target = Some(decoded.boundaries.index(tgt).unwrap());
                 }
-                Opcode::IterNext | Opcode::IterNext8 => {
-                    checks.js(pc, state.get(ins[2] as usize), &mut my_demands)?;
-                    checks.js(pc, state.get(ins[3] as usize), &mut my_demands)?;
+                Opcode::IterNext | Opcode::IterNext8 if !SINGLE_BLOCK => {
+                    checks.js(pc, state.get(ins[2] as usize), wide, &mut my_demands)?;
+                    checks.js(pc, state.get(ins[3] as usize), wide, &mut my_demands)?;
                     let rel = if op == Opcode::IterNext {
                         i16::from_le_bytes([ins[4], ins[5]]) as isize
                     } else {
@@ -1177,32 +1025,67 @@ fn analyze_fn_types(
                         &state,
                         leader_states,
                         leader_masks,
+                        leader_masks_narrow,
                         leader_visited,
                         in_worklist,
                         worklist,
+                        wide,
                     );
-                    state.set(ins[1] as usize, RegType::Any);
+                    state.set::<SINGLE_BLOCK>(ins[1] as usize, FastRegType::ANY);
+                }
+                Opcode::Jmp
+                | Opcode::Jmp8
+                | Opcode::Jmp32
+                | Opcode::JTrue
+                | Opcode::JFalse
+                | Opcode::JNullish
+                | Opcode::JNotNullish
+                | Opcode::JTrue8
+                | Opcode::JFalse8
+                | Opcode::JNullish8
+                | Opcode::JNotNullish8
+                | Opcode::JLess
+                | Opcode::JLessN
+                | Opcode::JLeN
+                | Opcode::JStrictEq
+                | Opcode::JStrictNeq
+                | Opcode::JLess8
+                | Opcode::JLessN8
+                | Opcode::JLeN8
+                | Opcode::JStrictEq8
+                | Opcode::JStrictNeq8
+                | Opcode::JStrictEqI8
+                | Opcode::JStrictNeqI8
+                | Opcode::JTypeOf
+                | Opcode::JStrictEqI8_8
+                | Opcode::JStrictNeqI8_8
+                | Opcode::JTypeOf8
+                | Opcode::IncAndJLessN
+                | Opcode::IncAndJLessN8
+                | Opcode::IterNext
+                | Opcode::IterNext8 => {
+                    unreachable!("jump opcode in single-block function");
                 }
                 Opcode::NewCell => {
-                    checks.js(pc, state.get(ins[2] as usize), &mut my_demands)?;
-                    state.set(ins[1] as usize, RegType::Cell);
+                    checks.js(pc, state.get(ins[2] as usize), wide, &mut my_demands)?;
+                    state.set::<SINGLE_BLOCK>(ins[1] as usize, FastRegType::CELL);
                 }
                 Opcode::LoadCell => {
-                    checks.cell(pc, *state.get(ins[2] as usize), &mut my_demands)?;
-                    state.set(ins[1] as usize, RegType::Any);
+                    checks.cell(pc, state.get(ins[2] as usize), wide, &mut my_demands)?;
+                    state.set::<SINGLE_BLOCK>(ins[1] as usize, FastRegType::ANY);
                 }
                 Opcode::StoreCell => {
-                    checks.cell(pc, *state.get(ins[1] as usize), &mut my_demands)?;
-                    checks.js(pc, state.get(ins[2] as usize), &mut my_demands)?;
+                    checks.cell(pc, state.get(ins[1] as usize), wide, &mut my_demands)?;
+                    checks.js(pc, state.get(ins[2] as usize), wide, &mut my_demands)?;
                 }
                 Opcode::GetUpval => {
-                    state.set(ins[1] as usize, RegType::Upval(ins[2]));
+                    state.set::<SINGLE_BLOCK>(ins[1] as usize, FastRegType::upval(ins[2]));
                 }
                 Opcode::GetUpvals => {
                     let dst = ins[1] as usize;
                     let start = ins[2] as usize;
                     for i in 0..(ins[3] as usize) {
-                        state.set(dst + i, RegType::Upval((start + i) as u8));
+                        state.set::<SINGLE_BLOCK>(dst + i, FastRegType::upval((start + i) as u8));
                     }
                 }
                 Opcode::NewClosure
@@ -1216,14 +1099,8 @@ fn analyze_fn_types(
                         Opcode::NewClosure8 => (ins[2] as u32, ins[3]),
                         _ => unreachable!(),
                     };
-                    state.set(
-                        ins[1] as usize,
-                        RegType::Closure {
-                            fn_id: target_fn,
-                            nuv,
-                            cell_init: UpvalMask::default(),
-                        },
-                    );
+                    let cl = FastRegType::closure(target_fn, nuv, UpvalMask::default(), wide);
+                    state.set::<SINGLE_BLOCK>(ins[1] as usize, cl);
                 }
                 Opcode::NewClosure1 | Opcode::NewClosure1_8 => {
                     let (target_fn, uv_reg) = if op == Opcode::NewClosure1 {
@@ -1231,107 +1108,118 @@ fn analyze_fn_types(
                     } else {
                         (ins[2] as u32, ins[3] as usize)
                     };
-                    let uv_ty = *state.get(uv_reg);
+                    let uv_ty = state.get(uv_reg);
                     let req = child_demands.get(target_fn).unwrap_or_default();
-                    let mut cell_init = UpvalMask::default();
+                    let mut cell_lo = 0u32;
                     if req.cell.contains(0) {
-                        checks.cell(pc, uv_ty, &mut my_demands)?;
-                        cell_init.set(0);
+                        checks.cell(pc, uv_ty, wide, &mut my_demands)?;
+                        cell_lo = 1;
                     } else if req.value.contains(0) {
-                        checks.js(pc, &uv_ty, &mut my_demands)?;
+                        checks.js(pc, uv_ty, wide, &mut my_demands)?;
                     } else {
-                        checks.capture(pc, uv_ty)?;
-                        if matches!(uv_ty, RegType::Cell) {
-                            cell_init.set(0);
+                        checks.capture(pc, uv_ty, wide)?;
+                        if uv_ty.tag == TAG_CELL {
+                            cell_lo = 1;
                         }
                     }
-                    state.set(
-                        ins[1] as usize,
-                        RegType::Closure {
-                            fn_id: target_fn,
-                            nuv: 1,
-                            cell_init,
-                        },
-                    );
+                    let cl = if target_fn <= u16::MAX as u32 {
+                        FastRegType::closure_small(target_fn as u16, 1, cell_lo)
+                    } else {
+                        FastRegType::closure(
+                            target_fn,
+                            1,
+                            UpvalMask {
+                                w0: u64::from(cell_lo),
+                                w1: 0,
+                                w2: 0,
+                                w3: 0,
+                            },
+                            wide,
+                        )
+                    };
+                    state.set::<SINGLE_BLOCK>(ins[1] as usize, cl);
                 }
                 Opcode::SetClosureUpval => {
                     let cl_r = ins[1] as usize;
                     let uv_idx = ins[2];
-                    let val_ty = *state.get(ins[3] as usize);
-                    match *state.get(cl_r) {
-                        RegType::Closure {
-                            fn_id: target_fn,
-                            nuv,
-                            mut cell_init,
-                        } => {
-                            if uv_idx >= nuv {
+                    let val_ty = state.get(ins[3] as usize);
+                    let cl_ty = state.get(cl_r);
+                    if cl_ty.tag == TAG_CLOSURE_SMALL {
+                        let nuv = cl_ty.aux;
+                        if uv_idx >= nuv {
+                            return Err(VerifyError::new(
+                                "inst.upval",
+                                format!(
+                                    "fn {func_id} pc {pc}: SetClosureUpval slot {uv_idx} >= closure upvals {nuv}"
+                                ),
+                            ));
+                        }
+                        let target_fn = u32::from(cl_ty.fn_id);
+                        let req = child_demands.get(target_fn).unwrap_or_default();
+                        let mut cell_lo = cl_ty.payload;
+                        if req.cell.contains(uv_idx) {
+                            checks.cell(pc, val_ty, wide, &mut my_demands)?;
+                            cell_lo |= 1u32 << uv_idx;
+                        } else if req.value.contains(uv_idx) {
+                            checks.js(pc, val_ty, wide, &mut my_demands)?;
+                        } else {
+                            checks.capture(pc, val_ty, wide)?;
+                            if val_ty.tag == TAG_CELL {
+                                cell_lo |= 1u32 << uv_idx;
+                            }
+                        }
+                        state.set::<SINGLE_BLOCK>(
+                            cl_r,
+                            FastRegType::closure_small(cl_ty.fn_id, nuv, cell_lo),
+                        );
+                    } else {
+                        match cl_ty.to_reg_type(wide) {
+                            RegType::Closure {
+                                fn_id: target_fn,
+                                nuv,
+                                mut cell_init,
+                            } => {
+                                if uv_idx >= nuv {
+                                    return Err(VerifyError::new(
+                                        "inst.upval",
+                                        format!(
+                                            "fn {func_id} pc {pc}: SetClosureUpval slot {uv_idx} >= closure upvals {nuv}"
+                                        ),
+                                    ));
+                                }
+                                let req = child_demands.get(target_fn).unwrap_or_default();
+                                if req.cell.contains(uv_idx) {
+                                    checks.cell(pc, val_ty, wide, &mut my_demands)?;
+                                    cell_init.set(uv_idx);
+                                } else if req.value.contains(uv_idx) {
+                                    checks.js(pc, val_ty, wide, &mut my_demands)?;
+                                } else {
+                                    checks.capture(pc, val_ty, wide)?;
+                                    if val_ty.tag == TAG_CELL {
+                                        cell_init.set(uv_idx);
+                                    }
+                                }
+                                let cl = FastRegType::closure(target_fn, nuv, cell_init, wide);
+                                state.set::<SINGLE_BLOCK>(cl_r, cl);
+                            }
+                            _ => {
                                 return Err(VerifyError::new(
-                                    "inst.upval",
+                                    "inst.closure_type",
                                     format!(
-                                        "fn {func_id} pc {pc}: SetClosureUpval slot {uv_idx} >= closure upvals {nuv}"
+                                        "fn {func_id} pc {pc}: SetClosureUpval requires verified closure"
                                     ),
                                 ));
                             }
-                            let req = child_demands.get(target_fn).unwrap_or_default();
-                            if req.cell.contains(uv_idx) {
-                                checks.cell(pc, val_ty, &mut my_demands)?;
-                                cell_init.set(uv_idx);
-                            } else if req.value.contains(uv_idx) {
-                                checks.js(pc, &val_ty, &mut my_demands)?;
-                            } else {
-                                checks.capture(pc, val_ty)?;
-                                if matches!(val_ty, RegType::Cell) {
-                                    cell_init.set(uv_idx);
-                                }
-                            }
-                            state.set(
-                                cl_r,
-                                RegType::Closure {
-                                    fn_id: target_fn,
-                                    nuv,
-                                    cell_init,
-                                },
-                            );
-                        }
-                        _ => {
-                            return Err(VerifyError::new(
-                                "inst.closure_type",
-                                format!(
-                                    "fn {func_id} pc {pc}: SetClosureUpval requires verified closure"
-                                ),
-                            ));
                         }
                     }
                 }
                 Opcode::Call | Opcode::Construct => {
                     let base = ins[2] as usize;
                     let argc = ins[3] as usize;
-                    for ty in &state.regs[base..base + 2 + argc] {
-                        checks.js(pc, ty, &mut my_demands)?;
+                    for &ty in &state.regs[base..base + 2 + argc] {
+                        checks.js(pc, ty, wide, &mut my_demands)?;
                     }
-                    state.set(ins[1] as usize, RegType::Any);
-                }
-                Opcode::Call0 | Opcode::CallProp0 | Opcode::CallProp0_8 => {
-                    checks.js(pc, state.get(ins[2] as usize), &mut my_demands)?;
-                    state.set(ins[1] as usize, RegType::Any);
-                }
-                Opcode::Call1 | Opcode::CallProp1 | Opcode::CallProp1_8 | Opcode::CallThis0 => {
-                    checks.js(pc, state.get(ins[2] as usize), &mut my_demands)?;
-                    checks.js(pc, state.get(ins[3] as usize), &mut my_demands)?;
-                    state.set(ins[1] as usize, RegType::Any);
-                }
-                Opcode::Call2 | Opcode::CallProp2 | Opcode::CallProp2_8 | Opcode::CallThis1 => {
-                    checks.js(pc, state.get(ins[2] as usize), &mut my_demands)?;
-                    checks.js(pc, state.get(ins[3] as usize), &mut my_demands)?;
-                    checks.js(pc, state.get(ins[4] as usize), &mut my_demands)?;
-                    state.set(ins[1] as usize, RegType::Any);
-                }
-                Opcode::Call3 | Opcode::CallThis2 => {
-                    checks.js(pc, state.get(ins[2] as usize), &mut my_demands)?;
-                    checks.js(pc, state.get(ins[3] as usize), &mut my_demands)?;
-                    checks.js(pc, state.get(ins[4] as usize), &mut my_demands)?;
-                    checks.js(pc, state.get(ins[5] as usize), &mut my_demands)?;
-                    state.set(ins[1] as usize, RegType::Any);
+                    state.set::<SINGLE_BLOCK>(ins[1] as usize, FastRegType::ANY);
                 }
                 Opcode::CallBuiltin => {
                     let bid = u16::from_le_bytes([ins[2], ins[3]]);
@@ -1347,16 +1235,17 @@ fn analyze_fn_types(
                     if bid == 405 {
                         // HostCapResolve(pkg_id, cap_spec): operands MUST be static string constants
                         // matching `meta.package_str` (when attributed) and declared in `CapManifest`.
-                        let (RegType::ConstStr(pkg_sid), RegType::ConstStr(cap_sid)) =
-                            (*state.get(base), *state.get(base + 1))
-                        else {
+                        let p0 = state.get(base);
+                        let p1 = state.get(base + 1);
+                        if p0.tag != TAG_CONST_STR || p1.tag != TAG_CONST_STR {
                             return Err(VerifyError::new(
                                 "inst.cap_operand",
                                 format!(
                                     "fn {func_id} pc {pc}: HostCapResolve requires constant string operands"
                                 ),
                             ));
-                        };
+                        }
+                        let (pkg_sid, cap_sid) = (p0.payload, p1.payload);
                         if decoded.package_str != u32::MAX && pkg_sid != decoded.package_str {
                             return Err(VerifyError::new(
                                 "inst.cap_package",
@@ -1387,45 +1276,60 @@ fn analyze_fn_types(
                     if bid == 415 {
                         // CallSuperForward reads `fp->regs[0..fp->argc]`; prove every frame register
                         // holds a valid JS value (no UpvalCell or uninitialized closure).
-                        for ty in &state.regs[0..decoded.num_regs] {
-                            checks.js(pc, ty, &mut my_demands)?;
+                        for &ty in &state.regs[0..decoded.num_regs] {
+                            checks.js(pc, ty, wide, &mut my_demands)?;
                         }
                     }
-                    for ty in &state.regs[base..base + argc] {
-                        checks.js(pc, ty, &mut my_demands)?;
+                    for &ty in &state.regs[base..base + argc] {
+                        checks.js(pc, ty, wide, &mut my_demands)?;
                     }
-                    state.set(ins[1] as usize, RegType::Any);
+                    state.set::<SINGLE_BLOCK>(ins[1] as usize, FastRegType::ANY);
                 }
             }
 
-            if let Some(tidx) = jump_target {
-                join_into(
-                    tidx,
-                    &state,
-                    leader_states,
-                    leader_masks,
-                    leader_visited,
-                    in_worklist,
-                    worklist,
-                );
-            }
-            if falls_through && idx + 1 < n_insts {
-                let next_idx = idx + 1;
-                if !single_block && decoded.leader_id[next_idx] != u32::MAX {
+            if SINGLE_BLOCK {
+                if !falls_through {
+                    break;
+                }
+                pc += len;
+                if pc >= code.len() {
+                    break;
+                }
+            } else {
+                if let Some(tidx) = jump_target {
                     join_into(
-                        next_idx,
+                        tidx,
                         &state,
                         leader_states,
                         leader_masks,
+                        leader_masks_narrow,
                         leader_visited,
                         in_worklist,
                         worklist,
+                        wide,
                     );
+                }
+                if falls_through && idx + 1 < n_insts {
+                    let next_idx = idx + 1;
+                    if decoded.leader_id[next_idx] != u32::MAX {
+                        join_into(
+                            next_idx,
+                            &state,
+                            leader_states,
+                            leader_masks,
+                            leader_masks_narrow,
+                            leader_visited,
+                            in_worklist,
+                            worklist,
+                            wide,
+                        );
+                        break;
+                    }
+                    idx = next_idx;
+                    pc += len;
+                } else {
                     break;
                 }
-                idx = next_idx;
-            } else {
-                break;
             }
         }
     }

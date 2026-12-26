@@ -32,10 +32,11 @@ pub(super) type FxU32Map<V> = HashMap<u32, V, FxU32BuildHasher>;
 
 const COMPACT_VERIFIED: u32 = 1;
 const COMPACT_WIDE: u32 = 2;
+const COMPACT_PRESENT: u32 = 4;
 
 /// Compact 12-byte cache value (`16 B` with `u32` key in `FxU32Map`, vs `80 B` for a full
 /// 256-bit `UpvalDemands`): stores upvalue masks 0..32 inline and spills `>= 32` to `wide`.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy)]
 struct CompactDemands {
     cell_lo: u32,
     value_lo: u32,
@@ -48,13 +49,25 @@ pub(super) struct CachedDemands {
     pub(super) verified_child: bool,
 }
 
+#[derive(Debug, Clone)]
+enum DemandStore {
+    Sparse(FxU32Map<CompactDemands>),
+    Dense(Vec<CompactDemands>),
+}
+
+impl Default for DemandStore {
+    fn default() -> Self {
+        Self::Sparse(FxU32Map::default())
+    }
+}
+
 /// Per-module memoization cache for converged child `UpvalDemands` across repeated
 /// `verify_function_cached` calls on the same immutable `.ibc` module.
 ///
 /// @ref LLP 0007.012#23-per-module-upvaldemands-cache--sparse-bitset-dataflow-verifyrs-modules_rtrs — per-module UpvalDemands cache & sparse RegState
 #[derive(Debug, Default, Clone)]
 pub struct VerifyCache {
-    demands: FxU32Map<CompactDemands>,
+    demands: DemandStore,
     pub(super) wide: Option<Box<FxU32Map<CachedDemands>>>,
 }
 
@@ -63,18 +76,37 @@ impl VerifyCache {
         Self::default()
     }
 
+    /// Allocate a flat `Vec`-indexed cache for eager whole-module verification, avoiding hash
+    /// probes and table growth across dense `0..num_functions` traversals.
+    pub(super) fn new_dense(num_functions: usize) -> Self {
+        Self {
+            demands: DemandStore::Dense(vec![CompactDemands::default(); num_functions]),
+            wide: None,
+        }
+    }
+
+    #[inline(always)]
+    fn lookup_compact(&self, fn_id: u32) -> Option<CompactDemands> {
+        match &self.demands {
+            DemandStore::Sparse(m) => m.get(&fn_id).copied(),
+            DemandStore::Dense(v) => v
+                .get(fn_id as usize)
+                .copied()
+                .filter(|e| (e.flags & COMPACT_PRESENT) != 0),
+        }
+    }
+
     /// True for a child already checked in full during demand inference.
     /// Only valid for functions of the immutable module owning this cache.
     #[inline]
     pub fn verified_child(&self, fn_id: u32) -> bool {
-        self.demands
-            .get(&fn_id)
+        self.lookup_compact(fn_id)
             .is_some_and(|e| (e.flags & COMPACT_VERIFIED) != 0)
     }
 
     #[inline]
     pub(super) fn get(&self, fn_id: u32) -> Option<UpvalDemands> {
-        let e = *self.demands.get(&fn_id)?;
+        let e = self.lookup_compact(fn_id)?;
         if (e.flags & COMPACT_WIDE) == 0 {
             Some(UpvalDemands {
                 cell: UpvalMask {
@@ -107,26 +139,15 @@ impl VerifyCache {
             | demands.value.w1
             | demands.value.w2
             | demands.value.w3;
-        let mut flags = u32::from(verified_child);
-        if hi_bits == 0 {
-            self.demands.insert(
-                fn_id,
-                CompactDemands {
-                    cell_lo: demands.cell.w0 as u32,
-                    value_lo: demands.value.w0 as u32,
-                    flags,
-                },
-            );
+        let mut flags = COMPACT_PRESENT | u32::from(verified_child);
+        let entry = if hi_bits == 0 {
+            CompactDemands {
+                cell_lo: demands.cell.w0 as u32,
+                value_lo: demands.value.w0 as u32,
+                flags,
+            }
         } else {
             flags |= COMPACT_WIDE;
-            self.demands.insert(
-                fn_id,
-                CompactDemands {
-                    cell_lo: 0,
-                    value_lo: 0,
-                    flags,
-                },
-            );
             self.wide.get_or_insert_with(Default::default).insert(
                 fn_id,
                 CachedDemands {
@@ -134,6 +155,21 @@ impl VerifyCache {
                     verified_child,
                 },
             );
+            CompactDemands {
+                cell_lo: 0,
+                value_lo: 0,
+                flags,
+            }
+        };
+        match &mut self.demands {
+            DemandStore::Sparse(m) => {
+                m.insert(fn_id, entry);
+            }
+            DemandStore::Dense(v) => {
+                if let Some(slot) = v.get_mut(fn_id as usize) {
+                    *slot = entry;
+                }
+            }
         }
     }
 }

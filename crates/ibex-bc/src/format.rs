@@ -704,7 +704,8 @@ impl<'a> ModuleView<'a> {
         crate::pack_meta::decode_func_meta(self.bytes, &self.header, id)
     }
 
-    pub(crate) fn function_meta_no_exc(&self, id: u32) -> Option<FunctionMeta> {
+    /// Decode function metadata without querying the exception table (`exc_count` is left `0`).
+    pub fn function_meta_no_exc(&self, id: u32) -> Option<FunctionMeta> {
         crate::pack_meta::decode_func_meta_no_exc(self.bytes, &self.header, id)
     }
 

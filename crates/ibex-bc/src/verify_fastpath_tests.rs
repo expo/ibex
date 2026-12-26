@@ -350,3 +350,598 @@ fn verify_cache_compact_and_wide_upvalue_demands_roundtrip() {
     assert_eq!(cache.get(2), Some(hi));
     assert!(cache.verified_child(2));
 }
+
+#[test]
+fn fast_pass1_and_pass4_meta_match_opcode_specs() {
+    use super::super::verify_specs::{
+        F1_NEEDS_TYPES, F1_PUT_OWN_BY_SLOT, F1_SPECIAL, F1_TERMINATOR, FAST_PASS1, LIM_ARR_TMPL,
+        LIM_CONST, LIM_IC, LIM_NONE, LIM_OBJ_TMPL, LIM_REG, LIM_STR, LIM_UPVAL, PASS4_META,
+        SPEC_NEEDS_TYPES,
+    };
+    use crate::spec::{OperandKind, spec_for_byte};
+
+    for byte in 0..=255u8 {
+        let fs = FAST_PASS1[byte as usize];
+        let p4 = PASS4_META[byte as usize];
+        let Some(spec) = spec_for_byte(byte) else {
+            assert_eq!(fs.byte_len, 0, "invalid byte {byte:#04x}");
+            assert_ne!(fs.flags & F1_SPECIAL, 0);
+            assert_eq!(p4.byte_len, 0);
+            continue;
+        };
+        let plan = verify_spec(byte).unwrap();
+        assert_eq!(fs.byte_len, spec.byte_len);
+        assert_eq!(p4.byte_len, spec.byte_len);
+        assert_eq!(p4.op, spec.op);
+        assert_eq!((fs.flags & F1_TERMINATOR) != 0, spec.op.is_terminator());
+        assert_eq!(
+            (fs.flags & F1_NEEDS_TYPES) != 0,
+            (plan.flags & SPEC_NEEDS_TYPES) != 0
+        );
+        assert_eq!(
+            (fs.flags & F1_PUT_OWN_BY_SLOT) != 0,
+            spec.op == Opcode::PutOwnBySlot
+        );
+        if (fs.flags & F1_SPECIAL) == 0 {
+            assert!(spec.byte_len <= 6);
+            let u16_off = fs.offs & 7;
+            let u8_off = (fs.offs >> 4) & 7;
+            for opnd in spec.operands {
+                let expected = match opnd.kind {
+                    OperandKind::U8
+                    | OperandKind::I8
+                    | OperandKind::U16
+                    | OperandKind::I16
+                    | OperandKind::I32 => continue,
+                    OperandKind::RegDst
+                    | OperandKind::RegSrc
+                    | OperandKind::RegInOut
+                    | OperandKind::RegCell
+                    | OperandKind::RegClosure => (1u8, LIM_REG),
+                    OperandKind::StrU8 | OperandKind::AtomU8 => (1, LIM_STR),
+                    OperandKind::IcU8 => (1, LIM_IC),
+                    OperandKind::UpvalU8 => (1, LIM_UPVAL),
+                    OperandKind::ObjTmplU8 => (1, LIM_OBJ_TMPL),
+                    OperandKind::ArrTmplU8 => (1, LIM_ARR_TMPL),
+                    OperandKind::ConstU16 => (2, LIM_CONST),
+                    OperandKind::StrU16 | OperandKind::AtomU16 => (2, LIM_STR),
+                    OperandKind::ObjTmplU16 => (2, LIM_OBJ_TMPL),
+                    OperandKind::ArrTmplU16 => (2, LIM_ARR_TMPL),
+                    other => panic!("unexpected special operand {other:?} in fast opcode {:?}", spec.op),
+                };
+                if expected.0 == 1 {
+                    let got = match opnd.byte_offset {
+                        1 => fs.lim1,
+                        2 => fs.lim2,
+                        3 => fs.lim3,
+                        off if off == u8_off => fs.u8_lim,
+                        off => panic!("unmapped u8 operand at off {off} for {:?}", spec.op),
+                    };
+                    assert_eq!(got, expected.1, "opcode {:?} off {}", spec.op, opnd.byte_offset);
+                } else {
+                    assert_eq!(u16_off, opnd.byte_offset, "opcode {:?}", spec.op);
+                    assert_eq!(fs.u16_lim, expected.1, "opcode {:?}", spec.op);
+                    assert_ne!(fs.u16_lim, LIM_NONE);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn verify_module_all_matches_forward_on_dag_cycles_wide_upvals_and_wide_regs() {
+    // 1. Valid module combining:
+    //    - fn 0 (entry, >64 regs, multi-block join, creates closures for fn 1, fn 2, fn 3)
+    //    - fn 1 & fn 2 (mutually recursive closures, exercising non-DAG fallback)
+    //    - fn 3 (35 upvalues, exercising `TAG_WIDE` closure and wide `VerifyCache` demands)
+    //    - fn 4 (leaf with `PutOwnBySlot` and exception handler)
+    let mut e0 = Emitter::new();
+    e0.emit_u8(Opcode::LoadZero, 0);
+    e0.emit_u8_u8(Opcode::NewCell, 1, 0);
+    e0.emit_u8_u8(Opcode::NewCell, 66, 0); // >64 register index exercises wide RegMasks
+    // Conditional branch to create a multi-block >64-register CFG join
+    let (j_start, j_patch) = e0.emit_jcond1(Opcode::JFalse, 0);
+    e0.emit_u8_u8(Opcode::Mov, 67, 66);
+    let (end_start, end_patch) = e0.emit_jmp(Opcode::Jmp);
+    let else_pc = e0.pos();
+    e0.patch_i16(j_start, j_patch, else_pc);
+    e0.emit_u8_u8(Opcode::Mov, 67, 1);
+    let merge_pc = e0.pos();
+    e0.patch_i16(end_start, end_patch, merge_pc);
+    e0.emit_u8_u8(Opcode::LoadCell, 2, 67);
+    // Mutual cycle closures fn 1 and fn 2
+    e0.emit_u8_u16_u8(Opcode::NewClosure1, 3, 1, 1);
+    e0.emit_u8_u16_u8(Opcode::NewClosure1, 4, 2, 1);
+    // Wide 35-upvalue closure fn 3 (upval 34 demanded as cell, upval 0 demanded as value)
+    e0.emit_u8_u16_u8(Opcode::NewClosure, 5, 3, 35);
+    e0.emit_u8_u8_u8(Opcode::SetClosureUpval, 5, 0, 2);
+    e0.emit_u8_u8_u8(Opcode::SetClosureUpval, 5, 34, 1);
+    e0.emit_u8(Opcode::Ret, 5);
+
+    // fn 1: captures cell uv0 and references fn 2 (higher fn_id)
+    let mut e1 = Emitter::new();
+    e1.emit_u8_u8(Opcode::GetUpval, 0, 0);
+    e1.emit_u8_u16_u8(Opcode::NewClosure1, 1, 2, 0);
+    e1.emit_u8_u8(Opcode::LoadCell, 2, 0);
+    e1.emit_u8(Opcode::Ret, 1);
+
+    // fn 2: captures cell uv0 and references fn 1 (lower fn_id, forming a cycle)
+    let mut e2 = Emitter::new();
+    e2.emit_u8_u8(Opcode::GetUpval, 0, 0);
+    e2.emit_u8_u16_u8(Opcode::NewClosure1, 1, 1, 0);
+    e2.emit_u8(Opcode::Ret, 1);
+
+    // fn 3: 35 upvalues; uv0 used as JS value, uv34 used as cell
+    let mut e3 = Emitter::new();
+    e3.emit_u8_u8(Opcode::GetUpval, 0, 0);
+    e3.emit_u8_u8(Opcode::GetUpval, 1, 34);
+    e3.emit_u8_u8(Opcode::LoadCell, 2, 1);
+    e3.emit_u8_u8_u8(Opcode::Add, 3, 0, 2);
+    e3.emit_u8(Opcode::Ret, 3);
+
+    // fn 4: PutOwnBySlot + exception handler
+    let mut e4 = Emitter::new();
+    let try_start = e4.pos() as u32;
+    e4.emit_u8_u8(Opcode::NewObject, 0, 1);
+    e4.emit_u8(Opcode::LoadOne, 1);
+    e4.emit_u8_u8_u8(Opcode::PutOwnBySlot, 0, 0, 1);
+    let try_end = e4.pos() as u32;
+    e4.emit_u8(Opcode::Ret, 0);
+    let handler_pc = e4.pos() as u32;
+    e4.emit_u8(Opcode::Ret, 2);
+
+    let mut b = ModuleBuilder::new();
+    let n0 = b.intern_string("entry");
+    let n1 = b.intern_string("cycA");
+    let n2 = b.intern_string("cycB");
+    let n3 = b.intern_string("wideUv");
+    let n4 = b.intern_string("objExc");
+    let f0 = u32::from(b.add_function(fn_build(n0, 70, 0, e0.finish())));
+    b.add_function(fn_build(n1, 4, 1, e1.finish()));
+    b.add_function(fn_build(n2, 3, 1, e2.finish()));
+    b.add_function(fn_build(n3, 4, 35, e3.finish()));
+    b.add_function(FuncBuild {
+        name_str: n4,
+        num_regs: 3,
+        num_params: 0,
+        num_ics: 0,
+        num_upvalues: 0,
+        flags: 0,
+        code: e4.finish(),
+        handlers: vec![ExceptionHandler {
+            try_start,
+            try_end,
+            handler_pc,
+            exc_reg: 2,
+            pad: 0,
+        }],
+    });
+    b.set_entry(f0);
+    let bytes = b.finish();
+    let view = verify_module_header(&bytes).unwrap();
+    assert_eq!(
+        super::super::verify_module::verify_module_all_reverse(&view),
+        super::super::verify_module::ReverseOutcome::Verified
+    );
+    verify_module_all(&view).unwrap();
+    let mut cache = VerifyCache::new(5);
+    for id in 0..5 {
+        verify_function_cached(&view, id, &mut cache).unwrap();
+    }
+}
+
+#[test]
+fn verify_module_all_preserves_forward_first_error_and_cleared_exc_flag() {
+    // Multi-error module: fn 0 has `inst.reg` (padded with three `LoadZero` instructions so
+    // `pc + 6 <= code_len` exercises `FAST_PASS1`), fn 1 has `inst.cell_escape`.
+    // Even though `verify_module_all` walks in reverse fn_id order, it must replay
+    // forward and report fn 0's `inst.reg` error.
+    let mut bad0 = Emitter::new();
+    bad0.emit_u8(Opcode::Ret, 5); // reg 5 >= num_regs 2
+    for _ in 0..3 {
+        bad0.emit_u8(Opcode::LoadZero, 0);
+    }
+
+    let mut bad1 = Emitter::new();
+    bad1.emit_u8(Opcode::LoadZero, 0);
+    bad1.emit_u8_u8(Opcode::NewCell, 1, 0);
+    bad1.emit_u8(Opcode::Ret, 1); // cell escape
+
+    let mut b = ModuleBuilder::new();
+    let n0 = b.intern_string("bad0");
+    let n1 = b.intern_string("bad1");
+    let f0 = u32::from(b.add_function(fn_build(n0, 2, 0, bad0.finish())));
+    b.add_function(fn_build(n1, 2, 0, bad1.finish()));
+    b.set_entry(f0);
+    let bytes = b.finish();
+    let view = verify_module_header(&bytes).unwrap();
+    assert_eq!(
+        super::super::verify_module::verify_module_all_reverse(&view),
+        super::super::verify_module::ReverseOutcome::Rejected
+    );
+    let err_all = verify_module_all(&view).unwrap_err();
+    let err_fwd = verify_function(&view, 0).unwrap_err();
+    assert_eq!(err_all.kind, "inst.reg");
+    assert_eq!(err_all, err_fwd);
+
+    // Cleared `has_exc` flag bit with invalid handler must also fail under `verify_module_all`.
+    let mut e = Emitter::new();
+    let hidden = [Opcode::LoadOne as u8, 1, Opcode::Ret as u8, 1];
+    e.emit_u8_i32(Opcode::LoadI32, 0, i32::from_le_bytes(hidden));
+    e.emit_u8(Opcode::Throw, 0);
+    let code = e.finish();
+    let end = code.len() as u32;
+    let mut mb = ModuleBuilder::new();
+    let name = mb.intern_string("main");
+    let id = mb.add_function(FuncBuild {
+        name_str: name,
+        num_regs: 2,
+        num_params: 0,
+        num_ics: 0,
+        num_upvalues: 0,
+        flags: 0,
+        code,
+        handlers: vec![ExceptionHandler {
+            try_start: 0,
+            try_end: end,
+            handler_pc: 2,
+            exc_reg: 0,
+            pad: 0,
+        }],
+    });
+    mb.set_entry(u32::from(id));
+    let mut exc_bytes = mb.finish();
+    let funcs_off = verify_module_header(&exc_bytes).unwrap().header.funcs_off as usize;
+    exc_bytes[funcs_off + 3] &= !0x40;
+    let exc_view = verify_module_header(&exc_bytes).unwrap();
+    assert_eq!(verify_module_all(&exc_view).unwrap_err().kind, "func.exc");
+}
+
+#[test]
+fn verify_module_all_exc_cursor_skips_verified_child_and_mixed_handlers() {
+    // fn 2 (highest id, verified first in reverse order) captures fn 0 (lower id, with a
+    // handler), causing `verify_heap_operands_with_scratch` to verify fn 0 early and mark
+    // `verified_child(0) = true`. Later in the reverse walk, fn 1 has no handlers, and when
+    // the walk reaches fn 0, `cache.verified_child(0)` is true so `exc_cursor.skip_desc(0)`
+    // must consume fn 0's exception directory entry and leave the cursor exhausted.
+    let mut e0 = Emitter::new();
+    let ts0 = e0.pos() as u32;
+    e0.emit_u8_u8(Opcode::GetUpval, 0, 0);
+    e0.emit_u8_u8(Opcode::LoadCell, 1, 0);
+    let te0 = e0.pos() as u32;
+    e0.emit_u8(Opcode::Ret, 1);
+    let hp0 = e0.pos() as u32;
+    e0.emit_u8(Opcode::Ret, 2);
+
+    let mut e1 = Emitter::new();
+    e1.emit_u8(Opcode::LoadOne, 0);
+    e1.emit_u8(Opcode::Ret, 0);
+
+    let mut e2 = Emitter::new();
+    let ts2 = e2.pos() as u32;
+    e2.emit_u8(Opcode::LoadZero, 0);
+    e2.emit_u8_u8(Opcode::NewCell, 1, 0);
+    e2.emit_u8_u16_u8(Opcode::NewClosure1, 2, 0, 1);
+    let te2 = e2.pos() as u32;
+    e2.emit_u8(Opcode::Ret, 2);
+    let hp2 = e2.pos() as u32;
+    e2.emit_u8(Opcode::Ret, 3);
+
+    let mut b = ModuleBuilder::new();
+    let n0 = b.intern_string("child_with_exc");
+    let n1 = b.intern_string("mid_no_exc");
+    let n2 = b.intern_string("parent_with_exc");
+    b.add_function(FuncBuild {
+        name_str: n0,
+        num_regs: 3,
+        num_params: 0,
+        num_ics: 0,
+        num_upvalues: 1,
+        flags: 0,
+        code: e0.finish(),
+        handlers: vec![ExceptionHandler {
+            try_start: ts0,
+            try_end: te0,
+            handler_pc: hp0,
+            exc_reg: 2,
+            pad: 0,
+        }],
+    });
+    b.add_function(fn_build(n1, 1, 0, e1.finish()));
+    let f2 = u32::from(b.add_function(FuncBuild {
+        name_str: n2,
+        num_regs: 4,
+        num_params: 0,
+        num_ics: 0,
+        num_upvalues: 0,
+        flags: 0,
+        code: e2.finish(),
+        handlers: vec![ExceptionHandler {
+            try_start: ts2,
+            try_end: te2,
+            handler_pc: hp2,
+            exc_reg: 3,
+            pad: 0,
+        }],
+    }));
+    b.set_entry(f2);
+    let bytes = b.finish();
+    let view = verify_module_header(&bytes).unwrap();
+    assert_eq!(
+        super::super::verify_module::verify_module_all_reverse(&view),
+        super::super::verify_module::ReverseOutcome::Verified
+    );
+    verify_module_all(&view).unwrap();
+
+    // Unsorted exception directory on a `ModuleView` bypassing Stage 1 (`[0, 2, 1]`):
+    // `decode_desc_into` hits `next_fid > func_id` on fn 0 and must yield `CursorFallback`
+    // (not `Rejected`), so `verify_module_all` falls back to forward verification without
+    // triggering the `debug_assert!(res.is_err())`.
+    let mut ub = ModuleBuilder::new();
+    for i in 0..3u32 {
+        let name = ub.intern_string(&format!("exc_fn_{i}"));
+        let mut e = Emitter::new();
+        let ts = e.pos() as u32;
+        e.emit_u8(Opcode::LoadOne, 0);
+        let te = e.pos() as u32;
+        e.emit_u8(Opcode::Ret, 0);
+        let hp = e.pos() as u32;
+        e.emit_u8(Opcode::Ret, 1);
+        ub.add_function(FuncBuild {
+            name_str: name,
+            num_regs: 2,
+            num_params: 0,
+            num_ics: 0,
+            num_upvalues: 0,
+            flags: 0,
+            code: e.finish(),
+            handlers: vec![ExceptionHandler {
+                try_start: ts,
+                try_end: te,
+                handler_pc: hp,
+                exc_reg: 1,
+                pad: 0,
+            }],
+        });
+    }
+    ub.set_entry(0);
+    let mut unsorted_bytes = ub.finish();
+    let hdr = verify_module_header(&unsorted_bytes).unwrap().header;
+    let dir_off = hdr.exc_off as usize + 8;
+    let mut e1_bytes = [0u8; 8];
+    let mut e2_bytes = [0u8; 8];
+    e1_bytes.copy_from_slice(&unsorted_bytes[dir_off + 8..dir_off + 16]);
+    e2_bytes.copy_from_slice(&unsorted_bytes[dir_off + 16..dir_off + 24]);
+    unsorted_bytes[dir_off + 8..dir_off + 16].copy_from_slice(&e2_bytes);
+    unsorted_bytes[dir_off + 16..dir_off + 24].copy_from_slice(&e1_bytes);
+    let unsorted_view = ModuleView {
+        header: hdr,
+        bytes: &unsorted_bytes,
+    };
+    assert_eq!(
+        super::super::verify_module::verify_module_all_reverse(&unsorted_view),
+        super::super::verify_module::ReverseOutcome::CursorFallback
+    );
+    verify_module_all(&unsorted_view).unwrap();
+}
+
+#[test]
+fn fast_reg_type_roundtrip_wide_dedup_and_verify_core_parity() {
+    use super::super::verify_types::DemandMap;
+    use super::super::verify_types::state::{FastRegType, OperandChecks, WideTypePool};
+
+    let mut wide = WideTypePool::default();
+    let mut m31 = UpvalMask::EMPTY;
+    m31.set(31);
+    let mut m32 = UpvalMask::EMPTY;
+    m32.set(32);
+    let mut m63 = UpvalMask::EMPTY;
+    m63.set(63);
+    let mut m64 = UpvalMask::EMPTY;
+    m64.set(64);
+    let mut m255 = UpvalMask::EMPTY;
+    m255.set(255);
+
+    let boundary_types = [
+        RegType::Any,
+        RegType::Object,
+        RegType::ConstStr(0),
+        RegType::ConstStr(u32::MAX),
+        RegType::Cell,
+        RegType::Conflict,
+        RegType::UninitClosure,
+        RegType::Upval(0),
+        RegType::Upval(31),
+        RegType::Upval(32),
+        RegType::Upval(63),
+        RegType::Upval(64),
+        RegType::Upval(255),
+        RegType::MaybeUpvals(m31),
+        RegType::MaybeUpvals(m32),
+        RegType::MaybeUpvals(m63),
+        RegType::MaybeUpvals(m64),
+        RegType::MaybeUpvals(m255),
+        RegType::Closure { fn_id: 0, nuv: 32, cell_init: m31 },
+        RegType::Closure { fn_id: 65535, nuv: 32, cell_init: m31 },
+        RegType::Closure { fn_id: 65536, nuv: 1, cell_init: UpvalMask::EMPTY },
+        RegType::Closure { fn_id: 1, nuv: 33, cell_init: m32 },
+    ];
+    for &rt in &boundary_types {
+        let fast = FastRegType::from_reg_type(rt, &mut wide);
+        assert_eq!(fast.to_reg_type(&wide), rt);
+    }
+    // Re-encoding wide values must deduplicate instead of growing `wide`.
+    let wide_len_after_first = wide.len();
+    assert!(wide_len_after_first > 0);
+    for &rt in &boundary_types {
+        let fast = FastRegType::from_reg_type(rt, &mut wide);
+        assert_eq!(fast.to_reg_type(&wide), rt);
+    }
+    assert_eq!(wide.len(), wide_len_after_first);
+
+    // Exhaustive `js` and `cell` parity against `verify_core` across boundary upvalues
+    // for both `enforce_complete = false` and `enforce_complete = true`.
+    let mut cache = VerifyCache::new(4);
+    let mut req_demands = UpvalDemands::EMPTY;
+    req_demands.cell.set(0);
+    cache.set(2, req_demands, true);
+    let check_types = [
+        RegType::Any,
+        RegType::Object,
+        RegType::ConstStr(7),
+        RegType::Cell,
+        RegType::Conflict,
+        RegType::UninitClosure,
+        RegType::Upval(0),
+        RegType::Upval(31),
+        RegType::Upval(32),
+        RegType::Upval(63),
+        RegType::Upval(64),
+        RegType::Upval(255),
+        RegType::MaybeUpvals(m31),
+        RegType::MaybeUpvals(m64),
+        RegType::Closure { fn_id: 2, nuv: 1, cell_init: UpvalMask::EMPTY },
+        RegType::Closure { fn_id: 2, nuv: 1, cell_init: UpvalMask::EMPTY.with_bit(0) },
+        RegType::Closure { fn_id: 2, nuv: 33, cell_init: UpvalMask::EMPTY },
+    ];
+    let demand_states = [
+        UpvalDemands::EMPTY,
+        UpvalDemands { cell: m31.bitor(m64).with_bit(0), value: UpvalMask::EMPTY },
+        UpvalDemands { cell: UpvalMask::EMPTY, value: m31.bitor(m64).with_bit(0) },
+    ];
+    for enforce_complete in [false, true] {
+        let checks = OperandChecks {
+            func_id: 0,
+            child_demands: DemandMap::with_cache(&cache),
+            enforce_complete,
+        };
+        for &rt in &check_types {
+            let fast = FastRegType::from_reg_type(rt, &mut wide);
+            for &init_d in &demand_states {
+                let mut d_fast = init_d;
+                let got_js = checks.js(0, fast, &wide, &mut d_fast);
+                let closure_init = match rt {
+                    RegType::Closure { fn_id, cell_init, .. } => {
+                        super::super::verify_types::is_closure_initialized(
+                            fn_id,
+                            cell_init,
+                            checks.child_demands,
+                        )
+                    }
+                    _ => true,
+                };
+                let core_js =
+                    check_js_val_operand_kind(rt, init_d.cell, enforce_complete, closure_init);
+                let mut d_core = init_d;
+                let expected_js_ok = match core_js {
+                    JsValCheckResult::Ok => true,
+                    JsValCheckResult::DemandUpvalValue(u) => {
+                        d_core.value.set(u);
+                        true
+                    }
+                    JsValCheckResult::DemandUpvalValues(m) => {
+                        d_core.value = d_core.value.bitor(m);
+                        true
+                    }
+                    _ => false,
+                };
+                assert_eq!(
+                    got_js.is_ok(),
+                    expected_js_ok,
+                    "js mismatch on {rt:?} (enforce_complete={enforce_complete})"
+                );
+                if expected_js_ok {
+                    assert_eq!(
+                        d_fast, d_core,
+                        "js demands mismatch on {rt:?} (enforce_complete={enforce_complete})"
+                    );
+                }
+
+                let mut d_cell_fast = init_d;
+                let got_cell = checks.cell(0, fast, &wide, &mut d_cell_fast);
+                let core_cell = check_cell_operand_kind(rt, init_d.value);
+                let mut d_cell_core = init_d;
+                let expected_cell_ok = match core_cell {
+                    CellCheckResult::OkCell => true,
+                    CellCheckResult::DemandUpvalCell(u) => {
+                        d_cell_core.cell.set(u);
+                        true
+                    }
+                    _ => false,
+                };
+                assert_eq!(got_cell.is_ok(), expected_cell_ok, "cell mismatch on {rt:?}");
+                if expected_cell_ok {
+                    assert_eq!(d_cell_fast, d_cell_core, "cell demands mismatch on {rt:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn verify_module_all_scales_linearly_on_many_wide_closures() {
+    // Regression test for quadratic `wide_types` interning and oversized `HashMap::clear`:
+    // one outer function builds `NUM_CLOSURES` distinct 40-upvalue closures (initializing all
+    // 40 cell slots on each -> `NUM_CLOSURES * 41` distinct wide types), followed in reverse
+    // `fn_id` order by `SMALL_FUNCS` small functions that each spill one wide closure.
+    #[cfg(miri)]
+    const NUM_CLOSURES: usize = 16;
+    #[cfg(not(miri))]
+    const NUM_CLOSURES: usize = 2_000;
+    #[cfg(miri)]
+    const SMALL_FUNCS: usize = 4;
+    #[cfg(not(miri))]
+    const SMALL_FUNCS: usize = 200;
+    const NUV: u8 = 40;
+
+    let mut b = ModuleBuilder::new();
+    let small_name = b.intern_string("small_wide");
+    let outer_name = b.intern_string("many_wide_outer");
+    let child_name = b.intern_string("wide_child");
+
+    let first_child_id = (SMALL_FUNCS + 1) as u16;
+    for _ in 0..SMALL_FUNCS {
+        let mut e = Emitter::new();
+        e.emit_u8(Opcode::LoadZero, 0);
+        e.emit_u8_u8(Opcode::NewCell, 1, 0);
+        e.emit_u8_u16_u8(Opcode::NewClosure, 2, first_child_id, NUV);
+        e.emit_u8_u8_u8(Opcode::SetClosureUpval, 2, 0, 1);
+        e.emit_u8_u8_u8(Opcode::SetClosureUpval, 2, NUV - 1, 1);
+        e.emit_u8(Opcode::Ret, 2);
+        b.add_function(fn_build(small_name, 3, 0, e.finish()));
+    }
+
+    let mut outer = Emitter::new();
+    outer.emit_u8(Opcode::LoadZero, 0);
+    outer.emit_u8_u8(Opcode::NewCell, 1, 0);
+    for i in 0..NUM_CLOSURES {
+        let cid = first_child_id + i as u16;
+        outer.emit_u8_u16_u8(Opcode::NewClosure, 2, cid, NUV);
+        for uv in 0..NUV {
+            outer.emit_u8_u8_u8(Opcode::SetClosureUpval, 2, uv, 1);
+        }
+    }
+    outer.emit_u8(Opcode::Ret, 2);
+    let outer_id = u32::from(b.add_function(fn_build(outer_name, 3, 0, outer.finish())));
+
+    let mut child_code = Emitter::new();
+    child_code.emit_u8_u8(Opcode::GetUpval, 0, 0);
+    child_code.emit_u8_u8(Opcode::LoadCell, 1, 0);
+    child_code.emit_u8_u8(Opcode::GetUpval, 0, NUV - 1);
+    child_code.emit_u8_u8(Opcode::LoadCell, 2, 0);
+    child_code.emit_u8_u8_u8(Opcode::Add, 1, 1, 2);
+    child_code.emit_u8(Opcode::Ret, 1);
+    let child_bytes = child_code.finish();
+    for _ in 0..NUM_CLOSURES {
+        b.add_function(fn_build(child_name, 3, u16::from(NUV), child_bytes.clone()));
+    }
+
+    b.set_entry(outer_id);
+    let bytes = b.finish();
+    let view = verify_module_header(&bytes).unwrap();
+    assert_eq!(
+        super::super::verify_module::verify_module_all_reverse(&view),
+        super::super::verify_module::ReverseOutcome::Verified
+    );
+    verify_module_all(&view).unwrap();
+}
