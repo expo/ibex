@@ -66,34 +66,19 @@ pub fn target(vm: &Vm, proxy: Value) -> Option<Value> {
     (value.as_ptr() != proxy.as_ptr()).then_some(value)
 }
 
-/// Unified ECMAScript `IsCallable` check: true for `Closure`, `NativeFn`, and callable `Proxy`
-/// (including revoked proxies whose original target was callable; safely handles nested proxies).
+/// Unified ECMAScript `IsCallable` check: true for `Closure`, `NativeFn`, and callable `Proxy`.
+/// A proxy records whether its target was callable, which no revocation or later write changes.
 #[inline]
 pub fn is_callable(vm: &Vm, val: Value) -> bool {
-    let mut cur = val;
-    loop {
-        let Some(p) = cur.as_ptr() else {
-            return false;
-        };
-        if !cur.is_object() {
-            return false;
-        }
-        let hdr = unsafe { *(vm.heap.ptr_to_raw(p) as *const CellHeader) };
-        match hdr.kind() {
-            Some(CellKind::Closure | CellKind::NativeFn) => return true,
-            Some(CellKind::Object) if p == vm.roots.intrinsics.function_proto => return true,
-            Some(CellKind::Proxy) => {
-                if hdr.aux() != 0 {
-                    return true;
-                }
-                let cell = unsafe { &*(vm.heap.ptr_to_raw(p) as *const ProxyCell) };
-                if cell.header.extra != 0 || cell.target.is_null() {
-                    return false;
-                }
-                cur = Value::from_object(cell.target);
-            }
-            _ => return false,
-        }
+    let Some(p) = val.as_ptr().filter(|_| val.is_object()) else {
+        return false;
+    };
+    let hdr = unsafe { *(vm.heap.ptr_to_raw(p) as *const CellHeader) };
+    match hdr.kind() {
+        Some(CellKind::Closure | CellKind::NativeFn) => true,
+        Some(CellKind::Proxy) => hdr.aux() != 0,
+        Some(CellKind::Object) => p == vm.roots.intrinsics.function_proto,
+        _ => false,
     }
 }
 
@@ -139,7 +124,15 @@ pub fn mark_proxy_host(vm: &mut Vm, proxy_ptr: HeapPtr32) {
     }
 }
 
+/// Every proxy operation starts here. Without a trap it goes on to the target, which can be another
+/// proxy or lead back to this one, so stop before the native stack runs out.
 pub(super) fn proxy_parts(vm: &mut Vm, proxy_ptr: HeapPtr32) -> Result<(HeapPtr32, HeapPtr32), Value> {
+    // A host can get here without entering the VM, which then doesn't know the stack's bounds.
+    let known = vm.state.native_reserve != 0;
+    let low = if known { vm.native_stack_low() } else { crate::native_stack::low() == Some(true) };
+    if low {
+        return Err(vm.make_range_error("Maximum call stack size exceeded"));
+    }
     let (revoked, target, handler) = unsafe {
         let c = &*(vm.heap.ptr_to_raw(proxy_ptr) as *const ProxyCell);
         (c.header.extra, c.target, c.handler)
@@ -614,7 +607,7 @@ pub fn proxy_has(vm: &mut Vm, proxy_ptr: HeapPtr32, atom: u32) -> Result<bool, V
         if is_proxy(scope.vm_ref(), tv) {
             return proxy_has(scope.vm(), tv.as_ptr().unwrap(), atom);
         }
-        return Ok(has_prop_by_atom(scope.vm(), tv, atom));
+        return crate::object_es2024::has_prop_result(scope.vm(), tv, atom);
     };
     let h_trap = scope.root(trap);
     let key_v = key_val_from_atom(scope.vm(), atom)?;

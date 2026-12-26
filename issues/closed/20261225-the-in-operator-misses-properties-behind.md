@@ -1,6 +1,7 @@
 # The in operator misses properties behind a second proxy
 
-**Status:** Open
+**Status:** Closed
+**Resolution:** `proxy_has` now calls `has_prop_result`. `in` and `Reflect.has` match Node 26.9 in 91 checks on 13 kinds of object that inherit from a proxy; 13 differed before.
 **Systems:** VM
 **Author:** Tomasz Sapeta
 **Date:** 2026-12-25

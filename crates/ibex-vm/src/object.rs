@@ -503,11 +503,15 @@ pub fn set_prototype_of(vm: &mut Vm, obj_ptr: HeapPtr32, new_proto: HeapPtr32) -
     if !crate::descriptor::is_object_extensible(vm, obj_ptr) {
         return Err(vm.make_type_error("Cannot set prototype of non-extensible or immutable object"));
     }
-    // Reject direct and indirect prototype cycles!
+    // Reject direct and indirect prototype cycles. As in the specification, look no further than
+    // a proxy: its target can lead back to it, so this walk might never end.
     let mut walk = new_proto;
     while !walk.is_null() {
         if walk == obj_ptr {
             return Err(vm.make_type_error("Cyclic __proto__ value"));
+        }
+        if crate::proxy::is_proxy(vm, Value::from_object(walk)) {
+            break;
         }
         walk = prototype_of(vm, Value::from_object(walk));
     }

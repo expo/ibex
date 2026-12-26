@@ -524,3 +524,33 @@ fn gc_stress_set_methods_with_moving_keys() {
     );
     assert_eq!(out, r#"["0,1,2,3,8,9,10,11","0,1,2,3","4,5,6,7",false,false,true,true,true,false,8,0]"#);
 }
+
+// @ref LLP 0019.003#35-large-argument-lists — a program can catch running out of native stack.
+#[test]
+fn proxy_recursion_throws_instead_of_overflowing_the_stack() {
+    let source = r#"
+        const name = f => { try { return String(f()); } catch (e) { return e.name; } };
+        const target = {}, proxy = new Proxy(target, {}), child = Object.create(proxy);
+        Object.setPrototypeOf(target, child);
+        const array = Object.setPrototypeOf([], child), fn = Object.setPrototypeOf(() => {}, child);
+        const literal = { __proto__: child, get() { return super.x; } };
+        const cycle = [
+            () => child.x, () => proxy.x, () => "x" in child, () => { child.x = 1; }, () => Reflect.set(proxy, "x", 1),
+            () => { array[3] = 1; }, () => fn.x, () => literal.get(), () => child.__lookupGetter__("x"),
+        ].map(name);
+        let deep = {}, call = () => 1;
+        for (let i = 0; i < 200000; i++) { deep = new Proxy(deep, {}); call = new Proxy(call, {}); }
+        const nested = [
+            () => deep.x, () => { deep.x = 1; }, () => "x" in deep, () => delete deep.x, () => Object.keys(deep),
+            () => Object.getPrototypeOf(deep), () => Object.isExtensible(deep), () => call(), () => ({ ...deep }),
+            () => Object.create(deep).x, () => JSON.stringify(deep),
+        ].map(name);
+        const thrower = new Proxy(Object.create(new Proxy({}, { has() { throw new TypeError(); } })), {});
+        globalThis.__out = JSON.stringify([[...new Set(cycle)], [...new Set(nested)], typeof call, typeof deep, name(() => "x" in thrower),
+            name(() => Object.setPrototypeOf(target, Object.create(target)))]);
+    "#;
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+    vm.run_module(compile_source(source, &CompileOptions::default()).unwrap()).unwrap();
+    let out = vm.get_global("__out");
+    assert_eq!(vm.format_value(out), r#"[["RangeError"],["RangeError"],"function","object","TypeError","TypeError"]"#);
+}

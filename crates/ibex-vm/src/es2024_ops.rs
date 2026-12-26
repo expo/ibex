@@ -1261,12 +1261,7 @@ pub fn prototype_of(vm: &Vm, val: Value) -> HeapPtr32 {
         },
         Some(CellKind::WeakRef) => unsafe { (*(raw as *const ibex_heap::WeakRefCell)).proto },
         Some(CellKind::Proxy) => {
-            let t = unsafe { (*(raw as *const ProxyCell)).target };
-            if t.is_null() {
-                HeapPtr32::NULL
-            } else {
-                prototype_of(vm, Value::from_object(t))
-            }
+            crate::proxy::target(vm, val).map_or(HeapPtr32::NULL, |target| prototype_of(vm, target))
         }
         _ => HeapPtr32::NULL,
     }
