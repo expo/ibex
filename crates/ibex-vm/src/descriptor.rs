@@ -1016,7 +1016,8 @@ pub(crate) fn define_property_parsed(
                 } else if was_dict {
                     vm.sync_epoch_and_caches();
                 }
-            } else if is_proto {
+            } else if is_proto || cur_acc {
+                // Compiled code can know what the getter of this very object reads.
                 vm.shapes.bump_proto_epoch();
                 vm.sync_epoch_and_caches();
             }

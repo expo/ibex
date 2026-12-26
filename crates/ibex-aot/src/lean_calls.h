@@ -1,7 +1,7 @@
 /* Last part of `lean.h`: calls, builtins, iterators and entries. */
 /* `ln_call_slow` reaches everything outside this unit through the frame of the outermost entry. */
 #define LN_MAX_ARGS 16u
-LN_NI uint32_t ln_call_slow(LRoot *top, uint32_t cv, uint32_t tv, const uint32_t *args, uint32_t argc) {
+LN_COLD_NI uint32_t ln_call_slow(LRoot *top, uint32_t cv, uint32_t tv, const uint32_t *args, uint32_t argc) {
     LN_VM;
     ENTER();
     uint64_t wide[LN_MAX_ARGS];
@@ -359,7 +359,7 @@ LN_IN uint32_t ln_invoke_with(VmState *vm, LRoot *top, const LEntry *f, uint32_t
 LN_NI uint32_t ln_invoke_rest(LRoot *top, const LEntry *f, uint32_t cv, uint32_t tv, const uint32_t *args, uint32_t argc) {
     LN_VM;
     uint32_t start = f->rest - 1u, n = argc > start ? argc - start : 0, cap = LN_ARRAY_CAP(n);
-    if (f->flat) {
+    if (f->flat & 1u) {
         for (uint32_t i = 0; i < n; i++) top[i].v = args[start + i];
         return ln_invoke_with(vm, top + n, f, cv, tv, args, argc, SMI(n));
     }
@@ -380,7 +380,7 @@ LN_NI uint32_t ln_invoke_rest(LRoot *top, const LEntry *f, uint32_t cv, uint32_t
     return ln_invoke_with(vm, top, f, cv, tv, args, argc, arr);
 }
 /* Any other key than an index of an argument needs the array. The arguments end where the slots `S` of the function start. */
-LN_NI uint32_t ln_arg_slow(LRoot *top, const LRoot *S, uint32_t n, uint32_t k) {
+LN_COLD_NI uint32_t ln_arg_slow(LRoot *top, const LRoot *S, uint32_t n, uint32_t k) {
     LN_VM;
     top[0].v = k;
     uint32_t arr = ln_new_array(top + 1, (n + 3u) & ~3u);
@@ -474,6 +474,44 @@ LN_BUILTIN(ln_bound) {
     if (UNLIKELY(!ln_narrow(b->arg1, &y))) return ln_call_any(top, cv, tv, a0, a1, a2, argc);
     return f(top, t, self, x, y, a0, a1);
 }
+/* The value that `w` stands for in a call of the closure `cl`. A variable is in the slot at `off` of `from`. */
+LN_IN uint32_t ln_source(const uint8_t *cage, LSource w, uint32_t cl, uint32_t self, uint32_t arg, uint32_t *from, uint32_t *off) {
+    if (w.what == LN_THIS) return self;
+    if (w.what == LN_ARGUMENT) return w.upval == 0 ? arg : SV_UNDEFINED;
+    *from = cl; *off = OFF_CL_UPVALS + w.upval * 4u;
+    uint32_t v = LF(cl + *off);
+    if (w.what == LN_CAPTURED) return v;
+    if (TAG(v) == STAG_CELL) { *from = v - STAG_CELL; *off = 8u; }
+    else if (ln_kind(cage, v, CELL_ARRAY)) { *from = LF(v + OFF_ARR_STORAGE); *off = OFF_SVA_SLOTS + w.at * 4u; }
+    else return SV_EMPTY;
+    return LF(*from + *off);
+}
+LN_NI void ln_away_learn(uint32_t o, uint32_t atom, uint32_t get) {
+    LN_VM;
+    LAway *w = LN_AWAY(o, atom);
+    uint32_t cl = get, self = o, arg = SV_UNDEFINED, from = 0, off = 0, at, n = 0, bound = ln_is_native(cage, get, BID_BOUND_CALLBACK);
+    if (bound) {
+        uint32_t id = LF(get + OFF_NF_BOUND_CAP);
+        const BoundFnFast *b = &vm->bound_fn_fast[id];
+        if (id >= vm->num_bound_fn_fast || b->tag - 1u > 2u || !ln_narrow(b->this_arg, &self) || !ln_narrow(b->target, &cl) || (b->tag > 1u && !ln_narrow(b->arg0, &arg))) return;
+    }
+    if (!ln_kind(cage, cl, CELL_CLOSURE) || LF(cl + OFF_CL_MOD_ID) != vm->cur_module_id) return;
+    const LPass *p = &ln_passes[ln_tab[LH(cl) >> 32].flat >> 1];
+    if (p->of.what == 0 || bound != (p->of.what == LN_THIS && p->key.what == LN_ARGUMENT)) return;
+    uint32_t v = ln_source(cage, p->of, cl, self, arg, &from, &off);
+    if (p->key.what != 0) {
+        uint32_t k = ln_source(cage, p->key, cl, self, arg, &at, &at);
+        const uint8_t *name;
+        if (!ln_kind(cage, v, CELL_OBJECT) || TAG(k) != STAG_STRING || !ln_text(vm, k, &name, &n)) return;
+        while (n != 0) if (name[--n] >= 128u) return;
+        const LWide *e = ln_third(vm->by_val_get, LH(v), k);
+        if (e == NULL || (uint32_t)e[1].v >> 24 != PIC_OWN_INLINE || ibex_aot_ambiguous_shape(vm, (uint32_t)(LH(v) >> 32))) return;
+        from = v; off = ln_offset((uint32_t)e[1].v & 0xffffffu, (uint32_t)LH(v) >> 16);
+    }
+    if (from == 0 || ln_young(vm, o) || ln_young(vm, get) || ln_young(vm, cl) || ln_young(vm, from)) return;
+    w->g.key = LH(o) & LMASK; w->key = (uint8_t)LH(from) == CELL_OBJECT ? (LH(from) & LMASK) : 0; w->self = o; w->atom = atom; w->from = from; w->off = off; w->units = bound || p->of.what == LN_VARIABLE;
+    ln_hold(&w->g);
+}
 /* Every other builtin: nothing here knows more about it than the runtime. */
 LN_BUILTIN(ln_direct) {
     LN_VM;
@@ -509,7 +547,7 @@ LN_BUILTIN(ln_call_rest) {
     uint32_t start = f->rest - 1u, at = f->params - 1u, n = argc > start ? argc - start : 0, list, p;
     if (UNLIKELY(f->fn == NULL) || UNLIKELY(f->flags & FUNC_FLAG_CLASS_CTOR) || UNLIKELY(at > 3u)) return ln_call_any(top, cv, tv, a0, a1, a2, argc);
     const uint32_t e[3] = { start == 0 ? a0 : start == 1u ? a1 : a2, start == 0 ? a1 : a2, a2 };
-    if (f->flat) {
+    if (f->flat & 1u) {
         for (uint32_t i = 0; i < 3u; i++) top[i].v = e[i];
         top += n; list = SMI(n);
     } else {
@@ -556,21 +594,25 @@ LN_IN int ln_sure(VmState *vm, const uint8_t *cage, uint32_t cv, uint32_t fn) {
     if (LN_STRESS && cv != SV_UNDEFINED && !ln_is(vm, cage, cv, fn)) __builtin_trap();
     return LIKELY(cv != SV_UNDEFINED);
 }
-LN_NI uint32_t ln_callprop_slow(LRoot *top, uint32_t o, uint32_t a0, uint32_t a1, LSite *c, uint32_t argc) {
-    LN_VM;
+LN_COLD uint32_t ln_not_fn(LRoot *top) { return ln_call_any(top, SV_UNDEFINED, SV_UNDEFINED, SV_UNDEFINED, SV_UNDEFINED, SV_UNDEFINED, 0); }
+LN_COLD_NI uint32_t ln_callprop_slow(LRoot *top, uint32_t o, uint32_t a0, uint32_t a1, LSite *c, uint32_t argc) {
     LRoot *args = top;
     args[0].v = a0; args[1].v = a1;
     top += argc;
+    LN_VM;
+    uint32_t callee = ln_away(vm, o, c, 1);
+    if (LIKELY(callee != SV_EMPTY)) return ln_calln(top, callee, o, &args->v, argc);
+    uint64_t key = ln_key(vm, o), tag = ln_tag(key, c->atom), ov = UNP(o), cv;
+    const LRare *r = ln_rarely(tag);
+    if (r->tag == tag && r->kind == PIC_OWN_GETTER) ln_away_learn(o, c->atom, ln_pair(cage, o, r, 16u));
     ENTER();
     Pic4 *pic = ln_pic(vm, c);
-    uint64_t key = ln_key(vm, o);
-    uint64_t ov = UNP(o), cv;
     if (!ibex_aot_get_callee(vm, cage, ov, (uint16_t)c->atom, pic, &cv)) {
         cv = ibex_slow_get_prop_for_call(vm, &ov, c->atom, pic);
         if (UNLIKELY(vm->status != DISPATCH_OK)) return SV_EMPTY;
     }
     ln_share(c->atom, key, pic);
-    uint32_t callee, self = SV_EMPTY;
+    uint32_t self = SV_EMPTY;
     if (!pack_sv_noalloc(cv, &callee)) callee = SV_UNDEFINED;
     /* The receiver of a numeric method can need a box: root the callee meanwhile. */
     if (!pack_sv_noalloc(ov, &self)) {
@@ -708,8 +750,8 @@ LN_NI uint32_t ln_new(LRoot *top, uint32_t cv, const uint32_t *args, uint32_t ar
     if (UNLIKELY(st != DISPATCH_OK)) { if (vm->status == DISPATCH_OK) vm->status = st; return SV_EMPTY; }
     return ln_pack(vm, ret);
 }
-/* The same with three arguments at most, once `ln_new` has met the constructor. */
-LN_NI uint32_t ln_new_few(LRoot *top, uint32_t cv, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t argc) {
+/* The same with four arguments at most, once `ln_new` has met the constructor. */
+LN_NI uint32_t ln_new_few(LRoot *top, uint32_t cv, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t argc) {
     LN_VM;
     if (LIKELY(TAG(cv) == 0) && LIKELY((uint8_t)LH(cv) == CELL_CLOSURE) && LIKELY(LF(cv + OFF_CL_MOD_ID) == vm->cur_module_id)) {
         uint32_t id = (uint32_t)(LH(cv) >> 32), shape = LF(cv + OFF_CL_INSTANCE_SHAPE), cap = vm->funcs[id].ctor_inline_cap, p = vm->nursery_ptr;
@@ -727,12 +769,51 @@ LN_NI uint32_t ln_new_few(LRoot *top, uint32_t cv, uint32_t a0, uint32_t a1, uin
                 __asm__("" : : : "memory");
             }
             top[0].v = p; top[1].v = cv;
-            uint32_t v = f->fn(top + 2, cv, p, a0, a1, a2, SV_UNDEFINED);
+            uint32_t v = f->fn(top + 2, cv, p, a0, a1, a2, a3);
             return v == SV_EMPTY || TAG(v) == 0 ? v : top[0].v;
         }
     }
-    top[0].v = a0; top[1].v = a1; top[2].v = a2;
+    top[0].v = a0; top[1].v = a1; top[2].v = a2; top[3].v = a3;
     return ln_new(top + argc, cv, &top->v, argc);
+}
+/* Cached instance layout for a direct constructor site. */
+typedef struct { LGuard g; uint32_t proto, cap; } LCtor;
+LN_LEAF_STORE uint32_t ln_alloc_ctor(uint32_t cv, const LCtor *c) {
+    LN_VM;
+    uint32_t shape = LF(cv + OFF_CL_INSTANCE_SHAPE), p = vm->nursery_ptr, cap = c->cap;
+    if (UNLIKELY(shape != (uint32_t)c->g.key) || UNLIKELY(shape == 0) || UNLIKELY(p + 160u > vm->nursery_end) || (LN_STRESS && vm->gc_stress)) return SV_EMPTY;
+    vm->nursery_ptr = p + 16u + cap * 4u;
+    LH(p) = CELL_OBJECT | cap << 16 | (uint64_t)shape << 32;
+    LW(p + 8u) = (uint64_t)c->proto << 32;
+    typedef uint32_t __attribute__((vector_size(16))) v4u32;
+    v4u32 emp = { SV_EMPTY, SV_EMPTY, SV_EMPTY, SV_EMPTY };
+    uint8_t *dst = cage + p + OFF_OBJ_SLOTS;
+    switch (cap >> 2) {
+    case 8: memcpy(dst + 112, &emp, 16); /* fallthrough */
+    case 7: memcpy(dst +  96, &emp, 16); /* fallthrough */
+    case 6: memcpy(dst +  80, &emp, 16); /* fallthrough */
+    case 5: memcpy(dst +  64, &emp, 16); /* fallthrough */
+    case 4: memcpy(dst +  48, &emp, 16); /* fallthrough */
+    case 3: memcpy(dst +  32, &emp, 16); /* fallthrough */
+    case 2: memcpy(dst +  16, &emp, 16); /* fallthrough */
+    case 1: memcpy(dst +   0, &emp, 16);
+    }
+    if (cap & 2u) LW(p + OFF_OBJ_SLOTS + (cap - 2u) * 4u) = SV_EMPTY | (uint64_t)SV_EMPTY << 32;
+    return p;
+}
+LN_COLD_NI uint32_t ln_new_ctor(LRoot *top, uint32_t cv, LCtor *c, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t argc) {
+    LN_VM;
+    top[0].v = cv;
+    uint32_t v = ln_new_few(top + 1, cv, a0, a1, a2, a3, argc);
+    cv = top[0].v;
+    if (v != SV_EMPTY && TAG(cv) == 0 && (uint8_t)LH(cv) == CELL_CLOSURE && LF(cv + OFF_CL_MOD_ID) == vm->cur_module_id) {
+        uint32_t id = (uint32_t)(LH(cv) >> 32), shape = LF(cv + OFF_CL_INSTANCE_SHAPE), cap = vm->funcs[id].ctor_inline_cap;
+        const LRare *r = ln_rarely(LN_ROOT(shape));
+        if (shape != 0 && r->tag == LN_ROOT(shape) && (cap & 1u) == 0 && cap - 2u <= 30u) {
+            c->g.key = shape; c->proto = r->base; c->cap = cap; ln_hold(&c->g);
+        }
+    }
+    return v;
 }
 /* A derived constructor has returned `v`, which is no object. This is an error of its caller. */
 LN_NI uint32_t ln_no_instance(LRoot *top, uint32_t v) {
@@ -1064,6 +1145,31 @@ LN_NI uint32_t ln_define(LRoot *top, uint32_t o, uint32_t k, uint32_t v, uint32_
         ibex_slow_define_own(vm, UNP(o), UNP(k), UNP(v), flags);
     return ln_ret(vm, ETAG_UNDEFINED);
 }
+/* An object with the properties of `l`, which the caller sets next. The first one leaves its header there. */
+typedef struct { LGuard g; const uint32_t *names; } LLiteral;
+LN_LEAF_STORE uint32_t ln_new_known(const LLiteral *l, uint32_t cap_count) {
+    LN_VM;
+    uint32_t cap = cap_count >> 16, count = cap_count & 0xffffu;
+    uint32_t p = l->g.key == 0 ? 0 : ln_bump(vm, (16u + cap * 4u + 7u) & ~7u);
+    if (UNLIKELY(p == 0)) return SV_EMPTY;
+    LH(p) = l->g.key;
+    LW(p + 8u) = (uint64_t)vm->object_proto << 32;
+    for (uint32_t i = count; i < cap; i++) { LF(p + 16u + i * 4u) = SV_EMPTY; __asm__("" : : : "memory"); }
+    return p;
+}
+LN_COLD uint32_t ln_new_known_slow(LRoot *top, LLiteral *l, uint32_t cap, uint32_t count) {
+    LN_VM;
+    uint32_t k;
+    if ((top[0].v = ln_new_object_slow(top, cap)) == SV_EMPTY) return SV_EMPTY;
+    for (uint32_t i = 0; i < count; i++) {
+        if ((k = ln_str(top + 1, l->names[i])) == SV_EMPTY || ln_define(top + 1, top[0].v, k, SMI(i), 0x1cu) == SV_EMPTY) return SV_EMPTY;
+        if (LN_STRESS && LF(top[0].v + 16u + i * 4u) != SMI(i)) __builtin_trap();
+    }
+    l->g.key = LH(top[0].v) & LMASK;
+    ln_hold(&l->g);
+    ln_remember(vm, top[0].v);
+    return top[0].v;
+}
 /* `a instanceof b` for a function that the runtime has met with this shape of its properties, as in `ibex_rt_instanceof_fast`. */
 LN_LEAF_STORE uint32_t lq_instanceof(uint32_t a, uint32_t b) {
     LN_VM;
@@ -1127,8 +1233,15 @@ LN_COLD uint32_t ln_catch(LRoot *top) {
 LN_COLD uint32_t ln_refill(LRoot *top) {
     LN_VM;
     ENTER();
-    vm->fuel_budget_left = ibex_slow_budget(vm);
-    return vm->fuel_budget_left == 0 ? SV_EMPTY : SV_UNDEFINED;
+    uint32_t b = ibex_slow_budget(vm);
+    vm->fuel_budget_left = b;
+    return b == 0 ? SV_EMPTY : SV_UNDEFINED;
+}
+/* Take `n` units one after another. */
+LN_COLD uint32_t ln_spend(LRoot *top, uint32_t n) {
+    LN_VM;
+    for (; n != 0; n--) if (UNLIKELY(--vm->fuel_budget_left == 0) && ln_refill(top) == SV_EMPTY) return SV_EMPTY;
+    return SV_UNDEFINED;
 }
 extern void ibex_aot_settle(VmState *vm) IBEX_COLD;
 /* The same at the start of a function, where nothing is known yet that a collection would end. A program that
@@ -1173,13 +1286,13 @@ LN_NI uint32_t ln_run_boxed(CallFrame *fp, const LEntry *f, uint32_t *base) {
     LN_VM;
     uint32_t n = f->params, *low = base;
     vm->lean_sp = base;
-    if (f->flat) for (uint32_t i = f->rest - 1u; i < fp->argc; i++) {
+    if (f->flat & 1u) for (uint32_t i = f->rest - 1u; i < fp->argc; i++) {
         if ((*base = ln_pack(vm, fp->regs[i])) == SV_EMPTY) return SV_EMPTY;
         vm->lean_sp = ++base;
     }
     for (uint32_t i = 0; i < n + 2u; i++) {
         uint64_t w = i < n ? fp->regs[i] : i == n ? fp->closure : fp->this_val;
-        if (f->flat && i + 1u == n) w = f64_to_u64((double)(base - low));
+        if ((f->flat & 1u) && i + 1u == n) w = f64_to_u64((double)(base - low));
         else if (UNLIKELY(f->rest && i + 1u == n) && !ibex_try_new_rest_array_fast(vm, cage, fp, f->rest - 1u, &w)) {
             vm->fp = fp;
             w = ibex_slow_new_rest_array(vm, f->rest - 1u);
@@ -1218,7 +1331,7 @@ LN_NI int32_t ln_run(CallFrame *fp, uint64_t *out, const LEntry *f) {
 /* Enter this unit from a published frame. */
 LN_NI int32_t ln_enter(VmState *vm, CallFrame *fp, uint64_t *out, IbexAotFn old, uint32_t fn, uint32_t consts) {
     const LEntry *f = &ln_tab[fn];
-    if (UNLIKELY(vm->fuel_remaining_u64 != UINT64_MAX || (!LN_STRESS && vm->gc_stress) || (f->flat && fp->argc > LN_MAX_ARGS) || f->fn == NULL || (f->flags & FUNC_FLAG_DERIVED_CTOR)
+    if (UNLIKELY(vm->fuel_remaining_u64 != UINT64_MAX || (!LN_STRESS && vm->gc_stress) || ((f->flat & 1u) && fp->argc > LN_MAX_ARGS) || f->fn == NULL || (f->flags & FUNC_FLAG_DERIVED_CTOR)
         || (vm->lean_owner != NULL && vm->lean_owner != &ln_unit))) return old(vm, fp, out);
     if (vm->lean_owner == NULL || vm->lean_sp == vm->lean_base + consts) {
         if (UNLIKELY(!ln_claim(vm))) return old(vm, fp, out);
@@ -1230,7 +1343,8 @@ LN_NI int32_t ln_enter(VmState *vm, CallFrame *fp, uint64_t *out, IbexAotFn old,
     }
 #ifdef LN_REGS
     uint64_t a, b;
-    __asm__ volatile("mov %0, x28\n\tmov %1, x27\n\tmov x28, %2\n\tmov x27, %3" : "=&r"(a), "=&r"(b) : "r"(vm), "r"(vm->cage_base) : "memory");
+    __asm__ volatile("mov %0, x28\n\tmov %1, x27\n\tmov x28, %2\n\tmov x27, %3"
+        : "=&r"(a), "=&r"(b) : "r"(vm), "r"(vm->cage_base) : "memory");
     int32_t st = ln_run(fp, out, f);
     __asm__ volatile("mov x28, %0\n\tmov x27, %1" : : "r"(a), "r"(b) : "memory");
     return st;

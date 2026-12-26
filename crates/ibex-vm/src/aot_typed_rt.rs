@@ -62,7 +62,7 @@ pub unsafe extern "C" fn ibex_aot_settle(state: *mut VmState) {
     vm.sync_state_from_heap();
 }
 
-/// Like [`ibex_aot_ty_allowed`] for compact code, which also needs its root slots.
+/// Like [`ibex_aot_ty_allowed`] for compact code, which also needs its root slots, and builtins that no program can change.
 /// @ref LLP 0024#24-compact-calling-convention-2026-12-22 — a VM that never enters compact code has none
 ///
 /// # Safety
@@ -71,7 +71,7 @@ pub unsafe extern "C" fn ibex_aot_settle(state: *mut VmState) {
 pub unsafe extern "C" fn ibex_aot_lean_allowed(state: *mut VmState) -> u32 {
     const SLOTS: usize = 1 << 18;
     let vm = unsafe { &mut *((*state).vm_ptr.cast::<Vm>()) };
-    if observable_boundary(vm) { return 0; }
+    if observable_boundary(vm) || !vm.locked_down { return 0; }
     if vm.state.lean_base.is_null() {
         // Past the last check, a caller and a callee without a check of its own still have to fit in the
         // spare tail. Bytecode registers bound a frame and its arguments to under 1024 slots.

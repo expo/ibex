@@ -5,7 +5,7 @@
  * shape, or the receiver itself for a function of one object such as `Array`. Any other value is no such builtin.
  * The forms call nothing, collect nothing and throw nothing. SV_EMPTY means that nothing has happened. */
 #define LN_FORMS(X) \
-    X(push, BID_ARRAY_PUSH, CELL_ARRAY) X(pop, BID_ARRAY_POP, CELL_ARRAY) X(at, BID_ARRAY_AT, CELL_ARRAY) \
+    X(push, BID_ARRAY_PUSH, CELL_ARRAY) X(pop, BID_ARRAY_POP, CELL_ARRAY) X(at, BID_ARRAY_AT, CELL_ARRAY) X(join, BID_ARRAY_JOIN, CELL_ARRAY) \
     X(get, BID_MAP_GET, CELL_MAP) X(get_value, LN_NO_BID, CELL_SET) X(get_weak, BID_WEAKMAP_GET, CELL_WEAKMAP) \
     X(has, BID_MAP_HAS, CELL_MAP) X(has_value, BID_SET_HAS, CELL_SET) X(has_weak, BID_WEAKMAP_HAS, CELL_WEAKMAP) \
     X(set, BID_MAP_SET, CELL_MAP) X(set_value, LN_NO_BID, CELL_SET) X(set_weak, BID_WEAKMAP_SET, CELL_WEAKMAP) \
@@ -15,7 +15,7 @@
     X(charCodeAt, BID_STRING_CHAR_CODE_AT, CELL_STRING_INLINE) X(charAt, BID_STRING_CHAR_AT, CELL_STRING_INLINE) \
     X(slice, BID_STRING_SLICE, CELL_STRING_INLINE) X(slice_value, BID_ARRAY_SLICE, CELL_ARRAY) X(substring, BID_STRING_SUBSTRING, CELL_STRING_INLINE) \
     X(concat, LN_NO_BID, CELL_STRING_INLINE) X(concat_value, BID_ARRAY_CONCAT, CELL_ARRAY) \
-    X(startsWith, BID_STRING_STARTS_WITH, CELL_STRING_INLINE) X(endsWith, BID_STRING_ENDS_WITH, CELL_STRING_INLINE) \
+    X(startsWith, BID_STRING_STARTS_WITH, CELL_STRING_INLINE) X(endsWith, BID_STRING_ENDS_WITH, CELL_STRING_INLINE) X(localeCompare, BID_STRING_LOCALE_COMPARE, CELL_STRING_INLINE) \
     X(includes, BID_STRING_INCLUDES, CELL_STRING_INLINE) X(includes_value, BID_ARRAY_INCLUDES, CELL_ARRAY) \
     X(indexOf, BID_STRING_INDEX_OF, CELL_STRING_INLINE) X(indexOf_value, BID_ARRAY_INDEX_OF, CELL_ARRAY) \
     X(test, BID_REGEXP_TEST, CELL_REGEXP) X(exec, BID_REGEXP_EXEC, CELL_REGEXP) \
@@ -40,7 +40,7 @@ enum { LN_FORMS(LN_FORM_ID) LN_STD };
 static const struct { uint16_t bid, kind; } ln_forms[] = { LN_FORMS(LN_FORM_ROW) };
 /* No prototype, shape or object is 1. `ln_fn` is the builtin itself. The last form is none. */
 static uint32_t ln_std[LN_STD + 1] = { [0 ... LN_STD] = 1 }, ln_fn[LN_STD + 1] = { [0 ... LN_STD] = SV_EMPTY };
-LN_NI void ln_forget_forms(void) { for (uint32_t k = 0; k < LN_STD; k++) { ln_std[k] = 1; ln_fn[k] = SV_EMPTY; } }
+LN_NI void ln_forget_forms(void) { for (uint32_t k = 0; k < LN_STD; k++) { ln_std[k] = 1; ln_fn[k] = SV_EMPTY; } memset(ln_flat_shape, 0, sizeof ln_flat_shape); }
 
 LN_IN int ln_kind(const uint8_t *cage, uint32_t o, uint32_t kind) { return LIKELY(TAG(o) == 0) && LIKELY((uint8_t)LH(o) == kind); }
 /* Whether `cv` is the builtin `bid`. */
@@ -481,6 +481,131 @@ LN_LEAF_STORE uint32_t lq_endsWith(uint32_t s, uint32_t t) {
     uint32_t n, m;
     if (UNLIKELY(ln_std[LQ_endsWith] == 1u) || !ln_text(vm, s, &a, &n) || !ln_text(vm, t, &b, &m)) return SV_EMPTY;
     return SVB(m <= n && ln_same_bytes(a + (n - m), b, m));
+}
+LN_LEAF_STORE uint32_t lq_localeCompare(uint32_t s, uint32_t t) {
+    LN_VM;
+    const uint8_t *a, *b;
+    uint32_t n, m;
+    if (UNLIKELY(ln_std[LQ_localeCompare] == 1u) || UNLIKELY(TAG(t) != STAG_STRING)) return SV_EMPTY;
+    if (s == t) return STAG_SMI;
+    if (UNLIKELY(!ln_text(vm, s, &a, &n)) || UNLIKELY(!ln_text(vm, t, &b, &m)) || UNLIKELY(n > 256u || m > 256u)) return SV_EMPTY;
+    uint32_t ml = n < m ? n : m;
+    int c = ml != 0 ? memcmp(a, b, ml) : 0;
+    return c < 0 ? SMI(-1) : c > 0 ? SMI(1) : n < m ? SMI(-1) : n > m ? SMI(1) : STAG_SMI;
+}
+LN_LEAF_STORE uint32_t lq_join(uint32_t o, uint32_t sep) {
+    LN_VM;
+    if (UNLIKELY(!LN_STANDARD(o, LQ_join)) || UNLIKELY(vm->join_active != 0)) return SV_EMPTY;
+    uint64_t h = LH(o);
+    if (UNLIKELY((h & (0xffu | FLAG_ARRAY_HAS_INDEX_PROPS)) != CELL_ARRAY)) return SV_EMPTY;
+    uint32_t alen = (uint32_t)(h >> 32);
+    if (UNLIKELY(alen > 4096u)) return SV_EMPTY;
+    uint32_t need = (alen >> 10) << 10;
+    if (UNLIKELY(need != 0 && vm->fuel_budget_left <= need)) return SV_EMPTY;
+    const uint8_t *sep_p = (const uint8_t *)",";
+    uint32_t sep_len = 1u;
+    if (sep != SV_UNDEFINED) {
+        if (UNLIKELY(!ln_text(vm, sep, &sep_p, &sep_len)) || UNLIKELY(sep_len > 2048u)) return SV_EMPTY;
+    }
+    if (alen == 0u) return vm->empty_str != 0 ? vm->empty_str | STAG_STRING : SV_EMPTY;
+    uint32_t st = LF(o + OFF_ARR_STORAGE);
+    if (UNLIKELY(((uint32_t)h >> 16) != 1u) || UNLIKELY(st == 0) || UNLIKELY(LF(st + OFF_SVA_LEN) < alen)) return SV_EMPTY;
+    const uint32_t *svs = (const uint32_t *)(cage + st + OFF_SVA_SLOTS);
+    if (alen == 1u) {
+        uint32_t sv0 = svs[0];
+        if (LIKELY(TAG(sv0) == STAG_STRING)) return sv0;
+        if (sv0 == SV_NULL || sv0 == SV_UNDEFINED) return vm->empty_str != 0 ? vm->empty_str | STAG_STRING : SV_EMPTY;
+    }
+    uint64_t total64 = (uint64_t)sep_len * (alen - 1u);
+    if (UNLIKELY(total64 > 65536u)) return SV_EMPTY;
+    uint32_t total = (uint32_t)total64;
+    int all_inline = 1;
+    for (uint32_t i = 0u; i < alen; i++) {
+        uint32_t sv = svs[i];
+        if (LIKELY(TAG(sv) == STAG_STRING)) {
+            uint32_t sp = sv - STAG_STRING;
+            uint64_t sh = LH(sp);
+            uint32_t el;
+            if (LIKELY((sh & (0xffu | FLAG_TWO_BYTE)) == CELL_STRING_INLINE)) el = (uint32_t)(sh >> 32);
+            else {
+                const uint8_t *ep;
+                if (UNLIKELY(!ln_text(vm, sv, &ep, &el))) return SV_EMPTY;
+                all_inline = 0;
+            }
+            if (UNLIKELY(el > 65536u - total)) return SV_EMPTY;
+            total += el;
+            continue;
+        }
+        all_inline = 0;
+        if (sv == SV_NULL || sv == SV_UNDEFINED) continue;
+        if (TAG(sv) == STAG_SMI) {
+            uint8_t nb[12]; uint32_t nl = inline_fmt_i32_ascii((int32_t)sv >> 3, nb);
+            if (UNLIKELY(nl > 65536u - total)) return SV_EMPTY;
+            total += nl;
+            continue;
+        }
+        if (sv == SV_TRUE || sv == SV_FALSE) {
+            uint32_t nl = sv == SV_TRUE ? 4u : 5u;
+            if (UNLIKELY(nl > 65536u - total)) return SV_EMPTY;
+            total += nl;
+            continue;
+        }
+        return SV_EMPTY;
+    }
+    if (total == 0u) {
+        if (need != 0) vm->fuel_budget_left -= need;
+        return vm->empty_str != 0 ? vm->empty_str | STAG_STRING : SV_EMPTY;
+    }
+    uint32_t sz = (OFF_STR_INLINE_DATA + total + 7u) & ~7u;
+    uint32_t p = ln_bump(vm, sz);
+    if (UNLIKELY(p == 0)) return SV_EMPTY;
+    LH(p) = (uint64_t)CELL_STRING_INLINE | ((uint64_t)total << 32);
+    LW(p + 8u) = (uint64_t)total << 32;
+    LW(p + sz - 8u) = 0;
+    uint8_t *out = cage + p + OFF_STR_INLINE_DATA;
+    uint8_t sep0 = sep_len != 0 ? sep_p[0] : 0;
+    if (LIKELY(all_inline)) {
+        for (uint32_t i = 0u; i < alen; i++) {
+            if (i != 0 && sep_len != 0) {
+                if (LIKELY(sep_len == 1u)) *out++ = sep0;
+                else { ibex_append_bytes(out, sep_p, sep_len); out += sep_len; }
+            }
+            uint32_t sp = svs[i] - STAG_STRING, el = (uint32_t)(LH(sp) >> 32);
+            if (LIKELY(el != 0)) {
+                const uint8_t *ep = cage + sp + OFF_STR_INLINE_DATA;
+                if (LIKELY(el <= 64u)) ibex_append_bytes(out, ep, el);
+                else memcpy(out, ep, el);
+                out += el;
+            }
+        }
+    } else for (uint32_t i = 0u; i < alen; i++) {
+        if (i != 0 && sep_len != 0) {
+            if (LIKELY(sep_len == 1u)) *out++ = sep0;
+            else { ibex_append_bytes(out, sep_p, sep_len); out += sep_len; }
+        }
+        uint32_t sv = svs[i];
+        if (LIKELY(TAG(sv) == STAG_STRING)) {
+            uint32_t sp = sv - STAG_STRING;
+            uint64_t sh = LH(sp);
+            const uint8_t *ep; uint32_t el;
+            if (LIKELY((sh & (0xffu | FLAG_TWO_BYTE)) == CELL_STRING_INLINE)) { el = (uint32_t)(sh >> 32); ep = cage + sp + OFF_STR_INLINE_DATA; }
+            else ln_text(vm, sv, &ep, &el);
+            if (LIKELY(el != 0)) {
+                if (LIKELY(el <= 64u)) ibex_append_bytes(out, ep, el);
+                else memcpy(out, ep, el);
+                out += el;
+            }
+        } else if (sv == SV_NULL || sv == SV_UNDEFINED) {
+        } else if (TAG(sv) == STAG_SMI) {
+            out += inline_fmt_i32_ascii((int32_t)sv >> 3, out);
+        } else if (sv == SV_TRUE) {
+            memcpy(out, "true", 4); out += 4;
+        } else {
+            memcpy(out, "false", 5); out += 5;
+        }
+    }
+    if (need != 0) vm->fuel_budget_left -= need;
+    return p | STAG_STRING;
 }
 /* The first place of `b` in a short text `a`, or -1. Eight bytes at a time as long as there are so many. */
 LN_IN int32_t ln_place(const uint8_t *a, uint32_t n, const uint8_t *b, uint32_t m) {

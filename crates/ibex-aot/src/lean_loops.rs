@@ -4,7 +4,7 @@
 //! @ref LLP 0024#2411-loops-over-plain-numbers — which loops have a copy, and when it runs
 use super::Operand::{self, Int, Reg};
 use super::calls::{named, read_by};
-use super::{ADD, Lean, kinds};
+use super::{ADD, Fact, Lean, Part, kinds};
 use crate::analyze::{DecodedOp as Op, op_normal_succs, op_use_def};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -23,18 +23,22 @@ const EXACT: i64 = 1 << 53;
 pub(super) enum Num { Whole(Range), Double }
 
 pub(super) struct Loop {
-    from: usize,
-    to: usize,
+    pub from: usize,
+    pub to: usize,
     /// The jumps back in the first loop lead to these instructions of the copy.
     entries: RefCell<BTreeSet<usize>>,
     pub nums: BTreeMap<usize, Num>,
     /// Numbers that the loop only reads. Their usual names stay right.
     fixed: BTreeSet<usize>,
     lists: BTreeMap<usize, List>,
+    /// Planned groups that bail out of the copy on a shape miss, so `Fact::Plan` needs no `LN_EXACT` test.
+    pub exact: BTreeSet<usize>,
+    /// Instructions inside the copy whose slow path bails out to the original loop so `exact` groups stay valid.
+    pub bails: BTreeSet<usize>,
     /// It can go round without a call, so what is known of a list can last.
     calm: bool,
     /// Where the copy leaves for the first loop or for the rest of the function.
-    exits: RefCell<BTreeSet<usize>>,
+    pub exits: RefCell<BTreeSet<usize>>,
 }
 /// How to look at a list before a read, and what the loop wants to know of it: `ln_list` tells the bits.
 struct List { look: &'static str, want: u8, view: Option<u8> }
@@ -338,9 +342,9 @@ impl Lean<'_> {
         if (from..=to).filter(|&i| gains(i)).count() < 2 { return None; }
         let numbers = |w: usize| (from..=to).any(|i| match self.act(i) { Act::Item(d, o, _) => self.webs.input[i][&o] == w && raw.contains(&self.webs.output[i][&d]), Act::Store(o, _, v) => self.webs.input[i][&o] == w && raw.contains(&self.webs.input[i][&v]), _ => false });
         let viewed: BTreeSet<usize> = e.list.iter().copied().filter(|&w| numbers(w)).collect();
-        let nums = raw.into_iter().map(|w| (w, if doubles.contains(&w) { Num::Double } else { Num::Whole(ranges.get(&w).copied().unwrap_or(INT32)) })).collect();
+        let nums: BTreeMap<usize, Num> = raw.into_iter().map(|w| (w, if doubles.contains(&w) { Num::Double } else { Num::Whole(ranges.get(&w).copied().unwrap_or(INT32)) })).collect();
         let any = |w: usize, is: &dyn Fn(Act) -> Option<u8>| (from..=to).any(|i| is(self.act(i)).is_some_and(|o| self.webs.input[i][&o] == w));
-        let lists = e.list.into_iter().map(|w| (w, List {
+        let lists: BTreeMap<usize, List> = e.list.into_iter().map(|w| (w, List {
             view: e.views.get(&w).copied(),
             look: if e.views.contains_key(&w) { "LN_LOOK_AGAIN" } else if any(w, &|act| if let Act::Code(_, o, ..) = act { Some(o) } else { None }) { "LN_LOOK_TEXT" } else if viewed.contains(&w) { "LN_LOOK_VIEW" } else { "LN_LOOK" },
             want: [
@@ -349,7 +353,60 @@ impl Lean<'_> {
                 any(w, &|act| if let Act::Pop(_, o, _) | Act::Method(_, o, "pop") = act { Some(o) } else { None }),
             ].iter().rev().fold(0, |bits, &wants| bits << 1 | u8::from(wants)) << 1,
         })).collect();
-        Some(Loop { from, to, entries: RefCell::default(), nums, fixed, lists, calm, exits: RefCell::default() })
+        let mut exact = BTreeSet::new();
+        let mut bails = BTreeSet::new();
+        for g in 0..self.groups.len() {
+            if !self.groups[g].all_planned() { continue; }
+            let mut accesses = 0usize;
+            let mut safe = true;
+            let mut g_bails = Vec::new();
+            for i in from..=to {
+                let op = fa.insts[i].op;
+                let act = self.act(i);
+                let is_g = matches!(act, Act::Other) && match op {
+                    Op::GetById { obj, atom, .. } if !self.body.forms.contains_key(&i) => {
+                        self.grouped(i, obj, (atom, Part::Read)).is_some_and(|(gg, f)| gg == g && self.groups[g].at[f >> 16] != 0)
+                            && self.read_method(atom, &self.u(i, obj)).is_none()
+                    }
+                    Op::PutById { obj, atom, .. } if !self.body.forms.contains_key(&i) => {
+                        self.grouped(i, obj, (atom, Part::Store)).is_some_and(|(gg, f)| gg == g && self.groups[g].at[f >> 16] != 0)
+                    }
+                    _ => false,
+                };
+                if is_g { accesses += 1; continue; }
+                if !self.after[i].contains(&(g, Fact::Plan)) { continue; }
+                if self.body.cold.contains(&i) && self.throw(i) == "return SV_EMPTY;" { continue; }
+                let pure = !self.body.forms.contains_key(&i) && match op {
+                    Op::Mov { .. } | Op::LoadUndef(_) | Op::LoadNull(_) | Op::LoadTrue(_) | Op::LoadFalse(_) | Op::LoadZero(_) | Op::LoadI8 { .. }
+                    | Op::LoadThis(_) | Op::GetUpval { .. } | Op::GetUpvals { .. } | Op::LoadCell { .. } | Op::StrictEq { .. } | Op::StrictNeq { .. } | Op::Not { .. }
+                    | Op::Jmp { .. } | Op::Jmp32 { .. } | Op::JTrue { .. } | Op::JFalse { .. } | Op::JNullish { .. } | Op::JNotNullish { .. }
+                    | Op::JStrictEq { .. } | Op::JStrictNeq { .. } | Op::JStrictEqI8 { .. } | Op::JStrictNeqI8 { .. } => true,
+                    Op::LoadI32 { dst, .. } => nums.contains_key(&self.webs.output[i][&dst]) || self.only_bits(self.webs.output[i][&dst]),
+                    _ => match act {
+                        Act::Math(d, ..) | Act::Negate(d, ..) => nums.contains_key(&self.webs.output[i][&d]),
+                        _ => false,
+                    },
+                };
+                if pure { continue; }
+                let bail = !self.body.forms.contains_key(&i) && match act {
+                    Act::Method(_, o, "push" | "pop") | Act::Push(_, o, ..) if calm && lists.contains_key(&self.webs.input[i][&o]) => true,
+                    Act::Length(_, o) if lists.contains_key(&self.webs.input[i][&o]) => true,
+                    Act::Other => match op {
+                        Op::GetById { obj, atom, .. } => self.grouped(i, obj, (atom, Part::Read)).is_none() && self.read_method(atom, &self.u(i, obj)).is_none(),
+                        Op::NewArray { .. } | Op::ArrayPush { .. } => true,
+                        Op::Call1 { callee, .. } => self.is_holder_call(self.webs.input[i][&callee], 1),
+                        Op::Call2 { callee, .. } => self.is_holder_call(self.webs.input[i][&callee], 2),
+                        _ => false,
+                    },
+                    _ => false,
+                };
+                if bail { g_bails.push(i); continue; }
+                safe = false;
+                break;
+            }
+            if safe && accesses >= 2 { exact.insert(g); bails.extend(g_bails); }
+        }
+        Some(Loop { from, to, entries: RefCell::default(), nums, fixed, lists, exact, bails, calm, exits: RefCell::default() })
     }
 
     /// Follow one instruction from numbers to numbers.
@@ -585,6 +642,7 @@ impl Lean<'_> {
             let boxes: String = op_use_def(self.fa.insts[i].op, self.fa.meta.num_regs).0.iter()
                 .filter(|r| self.webs.input[i].get(r).is_some_and(|&web| self.num(web).is_none()) && !self.reads_number(i, *r)).map(|r| self.need(i, r)).collect();
             self.out.insert_str(start, &boxes);
+            for &g in &self.reset[i] { let _ = write!(self.out, "g{g} = (LView *)1; "); }
         } else {
             self.usual(i);
             // Whatever else changes an array tells the runtime first, and `slow` takes that into account.
@@ -780,6 +838,12 @@ impl Lean<'_> {
     fn aliases(&self, w: usize) -> String { self.copied().expect("a copy").lists.iter().filter(|&(&x, _)| x != w).map(|(&x, list)| format!("if (p{x} == p{w}) {{ {}}} ", list.now(x, "LT_ASK"))).collect() }
     /// The code after `code` for anything else than it expects.
     fn or_usual(&mut self, i: usize, code: &str, after: &str) -> bool {
+        if let Some(lk) = self.within && self.loops[lk].bails.contains(&i) {
+            self.out += code;
+            self.out += &self.leave(i);
+            self.out.push('}');
+            return true;
+        }
         self.out += code;
         self.out += "{ ";
         self.usual(i);
@@ -841,6 +905,7 @@ impl Lean<'_> {
                     };
                     let _ = write!(code, "{head}t{w} > LT_NONE ? ln_item_value(p{w}, n{w}, t{w}, (uint64_t)({k})) : SV_EMPTY; \
                         if (UNLIKELY(v == SV_EMPTY)) {{ if (UNLIKELY(!LN_FITS({k}))) {leave} if (UNLIKELY((v = ln_at_index({o}, SMI({k}))) == SV_EMPTY)) {slow} }} {} = v; }} ", self.name(web));
+                    if self.for_in_flat.contains(&w) { let _ = write!(code, "fj{w} = (uint64_t)({k}); "); }
                 }
                 Some(Num::Whole(to)) => {
                     let head = if most.is_some() { "{ int64_t x = ".to_owned() } else { format!("{}{{ int64_t x; if (LIKELY(t{w} == LT_BYTES) && {at}) x = p{w}[{k}]; else if (t{w} == LT_VALUES && {at} && LIKELY(TAG(LN_ITEM(p{w}, {k})) == STAG_SMI)) x = (int32_t)LN_ITEM(p{w}, {k}) >> 3; else if (t{w} - LT_WORDS < 2u && {at}) x = LN_WORD(p{w}, {k}, t{w}); else if (t{w} == LT_DOUBLES && {at}) x = ln_integer(u64_to_f64(LN_ITEM64(p{w}, {k}))); else x = ", self.look_at(w, "LT_BYTES")) };
@@ -949,6 +1014,10 @@ impl Lean<'_> {
             };
         }
         for (&w, list) in &l.lists { let _ = write!(code, "{}f{w} = 0; ", list.now(w, "LT_ASK")); }
+        for &g in &l.exact {
+            if self.before[t].contains(&(g, Fact::Plan)) { let _ = write!(code, "if (UNLIKELY(!LN_EXACT(g{g}))) {fail} "); }
+            else if self.before[t].contains(&(g, Fact::May)) { let _ = write!(code, "if (UNLIKELY(!LN_EXACT(g{g}) && g{g} != (LView *)1)) {fail} "); }
+        }
         let _ = writeln!(code, "u{k} = vm->fuel_budget_left; goto L{k}_{t};");
         code
     }

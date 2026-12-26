@@ -1,6 +1,7 @@
 //! Copies of small functions inside the functions that call them.
 //!
 //! @ref LLP 0024#2410-copied-functions — which calls get a copy, and what guards it
+use super::known::{self, To, Way};
 use super::targets::{Held, Targets};
 use super::{GENERATOR, Lean, Part, Webs, calls, field, is_numeric, rest, webs};
 use crate::PreparedModule;
@@ -8,9 +9,10 @@ use crate::analyze::{DecodedOp as Op, FuncAnalysis, Inst, RegSet, op_use_def};
 use ibex_bc::liveness::compute_liveness;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// The largest function to copy, twice of it for one that mostly computes, how deep copies nest, and the size of a
-/// function that takes no more of them.
+/// The largest function to copy, twice of it for one that mostly computes, the limit for a private function with one
+/// call site, how deep copies nest, and the size of a function that takes no more of them.
 const SMALL: usize = 24;
+const ONCE: usize = 60;
 const DEPTH: usize = 4;
 const LARGE: usize = 1500;
 
@@ -25,6 +27,8 @@ pub(super) struct Body {
     pub forms: BTreeMap<usize, Form>,
     /// Calls that run when a guard fails.
     pub cold: BTreeSet<usize>,
+    /// The names of the properties of objects that ways make.
+    pub literals: Vec<Vec<u32>>,
 }
 #[derive(Clone)]
 pub(super) struct Copied {
@@ -51,8 +55,23 @@ pub(super) enum Form {
     Has(u16, Part),
     /// `LoadGlobal`: the function that the guard before has found.
     Found,
-    /// `Jmp` to the next instruction, where this copy starts.
+    /// `Jmp` to the next instruction, where this copy starts. A way pays its fuel later.
     Enter(usize),
+    Room(usize),
+    /// `Jmp` to the next instruction: take fuel for so many functions and rounds of loops.
+    Spend(u32),
+    /// The result is empty where the instruction would call something.
+    Quiet,
+    /// `GetById`: the callee of a method call.
+    Method,
+    /// `JNullish`: go to the call when `cond` is empty.
+    Missed,
+    /// `JNullish`: go to the call unless `cond` is `Object.prototype.hasOwnProperty`.
+    Own,
+    /// `NewObject` with all of these properties, which the next instructions set.
+    Literal(usize),
+    /// `LoadGlobal`: a number with these bits.
+    Number(u64),
     /// `Throw`: call the `undefined` in it, which can only fail.
     Refused,
 }
@@ -62,7 +81,7 @@ impl Body {
         let regs = usize::from(fa.meta.num_regs);
         Self {
             fa: fa.clone(), of: vec![0; fa.insts.len()], at: fa.insts.iter().map(|i| i.pc).collect(),
-            copies: vec![Copied { fn_id: fa.fn_id, closure: Held::Closure(fa.fn_id), up: 0, call: 0, first: 0, regs }], forms: BTreeMap::new(), cold: BTreeSet::new(),
+            copies: vec![Copied { fn_id: fa.fn_id, closure: Held::Closure(fa.fn_id), up: 0, call: 0, first: 0, regs }], forms: BTreeMap::new(), cold: BTreeSet::new(), literals: Vec::new(),
         }
     }
     /// The function that instruction `i` comes from.
@@ -89,8 +108,9 @@ impl Body {
 }
 
 /// Can `f` be copied into a call with `argc` arguments? A copy has another closure.
-fn copyable(prep: &PreparedModule<'_>, f: &FuncAnalysis, argc: usize) -> bool {
-    f.insts.len() <= if is_numeric(prep, f) { 2 * SMALL } else { SMALL } && f.handlers.is_empty() && !f.has_loops && f.meta.flags & ibex_bc::FUNC_FLAG_CLASS_CTOR == 0
+fn copyable(prep: &PreparedModule<'_>, f: &FuncAnalysis, argc: usize, sites: usize) -> bool {
+    let limit = if sites == 1 { ONCE } else if is_numeric(prep, f) { 2 * SMALL } else { SMALL };
+    f.insts.len() <= limit && f.handlers.is_empty() && (!f.has_loops || sites == 1) && f.meta.flags & ibex_bc::FUNC_FLAG_CLASS_CTOR == 0
         && !f.insts.iter().any(|i| matches!(i.op, Op::CallBuiltin { bid: GENERATOR, .. }))
         && rest(f).is_none_or(|start| argc <= usize::from(start) + 2 && applies(prep, f).is_some())
 }
@@ -135,7 +155,7 @@ pub(super) fn call_parts(op: Op) -> Option<CallParts> {
     })
 }
 /// The same for a call with this guard: `f.call(this, ...args)` calls `f`.
-fn guarded_parts(op: Op, form: Form) -> (Option<u8>, Option<u8>, Vec<u8>, u8) {
+pub(super) fn guarded_parts(op: Op, form: Form) -> CallParts {
     let (callee, this, mut args, dst) = call_parts(op).expect("a call");
     if !matches!(form, Form::Through(..)) { return (callee, this, args, dst); }
     let own = (!args.is_empty()).then(|| args.remove(0));
@@ -143,7 +163,7 @@ fn guarded_parts(op: Op, form: Form) -> (Option<u8>, Option<u8>, Vec<u8>, u8) {
 }
 
 /// The function to copy in the place of instruction `i`, its closure and its guard.
-fn chosen(prep: &PreparedModule<'_>, targets: &Targets, body: &Body, webs: &Webs, i: usize) -> Option<(u32, Held, Form)> {
+pub(super) fn chosen(prep: &PreparedModule<'_>, targets: &Targets, body: &Body, webs: &Webs, i: usize) -> Option<(u32, Held, Form)> {
     let op = body.fa.insts[i].op;
     let (callee, ..) = call_parts(op)?;
     let held = |r: u8| {
@@ -167,25 +187,67 @@ fn chosen(prep: &PreparedModule<'_>, targets: &Targets, body: &Body, webs: &Webs
     })
 }
 
+/// Read a method first when a getter most likely gives it, as for the exports of a module. That makes its callee known.
+fn split(prep: &PreparedModule<'_>, targets: &Targets, mut body: Body) -> Body {
+    let callee = body.copies[0].regs as u8;
+    let reads: BTreeMap<usize, (Op, Op)> = body.fa.insts.iter().enumerate().filter_map(|(i, inst)| {
+        let (obj, atom, ic, call) = match inst.op {
+            Op::CallProp0 { dst, obj, atom, ic } => (obj, atom, ic, Op::CallThis0 { dst, callee, this_r: obj }),
+            Op::CallProp1 { dst, obj, a0, atom, ic } => (obj, atom, ic, Op::CallThis1 { dst, callee, this_r: obj, a0 }),
+            Op::CallProp2 { dst, obj, a0, a1, atom, ic } => (obj, atom, ic, Op::CallThis2 { dst, callee, this_r: obj, a0, a1 }),
+            _ => return None,
+        };
+        (callee < 200 && targets.is_exported(atom)).then_some((i, (Op::GetById { dst: callee, obj, atom, ic }, call)))
+    }).collect();
+    if reads.is_empty() { return body; }
+    body.copies[0].regs += 1;
+    splice(prep, &body, &BTreeMap::new(), &BTreeMap::new(), &reads)
+}
+
+/// Instructions outside try handlers whose every path ends in `Throw`.
+fn cold_throws(fa: &FuncAnalysis) -> BTreeSet<usize> {
+    let n = fa.insts.len();
+    let handled = |pc: usize| fa.handlers.iter().any(|h| (h.try_start..h.try_end).contains(&(pc as u32)));
+    let mut cold: BTreeSet<usize> = (0..n).filter(|&i| matches!(fa.insts[i].op, Op::Throw(_) | Op::ThrowError { .. }) && !handled(fa.insts[i].pc)).collect();
+    if cold.is_empty() { return cold; }
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for i in (0..n).rev() {
+            if cold.contains(&i) || handled(fa.insts[i].pc) { continue; }
+            let op = fa.insts[i].op;
+            if matches!(op, Op::Ret(_) | Op::RetUndef) { continue; }
+            let falls = !matches!(op, Op::Jmp { .. } | Op::Jmp32 { .. } | Op::Throw(_) | Op::ThrowError { .. });
+            let next_ok = !falls || (i + 1 < n && cold.contains(&(i + 1)));
+            let jump_ok = op.jump_target().is_none_or(|t| fa.pc_to_idx.get(&t).is_some_and(|&j| cold.contains(&j)));
+            if next_ok && jump_ok { cold.insert(i); changed = true; }
+        }
+    }
+    cold
+}
+
 /// `id` with copies of the small functions that it most likely calls.
 pub(super) fn body(prep: &PreparedModule<'_>, targets: &Targets, lean: &BTreeSet<u32>, fa: &FuncAnalysis) -> Body {
-    let mut body = Body::new(fa);
-    for _ in 0..DEPTH {
+    let mut body = split(prep, targets, Body::new(fa));
+    for round in 0..DEPTH {
+        body.cold.extend(cold_throws(&body.fa));
         let webs = webs(&body.fa);
+        let ways = if round == 0 { known::ways(prep, targets, lean, &mut body, &webs) } else { BTreeMap::new() };
         let mut taken: BTreeMap<usize, (&FuncAnalysis, Held, Form)> = BTreeMap::new();
-        let mut size = body.fa.insts.len();
+        let mut size = body.fa.insts.len() + ways.values().map(|way| way.steps.len()).sum::<usize>();
         for i in 0..body.fa.insts.len() {
-            if body.cold.contains(&i) || body.forms.contains_key(&i) { continue; }
+            if body.cold.contains(&i) || body.forms.contains_key(&i) || ways.contains_key(&i) { continue; }
             let Some((f, closure, form)) = chosen(prep, targets, &body, &webs, i) else { continue };
             let argc = guarded_parts(body.fa.insts[i].op, form).2.len();
-            let Some(g) = prep.analyses[f as usize].as_ref().filter(|g| lean.contains(&f) && copyable(prep, g, argc)) else { continue };
+            let sites = if body.of[i] == 0 || targets.call_sites(body.origin(i)) == 1 { targets.call_sites(f) } else { usize::MAX };
+            let Some(g) = prep.analyses[f as usize].as_ref().filter(|g| lean.contains(&f) && copyable(prep, g, argc, sites)) else { continue };
             let c = &body.copies[body.of[i]];
             if size > LARGE || c.first + c.regs + usize::from(g.meta.num_regs) + 1 > 250 || body.trail(i).iter().any(|&(_, up, _)| up == f) { continue; }
             size += g.insts.len();
             taken.insert(i, (g, closure, form));
         }
-        if taken.is_empty() { break; }
-        body = splice(prep, &body, &taken);
+        if taken.is_empty() && ways.is_empty() { break; }
+        body = splice(prep, &body, &taken, &ways, &BTreeMap::new());
     }
     body
 }
@@ -205,15 +267,23 @@ impl Growing {
 /// Where a jump goes: an old instruction, or a position of a copy, whose end is `usize::MAX`.
 type Place = Result<usize, (usize, usize)>;
 
-/// Put the functions in `taken` before the calls at those instructions.
-fn splice(prep: &PreparedModule<'_>, body: &Body, taken: &BTreeMap<usize, (&FuncAnalysis, Held, Form)>) -> Body {
+/// Put the functions in `taken` and the `ways` before the calls at those instructions, and both of `reads` in their place.
+fn splice(prep: &PreparedModule<'_>, body: &Body, taken: &BTreeMap<usize, (&FuncAnalysis, Held, Form)>, ways: &BTreeMap<usize, Way>, reads: &BTreeMap<usize, (Op, Op)>) -> Body {
     let old = &body.fa;
+    // A literal that only a way reads: what fills it, which stays in registers.
+    let left: BTreeMap<usize, Option<Op>> = ways.values().flat_map(|way| &way.given)
+        .flat_map(|g| g.stores.iter().map(|s| (s.at, (s.again.is_none() && s.kept != s.val).then_some(Op::Mov { dst: s.kept, src: s.val }))).chain([(g.made, None)])).collect();
     let mut to = Growing { new: Body { of: Vec::new(), at: Vec::new(), forms: BTreeMap::new(), cold: BTreeSet::new(), ..body.clone() }, ops: Vec::new() };
     let mut moved = Vec::new();
     let mut inside = BTreeMap::new();
     let mut jumps: Vec<(usize, Place)> = Vec::new();
     for (i, inst) in old.insts.iter().enumerate() {
         moved.push(to.ops.len());
+        if let Some(&op) = left.get(&i) {
+            if let Some(op) = op { to.put(op, None, body.of[i], body.at[i]); }
+            continue;
+        }
+        if let Some(way) = ways.get(&i) { follow(&mut to, body, i, way, &mut inside, &mut jumps); }
         if let Some(&(f, closure, form)) = taken.get(&i) {
             copy(prep, &mut to, body, i, (f, closure, form), &mut inside, &mut jumps);
             to.new.cold.insert(to.ops.len());
@@ -223,6 +293,11 @@ fn splice(prep: &PreparedModule<'_>, body: &Body, taken: &BTreeMap<usize, (&Func
             }
         }
         if body.cold.contains(&i) { to.new.cold.insert(to.ops.len()); }
+        if let Some(&(read, call)) = reads.get(&i) {
+            to.put(read, Some(Form::Method), body.of[i], body.at[i]);
+            to.put(call, None, body.of[i], body.at[i]);
+            continue;
+        }
         if let Some(target) = inst.op.jump_target() { jumps.push((to.ops.len(), Ok(old.pc_to_idx[&target]))); }
         to.put(inst.op, body.forms.get(&i).copied(), body.of[i], body.at[i]);
     }
@@ -237,6 +312,43 @@ fn splice(prep: &PreparedModule<'_>, body: &Body, taken: &BTreeMap<usize, (&Func
     fa.cfg_label_pcs = insts.iter().filter_map(|i| i.op.jump_target()).chain(handlers.iter().map(|h| h.handler_pc as usize)).collect();
     (fa.insts, fa.handlers) = (insts, handlers);
     new
+}
+
+/// The steps of `way` in the place of call `i`, and the literals that the call needs when it runs after all.
+fn follow(to: &mut Growing, body: &Body, i: usize, way: &Way, inside: &mut BTreeMap<(usize, usize), usize>, jumps: &mut Vec<(usize, Place)>) {
+    let (up, call, n) = (body.of[i], body.at[i], to.new.copies.len());
+    to.new.copies.extend(way.copies.iter().enumerate().map(|(k, c)| if k == 0 { Copied { up, call, ..c.clone() } } else { Copied { up: n + c.up, ..c.clone() } }));
+    let lits: Vec<usize> = way.literals.iter().map(|names| {
+        to.new.literals.iter().position(|old| old == names).unwrap_or_else(|| { to.new.literals.push(names.clone()); to.new.literals.len() - 1 })
+    }).collect();
+    for (k, step) in way.steps.iter().enumerate() {
+        inside.insert((n, k), to.ops.len());
+        if step.dead { continue; }
+        let form = step.form.map(|form| match form { Form::Literal(k) => Form::Literal(lits[k]), Form::Room(k) => Form::Room(n + k), form => form });
+        match step.to {
+            Some(To::Call) => jumps.push((to.ops.len(), Err((n, usize::MAX)))),
+            Some(To::End) => jumps.push((to.ops.len(), Ok(i + 1))),
+            Some(To::Step(k)) => jumps.push((to.ops.len(), Err((n, k)))),
+            None => {}
+        }
+        let (of, at) = step.copy.map_or((up, call), |copy| (n + copy, step.at));
+        let op = match (form, step.op) {
+            (Some(Form::Room(_)), Op::JNullish { cond, .. }) => Op::JNullish { cond, target: to.ops.len() + 1 },
+            (_, Op::Jmp { .. }) => Op::Jmp { target: to.ops.len() + 1 },
+            (_, op) => op,
+        };
+        to.put(op, form, of, at);
+    }
+    inside.insert((n, usize::MAX), to.ops.len());
+    let cold = |to: &mut Growing, op| { to.new.cold.insert(to.ops.len()); to.put(op, None, up, call); };
+    for g in &way.given {
+        cold(to, Op::NewObjectWithBuffer { dst: g.reg, tid: g.tid });
+        for s in &g.stores {
+            let val = if let Some(op) = s.again { cold(to, renamed(op, &|_| way.first as u8)); way.first as u8 } else { s.kept };
+            cold(to, Op::PutOwnBySlot { obj: g.reg, slot: s.slot, val });
+        }
+    }
+    to.new.cold.insert(to.ops.len());
 }
 
 /// The guard, the arguments and the instructions of `f` in the place of call `i`.
@@ -327,7 +439,7 @@ fn aimed(op: Op, target: usize) -> Op {
         JStrictEqI8 { a, imm }, JStrictNeqI8 { a, imm }, JTypeOf { src, tag }, IterNext { dst, iter, next }, JNullish { cond }, JNotNullish { cond })
 }
 /// `op` with register `m(r)` for each register `r`. A range keeps its order when `m` moves all of it by the same number.
-fn renamed(op: Op, m: &dyn Fn(u8) -> u8) -> Op {
+pub(super) fn renamed(op: Op, m: &dyn Fn(u8) -> u8) -> Op {
     macro_rules! rename {
         ($($one:ident)*; $($name:ident { $($reg:ident),* $(; $($rest:ident),*)? }),*) => { match op {
             $(Op::$one(r) => Op::$one(m(r)),)*
@@ -367,15 +479,20 @@ impl Lean<'_> {
             (Form::Has(atom, part), Op::JNullish { cond, target }) => {
                 let (o, (g, at)) = (self.u(i, cond), self.grouped(i, cond, (atom, part)).expect("a group"));
                 let (at, want) = (at >> 16, field((atom, part)));
-                format!("{}{{ uint32_t v = ln_member(vm, cage, {o}, &LN_PART(g{g}, {at}u), LN_WANT(UINT64_C({want}))); if (UNLIKELY(TAG(v) != 0)) {{ if (v == SV_EMPTY) v = ln_near({o}, g{g}, {at}u, UINT64_C({want})); if (TAG(v) != 0) goto {}; }} near = v; }}", self.look(i, g, &o), self.label(target))
+                format!("{}{{ LView *w = {}; uint32_t v = ln_member(vm, cage, {o}, &LN_PART(w, {at}u), LN_WANT(UINT64_C({want}))); if (UNLIKELY(TAG(v) != 0)) {{ if (v == SV_EMPTY) v = ln_near({o}, w, {at}u, UINT64_C({want})); if (TAG(v) != 0) goto {}; }} near = v; }}", self.look(i, g, &o), self.view(g), self.label(target))
             }
             (Form::Found, Op::LoadGlobal(dst)) => format!("{} = near;", self.d(i, dst)),
-            (Form::Enter(n), Op::JNullish { cond, .. }) => {
+            (Form::Enter(n) | Form::Room(n), Op::JNullish { cond, .. }) => {
                 let cl_slot = self.room[n].end - 1;
                 let set: Vec<usize> = self.webs.input[i + 1].values().filter_map(|&web| self.slot[web]).collect();
                 let empty: String = self.room[n].clone().filter(|&k| k != cl_slot && !set.contains(&k)).map(|k| format!("S[{k}].v = 0; ")).collect();
-                format!("S[{cl_slot}].v = {}; {empty}{}", self.u(i, cond), self.charge(i + 1, "ln_refill"))
+                let enter = format!("S[{cl_slot}].v = {}; {empty}", self.u(i, cond));
+                if let Form::Enter(_) = form { enter + &self.charge(i + 1, 1, "ln_refill") } else { enter }
             }
+            (Form::Spend(units), _) => self.charge(i + 1, units, "ln_refill"),
+            (Form::Missed, Op::JNullish { cond, target }) => format!("if (UNLIKELY({} == SV_EMPTY)) goto {};", self.u(i, cond), self.label(target)),
+            (Form::Own, Op::JNullish { cond, target }) => format!("if (UNLIKELY(!ln_is_native(cage, {}, BID_OBJECT_PROTO_HAS_OWN))) goto {};", self.u(i, cond), self.label(target)),
+            (Form::Number(bits), Op::LoadGlobal(dst)) => return self.number(i, dst, f64::from_bits(bits)),
             (Form::Refused, Op::Throw(callee)) => self.fails(i, &format!("ln_call($T, {}, SV_UNDEFINED, SV_UNDEFINED, SV_UNDEFINED, SV_UNDEFINED, 0)", self.u(i, callee))),
             _ => unreachable!("{form:?}"),
         };

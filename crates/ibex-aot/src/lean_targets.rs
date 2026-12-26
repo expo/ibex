@@ -93,6 +93,41 @@ fn pushes(fa: &FuncAnalysis) -> (BTreeMap<usize, usize>, BTreeMap<usize, u16>, B
 /// Can a call name `f` itself?
 pub(super) fn is_direct(f: &FuncAnalysis) -> bool { rest(f).is_none() && f.meta.flags & ibex_bc::FUNC_FLAG_CLASS_CTOR == 0 }
 
+/// A value that a function has from the start: `this`, an argument, what it has captured, or a variable in a cell or an
+/// array that it has captured.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Source { This, Argument(u8), Captured(u8), Variable(u8, u16) }
+/// What `f` returns when that is all it does: such a value, or its property with the second one as the key.
+fn passed_on(f: &FuncAnalysis) -> Option<(Source, Option<Source>)> {
+    let mut regs: BTreeMap<u8, (Source, Option<Source>)> = (0..f.meta.num_params as u8).map(|r| (r, (Source::Argument(r), None))).collect();
+    let variable = |regs: &BTreeMap<u8, (Source, Option<Source>)>, r: u8, at: u16| if let (Source::Captured(k), None) = *regs.get(&r)? { Some((Source::Variable(k, at), None)) } else { None };
+    for inst in &f.insts {
+        let (dst, v) = match inst.op {
+            Op::LoadThis(dst) => (dst, (Source::This, None)),
+            Op::GetUpval { dst, idx } => (dst, (Source::Captured(idx), None)),
+            Op::LoadCell { dst, cell } => (dst, variable(&regs, cell, 0)?),
+            Op::GetByIdx { dst, obj, idx } => (dst, variable(&regs, obj, idx)?),
+            Op::GetByVal { dst, obj, key } => if let ((of, None), (key, None)) = (*regs.get(&obj)?, *regs.get(&key)?) { (dst, (of, Some(key))) } else { return None },
+            Op::Ret(r) => return regs.get(&r).copied(),
+            _ => return None,
+        };
+        regs.insert(dst, v);
+    }
+    None
+}
+/// The object literals that hold nothing but functions which pass on a variable, by the stores that fill them.
+fn tables(prep: &PreparedModule<'_>, fa: &FuncAnalysis, w: &Webs) -> Vec<usize> {
+    let mut stores: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    let passes = |web: usize| if let &[d] = w.defs[web].as_slice() && let Some(Op::NewClosure { fn_id, .. } | Op::NewClosure1 { fn_id, .. }) = fa.insts.get(d).map(|d| d.op) {
+        prep.analyses[usize::from(fn_id)].as_ref().and_then(passed_on).is_some_and(|(of, key)| matches!(of, Source::Captured(_) | Source::Variable(..)) && key.is_none())
+    } else { false };
+    for (i, inst) in fa.insts.iter().enumerate() {
+        if let Op::PutOwnBySlot { obj, val, .. } = inst.op && let &[d] = w.defs[w.input[i][&obj]].as_slice() && passes(w.input[i][&val]) { stores.entry(d).or_default().push(i); }
+    }
+    let whole = |&(&d, stores): &(&usize, &Vec<usize>)| if let Some(Op::NewObjectWithBuffer { tid, .. }) = fa.insts.get(d).map(|d| d.op) { prep.view.obj_template(tid).is_some_and(|t| t.len() == stores.len()) } else { false };
+    stores.iter().filter(whole).flat_map(|(_, stores)| stores).copied().collect()
+}
+
 /// The typed array that instruction `i` makes, of a constructor or of another one.
 fn view_of(prep: &PreparedModule<'_>, fa: &FuncAnalysis, w: &Webs, i: usize, get: impl Fn(u8) -> Held) -> Option<Held> {
     let made = |v: Held| if let Held::Read(atom) = v { view_kind(prep, atom).map(Held::View) } else { None };
@@ -145,6 +180,13 @@ pub(super) struct Targets {
     hopeful: bool,
     /// What the calls that are known pass as each parameter.
     params: BTreeMap<(u32, u8), Held>,
+    /// The exports of modules: the stores of their getters, and their names.
+    exports: BTreeSet<(u32, usize)>,
+    exported: BTreeSet<u16>,
+    /// The names with a quick form among those that are read.
+    builtins: BTreeSet<u16>,
+    /// The functions that `new` most likely calls.
+    constructed: BTreeSet<u32>,
 }
 
 impl Targets {
@@ -163,13 +205,15 @@ impl Targets {
     }
     fn follow(prep: &PreparedModule<'_>, lean: &BTreeSet<u32>, fns: &[(&FuncAnalysis, Webs)], hopeful: bool) -> Self {
         let mut t = Self { changed: true, shared: (0..prep.nf).collect(), hopeful, ..Self::default() };
-        for (fa, _) in fns {
+        for (fa, w) in fns {
             for inst in &fa.insts {
+                if let Op::GetById { atom, .. } = inst.op && calls::is_builtin(prep, atom) { t.builtins.insert(atom); }
                 let (Op::NewClosure { fn_id, .. } | Op::NewClosure1 { fn_id, .. }) = inst.op else { continue };
                 t.shared.remove(&u32::from(fn_id));
                 t.maker.entry(u32::from(fn_id)).and_modify(|m| *m = None).or_insert(Some(fa.fn_id));
             }
             if fa.meta.flags & (ibex_bc::FUNC_FLAG_ASYNC | ibex_bc::FUNC_FLAG_GENERATOR) != 0 { t.returned.insert(fa.fn_id, Held::Anything); }
+            t.exports.extend(tables(prep, fa, w).into_iter().map(|i| (fa.fn_id, i)));
             let (runs, index, full) = pushes(fa);
             for (i, &k) in &index { t.pushed.insert((fa.fn_id, *i), (k, runs[i])); }
             for (i, inst) in fa.insts.iter().enumerate() {
@@ -205,19 +249,33 @@ impl Targets {
         }
         t
     }
+    pub(super) fn is_constructor(&self, f: &FuncAnalysis) -> bool { f.meta.flags & ibex_bc::FUNC_FLAG_CLASS_CTOR != 0 || self.constructed.contains(&f.fn_id) }
     /// The method that a call by this name most likely reaches, and the getter behind a property.
     pub(super) fn method(&self, prep: &PreparedModule<'_>, atom: u16) -> Option<u32> { if let Held::Likely(f) = self.by_name(prep, atom) { Some(f) } else { None } }
     pub(super) fn getter(&self, atom: u16) -> Option<u32> { self.getters.get(&atom).filter(|all| all.len() == 1).and_then(|all| all.first().copied()) }
+    pub(super) fn is_exported(&self, atom: u16) -> bool { self.exported.contains(&atom) }
+    /// The same as `passed_on` when the place of such a variable is fixed.
+    pub(super) fn passed_on(&self, f: &FuncAnalysis) -> Option<(Source, Option<Source>)> {
+        let fixed = |s: Source| match s {
+            Source::Variable(k, at) => if let Held::Boxed(b) = self.captured(Held::Closure(f.fn_id), k) { self.has(b, at) } else { false },
+            _ => true,
+        };
+        passed_on(f).filter(|&(of, key)| fixed(of) && key.is_none_or(fixed))
+    }
+    fn has(&self, mut b: usize, at: u16) -> bool {
+        while self.same[b] != b { b = self.same[b]; }
+        !self.loose[b] && at < self.full[b]
+    }
     /// The kind of the typed arrays that `web` of `body` most likely holds.
     pub(super) fn view(&self, prep: &PreparedModule<'_>, body: &Body, webs: &Webs, web: usize) -> Option<u8> { if let Held::View(k) = self.guess.as_ref()?.of(prep, body, webs, web, 0) { Some(k) } else { None } }
     fn unknown(&self) -> Held { if self.hopeful { Held::Nothing } else { Held::Anything } }
     /// What a property with this name most likely holds.
-    fn by_name(&self, prep: &PreparedModule<'_>, atom: u16) -> Held {
+    pub(super) fn by_name(&self, prep: &PreparedModule<'_>, atom: u16) -> Held {
         match self.named.get(&atom) {
             Some(&v) if self.hopeful => v,
             Some(v) => v.likely().map_or(Held::Anything, Held::Likely),
             None if !self.settled => Held::Nothing,
-            None => prep.view.string_entry(u32::from(atom)).filter(|s| !s.is_two_byte).and_then(|s| prep.unique_fn_by_name.get(s.raw)).map_or(if self.hopeful && view_kind(prep, atom).is_none() { Held::Nothing } else { Held::Read(atom) }, |&f| Held::Likely(f)),
+            None => calls::named(prep, atom).filter(|_| !calls::is_builtin(prep, atom)).and_then(|name| prep.unique_fn_by_name.get(name)).map_or(if self.hopeful && view_kind(prep, atom).is_none() { Held::Nothing } else { Held::Read(atom) }, |&f| Held::Likely(f)),
         }
     }
     fn name(&mut self, atom: u16, v: Held) {
@@ -245,6 +303,8 @@ impl Targets {
             (x, y) if x == y => x,
             // One of them is as good a guess.
             (Held::View(_), Held::View(_)) => a,
+            // `Object.is ? Object.is : is`
+            (Held::Read(atom), x) | (x, Held::Read(atom)) if self.builtins.contains(&atom) && x.closure().is_some() => { self.lose(x); Held::Read(atom) }
             (x, y) if x.likely().is_some() && x.likely() == y.likely() => x.closure().and(y.closure()).map_or(Held::Likely(x.likely().unwrap()), Held::Closure),
             _ => { self.lose(a); self.lose(b); Held::Anything }
         }
@@ -321,7 +381,12 @@ impl Targets {
                 self.lose(get(obj, values));
                 self.lose(v);
                 if let &[d] = w.defs[w.input[i][&obj]].as_slice() && let Some(Op::NewObjectWithBuffer { tid, .. }) = fa.insts.get(d).map(|d| d.op)
-                    && let Some(&(sid, _)) = prep.view.obj_template(tid).as_ref().and_then(|t| t.get(usize::from(slot))) && let Ok(atom) = u16::try_from(sid) { self.name(atom, v); }
+                    && let Some(&(sid, _)) = prep.view.obj_template(tid).as_ref().and_then(|t| t.get(usize::from(slot))) && let Ok(atom) = u16::try_from(sid) {
+                    // An export is what its getter gives.
+                    let export = if self.exports.contains(&(id, i)) { v.closure() } else { None };
+                    if export.is_some() { self.exported.insert(atom); }
+                    self.name(atom, export.map_or(v, |f| self.returned.get(&f).copied().unwrap_or_default()));
+                }
             }
             Op::DefineOwn { obj, key, val, flags } => {
                 let v = get(val, values);
@@ -365,6 +430,7 @@ impl Targets {
             }
             _ => {
                 if self.hopeful { self.pass(prep, op, |r| get(r, values)); }
+                if let Op::Construct { base, .. } = op && let Some(f) = get(base, values).likely() { self.constructed.insert(f); }
                 let parts = call_parts(op);
                 let callee = parts.as_ref().and_then(|(callee, this, args, _)| callee.filter(|c| *this != Some(*c) && !args.contains(c)));
                 let known = callee.and_then(|r| get(r, values).closure());
@@ -426,7 +492,7 @@ impl Targets {
         }
     }
     /// The variable `idx` that `closure` has captured.
-    fn captured(&self, closure: Held, idx: u8) -> Held {
+    pub(super) fn captured(&self, closure: Held, idx: u8) -> Held {
         let Some(f) = closure.closure() else { return self.unknown() };
         if let (Held::Made(_, k), Some(&Some(param))) = (closure, self.given.get(&(f, idx))) { return self.passed[k].get(usize::from(param)).copied().unwrap_or_default(); }
         self.upvals.get(&(f, idx)).copied().unwrap_or(self.unknown())
@@ -461,6 +527,7 @@ impl Targets {
                 (Held::Nothing, v) | (v, Held::Nothing) => v,
                 (a, b) if a == b => a,
                 (a @ Held::View(_), Held::View(_)) => a,
+                (Held::Read(atom), x) | (x, Held::Read(atom)) if self.builtins.contains(&atom) && x.closure().is_some() => Held::Read(atom),
                 // One function and something else: the function is the better guess.
                 (a, b) => match (a.likely(), b.likely()) {
                     (Some(f), Some(g)) if f == g => if a.closure().and(b.closure()).is_some() { Held::Closure(f) } else { Held::Likely(f) },
@@ -473,15 +540,17 @@ impl Targets {
     }
     /// Does `web` hold an array of variables with an element `idx`, once it is made?
     pub(super) fn variable(&self, prep: &PreparedModule<'_>, body: &Body, webs: &Webs, web: usize, idx: u16) -> bool {
-        let Held::Boxed(mut b) = self.of(prep, body, webs, web, 0) else { return false };
-        while self.same[b] != b { b = self.same[b]; }
-        !self.loose[b] && idx < self.full[b]
+        if let Held::Boxed(b) = self.of(prep, body, webs, web, 0) { self.has(b, idx) } else { false }
     }
     pub(super) fn is_sure(&self, f: u32) -> bool { !self.listed.contains(&f) }
     /// The function that the call at `at` can only reach.
     pub(super) fn called(&self, at: (u32, usize)) -> Option<u32> { self.calls.get(&at).copied().filter(|&f| self.is_sure(f)) }
     /// Does nothing but such calls reach `f`?
     pub(super) fn is_private(&self, f: u32) -> bool { self.settled && self.is_sure(f) && !self.shared.contains(&f) }
+    /// Number of direct call sites for a private function, or `usize::MAX` if anything else can reach it.
+    pub(super) fn call_sites(&self, f: u32) -> usize { if self.is_private(f) { self.calls.values().filter(|&&t| t == f).count() } else { usize::MAX } }
+    /// Does `f` have only one direct call site in the whole module, and nothing else can reach it?
+    pub(super) fn is_only_once(&self, f: u32) -> bool { self.call_sites(f) == 1 }
     pub(super) fn sure(&self, prep: &PreparedModule<'_>, body: &Body, webs: &Webs, web: usize) -> Option<u32> { self.of(prep, body, webs, web, 0).closure().filter(|&id| self.is_sure(id)) }
     fn capture(&mut self, f: u32, idx: u8, v: Held) {
         let old = self.upvals.get(&(f, idx)).copied().unwrap_or_default();
@@ -496,7 +565,7 @@ impl Targets {
             _ => self.lose(v),
         }
     }
-    fn load(&self, from: Held, k: u16) -> Held {
+    pub(super) fn load(&self, from: Held, k: u16) -> Held {
         let Held::Boxed(mut b) = from else { return if from == Held::Nothing { from } else { self.unknown() } };
         while self.same[b] != b { b = self.same[b]; }
         if self.loose[b] { Held::Anything } else { self.boxes.get(&(b, k)).copied().unwrap_or_default() }

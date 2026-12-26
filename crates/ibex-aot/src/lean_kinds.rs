@@ -76,7 +76,7 @@ pub(super) fn returned(fa: &FuncAnalysis, webs: &Webs, kinds: &[u8]) -> u8 {
 }
 
 /// `masks` tells a constant that leaves 28 bits of a number at most.
-fn result(op: Op, of: &dyn Fn(u8) -> u8, masks: &dyn Fn(u8) -> bool) -> u8 {
+pub(super) fn result(op: Op, of: &dyn Fn(u8) -> u8, masks: &dyn Fn(u8) -> bool) -> u8 {
     // BigInts only combine with BigInts, and an object can turn into one. Without a kind yet an operand adds nothing.
     let big = |a: u8, b: u8| if a == 0 || b == 0 { 0 } else if a & (OTHER | OBJECT) != 0 && b & (OTHER | OBJECT) != 0 { NUMBER | OTHER } else { NUMBER };
     match op {
