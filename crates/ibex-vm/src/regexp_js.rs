@@ -120,6 +120,13 @@ pub(crate) fn slice_heap_string(vm: &mut Vm, str_ptr: HeapPtr32, start: usize, e
             return Ok(Value::from_string(vm.roots.ascii_chars[ch as usize]));
         }
     }
+    if !is_two_byte && slice_units <= 64 {
+        // A copy on the stack needs no root, so a short capture can take a plain nursery bump.
+        let mut copy = [0; 64];
+        let copy = &mut copy[..slice_units];
+        copy.copy_from_slice(&unsafe { string_parts(&vm.heap, str_ptr) }.0[s..e]);
+        return vm.alloc_ascii_fast(copy).map(Value::from_string).map_err(|_| vm.make_range_error("Out of memory"));
+    }
     if !is_two_byte && slice_units <= ibex_heap::LARGE_PAYLOAD_THRESHOLD.saturating_sub(32) {
         let saved = vm.push_root(Value::from_string(str_ptr));
         let dst_ptr = vm.alloc_gc(ibex_heap::string_inline_size(slice_units)).map_err(|_| {

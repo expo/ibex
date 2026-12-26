@@ -204,6 +204,8 @@ pub struct Vm {
     pub(crate) match_props_shape: u32,
     pub(crate) descriptor_shapes: [u32; 2],
     pub(crate) date_obj_shape: u32,
+    /// Shape of a new `matchAll` iterator, 0 before the first.
+    pub(crate) match_all_shape: u32,
     pub(crate) fast_array_iter_epoch: u32,
     pub(crate) for_in_obj_proto_epoch: u32,
     pub(crate) for_in_obj_proto_clean: bool,
@@ -629,6 +631,7 @@ impl Vm {
             iter_result_shape: 0,
             match_props_shape: 0,
             date_obj_shape: 0,
+            match_all_shape: 0,
             fast_array_iter_epoch: 0,
             for_in_obj_proto_epoch: u32::MAX,
             for_in_obj_proto_clean: false,

@@ -204,7 +204,7 @@ pub(crate) fn eligible(vm: &Vm) -> Option<()> {
         || vm.profiler.is_some()
         || vm.state.fuel_remaining_u64 != u64::MAX
         || vm.deadline.is_some()
-        || vm.interrupt_handle().is_some()
+        || vm.interrupt_requested()
         || vm.available_fuel() != u64::MAX
         || !vm.can_nursery_bump()
     {

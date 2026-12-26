@@ -5,7 +5,7 @@ use crate::regexp::{
     RegExpInput, RegExpMatch, is_digit, is_line_term, is_space, is_word, units_eq,
 };
 use crate::regexp_exec::{ExecScratch, FlatMatches, UNSET, charge_steps};
-use crate::simd_scan::{find_class, find_class_utf16};
+use crate::simd_scan::{ByteSet, find_class, find_class_utf16, run_length};
 use std::sync::{Arc, Weak};
 #[path = "regexp_pairs.rs"]
 pub(crate) mod pairs;
@@ -22,6 +22,8 @@ pub(crate) struct ShortMatches {
     probes: u8,
     /// Consecutive misses by program, see `worth_probing`.
     misses: [u8; 32],
+    /// Consecutive failures of the forward trial by program, see `worth_trying`.
+    failures: [u8; 32],
     entries: Vec<ShortEntry>,
 }
 
@@ -1044,8 +1046,12 @@ impl CompiledRegExp {
             && let RegExpInput::Latin1(b) = input
         {
             static SKIP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            if !*SKIP.get_or_init(|| std::env::var_os("IBEX_JIT_NO_FIRST_PATH").is_some()) {
-                if let Some(cost) = self.first_path(b, scratch) {
+            if scratch.short.worth_trying(self)
+                && !*SKIP.get_or_init(|| std::env::var_os("IBEX_JIT_NO_FIRST_PATH").is_some())
+            {
+                let cost = self.first_path(b, scratch);
+                scratch.short.tried(self, cost.is_some());
+                if let Some(cost) = cost {
                     *steps_left -= cost;
                     return Ok(true);
                 }
@@ -1111,22 +1117,35 @@ impl CompiledRegExp {
                     used += end - sp;
                     sp = end;
                 }
-                Op::GreedyWord(false, min) | Op::GreedyDigit(false, min) => {
-                    let start = sp;
-                    if matches!(op, Op::GreedyWord(..)) {
-                        while sp < b.len() && is_word(u16::from(b[sp])) {
-                            sp += 1;
-                        }
-                    } else {
-                        while sp < b.len() && b[sp].is_ascii_digit() {
-                            sp += 1;
-                        }
-                    }
-                    if sp - start < min {
+                Op::GreedyWord(neg, min) | Op::GreedyDigit(neg, min) | Op::GreedySpace(neg, min) => {
+                    let set = match op {
+                        Op::GreedyWord(..) => &WORDS,
+                        Op::GreedyDigit(..) => &DIGITS,
+                        _ => &SPACES,
+                    };
+                    let run = run_length(&b[sp..], &set[usize::from(neg)]);
+                    if run < min {
                         return None;
                     }
-                    used += sp - start;
+                    used += run;
+                    sp += run;
                 }
+                Op::PossessiveDot(min) => {
+                    let end = self.scan_dot_run(input, sp, self.flags & crate::regexp::FLAG_S != 0);
+                    if end - sp < min {
+                        return None;
+                    }
+                    used += end - sp;
+                    sp = end;
+                }
+                // Without the multiline flag these are the only places the assertions hold.
+                // With it they may hold elsewhere too, which the backtracker decides.
+                Op::AnchorStart if sp == 0 => {}
+                Op::AnchorEnd if sp == b.len() => {}
+                Op::Class(cid) if self.classes[cid as usize].has_latin1(*b.get(sp)?) => sp += 1,
+                Op::Digit(neg) if is_digit(u16::from(*b.get(sp)?)) != neg => sp += 1,
+                Op::Word(neg) if is_word(u16::from(*b.get(sp)?)) != neg => sp += 1,
+                Op::Space(neg) if is_space(u16::from(*b.get(sp)?)) != neg => sp += 1,
                 _ => return None,
             }
         }
@@ -1145,11 +1164,7 @@ impl CompiledRegExp {
         let len = input.len();
         let mut sp = start;
         match input {
-            RegExpInput::Latin1(b) => {
-                while sp < len && cc.has_latin1(b[sp]) {
-                    sp += 1;
-                }
-            }
+            RegExpInput::Latin1(b) => sp += run_length(&b[sp..], &cc.latin1),
             RegExpInput::Utf16(b) if !icase && cc.specials == 0 && cc.unicode_props.is_empty() => {
                 let bits = cc.ascii_bits;
                 let neg = cc.negated;
@@ -1220,6 +1235,26 @@ impl CompiledRegExp {
         (sp, count, min_sp)
     }
 
+}
+
+/// The one-byte characters of `\w`, `\d` and `\s`, each followed by all the others.
+static WORDS: [ByteSet; 2] = byte_sets(0);
+static DIGITS: [ByteSet; 2] = byte_sets(1);
+static SPACES: [ByteSet; 2] = byte_sets(2);
+
+const fn byte_sets(kind: u8) -> [ByteSet; 2] {
+    let mut sets = [[0; 4]; 2];
+    let mut u = 0;
+    while u < 256 {
+        let hit = match kind {
+            0 => is_word(u),
+            1 => is_digit(u),
+            _ => is_space(u),
+        };
+        sets[!hit as usize][u as usize / 64] |= 1 << (u % 64);
+        u += 1;
+    }
+    sets
 }
 
 // At a failed start the greedy op and end assertion cost two instructions,
