@@ -553,7 +553,9 @@ fn stencil_respects_order_halos_aliasing_and_fuel_pauses() {
     // slot (including boundary signs and NaNs) with direct scalar indexing.
     let src = r#"
         function grid() {
-            let pitch=8, cols=6, rows=9;
+            let pitch, cols, rows;
+            // Assigned, so they stay captured variables instead of literals.
+            pitch=8; cols=6; rows=9;
             function sweep(x,rhs,weight,coef) {
                 let scale=1/coef;
                 for(let j=1; j<=rows; ++j) {

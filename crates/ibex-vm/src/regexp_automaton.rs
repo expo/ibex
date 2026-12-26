@@ -220,6 +220,13 @@ impl<'a> Builder<'a> {
                 }
                 Op::Lookaround(id, _, false) => {
                     let [atom, Op::Match] = c.sub_progs[usize::from(*id)].ops.as_slice() else { return None };
+                    // One unit decides a run only when the run needs exactly one.
+                    if let Op::GreedyClass(_, min) | Op::PossessiveClass(_, min) | Op::GreedyDigit(_, min) | Op::GreedyWord(_, min)
+                    | Op::GreedySpace(_, min) | Op::GreedyDot(min) | Op::PossessiveDot(min) = atom
+                        && *min != 1
+                    {
+                        return None;
+                    }
                     units(c, atom)?
                 }
                 Op::Strings(_) | Op::Backref(_) | Op::Lookaround(..) => return None,
@@ -410,7 +417,7 @@ mod tests {
             (seed >> 16) as usize % n
         };
         for source in [
-            r"^#[0-9a-c]{2}$", r"var\((--[a-c0-9-]+)\)", r"(^|[\t (])ab$", r".[\n('a]", r"[\t b(]|a(?=\*)", r"a(?!b|c)", r"a(?![bc])",
+            r"^#[0-9a-c]{2}$", r"var\((--[a-c0-9-]+)\)", r"(^|[\t (])ab$", r".[\n('a]", r"[\t b(]|a(?=\*)", r"a(?!b|c)", r"a(?![bc])", r"a(?=b*)", r"(?!\s*)a", r"(?=.{2,})a", r"a(?!b+)",
             r"^\s*-?(\d+\.?|\.\d+|\d+\.\d+)([eE][-+]?\d+)?\s*$", r"\bab?\b", r"\B1", r"^a|b$", r"(?:a|ab)(?:c|bc){1,3}?$", r"(a*)*b", r"(?:a|b|)+?c",
             r"(?:ab){2,3}c", r"(?:a{2}b){2}", r"[^a-c]+?\W", r"\D\S\w", r"^", r"$", r"", r"(?:)", r"\u00e9c|\u00b5", r"[\u00c0-\u00ff]b?", r"a.c", r"\u212ab?|kk",
         ] {
@@ -418,7 +425,7 @@ mod tests {
                 let re = compile_regexp(source, flags).unwrap();
                 let Some(table) = re.automaton.get(&re) else {
                     // Only longer assertions go without.
-                    assert!(source.contains("(?!b|c)"), "/{source}/ {flags}");
+                    assert!(["(?!b|c)", "b*)", "s*)", "{2,})", "b+)"].iter().any(|s| source.contains(s)), "/{source}/ {flags}");
                     continue;
                 };
                 let mut plain = re.clone();

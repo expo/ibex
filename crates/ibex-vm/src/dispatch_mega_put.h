@@ -6,15 +6,6 @@
 
 #include "dispatch_fast_inline.h"
 
-static inline const MegaGetEntry *mega_put_find(const VmState *vm, uint32_t sh, uint32_t mkey) {
-    uint32_t h = (sh * 2654435761u) ^ (mkey * 40503u);
-    h = (h ^ (h >> 16)) & 1023u;
-    const MegaGetEntry *mp = &vm->mega_put[h];
-    if (__builtin_expect(mp->shape_id == sh && mp->mod_key == mkey, 1)) return mp;
-    mp = &vm->mega_put[h ^ 1u];
-    return mp->shape_id == sh && mp->mod_key == mkey ? mp : NULL;
-}
-
 static inline int inline_mega_put_key(
     VmState *vm,
     uint8_t *cage,

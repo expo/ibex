@@ -698,8 +698,8 @@ LN_NI void ln_share_put(uint32_t atom, uint64_t h, const Pic4 *pic) {
     PicEntry more;
     if ((uint8_t)h != CELL_OBJECT || vm->lean_deep_chain || ibex_aot_ambiguous_shape(vm, shape)) return;
     if (e == NULL) {
-        const MegaGetEntry *m = &vm->mega_put[((shape * 2654435761u) ^ (name * 40503u)) & 1023u];
-        if (m->shape_id != shape || m->mod_key != name) return;
+        const MegaGetEntry *m = mega_put_find(vm, shape, name);
+        if (m == NULL) return;
         more = (PicEntry){ .shape_id = shape, .slot = m->slot, .aux_u32 = m->aux_u32, .kind_epoch = m->kind_epoch };
         e = &more;
     }

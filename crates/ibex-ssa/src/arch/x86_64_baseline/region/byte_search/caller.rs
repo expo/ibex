@@ -56,6 +56,8 @@ pub(super) struct Inputs {
 enum Input {
     Dead,
     Upval(u8),
+    // A loaded capture. The false arm can read its slot again.
+    Capture(Location, u8),
     Boolean(Location),
     Slot(Location),
     Method(Location, u32),
@@ -66,7 +68,7 @@ enum Input {
 impl Input {
     fn slot(self) -> Option<Location> {
         match self {
-            Self::Slot(s) | Self::Boolean(s) | Self::Method(s, _) => Some(s),
+            Self::Slot(s) | Self::Capture(s, _) | Self::Boolean(s) | Self::Method(s, _) => Some(s),
             _ => None,
         }
     }
@@ -537,7 +539,12 @@ impl Trace<'_, '_> {
                     };
                     load_small_upval(&mut self.a, idx, Some(inline));
                     call_vm_stub(&mut self.a, JitStubId::UnpackSv, SCR1);
-                    (dst, self.save()?)
+                    let val = self.save()?;
+                    if f.depth == 0 {
+                        (dst, Input::Capture(val.slot()?, idx))
+                    } else {
+                        (dst, val)
+                    }
                 }
                 LoadCell { dst, cell } if self.search.is_none() => {
                     at(cell).load(&mut self.a, SCR0)?;

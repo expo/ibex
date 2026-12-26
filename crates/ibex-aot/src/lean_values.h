@@ -355,9 +355,10 @@ LN_LEAF_STORE int ln_set_symbol(uint32_t o, uint32_t k, uint32_t v) {
     LN_VM;
     uint64_t h = LH(o);
     uint32_t shape = (uint32_t)(h >> 32), name = (k >> 4) | 0x80000000u;
-    const MegaGetEntry *m = LN_SYMBOL(vm->mega_put, 1023u, shape, name);
+    const MegaGetEntry *m = mega_put_find(vm, shape, name);
+    if (m == NULL) return 0;
     uint32_t kind = m->kind_epoch & 0xffu, adds = kind == PIC_ADD_INLINE || kind == PIC_ADD_OVERFLOW;
-    if ((h & (0xffu | FLAG_FROZEN)) != CELL_OBJECT || m->shape_id != shape || m->mod_key != name || (k & 8u)) return 0;
+    if ((h & (0xffu | FLAG_FROZEN)) != CELL_OBJECT || (k & 8u)) return 0;
     if (adds ? (m->kind_epoch >> 8) != (vm->proto_epoch & 0xffffffu) : kind != PIC_OWN_INLINE && kind != PIC_OWN_OVERFLOW) return 0;
     const LPut p = { 0, ln_offset(kind == PIC_OWN_OVERFLOW ? m->slot + m->aux_u32 : m->slot, (uint32_t)h >> 16), adds ? m->aux_u32 : 0 };
     return ln_poke_at(vm, o, v, &p);

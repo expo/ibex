@@ -22,9 +22,11 @@ const WIDTH: usize = 32;
 /// What objects and strings inherit. The realm of compact code is locked down, so nothing adds to that.
 const INHERITED: [&str; 12] = ["constructor", "hasOwnProperty", "propertyIsEnumerable", "isPrototypeOf", "toLocaleString", "toString", "valueOf", "__proto__",
     "__defineGetter__", "__defineSetter__", "__lookupGetter__", "__lookupSetter__"];
-const OF_STRINGS: [&str; 36] = ["length", "slice", "substring", "substr", "indexOf", "lastIndexOf", "includes", "startsWith", "endsWith", "split", "trim", "trimStart", "trimEnd",
+const OF_STRINGS: [&str; 49] = ["length", "slice", "substring", "substr", "indexOf", "lastIndexOf", "includes", "startsWith", "endsWith", "split", "trim", "trimStart", "trimEnd",
     "trimLeft", "trimRight", "padStart", "padEnd", "toLowerCase", "toUpperCase", "toLocaleLowerCase", "toLocaleUpperCase", "charAt", "charCodeAt", "codePointAt", "at", "repeat",
-    "replace", "replaceAll", "concat", "match", "matchAll", "search", "localeCompare", "isWellFormed", "toWellFormed", "normalize"];
+    "replace", "replaceAll", "concat", "match", "matchAll", "search", "localeCompare", "isWellFormed", "toWellFormed", "normalize",
+    // Only a VM with the web APIs has these.
+    "anchor", "big", "blink", "bold", "fixed", "fontcolor", "fontsize", "italics", "link", "small", "strike", "sub", "sup"];
 /// Names that the global object always holds for the same builtin.
 const GLOBALS: [&[u8]; 9] = [b"Array", b"Object", b"Math", b"Number", b"String", b"Boolean", b"JSON", b"Reflect", b"Symbol"];
 
