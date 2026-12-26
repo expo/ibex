@@ -728,6 +728,8 @@ pub fn map_set(
 }
 
 pub fn map_delete(vm: &mut Vm, col_ptr: HeapPtr32, key: Value) -> bool {
+    // With a stale table, every delete would search from the start.
+    let (col_ptr, key) = crate::collection_hash::refresh(vm, col_ptr, key, 2);
     if let Some(deleted) = crate::collection_hash::try_hashed_delete(vm, col_ptr, key, 2) {
         return deleted;
     }
@@ -838,6 +840,7 @@ pub fn set_add(
 }
 
 pub fn set_delete(vm: &mut Vm, col_ptr: HeapPtr32, key: Value) -> bool {
+    let (col_ptr, key) = crate::collection_hash::refresh(vm, col_ptr, key, 1);
     if let Some(deleted) = crate::collection_hash::try_hashed_delete(vm, col_ptr, key, 1) {
         return deleted;
     }
