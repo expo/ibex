@@ -711,11 +711,9 @@ pub fn typed_array_get(vm: &Vm, ta_ptr: HeapPtr32, idx: usize) -> Value {
 #[inline]
 pub fn typed_array_set_f64(vm: &Vm, ta_ptr: HeapPtr32, idx: usize, n: f64) {
     let ta = unsafe { &*(vm.heap.ptr_to_raw(ta_ptr) as *const TypedArrayCell) };
-    if elements::store(vm, ta, idx, n) {
-        return;
-    }
+    let _stored = elements::store(vm, ta, idx, n);
     #[cfg(feature = "shared-memory")]
-    if idx < typed_array_effective_len(vm, ta) && vm.heap.ept.is_shared_buffer(ta.ept_handle) {
+    if !_stored && idx < typed_array_effective_len(vm, ta) && vm.heap.ept.is_shared_buffer(ta.ept_handle) {
         crate::typed_array_shared::ta_shared_set_f64(vm, ta, idx, n);
     }
 }
