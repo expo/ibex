@@ -429,6 +429,25 @@ impl Vm {
         result
     }
 
+    /// Charge 64 fuel units for every completed 64-hop prototype/proxy/bound-function block.
+    /// Uses bounded synchronous fuel in repayable turns so short grants do not restart paid blocks.
+    #[inline]
+    pub(crate) fn charge_proto_walk_step(&mut self, hops: &mut u32) -> Result<bool, Value> {
+        *hops += 1;
+        if *hops < 64 {
+            return Ok(false);
+        }
+        // @ref LLP 0031.017#execution-mode — do not restart a paid prefix.
+        let charge = if self.may_scope_traversal() {
+            self.charge_synchronous_fuel(64)
+        } else {
+            self.charge_runtime_fuel(64)
+        };
+        charge.map_err(|_| Value::UNDEFINED)?;
+        *hops = 0;
+        Ok(true)
+    }
+
     /// @ref LLP 0005.001#tier-3--persistent-hostroot-hostpromise-bounded-overdraw-fuel-and-idle-drain-cratesibex-vmsrchostrs — complete a native call that cannot safely replay guest effects
     pub(crate) fn continue_after_effects<T>(&mut self, f: impl FnOnce(&mut Vm) -> T) -> T {
         // @ref LLP 0031.017#review-and-revision — a one-shot run cannot

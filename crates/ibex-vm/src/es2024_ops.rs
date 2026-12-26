@@ -230,11 +230,7 @@ pub(crate) fn inherited_put(
     let mut cur = crate::object::prototype_of(vm, receiver);
     let mut hops = 0u32;
     while !cur.is_null() {
-        hops += 1;
-        if hops == 64 {
-            vm.charge_runtime_fuel(64).map_err(|_| Value::UNDEFINED)?;
-            hops = 0;
-        }
+        vm.charge_proto_walk_step(&mut hops)?;
         let hdr = unsafe { *(vm.heap.ptr_to_raw(cur) as *const CellHeader) };
         if hdr.kind() == Some(CellKind::Object) {
             if let Some(desc) = vm.shapes.lookup(hdr.extra, atom) {
@@ -1315,11 +1311,7 @@ fn check_function_realm(vm: &mut Vm, mut val: Value) -> Result<(), Value> {
         if !val.is_object() {
             return Ok(());
         }
-        hops += 1;
-        if hops == 64 {
-            vm.charge_runtime_fuel(64).map_err(|_| Value::UNDEFINED)?;
-            hops = 0;
-        }
+        vm.charge_proto_walk_step(&mut hops)?;
         let ptr = val.as_ptr().unwrap();
         let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
         match hdr.kind() {

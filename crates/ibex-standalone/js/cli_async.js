@@ -365,6 +365,10 @@ export function init(host, handle) {
     try { enqueueMicrotask(callback); }
     finally { setContext(current.dispatch); }
   }
+  // Route uncaught errors from childless microtask jobs (queue_host_callback,
+  // custom promise capabilities, FinalizationRegistry) through ctx.uncaught,
+  // even when installed into an already locked VM whose queueMicrotask is frozen.
+  if (ctx.standalone) host.asyncContext(undefined,err => { ctx.uncaught(err); });
   // A host installed into an already locked VM keeps its frozen binding.
   if (Object.getOwnPropertyDescriptor(globalThis,"queueMicrotask")?.writable) {
     const enqueue = enqueueMicrotask = globalThis.queueMicrotask;
@@ -380,9 +384,6 @@ export function init(host, handle) {
         } : () => { run(); });
       },
     };
-    // Route uncaught errors from childless microtask jobs (queue_host_callback,
-    // custom promise capabilities, FinalizationRegistry) through ctx.uncaught.
-    if (ctx.standalone) host.asyncContext(undefined,err => { ctx.uncaught(err); });
     globalThis.queueMicrotask = Object.freeze(host.leaf && ctx.standalone ?
       host.leaf(queueMicrotask,"queueMicrotask","queueMicrotask") : queueMicrotask);
   }

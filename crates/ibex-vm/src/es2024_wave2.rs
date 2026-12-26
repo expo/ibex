@@ -367,11 +367,7 @@ pub fn is_array_es2024(vm: &mut Vm, mut val: Value) -> Result<bool, Value> {
         if !val.is_object() {
             return Ok(false);
         }
-        hops += 1;
-        if hops == 64 {
-            vm.charge_runtime_fuel(64).map_err(|_| Value::UNDEFINED)?;
-            hops = 0;
-        }
+        vm.charge_proto_walk_step(&mut hops)?;
         let ptr = val.as_ptr().unwrap();
         let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
         match hdr.kind() {

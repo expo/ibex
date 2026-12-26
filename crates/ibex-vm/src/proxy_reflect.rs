@@ -345,6 +345,283 @@ pub fn prop_key_to_atom(vm: &mut Vm, key: Value) -> u32 {
     vm.roots.atoms.intern(&s)
 }
 
+/// `Reflect.get(target, prop, receiver?)`. Kept out-of-line so `builtin_reflect` stays
+/// compact for recursive `Reflect.apply` frames under debug GC stress.
+#[inline(never)]
+fn reflect_get(vm: &mut Vm, target: Value, key: Value, args: &[Value]) -> Result<Value, Value> {
+    let recv = args.get(2).copied().unwrap_or(target);
+    if let Some(r) = crate::pic_cache::try_reflect_get_fast_and_cache(vm, target, key, recv) { return r; }
+    let mut scope = vm.root_scope();
+    let h_t = scope.root(target);
+    let h_r = scope.root(recv);
+    let atom = crate::es2024_wave2::to_property_key_atom(scope.vm(), key)?;
+    let (tv, rv) = (scope.get(h_t), scope.get(h_r));
+    if is_proxy(scope.vm_ref(), tv) {
+        return proxy_get(scope.vm(), tv.as_ptr().unwrap(), atom, rv);
+    }
+    if tv == rv {
+        return get_prop_result(scope.vm(), tv, atom, None);
+    }
+    let h_cur = scope.root(tv);
+    let mut hops = 0u32;
+    loop {
+        scope.vm().charge_proto_walk_step(&mut hops)?;
+        let cur = scope.get(h_cur);
+        if !cur.is_object() { return Ok(Value::UNDEFINED); }
+        if is_proxy(scope.vm_ref(), cur) {
+            let r_live = scope.get(h_r);
+            return proxy_get(scope.vm(), cur.as_ptr().unwrap(), atom, r_live);
+        }
+        match crate::object_fast::fast_own_prop_desc(scope.vm_ref(), cur, atom) {
+            crate::object_fast::FastOwnProp::Absent => {
+                let next_p = prototype_of(scope.vm_ref(), cur);
+                if next_p.is_null() { return Ok(Value::UNDEFINED); }
+                scope.set(h_cur, Value::from_object(next_p));
+                continue;
+            }
+            crate::object_fast::FastOwnProp::Data { val, .. } => return Ok(val),
+            crate::object_fast::FastOwnProp::Accessor { get, .. } => {
+                if get.is_undefined() { return Ok(Value::UNDEFINED); }
+                let r_live = scope.get(h_r);
+                return scope.vm().call_value(get, r_live, &[]);
+            }
+            crate::object_fast::FastOwnProp::Fallback => {}
+        }
+        let kv = key_val_from_atom(scope.vm(), atom)?;
+        let cur = scope.get(h_cur);
+        let desc =
+            crate::descriptor::builtin_get_own_property_descriptor(scope.vm(), cur, kv)?;
+        if !desc.is_undefined() {
+            let h_d = scope.root(desc);
+            let a_get = scope.vm().roots.atoms.intern("get");
+            let a_val = scope.vm().roots.atoms.intern("value");
+            let d_live = scope.get(h_d);
+            if has_prop_by_atom(scope.vm_ref(), d_live, a_get) {
+                let g = get_prop_result(scope.vm(), d_live, a_get, None)?;
+                if g.is_undefined() { return Ok(Value::UNDEFINED); }
+                let r_live = scope.get(h_r);
+                return scope.vm().call_value(g, r_live, &[]);
+            }
+            let d_live = scope.get(h_d);
+            return get_prop_result(scope.vm(), d_live, a_val, None);
+        }
+        let next_p = prototype_of(scope.vm_ref(), scope.get(h_cur));
+        if next_p.is_null() { return Ok(Value::UNDEFINED); }
+        scope.set(h_cur, Value::from_object(next_p));
+    }
+}
+
+/// `Reflect.set(target, prop, value, receiver?)` (ES2024 §10.1.9.2 `OrdinarySetWithOwnDescriptor`).
+#[inline(never)]
+fn reflect_set(vm: &mut Vm, target: Value, key: Value, args: &[Value]) -> Result<Value, Value> {
+    let val = args.get(2).copied().unwrap_or(Value::UNDEFINED);
+    let recv = args.get(3).copied().unwrap_or(target);
+    let mut scope = vm.root_scope();
+    let h_t = scope.root(target);
+    let h_v = scope.root(val);
+    let h_r = scope.root(recv);
+    let atom = crate::es2024_wave2::to_property_key_atom(scope.vm(), key)?;
+    let tv = scope.get(h_t);
+    let vv = scope.get(h_v);
+    let rv = scope.get(h_r);
+    if is_proxy(scope.vm_ref(), tv) {
+        return Ok(Value::from_bool(proxy_set(
+            scope.vm(),
+            tv.as_ptr().unwrap(),
+            atom,
+            vv,
+            rv,
+        )?));
+    }
+    let kv = key_val_from_atom(scope.vm(), atom)?;
+    let h_k = scope.root(kv);
+    let h_cur = scope.root(scope.get(h_t));
+    let mut found_desc = Value::UNDEFINED;
+    let mut allow_shadow = false;
+    let mut hops = 0u32;
+    loop {
+        scope.vm().charge_proto_walk_step(&mut hops)?;
+        let cur = scope.get(h_cur);
+        if !cur.is_object() {
+            break;
+        }
+        if is_proxy(scope.vm_ref(), cur) {
+            let v2 = scope.get(h_v);
+            let r2 = scope.get(h_r);
+            return Ok(Value::from_bool(proxy_set(
+                scope.vm(),
+                cur.as_ptr().unwrap(),
+                atom,
+                v2,
+                r2,
+            )?));
+        }
+        let cur_ptr = cur.as_ptr().unwrap();
+        let cur_hdr = unsafe { *(scope.vm_ref().heap.ptr_to_raw(cur_ptr) as *const CellHeader) };
+        if cur_hdr.kind() == Some(CellKind::TypedArray)
+            && let Some(n) = crate::subsystems::canonical_numeric_index_string(scope.vm_ref().roots.atoms.get_str(atom))
+        {
+            if cur == scope.get(h_r) {
+                let v2 = scope.get(h_v);
+                match scope.vm_ref().subsystems.typed_array {
+                    Some(h) => (h.put_prop)(scope.vm(), cur_ptr, atom, v2)?,
+                    None => return Err(scope.vm().make_type_error("TypedArray subsystem not linked")),
+                }
+                return Ok(Value::TRUE);
+            }
+            if scope.vm_ref().ta_valid_index(cur_ptr, n).is_none() { return Ok(Value::TRUE); }
+        }
+        let k2 = scope.get(h_k);
+        let d =
+            crate::descriptor::builtin_get_own_property_descriptor(scope.vm(), cur, k2)?;
+        if !d.is_undefined() {
+            // @ref LLP 0001#5-capability-security-invariants-phase-1 — match
+            // check_inherited_put for sloppy assignments via Reflect.set.
+            // Only shadow a hardened intrinsic on a distinct receiver.
+            let holder = scope.get(h_cur);
+            allow_shadow = holder != scope.get(h_t)
+                && holder != scope.get(h_r)
+                && cur_hdr.kind() == Some(CellKind::Object)
+                && cur_hdr.has_immutable_proto()
+                && scope.vm_ref().shapes.is_immutable_proto(cur_hdr.extra);
+            found_desc = d;
+            break;
+        }
+        let cur = scope.get(h_cur);
+        let next_p = prototype_of(scope.vm_ref(), cur);
+        if next_p.is_null() {
+            break;
+        }
+        scope.set(h_cur, Value::from_object(next_p));
+    }
+    let h_fd = scope.root(found_desc);
+    if !scope.get(h_fd).is_undefined() {
+        let a_get = scope.vm().roots.atoms.intern("get");
+        let a_set = scope.vm().roots.atoms.intern("set");
+        let a_writ = scope.vm().roots.atoms.intern("writable");
+        let fd = scope.get(h_fd);
+        if has_prop_by_atom(scope.vm_ref(), fd, a_get)
+            || has_prop_by_atom(scope.vm_ref(), fd, a_set)
+        {
+            let setter = get_prop_result(scope.vm(), fd, a_set, None)?;
+            if setter.is_undefined() {
+                return Ok(Value::FALSE);
+            }
+            let r2 = scope.get(h_r);
+            let v2 = scope.get(h_v);
+            let _ = scope.vm().call_value(setter, r2, &[v2])?;
+            return Ok(Value::TRUE);
+        }
+        let fd = scope.get(h_fd);
+        let w = get_prop_result(scope.vm(), fd, a_writ, None)?;
+        if !allow_shadow && !unsafe { value_to_bool(scope.vm_ref().heap.cage_base(), w) } {
+            return Ok(Value::FALSE);
+        }
+    }
+    let rv = scope.get(h_r);
+    if !rv.is_object() {
+        return Ok(Value::FALSE);
+    }
+    let kv = scope.get(h_k);
+    let existing =
+        crate::descriptor::builtin_get_own_property_descriptor(scope.vm(), rv, kv)?;
+    let h_ex = scope.root(existing);
+    let op = scope.vm_ref().roots.intrinsics.object_proto;
+    let def_d = crate::object::alloc_object_with_proto(scope.vm(), op, 4)
+        .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+    let h_dd = scope.root(Value::from_object(def_d));
+    let a_val = scope.vm().roots.atoms.intern("value");
+    let dp = scope.get_ptr(h_dd);
+    let vv = scope.get(h_v);
+    let _ = crate::object::put_own_prop_unchecked(scope.vm(), dp, a_val, vv);
+    let ex = scope.get(h_ex);
+    if !ex.is_undefined() {
+        let a_get = scope.vm().roots.atoms.intern("get");
+        let a_set = scope.vm().roots.atoms.intern("set");
+        let a_writ = scope.vm().roots.atoms.intern("writable");
+        let ex = scope.get(h_ex);
+        if has_prop_by_atom(scope.vm_ref(), ex, a_get)
+            || has_prop_by_atom(scope.vm_ref(), ex, a_set)
+        {
+            return Ok(Value::FALSE);
+        }
+        let ex = scope.get(h_ex);
+        let w = get_prop_result(scope.vm(), ex, a_writ, None)?;
+        if !unsafe { value_to_bool(scope.vm_ref().heap.cage_base(), w) } {
+            return Ok(Value::FALSE);
+        }
+    } else {
+        let a_w = scope.vm().roots.atoms.intern("writable");
+        let a_e = scope.vm().roots.atoms.intern("enumerable");
+        let a_c = scope.vm().roots.atoms.intern("configurable");
+        let dp = scope.get_ptr(h_dd);
+        let _ = crate::object::put_own_prop_unchecked(scope.vm(), dp, a_w, Value::TRUE);
+        let dp = scope.get_ptr(h_dd);
+        let _ = crate::object::put_own_prop_unchecked(scope.vm(), dp, a_e, Value::TRUE);
+        let dp = scope.get_ptr(h_dd);
+        let _ = crate::object::put_own_prop_unchecked(scope.vm(), dp, a_c, Value::TRUE);
+    }
+    let rv = scope.get(h_r);
+    let kv = scope.get(h_k);
+    let dv = scope.get(h_dd);
+    if is_proxy(scope.vm_ref(), rv) {
+        return Ok(Value::from_bool(proxy_define_property(
+            scope.vm(),
+            rv.as_ptr().unwrap(),
+            kv,
+            dv,
+        )?));
+    }
+    match crate::descriptor::builtin_define_property(scope.vm(), rv, kv, dv) {
+        Ok(_) => Ok(Value::TRUE),
+        Err(_) => {
+            scope.vm().state.exception = Value::UNDEFINED;
+            scope.vm().roots.pending_exception = Value::UNDEFINED;
+            Ok(Value::FALSE)
+        }
+    }
+}
+
+/// `Reflect.ownKeys(target)`: own string keys (indices asc, then insertion) + own symbols.
+#[inline(never)]
+fn reflect_own_keys(vm: &mut Vm, target: Value) -> Result<Value, Value> {
+    if is_proxy(vm, target) {
+        return proxy_own_keys(vm, target.as_ptr().unwrap());
+    }
+    let mut scope = vm.root_scope();
+    let h_t = scope.root(target);
+    let names = crate::descriptor::collect_own_property_names(scope.vm(), target);
+    let arr = alloc_array(scope.vm(), names.len().max(4), ElementsKind::PackedValues)
+        .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+    let h_arr = scope.root(Value::from_object(arr));
+    for name in names {
+        let sp = name
+            .to_str_cell(scope.vm())
+            .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+        let a = scope.get_ptr(h_arr);
+        array_push(scope.vm(), a, Value::from_string(sp))
+            .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+    }
+    let ptr = scope.get_ptr(h_t);
+    let props_ptr = crate::object_es2024::aux_props_of(scope.vm_ref(), ptr);
+    if !props_ptr.is_null() {
+        let ps = unsafe {
+            (*(scope.vm_ref().heap.ptr_to_raw(props_ptr) as *const ibex_heap::ObjectCell))
+                .header
+                .extra
+        };
+        let props = scope.vm_ref().shapes.own_keys_in_order(ps);
+        for (atom, _) in props {
+            if let Some(sym) = scope.vm_ref().roots.atoms.symbol_for_atom(atom) {
+                let a = scope.get_ptr(h_arr);
+                array_push(scope.vm(), a, Value::from_symbol(sym))
+                    .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+            }
+        }
+    }
+    Ok(scope.get_local(h_arr).value())
+}
+
 /// Builtin `Reflect.*` dispatch.
 pub fn builtin_reflect(vm: &mut Vm, op: u8, args: &[Value]) -> Result<Value, Value> {
     let target = args.first().copied().unwrap_or(Value::UNDEFINED);
@@ -353,246 +630,8 @@ pub fn builtin_reflect(vm: &mut Vm, op: u8, args: &[Value]) -> Result<Value, Val
     }
     let key = args.get(1).copied().unwrap_or(Value::UNDEFINED);
     match op {
-        0 => {
-            // Reflect.get(target, prop, receiver?)
-            let recv = args.get(2).copied().unwrap_or(target);
-            if let Some(r) = crate::pic_cache::try_reflect_get_fast_and_cache(vm, target, key, recv) { return r; }
-            let mut scope = vm.root_scope();
-            let h_t = scope.root(target);
-            let h_r = scope.root(recv);
-            let atom = crate::es2024_wave2::to_property_key_atom(scope.vm(), key)?;
-            let (tv, rv) = (scope.get(h_t), scope.get(h_r));
-            if is_proxy(scope.vm_ref(), tv) {
-                return proxy_get(scope.vm(), tv.as_ptr().unwrap(), atom, rv);
-            }
-            if tv == rv {
-                return get_prop_result(scope.vm(), tv, atom, None);
-            }
-            let h_cur = scope.root(tv);
-            let mut hops = 0u32;
-            loop {
-                hops += 1;
-                if hops == 64 {
-                    scope.vm().charge_runtime_fuel(64).map_err(|_| Value::UNDEFINED)?;
-                    hops = 0;
-                }
-                let cur = scope.get(h_cur);
-                if !cur.is_object() { return Ok(Value::UNDEFINED); }
-                if is_proxy(scope.vm_ref(), cur) {
-                    let r_live = scope.get(h_r);
-                    return proxy_get(scope.vm(), cur.as_ptr().unwrap(), atom, r_live);
-                }
-                match crate::object_fast::fast_own_prop_desc(scope.vm_ref(), cur, atom) {
-                    crate::object_fast::FastOwnProp::Absent => {
-                        let next_p = prototype_of(scope.vm_ref(), cur);
-                        if next_p.is_null() { return Ok(Value::UNDEFINED); }
-                        scope.set(h_cur, Value::from_object(next_p));
-                        continue;
-                    }
-                    crate::object_fast::FastOwnProp::Data { val, .. } => return Ok(val),
-                    crate::object_fast::FastOwnProp::Accessor { get, .. } => {
-                        if get.is_undefined() { return Ok(Value::UNDEFINED); }
-                        let r_live = scope.get(h_r);
-                        return scope.vm().call_value(get, r_live, &[]);
-                    }
-                    crate::object_fast::FastOwnProp::Fallback => {}
-                }
-                let kv = key_val_from_atom(scope.vm(), atom)?;
-                let cur = scope.get(h_cur);
-                let desc =
-                    crate::descriptor::builtin_get_own_property_descriptor(scope.vm(), cur, kv)?;
-                if !desc.is_undefined() {
-                    let h_d = scope.root(desc);
-                    let a_get = scope.vm().roots.atoms.intern("get");
-                    let a_val = scope.vm().roots.atoms.intern("value");
-                    let d_live = scope.get(h_d);
-                    if has_prop_by_atom(scope.vm_ref(), d_live, a_get) {
-                        let g = get_prop_result(scope.vm(), d_live, a_get, None)?;
-                        if g.is_undefined() { return Ok(Value::UNDEFINED); }
-                        let r_live = scope.get(h_r);
-                        return scope.vm().call_value(g, r_live, &[]);
-                    }
-                    let d_live = scope.get(h_d);
-                    return get_prop_result(scope.vm(), d_live, a_val, None);
-                }
-                let next_p = prototype_of(scope.vm_ref(), scope.get(h_cur));
-                if next_p.is_null() { return Ok(Value::UNDEFINED); }
-                scope.set(h_cur, Value::from_object(next_p));
-            }
-        }
-        1 => {
-            // Reflect.set(target, prop, value, receiver?) — ES2024 §10.1.9.2 OrdinarySetWithOwnDescriptor
-            let val = args.get(2).copied().unwrap_or(Value::UNDEFINED);
-            let recv = args.get(3).copied().unwrap_or(target);
-            let mut scope = vm.root_scope();
-            let h_t = scope.root(target);
-            let h_v = scope.root(val);
-            let h_r = scope.root(recv);
-            let atom = crate::es2024_wave2::to_property_key_atom(scope.vm(), key)?;
-            let tv = scope.get(h_t);
-            let vv = scope.get(h_v);
-            let rv = scope.get(h_r);
-            if is_proxy(scope.vm_ref(), tv) {
-                return Ok(Value::from_bool(proxy_set(
-                    scope.vm(),
-                    tv.as_ptr().unwrap(),
-                    atom,
-                    vv,
-                    rv,
-                )?));
-            }
-            let kv = key_val_from_atom(scope.vm(), atom)?;
-            let h_k = scope.root(kv);
-            let h_cur = scope.root(scope.get(h_t));
-            let mut found_desc = Value::UNDEFINED;
-            let mut allow_shadow = false;
-            let mut hops = 0u32;
-            loop {
-                hops += 1;
-                if hops == 64 {
-                    scope.vm().charge_runtime_fuel(64).map_err(|_| Value::UNDEFINED)?;
-                    hops = 0;
-                }
-                let cur = scope.get(h_cur);
-                if !cur.is_object() {
-                    break;
-                }
-                if is_proxy(scope.vm_ref(), cur) {
-                    let v2 = scope.get(h_v);
-                    let r2 = scope.get(h_r);
-                    return Ok(Value::from_bool(proxy_set(
-                        scope.vm(),
-                        cur.as_ptr().unwrap(),
-                        atom,
-                        v2,
-                        r2,
-                    )?));
-                }
-                let cur_ptr = cur.as_ptr().unwrap();
-                let cur_hdr = unsafe { *(scope.vm_ref().heap.ptr_to_raw(cur_ptr) as *const CellHeader) };
-                if cur_hdr.kind() == Some(CellKind::TypedArray)
-                    && let Some(n) = crate::subsystems::canonical_numeric_index_string(scope.vm_ref().roots.atoms.get_str(atom))
-                {
-                    if cur == scope.get(h_r) {
-                        let v2 = scope.get(h_v);
-                        match scope.vm_ref().subsystems.typed_array {
-                            Some(h) => (h.put_prop)(scope.vm(), cur_ptr, atom, v2)?,
-                            None => return Err(scope.vm().make_type_error("TypedArray subsystem not linked")),
-                        }
-                        return Ok(Value::TRUE);
-                    }
-                    if scope.vm_ref().ta_valid_index(cur_ptr, n).is_none() { return Ok(Value::TRUE); }
-                }
-                let k2 = scope.get(h_k);
-                let d =
-                    crate::descriptor::builtin_get_own_property_descriptor(scope.vm(), cur, k2)?;
-                if !d.is_undefined() {
-                    // @ref LLP 0001#5-capability-security-invariants-phase-1 — match
-                    // check_inherited_put for sloppy assignments via Reflect.set.
-                    // Only shadow a hardened intrinsic on a distinct receiver.
-                    let holder = scope.get(h_cur);
-                    allow_shadow = holder != scope.get(h_t)
-                        && holder != scope.get(h_r)
-                        && cur_hdr.kind() == Some(CellKind::Object)
-                        && cur_hdr.has_immutable_proto()
-                        && scope.vm_ref().shapes.is_immutable_proto(cur_hdr.extra);
-                    found_desc = d;
-                    break;
-                }
-                let cur = scope.get(h_cur);
-                let next_p = prototype_of(scope.vm_ref(), cur);
-                if next_p.is_null() {
-                    break;
-                }
-                scope.set(h_cur, Value::from_object(next_p));
-            }
-            let h_fd = scope.root(found_desc);
-            if !scope.get(h_fd).is_undefined() {
-                let a_get = scope.vm().roots.atoms.intern("get");
-                let a_set = scope.vm().roots.atoms.intern("set");
-                let a_writ = scope.vm().roots.atoms.intern("writable");
-                let fd = scope.get(h_fd);
-                if has_prop_by_atom(scope.vm_ref(), fd, a_get)
-                    || has_prop_by_atom(scope.vm_ref(), fd, a_set)
-                {
-                    let setter = get_prop_result(scope.vm(), fd, a_set, None)?;
-                    if setter.is_undefined() {
-                        return Ok(Value::FALSE);
-                    }
-                    let r2 = scope.get(h_r);
-                    let v2 = scope.get(h_v);
-                    let _ = scope.vm().call_value(setter, r2, &[v2])?;
-                    return Ok(Value::TRUE);
-                }
-                let fd = scope.get(h_fd);
-                let w = get_prop_result(scope.vm(), fd, a_writ, None)?;
-                if !allow_shadow && !unsafe { value_to_bool(scope.vm_ref().heap.cage_base(), w) } {
-                    return Ok(Value::FALSE);
-                }
-            }
-            let rv = scope.get(h_r);
-            if !rv.is_object() {
-                return Ok(Value::FALSE);
-            }
-            let kv = scope.get(h_k);
-            let existing =
-                crate::descriptor::builtin_get_own_property_descriptor(scope.vm(), rv, kv)?;
-            let h_ex = scope.root(existing);
-            let op = scope.vm_ref().roots.intrinsics.object_proto;
-            let def_d = crate::object::alloc_object_with_proto(scope.vm(), op, 4)
-                .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
-            let h_dd = scope.root(Value::from_object(def_d));
-            let a_val = scope.vm().roots.atoms.intern("value");
-            let dp = scope.get_ptr(h_dd);
-            let vv = scope.get(h_v);
-            let _ = crate::object::put_own_prop_unchecked(scope.vm(), dp, a_val, vv);
-            let ex = scope.get(h_ex);
-            if !ex.is_undefined() {
-                let a_get = scope.vm().roots.atoms.intern("get");
-                let a_set = scope.vm().roots.atoms.intern("set");
-                let a_writ = scope.vm().roots.atoms.intern("writable");
-                let ex = scope.get(h_ex);
-                if has_prop_by_atom(scope.vm_ref(), ex, a_get)
-                    || has_prop_by_atom(scope.vm_ref(), ex, a_set)
-                {
-                    return Ok(Value::FALSE);
-                }
-                let ex = scope.get(h_ex);
-                let w = get_prop_result(scope.vm(), ex, a_writ, None)?;
-                if !unsafe { value_to_bool(scope.vm_ref().heap.cage_base(), w) } {
-                    return Ok(Value::FALSE);
-                }
-            } else {
-                let a_w = scope.vm().roots.atoms.intern("writable");
-                let a_e = scope.vm().roots.atoms.intern("enumerable");
-                let a_c = scope.vm().roots.atoms.intern("configurable");
-                let dp = scope.get_ptr(h_dd);
-                let _ = crate::object::put_own_prop_unchecked(scope.vm(), dp, a_w, Value::TRUE);
-                let dp = scope.get_ptr(h_dd);
-                let _ = crate::object::put_own_prop_unchecked(scope.vm(), dp, a_e, Value::TRUE);
-                let dp = scope.get_ptr(h_dd);
-                let _ = crate::object::put_own_prop_unchecked(scope.vm(), dp, a_c, Value::TRUE);
-            }
-            let rv = scope.get(h_r);
-            let kv = scope.get(h_k);
-            let dv = scope.get(h_dd);
-            if is_proxy(scope.vm_ref(), rv) {
-                return Ok(Value::from_bool(proxy_define_property(
-                    scope.vm(),
-                    rv.as_ptr().unwrap(),
-                    kv,
-                    dv,
-                )?));
-            }
-            match crate::descriptor::builtin_define_property(scope.vm(), rv, kv, dv) {
-                Ok(_) => Ok(Value::TRUE),
-                Err(_) => {
-                    scope.vm().state.exception = Value::UNDEFINED;
-                    scope.vm().roots.pending_exception = Value::UNDEFINED;
-                    Ok(Value::FALSE)
-                }
-            }
-        }
+        0 => reflect_get(vm, target, key, args),
+        1 => reflect_set(vm, target, key, args),
         2 => {
             // Reflect.has(target, prop)
             let mut scope = vm.root_scope();
@@ -648,44 +687,7 @@ pub fn builtin_reflect(vm: &mut Vm, op: u8, args: &[Value]) -> Result<Value, Val
                 Value::from_object(p)
             })
         }
-        6 => {
-            // Reflect.ownKeys(target) — own string keys (indices asc, then insertion) + own symbols
-            if is_proxy(vm, target) {
-                return proxy_own_keys(vm, target.as_ptr().unwrap());
-            }
-            let mut scope = vm.root_scope();
-            let h_t = scope.root(target);
-            let names = crate::descriptor::collect_own_property_names(scope.vm(), target);
-            let arr = alloc_array(scope.vm(), names.len().max(4), ElementsKind::PackedValues)
-                .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
-            let h_arr = scope.root(Value::from_object(arr));
-            for name in names {
-                let sp = name
-                    .to_str_cell(scope.vm())
-                    .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
-                let a = scope.get_ptr(h_arr);
-                array_push(scope.vm(), a, Value::from_string(sp))
-                    .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
-            }
-            let ptr = scope.get_ptr(h_t);
-            let props_ptr = crate::object_es2024::aux_props_of(scope.vm_ref(), ptr);
-            if !props_ptr.is_null() {
-                let ps = unsafe {
-                    (*(scope.vm_ref().heap.ptr_to_raw(props_ptr) as *const ibex_heap::ObjectCell))
-                        .header
-                        .extra
-                };
-                let props = scope.vm_ref().shapes.own_keys_in_order(ps);
-                for (atom, _) in props {
-                    if let Some(sym) = scope.vm_ref().roots.atoms.symbol_for_atom(atom) {
-                        let a = scope.get_ptr(h_arr);
-                        array_push(scope.vm(), a, Value::from_symbol(sym))
-                            .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
-                    }
-                }
-            }
-            Ok(scope.get_local(h_arr).value())
-        }
+        6 => reflect_own_keys(vm, target),
         7 => crate::es2024_ops::builtin_reflect_construct(vm, args),
         _ => Ok(Value::UNDEFINED),
     }

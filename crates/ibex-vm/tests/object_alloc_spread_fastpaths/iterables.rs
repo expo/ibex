@@ -357,6 +357,32 @@ fn prototype_walk_repays_each_block_once() {
     for grant in [1, 7, 63, 64, 127, 128, 129, 503] {
         assert_eq!(run_vm_stepped(&ibc, grant, true), truth, "{grant}");
     }
+    // Inherited setter store and Reflect.get/Reflect.set with a separate receiver
+    // must also repay each 64-hop block once instead of stalling on short grants.
+    let deep_writes = compile_js(
+        r#"
+        let setHits = 0, got = 0;
+        const base = {
+            get g() { return this.tag; },
+            set s(v) { setHits += v + this.tag; },
+        };
+        let p = base;
+        for (let i = 0; i < 70; i++) p = Object.create(p);
+        const m = new Map();
+        Object.setPrototypeOf(m, p);
+        m.tag = 5;
+        m.s = 10;
+        const recv = { tag: 7 };
+        got = Reflect.get(p, "g", recv);
+        const ok = Reflect.set(p, "s", 20, recv);
+        print(setHits, got, ok);
+        "#,
+    );
+    let write_truth = run_vm(&deep_writes, false, true);
+    assert_eq!(write_truth.0, "42 7 true");
+    for grant in [1, 7, 63, 64, 65, 127, 128, 129] {
+        assert_eq!(run_vm_stepped(&deep_writes, grant, true), write_truth, "write {grant}");
+    }
 }
 
 #[test]
