@@ -30,7 +30,9 @@ impl Vm {
     /// Nothing here allocates before the frame roots the function and its arguments.
     ///
     /// @ref LLP 0005.001#entries-from-built-ins — the checks that allow it, and what it skips
-    #[inline]
+    ///
+    /// Kept out of line: a copy in every built-in that calls it adds about 70 KB and no speed.
+    #[inline(never)]
     pub(crate) fn try_reenter(
         &mut self,
         mod_id: u32,
