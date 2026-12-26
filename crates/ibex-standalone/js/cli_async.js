@@ -194,19 +194,23 @@ export function init(host, handle) {
   }
 
   function emitInit(id, type, trigger, resource) {
-    for (let i = 0, list = initFns; i < list.length; i++) list[i](id, type, trigger, resource);
+    for (let i = 0, list = initFns; i < list.length; i += 2) {
+      list[i].call(list[i + 1], id, type, trigger, resource);
+    }
   }
   function emit1(list, id) {
-    for (let i = 0; i < list.length; i++) list[i](id);
+    for (let i = 0; i < list.length; i += 2) {
+      list[i].call(list[i + 1], id);
+    }
   }
   function syncHooks() {
     initFns = []; beforeFns = []; afterFns = []; destroyFns = []; resolveFns = [];
     for (const h of hooks) {
-      if (h.init) initFns.push(h.init);
-      if (h.before) beforeFns.push(h.before);
-      if (h.after) afterFns.push(h.after);
-      if (h.destroy) destroyFns.push(h.destroy);
-      if (h.promiseResolve) resolveFns.push(h.promiseResolve);
+      if (h.init) initFns.push(h.init, h.hook);
+      if (h.before) beforeFns.push(h.before, h.hook);
+      if (h.after) afterFns.push(h.after, h.hook);
+      if (h.destroy) destroyFns.push(h.destroy, h.hook);
+      if (h.promiseResolve) resolveFns.push(h.promiseResolve, h.hook);
     }
     if (!hooks.size) {
       if (!promiseStack.length) runJob = runJobDirect;
@@ -340,7 +344,7 @@ export function init(host, handle) {
       validate(options[name],name);
       callbacks[name] = options[name];
     }
-    return {
+    const hook = {
       enable() {
         enable();
         if (!hooks.has(callbacks)) {
@@ -354,6 +358,8 @@ export function init(host, handle) {
         return this;
       },
     };
+    callbacks.hook = hook;
+    return hook;
   }
   const wrap = Symbol();
   function runInScope(frame, fn, receiver, args) {

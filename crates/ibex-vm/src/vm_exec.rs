@@ -1145,7 +1145,10 @@ mod fast_path_tests {
             let wait_fast = !gc_stress;
             let aborter = std::thread::spawn(move || {
                 if wait_fast {
-                    while !entered.load(std::sync::atomic::Ordering::Acquire) {
+                    let start = Instant::now();
+                    while !entered.load(std::sync::atomic::Ordering::Acquire)
+                        && start.elapsed() < Duration::from_secs(10)
+                    {
                         std::thread::yield_now();
                     }
                 } else {

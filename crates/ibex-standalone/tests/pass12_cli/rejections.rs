@@ -1257,6 +1257,37 @@ assert.equal(domStore, 'dom-steady');
 assert.equal(process.domain, undefined);
 assert.deepEqual(domainMod._stack, []);
 
+// Hook receiver matches Node: `this` is the hook object (not an internal array),
+// mutating `this.length = 0` cannot clear other listeners, and `this.disable()` works.
+const thisChecks = { init: false, before: false, after: false, resolve: false, destroy: false };
+let peerBeforeRuns = 0;
+const hSelf = ah.createHook({
+  init() { if (this === hSelf) thisChecks.init = true; this.length = 0; },
+  before() { if (this === hSelf) thisChecks.before = true; this.length = 0; },
+  after() { if (this === hSelf) thisChecks.after = true; },
+  promiseResolve() { if (this === hSelf) thisChecks.resolve = true; },
+  destroy() { if (this === hSelf) thisChecks.destroy = true; },
+}).enable();
+const hPeer = ah.createHook({
+  before() { peerBeforeRuns++; },
+}).enable();
+await Promise.resolve(1).then(v => v + 1);
+const res = new ah.AsyncResource('HOOK_THIS');
+res.runInAsyncScope(() => {});
+res.emitDestroy();
+hPeer.disable();
+hSelf.disable();
+assert.deepEqual(thisChecks, { init: true, before: true, after: true, resolve: true, destroy: true });
+assert.ok(peerBeforeRuns > 0);
+
+let selfDisableCalls = 0;
+const hAutoOff = ah.createHook({
+  before() { selfDisableCalls++; this.disable(); },
+}).enable();
+await Promise.resolve(1).then(v => v + 1);
+await Promise.resolve(2).then(v => v + 1);
+assert.equal(selfDisableCalls, 1);
+
 hMain.disable();
 console.log('ok');
 "#,
