@@ -73,12 +73,62 @@ fn invoke_promise_hook(vm: &mut Vm, hook: Value, args: &[Value]) {
         return;
     }
     let res = vm.call_value(hook, Value::UNDEFINED, args);
-    if res.is_err() && vm.state.status == crate::abi::DISPATCH_THROW {
+    if res.is_err() && vm.state.status == crate::abi::DISPATCH_THROW && !vm.interrupted_abort {
         vm.state.status = crate::abi::DISPATCH_OK;
         vm.state.exception = Value::UNDEFINED;
         vm.roots.pending_exception = Value::UNDEFINED;
         vm.last_throw_frames.clear();
     }
+}
+
+#[cfg(feature = "host-async-context")]
+fn bound_cb_of(vm: &Vm, val: Value) -> Option<&BoundCallback> {
+    let ptr = val.as_ptr().filter(|_| val.is_object())?;
+    let raw = vm.heap.ptr_to_raw(ptr);
+    // SAFETY: `val` is a live object pointer in the VM heap.
+    let hdr = unsafe { *(raw as *const CellHeader) };
+    if hdr.kind() != Some(ibex_heap::CellKind::NativeFn)
+        || hdr.extra != BuiltinId::BoundCallback as u32
+    {
+        return None;
+    }
+    let id = unsafe { (*(raw as *const ibex_heap::NativeFnCell)).bound_cap } as usize;
+    vm.roots.bound_callbacks.get(id)
+}
+
+/// If `job_cb` is a `PromiseResolveThenableJob` built by [`thenable_job`], return the
+/// adopting promise and its captured async context dispatcher (or `undefined`).
+#[cfg(feature = "host-async-context")]
+fn thenable_job_target(vm: &Vm, job_cb: Value) -> Option<(Value, Value)> {
+    let (inner, context) = match bound_cb_of(vm, job_cb)? {
+        BoundCallback::BoundFn { target, this_arg, preset_args }
+            if this_arg.is_undefined() && preset_args.len() == 1 =>
+        {
+            (bound_cb_of(vm, preset_args[0])?, *target)
+        }
+        cb => (cb, Value::UNDEFINED),
+    };
+    let BoundCallback::BoundFn { target, preset_args, .. } = inner else {
+        return None;
+    };
+    if preset_args.len() != 3 {
+        return None;
+    }
+    let helper_ptr = target.as_ptr().filter(|_| target.is_object())?;
+    // SAFETY: `helper_ptr` is a live object pointer referenced by the active job closure.
+    let helper_hdr = unsafe { *(vm.heap.ptr_to_raw(helper_ptr) as *const CellHeader) };
+    if helper_hdr.kind() != Some(ibex_heap::CellKind::NativeFn)
+        || helper_hdr.extra != BuiltinId::PromiseResolve as u32
+    {
+        return None;
+    }
+    let BoundCallback::PromiseResolve { promise: p1, .. } = bound_cb_of(vm, preset_args[1])? else {
+        return None;
+    };
+    let BoundCallback::PromiseReject { promise: p2, .. } = bound_cb_of(vm, preset_args[2])? else {
+        return None;
+    };
+    (p1 == p2).then_some((Value::from_object(*p1), context))
 }
 
 /// Fire the promise `init` hook if active and return the GC-relocated promise pointer.
@@ -120,24 +170,41 @@ pub(crate) fn notify_promise_resolve(vm: &mut Vm, promise: HeapPtr32) {
     let _ = (vm, promise);
 }
 
-/// Enter a promise reaction's `before` hook. Returns the hook closure so `leave_promise_after`
-/// still restores the async frame even if the callback disables all hooks mid-execution.
+/// Enter a promise reaction or thenable job's `before` hook, or claim a deferred hook kept
+/// open across a `PROMISE_CAPABILITY` settle job.
 #[inline]
-pub(crate) fn enter_promise_before(vm: &mut Vm, child: HeapPtr32) -> Option<Value> {
+pub(crate) fn enter_job_hook(
+    vm: &mut Vm,
+    child: Option<HeapPtr32>,
+    job_cb: Value,
+) -> Option<Value> {
     #[cfg(feature = "host-async-context")]
-    if vm.promise_hook_atom != 0 && !child.is_null() {
+    {
+        if vm.deferred_hook_active {
+            vm.deferred_hook_active = false;
+            let hook = core::mem::replace(&mut vm.roots.deferred_promise_hook, Value::UNDEFINED);
+            return (!hook.is_undefined()).then_some(hook);
+        }
+        if vm.promise_hook_atom == 0 {
+            return None;
+        }
         let hook = promise_hook_fn(vm);
         if hook.is_undefined() {
             return None;
         }
-        // SAFETY: `child` is a live PromiseCell (either a real Promise or PROMISE_CAPABILITY).
-        let aux = unsafe { (*(vm.heap.ptr_to_raw(child) as *const CellHeader)).aux() };
-        let target = if aux == PROMISE_CAPABILITY {
-            super::capability::capability_target(vm, child)?
-        } else {
-            Value::from_object(child)
+        let (target, kept) = match child {
+            Some(c) => {
+                // SAFETY: `c` is a live PromiseCell (real Promise or PROMISE_CAPABILITY).
+                let aux = unsafe { (*(vm.heap.ptr_to_raw(c) as *const CellHeader)).aux() };
+                let target = if aux == PROMISE_CAPABILITY {
+                    super::capability::capability_target(vm, c)?
+                } else {
+                    Value::from_object(c)
+                };
+                (target, kept_context(vm, c).unwrap_or(Value::UNDEFINED))
+            }
+            None => thenable_job_target(vm, job_cb)?,
         };
-        let kept = kept_context(vm, child).unwrap_or(Value::UNDEFINED);
         let mut scope = vm.root_scope();
         let h_hook = scope.root(hook);
         let h_target = scope.root(target);
@@ -145,19 +212,57 @@ pub(crate) fn enter_promise_before(vm: &mut Vm, child: HeapPtr32) -> Option<Valu
         let args = [Value::from_f64(1.0), scope.get(h_target), scope.get(h_kept)];
         let hook_live = scope.get(h_hook);
         invoke_promise_hook(scope.vm(), hook_live, &args);
-        return Some(scope.get(h_hook));
+        Some(scope.get(h_hook))
     }
-    let _ = (vm, child);
-    None
+    #[cfg(not(feature = "host-async-context"))]
+    {
+        let _ = (vm, child, job_cb);
+        None
+    }
 }
 
-/// Fire the paired `after` hook and restore the outer async frame.
+/// Resolve or reject `child`, handing off an open `before` hook to `settle_capability` when
+/// `child` is a `PROMISE_CAPABILITY` sentinel so `promiseResolve` fires inside `before`..`after`.
 #[inline]
-pub(crate) fn leave_promise_after(vm: &mut Vm, hook: Value) {
+pub(crate) fn settle_child_hooked(
+    vm: &mut Vm,
+    child: HeapPtr32,
+    val: Value,
+    is_reject: bool,
+    hook: Option<Value>,
+) -> Result<(), OutOfMemory> {
     #[cfg(feature = "host-async-context")]
-    {
-        invoke_promise_hook(vm, hook, &[Value::from_f64(2.0)]);
+    if let Some(h) = hook {
+        // SAFETY: `child` is a live rooted PromiseCell.
+        let aux = unsafe { (*(vm.heap.ptr_to_raw(child) as *const CellHeader)).aux() };
+        if aux == PROMISE_CAPABILITY {
+            vm.roots.deferred_promise_hook = h;
+        }
     }
+    #[cfg(not(feature = "host-async-context"))]
+    let _ = hook;
+    let res = if is_reject {
+        super::settle_promise(vm, child, super::PROMISE_REJECTED, val)
+    } else {
+        super::resolve_promise(vm, child, val)
+    };
+    #[cfg(feature = "host-async-context")]
+    if !vm.deferred_hook_active {
+        vm.roots.deferred_promise_hook = Value::UNDEFINED;
+    }
+    res
+}
+
+/// Fire the paired `after` hook unless it was deferred onto a `PROMISE_CAPABILITY` follow-up job.
+#[inline]
+pub(crate) fn finish_job_hook(vm: &mut Vm, hook: Option<Value>) {
+    #[cfg(feature = "host-async-context")]
+    if let Some(h) = hook
+        && !vm.deferred_hook_active
+    {
+        invoke_promise_hook(vm, h, &[Value::from_f64(2.0)]);
+    }
+    #[cfg(not(feature = "host-async-context"))]
     let _ = (vm, hook);
 }
 

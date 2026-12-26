@@ -871,6 +871,7 @@ pub fn builtin_promise_combinator_es2024(
     }
     let iterable = args.first().copied().unwrap_or(Value::UNDEFINED);
     if kind == 0
+        && !crate::promise::promise_hooks_active(vm)
         && ctor == Value::from_object(vm.roots.intrinsics.promise_ctor)
         && crate::object_fast::is_promise_combinator_clean(vm)
         && let Some(fast_p) = try_fast_promise_all_array(vm, iterable)?

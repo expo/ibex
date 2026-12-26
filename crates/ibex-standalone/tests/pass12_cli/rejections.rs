@@ -884,7 +884,7 @@ await Promise.resolve(1).then(() => { disEvs.push('disabling'); hDis.disable(); 
 await Promise.resolve(2).then(x => x + 1);
 assert.equal(disEvs.at(-1), 'disabling');
 
-// 5. Multiple hooks, await primitive, async generator, subclass, and reentrancy
+// 5. Multiple hooks, await primitive, async generator, subclass, thenable, Promise.all, destroy
 const hAEvs = [], hBEvs = [];
 let reentrantDepth = 0, reentrantHits = 0;
 const hA = ah.createHook({
@@ -905,8 +905,6 @@ const hB = ah.createHook({
 }).enable();
 async function awaitPrim() { return (await 123) + 1; }
 assert.equal(await awaitPrim(), 124);
-class Sub extends Promise {}
-assert.equal(await Sub.resolve(3).then(x => x + 4), 7);
 async function* gen() { yield await 10; }
 for await (const v of gen()) assert.equal(v, 10);
 hA.disable();
@@ -916,11 +914,190 @@ assert.ok(hBEvs.length > bCountBefore);
 hB.disable();
 assert.ok(hAEvs.length > 0 && reentrantHits > 0);
 
-console.log('ok');
+// 6. Promise subclass order (before -> cb -> promiseResolve -> after), reject, enterWith, thenable, Promise.all
+class Sub extends Promise {}
+const detailIds = new Map();
+const detailEvs = [];
+const hDet = ah.createHook({
+  init(id, t, trig, res) {
+    if (t === 'PROMISE') {
+      detailIds.set(res, id);
+      detailEvs.push(['init', id, trig]);
+    }
+  },
+  before(id) { detailEvs.push(['before', id, ah.executionAsyncId(), als.getStore()]); },
+  after(id) { detailEvs.push(['after', id, ah.executionAsyncId(), als.getStore()]); },
+  promiseResolve(id) { detailEvs.push(['resolve', id, ah.executionAsyncId(), als.getStore()]); },
+}).enable();
+
+let subExec, subRejExec;
+const subChild = als.run('sub-outer', () => Sub.resolve(3).then(x => {
+  subExec = ah.executionAsyncId();
+  als.enterWith('sub-inner');
+  return x + 4;
+}));
+const subRej = Sub.resolve(1).then(() => {
+  subRejExec = ah.executionAsyncId();
+  throw new Error('sub-fail');
+});
+subRej.catch(() => {});
+
+let thenExecId, thenStore;
+const tp = als.run('then-store', () => new Promise(r => r({
+  then(f) {
+    thenExecId = ah.executionAsyncId();
+    thenStore = als.getStore();
+    f(9);
+  },
+})));
+
+const pa1 = Promise.resolve(10), pa2 = Promise.resolve(20);
+const paOut = Promise.all([pa1, pa2]);
+
+assert.equal(await subChild, 7);
+assert.equal(await tp, 9);
+assert.deepEqual(await paOut, [10, 20]);
+hDet.disable();
+
+const subId = detailIds.get(subChild);
+assert.equal(subExec, subId);
+const subLog = detailEvs.filter(e => e[1] === subId);
+assert.deepEqual(subLog.map(e => e[0]), ['init', 'before', 'resolve', 'after']);
+assert.equal(subLog[1][3], 'sub-outer');
+assert.equal(subLog[2][2], subId);
+assert.equal(subLog[2][3], 'sub-inner');
+assert.equal(subLog[3][2], subId);
+assert.equal(subLog[3][3], 'sub-inner');
+
+const subRejId = detailIds.get(subRej);
+assert.equal(subRejExec, subRejId);
+const subRejLog = detailEvs.filter(e => e[1] === subRejId);
+assert.deepEqual(subRejLog.map(e => e[0]), ['init', 'before', 'resolve', 'after']);
+assert.equal(subRejLog[2][2], subRejId);
+
+const tpId = detailIds.get(tp);
+assert.equal(thenExecId, tpId);
+assert.equal(thenStore, 'then-store');
+const tpLog = detailEvs.filter(e => e[1] === tpId);
+assert.deepEqual(tpLog.map(e => e[0]), ['init', 'before', 'resolve', 'after']);
+assert.equal(tpLog[2][2], tpId);
+
+const pa1Id = detailIds.get(pa1), pa2Id = detailIds.get(pa2), paOutId = detailIds.get(paOut);
+assert.ok(pa1Id && pa2Id && paOutId);
+// Promise.all creates derived reactions triggered by pa1 and pa2 and resolves paOut inside a scope.
+const paDerived = detailEvs.filter(e => e[0] === 'init' && (e[2] === pa1Id || e[2] === pa2Id));
+assert.ok(paDerived.length >= 2);
+for (const [, did] of paDerived) {
+  assert.ok(detailEvs.some(e => e[0] === 'before' && e[1] === did));
+  assert.ok(detailEvs.some(e => e[0] === 'after' && e[1] === did));
+}
+const paOutRes = detailEvs.find(e => e[0] === 'resolve' && e[1] === paOutId);
+assert.ok(paOutRes && paOutRes[2] !== rootId);
+
+// 7. destroy callback drains collected promise asyncIds on weak-ref sweep
+const liveIds = new Set();
+let destroyedCount = 0;
+const hDes = ah.createHook({
+  init(id, t) { if (t === 'PROMISE') liveIds.add(id); },
+  destroy(id) {
+    if (liveIds.delete(id)) destroyedCount++;
+  },
+}).enable();
+for (let i = 0; i < 32; i++) await Promise.resolve(i);
+process.once('beforeExit', () => {
+  hDes.disable();
+  assert.ok(destroyedCount > 0, 'expected promise destroy events after GC sweep');
+  console.log('ok');
+});
 "#,
         &[],
         &[],
         0,
         "ok",
     );
+
+    // 8. Hook enabled inside a top-level microtask must immediately leave the batch drain.
+    check(
+        "promise-hooks-mid-batch.mjs",
+        r#"
+import assert from 'node:assert/strict';
+import ah from 'node:async_hooks';
+
+const rootId = ah.executionAsyncId();
+const seen = [];
+const hook = ah.createHook({
+  before(id) { seen.push(['before', id]); },
+  after(id) { seen.push(['after', id]); },
+});
+const execIds = [];
+for (let k = 0; k < 3; k++) {
+  Promise.resolve(k).then(v => {
+    execIds.push([v, ah.executionAsyncId()]);
+    if (v === 0) hook.enable();
+  });
+}
+setTimeout(() => {
+  hook.disable();
+  assert.equal(execIds.length, 3);
+  assert.notEqual(execIds[1][1], rootId);
+  assert.notEqual(execIds[2][1], rootId);
+  assert.notEqual(execIds[1][1], execIds[2][1]);
+  assert.ok(seen.some(e => e[0] === 'before' && e[1] === execIds[1][1]));
+  assert.ok(seen.some(e => e[0] === 'after' && e[1] === execIds[1][1]));
+  assert.ok(seen.some(e => e[0] === 'before' && e[1] === execIds[2][1]));
+  assert.ok(seen.some(e => e[0] === 'after' && e[1] === execIds[2][1]));
+  console.log('ok');
+}, 1);
+"#,
+        &[],
+        &[],
+        0,
+        "ok",
+    );
+
+    // 9. Throws from promise hook callbacks are fatal, even with uncaughtException registered.
+    for (name, script) in [
+        (
+            "promise-hook-fatal-init.mjs",
+            r#"
+import ah from 'node:async_hooks';
+let once = true;
+ah.createHook({
+  init(id, type) {
+    if (type === 'PROMISE' && once) { once = false; throw new Error('boom-init'); }
+  },
+}).enable();
+new Promise(() => {});
+console.log('sync after');
+setTimeout(() => console.log('TIMER AFTER FATAL'), 5);
+"#,
+        ),
+        (
+            "promise-hook-fatal-before.mjs",
+            r#"
+import ah from 'node:async_hooks';
+process.on('uncaughtException', () => console.log('UE RAN'));
+let once = true;
+ah.createHook({
+  before() {
+    if (once) { once = false; throw new Error('boom-before'); }
+  },
+}).enable();
+Promise.resolve(1).then(() => console.log('then after fatal'));
+setTimeout(() => console.log('TIMER AFTER FATAL'), 5);
+"#,
+        ),
+    ] {
+        let dir = TempDir::new("promise_hook_fatal");
+        let entry = dir.path().join(name);
+        std::fs::write(&entry, script).unwrap();
+        let out = crate::compat::trusted(Command::new(ibex_bin()))
+            .arg(&entry)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{name}: {out:?}");
+        assert_eq!(out.stdout, b"", "{name}: {out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("Error: boom-"), "{name}: {out:?}");
+    }
 }

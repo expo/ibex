@@ -109,6 +109,9 @@ pub struct VmRoots {
     /// See [`crate::promise::leave_async_context`].
     #[cfg(feature = "host-async-context")]
     pub(crate) left_context: Value,
+    /// Pending `after` hook callback kept open across a `PROMISE_CAPABILITY` settle job.
+    #[cfg(feature = "host-async-context")]
+    pub(crate) deferred_promise_hook: Value,
     /// GC-traced realm-side ES2024 tagged-template object cache keyed by `(loaded_mod_id, site_key)`.
     /// Unreachable from JS so packages cannot collide or poison each other's template arrays.
     pub template_cache: std::collections::HashMap<(u32, String), Value>,
@@ -267,6 +270,9 @@ pub struct Vm {
     /// Internal global atom index of the active `async_hooks` promise lifecycle callback (`0` when inactive).
     #[cfg(feature = "host-async-context")]
     pub(crate) promise_hook_atom: u32,
+    /// True when the next microtask job owns `roots.deferred_promise_hook` for its `after` call.
+    #[cfg(feature = "host-async-context")]
+    pub(crate) deferred_hook_active: bool,
     /// Opt-in runtime JIT compile callback (`0 B` when `jit` feature is disabled, `LLP 0029` §3.5).
     #[cfg(feature = "jit")]
     pub jit_compile_hook: Option<crate::jit_rt::JitCompileHook>,
@@ -566,6 +572,8 @@ impl Vm {
                 rejection_events: None,
                 #[cfg(feature = "host-async-context")]
                 left_context: Value::UNDEFINED,
+                #[cfg(feature = "host-async-context")]
+                deferred_promise_hook: Value::UNDEFINED,
                 template_cache: std::collections::HashMap::new(),
                 template_cache_bytes: 0,
                 live_object_shapes: Vec::new(),
@@ -688,6 +696,8 @@ impl Vm {
             host_ext: crate::host::VmHostExt::default(),
             #[cfg(feature = "host-async-context")]
             promise_hook_atom: 0,
+            #[cfg(feature = "host-async-context")]
+            deferred_hook_active: false,
             #[cfg(feature = "jit")]
             jit_compile_hook: None,
             #[cfg(feature = "jit")]

@@ -42,6 +42,10 @@ export function init(host, handle) {
   const promiseFrames = new WeakMap();
   const promiseStack = [];
   const readFrame = Symbol();
+  const Registry = globalThis.FinalizationRegistry;
+  let promiseRegistry;
+  let destroyHooks = 0;
+  let hookFailed = false;
   let nextId = 1;
   const root = {id:1, trigger:0, resource:{}, stores:new Map(), dispatch:undefined};
   let current = root;
@@ -184,11 +188,31 @@ export function init(host, handle) {
       if (fn) fn(...args);
     }
   }
+  function fatalHook(err) {
+    // Match Node: an error thrown from an async_hooks promise callback is fatal.
+    if (hookFailed || !ctx.standalone) return;
+    hookFailed = true;
+    hooks.clear();
+    destroyHooks = 0;
+    host.asyncContext(undefined, false);
+    try {
+      console.error(err?.stack ?? err);
+      ctx.proc.exit(1);
+    } finally { host.exit(1); }
+  }
+  function trackPromiseDestroy(promise, id) {
+    if (!destroyHooks || !Registry) return;
+    promiseRegistry ??= new Registry(asyncId => {
+      if (destroyHooks) deferDestroy(asyncId);
+    });
+    promiseRegistry.register(promise, id);
+  }
   function promiseInfo(promise) {
     let info = promiseFrames.get(promise);
     if (!info) {
       info = {id:++nextId, trigger:current.id};
       promiseFrames.set(promise, info);
+      if (destroyHooks) trackPromiseDestroy(promise, info.id);
     }
     return info;
   }
@@ -197,9 +221,10 @@ export function init(host, handle) {
       const trigger = arg !== undefined ? promiseInfo(arg).id : current.id;
       const id = ++nextId;
       promiseFrames.set(promise, {id, trigger});
+      if (destroyHooks) trackPromiseDestroy(promise, id);
       if (hooks.size) {
         try { notify("init", id, "PROMISE", trigger, promise); }
-        catch (err) { ctx.uncaught(err); }
+        catch (err) { fatalHook(err); }
       }
       return;
     }
@@ -218,7 +243,7 @@ export function init(host, handle) {
       activate(entered);
       if (hooks.size) {
         try { notify("before", info.id); }
-        catch (err) { ctx.uncaught(err); }
+        catch (err) { fatalHook(err); }
       }
       return;
     }
@@ -228,7 +253,7 @@ export function init(host, handle) {
       try {
         if (hooks.size) {
           try { notify("after", entry.id); }
-          catch (err) { ctx.uncaught(err); }
+          catch (err) { fatalHook(err); }
         }
       } finally {
         if (current !== entry.saved) activate(entry.saved);
@@ -240,7 +265,7 @@ export function init(host, handle) {
       const info = promiseInfo(promise);
       if (hooks.size) {
         try { notify("promiseResolve", info.id); }
-        catch (err) { ctx.uncaught(err); }
+        catch (err) { fatalHook(err); }
       }
     }
   }
@@ -254,19 +279,24 @@ export function init(host, handle) {
     return {
       enable() {
         enable();
-        const first = !hooks.size;
-        hooks.add(callbacks);
-        if (first) {
-          runJob = runJobHooked;
-          host.asyncContext(promiseHook, false);
+        if (!hooks.has(callbacks)) {
+          const first = !hooks.size;
+          hooks.add(callbacks);
+          if (callbacks.destroy) destroyHooks++;
+          if (first) {
+            runJob = runJobHooked;
+            host.asyncContext(promiseHook, false);
+          }
         }
         return this;
       },
       disable() {
-        hooks.delete(callbacks);
-        if (!hooks.size) {
-          if (!promiseStack.length) runJob = runJobDirect;
-          host.asyncContext(undefined, false);
+        if (hooks.delete(callbacks)) {
+          if (callbacks.destroy) destroyHooks--;
+          if (!hooks.size) {
+            if (!promiseStack.length) runJob = runJobDirect;
+            host.asyncContext(undefined, false);
+          }
         }
         return this;
       },

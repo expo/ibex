@@ -60,6 +60,10 @@ pub(super) fn settle_capability(
     is_reject: bool,
     val: Value,
 ) -> Result<(), OutOfMemory> {
+    #[cfg(feature = "host-async-context")]
+    let defer_after = !vm.roots.deferred_promise_hook.is_undefined();
+    #[cfg(not(feature = "host-async-context"))]
+    let defer_after = false;
     let context = release_context(vm, child);
     // SAFETY: `capability_child` gave the live child one reaction of three slots.
     let callback = unsafe {
@@ -70,9 +74,11 @@ pub(super) fn settle_capability(
     let callback = vm.unpack_small_value(callback);
     let mut scope = vm.root_scope();
     let h_val = scope.root(val);
+    // When a `before` hook is kept open for this follow-up job, the active frame already holds
+    // the promise's async ID and the reaction's stores (including any `enterWith` change).
     let callback = match context {
-        Some(context) => bind_to(scope.vm(), context, callback)?,
-        None => callback,
+        Some(context) if !defer_after => bind_to(scope.vm(), context, callback)?,
+        _ => callback,
     };
     let arg = scope.get(h_val);
     enqueue_next(scope.vm(), MicrotaskJob {
@@ -82,5 +88,10 @@ pub(super) fn settle_capability(
         is_reject: false,
         host: false,
         is_failure_handler: false,
-    })
+    })?;
+    #[cfg(feature = "host-async-context")]
+    if defer_after {
+        scope.vm().deferred_hook_active = true;
+    }
+    Ok(())
 }

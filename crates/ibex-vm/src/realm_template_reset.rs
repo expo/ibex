@@ -637,6 +637,8 @@ impl Vm {
                 host_ext: _host_ext_preserved,
                 #[cfg(feature = "host-async-context")]
                 promise_hook_atom,
+                #[cfg(feature = "host-async-context")]
+                deferred_hook_active,
                 #[cfg(feature = "jit")]
                 jit_compile_hook: _jit_compile_preserved,
                 #[cfg(feature = "jit")]
@@ -654,6 +656,7 @@ impl Vm {
             #[cfg(feature = "host-async-context")]
             {
                 *promise_hook_atom = 0;
+                *deferred_hook_active = false;
             }
             *lazy_globals_mask = 0;
             #[cfg(feature = "aot-census")]
@@ -704,6 +707,8 @@ impl Vm {
                 rejection_events,
                 #[cfg(feature = "host-async-context")]
                 left_context,
+                #[cfg(feature = "host-async-context")]
+                deferred_promise_hook,
                 last_throw_exc,
                 template_cache: _template_cache_cleared,
                 template_cache_bytes: _template_cache_bytes_cleared,
@@ -746,6 +751,7 @@ impl Vm {
             {
                 *rejection_events = None;
                 *left_context = Value::UNDEFINED;
+                *deferred_promise_hook = Value::UNDEFINED;
             }
             *unhandled_rejections_overflow = 0;
             console_state.clear();

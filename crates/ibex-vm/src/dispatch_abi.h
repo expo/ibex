@@ -292,6 +292,7 @@ struct VmState {
 #endif
     uint32_t *lean_sp, *lean_base, *lean_end; uintptr_t lean_limit; const void *lean_owner; uint32_t lean_deep_chain; uintptr_t native_low, native_reserve;
 #ifdef IBEX_HOST_ASYNC_CONTEXT
+    /* Low 31 bits: async context atom (0 when unset). Bit 31: promise hooks active; mask before atom lookup. */
     uint32_t async_context_atom;
 #endif
 #ifdef IBEX_SSA_ABI
