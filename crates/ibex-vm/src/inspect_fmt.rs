@@ -203,6 +203,24 @@ pub fn format_inspect_with_layout(
     truncate_utf8_with_marker(rendered, opts.max_bytes)
 }
 
+fn is_plain_date_proto(vm: &mut Vm, proto: HeapPtr32, date_proto: Option<HeapPtr32>) -> bool {
+    if proto == vm.roots.intrinsics.date_proto {
+        return true;
+    }
+    let Some(dp) = date_proto.filter(|&dp| proto == dp) else {
+        return false;
+    };
+    let Some(ctor) = read_data_prop_inert(vm, Value::from_object(dp), vm.wk.constructor) else {
+        return false;
+    };
+    let Some(name) = read_data_prop_inert(vm, ctor, vm.wk.name) else {
+        return false;
+    };
+    name.as_ptr()
+        .filter(|_| name.is_string())
+        .is_some_and(|p| unsafe { crate::string::string_parts(&vm.heap, p).0 == b"Date" })
+}
+
 /// Whether a host's descriptor walk would print every node of `value` just as
 /// this formatter does: ordinary objects, dense arrays, maps and sets that hold
 /// only primitives, dates and each other. Hooks, accessors, classes and symbols
@@ -212,8 +230,16 @@ pub fn format_inspect_with_layout(
 /// @ref LLP 0019.003#3-built-in-identity-and-discovery — one formatter for the common case
 ///
 /// `hook` is the key of the host's custom inspector, which dates may inherit.
+/// `date_proto` is the realm's public `Date.prototype` when distinct from the
+/// VM's frozen intrinsic prototype.
 pub fn is_plain_tree(
-    vm: &mut Vm, value: Value, hook: Option<u32>, depth: usize, items: usize, nodes: &mut usize,
+    vm: &mut Vm,
+    value: Value,
+    hook: Option<u32>,
+    date_proto: Option<HeapPtr32>,
+    depth: usize,
+    items: usize,
+    nodes: &mut usize,
 ) -> bool {
     if *nodes == 0 {
         return false;
@@ -242,7 +268,8 @@ pub fn is_plain_tree(
     if tag == Some("[object Date]") {
         // A date prints in full even where the depth limit cuts off objects.
         let keys = vm.shapes.own_keys_in_order(header.extra);
-        return keys.iter().all(|&(atom, _)| vm.roots.atoms.is_internal_atom(atom))
+        return is_plain_date_proto(vm, proto, date_proto)
+            && keys.iter().all(|&(atom, _)| vm.roots.atoms.is_internal_atom(atom))
             && hook.is_some_and(|key| read_data_prop_inert(vm, value, key).is_none());
     }
     if tag.is_some() || depth == 0 {
@@ -300,7 +327,9 @@ pub fn is_plain_tree(
         _ => return false,
     };
     // Nothing above or below allocates on the heap, so the values stay put.
-    children.into_iter().all(|v| is_plain_tree(vm, v, hook, depth - 1, items, nodes))
+    children
+        .into_iter()
+        .all(|v| is_plain_tree(vm, v, hook, date_proto, depth - 1, items, nodes))
 }
 
 /// Format multiple `console.*` arguments joined by spaces within `opts.max_bytes`.

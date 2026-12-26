@@ -6,10 +6,9 @@ use crate::{def_accessor, def_val, link_class};
 use ibex_value::Value;
 use ibex_vm::collections::SYM_TO_STRING_TAG;
 use ibex_vm::object::{
-    alloc_object_with_proto, get_prop_by_atom, mark_as_prototype_chain, put_own_prop_unchecked,
-    put_own_prop_with_attrs,
+    alloc_object_with_proto, get_prop_by_atom, mark_as_prototype_chain, put_own_prop_with_attrs,
 };
-use ibex_vm::shape::PROP_CONFIGURABLE;
+use ibex_vm::shape::{PROP_CONFIGURABLE, PROP_WRITABLE};
 use ibex_vm::{Vm, VmError, alloc_external_native_fn};
 
 pub const OP_DOM_EXCEPTION_CTOR: u16 = 1;
@@ -103,11 +102,12 @@ pub fn make_dom_exception(vm: &mut Vm, message: &str, name: &str) -> Result<Valu
     let r_err = vm.push_root(err);
     let code = dom_exception_code_for_name(name);
     let a_code = vm.roots.atoms.intern("code");
-    let _ = put_own_prop_unchecked(
+    let _ = put_own_prop_with_attrs(
         vm,
         vm.root_at(r_err).as_ptr().unwrap(),
         a_code,
         Value::from_f64(code as f64),
+        PROP_WRITABLE | PROP_CONFIGURABLE,
     );
     let out = vm.root_at(r_err);
     vm.pop_roots(r_err);

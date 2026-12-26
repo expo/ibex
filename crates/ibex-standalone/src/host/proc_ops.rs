@@ -313,6 +313,10 @@ enum InspectContainer {
     AsyncFunction = 12,
     GeneratorFunction = 13,
     AsyncGeneratorFunction = 14,
+    Date = 15,
+    RegExp = 16,
+    TypedArray = 17,
+    Error = 18,
 }
 
 fn object_header(vm: &Vm, value: Value) -> Option<ibex_heap::CellHeader> {
@@ -438,6 +442,24 @@ fn collection_kind(vm: &Vm, value: Value, kind: ibex_heap::CellKind) -> Option<I
     })
 }
 
+fn inherits_error_proto(vm: &Vm, value: Value) -> bool {
+    let error_proto = vm.roots.intrinsics.error_proto;
+    let mut cur = ibex_vm::es2024_ops::prototype_of(vm, value);
+    for _ in 0..32 {
+        if cur.is_null() {
+            return false;
+        }
+        if cur == error_proto {
+            return true;
+        }
+        if ibex_vm::proxy::is_proxy(vm, Value::from_object(cur)) {
+            return false;
+        }
+        cur = ibex_vm::es2024_ops::prototype_of(vm, Value::from_object(cur));
+    }
+    false
+}
+
 fn inspect_container(vm: &mut Vm, value: Value, detailed: bool, limit: usize) -> Option<InspectContainer> {
     use ibex_heap::{CellHeader, CellKind};
     use ibex_vm::array::{array_get, array_has, array_len};
@@ -458,6 +480,8 @@ fn inspect_container(vm: &mut Vm, value: Value, detailed: bool, limit: usize) ->
             ibex_vm::inspect_fmt::ClosureInspectKind::Function => InspectContainer::Properties,
         }),
         CellKind::NativeFn => Some(InspectContainer::Properties),
+        CellKind::RegExp => Some(InspectContainer::RegExp),
+        CellKind::TypedArray => Some(InspectContainer::TypedArray),
         CellKind::Array => {
             let expand = detailed || !ibex_vm::object_es2024::aux_props_of(vm, ptr).is_null()
                 || ibex_vm::es2024_ops::prototype_of(vm, value) != vm.roots.intrinsics.array_proto
@@ -472,8 +496,15 @@ fn inspect_container(vm: &mut Vm, value: Value, detailed: bool, limit: usize) ->
             if vm.shapes.get(header.extra).flags & ibex_vm::shape::SHAPE_FLAG_GENERATOR != 0 {
                 return Some(InspectContainer::Generator);
             }
-            if ibex_vm::es2024_ops::object_to_string_special_tag(vm, value).is_some() {
-                return None;
+            if let Some(tag) = ibex_vm::es2024_ops::object_to_string_special_tag(vm, value) {
+                return match tag {
+                    "[object Date]" => Some(InspectContainer::Date),
+                    "[object Error]" => Some(InspectContainer::Error),
+                    _ => None,
+                };
+            }
+            if inherits_error_proto(vm, value) {
+                return Some(InspectContainer::Properties);
             }
             if detailed {
                 return Some(InspectContainer::Properties);
@@ -846,8 +877,9 @@ pub fn dispatch_proc(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Valu
             // formatter. The walk keeps nine columns for the enclosing field.
             if let Some(level) = args.get(8).and_then(|v| v.as_f64()) {
                 let hook = args.get(9).and_then(|v| v.as_symbol()).map(|s| vm.roots.atoms.intern_symbol(s));
+                let date_proto = args.get(10).and_then(|v| v.as_ptr().filter(|_| v.is_object()));
                 let (depth, items) = (opts.max_depth.min(16), opts.max_array_items);
-                if ibex_vm::inspect_fmt::is_plain_tree(vm, value, hook, depth, items, &mut 64) {
+                if ibex_vm::inspect_fmt::is_plain_tree(vm, value, hook, date_proto, depth, items, &mut 64) {
                     let text = ibex_vm::inspect_fmt::format_inspect_with_layout(vm, value, &opts, layout);
                     if !text.contains('\n') && text.len() + level as usize * 2 + 9 <= layout.break_length.min(4096) {
                         return alloc_str_val(vm, &text);
@@ -1167,4 +1199,72 @@ pub fn dispatch_proc(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Valu
         }
         _ => Ok(Value::UNDEFINED),
     }
+}
+
+#[cfg(all(test, feature = "builder"))]
+#[test]
+fn standalone_dates_hit_plain_tree_fast_path() {
+    use ibex_compile::{CompileOptions, compile_source};
+    use ibex_vm::inspect_fmt::is_plain_tree;
+
+    let mut vm = Vm::new(ibex_vm::VmConfig { lockdown: false, ..Default::default() }).unwrap();
+    let _host = super::source_loader::install_source_host(&mut vm, Vec::new(), false, false, true).unwrap();
+    let bc = compile_source(
+        r#"
+        globalThis.plainDate = new Date(0);
+        globalThis.plainRow = { id: 1, at: new Date(0), tags: ['a'] };
+        globalThis.extraDate = Object.assign(new Date(0), { x: 1 });
+        class SubDate extends Date {}
+        globalThis.subDate = new SubDate(0);
+        globalThis.nullDate = Object.setPrototypeOf(new Date(0), null);
+        globalThis.customHook = Symbol.for('nodejs.util.inspect.custom');
+        globalThis.dateProto = Date.prototype;
+        "#,
+        &CompileOptions::default(),
+    )
+    .unwrap();
+    vm.run_module(bc).unwrap();
+
+    let hook_val = vm.get_global("customHook");
+    let hook = vm.roots.atoms.intern_symbol(hook_val.as_symbol().unwrap());
+    let dp_val = vm.get_global("dateProto");
+    let dp = dp_val.as_ptr().unwrap();
+    assert_ne!(dp, vm.roots.intrinsics.date_proto, "source mode wraps Date.prototype");
+
+    let plain_date = vm.get_global("plainDate");
+    let plain_row = vm.get_global("plainRow");
+    let extra_date = vm.get_global("extraDate");
+    let sub_date = vm.get_global("subDate");
+    let null_date = vm.get_global("nullDate");
+
+    assert!(!is_plain_tree(&mut vm, plain_date, Some(hook), None, 3, 100, &mut 64));
+    assert!(is_plain_tree(&mut vm, plain_date, Some(hook), Some(dp), 3, 100, &mut 64));
+    assert!(is_plain_tree(&mut vm, plain_row, Some(hook), Some(dp), 3, 100, &mut 64));
+    assert!(!is_plain_tree(&mut vm, extra_date, Some(hook), Some(dp), 3, 100, &mut 64));
+    assert!(!is_plain_tree(&mut vm, sub_date, Some(hook), Some(dp), 3, 100, &mut 64));
+    assert!(!is_plain_tree(&mut vm, null_date, Some(hook), Some(dp), 3, 100, &mut 64));
+
+    // Verify OP_INSPECT fast-path returns the formatted string for a standalone Date.
+    let fast_args = [
+        plain_date,
+        Value::from_f64(3.0),
+        Value::FALSE,
+        Value::from_f64(100.0),
+        Value::from_f64(10_000.0),
+        Value::from_f64(80.0),
+        Value::FALSE,
+        Value::UNDEFINED,
+        Value::from_f64(0.0),
+        hook_val,
+        dp_val,
+    ];
+    let fast_res = dispatch_proc(&mut vm, &fast_args, OP_INSPECT).unwrap();
+    assert_eq!(vm.format_value(fast_res), "1970-01-01T00:00:00.000Z");
+
+    // Mutating Date.prototype.constructor must drop back off the fast path.
+    let mut_bc = compile_source("Date.prototype.constructor = class FakeDate {};", &CompileOptions::default()).unwrap();
+    vm.run_module(mut_bc).unwrap();
+    let plain_date = vm.get_global("plainDate");
+    let dp = vm.get_global("dateProto").as_ptr().unwrap();
+    assert!(!is_plain_tree(&mut vm, plain_date, Some(hook), Some(dp), 3, 100, &mut 64));
 }

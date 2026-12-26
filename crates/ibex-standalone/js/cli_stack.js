@@ -90,7 +90,8 @@ export function init(callSites, webcrypto, ...constructors) {
         cached = value;
         frames = null;
         const c = context();
-        c?.formattedStacks?.delete(descriptor.get);
+        if (typeof value === "string") c?.formattedStacks?.set(descriptor.get,value);
+        else c?.formattedStacks?.delete(descriptor.get);
         c?.stackFormatters?.delete(descriptor.get);
       },
     };
