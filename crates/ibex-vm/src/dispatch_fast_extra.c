@@ -1049,7 +1049,7 @@ static int ibex_try_promise_resolve_fast(
     uint64_t *out_res
 ) {
 #ifdef IBEX_HOST_ASYNC_CONTEXT
-    if (__builtin_expect((int32_t)vm->async_context_atom < 0, 0)) return 0;
+    if (__builtin_expect((int32_t)vm->async_context_flags < 0, 0)) return 0;
 #endif
     if (__builtin_expect((slow_this & PTAG_MASK) != PTAG_OBJECT || vm->gc_stress != 0u, 0)) return 0;
     const uint8_t *ctor = cage + (uint32_t)slow_this;

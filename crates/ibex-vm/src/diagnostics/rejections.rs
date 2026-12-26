@@ -63,7 +63,7 @@ impl Vm {
         context: Value,
     ) -> Result<(), OutOfMemory> {
         let context = if !context.is_undefined()
-            || (self.state.async_context_atom & !crate::promise::PROMISE_HOOK_FLAG) == 0
+            || (self.state.async_context_flags & !crate::promise::PROMISE_HOOK_FLAG) == 0
         {
             context
         } else {

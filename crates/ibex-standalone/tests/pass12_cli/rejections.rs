@@ -1143,6 +1143,7 @@ Object.setPrototypeOf(Promise.resolve(1), ThrowingSub.prototype).then(() => 2);
         r#"
 import assert from 'node:assert/strict';
 import ah from 'node:async_hooks';
+import { createRequire } from 'node:module';
 
 const als = new ah.AsyncLocalStorage();
 let initCount = 0, beforeCount = 0, afterCount = 0, resolveCount = 0;
@@ -1221,6 +1222,40 @@ assert.equal(thenMethodStore, 'propagated');
 const snap = als.run('snap-val', () => ah.AsyncLocalStorage.snapshot());
 const got = snap((a, b, c, d, e) => [als.getStore(), a + b + c + d + e], 1, 2, 3, 4, 5);
 assert.deepEqual(got, ['snap-val', 15]);
+
+// First-time node:domain load inside a reaction after before() returned true (domains.resume was unset)
+const req = createRequire(import.meta.url);
+let domainMod, firstInnerDomain, firstInnerStack, firstInnerStore;
+await als.run('dom-first', () => Promise.resolve(1).then(() => {
+  domainMod = req('node:domain');
+  const p = domainMod.create();
+  const c = domainMod.create();
+  return p.run(() => c.run(() => Promise.resolve(2).then(() => {
+    firstInnerDomain = process.domain === c;
+    firstInnerStack = domainMod._stack.slice();
+    firstInnerStore = als.getStore();
+  })));
+}));
+assert.equal(firstInnerDomain, true);
+assert.equal(firstInnerStack.length, 1);
+assert.equal(firstInnerStore, 'dom-first');
+assert.equal(process.domain, null);
+assert.deepEqual(domainMod._stack, []);
+
+// Active hook with node:domain loaded: domains.resume must collapse [parent, child] -> [child]
+const dParent = domainMod.create();
+const dChild = domainMod.create();
+let domSeen, domStack, domStore;
+await als.run('dom-steady', () => dParent.run(() => dChild.run(() => Promise.resolve(3).then(() => {
+  domSeen = process.domain;
+  domStack = domainMod._stack.slice();
+  domStore = als.getStore();
+}))));
+assert.equal(domSeen, dChild);
+assert.deepEqual(domStack, [dChild]);
+assert.equal(domStore, 'dom-steady');
+assert.equal(process.domain, undefined);
+assert.deepEqual(domainMod._stack, []);
 
 hMain.disable();
 console.log('ok');

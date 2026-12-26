@@ -122,13 +122,7 @@ pub(super) fn next_id() -> Option<usize> {
 }
 
 pub(super) fn capture_context(vm: &mut Vm) -> Option<HostRoot> {
-    let atom = vm.state.async_context_atom & !ibex_vm::promise::PROMISE_HOOK_FLAG;
-    if atom == 0 {
-        return None;
-    }
-    let global = Value::from_object(vm.roots.intrinsics.global_obj);
-    let dispatch = ibex_vm::object::get_prop_by_atom(vm, global, atom);
-    Some(vm.pin_host_root(dispatch, 0))
+    ibex_vm::promise::current_async_context(vm).map(|d| vm.pin_host_root(d, 0))
 }
 
 #[unsafe(no_mangle)]

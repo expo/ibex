@@ -273,7 +273,8 @@ pub struct Vm {
     /// @ref LLP 0020.027#32-single-audited-dispatcher-cratesibex-seamsrcc_leafrs — per-VM leaf registry
     pub host_seam_registry: Option<Box<dyn core::any::Any>>,
     pub host_ext: crate::host::VmHostExt,
-    /// Bitmask of enabled `async_hooks` promise lifecycle events (`HOOK_*` in `promise/context.rs`).
+    /// Subscribed `async_hooks` promise events, one bit per event number. The VM reads only
+    /// `PROMISE_HOOK_RESOLVE`. The host needs the other events for IDs and scopes.
     #[cfg(feature = "host-async-context")]
     pub(crate) promise_hook_mask: u8,
     /// True when the next microtask job owns `roots.deferred_promise_hook` for its `after` call.
@@ -432,7 +433,7 @@ impl Vm {
             ta_subarray_clean_epoch: 0,
             uint8_array_proto: HeapPtr32::NULL, int32_array_proto: HeapPtr32::NULL, float64_array_proto: HeapPtr32::NULL,
             #[cfg(feature = "host-async-context")]
-            async_context_atom: 0,
+            async_context_flags: 0,
             #[cfg(ibex_direct_dispatch)]
             dispatch_window: [0; 3],
             fast_ext_fn: None,

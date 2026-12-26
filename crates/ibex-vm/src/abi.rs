@@ -1213,7 +1213,7 @@ pub struct VmState {
     /// Low end of the entered thread's native stack, and how much of it to keep free (0 if unknown).
     pub native_low: usize, pub native_reserve: usize,
     #[cfg(feature = "host-async-context")]
-    pub async_context_atom: u32, // Low 31 bits: context atom; bit 31: PROMISE_HOOK_FLAG (mask before lookup).
+    pub async_context_flags: u32, // Bit 0: async context active; bit 31: PROMISE_HOOK_FLAG.
     #[cfg(feature = "ssa-abi")]
     pub aot_edit_rows: *const AotEditRow,
     /// @ref LLP 0037.000#95 — weak IbexRelativeProof offsets, invalid when the key is zero.

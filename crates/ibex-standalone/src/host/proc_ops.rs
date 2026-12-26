@@ -591,8 +591,7 @@ pub fn dispatch_proc(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Valu
             }
             if args.get(1).and_then(|v| v.as_bool()) == Some(false) {
                 let mask = args.get(2).and_then(|v| v.as_f64()).map_or(0x0f, |n| n as u8);
-                ibex_vm::promise::set_promise_hook(vm, dispatch, mask)
-                    .map_err(|_| throw_io(vm, "Cannot install a promise lifecycle hook"))?;
+                ibex_vm::promise::set_promise_hook(vm, dispatch, mask);
                 return Ok(Value::UNDEFINED);
             }
             if let Some(&handler) = args.get(1) {
@@ -600,8 +599,7 @@ pub fn dispatch_proc(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Valu
                     .map_err(|_| throw_io(vm, "Cannot install a microtask failure handler"))?;
                 return Ok(Value::UNDEFINED);
             }
-            ibex_vm::promise::set_async_context(vm, dispatch)
-                .map_err(|_| throw_io(vm, "Cannot capture async context"))?;
+            ibex_vm::promise::set_async_context(vm, dispatch);
             Ok(Value::UNDEFINED)
         }
         OP_CALL_SITES if args.first().is_some_and(|v| v.is_object()) => super::call_sites::saved_sites(vm, args[0]),

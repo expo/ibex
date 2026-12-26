@@ -488,7 +488,7 @@ pub fn builtin_promise_catch_es2024(
 // ordinary then method. Recheck after each guest call.
 fn direct_chain(vm: &mut Vm, this: Value) -> bool {
     #[cfg(feature = "host-async-context")]
-    if vm.state.async_context_atom != 0 {
+    if vm.state.async_context_flags != 0 {
         return false;
     }
     !vm.heap.gc_stress

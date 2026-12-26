@@ -33,8 +33,8 @@ pub(crate) use context::{alloc_promise_with_parent, promise_hooks_active};
 use context::bind_context;
 #[cfg(feature = "host-async-context")]
 pub use context::{
-    PROMISE_HOOK_FLAG, leave_async_context, replace_async_context, set_async_context,
-    set_promise_hook,
+    PROMISE_HOOK_FLAG, current_async_context, leave_async_context, replace_async_context,
+    set_async_context, set_promise_hook,
 };
 
 const FAILURE_HANDLER: &str = "\0@microtaskFailure";
@@ -52,7 +52,7 @@ pub fn set_failure_handler(vm: &mut Vm, handler: Value) -> Result<(), OutOfMemor
 // drain can enter it without first entering the host's own module.
 pub fn queue_host_callback(vm: &mut Vm, callback: Value) -> Result<bool, OutOfMemory> {
     #[cfg(feature = "host-async-context")]
-    if vm.state.async_context_atom != 0 {
+    if vm.state.async_context_flags != 0 {
         return Ok(false);
     }
     if vm.state.fuel_remaining_u64 != u64::MAX
@@ -131,7 +131,7 @@ fn enqueue_next(vm: &mut Vm, job: MicrotaskJob) -> Result<(), OutOfMemory> {
 #[inline]
 pub(crate) fn enqueue_callback(vm: &mut Vm, job: MicrotaskJob) -> Result<(), OutOfMemory> {
     #[cfg(feature = "host-async-context")]
-    if vm.state.async_context_atom != 0 {
+    if (vm.state.async_context_flags & !PROMISE_HOOK_FLAG) != 0 {
         let mut scope = vm.root_scope();
         let arg = scope.root(job.arg);
         let child = (!job.child.is_null()).then(|| scope.root(Value::from_object(job.child)));
@@ -447,7 +447,7 @@ pub fn perform_promise_then(
     let state = unsafe { (*(scope.vm_ref().heap.ptr_to_raw(p_live) as *const PromiseCell)).header.aux() };
 
     #[cfg(feature = "host-async-context")]
-    if scope.vm_ref().state.async_context_atom != 0 {
+    if (scope.vm_ref().state.async_context_flags & !PROMISE_HOOK_FLAG) != 0 {
         if state != PROMISE_REJECTED {
             let cb = scope.get(h_f);
             let bound = bind_context(scope.vm(), cb)?;

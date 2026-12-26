@@ -36,7 +36,7 @@ int ibex_try_construct_promise_fast(
     uint64_t *out_res
 ) {
 #ifdef IBEX_HOST_ASYNC_CONTEXT
-    if (__builtin_expect((int32_t)vm->async_context_atom < 0, 0)) return 0;
+    if (__builtin_expect((int32_t)vm->async_context_flags < 0, 0)) return 0;
 #endif
     if (__builtin_expect(vm->gc_stress != 0u
         || vm->fuel_remaining_u64 != UINT64_MAX
