@@ -342,6 +342,8 @@ pub struct IbexJsiRuntime {
     pub plain_midturn_threshold: Cell<usize>,
     pub in_weak_sweep: Cell<bool>,
     pub in_gc: Rc<Cell<bool>>,
+    /// Cancellation tokens for live async prewarm jobs handed off to loaded modules in this runtime.
+    pub active_prewarm_cancels: RefCell<Vec<Arc<std::sync::atomic::AtomicBool>>>,
 }
 
 pub(crate) struct SweepGuard<'a>(&'a Cell<bool>, bool);
@@ -409,6 +411,7 @@ impl IbexJsiRuntime {
             plain_midturn_threshold: Cell::new(ext_min),
             in_weak_sweep: Cell::new(false),
             in_gc: Rc::new(Cell::new(false)),
+            active_prewarm_cancels: RefCell::new(Vec::new()),
         }
     }
 
@@ -1418,6 +1421,9 @@ pub fn detach_runtime_backref(vm: &mut Vm) {
 ///
 /// @ref LLP 0038#3-threading-and-re-entrancy -- ordered runtime teardown and handle sink closure
 pub fn destroy_runtime(mut boxed: Box<IbexJsiRuntime>) {
+    for cancel in boxed.active_prewarm_cancels.get_mut().drain(..) {
+        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     boxed.sink.close();
     boxed.active_vm.set(ptr::null_mut());
     boxed.cb_slab_base.set(ptr::null_mut());
