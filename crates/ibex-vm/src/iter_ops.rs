@@ -412,6 +412,19 @@ pub fn step_iterator_raw(vm: &mut Vm, this: Value) -> Result<Option<Value>, Valu
 
     match kind {
         IterKind::ArrayValues | IterKind::ArrayKeys | IterKind::ArrayEntries => {
+            // An element the array holds itself. Its length is never a script's getter.
+            if kind == IterKind::ArrayValues
+                && let Some(array) = crate::array_generic::is_array_cell(vm, target)
+                // SAFETY: the kind was just checked.
+                && unsafe { (*(vm.heap.ptr_to_raw(array) as *const ArrayCell)).props }.is_null()
+                && let Some(value) = crate::array::array_get_dense(vm, array, idx as usize)
+            {
+                // SAFETY: the shape check above found an iterator, and nothing here allocates.
+                unsafe {
+                    object_inline_slots_mut(vm.heap.cage_base(), iter_ptr)[1] = SmallValue::from_smi((idx + 1) as i32).unwrap();
+                }
+                return Ok(Some(value));
+            }
             let saved = vm.push_root(Value::from_object(iter_ptr));
             let r_tgt = vm.push_root(target);
             let ta_check = target
@@ -805,6 +818,14 @@ fn is_epoch_tracked_or_frozen_proto(vm: &Vm, obj: &ObjectCell) -> bool {
             && vm.shapes.is_immutable_proto(sh)
             && (obj.header.meta & (FLAG_FROZEN | FLAG_IMMUTABLE_PROTO))
                 == (FLAG_FROZEN | FLAG_IMMUTABLE_PROTO))
+}
+
+/// Whether `proto` is an ordinary object that inherits nothing, and that no script can change
+/// without a new `proto_epoch`.
+pub(crate) fn is_tracked_root_proto(vm: &Vm, proto: HeapPtr32) -> bool {
+    // SAFETY: a live cell, read as an object only once its kind says so.
+    let cell = unsafe { &*(vm.heap.ptr_to_raw(proto) as *const ObjectCell) };
+    cell.header.kind() == Some(CellKind::Object) && cell.proto.is_null() && is_epoch_tracked_or_frozen_proto(vm, cell)
 }
 
 /// Side-effect-free data-property walk over plain `ObjectCell` prototype chains, additionally
