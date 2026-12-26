@@ -107,3 +107,50 @@ const run = async (action, options) => {
         "ok\n",
     );
 }
+
+// @ref LLP 0019.003#5-http-server — Hyper keeps trailers that arrive after
+// the reply until the next request. The upload has to end without one.
+#[test]
+fn trailers_after_the_reply_end_the_upload() {
+    check_http_client(
+        "late_trailers.cjs",
+        r#"const assert = require('node:assert/strict');
+const {once} = require('node:events');
+const http = require('node:http');
+const net = require('node:net');
+const wait = ms => new Promise(done=>setTimeout(done,ms));
+const run = async (parts, expected) => {
+  const server = http.createServer((req,res)=>{
+    let body = '';
+    req.on('data',chunk=>{ body += chunk; if (body==='x') res.end('ok'); });
+    req.on('end',()=>server.emit('ended',[body,req.rawTrailers])).on('error',()=>{});
+    req.on('aborted',()=>server.emit('ended','aborted'));
+  });
+  server.listen(0,'127.0.0.1');
+  await once(server,'listening');
+  const client = net.connect(server.address().port,'127.0.0.1');
+  client.on('error',()=>{});
+  client.write('POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx\r\n');
+  await once(client,'data');
+  const ended = once(server,'ended');
+  for (const part of parts) { client.write(part); await wait(1); }
+  assert.deepEqual((await ended)[0],expected);
+  // The connection is idle, so this does not wait for its timeout.
+  server.close();
+  await once(server,'close');
+};
+(async()=>{
+  setTimeout(()=>process.exit(2),4000);
+  const end = '0\r\nX-Sum: 1\r\nx-sum: 2\r\n\r\n', fields = ['X-Sum','1','x-sum','2'];
+  await run([end],['x',fields]);
+  await run([...'2\r\nyz\r\n'+end],['xyz',fields]);
+  // Data that looks like the end is not the end.
+  const data = '0\r\nA: 1\r\n\r\n';
+  await run(['b\r\n'+data+'\r\n',end],['x'+data,fields]);
+  await run(['0\r\nA b: 1\r\n\r\n'],'aborted');
+  console.log('ok');
+  process.exit();
+})();"#,
+        "ok\n",
+    );
+}

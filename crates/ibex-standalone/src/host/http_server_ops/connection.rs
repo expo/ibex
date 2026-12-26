@@ -415,6 +415,7 @@ impl AsyncRead for Tracked {
     ) -> Poll<io::Result<()>> {
         let this = &mut *self;
         let mut pipe = this.pipeline.lock().unwrap();
+        pipe.next_read();
         if pipe.stopped() || pipe.awaiting_close() {
             return Poll::Pending;
         }
