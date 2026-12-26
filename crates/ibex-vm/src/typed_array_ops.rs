@@ -272,18 +272,10 @@ pub fn builtin_typed_array_set(
                         typed_array_set_val(scope.vm(), dp, offset + i, v)?;
                     }
                 } else if s_buf == d_buf {
-                    let mut tmp = Vec::with_capacity(src_len);
-                    for i in 0..src_len {
-                        tmp.push(typed_array_get_f64(vm, src, i));
-                    }
-                    for (i, n) in tmp.into_iter().enumerate() {
-                        typed_array_set_f64(vm, dst, offset + i, n);
-                    }
+                    let numbers = elements::numbers(vm, src, src_len);
+                    elements::store_numbers(vm, dst, offset, &numbers);
                 } else {
-                    for i in 0..src_len {
-                        let n = typed_array_get_f64(vm, src, i);
-                        typed_array_set_f64(vm, dst, offset + i, n);
-                    }
+                    elements::convert(vm, src, dst, offset, src_len);
                 }
                 return Ok(Value::UNDEFINED);
             }
@@ -397,7 +389,7 @@ pub fn builtin_typed_array_fill(
                 #[cfg(feature = "shared-memory")]
                 crate::typed_array_shared::ta_shared_fill_u8(scope.vm_ref(), ta, start, end - start, b);
             }
-        } else {
+        } else if !scope.get(h_cv).as_f64().is_some_and(|n| elements::fill(scope.vm_ref(), ptr, start, end - start, n)) {
             for i in start..end {
                 let p = scope.get_ptr(h_this);
                 let cv = scope.get(h_cv);
@@ -538,6 +530,14 @@ pub fn builtin_typed_array_to_reversed(vm: &mut Vm, this_val: Value) -> Result<V
     })?;
     let r_out = vm.push_root(Value::from_object(out));
     let bigint = crate::typed_array::is_bigint_typed_array(kind);
+    if !bigint {
+        let (src, dst) = (vm.root_at(saved).as_ptr().unwrap(), out);
+        elements::convert(vm, src, dst, 0, len);
+        if elements::reverse(vm, dst, len) {
+            vm.pop_roots(saved);
+            return Ok(Value::from_object(dst));
+        }
+    }
     for i in 0..len {
         let src_live = vm.root_at(saved).as_ptr().unwrap();
         if bigint {
@@ -590,47 +590,10 @@ pub fn builtin_typed_array_to_sorted(
         );
     }
     let saved = vm.push_root(this_val);
-    let r_cmp = vm.push_root(cmp_fn);
     let src_live = vm.root_at(saved).as_ptr().unwrap();
-    let mut vals: Vec<f64> = (0..len)
-        .map(|i| typed_array_get_f64(vm, src_live, i))
-        .collect();
-    if cmp_fn.is_undefined() {
-        // ECMA-262 CompareTypedArrayElements: -0 < +0, NaN sorts last.
-        vals.sort_by(|a, b| {
-            if a.is_nan() && b.is_nan() {
-                core::cmp::Ordering::Equal
-            } else if a.is_nan() {
-                core::cmp::Ordering::Greater
-            } else if b.is_nan() {
-                core::cmp::Ordering::Less
-            } else if *a == 0.0 && *b == 0.0 {
-                a.is_sign_positive().cmp(&b.is_sign_positive())
-            } else {
-                a.partial_cmp(b).unwrap_or(core::cmp::Ordering::Equal)
-            }
-        });
-    } else {
-        for i in 1..vals.len() {
-            let mut j = i;
-            while j > 0 {
-                let cb = vm.root_at(r_cmp);
-                let r = vm
-                    .call_value(
-                        cb,
-                        Value::UNDEFINED,
-                        &[Value::from_f64(vals[j - 1]), Value::from_f64(vals[j])],
-                    )
-                    .inspect_err(|_| vm.pop_roots(saved))?;
-                let cn = crate::coerce::to_number(vm, r).inspect_err(|_| vm.pop_roots(saved))?;
-                if cn > 0.0 {
-                    vals.swap(j - 1, j);
-                    j -= 1;
-                } else {
-                    break;
-                }
-            }
-        }
+    let mut vals = elements::numbers(vm, src_live, len);
+    if !cmp_fn.is_undefined() {
+        crate::typed_array_methods::sort_numbers_by(vm, &mut vals, cmp_fn).inspect_err(|_| vm.pop_roots(saved))?;
     }
     let out = alloc_typed_array(vm, kind, len).map_err(|_| {
         vm.pop_roots(saved);
@@ -638,8 +601,9 @@ pub fn builtin_typed_array_to_sorted(
     })?;
     let r_out = vm.push_root(Value::from_object(out));
     let dst_live = vm.root_at(r_out).as_ptr().unwrap();
-    for (i, v) in vals.into_iter().enumerate() {
-        typed_array_set_f64(vm, dst_live, i, v);
+    elements::store_numbers(vm, dst_live, 0, &vals);
+    if cmp_fn.is_undefined() {
+        elements::sort(vm, dst_live, len);
     }
     let res = vm.root_at(r_out);
     vm.pop_roots(saved);

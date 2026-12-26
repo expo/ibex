@@ -114,6 +114,9 @@ pub(crate) fn array_numbers(vm: &mut Vm, src: Value) -> Option<Vec<f64>> {
     if len > 1 << 20 {
         return None;
     }
+    if let Some(numbers) = crate::array::packed_doubles(vm, ptr) {
+        return Some(numbers.to_vec());
+    }
     (0..len).map(|i| crate::array::array_get_dense(vm, ptr, i)?.as_f64()).collect()
 }
 

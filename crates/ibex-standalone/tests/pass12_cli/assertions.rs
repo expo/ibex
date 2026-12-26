@@ -313,6 +313,7 @@ fn fast_paths_match_the_paths_they_replace() {
         "object-spread.mjs",
         "sloppy-stores.cjs",
         "typed-array-copies.mjs",
+        "typed-array-elements.mjs",
     ] {
         let file = format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
         let out = crate::compat::trusted(Command::new(ibex_bin())).arg(file).output().unwrap();

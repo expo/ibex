@@ -41,6 +41,18 @@ int ibex_try_iter_next_raw(
         const uint8_t *arr = cage + (tgt_sv & ~7u);
         uint64_t ahdr; memcpy(&ahdr, arr, 8);
         uint32_t ameta = (uint32_t)ahdr, alen = (uint32_t)(ahdr >> 32);
+        if (__builtin_expect((ameta & 0xffu) == CELL_TYPED_ARRAY, 0)) {
+#ifdef IBEX_INLINE_ITER_NEXT
+            return ibex_try_iter_next_raw(vm, cage, iter_v, next_v, out_val);
+#else
+            /* @ref LLP 0019.003#32-binary-data — Rust takes the end, BigInts, half floats,
+             * and views whose buffer is shared, resizable or detached. */
+            uint32_t at = ((isl[1] & 7u) == STAG_SMI) ? (uint32_t)((int32_t)isl[1] >> 3) : 0u;
+            if (at >= alen || !inline_ta_get(vm, cage, arr, ameta, at, out_val)) return 0;
+            isl[1] = ((at + 1u) << 3) | STAG_SMI;
+            return 1;
+#endif
+        }
         uint32_t st_off, props; memcpy(&st_off, arr + 12, 4); memcpy(&props, arr + 16, 4);
         if ((ameta & (0xffu | FLAG_ARRAY_HAS_INDEX_PROPS)) != CELL_ARRAY || props != 0u || (ameta >> 16) > 2u) return 0;
         uint32_t idx = ((isl[1] & 7u) == STAG_SMI) ? (uint32_t)((int32_t)isl[1] >> 3) : 0u;

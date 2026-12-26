@@ -5,6 +5,7 @@
 //! ordinary Array, and array-like sources in `TypedArray.prototype.set` including overlapping
 //! same-buffer copies.
 
+pub(crate) mod elements;
 pub(crate) mod half;
 
 use crate::object::{array_len, get_prop_result, to_int32, value_to_number};
@@ -575,42 +576,22 @@ pub fn typed_array_effective_byte_len(vm: &Vm, ta: &TypedArrayCell) -> usize {
 #[inline]
 pub fn typed_array_get_f64(vm: &Vm, ta_ptr: HeapPtr32, idx: usize) -> f64 {
     let ta = unsafe { &*(vm.heap.ptr_to_raw(ta_ptr) as *const TypedArrayCell) };
-    if idx >= typed_array_effective_len(vm, ta) {
-        return f64::NAN;
+    if let Some(n) = elements::load(vm, ta, idx) {
+        return n;
     }
-    let aux = ta.header.aux();
-    let Some(es) = typed_array_kind_from_u16(aux).map(typed_array_elem_size) else {
-        return f64::NAN;
-    };
-    let Some(p) = idx
-        .checked_mul(es)
-        .and_then(|off| ta_resolve_bytes_ro(vm, ta, off, es))
-    else {
-        #[cfg(feature = "shared-memory")]
-        if vm.heap.ept.is_shared_buffer(ta.ept_handle) {
-            return crate::typed_array_shared::ta_shared_get_f64(vm, ta, idx);
-        }
-        return f64::NAN;
-    };
-    unsafe {
-        match aux {
-            0 | 2 => *p as f64,
-            1 => *(p as *const i8) as f64,
-            3 => core::ptr::read_unaligned(p as *const i16) as f64,
-            4 => core::ptr::read_unaligned(p as *const u16) as f64,
-            5 => core::ptr::read_unaligned(p as *const i32) as f64,
-            6 => core::ptr::read_unaligned(p as *const u32) as f64,
-            7 => core::ptr::read_unaligned(p as *const f32) as f64,
-            8 => core::ptr::read_unaligned(p as *const f64),
-            11 => half::unpack(core::ptr::read_unaligned(p as *const u16)),
-            _ => f64::NAN,
-        }
+    #[cfg(feature = "shared-memory")]
+    if idx < typed_array_effective_len(vm, ta) && vm.heap.ept.is_shared_buffer(ta.ept_handle) {
+        return crate::typed_array_shared::ta_shared_get_f64(vm, ta, idx);
     }
+    f64::NAN
 }
 
 #[inline]
 pub fn typed_array_get_val(vm: &mut Vm, ta_ptr: HeapPtr32, idx: usize) -> Result<Value, Value> {
     let ta = unsafe { &*(vm.heap.ptr_to_raw(ta_ptr) as *const TypedArrayCell) };
+    if let Some(n) = elements::load(vm, ta, idx) {
+        return Ok(Value::from_f64(n));
+    }
     if idx >= typed_array_effective_len(vm, ta) {
         return Ok(Value::UNDEFINED);
     }
@@ -658,11 +639,13 @@ pub fn typed_array_set_val(
     idx: usize,
     val: Value,
 ) -> Result<(), Value> {
-    let aux = unsafe {
-        (*(vm.heap.ptr_to_raw(ta_ptr) as *const TypedArrayCell))
-            .header
-            .aux()
-    };
+    let ta = unsafe { &*(vm.heap.ptr_to_raw(ta_ptr) as *const TypedArrayCell) };
+    if let Some(n) = val.as_f64()
+        && elements::store(vm, ta, idx, n)
+    {
+        return Ok(());
+    }
+    let aux = ta.header.aux();
     if aux == 9 || aux == 10 {
         let saved = vm.push_root(Value::from_object(ta_ptr));
         let u = to_bigint_u64(vm, val).inspect_err(|_| vm.pop_roots(saved))?;
@@ -728,54 +711,12 @@ pub fn typed_array_get(vm: &Vm, ta_ptr: HeapPtr32, idx: usize) -> Value {
 #[inline]
 pub fn typed_array_set_f64(vm: &Vm, ta_ptr: HeapPtr32, idx: usize, n: f64) {
     let ta = unsafe { &*(vm.heap.ptr_to_raw(ta_ptr) as *const TypedArrayCell) };
-    if idx >= typed_array_effective_len(vm, ta) {
+    if elements::store(vm, ta, idx, n) {
         return;
     }
-    let aux = ta.header.aux();
-    let Some(es) = typed_array_kind_from_u16(aux).map(typed_array_elem_size) else {
-        return;
-    };
-    let Some(p) = idx
-        .checked_mul(es)
-        .and_then(|off| ta_resolve_bytes_rw(vm, ta, off, es))
-    else {
-        #[cfg(feature = "shared-memory")]
-        if vm.heap.ept.is_shared_buffer(ta.ept_handle) {
-            crate::typed_array_shared::ta_shared_set_f64(vm, ta, idx, n);
-        }
-        return;
-    };
-    unsafe {
-        match aux {
-            0 => *p = to_int32(n) as u8,
-            1 => *(p as *mut i8) = to_int32(n) as i8,
-            2 => *p = n.clamp(0.0, 255.0).round_ties_even() as u8,
-            3 => core::ptr::write_unaligned(p as *mut i16, to_int32(n) as i16),
-            4 => core::ptr::write_unaligned(p as *mut u16, to_int32(n) as u16),
-            5 => core::ptr::write_unaligned(p as *mut i32, to_int32(n)),
-            6 => core::ptr::write_unaligned(p as *mut u32, to_int32(n) as u32),
-            7 => core::ptr::write_unaligned(p as *mut f32, n as f32),
-            8 => core::ptr::write_unaligned(p as *mut f64, n),
-            11 => core::ptr::write_unaligned(p as *mut u16, half::pack(n)),
-            _ => {}
-        }
-    }
-}
-
-/// Fill a fresh array, whose length and buffer cannot change underneath the loop.
-fn store_numbers(vm: &Vm, ta_ptr: HeapPtr32, numbers: &[f64]) {
-    let ta = unsafe { &*(vm.heap.ptr_to_raw(ta_ptr) as *const TypedArrayCell) };
-    if matches!(ta.header.aux(), 0 | 1)
-        && typed_array_effective_len(vm, ta) == numbers.len()
-        && let Some(p) = ta_resolve_bytes_rw(vm, ta, 0, numbers.len())
-    {
-        for (i, &n) in numbers.iter().enumerate() {
-            unsafe { *p.add(i) = to_int32(n) as u8 };
-        }
-        return;
-    }
-    for (i, &n) in numbers.iter().enumerate() {
-        typed_array_set_f64(vm, ta_ptr, i, n);
+    #[cfg(feature = "shared-memory")]
+    if idx < typed_array_effective_len(vm, ta) && vm.heap.ept.is_shared_buffer(ta.ept_handle) {
+        crate::typed_array_shared::ta_shared_set_f64(vm, ta, idx, n);
     }
 }
 
@@ -939,7 +880,9 @@ pub fn alloc_ta_from_arg(
                         true
                     } else { false }
                 } else { n == 0 };
-                if !fast_copied {
+                if !fast_copied && !is_bigint_typed_array(kind) {
+                    elements::convert(vm, src_live, dst_live, 0, n);
+                } else if !fast_copied {
                     for i in 0..n {
                         let sl = vm.root_at(saved).as_ptr().unwrap();
                         let v = typed_array_get_val(vm, sl, i).inspect_err(|_| vm.pop_roots(saved))?;
@@ -957,7 +900,7 @@ pub fn alloc_ta_from_arg(
                 {
                     let ta = alloc_typed_array(vm, kind, numbers.len())
                         .map_err(|_| vm.make_range_error("Out of memory"))?;
-                    store_numbers(vm, ta, &numbers);
+                    elements::store_numbers(vm, ta, 0, &numbers);
                     return Ok(Value::from_object(ta));
                 }
                 let saved = vm.push_root(first);
