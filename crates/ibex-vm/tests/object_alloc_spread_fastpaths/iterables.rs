@@ -387,3 +387,58 @@ fn prototype_walk_respects_hard_limit_and_overdraw_cap() {
         assert!(vm.resume_with_fuel(4096).is_err());
     }
 }
+
+// Each script changes what `Array.from` may read directly. The answers are Node's.
+// @ref LLP 0024.001#21-full-chain-validated-epoch-guard-in-vmstate-iter_proto_clean_epoch
+#[test]
+fn array_from_notices_changes_during_the_call() {
+    let ibc = compile_js(
+        r#"
+        const steps = Object.getPrototypeOf([].values()), next = steps.next;
+        const show = f => { try { return [f()].flat().map(String).join(); } catch (e) { return e.name ?? e; } };
+        const like = (add) => { const o = {length: 3}; return Array.from(o, (v, i) => { if (i === 0) add(o); return v; }); };
+        print(show(() => like(() => {})), show(() => like(o => { o[2] = "own"; })),
+              show(() => like(o => Object.setPrototypeOf(o, {1: "swapped"}))),
+              show(() => like(() => { Object.prototype[1] = "late"; })),
+              show(() => Array.from({length: 2})), show(() => Array.from({length: 2, 0: "a"})));
+        delete Object.prototype[1];
+        print(show(() => Array.from({length: 2})), show(() => Object.keys(Array.from({length: 2}))),
+              show(() => Array.from(Object.assign(Object.create({1: "b"}), {length: 2}))));
+        const boxed = new String("ab");
+        boxed[Symbol.iterator] = undefined;
+        print(show(() => Array.from(boxed)), show(() => Array.from(boxed, c => c + c)));
+        const grown = [1, 2], cut = [1, 2, 3], live = new Set([1, 2]);
+        print(show(() => Array.from(grown, x => { if (x < 3) grown.push(x + 2); return x; })),
+              show(() => Array.from(cut, x => { cut.length = 2; return x; })),
+              show(() => Array.from(live, x => { live.delete(x); if (x < 3) live.add(x + 2); return x; })),
+              show(() => Array.from([1, , 3], x => x)), show(() => Array.from("a😀", (c, i) => c + i)));
+        let count = 0;
+        steps.return = () => { ++count; return {}; };
+        print(show(() => Array.from([1, 2], () => { throw "mapper"; })), count);
+        delete steps.return;
+        print(show(() => Array.from([1, 2, 3], x => { steps.next = () => ({done: true}); return x; })), show(() => Array.from([1], x => x)));
+        steps.next = next;
+        class Sub extends Array {}
+        function Fixed() { return Object.freeze([]); }
+        print(Sub.from({length: 2}, (_, i) => i) instanceof Sub, show(() => Sub.from([4, 5])), show(() => Array.from.call(Fixed, [1])),
+              show(() => Array.from({length: 2}, function (v, i) { return this.base + i + arguments.length; }, {base: 5})),
+              show(() => Array.from({length: 1}, class {})), show(() => Array.from(["1", "2", "3"], parseInt)));
+        const self = () => Array.from({length: 1}, self);
+        print(show(self), Array.from({length: 3000}, (_, i) => ({i})).reduce((n, o) => n + o.i, 0), Array.from({length: 3000}).length);
+        "#,
+    );
+    let expected = "undefined,undefined,undefined undefined,undefined,own undefined,swapped,undefined undefined,late,undefined undefined,late a,late\n\
+                    undefined,undefined 0,1 undefined,b\n\
+                    a,b aa,bb\n\
+                    1,2,3,4 1,2 1,2,3,4 1,undefined,3 a0,😀1\n\
+                    mapper 1\n\
+                    1,2,3 \n\
+                    true 4,5 TypeError 7,8 TypeError 1,NaN,NaN\n\
+                    RangeError 4498500 3000";
+    let normal = run_vm(&ibc, false, false);
+    assert_eq!(normal.0, expected);
+    assert_eq!(run_vm(&ibc, true, false), normal);
+    for grant in [1, 7, 503, 8192] {
+        assert_eq!(run_vm_stepped(&ibc, grant, false), normal, "{grant}");
+    }
+}

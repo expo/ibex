@@ -421,7 +421,7 @@ pub fn array_get(vm: &Vm, arr_ptr: HeapPtr32, idx: usize) -> Value {
     Value::UNDEFINED
 }
 
-fn array_transition_double_to_values(
+pub(crate) fn array_transition_double_to_values(
     vm: &mut Vm,
     arr_ptr: HeapPtr32,
     new_kind: ElementsKind,

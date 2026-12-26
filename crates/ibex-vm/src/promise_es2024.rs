@@ -492,7 +492,7 @@ fn direct_chain(vm: &mut Vm, this: Value) -> bool {
         && vm.state.gc_stress == 0
         && vm.profiler.is_none()
         && vm.deadline.is_none()
-        && vm.interrupt_handle().is_none()
+        && !vm.interrupt_requested()
         && vm.state.fuel_remaining_u64 == u64::MAX
         && is_plain_promise_cell(vm, this)
         && crate::object_fast::is_promise_combinator_clean(vm)

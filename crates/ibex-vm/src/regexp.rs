@@ -154,7 +154,7 @@ pub struct CharClass {
     pub negated: bool,
     pub ascii_bits: [u64; 2], // Fast 128-bit ASCII lookup table!
     /// The whole answer for units below 256 under the flags of the program.
-    pub(crate) latin1: [u64; 4],
+    pub(crate) latin1: crate::simd_scan::ByteSet,
     pub ranges: Vec<(u16, u16)>,
     pub astral_ranges: Vec<(u32, u32)>,
     /// Sorted, disjoint canonical code-point ranges (`>= 128`) built once at compile time for `/i` and `/iu`.

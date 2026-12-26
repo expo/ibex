@@ -30,6 +30,7 @@ pub mod dataview;
 pub mod date;
 pub mod descriptor;
 mod array_bulk;
+mod array_from;
 mod direct_iter;
 pub mod diagnostics;
 #[cfg(ibex_direct_dispatch)]

@@ -450,7 +450,7 @@ pub fn json_stringify_full(
             String::new()
         };
 
-        let use_fast = matches!(rep_mode, JsonReplacer::None) && gap.is_empty();
+        let use_fast = matches!(rep_mode, JsonReplacer::None);
         let val_live = scope.get_local(h_val).value();
         if use_fast {
             let a_to_json = scope.vm().roots.atoms.intern("toJSON");
@@ -496,6 +496,12 @@ pub fn json_stringify_full(
                 release_stringify_scratch(FastStringifyScratch { buf, ..scratch });
                 return Ok(None);
             }
+            // No script runs between the parts of the text, so indenting can wait until all of it is there.
+            if !gap.is_empty() {
+                let text = indent_json(&buf, gap.as_bytes());
+                release_stringify_scratch(FastStringifyScratch { buf, ..scratch });
+                return Ok(Some((text, all_ascii && gap.is_ascii(), None)));
+            }
             if buf.len() <= ibex_heap::LARGE_PAYLOAD_THRESHOLD.saturating_sub(32) {
                 let ptr = if all_ascii || crate::string::is_all_ascii(&buf) {
                     unsafe { scope.vm().alloc_pure_ascii_fast(&buf) }
@@ -511,7 +517,7 @@ pub fn json_stringify_full(
             return Ok(Some((buf, all_ascii, None)));
         }
 
-        // General path with replacer and/or space indentation
+        // General path with a replacer
         let op = scope.vm_ref().roots.intrinsics.object_proto;
         let wrapper = alloc_object_with_proto(scope.vm(), op, 2)
             .map_err(|_| scope.vm().make_range_error("out of memory"))?;
@@ -563,6 +569,69 @@ pub fn json_stringify_full(
     }
     .map_err(|_| scope.vm().make_range_error("out of memory"))?;
     Ok(Value::from_string(ptr))
+}
+
+/// `extend_from_slice` without a call to `memcpy` for up to 16 bytes.
+#[inline]
+fn append_short(out: &mut Vec<u8>, bytes: &[u8]) {
+    if let (Some(&head), Some(&tail), true) = (bytes.first_chunk::<8>(), bytes.last_chunk::<8>(), bytes.len() <= 16) {
+        let start = out.len();
+        out.extend_from_slice(&head);
+        out.extend_from_slice(&tail);
+        // The two halves overlap by what the bytes fall short of 16.
+        out.copy_within(start + 8.., start + bytes.len() - 8);
+        out.truncate(start + bytes.len());
+    } else if bytes.len() < 8 {
+        for &byte in bytes {
+            out.push(byte);
+        }
+    } else {
+        out.extend_from_slice(bytes);
+    }
+}
+
+/// Indent compact JSON text by `gap`.
+/// @ref LLP 0007.011#21-jsonparse--jsonstringify-fast-paths-cratesibex-vmsrcjsonrs-json_stringifyrs-vmrs — indent after all script has run
+fn indent_json(text: &[u8], gap: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(text.len() + text.len() / 2);
+    let mut line = vec![b'\n'];
+    // The bytes from `kept` to `at` are still to be copied.
+    let (mut kept, mut at) = (0, 0);
+    while at < text.len() {
+        let byte = text[at];
+        at += 1;
+        match byte {
+            b'"' => {
+                while text[at] != b'"' {
+                    at += 1 + usize::from(text[at] == b'\\');
+                }
+                at += 1;
+            }
+            b'{' | b'[' if matches!(text[at], b'}' | b']') => at += 1,
+            b'{' | b'[' | b',' => {
+                if byte != b',' {
+                    line.extend_from_slice(gap);
+                }
+                append_short(&mut out, &text[kept..at]);
+                append_short(&mut out, &line);
+                kept = at;
+            }
+            b'}' | b']' => {
+                line.truncate(line.len() - gap.len());
+                append_short(&mut out, &text[kept..at - 1]);
+                append_short(&mut out, &line);
+                kept = at - 1;
+            }
+            b':' => {
+                append_short(&mut out, &text[kept..at]);
+                out.push(b' ');
+                kept = at;
+            }
+            _ => {}
+        }
+    }
+    out.extend_from_slice(&text[kept..]);
+    out
 }
 
 struct PrettyCtx<'r> {
