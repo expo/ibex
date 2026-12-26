@@ -119,32 +119,44 @@ export function init(host, handle) {
   // @ref LLP 0019.003#3-built-in-identity-and-discovery — packages also
   // construct errors by inheriting Error.prototype and capturing a stack.
   // Never force a user prepareStackTrace hook or user getter during inspection.
-  function errorText(value, text, level = 0) {
-    if (value === null || typeof value !== "object" || host.isProxy(value)) return text;
+  function errorHeader(value, native = false) {
+    if (value === null || typeof value !== "object" || host.isProxy(value)) return;
     const desc = Object.getOwnPropertyDescriptor(value,"message");
-    if (desc ? typeof desc.value !== "string" || desc.enumerable : !host.isNativeError(value)) return text;
+    if (desc ? typeof desc.value !== "string" || desc.enumerable : !native && !host.isNativeError(value)) return;
     const msg = desc ? desc.value : "";
-    let name;
+    let name, found = native;
     for (let obj = value, i = 0; obj && i < 32; obj = Object.getPrototypeOf(obj), i++) {
       if (host.isProxy(obj)) break;
       name ??= Object.getOwnPropertyDescriptor(obj,"name");
-      if (obj !== errorProto) continue;
-      const stack = Object.getOwnPropertyDescriptor(value,"stack");
-      const label = typeof name?.value === "string" ? name.value : "Error";
-      const baseTitle = label + (msg ? ": " + msg : "");
-      const cached = stack?.value ?? stacks.get(stack?.get) ?? stackFormatters.get(stack?.get)?.(baseTitle);
-      const title = typeof cached === "string" ? cached : baseTitle;
-      const fields = text.indexOf("{");
-      const suffix = fields < 0 || text.endsWith("{}") ? "" : " " + text.slice(fields);
-      const out = (title + suffix).slice(0,32768);
-      return level ? out.replace(/\n/g,"\n"+"  ".repeat(level)).slice(0,32768) : out;
+      if (obj === errorProto) { found = true; break; }
     }
-    return text;
+    if (!found) return;
+    const stack = Object.getOwnPropertyDescriptor(value,"stack");
+    const label = typeof name?.value === "string" ? name.value : "Error";
+    const baseTitle = label + (msg ? ": " + msg : "");
+    const cached = stack?.value ?? stacks.get(stack?.get) ?? stackFormatters.get(stack?.get)?.(baseTitle);
+    const title = typeof cached === "string" && cached ? cached : baseTitle;
+    return { title, label, hideStack: typeof stack?.value === "string" && !!stack.value };
+  }
+  function errorText(value, text, level = 0) {
+    const info = errorHeader(value);
+    if (!info) return text;
+    const fields = text.indexOf("{");
+    const suffix = fields < 0 || text.endsWith("{}") ? "" : " " + text.slice(fields);
+    const out = (info.title + suffix).slice(0,32768);
+    return level ? out.replace(/\n/g,"\n"+"  ".repeat(level)).slice(0,32768) : out;
   }
   const customInspect = Symbol.for("nodejs.util.inspect.custom");
   const simple = /^[ -&(-[\]-~]*$/, identifier = /^[a-zA-Z_$][\w$]*$/, arrayIndex = /^(0|[1-9]\d*)$/;
   const mapSize = Object.getOwnPropertyDescriptor(Map.prototype,"size").get;
   const setSize = Object.getOwnPropertyDescriptor(Set.prototype,"size").get;
+  const dateTime = Date.prototype.getTime, dateISO = Date.prototype.toISOString;
+  const taProto = Object.getPrototypeOf(Uint8Array.prototype);
+  const taLength = Object.getOwnPropertyDescriptor(taProto,"length").get;
+  const taTag = Object.getOwnPropertyDescriptor(taProto,Symbol.toStringTag).get;
+  const taByteLength = Object.getOwnPropertyDescriptor(taProto,"byteLength").get;
+  const taByteOffset = Object.getOwnPropertyDescriptor(taProto,"byteOffset").get;
+  const taBuffer = Object.getOwnPropertyDescriptor(taProto,"buffer").get;
   const errorFormatter = Object.getOwnPropertyDescriptor(errorProto,customInspect)?.get;
   function inspectHook(value) {
     const hook = host.inspectHook(value,customInspect);
@@ -341,8 +353,14 @@ export function init(host, handle) {
       const cursor = kind >= 3 && kind <= 6;
       const isPromise = kind === 9;
       const isGenerator = kind === 11;
+      const isDate = kind === 15;
+      const isRegExp = kind === 16;
+      const isTypedArray = kind === 17;
+      const errInfo = kind === 18 ? errorHeader(val,true) : kind === 0 && !array && !fn ? errorHeader(val) : undefined;
       const genTag = isGenerator ? findTag(val) : undefined;
-      const size = array ? val.length : isCollection ? Reflect.apply(kind === 1 ? mapSize : setSize,val,[]) : 0;
+      const taBase = isTypedArray ? Reflect.apply(taTag,val,[]) : "";
+      const size = array ? val.length : isTypedArray ? Reflect.apply(taLength,val,[]) :
+        isCollection ? Reflect.apply(kind === 1 ? mapSize : setSize,val,[]) : 0;
       let tag = "";
       if (fn) {
         const label = Object.getOwnPropertyDescriptor(val,"name")?.value;
@@ -370,6 +388,19 @@ export function init(host, handle) {
       } else if (isPromise) {
         tag = !proto ? "[Promise: null prototype]" :
           name && name !== "Promise" ? name+" [Promise]" : "Promise";
+      } else if (isDate) {
+        const ms = Reflect.apply(dateTime,val,[]);
+        const stamp = Number.isNaN(ms) ? "Invalid Date" : Reflect.apply(dateISO,val,[]);
+        tag = (!proto ? "[Date: null prototype] " : name && name !== "Date" ? name+" " : "") + stamp;
+      } else if (isRegExp) {
+        const raw = host.inspect(val,0,false);
+        tag = (!proto ? "[RegExp: null prototype] " : name && name !== "RegExp" ? name+" " : "") +
+          (colors ? sgr(31)+raw+sgr(39) : raw);
+      } else if (isTypedArray) {
+        tag = !proto ? "["+taBase+"("+size+"): null prototype]" :
+          name && name !== taBase ? name+"("+size+") ["+taBase+"]" : taBase+"("+size+")";
+      } else if (errInfo) {
+        tag = level ? errInfo.title.replace(/\n/g,"\n"+"  ".repeat(level)).slice(0,32768) : errInfo.title;
       } else if (isGenerator) {
         if (!proto) tag = genTag ? "[Object: null prototype] ["+genTag+"]" : "[Object: null prototype]";
         else tag = (name || "Object") + (genTag && genTag !== name ? " ["+genTag+"]" : "");
@@ -380,12 +411,16 @@ export function init(host, handle) {
       // Dense indices live outside an array's property slots. Never
       // materialize a key list proportional to the length of a large array.
       let keys;
-      if (array) {
+      if (array || isTypedArray) {
         keys = host.viewNames(val).filter(k => !arrayIndex.test(k) || +k >= size);
-        if (showHidden) keys.unshift("length");
+        if (array && showHidden) keys.unshift("length");
       } else {
         if (fn && showHidden) Object.getOwnPropertyDescriptor(val,"prototype");
         keys = showHidden ? Object.getOwnPropertyNames(val) : Object.keys(val);
+      }
+      if (errInfo && !showHidden) {
+        if (errInfo.hideStack) keys = keys.filter(k => k !== "stack");
+        if (Object.hasOwn(val,"cause") && !keys.includes("cause")) keys.push("cause");
       }
       for (const key of Object.getOwnPropertySymbols(val))
         if (showHidden || Object.getOwnPropertyDescriptor(val,key)?.enumerable) keys.push(key);
@@ -399,8 +434,12 @@ export function init(host, handle) {
           return false;
         });
       }
-      if (level > maxDepth && (size || keys.length || cursor || isPromise)) {
+      if (level > maxDepth && (size || keys.length || cursor || isPromise || isTypedArray || isRegExp)) {
         if (fn) return paint(tag,"special");
+        if (isRegExp) return tag;
+        if (isDate) return paint(!proto ? "[Date: null prototype]" : "["+(name || "Date")+"]","special");
+        if (isTypedArray) return paint(!proto ? "["+taBase+": null prototype]" : "["+(name && name !== taBase ? name+" ["+taBase+"]" : taBase)+"]","special");
+        if (errInfo) return paint(!proto ? "[Error: null prototype]" : "["+(name && name !== "Object" ? name : errInfo.label)+"]","special");
         if (cursor) return paint(kind <= 4 ? "[Object [Map Iterator]]" : "[Object [Set Iterator]]","special");
         if (isPromise) return paint(!proto ? "[Promise: null prototype]" : "["+(name && name !== "Promise" ? name+" [Promise]" : "Promise")+"]","special");
         if (isCollection) {
@@ -432,6 +471,20 @@ export function init(host, handle) {
         }
         if (holes) add(emptyItems(holes));
         if (index < size) add("... "+(size-index)+" more item"+(size-index===1?"":"s"));
+      } else if (isTypedArray) {
+        let index = 0;
+        for (; index < size && index < 10000 && fields.length < items && available(); index++)
+          add(render(val[index],level+1));
+        if (index < size) add("... "+(size-index)+" more item"+(size-index===1?"":"s"));
+        if (showHidden && available()) {
+          const bpe = taBase.startsWith("Big") || taBase === "Float64Array" ? 8 :
+            taBase.includes("32") ? 4 : taBase.includes("16") ? 2 : 1;
+          add("[BYTES_PER_ELEMENT]: "+render(bpe,level+1));
+          add("[length]: "+render(size,level+1));
+          add("[byteLength]: "+render(Reflect.apply(taByteLength,val,[]),level+1));
+          add("[byteOffset]: "+render(Reflect.apply(taByteOffset,val,[]),level+1));
+          add("[buffer]: "+render(Reflect.apply(taBuffer,val,[]),level+1));
+        }
       } else if (isPromise) {
         const info = host.collectionKind(val,true);
         if (!info || info[0] === 0) add(paint("<pending>","special"));
@@ -453,11 +506,12 @@ export function init(host, handle) {
         const more = total-fields.length;
         if (more > 0) add("... "+more+" more item"+(more===1?"":"s"));
       }
-      const indexed = array ? fields.length : 0;
+      const indexed = array || isTypedArray ? fields.length : 0;
       let count = 0;
       function append(owner,key) {
         const d = Object.getOwnPropertyDescriptor(owner,key);
-        if (!d || !showHidden && !d.enumerable || owner !== val && typeof d.value === "function") return;
+        const allowCause = errInfo && owner === val && key === "cause";
+        if (!d || !showHidden && !d.enumerable && !allowCause || owner !== val && typeof d.value === "function") return;
         count++;
         add(property(key,d)+": "+field(val,d,level+1));
       }
@@ -468,7 +522,7 @@ export function init(host, handle) {
         }
         append(val,keys[i]);
       }
-      if (showHidden && !fn && !isCollection && !cursor && !isPromise && !array) {
+      if (showHidden && !fn && !isCollection && !cursor && !isPromise && !array && !isTypedArray) {
         const seen = new Set(keys);
         for (let p=proto,n=0; p && n<3 && count<64 && available(); n++,p=Object.getPrototypeOf(p)) {
           if (inspectPrototypes.has(p) || host.isProxy(p)) break;
@@ -483,8 +537,14 @@ export function init(host, handle) {
       if (sorted) fields.push(...fields.splice(indexed).sort(typeof sorted === "function" ? sorted : undefined));
       let prefix = tag ? tag+" " : "";
       if (references.has(val)) prefix = paint("<ref *"+references.get(val)+">","special")+" "+prefix;
-      const open = prefix+(array ? "[" : "{"), close = array ? "]" : "}";
-      if (!fields.length) return fn ? paint(tag,"special") : open+(cursor ? "  " : "")+close;
+      const bracketed = array || isTypedArray;
+      const open = prefix+(bracketed ? "[" : "{"), close = bracketed ? "]" : "}";
+      if (!fields.length) {
+        if (fn) return paint(tag,"special");
+        if (isDate) return paint(tag,"date");
+        if (isRegExp || errInfo) return tag;
+        return open+(cursor ? "  " : "")+close;
+      }
       const flat = open+" "+fields.join(", ")+" "+close;
       // Node reserves extra space for the enclosing field and punctuation
       // when deciding whether the entries fit on one line.

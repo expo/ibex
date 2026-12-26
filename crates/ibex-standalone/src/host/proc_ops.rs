@@ -313,6 +313,10 @@ enum InspectContainer {
     AsyncFunction = 12,
     GeneratorFunction = 13,
     AsyncGeneratorFunction = 14,
+    Date = 15,
+    RegExp = 16,
+    TypedArray = 17,
+    Error = 18,
 }
 
 fn object_header(vm: &Vm, value: Value) -> Option<ibex_heap::CellHeader> {
@@ -458,6 +462,8 @@ fn inspect_container(vm: &mut Vm, value: Value, detailed: bool, limit: usize) ->
             ibex_vm::inspect_fmt::ClosureInspectKind::Function => InspectContainer::Properties,
         }),
         CellKind::NativeFn => Some(InspectContainer::Properties),
+        CellKind::RegExp => Some(InspectContainer::RegExp),
+        CellKind::TypedArray => Some(InspectContainer::TypedArray),
         CellKind::Array => {
             let expand = detailed || !ibex_vm::object_es2024::aux_props_of(vm, ptr).is_null()
                 || ibex_vm::es2024_ops::prototype_of(vm, value) != vm.roots.intrinsics.array_proto
@@ -472,8 +478,12 @@ fn inspect_container(vm: &mut Vm, value: Value, detailed: bool, limit: usize) ->
             if vm.shapes.get(header.extra).flags & ibex_vm::shape::SHAPE_FLAG_GENERATOR != 0 {
                 return Some(InspectContainer::Generator);
             }
-            if ibex_vm::es2024_ops::object_to_string_special_tag(vm, value).is_some() {
-                return None;
+            if let Some(tag) = ibex_vm::es2024_ops::object_to_string_special_tag(vm, value) {
+                return match tag {
+                    "[object Date]" => Some(InspectContainer::Date),
+                    "[object Error]" => Some(InspectContainer::Error),
+                    _ => None,
+                };
             }
             if detailed {
                 return Some(InspectContainer::Properties);

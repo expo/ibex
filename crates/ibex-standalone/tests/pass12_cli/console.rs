@@ -1342,6 +1342,11 @@ console.log('ok');
 }
 
 #[test]
+fn inspect_builtin_own_fields_and_assigned_error_stacks() {
+    check_both(include_str!("../fixtures/inspect-builtins.mjs"));
+}
+
+#[test]
 fn compose_destroy_on_source_end_matches_node() {
     check_both(r#"
 import assert from 'node:assert/strict';

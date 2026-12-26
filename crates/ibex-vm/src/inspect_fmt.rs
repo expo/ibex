@@ -242,7 +242,8 @@ pub fn is_plain_tree(
     if tag == Some("[object Date]") {
         // A date prints in full even where the depth limit cuts off objects.
         let keys = vm.shapes.own_keys_in_order(header.extra);
-        return keys.iter().all(|&(atom, _)| vm.roots.atoms.is_internal_atom(atom))
+        return proto == vm.roots.intrinsics.date_proto
+            && keys.iter().all(|&(atom, _)| vm.roots.atoms.is_internal_atom(atom))
             && hook.is_some_and(|key| read_data_prop_inert(vm, value, key).is_none());
     }
     if tag.is_some() || depth == 0 {

@@ -678,9 +678,16 @@ export function init(standalone = false, heapLimit = 0x7fffffff) {
     if (typeof render === "function" && length <= 10000) {
       const extras = {};
       let any = false;
-      for (const key of Object.keys(this)) {
+      const hidden = !!options?.showHidden;
+      for (const key of hidden ? Object.getOwnPropertyNames(this) : Object.keys(this)) {
         if (/^(?:0|[1-9]\d*)$/.test(key) && Number(key) < length) continue;
         Object.defineProperty(extras,key,Object.getOwnPropertyDescriptor(this,key));
+        any = true;
+      }
+      for (const sym of Object.getOwnPropertySymbols(this)) {
+        const d = Object.getOwnPropertyDescriptor(this,sym);
+        if (!d || !hidden && !d.enumerable) continue;
+        Object.defineProperty(extras,sym,d);
         any = true;
       }
       if (any) {
