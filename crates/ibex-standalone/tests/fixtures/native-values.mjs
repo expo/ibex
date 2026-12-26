@@ -114,14 +114,15 @@ assert.equal(als.getStore(), undefined);
 const emitter = new EventEmitter();
 let depth = 0;
 emitter.on('down', n => { depth++; if (n) emitter.emit('down', n - 1); });
-emitter.emit('down', 100);
-assert.equal(depth, 101);
+// With GC stress in a debug build, a level needs 60 KB of native stack.
+emitter.emit('down', 50);
+assert.equal(depth, 51);
 emitter.on('throw', () => { throw new TypeError('mine'); });
 for (let i = 0; i < 50; i++) assert.throws(() => emitter.emit('throw'), { name: 'TypeError', message: 'mine' });
 emitter.on('forever', () => emitter.emit('forever'));
 assert.throws(() => emitter.emit('forever'), RangeError);
 emitter.emit('down', 1);
-assert.equal(depth, 103);
+assert.equal(depth, 53);
 const order = [];
 emitter.on('later', async function (x) { order.push(this === emitter, x); await null; order.push('resumed'); });
 emitter.emit('later', 7);
