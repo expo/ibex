@@ -1,6 +1,7 @@
 # Trailers that arrive after the reply never reach the request
 
-**Status:** Open
+**Status:** Closed
+**Resolution:** Ibex ends the upload itself once Hyper reads past the trailers. Only an upload whose head came in the same read as the end of another upload still waits.
 **Systems:** standalone, node:http
 **Author:** Charlie Cheever
 **Date:** 2026-12-26

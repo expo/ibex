@@ -323,6 +323,7 @@ impl Input {
         conn: &HttpConnection,
         id: u64,
     ) -> Result<Option<hyper::body::Frame<Bytes>>, StatusCode> {
+        use futures_util::FutureExt;
         self.slot
             .until(|ahead| {
                 ahead.complete
@@ -336,6 +337,13 @@ impl Input {
         let early = tokio::select! {
             biased;
             frame = body.frame() => Some(frame.transpose()),
+            // Hyper 1.13 keeps the trailers until the next request if the
+            // reply is already finished. Its last data can arrive between
+            // the two polls.
+            trailers = self.decoded() => Some(match body.frame().now_or_never() {
+                Some(frame) => frame.transpose(),
+                None => Ok(Some(hyper::body::Frame::trailers(trailers))),
+            }),
             _ = conn.upload_eof(id) => None,
         };
         match early {
@@ -349,6 +357,14 @@ impl Input {
                 next_frame(body, conn, id, self.capture.is_some()).await
             }
         }
+    }
+
+    async fn decoded(&self) -> http::HeaderMap {
+        std::future::poll_fn(|cx| match &self.capture {
+            Some(capture) => capture.lock().unwrap().poll_decoded(cx),
+            None => Poll::Pending,
+        })
+        .await
     }
 
     async fn charge(

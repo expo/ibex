@@ -278,9 +278,46 @@ pub(super) struct TrailerCapture {
     skip: u64,
     final_chunk: bool,
     stopped: bool,
+    // This copy starts at the first byte of the body.
+    aligned: bool,
+    decoded: bool,
+    reader: Option<std::task::Waker>,
 }
 
 impl TrailerCapture {
+    // @ref LLP 0019.003#5-http-server — Hyper reads from the socket only once
+    // it has used every byte it has. A read after the last line of the
+    // trailers shows that it has accepted them.
+    fn next_read(&mut self) {
+        if self.aligned && self.stopped && self.complete() && !self.decoded {
+            self.decoded = true;
+            if let Some(reader) = self.reader.take() {
+                reader.wake();
+            }
+        }
+    }
+
+    fn complete(&self) -> bool {
+        self.final_chunk && (self.line == b"\r\n" || self.line.ends_with(b"\r\n\r\n"))
+    }
+
+    /// Wait until Hyper has decoded the whole body, and return the trailers.
+    pub(super) fn poll_decoded(&mut self, cx: &mut Context<'_>) -> Poll<http::HeaderMap> {
+        let mut slots = [httparse::EMPTY_HEADER; 100];
+        if self.decoded
+            && let Ok(httparse::Status::Complete((_, raw))) =
+                httparse::parse_headers(&self.line, &mut slots)
+        {
+            let fields = raw.iter().filter_map(|field| {
+                let name = HeaderName::from_bytes(field.name.as_bytes()).ok()?;
+                Some((name, HeaderValue::from_bytes(field.value).ok()?))
+            });
+            return Poll::Ready(fields.collect());
+        }
+        self.reader = Some(cx.waker().clone());
+        Poll::Pending
+    }
+
     fn observe(&mut self, mut bytes: &[u8]) {
         while !bytes.is_empty() && !self.stopped {
             if self.skip > 0 {
@@ -300,7 +337,7 @@ impl TrailerCapture {
             self.line.extend_from_slice(&bytes[..n]);
             bytes = &bytes[n..];
             if self.final_chunk {
-                self.stopped = self.line == b"\r\n" || self.line.ends_with(b"\r\n\r\n");
+                self.stopped = self.complete();
             } else if self.line.ends_with(b"\n") {
                 let Ok(httparse::Status::Complete((_, size))) =
                     httparse::parse_chunk_size(&self.line)
@@ -431,7 +468,10 @@ impl Pipeline {
         // Once an upload has begun, its framing and any bytes following
         // the body belong exclusively to the connection's own parser.
         state.trailers = state.body_left.is_none().then(|| {
-            let capture = Arc::new(Mutex::new(TrailerCapture::default()));
+            // Without its wire fields, Hyper may have read past this head.
+            let aligned = req.extensions().get::<WireFields>().is_some();
+            let capture = TrailerCapture { aligned, ..Default::default() };
+            let capture = Arc::new(Mutex::new(capture));
             req.extensions_mut().insert(capture.clone());
             capture
         });
@@ -549,6 +589,12 @@ impl Pipeline {
 
     pub(super) fn stopped(&self) -> bool {
         self.rejected
+    }
+
+    pub(super) fn next_read(&self) {
+        if let Some(capture) = &self.trailers {
+            capture.lock().unwrap().next_read();
+        }
     }
 
     pub(super) fn awaiting_close(&self) -> bool {
