@@ -246,6 +246,19 @@ void ibex_jsi_prepared_free(IbexJsiPreparedScript* script);
  * and through the lifetime of any runtime or prepared script that uses it. Runtime teardown does
  * not wait for active workers, so they can read the file until they finish their current chunk. */
 bool ibex_jsi_prewarm_file(const char* path, size_t path_len);
+/* Begin asynchronous parallel Stage-1 + Stage-2 verification of an immutable external `.ibc` or
+ * `IBXB` buffer (such as an Android `AAsset` buffer from `AAsset_getBuffer`).
+ * When `drop_fn` is non-null, Rust unconditionally takes ownership of `(drop_fn, drop_ctx)` on
+ * entry and invokes `drop_fn(drop_ctx)` once no cached job, active prewarm worker, runtime, or
+ * prepared script references the buffer (or immediately before returning false on invalid
+ * arguments, non-bytecode input, or thread-spawn failure). `drop_fn(drop_ctx)` must be
+ * thread-safe and must not unwind (`ModuleBytes::from_external`). When `drop_fn` is null, Rust
+ * copies the bytes before returning. Replaces and cancels any previously cached prewarm job. */
+bool ibex_jsi_prewarm_buffer(
+    const uint8_t* data,
+    size_t len,
+    IbexJsiDestroyFn drop_fn,
+    void* drop_ctx);
 /* Evict the unconsumed cached prewarm job and signal asynchronous cancellation. Returns
  * immediately without waiting for active background workers to finish their current chunk and
  * release the mapping. Does not cancel a job already claimed by a runtime; runtime teardown

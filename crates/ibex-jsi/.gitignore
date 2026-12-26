@@ -1,3 +1,6 @@
 /apple/Products/
+/android/prebuilt/
+/android/build/
+/android/.cxx/
 /.build/
 /.swiftpm/

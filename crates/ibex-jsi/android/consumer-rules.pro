@@ -1,0 +1,1 @@
+-keep class dev.expo.ibex.jsi.IbexInstance { *; }

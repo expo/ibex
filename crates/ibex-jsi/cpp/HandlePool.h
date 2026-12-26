@@ -27,6 +27,11 @@ __attribute__((always_inline)) inline const void* currentThreadTag() noexcept {
   uintptr_t tsd;
   __asm__ volatile("mrs %0, tpidrro_el0" : "=r"(tsd));
   return reinterpret_cast<const void*>(tsd & ~static_cast<uintptr_t>(7u));
+#elif defined(__ANDROID__) && defined(__aarch64__)
+  // Bionic ARM64 stores the per-thread TLS pointer in TPIDR_EL0. One instruction, zero call.
+  uintptr_t tls;
+  __asm__ volatile("mrs %0, tpidr_el0" : "=r"(tls));
+  return reinterpret_cast<const void*>(tls);
 #else
   static thread_local char tlsTag = 0;
   return &tlsTag;
