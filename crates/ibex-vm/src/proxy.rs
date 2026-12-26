@@ -71,7 +71,7 @@ pub fn target(vm: &Vm, proxy: Value) -> Option<Value> {
 #[inline]
 pub fn is_callable(vm: &Vm, val: Value) -> bool {
     let mut cur = val;
-    for _ in 0..64 {
+    loop {
         let Some(p) = cur.as_ptr() else {
             return false;
         };
@@ -95,7 +95,6 @@ pub fn is_callable(vm: &Vm, val: Value) -> bool {
             _ => return false,
         }
     }
-    false
 }
 
 pub fn alloc_proxy(vm: &mut Vm, target: Value, handler: Value) -> Result<HeapPtr32, Value> {

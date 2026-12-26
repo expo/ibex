@@ -217,6 +217,7 @@ impl Vm {
                 child: job.child,
                 is_reject: false,
                 host: job.pad != 0,
+                is_failure_handler: false,
             }) {
                 self.roots.c_microtasks[i + 1..len].fill(crate::abi::CMicrotaskJob::default());
                 return Err(e);
@@ -374,6 +375,7 @@ mod tests {
             child: ibex_value::HeapPtr32::NULL,
             is_reject: false,
             host: false,
+            is_failure_handler: false,
         })
         .unwrap();
         let count = crate::abi::C_MICROTASKS;

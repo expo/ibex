@@ -232,10 +232,9 @@ pub(crate) fn inherited_put(
     vm: &mut Vm, receiver: Value, atom: u32, val: Value, strict: bool,
 ) -> Result<bool, Value> {
     let mut cur = crate::object::prototype_of(vm, receiver);
-    for _ in 0..64 {
-        if cur.is_null() {
-            return Ok(false);
-        }
+    let mut hops = 0u32;
+    while !cur.is_null() {
+        vm.charge_proto_walk_step(&mut hops)?;
         let hdr = unsafe { *(vm.heap.ptr_to_raw(cur) as *const CellHeader) };
         if hdr.kind() == Some(CellKind::Object) {
             if let Some(desc) = vm.shapes.lookup(hdr.extra, atom) {
@@ -1311,10 +1310,12 @@ pub(crate) fn fn_has_implicit_prop(vm: &Vm, ptr: HeapPtr32, atom: u32) -> bool {
 
 /// ES2024 §7.3.22 `GetFunctionRealm` revocation check for `GetPrototypeFromConstructor`.
 fn check_function_realm(vm: &mut Vm, mut val: Value) -> Result<(), Value> {
-    for _ in 0..64 {
+    let mut hops = 0u32;
+    loop {
         if !val.is_object() {
             return Ok(());
         }
+        vm.charge_proto_walk_step(&mut hops)?;
         let ptr = val.as_ptr().unwrap();
         let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
         match hdr.kind() {
@@ -1344,7 +1345,6 @@ fn check_function_realm(vm: &mut Vm, mut val: Value) -> Result<(), Value> {
             _ => return Ok(()),
         }
     }
-    Ok(())
 }
 
 /// Lazily materialize `fn.prototype` with `writable: true, enumerable: false, configurable: false`

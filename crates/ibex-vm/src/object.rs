@@ -964,17 +964,8 @@ fn lookup_proto_with_getter(
     let mut all_objects = true;
     let mut hops = 0u32;
     while !cur.is_null() {
-        hops += 1;
-        if hops == 64 {
-            // @ref LLP 0031.017#execution-mode — do not restart a paid prefix.
-            let charge = if vm.may_scope_traversal() {
-                vm.charge_synchronous_fuel(64)
-            } else {
-                vm.charge_runtime_fuel(64)
-            };
-            charge.map_err(|_| Value::UNDEFINED)?;
+        if vm.charge_proto_walk_step(&mut hops)? {
             vm.state.lean_deep_chain = 1;
-            hops = 0;
         }
         let mut raw = vm.heap.ptr_to_raw(cur);
         let mut hdr = unsafe { *(raw as *const CellHeader) };
