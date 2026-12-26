@@ -831,6 +831,9 @@ pub fn builtin_regexp_symbol_match_all(vm: &mut Vm, rx: Value, arg_s: Value) -> 
     if !rx.is_object() {
         return Err(vm.make_type_error("RegExp.prototype[Symbol.matchAll] requires an object"));
     }
+    if match_all::plain_flags(vm, rx, arg_s).is_some() {
+        return match_all::start(vm, rx, arg_s);
+    }
     let mut scope = vm.root_scope();
     let h_rx = scope.root(rx);
     let s_str = if arg_s.is_string() {
@@ -930,23 +933,24 @@ pub(crate) fn step_regexp_string_iter(vm: &mut Vm, this_val: Value) -> Result<Op
     if !this_val.is_object() {
         return Err(vm.make_type_error("RegExpStringIterator.prototype.next requires an object"));
     }
-    let [a_re, a_str, a_g, a_u, a_done] = vm.wk.match_all;
     let ptr = this_val.as_ptr().unwrap();
     let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
-    if hdr.kind() != Some(CellKind::Object) || vm.shapes.lookup(hdr.extra, a_done).is_none() {
+    // Each iterator starts with the same five plain properties, which no script can name, change
+    // or delete. So they keep the first five slots, and `done` is the last of them.
+    const DONE: u32 = 4;
+    let ours = hdr.kind() == Some(CellKind::Object)
+        && (hdr.extra == vm.match_all_shape && hdr.extra != 0
+            || vm.shapes.lookup(hdr.extra, vm.wk.match_all[4]).is_some_and(|desc| desc.slot == DONE));
+    if !ours {
         return Err(
             vm.make_type_error("RegExpStringIterator.prototype.next requires a RegExpStringIterator"),
         );
     }
-    // The iterator owns all five as plain data, and no script can name them.
-    let own = |atom| {
-        let slot = vm.shapes.lookup(hdr.extra, atom).map(|desc| desc.slot);
-        slot.map_or(Value::UNDEFINED, |slot| crate::object::read_own_slot(vm, ptr, slot))
-    };
-    if own(a_done) == Value::TRUE {
+    let own = |slot| crate::object::read_own_slot(vm, ptr, slot);
+    if own(DONE) == Value::TRUE {
         return Ok(None);
     }
-    let [rx, s_val, global, full_unicode] = [a_re, a_str, a_g, a_u].map(own);
+    let [rx, s_val, global, full_unicode] = [0, 1, 2, 3].map(own);
     let (global, full_unicode) = (global == Value::TRUE, full_unicode == Value::TRUE);
 
     let mut scope = vm.root_scope();
@@ -956,16 +960,25 @@ pub(crate) fn step_regexp_string_iter(vm: &mut Vm, this_val: Value) -> Result<Op
 
     // No script can tell that the original `exec` was not looked up first.
     let plain = is_plain_fast_regexp(scope.vm(), rx);
-    let m = if plain { native_exec(scope.vm(), rx, s_val)? } else { regexp_exec(scope.vm(), rx, s_val)? };
-    if m.is_null() {
-        let tv = scope.get(h_this);
-        put_prop_with_ic(scope.vm(), tv, a_done, Value::TRUE, None)?;
-        return Ok(None);
-    }
+    let quick = if plain && crate::regexp_trial::eligible(scope.vm_ref()).is_some() {
+        try_exec(scope.vm(), rx, s_val, false)
+    } else {
+        None
+    };
+    let m = match quick {
+        Some(m) => m,
+        None if plain => native_exec(scope.vm(), rx, s_val)?,
+        None => regexp_exec(scope.vm(), rx, s_val)?,
+    };
     let h_m = scope.root(m);
-    if !global {
-        let tv = scope.get(h_this);
-        put_prop_with_ic(scope.vm(), tv, a_done, Value::TRUE, None)?;
+    if m.is_null() || !global {
+        // An internal slot, which a frozen iterator can still change.
+        let live = scope.get_ptr(h_this);
+        crate::object::write_own_slot(scope.vm(), live, DONE, Value::TRUE)
+            .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+        if m.is_null() {
+            return Ok(None);
+        }
         let mv = scope.get(h_m);
         return Ok(Some(mv));
     }
@@ -1037,6 +1050,9 @@ pub fn builtin_string_match(vm: &mut Vm, this_val: Value, arg: Value) -> Result<
 /// ES2024 §22.1.3.13 `String.prototype.matchAll(regexp)`.
 pub fn builtin_string_match_all(vm: &mut Vm, this_val: Value, arg: Value) -> Result<Value, Value> {
     require_coercible_str(vm, this_val, "matchAll")?;
+    if match_all::plain_flags(vm, arg, this_val).is_some_and(|flags| flags & crate::regexp::FLAG_G != 0) {
+        return match_all::start(vm, arg, this_val);
+    }
     let mut scope = vm.root_scope();
     let h_this = scope.root(this_val);
     let h_arg = scope.root(arg);
@@ -1333,7 +1349,7 @@ pub(crate) fn try_exec(vm: &mut Vm, this: Value, input: Value, discard: bool) ->
         || vm.available_fuel() != u64::MAX
         || !vm.can_nursery_bump()
         || vm.deadline.is_some()
-        || vm.interrupt_handle().is_some()
+        || vm.interrupt_requested()
     {
         return None;
     }
@@ -1413,6 +1429,9 @@ pub(crate) fn try_exec(vm: &mut Vm, this: Value, input: Value, discard: bool) ->
 
 #[path = "regexp_arrays.rs"]
 pub(crate) mod arrays;
+
+#[path = "regexp_match_all.rs"]
+mod match_all;
 
 pub(crate) fn try_build_match_array_nursery(
     vm: &mut Vm,

@@ -58,6 +58,10 @@ fn forward_trials_match_backtracking_captures_and_budget_boundaries() {
         (r"(a|b)(c)(d)", "bcd", true),
         (r"(a+)(a)(b)", "aaab", false),
         (r"((a)?b)+(c)", "babc", false),
+        (r#"^(\S+) - \[([^\]]+)\] "(\w+)" (\d+)$"#, "::1 - [2026-12-25] \"GET\" 200", true),
+        (r"^(\D+)(\d)(\W+)(.*)$", "ab7--rest", true),
+        (r"^(\w)(\s)([a-f])(\D)$", "x\tc!", true),
+        (r"^(\s*)(\S)(\s+)$", "\u{b}q \n", true),
     ] {
         let c = compile_regexp(source, 0).unwrap();
         let mut s = ExecScratch::new(2 * c.num_captures, c.num_progress_slots);
@@ -82,6 +86,69 @@ fn forward_trials_match_backtracking_captures_and_budget_boundaries() {
             }
         }
     }
+}
+
+#[test]
+fn forward_trials_agree_with_the_backtracker_on_random_text() {
+    use crate::regexp::{FLAG_M, FLAG_S, FLAG_U, compile_regexp};
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 11) as usize % n
+    };
+    let mut found = 0;
+    for source in [
+        r"^(\S+)(\s)(\w*)(\W?)$", r"(\D*)(\d+)(\s*)$", r"^(\w)([^ ]+) (\S)", r"(\W+)(\w+)(\D)",
+        r"^(\s*)(a|\d)(.*)$", r"(\S)(\s+)(\S*)(\n)?", r"^(\d*)$|(\w)([a\xe9])",
+    ] {
+        for flags in [0, FLAG_M, FLAG_S, FLAG_U] {
+            let re = compile_regexp(source, flags).unwrap();
+            let mut trial = ExecScratch::new(2 * re.num_captures, re.num_progress_slots);
+            let mut plain = ExecScratch::new(2 * re.num_captures, re.num_progress_slots);
+            for _ in 0..4_000 {
+                let text: Vec<u8> = (0..next(24)).map(|_| b"aab_019  \t\n\r-\xa0\xe9\xff"[next(16)]).collect();
+                trial.reset();
+                let Some(cost) = re.first_path(&text, &mut trial) else { continue };
+                let mut left = 100_000;
+                let input = RegExpInput::Latin1(&text);
+                plain.reset();
+                assert!(re.exec_ops(&re.ops, input, 0, false, &mut plain, &mut left).unwrap());
+                assert_eq!((cost, &trial.caps), (100_000 - left, &plain.caps), "{source} {flags} {text:?}");
+                found += 1;
+            }
+        }
+    }
+    assert!(found > 5_000, "{found}");
+}
+
+#[test]
+fn failing_forward_trials_pause_and_never_change_a_result() {
+    let re = crate::regexp::compile_regexp(r"^(\w+) (\d+) (\S+)$", 0).unwrap();
+    let mut state = ExecScratch::new(2 * re.num_captures, re.num_progress_slots);
+    let mut run = |text: &str| {
+        let mut left = 1000;
+        let hit = re.try_at(RegExpInput::Latin1(text.as_bytes()), 0, &mut state, &mut left).unwrap();
+        let mut fresh = ExecScratch::new(2 * re.num_captures, re.num_progress_slots);
+        let mut other = 1000;
+        assert_eq!(re.exec_ops(&re.ops, RegExpInput::Latin1(text.as_bytes()), 0, false, &mut fresh, &mut other).unwrap(), hit);
+        assert_eq!(left, other);
+        if hit {
+            assert_eq!(state.caps, fresh.caps);
+        }
+        (hit, *state.short.failures.iter().max().unwrap())
+    };
+    for i in 1..=4 {
+        assert_eq!(run("ab 12 c d").1, i);
+    }
+    // Fifteen calls go straight to the backtracker, whether they match or not.
+    for i in 0..15 {
+        let (hit, count) = run(if i % 2 == 0 { "ab 12 c" } else { "ab 12 c d" });
+        assert_eq!((hit, count), (i % 2 == 0, 5 + i));
+    }
+    // The next one tries again, and a success ends the pause.
+    assert_eq!(run("ab 12 c").1, 0);
 }
 
 #[test]

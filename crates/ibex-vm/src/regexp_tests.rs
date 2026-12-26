@@ -878,9 +878,13 @@ fn unread_replace_declines_before_charging_or_resetting_last_index() {
     vm.set_fuel_budget(1);
     assert_eq!(discard_replace(&mut vm, s, rx, rep), None);
     vm.set_fuel_budget(u64::MAX);
-    vm.set_interrupt_handle(Some(InterruptHandle::new()));
+    // A pending request declines. The attached handle alone changes nothing below.
+    let handle = InterruptHandle::new();
+    vm.set_interrupt_handle(Some(handle.clone()));
+    handle.request_pause();
     assert_eq!(discard_replace(&mut vm, s, rx, rep), None);
-    vm.set_interrupt_handle(None);
+    assert_eq!(crate::regexp_es2024::try_exec(&mut vm, rx, s, false), None);
+    handle.clear();
     vm.set_deadline(Some(std::time::Instant::now()));
     assert_eq!(discard_replace(&mut vm, s, rx, rep), None);
     vm.set_deadline(None);

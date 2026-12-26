@@ -56,11 +56,33 @@ impl CompiledRegExp {
 
 const COLD: u8 = 128;
 
+#[inline]
+fn counter(program: *const CompiledRegExp) -> usize {
+    (((program as usize >> 4) as u32).wrapping_mul(0x9e37_79b9) >> 27) as usize
+}
+
 impl ShortMatches {
     #[inline]
     fn streak(&mut self, program: *const CompiledRegExp) -> &mut u8 {
-        let hash = ((program as usize >> 4) as u32).wrapping_mul(0x9e37_79b9);
-        &mut self.misses[(hash >> 27) as usize]
+        &mut self.misses[counter(program)]
+    }
+
+    // A forward trial that fails has read the text for nothing. After four failures in a row,
+    // try one call in 16 until a trial succeeds. This changes only the time a match takes.
+    #[inline]
+    pub(super) fn worth_trying(&mut self, program: *const CompiledRegExp) -> bool {
+        let n = &mut self.failures[counter(program)];
+        if *n < 4 {
+            return true;
+        }
+        *n = if *n >= 19 { 4 } else { *n + 1 };
+        *n == 4
+    }
+
+    #[inline]
+    pub(super) fn tried(&mut self, program: *const CompiledRegExp, matched: bool) {
+        let n = &mut self.failures[counter(program)];
+        *n = if matched { 0 } else { (*n + 1).min(4) };
     }
 
     // Matching a fresh subject with a cheap program costs less than keying

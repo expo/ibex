@@ -9,6 +9,20 @@ fn has(mask: &AsciiMask, other: bool, unit: u16) -> bool {
     if unit < 128 { mask[(unit >> 6) as usize] >> (unit & 63) & 1 != 0 } else { other }
 }
 
+/// A set of one-byte characters, a bit for each of the 256 values.
+pub(crate) type ByteSet = [u64; 4];
+
+/// How many bytes at the start of `bytes` are in `set`.
+#[inline]
+pub(crate) fn run_length(bytes: &[u8], set: &ByteSet) -> usize {
+    let done = match run_blocks(bytes, set) {
+        Err(end) => return end,
+        Ok(done) => done,
+    };
+    let inside = |b: u8| set[usize::from(b >> 6)] >> (b & 63) & 1 != 0;
+    done + bytes[done..].iter().position(|&b| !inside(b)).unwrap_or(bytes.len() - done)
+}
+
 /// The first position from `from` whose byte is in `mask`, or is not ASCII if `other` is set.
 #[inline]
 pub(crate) fn find_class(bytes: &[u8], from: usize, mask: &AsciiMask, other: bool) -> Option<usize> {
@@ -62,6 +76,13 @@ pub(crate) fn find_literal(hay: &[u8], needle: &[u8]) -> Result<usize, usize> {
     Ok(at)
 }
 
+/// Without a vector version the caller's plain loop does all the work.
+#[cfg(not(target_arch = "aarch64"))]
+#[inline(always)]
+fn run_blocks(_: &[u8], _: &ByteSet) -> Result<usize, usize> {
+    Ok(0)
+}
+
 #[cfg(target_arch = "aarch64")]
 use arm::*;
 #[cfg(target_arch = "x86_64")]
@@ -71,7 +92,7 @@ use scalar::*;
 
 #[cfg(target_arch = "aarch64")]
 mod arm {
-    use super::AsciiMask;
+    use super::{AsciiMask, ByteSet};
     use core::arch::aarch64::*;
 
     pub(super) const LANE_BITS: u32 = 4;
@@ -107,9 +128,10 @@ mod arm {
         }
     }
 
+    const BITS: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 0, 0, 0, 0, 0, 0, 0, 0];
+
     #[inline(always)]
     unsafe fn tables(mask: &AsciiMask) -> (uint8x16_t, uint8x16_t) {
-        const BITS: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 0, 0, 0, 0, 0, 0, 0, 0];
         unsafe { (vreinterpretq_u8_u64(vld1q_u64(mask.as_ptr())), vld1q_u8(BITS.as_ptr())) }
     }
 
@@ -123,6 +145,29 @@ mod arm {
                 let hits = class(vld1q_u8(block.as_ptr()), table, bits, other);
                 if hits != 0 {
                     return Err(i * 16 + (hits.trailing_zeros() / 4) as usize);
+                }
+            }
+        }
+        Ok(blocks.len() * 16)
+    }
+
+    /// `Err` holds the first byte outside `set`, `Ok` the first position not yet examined. The
+    /// upper five bits of a byte select one of the 32 bytes of the set, so no value is special.
+    #[inline(always)]
+    pub(super) fn run_blocks(bytes: &[u8], set: &ByteSet) -> Result<usize, usize> {
+        let blocks = bytes.as_chunks::<16>().0;
+        // SAFETY: the set has 32 bytes, and each load reads one block of 16 bytes.
+        unsafe {
+            let low = vreinterpretq_u8_u64(vld1q_u64(set.as_ptr()));
+            let high = vreinterpretq_u8_u64(vld1q_u64(set.as_ptr().add(2)));
+            let bits = vld1q_u8(BITS.as_ptr());
+            for (i, block) in blocks.iter().enumerate() {
+                let v = vld1q_u8(block.as_ptr());
+                let row = vqtbl2q_u8(uint8x16x2_t(low, high), vshrq_n_u8::<3>(v));
+                let bit = vqtbl1q_u8(bits, vandq_u8(v, vdupq_n_u8(7)));
+                let outside = lanes(vceqzq_u8(vandq_u8(row, bit)));
+                if outside != 0 {
+                    return Err(i * 16 + (outside.trailing_zeros() / LANE_BITS) as usize);
                 }
             }
         }
@@ -277,6 +322,29 @@ mod tests {
                 assert_eq!(find_class(&text, 0, &mask, true), Some(first));
                 assert_eq!(find_class(&text, 0, &mask, false), (byte < 128).then_some(first));
             }
+        }
+    }
+
+    #[test]
+    fn runs_end_at_the_first_byte_outside_the_set() {
+        // One byte left out of a full set, in every lane of two blocks and of the rest.
+        for byte in 0..=255u8 {
+            let mut set = [u64::MAX; 4];
+            set[usize::from(byte >> 6)] &= !(1 << (byte & 63));
+            for lane in 0..40 {
+                let mut text = [byte.wrapping_add(1); 40];
+                text[lane] = byte;
+                assert_eq!(run_length(&text, &set), lane);
+                assert_eq!(run_length(&text[..lane], &set), lane);
+            }
+        }
+        let mut seed = 0x6a09_e667_f3bc_c909;
+        for _ in 0..20_000 {
+            let len = random(&mut seed) % 70;
+            let bytes: Vec<u8> = (0..len).map(|_| random(&mut seed) as u8).collect();
+            let set: ByteSet = std::array::from_fn(|_| random(&mut seed) as u64 | (random(&mut seed) as u64) << 11);
+            let inside = |b: &u8| set[usize::from(b >> 6)] >> (b & 63) & 1 != 0;
+            assert_eq!(run_length(&bytes, &set), bytes.iter().take_while(|b| inside(b)).count());
         }
     }
 
