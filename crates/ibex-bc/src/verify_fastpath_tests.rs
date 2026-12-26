@@ -728,9 +728,9 @@ fn verify_module_all_exc_cursor_skips_verified_child_and_mixed_handlers() {
 #[test]
 fn fast_reg_type_roundtrip_wide_dedup_and_verify_core_parity() {
     use super::super::verify_types::DemandMap;
-    use super::super::verify_types::state::{FastRegType, OperandChecks, WideTypePool};
+    use super::super::verify_types::state::{FastRegType, OperandChecks};
 
-    let mut wide = WideTypePool::default();
+    let mut wide = Vec::new();
     let mut m31 = UpvalMask::EMPTY;
     m31.set(31);
     let mut m32 = UpvalMask::EMPTY;
@@ -880,7 +880,7 @@ fn fast_reg_type_roundtrip_wide_dedup_and_verify_core_parity() {
 
 #[test]
 fn verify_module_all_scales_linearly_on_many_wide_closures() {
-    // Regression test for quadratic `wide_types` interning and oversized `HashMap::clear`:
+    // Regression test for quadratic `wide_types` interning:
     // one outer function builds `NUM_CLOSURES` distinct 40-upvalue closures (initializing all
     // 40 cell slots on each -> `NUM_CLOSURES * 41` distinct wide types), followed in reverse
     // `fn_id` order by `SMALL_FUNCS` small functions that each spill one wide closure.

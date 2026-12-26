@@ -31,99 +31,20 @@ pub(crate) struct FastRegType {
     pub(super) payload: u32, // `sid` / `u` / `cell_init.w0 as u32` / `wide_types` index
 }
 
-#[derive(Copy, Clone, Eq, PartialEq)]
-struct WideTypeKey(RegType);
-
-impl std::hash::Hash for WideTypeKey {
-    #[inline]
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        core::mem::discriminant(&self.0).hash(state);
-        match self.0 {
-            RegType::Any
-            | RegType::Cell
-            | RegType::Object
-            | RegType::Conflict
-            | RegType::UninitClosure => {}
-            RegType::ConstStr(sid) => sid.hash(state),
-            RegType::Upval(u) => u.hash(state),
-            RegType::MaybeUpvals(m) => {
-                m.w0.hash(state);
-                m.w1.hash(state);
-                m.w2.hash(state);
-                m.w3.hash(state);
-            }
-            RegType::Closure {
-                fn_id,
-                nuv,
-                cell_init,
-            } => {
-                fn_id.hash(state);
-                nuv.hash(state);
-                cell_init.w0.hash(state);
-                cell_init.w1.hash(state);
-                cell_init.w2.hash(state);
-                cell_init.w3.hash(state);
-            }
-        }
+/// Reuse a recent equal entry. A function that builds thousands of closures with more than 32
+/// captures makes a new type for nearly every `SetClosureUpval`, so checking only the last 8
+/// entries keeps interning O(1) without a hash table while still collapsing consecutive
+/// duplicates.
+#[inline]
+fn intern_wide(wide: &mut Vec<RegType>, rt: RegType) -> u32 {
+    const RECENT: usize = 8;
+    let start = wide.len().saturating_sub(RECENT);
+    if let Some(pos) = wide[start..].iter().rposition(|existing| *existing == rt) {
+        return (start + pos) as u32;
     }
-}
-
-/// Deduplicated pool for spilled wide `RegType` entries (`O(1)` amortized interning, zero
-/// allocation on functions that never spill out of 8-byte `FastRegType`).
-#[derive(Default)]
-pub(crate) struct WideTypePool {
-    entries: Vec<RegType>,
-    index: std::collections::HashMap<WideTypeKey, u32>,
-}
-
-impl WideTypePool {
-    #[inline]
-    pub(crate) fn clear(&mut self) {
-        if !self.entries.is_empty() {
-            self.entries.clear();
-            // `HashMap::clear` is O(capacity), so drop oversized tables between functions.
-            if self.index.capacity() > ANALYZE_SMALL_CAP_LIMIT {
-                self.index = std::collections::HashMap::new();
-            } else {
-                self.index.clear();
-            }
-        }
-    }
-
-    pub(crate) fn trim(&mut self, max_cap: usize) {
-        self.clear();
-        if self.entries.capacity() > max_cap {
-            self.entries = Vec::new();
-        }
-        if self.index.capacity() > max_cap {
-            self.index = std::collections::HashMap::new();
-        }
-    }
-
-    #[inline]
-    pub(crate) fn intern(&mut self, rt: RegType) -> u32 {
-        if let Some(&idx) = self.index.get(&WideTypeKey(rt)) {
-            return idx;
-        }
-        let idx = self.entries.len() as u32;
-        self.entries.push(rt);
-        self.index.insert(WideTypeKey(rt), idx);
-        idx
-    }
-
-    #[cfg(test)]
-    pub(crate) fn len(&self) -> usize {
-        self.entries.len()
-    }
-}
-
-impl core::ops::Deref for WideTypePool {
-    type Target = [RegType];
-
-    #[inline(always)]
-    fn deref(&self) -> &[RegType] {
-        &self.entries
-    }
+    let idx = wide.len() as u32;
+    wide.push(rt);
+    idx
 }
 
 impl FastRegType {
@@ -181,7 +102,7 @@ impl FastRegType {
         fn_id: u32,
         nuv: u8,
         cell_init: UpvalMask,
-        wide: &mut WideTypePool,
+        wide: &mut Vec<RegType>,
     ) -> Self {
         if fn_id <= u16::MAX as u32
             && nuv <= 32
@@ -192,11 +113,14 @@ impl FastRegType {
         {
             Self::closure_small(fn_id as u16, nuv, cell_init.w0 as u32)
         } else {
-            let idx = wide.intern(RegType::Closure {
-                fn_id,
-                nuv,
-                cell_init,
-            });
+            let idx = intern_wide(
+                wide,
+                RegType::Closure {
+                    fn_id,
+                    nuv,
+                    cell_init,
+                },
+            );
             Self {
                 tag: TAG_WIDE,
                 aux: 0,
@@ -207,7 +131,7 @@ impl FastRegType {
     }
 
     #[inline(always)]
-    pub(crate) fn from_reg_type(rt: RegType, wide: &mut WideTypePool) -> Self {
+    pub(crate) fn from_reg_type(rt: RegType, wide: &mut Vec<RegType>) -> Self {
         match rt {
             RegType::Any => Self::ANY,
             RegType::Object => Self::OBJECT,
@@ -242,7 +166,7 @@ impl FastRegType {
                 cell_init,
             } => Self::closure(fn_id, nuv, cell_init, wide),
             other => {
-                let idx = wide.intern(other);
+                let idx = intern_wide(wide, other);
                 Self {
                     tag: TAG_WIDE,
                     aux: 0,
@@ -294,7 +218,7 @@ pub(crate) struct AnalyzeScratch {
     pub(super) worklist: VecDeque<usize>,
     pub(super) state_regs: Vec<FastRegType>,
     pub(super) initial: Vec<Option<InitialType>>,
-    pub(super) wide_types: WideTypePool,
+    pub(super) wide_types: Vec<RegType>,
 }
 
 const ANALYZE_SLOTS_CAP_LIMIT: usize = 4096;
@@ -340,7 +264,10 @@ impl AnalyzeScratch {
         if self.initial.capacity() > ANALYZE_SMALL_CAP_LIMIT {
             self.initial = Vec::new();
         }
-        self.wide_types.trim(ANALYZE_SMALL_CAP_LIMIT);
+        self.wide_types.clear();
+        if self.wide_types.capacity() > ANALYZE_SMALL_CAP_LIMIT {
+            self.wide_types = Vec::new();
+        }
     }
 }
 
