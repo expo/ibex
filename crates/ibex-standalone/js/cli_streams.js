@@ -388,7 +388,9 @@ export function init(host, handle, web) {
       tail.destroy(cause);
       // The source can have asynchronous cleanup. Report its failure
       // before notifying the caller waiting on the outer stream.
-      job.promise.then(() => close(err),reason => close(err || reason));
+      // When a stage closed right before destroy(), prefer the abort if the tail accepted it.
+      job.promise.then(() => close(err),reason => close(err ||
+        (reason?.code === "ERR_STREAM_PREMATURE_CLOSE" && tail.errored === cause ? cause : reason)));
     });
     if (!input && !output) result._waitForClose = true;
     stream.pipeline(...stages,err => {

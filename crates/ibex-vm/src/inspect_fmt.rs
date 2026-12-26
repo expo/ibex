@@ -88,15 +88,7 @@ pub enum ClosureInspectKind {
 
 /// Inspect a `Closure` cell's metadata flags without allocating or invoking JS.
 pub fn closure_inspect_kind(vm: &Vm, ptr: HeapPtr32) -> ClosureInspectKind {
-    let (fn_id, mod_id) = unsafe {
-        let cl = &*(vm.heap.ptr_to_raw(ptr) as *const ClosureCell);
-        (cl.header.extra as usize, cl.module_id as usize)
-    };
-    let flags = vm
-        .modules
-        .get(mod_id)
-        .and_then(|m| m.function_meta(fn_id))
-        .map_or(0, |fm| fm.flags);
+    let flags = crate::es2024_ops::closure_func_flags(vm, ptr);
     if flags & ibex_bc::FUNC_FLAG_CLASS_CTOR != 0 {
         return ClosureInspectKind::Class;
     }
@@ -265,27 +257,8 @@ pub fn is_plain_tree(
             }
             (0..len).map(|i| array_get(vm, ptr, i)).collect::<Vec<_>>()
         }
-        Some(CellKind::Map) if proto == known.map_proto => {
-            if header.extra as usize > items.min(*nodes) {
-                return false;
-            }
-            // SAFETY: the kind names a collection, and its entries are live with it.
-            let slots = unsafe {
-                let entries = (*(vm.heap.ptr_to_raw(ptr) as *const CollectionCell)).entries;
-                if entries.is_null() {
-                    return true;
-                }
-                let cell = vm.heap.ptr_to_raw(entries) as *const SmallValueArrayCell;
-                core::slice::from_raw_parts(cell.add(1) as *const SmallValue, (*cell).len as usize)
-            };
-            // The live count above bounds the entries, but not deleted ones.
-            if slots.len() > 256 {
-                return false;
-            }
-            let values = slots.iter().map(|&sv| vm.unpack_small_value(sv));
-            values.filter(|v| !v.is_empty()).collect()
-        }
-        Some(CellKind::Set) if proto == known.set_proto => {
+        Some(k @ (CellKind::Map | CellKind::Set))
+            if proto == (if k == CellKind::Map { known.map_proto } else { known.set_proto }) => {
             if header.extra as usize > items.min(*nodes) {
                 return false;
             }

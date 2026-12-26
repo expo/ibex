@@ -351,12 +351,16 @@ export function init(host, handle) {
           const supName = typeof sup === "function" && sup !== Function.prototype && !host.isProxy(sup)
             ? Object.getOwnPropertyDescriptor(sup,"name")?.value : "";
           const cls = typeof label === "string" && label ? label : "(anonymous)";
-          const ext = typeof supName === "string" && supName ? " extends "+supName : "";
-          tag = paint("[class "+cls+ext+"]","special");
+          const ext = !proto ? " extends [null prototype]" :
+            typeof supName === "string" && supName ? " extends "+supName : "";
+          tag = "[class "+cls+ext+"]";
         } else {
           const fnKind = kind === 12 ? "AsyncFunction" : kind === 13 ? "GeneratorFunction" :
             kind === 14 ? "AsyncGeneratorFunction" : "Function";
-          tag = paint(typeof label === "string" && label ? "["+fnKind+": "+label+"]" : "["+fnKind+" (anonymous)]","special");
+          const nullTag = !proto ? " (null prototype)" : "";
+          tag = typeof label === "string" && label
+            ? "["+fnKind+nullTag+": "+label+"]"
+            : "["+fnKind+nullTag+" (anonymous)]";
         }
       } else if (cursor) tag = ["[Map Entries]","[Map Iterator]","[Set Entries]","[Set Iterator]"][kind-3];
       else if (isCollection) {
@@ -396,12 +400,12 @@ export function init(host, handle) {
         });
       }
       if (level > maxDepth && (size || keys.length || cursor || isPromise)) {
-        if (fn) return tag;
+        if (fn) return paint(tag,"special");
         if (cursor) return paint(kind <= 4 ? "[Object [Map Iterator]]" : "[Object [Set Iterator]]","special");
-        if (isPromise) return paint("["+(name && name !== "Promise" ? name+" [Promise]" : "Promise")+"]","special");
+        if (isPromise) return paint(!proto ? "[Promise: null prototype]" : "["+(name && name !== "Promise" ? name+" [Promise]" : "Promise")+"]","special");
         if (isCollection) {
           const base = kind === 1 ? "Map" : "Set";
-          return paint("["+(name && name !== base ? name+" ["+base+"]" : base)+"]","special");
+          return paint(!proto ? "["+base+": null prototype]" : "["+(name && name !== base ? name+" ["+base+"]" : base)+"]","special");
         }
         if (isGenerator) return paint("["+tag+"]","special");
         return paint("["+(name || (array ? "Array" : "Object"))+"]","special");
@@ -480,7 +484,7 @@ export function init(host, handle) {
       let prefix = tag ? tag+" " : "";
       if (references.has(val)) prefix = paint("<ref *"+references.get(val)+">","special")+" "+prefix;
       const open = prefix+(array ? "[" : "{"), close = array ? "]" : "}";
-      if (!fields.length) return fn ? tag : open+(cursor ? "  " : "")+close;
+      if (!fields.length) return fn ? paint(tag,"special") : open+(cursor ? "  " : "")+close;
       const flat = open+" "+fields.join(", ")+" "+close;
       // Node reserves extra space for the enclosing field and punctuation
       // when deciding whether the entries fit on one line.

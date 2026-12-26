@@ -1289,6 +1289,34 @@ assert.equal(inspect((0, async () => {})), '[AsyncFunction (anonymous)]');
 assert.equal(inspect((0, function*() {})), '[GeneratorFunction (anonymous)]');
 assert.equal(inspect((0, async function*() {})), '[AsyncGeneratorFunction (anonymous)]');
 
+// Null-prototype functions, classes, and containers at depth limit
+function npFn() {} Object.setPrototypeOf(npFn, null);
+const npAnon = Object.setPrototypeOf(function() {}, null);
+async function npAsync() {} Object.setPrototypeOf(npAsync, null);
+function* npGenFn() {} Object.setPrototypeOf(npGenFn, null);
+async function* npAGenFn() {} Object.setPrototypeOf(npAGenFn, null);
+class NpCls {} Object.setPrototypeOf(NpCls, null);
+const NpAnonCls = Object.setPrototypeOf(class {}, null);
+assert.equal(inspect(npFn), '[Function (null prototype): npFn]');
+assert.equal(inspect(npAnon), '[Function (null prototype) (anonymous)]');
+assert.equal(inspect(npAsync), '[AsyncFunction (null prototype): npAsync]');
+assert.equal(inspect(npGenFn), '[GeneratorFunction (null prototype): npGenFn]');
+assert.equal(inspect(npAGenFn), '[AsyncGeneratorFunction (null prototype): npAGenFn]');
+assert.equal(inspect(NpCls), '[class NpCls extends [null prototype]]');
+assert.equal(inspect(NpAnonCls), '[class (anonymous) extends [null prototype]]');
+assert.equal(inspect(Object.setPrototypeOf(new Map([[1, 2]]), null), { depth: -1 }), '[Map: null prototype]');
+assert.equal(inspect(Object.setPrototypeOf(new Set([1]), null), { depth: -1 }), '[Set: null prototype]');
+assert.equal(inspect(Object.setPrototypeOf(Promise.resolve(1), null), { depth: -1 }), '[Promise: null prototype]');
+
+// colors: true leaves function/class labels plain when own fields are present
+class WithField { static x = 1; }
+class EmptyCls {}
+const fnWithField = Object.assign(function foo() {}, { a: 1 });
+assert.equal(inspect(WithField, { colors: true }), '[class WithField] { x: \x1b[33m1\x1b[39m }');
+assert.equal(inspect(EmptyCls, { colors: true }), '\x1b[36m[class EmptyCls]\x1b[39m');
+assert.equal(inspect(fnWithField, { colors: true }), '[Function: foo] { a: \x1b[33m1\x1b[39m }');
+assert.equal(inspect(fnWithField, { colors: true, depth: -1 }), '\x1b[36m[Function: foo]\x1b[39m');
+
 // Generator and async generator objects
 function* gfn() { yield 1; }
 async function* agfn() { yield 1; }
@@ -1388,6 +1416,20 @@ assert.deepEqual(await runCase(() => {
   c.end('a');
   return c;
 }), ['close']);
+
+// Destroying head right before c.destroy() prefers ABORT_ERR when tail accepted the abort;
+// destroying tail before c.destroy() keeps ERR_STREAM_PREMATURE_CLOSE.
+assert.deepEqual(await runCase(() => {
+  const a = new Readable({ read() {} }), c = compose(a, new PassThrough());
+  setTimeout(() => { a.destroy(); c.destroy(); }, 5);
+  return c;
+}), ['error:ABORT_ERR', 'close']);
+
+assert.deepEqual(await runCase(() => {
+  const a = new Readable({ read() {} }), tail = new PassThrough(), c = compose(a, tail);
+  setTimeout(() => { tail.destroy(); c.destroy(); }, 5);
+  return c;
+}), ['error:ERR_STREAM_PREMATURE_CLOSE', 'close']);
 
 assert.deepEqual(await runCase(() => {
   const src = Readable.from(['a']);
