@@ -4,7 +4,7 @@
 //! below its length, so no script can observe the order of the moves.
 //! @ref LLP 0024.001#21-full-chain-validated-epoch-guard-in-vmstate-iter_proto_clean_epoch — the same storage checks as direct iteration
 
-use crate::array::{MAX_DENSE_ARRAY_CAP, array_len, array_push};
+use crate::array::{MAX_DENSE_ARRAY_CAP, array_len, array_push, array_transition_double_to_values};
 use crate::pic_cache::{refresh_array_push_clean_epoch, try_fast_array_slice};
 use crate::vm::Vm;
 use ibex_heap::{
@@ -181,13 +181,34 @@ fn remove(vm: &mut Vm, this: Value, start: usize, count: usize) {
 /// if `dst` holds exactly `at` elements.
 pub(crate) fn concat(vm: &mut Vm, dst: usize, src: usize, at: u64) -> Result<bool, Value> {
     let (target, source) = (vm.root_at(dst), vm.root_at(src));
-    let Some((_, Slots::Values(from))) = plain(vm, source) else { return Ok(false) };
-    let count = from.len();
-    let Some((to, _)) = plain(vm, target) else { return Ok(false) };
+    let (count, doubles) = match plain(vm, source) {
+        Some((_, Slots::Doubles(from))) => (from.len(), true),
+        Some((_, Slots::Values(from))) => (from.len(), false),
+        None => return Ok(false),
+    };
+    let Some((to, slots)) = plain(vm, target) else { return Ok(false) };
     if array_len(vm, to) as u64 != at {
         return Ok(false);
     }
+    if count == 0 {
+        return Ok(true);
+    }
+    let to_doubles = matches!(slots, Slots::Doubles(_));
     charge(vm, count)?;
+    // Keep numbers unboxed while there is nothing else, and box them before the first other value.
+    if doubles && at == 0 && !to_doubles {
+        let to = vm.root_at(dst).as_ptr().unwrap();
+        // SAFETY: `plain` found an array. An empty one needs no storage.
+        unsafe {
+            let array = vm.heap.ptr_to_raw(to).cast::<ArrayCell>();
+            (*array).header = CellHeader::new(CellKind::Array, (*array).header.flags(), ElementsKind::PackedDouble as u16, 0);
+            (*array).storage = HeapPtr32::NULL;
+        }
+    } else if !doubles && to_doubles {
+        let to = vm.root_at(dst).as_ptr().unwrap();
+        array_transition_double_to_values(vm, to, ElementsKind::PackedValues, at as usize)
+            .map_err(|_| vm.make_range_error("Out of memory"))?;
+    }
     match crate::direct_iter::append(vm, dst, src) {
         Some(done) => done.map(|()| true).map_err(|_| vm.make_range_error("Out of memory")),
         None => Ok(false),

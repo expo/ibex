@@ -344,7 +344,7 @@ fn call_builtin_inner(
         BuiltinId::ArrayIsArray => Ok(Value::from_bool(crate::es2024_wave2::is_array_es2024(
             vm, arg0,
         )?)),
-        BuiltinId::ArrayFrom => crate::es2024_wave2::builtin_array_from_es2024(vm, this_val, args),
+        BuiltinId::ArrayFrom => crate::array_from::builtin_array_from(vm, this_val, args),
         BuiltinId::ArrayPush => crate::array_generic::builtin_array_push(vm, this_val, args),
         BuiltinId::ArrayPop => crate::array_generic::builtin_array_pop(vm, this_val),
         BuiltinId::ArrayShift => crate::array_generic::builtin_array_shift(vm, this_val),
