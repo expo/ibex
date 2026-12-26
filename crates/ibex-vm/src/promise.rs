@@ -805,108 +805,86 @@ pub(crate) fn drain_microtasks_stepped(
         if is_callable(scope.vm_ref(), cb) {
             let cb_ptr = cb.as_ptr().unwrap();
             let hdr = unsafe { *(scope.vm_ref().heap.ptr_to_raw(cb_ptr) as *const CellHeader) };
-            if hdr.kind() == Some(CellKind::Closure) && is_plain_function(scope.vm_ref(), cb) {
-                let (fn_id, mod_id) = unsafe {
-                    let cl = &*(scope.vm_ref().heap.ptr_to_raw(cb_ptr) as *const ibex_heap::ClosureCell);
-                    (cl.header.extra, cl.module_id)
-                };
-                let code_ptr = scope.vm().ensure_verified_in(mod_id, fn_id)?;
-                match scope.vm().enter_closure_inner(
-                    mod_id,
-                    fn_id,
-                    code_ptr,
-                    cb,
-                    Value::UNDEFINED,
-                    &[arg][usize::from(job.host)..],
-                    allow_pause,
-                ) {
-                    Ok(RunOutcome::OutOfFuel) => {
-                        let child_live = h_child.map_or(HeapPtr32::NULL, |h| scope.get_ptr(h));
-                        return Ok(DrainStepOutcome::PausedFrame(child_live));
-                    }
-                    Ok(RunOutcome::Completed(v)) => {
-                        if let Some(hc) = h_child {
-                            let (child_live, hook_val) = (scope.get_ptr(hc), h_hook.map(|hh| scope.get(hh)));
-                            settle_child_hooked(scope.vm(), child_live, v, false, hook_val)
-                                .map_err(|_| VmError::OutOfMemory)?;
+            let outcome: Result<Value, (Value, Option<String>)> =
+                if hdr.kind() == Some(CellKind::Closure) && is_plain_function(scope.vm_ref(), cb) {
+                    let (fn_id, mod_id) = unsafe {
+                        let cl = &*(scope.vm_ref().heap.ptr_to_raw(cb_ptr) as *const ibex_heap::ClosureCell);
+                        (cl.header.extra, cl.module_id)
+                    };
+                    let code_ptr = scope.vm().ensure_verified_in(mod_id, fn_id)?;
+                    match scope.vm().enter_closure_inner(
+                        mod_id, fn_id, code_ptr, cb, Value::UNDEFINED,
+                        &[arg][usize::from(job.host)..], allow_pause,
+                    ) {
+                        Ok(RunOutcome::OutOfFuel) => {
+                            let child_live = h_child.map_or(HeapPtr32::NULL, |h| scope.get_ptr(h));
+                            return Ok(DrainStepOutcome::PausedFrame(child_live));
                         }
-                    }
-                    Err(VmError::Thrown(msg)) => {
-                        let exc = scope.vm_ref().roots.pending_exception;
-                        clear_throw_status(scope.vm());
-                        if let Some(hc) = h_child {
-                            let (child_live, hook_val) = (scope.get_ptr(hc), h_hook.map(|hh| scope.get(hh)));
-                            settle_child_hooked(scope.vm(), child_live, exc, true, hook_val)
-                                .map_err(|_| VmError::OutOfMemory)?;
-                        } else {
-                            let hook_val = h_hook.map(|hh| scope.get(hh));
-                            let h_exc = scope.root(exc);
-                            finish_job_hook(scope.vm(), hook_val);
-                            let exc = scope.get(h_exc);
-                            if job.is_failure_handler
-                                || !report_failure(scope.vm(), exc).map_err(|_| VmError::OutOfMemory)?
-                            {
-                                scope.vm().roots.pending_exception = exc;
-                                return Err(VmError::Thrown(msg));
-                            }
-                            continue;
+                        Ok(RunOutcome::Completed(v)) => Ok(v),
+                        Err(VmError::Thrown(msg)) => {
+                            let exc = scope.vm_ref().roots.pending_exception;
+                            clear_throw_status(scope.vm());
+                            Err((exc, Some(msg)))
                         }
+                        Err(e) => return Err(e),
                     }
-                    Err(e) => return Err(e),
-                }
-            } else {
-                if allow_pause {
-                    scope.vm().nested_rust_depth += 1;
-                }
-                take_left_context(scope.vm(), None);
-                let res = if job.host {
-                    scope.vm().call_value(cb, Value::UNDEFINED, &[])
                 } else {
-                    invoke_job_cb(scope.vm(), cb, arg, h_entered_ctx.map(|h| scope.get(h)))
-                };
-                if allow_pause {
-                    scope.vm().nested_rust_depth -= 1;
-                }
-                let child_live = h_child.map(|h| scope.get_ptr(h));
-                take_left_context(scope.vm(), child_live);
-                if scope.vm_ref().overdraw_exceeded || scope.vm_ref().state.status == DISPATCH_BUDGET {
-                    scope.vm().state.status = DISPATCH_OK;
-                    scope.vm().overdraw_exceeded = false;
-                    return Err(VmError::BudgetExceeded);
-                }
-                if res.is_err() && scope.vm_ref().memory_exhausted() {
-                    return Err(VmError::OutOfMemory);
-                }
-                match res {
-                    Ok(v) => {
-                        if let Some(hc) = h_child {
-                            let (child_live, hook_val) = (scope.get_ptr(hc), h_hook.map(|hh| scope.get(hh)));
-                            settle_child_hooked(scope.vm(), child_live, v, false, hook_val)
-                                .map_err(|_| VmError::OutOfMemory)?;
-                        }
+                    if allow_pause {
+                        scope.vm().nested_rust_depth += 1;
                     }
-                    Err(e) => {
+                    take_left_context(scope.vm(), None);
+                    let entered_ctx = h_entered_ctx.map(|h| scope.get(h));
+                    let res = if job.host {
+                        scope.vm().call_value(cb, Value::UNDEFINED, &[])
+                    } else {
+                        invoke_job_cb(scope.vm(), cb, arg, entered_ctx)
+                    };
+                    if allow_pause {
+                        scope.vm().nested_rust_depth -= 1;
+                    }
+                    let child_live = h_child.map(|h| scope.get_ptr(h));
+                    take_left_context(scope.vm(), child_live);
+                    if scope.vm_ref().overdraw_exceeded || scope.vm_ref().state.status == DISPATCH_BUDGET {
+                        scope.vm().state.status = DISPATCH_OK;
+                        scope.vm().overdraw_exceeded = false;
+                        return Err(VmError::BudgetExceeded);
+                    }
+                    if res.is_err() && scope.vm_ref().memory_exhausted() {
+                        return Err(VmError::OutOfMemory);
+                    }
+                    res.map_err(|e| {
                         if scope.vm_ref().state.status == DISPATCH_THROW {
                             clear_throw_status(scope.vm());
                         }
-                        if let Some(hc) = h_child {
-                            let (child_live, hook_val) = (scope.get_ptr(hc), h_hook.map(|hh| scope.get(hh)));
-                            settle_child_hooked(scope.vm(), child_live, e, true, hook_val)
-                                .map_err(|_| VmError::OutOfMemory)?;
-                        } else {
-                            let hook_val = h_hook.map(|hh| scope.get(hh));
-                            let h_e = scope.root(e);
-                            finish_job_hook(scope.vm(), hook_val);
-                            let e = scope.get(h_e);
-                            if !job.is_failure_handler
-                                && report_failure(scope.vm(), e).map_err(|_| VmError::OutOfMemory)?
-                            {
-                                continue;
-                            }
-                            scope.vm().roots.pending_exception = e;
-                            let msg = scope.vm().format_thrown(e);
-                            return Err(VmError::Thrown(msg));
+                        (e, None)
+                    })
+                };
+            match outcome {
+                Ok(v) => {
+                    if let Some(hc) = h_child {
+                        let (child_live, hook_val) = (scope.get_ptr(hc), h_hook.map(|hh| scope.get(hh)));
+                        settle_child_hooked(scope.vm(), child_live, v, false, hook_val)
+                            .map_err(|_| VmError::OutOfMemory)?;
+                    }
+                }
+                Err((exc, msg)) => {
+                    if let Some(hc) = h_child {
+                        let (child_live, hook_val) = (scope.get_ptr(hc), h_hook.map(|hh| scope.get(hh)));
+                        settle_child_hooked(scope.vm(), child_live, exc, true, hook_val)
+                            .map_err(|_| VmError::OutOfMemory)?;
+                    } else {
+                        let hook_val = h_hook.map(|hh| scope.get(hh));
+                        let h_exc = scope.root(exc);
+                        finish_job_hook(scope.vm(), hook_val);
+                        let exc = scope.get(h_exc);
+                        if !job.is_failure_handler
+                            && report_failure(scope.vm(), exc).map_err(|_| VmError::OutOfMemory)?
+                        {
+                            continue;
                         }
+                        scope.vm().roots.pending_exception = exc;
+                        let msg = msg.unwrap_or_else(|| scope.vm().format_thrown(exc));
+                        return Err(VmError::Thrown(msg));
                     }
                 }
             }
