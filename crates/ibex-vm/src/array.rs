@@ -1462,23 +1462,11 @@ pub(crate) fn call_iter_cb(
     args: &[Value],
 ) -> Result<Value, Value> {
     if let Some((mod_id, fn_id, code_ptr)) = fast {
-        return match vm.enter_closure_inner(mod_id, fn_id, code_ptr, cb, this_arg, args, false) {
-            Ok(crate::vm::RunOutcome::Completed(v)) => Ok(v),
-            Ok(crate::vm::RunOutcome::OutOfFuel) => {
-                vm.state.status = crate::abi::DISPATCH_BUDGET;
-                Err(Value::UNDEFINED)
-            }
-            Err(crate::vm::VmError::Thrown(_)) => Err(vm.roots.pending_exception),
-            Err(crate::vm::VmError::BudgetExceeded) => {
-                vm.state.status = crate::abi::DISPATCH_BUDGET;
-                Err(Value::UNDEFINED)
-            }
-            Err(crate::vm::VmError::OutOfMemory) => {
-                vm.state.status = crate::abi::DISPATCH_OOM;
-                Err(Value::UNDEFINED)
-            }
-            Err(e) => Err(vm.make_type_error(&e.to_string())),
-        };
+        if let Some(outcome) = vm.try_reenter(mod_id, fn_id, cb, this_arg, args) {
+            return vm.entry_value(outcome);
+        }
+        let outcome = vm.enter_closure_inner(mod_id, fn_id, code_ptr, cb, this_arg, args, false);
+        return vm.entry_value(outcome);
     }
     vm.call_value(cb, this_arg, args)
 }
