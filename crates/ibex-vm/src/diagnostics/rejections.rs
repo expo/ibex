@@ -1,6 +1,6 @@
 //! @ref LLP 0019.003#4-scheduling — host rejection events carry the original
 //! Promise through a moving GC. Embedded diagnostics use the bounded table.
-use super::{Vm, read_data_prop_inert};
+use super::Vm;
 use crate::vm::VmError;
 use ibex_heap::{FLAG_PROMISE_UNHANDLED, OutOfMemory, PromiseCell};
 use ibex_value::{HeapPtr32, Value};
@@ -62,13 +62,12 @@ impl Vm {
         promise: HeapPtr32,
         context: Value,
     ) -> Result<(), OutOfMemory> {
-        let atom = self.state.async_context_atom & !crate::promise::PROMISE_HOOK_FLAG;
-        let context = if atom == 0 || !context.is_undefined() {
+        let context = if !context.is_undefined()
+            || (self.state.async_context_atom & !crate::promise::PROMISE_HOOK_FLAG) == 0
+        {
             context
         } else {
-            let global = Value::from_object(self.roots.intrinsics.global_obj);
-            read_data_prop_inert(self, global, atom)
-                .unwrap_or(Value::UNDEFINED)
+            self.roots.async_context_fn
         };
         self.reserve_rejection(|e| &mut e.pending)?;
         self.rejection_events()

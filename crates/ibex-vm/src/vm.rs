@@ -112,6 +112,12 @@ pub struct VmRoots {
     /// Pending `after` hook callback kept open across a `PROMISE_CAPABILITY` settle job.
     #[cfg(feature = "host-async-context")]
     pub(crate) deferred_promise_hook: Value,
+    /// Active `async_hooks` promise lifecycle callback (`Value::UNDEFINED` when inactive).
+    #[cfg(feature = "host-async-context")]
+    pub(crate) promise_hook_fn: Value,
+    /// Active async context dispatcher installed via `set_async_context` (`Value::UNDEFINED` when inactive).
+    #[cfg(feature = "host-async-context")]
+    pub(crate) async_context_fn: Value,
     /// GC-traced realm-side ES2024 tagged-template object cache keyed by `(loaded_mod_id, site_key)`.
     /// Unreachable from JS so packages cannot collide or poison each other's template arrays.
     pub template_cache: std::collections::HashMap<(u32, String), Value>,
@@ -267,9 +273,9 @@ pub struct Vm {
     /// @ref LLP 0020.027#32-single-audited-dispatcher-cratesibex-seamsrcc_leafrs — per-VM leaf registry
     pub host_seam_registry: Option<Box<dyn core::any::Any>>,
     pub host_ext: crate::host::VmHostExt,
-    /// Internal global atom index of the active `async_hooks` promise lifecycle callback (`0` when inactive).
+    /// Bitmask of enabled `async_hooks` promise lifecycle events (`HOOK_*` in `promise/context.rs`).
     #[cfg(feature = "host-async-context")]
-    pub(crate) promise_hook_atom: u32,
+    pub(crate) promise_hook_mask: u8,
     /// True when the next microtask job owns `roots.deferred_promise_hook` for its `after` call.
     #[cfg(feature = "host-async-context")]
     pub(crate) deferred_hook_active: bool,
@@ -574,6 +580,10 @@ impl Vm {
                 left_context: Value::UNDEFINED,
                 #[cfg(feature = "host-async-context")]
                 deferred_promise_hook: Value::UNDEFINED,
+                #[cfg(feature = "host-async-context")]
+                promise_hook_fn: Value::UNDEFINED,
+                #[cfg(feature = "host-async-context")]
+                async_context_fn: Value::UNDEFINED,
                 template_cache: std::collections::HashMap::new(),
                 template_cache_bytes: 0,
                 live_object_shapes: Vec::new(),
@@ -695,7 +705,7 @@ impl Vm {
             host_seam_registry: None,
             host_ext: crate::host::VmHostExt::default(),
             #[cfg(feature = "host-async-context")]
-            promise_hook_atom: 0,
+            promise_hook_mask: 0,
             #[cfg(feature = "host-async-context")]
             deferred_hook_active: false,
             #[cfg(feature = "jit")]

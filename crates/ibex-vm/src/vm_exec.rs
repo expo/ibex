@@ -232,8 +232,7 @@ impl Vm {
             && self.state.fuel_remaining_u64 == u64::MAX
             && self.deadline.is_none()
             && self.preempt_check.is_none()
-            && self.interrupt_handle.is_none()
-            && !self.interrupted_abort
+            && !self.interrupt_requested()
             && !self.timed_out
             && !self.overdraw_exceeded
             && self.state.nursery_ptr == self.heap.nursery_ptr

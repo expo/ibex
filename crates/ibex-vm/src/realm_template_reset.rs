@@ -636,7 +636,7 @@ impl Vm {
                 host_seam_registry,
                 host_ext: _host_ext_preserved,
                 #[cfg(feature = "host-async-context")]
-                promise_hook_atom,
+                promise_hook_mask,
                 #[cfg(feature = "host-async-context")]
                 deferred_hook_active,
                 #[cfg(feature = "jit")]
@@ -655,7 +655,7 @@ impl Vm {
             *host_seam_registry = None;
             #[cfg(feature = "host-async-context")]
             {
-                *promise_hook_atom = 0;
+                *promise_hook_mask = 0;
                 *deferred_hook_active = false;
             }
             *lazy_globals_mask = 0;
@@ -709,6 +709,10 @@ impl Vm {
                 left_context,
                 #[cfg(feature = "host-async-context")]
                 deferred_promise_hook,
+                #[cfg(feature = "host-async-context")]
+                promise_hook_fn,
+                #[cfg(feature = "host-async-context")]
+                async_context_fn,
                 last_throw_exc,
                 template_cache: _template_cache_cleared,
                 template_cache_bytes: _template_cache_bytes_cleared,
@@ -752,6 +756,8 @@ impl Vm {
                 *rejection_events = None;
                 *left_context = Value::UNDEFINED;
                 *deferred_promise_hook = Value::UNDEFINED;
+                *promise_hook_fn = Value::UNDEFINED;
+                *async_context_fn = Value::UNDEFINED;
             }
             *unhandled_rejections_overflow = 0;
             console_state.clear();

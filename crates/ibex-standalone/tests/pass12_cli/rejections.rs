@@ -1119,6 +1119,7 @@ ah.createHook({
     for (let i = 0; i < 32; i++) junk.push({ i, s: 'alloc-' + i });
   },
 }).enable();
+process.on('exit', () => console.log('afterRan=' + afterRan));
 Object.setPrototypeOf(Promise.resolve(1), ThrowingSub.prototype).then(() => 2);
 "#,
         )
@@ -1130,8 +1131,105 @@ Object.setPrototypeOf(Promise.resolve(1), ThrowingSub.prototype).then(() => 2);
             .unwrap();
         assert_eq!(out.status.code(), Some(1), "{out:?}");
         let stderr = String::from_utf8_lossy(&out.stderr);
+        let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(stderr.contains("cap-gc-boom"), "{out:?}");
+        assert!(stdout.contains("afterRan=1"), "{out:?}");
     }
+
+    // 8d. Dynamic promiseResolve mask toggles, enterWith inside before / direct reaction
+    // (including returned thenable propagation), and variadic (>3 arg) async-context dispatch.
+    check(
+        "promise-hooks-fast-path-edges.mjs",
+        r#"
+import assert from 'node:assert/strict';
+import ah from 'node:async_hooks';
+
+const als = new ah.AsyncLocalStorage();
+let initCount = 0, beforeCount = 0, afterCount = 0, resolveCount = 0;
+const hMain = ah.createHook({
+  init(_, t) { if (t === 'PROMISE') initCount++; },
+  before() { beforeCount++; },
+  after() { afterCount++; },
+}).enable();
+const hRes = ah.createHook({
+  promiseResolve() { resolveCount++; },
+});
+
+// Phase 1: hMain only (promiseResolve bit clear)
+await Promise.resolve(1).then(x => x + 1);
+assert.equal(resolveCount, 0);
+assert.ok(initCount > 0 && beforeCount > 0 && afterCount > 0);
+
+// Phase 2: enable hRes dynamically (sets promiseResolve bit)
+hRes.enable();
+await Promise.resolve(2).then(x => x + 1);
+const resAfterEnable = resolveCount;
+assert.ok(resAfterEnable >= 2);
+
+// Phase 3: disable hRes while hMain remains active (clears promiseResolve bit)
+hRes.disable();
+const initBefore3 = initCount;
+await Promise.resolve(3).then(x => x + 1);
+assert.equal(resolveCount, resAfterEnable);
+assert.ok(initCount > initBefore3);
+
+// enterWith inside before() must flow into the reaction callback and its after()
+let beforeSaw, cbSaw, afterSaw, armed = false;
+const hBeforeEnter = ah.createHook({
+  before() {
+    if (!armed) return;
+    armed = false;
+    beforeSaw = als.getStore();
+    als.enterWith('from-before');
+  },
+  after() {
+    if (cbSaw !== undefined && afterSaw === undefined) afterSaw = als.getStore();
+  },
+}).enable();
+await als.run('outer', () => {
+  const p = Promise.resolve(10).then(v => {
+    cbSaw = als.getStore();
+    return v + 1;
+  });
+  armed = true;
+  return p;
+});
+hBeforeEnter.disable();
+assert.equal(beforeSaw, 'outer');
+assert.equal(cbSaw, 'from-before');
+assert.equal(afterSaw, 'from-before');
+
+// enterWith inside direct-invoked reaction must propagate into a returned thenable's getter and then()
+let getterStore, thenMethodStore;
+const thenableOut = await als.run('start', () => Promise.resolve(1).then(() => {
+  als.enterWith('propagated');
+  return {
+    get then() {
+      getterStore = als.getStore();
+      return resolve => {
+        thenMethodStore = als.getStore();
+        resolve(42);
+      };
+    },
+  };
+}));
+assert.equal(thenableOut, 42);
+assert.equal(getterStore, 'propagated');
+assert.equal(thenMethodStore, 'propagated');
+
+// Variadic >3 argument dispatch through AsyncLocalStorage.snapshot / frame.dispatch
+const snap = als.run('snap-val', () => ah.AsyncLocalStorage.snapshot());
+const got = snap((a, b, c, d, e) => [als.getStore(), a + b + c + d + e], 1, 2, 3, 4, 5);
+assert.deepEqual(got, ['snap-val', 15]);
+
+hMain.disable();
+console.log('ok');
+"#,
+        &[],
+        &[],
+        0,
+        "ok",
+    );
 
     // 9. Throws from promise hook callbacks are fatal, even with uncaughtException registered.
     for (name, script) in [

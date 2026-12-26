@@ -15,30 +15,32 @@ use ibex_value::{HeapPtr32, SmallValue, Value};
 pub const PROMISE_HOOK_FLAG: u32 = 1 << 31;
 
 // @ref LLP 0019.003#43-async-context — a host can opt into registration-time
-// binding. The atom is an index, never a heap pointer. The realm owns the
-// current dispatcher and ordinary BoundFn callbacks keep older ones alive.
+// binding. `VmRoots::async_context_fn` owns the current dispatcher, ordinary
+// `BoundFn` callbacks keep older ones alive, and the low bit of
+// `VmState::async_context_atom` lets C fast paths guard with a single integer test.
 #[cfg(feature = "host-async-context")]
 pub fn set_async_context(vm: &mut Vm, dispatch: Value) -> Result<(), OutOfMemory> {
-    let atom = vm.roots.atoms.intern_internal("\0@asyncContext");
-    let global = vm.roots.intrinsics.global_obj;
-    crate::object::put_own_prop_with_attrs(vm, global, atom, dispatch, crate::shape::PROP_WRITABLE)?;
     let hook_bit = vm.state.async_context_atom & PROMISE_HOOK_FLAG;
-    vm.state.async_context_atom = if dispatch.is_undefined() { hook_bit } else { atom | hook_bit };
+    vm.roots.async_context_fn = dispatch;
+    vm.state.async_context_atom = if dispatch.is_undefined() { hook_bit } else { 1 | hook_bit };
     Ok(())
 }
 
-/// Install or clear the host callback for `async_hooks` `PROMISE` lifecycle events
-/// (`0 = init`, `1 = before`, `2 = after`, `3 = promiseResolve`).
+/// Bitmask flag for `promiseResolve` listener presence on `Vm::promise_hook_mask`.
 #[cfg(feature = "host-async-context")]
-pub fn set_promise_hook(vm: &mut Vm, hook: Value) -> Result<(), OutOfMemory> {
-    let atom = vm.roots.atoms.intern_internal("\0@promiseHook");
-    let global = vm.roots.intrinsics.global_obj;
-    crate::object::put_own_prop_with_attrs(vm, global, atom, hook, crate::shape::PROP_WRITABLE)?;
+pub const PROMISE_HOOK_RESOLVE: u8 = 1 << 3;
+
+/// Install or clear the host callback for `async_hooks` `PROMISE` lifecycle events
+/// (`0 = init`, `1 = before`, `2 = after`, `3 = promiseResolve`) along with its active event mask.
+#[cfg(feature = "host-async-context")]
+pub fn set_promise_hook(vm: &mut Vm, hook: Value, mask: u8) -> Result<(), OutOfMemory> {
     if hook.is_undefined() {
-        vm.promise_hook_atom = 0;
+        vm.roots.promise_hook_fn = Value::UNDEFINED;
+        vm.promise_hook_mask = 0;
         vm.state.async_context_atom &= !PROMISE_HOOK_FLAG;
     } else {
-        vm.promise_hook_atom = atom;
+        vm.roots.promise_hook_fn = hook;
+        vm.promise_hook_mask = mask;
         vm.state.async_context_atom |= PROMISE_HOOK_FLAG;
     }
     Ok(())
@@ -49,7 +51,7 @@ pub fn set_promise_hook(vm: &mut Vm, hook: Value) -> Result<(), OutOfMemory> {
 pub(crate) fn promise_hooks_active(vm: &Vm) -> bool {
     #[cfg(feature = "host-async-context")]
     {
-        vm.promise_hook_atom != 0 || vm.deferred_hook_active
+        (vm.state.async_context_atom & PROMISE_HOOK_FLAG) != 0 || vm.deferred_hook_active
     }
     #[cfg(not(feature = "host-async-context"))]
     {
@@ -59,25 +61,21 @@ pub(crate) fn promise_hooks_active(vm: &Vm) -> bool {
 }
 
 #[cfg(feature = "host-async-context")]
-fn promise_hook_fn(vm: &mut Vm) -> Value {
-    if vm.promise_hook_atom != 0 {
-        let global = Value::from_object(vm.roots.intrinsics.global_obj);
-        return crate::object::get_prop_by_atom(vm, global, vm.promise_hook_atom);
-    }
-    Value::UNDEFINED
-}
-
-#[cfg(feature = "host-async-context")]
-fn invoke_promise_hook(vm: &mut Vm, hook: Value, args: &[Value]) {
+fn invoke_promise_hook(vm: &mut Vm, hook: Value, args: &[Value]) -> Option<Value> {
     if hook.is_undefined() || vm.state.status != crate::abi::DISPATCH_OK || vm.memory_exhausted() {
-        return;
+        return None;
     }
-    let res = vm.call_value(hook, Value::UNDEFINED, args);
-    if res.is_err() && vm.state.status == crate::abi::DISPATCH_THROW && !vm.interrupted_abort {
-        vm.state.status = crate::abi::DISPATCH_OK;
-        vm.state.exception = Value::UNDEFINED;
-        vm.roots.pending_exception = Value::UNDEFINED;
-        vm.last_throw_frames.clear();
+    match vm.call_value(hook, Value::UNDEFINED, args) {
+        Ok(v) => Some(v),
+        Err(_) => {
+            if vm.state.status == crate::abi::DISPATCH_THROW && !vm.interrupted_abort {
+                vm.state.status = crate::abi::DISPATCH_OK;
+                vm.state.exception = Value::UNDEFINED;
+                vm.roots.pending_exception = Value::UNDEFINED;
+                vm.last_throw_frames.clear();
+            }
+            None
+        }
     }
 }
 
@@ -135,16 +133,13 @@ fn thenable_job_target(vm: &Vm, job_cb: Value) -> Option<(Value, Value)> {
 #[inline]
 pub(crate) fn notify_promise_init(vm: &mut Vm, promise: HeapPtr32, parent: Value) -> HeapPtr32 {
     #[cfg(feature = "host-async-context")]
-    if vm.promise_hook_atom != 0 {
-        let hook = promise_hook_fn(vm);
+    if (vm.state.async_context_atom & PROMISE_HOOK_FLAG) != 0 {
+        let hook = vm.roots.promise_hook_fn;
         if !hook.is_undefined() {
             let mut scope = vm.root_scope();
             let h_p = scope.root(Value::from_object(promise));
-            let h_parent = scope.root(parent);
-            let h_hook = scope.root(hook);
-            let args = [Value::from_f64(0.0), scope.get(h_p), scope.get(h_parent)];
-            let hook_live = scope.get(h_hook);
-            invoke_promise_hook(scope.vm(), hook_live, &args);
+            let args = [Value::from_f64(0.0), Value::from_object(promise), parent];
+            invoke_promise_hook(scope.vm(), hook, &args);
             return scope.get_ptr(h_p);
         }
     }
@@ -152,22 +147,28 @@ pub(crate) fn notify_promise_init(vm: &mut Vm, promise: HeapPtr32, parent: Value
     promise
 }
 
-/// Fire the `promiseResolve` hook if active when a promise transitions out of pending.
+/// Fire the `promiseResolve` hook if active and at least one hook listens to `promiseResolve`.
 #[inline]
 pub(crate) fn notify_promise_resolve(vm: &mut Vm, promise: HeapPtr32) {
     #[cfg(feature = "host-async-context")]
-    if vm.promise_hook_atom != 0 {
-        let hook = promise_hook_fn(vm);
+    if (vm.state.async_context_atom & PROMISE_HOOK_FLAG) != 0
+        && (vm.promise_hook_mask & PROMISE_HOOK_RESOLVE) != 0
+    {
+        let hook = vm.roots.promise_hook_fn;
         if !hook.is_undefined() {
-            let mut scope = vm.root_scope();
-            let h_p = scope.root(Value::from_object(promise));
-            let h_hook = scope.root(hook);
-            let args = [Value::from_f64(3.0), scope.get(h_p)];
-            let hook_live = scope.get(h_hook);
-            invoke_promise_hook(scope.vm(), hook_live, &args);
+            let args = [Value::from_f64(3.0), Value::from_object(promise)];
+            invoke_promise_hook(vm, hook, &args);
         }
     }
     let _ = (vm, promise);
+}
+
+/// Outcome of entering a promise job's `before` hook.
+pub(super) struct EnteredHook {
+    pub(super) hook: Value,
+    /// When `Some(ctx)`, `before` already installed `ctx` with no `domain` active, so a reaction
+    /// bound directly to `ctx` can unwrap and invoke its inner callback without re-entering JS.
+    pub(super) entered_ctx: Option<Value>,
 }
 
 /// Enter a promise reaction or thenable job's `before` hook, or claim a deferred hook kept
@@ -177,18 +178,18 @@ pub(crate) fn enter_job_hook(
     vm: &mut Vm,
     child: Option<HeapPtr32>,
     job_cb: Value,
-) -> Option<Value> {
+) -> Option<EnteredHook> {
     #[cfg(feature = "host-async-context")]
     {
         if vm.deferred_hook_active {
             vm.deferred_hook_active = false;
             let hook = core::mem::replace(&mut vm.roots.deferred_promise_hook, Value::UNDEFINED);
-            return (!hook.is_undefined()).then_some(hook);
+            return (!hook.is_undefined()).then_some(EnteredHook { hook, entered_ctx: None });
         }
-        if vm.promise_hook_atom == 0 {
+        if (vm.state.async_context_atom & PROMISE_HOOK_FLAG) == 0 {
             return None;
         }
-        let hook = promise_hook_fn(vm);
+        let hook = vm.roots.promise_hook_fn;
         if hook.is_undefined() {
             return None;
         }
@@ -207,18 +208,49 @@ pub(crate) fn enter_job_hook(
         };
         let mut scope = vm.root_scope();
         let h_hook = scope.root(hook);
-        let h_target = scope.root(target);
-        let h_kept = scope.root(kept);
-        let args = [Value::from_f64(1.0), scope.get(h_target), scope.get(h_kept)];
-        let hook_live = scope.get(h_hook);
-        invoke_promise_hook(scope.vm(), hook_live, &args);
-        Some(scope.get(h_hook))
+        let h_kept = (!kept.is_undefined()).then(|| scope.root(kept));
+        let args = [Value::from_f64(1.0), target, kept];
+        let direct = invoke_promise_hook(scope.vm(), hook, &args).and_then(|v| v.as_bool()) == Some(true);
+        let entered_ctx = direct.then(|| h_kept.map(|h| scope.get(h))).flatten();
+        Some(EnteredHook { hook: scope.get(h_hook), entered_ctx })
     }
     #[cfg(not(feature = "host-async-context"))]
     {
         let _ = (vm, child, job_cb);
         None
     }
+}
+
+/// Invoke a non-plain-closure microtask callback, unwrapping a 1-preset `BoundFn` wrapper
+/// directly into `call_value`, and bypassing the async-context dispatcher when `before` already
+/// entered that exact context with no `domain` active.
+#[inline]
+pub(super) fn invoke_job_cb(
+    vm: &mut Vm,
+    cb: Value,
+    arg: Value,
+    entered_ctx: Option<Value>,
+) -> Result<Value, Value> {
+    #[cfg(feature = "host-async-context")]
+    if let Some(BoundCallback::BoundFn { target, this_arg, preset_args }) = bound_cb_of(vm, cb)
+        && preset_args.len() == 1
+    {
+        let (target, this_arg, inner) = (*target, *this_arg, preset_args[0]);
+        if this_arg.is_undefined() && entered_ctx == Some(target) {
+            let mut scope = vm.root_scope();
+            let h_ctx = scope.root(target);
+            let res = scope.vm().call_value(inner, Value::UNDEFINED, &[arg]);
+            let ctx_after = scope.vm_ref().roots.async_context_fn;
+            if ctx_after != scope.get(h_ctx) {
+                leave_async_context(scope.vm(), ctx_after);
+            }
+            return res;
+        }
+        return vm.call_value(target, this_arg, &[inner, arg]);
+    }
+    #[cfg(not(feature = "host-async-context"))]
+    let _ = entered_ctx;
+    vm.call_value(cb, Value::UNDEFINED, &[arg])
 }
 
 /// Resolve or reject `child`, handing off an open `before` hook to `settle_capability` when
@@ -315,15 +347,11 @@ pub(super) fn thenable_job(
 /// everything to [`set_async_context`].
 #[cfg(feature = "host-async-context")]
 pub fn replace_async_context(vm: &mut Vm, dispatch: Value) -> bool {
-    let (atom, global) = (vm.state.async_context_atom & !PROMISE_HOOK_FLAG, vm.roots.intrinsics.global_obj);
-    if atom == 0 || !dispatch.is_object() {
+    if (vm.state.async_context_atom & !PROMISE_HOOK_FLAG) == 0 || !dispatch.is_object() {
         return false;
     }
-    // SAFETY: the realm's global is always a live object cell.
-    let shape = unsafe { (*(vm.heap.ptr_to_raw(global) as *const CellHeader)).extra };
-    let Some(slot) = vm.shapes.lookup(shape, atom) else { return false };
-    slot.attrs == crate::shape::PROP_WRITABLE
-        && crate::object::write_own_slot(vm, global, slot.slot, dispatch).is_ok()
+    vm.roots.async_context_fn = dispatch;
+    true
 }
 
 /// A dispatcher calls this before it restores the previous context, if its callback replaced
@@ -350,10 +378,8 @@ pub(super) fn take_left_context(vm: &mut Vm, promise: Option<HeapPtr32>) {
 pub(super) fn async_context(vm: &mut Vm) -> Value {
     #[cfg(feature = "host-async-context")]
     {
-        let atom = vm.state.async_context_atom & !PROMISE_HOOK_FLAG;
-        if atom != 0 {
-            let global = Value::from_object(vm.roots.intrinsics.global_obj);
-            return crate::object::get_prop_by_atom(vm, global, atom);
+        if (vm.state.async_context_atom & !PROMISE_HOOK_FLAG) != 0 {
+            return vm.roots.async_context_fn;
         }
     }
     let _ = vm;

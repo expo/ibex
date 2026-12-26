@@ -624,6 +624,8 @@ impl RootVisitor for VmRoots {
         {
             v.visit_value(&mut self.left_context);
             v.visit_value(&mut self.deferred_promise_hook);
+            v.visit_value(&mut self.promise_hook_fn);
+            v.visit_value(&mut self.async_context_fn);
         }
         #[cfg(feature = "host-async-context")]
         if let Some(events) = &mut self.rejection_events {

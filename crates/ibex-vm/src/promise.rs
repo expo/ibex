@@ -25,8 +25,8 @@ use capability::settle_capability;
 
 mod context;
 use context::{
-    enter_job_hook, finish_job_hook, keep_context, notify_promise_init, notify_promise_resolve,
-    read_then, settle_child_hooked, take_left_context, thenable_job,
+    enter_job_hook, finish_job_hook, invoke_job_cb, keep_context, notify_promise_init,
+    notify_promise_resolve, read_then, settle_child_hooked, take_left_context, thenable_job,
 };
 pub(crate) use context::{alloc_promise_with_parent, promise_hooks_active};
 #[cfg(feature = "host-async-context")]
@@ -443,12 +443,20 @@ pub fn perform_promise_then(
     let h_r = scope.root(on_r);
     let h_child = (!child.is_null()).then(|| scope.root(Value::from_object(child)));
 
+    let p_live = scope.get_ptr(h_p);
+    let state = unsafe { (*(scope.vm_ref().heap.ptr_to_raw(p_live) as *const PromiseCell)).header.aux() };
+
     #[cfg(feature = "host-async-context")]
     if scope.vm_ref().state.async_context_atom != 0 {
-        for handle in [h_f, h_r] {
-            let callback = scope.get(handle);
-            let bound = bind_context(scope.vm(), callback)?;
-            scope.set(handle, bound);
+        if state != PROMISE_REJECTED {
+            let cb = scope.get(h_f);
+            let bound = bind_context(scope.vm(), cb)?;
+            scope.set(h_f, bound);
+        }
+        if state != PROMISE_FULFILLED {
+            let cb = scope.get(h_r);
+            let bound = bind_context(scope.vm(), cb)?;
+            scope.set(h_r, bound);
         }
         if let Some(child) = h_child {
             let child = scope.get_ptr(child);
@@ -457,10 +465,7 @@ pub fn perform_promise_then(
     }
 
     let p_live = scope.get_ptr(h_p);
-    let (state, result_sv) = unsafe {
-        let cell = &*(scope.vm_ref().heap.ptr_to_raw(p_live) as *const PromiseCell);
-        (cell.header.aux(), cell.result)
-    };
+    let result_sv = unsafe { (*(scope.vm_ref().heap.ptr_to_raw(p_live) as *const PromiseCell)).result };
 
     if state != PROMISE_PENDING {
         let res_val = scope.vm_ref().unpack_small_value(result_sv);
@@ -773,7 +778,9 @@ pub(crate) fn drain_microtasks_stepped(
         let mut h_child = (!job.child.is_null()).then(|| scope.root(Value::from_object(job.child)));
         let child_init = h_child.map(|hc| scope.get_ptr(hc));
         let cb_init = scope.get(h_cb);
-        let h_hook = enter_job_hook(scope.vm(), child_init, cb_init).map(|h| scope.root(h));
+        let entered = enter_job_hook(scope.vm(), child_init, cb_init);
+        let h_hook = entered.as_ref().map(|e| scope.root(e.hook));
+        let h_entered_ctx = entered.and_then(|e| e.entered_ctx).map(|c| scope.root(c));
 
         if direct {
             let inner = scope.get_ptr(h_cb);
@@ -852,7 +859,11 @@ pub(crate) fn drain_microtasks_stepped(
                     scope.vm().nested_rust_depth += 1;
                 }
                 take_left_context(scope.vm(), None);
-                let res = scope.vm().call_value(cb, Value::UNDEFINED, &[arg][usize::from(job.host)..]);
+                let res = if job.host {
+                    scope.vm().call_value(cb, Value::UNDEFINED, &[])
+                } else {
+                    invoke_job_cb(scope.vm(), cb, arg, h_entered_ctx.map(|h| scope.get(h)))
+                };
                 if allow_pause {
                     scope.vm().nested_rust_depth -= 1;
                 }
