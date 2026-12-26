@@ -8,7 +8,7 @@ pub(super) mod state;
 pub(super) use state::AnalyzeScratch;
 use state::{
     ANALYZE_SCRATCH, AnalyzeScratchGuard, FastRegType, OperandChecks, RegColumns, RegMasks,
-    RegState, TAG_CELL, TAG_CLOSURE_SMALL, TAG_CONST_STR,
+    RegState, TAG_CELL, TAG_CLOSURE_SMALL, TAG_CONST_STR, WideTypePool,
 };
 
 #[derive(Clone, Copy)]
@@ -529,7 +529,7 @@ fn analyze_fn_types_inner<const SINGLE_BLOCK: bool, const NARROW_REGS: bool>(
                      leader_visited: &mut [bool],
                      in_worklist: &mut [bool],
                      worklist: &mut VecDeque<usize>,
-                     wide: &mut Vec<RegType>| {
+                     wide: &mut WideTypePool| {
         debug_assert!(!SINGLE_BLOCK, "join_into called on single_block function");
         let lid = decoded.leader_id[target_idx] as usize;
         if NARROW_REGS {

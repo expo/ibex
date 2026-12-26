@@ -728,9 +728,9 @@ fn verify_module_all_exc_cursor_skips_verified_child_and_mixed_handlers() {
 #[test]
 fn fast_reg_type_roundtrip_wide_dedup_and_verify_core_parity() {
     use super::super::verify_types::DemandMap;
-    use super::super::verify_types::state::{FastRegType, OperandChecks};
+    use super::super::verify_types::state::{FastRegType, OperandChecks, WideTypePool};
 
-    let mut wide = Vec::new();
+    let mut wide = WideTypePool::default();
     let mut m31 = UpvalMask::EMPTY;
     m31.set(31);
     let mut m32 = UpvalMask::EMPTY;
@@ -770,14 +770,47 @@ fn fast_reg_type_roundtrip_wide_dedup_and_verify_core_parity() {
         let fast = FastRegType::from_reg_type(rt, &mut wide);
         assert_eq!(fast.to_reg_type(&wide), rt);
     }
-    // Re-encoding wide values must deduplicate instead of growing `wide`.
+    // Re-encoding small wide sets (<= RECENT) deduplicates in the recent window without indexing.
     let wide_len_after_first = wide.len();
     assert!(wide_len_after_first > 0);
+    assert!(!wide.is_indexed());
     for &rt in &boundary_types {
         let fast = FastRegType::from_reg_type(rt, &mut wide);
         assert_eq!(fast.to_reg_type(&wide), rt);
     }
     assert_eq!(wide.len(), wide_len_after_first);
+    assert!(!wide.is_indexed());
+
+    // Repeated wide sets larger than `WideTypePool::RECENT` promote to the hash index at
+    // `INDEX_THRESHOLD` and stop growing past `INDEX_THRESHOLD + distinct_types`.
+    let mut big_pool = WideTypePool::default();
+    let distinct_wide: Vec<RegType> = (0..(WideTypePool::RECENT + 12))
+        .map(|i| RegType::Closure {
+            fn_id: 65_536 + i as u32,
+            nuv: 1,
+            cell_init: UpvalMask::EMPTY,
+        })
+        .collect();
+    let rounds = (WideTypePool::INDEX_THRESHOLD / distinct_wide.len()) + 5;
+    for _ in 0..rounds {
+        for &rt in &distinct_wide {
+            let fast = FastRegType::from_reg_type(rt, &mut big_pool);
+            assert_eq!(fast.to_reg_type(&big_pool), rt);
+        }
+    }
+    assert!(big_pool.is_indexed());
+    assert!(big_pool.len() <= WideTypePool::INDEX_THRESHOLD + distinct_wide.len());
+    let len_after_promote = big_pool.len();
+    for _ in 0..5 {
+        for &rt in &distinct_wide {
+            let fast = FastRegType::from_reg_type(rt, &mut big_pool);
+            assert_eq!(fast.to_reg_type(&big_pool), rt);
+        }
+    }
+    assert_eq!(big_pool.len(), len_after_promote);
+    big_pool.clear();
+    assert_eq!(big_pool.len(), 0);
+    assert!(!big_pool.is_indexed());
 
     // Exhaustive `js` and `cell` parity against `verify_core` across boundary upvalues
     // for both `enforce_complete = false` and `enforce_complete = true`.
@@ -944,4 +977,119 @@ fn verify_module_all_scales_linearly_on_many_wide_closures() {
         super::super::verify_module::ReverseOutcome::Verified
     );
     verify_module_all(&view).unwrap();
+}
+
+#[test]
+fn wide_type_pool_stays_bounded_under_rotating_loop_reanalysis() {
+    use super::super::verify_types::state::{AnalyzeScratch, WideTypePool};
+
+    // Hostile rotating-capture loop: `ROTATE_REGS` upvalues rotate across the loop header so
+    // the worklist re-analyzes the loop body `ROTATE_REGS` times, each pass rebuilding
+    // `CLOSURES_PER_PASS` closures with `NUV` (> 32) cell captures. Without thresholded hash
+    // indexing, `wide_types` grows as `ROTATE_REGS * CLOSURES_PER_PASS * (NUV + 1)`
+    // (164,000+ entries below), whereas hybrid indexing bounds it by
+    // `INDEX_THRESHOLD + distinct_types` (at most `NUV + 1` closure types plus
+    // `ROTATE_REGS * ROTATE_REGS` distinct rotated `MaybeUpvals` masks).
+    #[cfg(miri)]
+    const ROTATE_REGS: u8 = 8;
+    #[cfg(not(miri))]
+    const ROTATE_REGS: u8 = 40;
+    #[cfg(miri)]
+    const CLOSURES_PER_PASS: usize = 8;
+    #[cfg(not(miri))]
+    const CLOSURES_PER_PASS: usize = 100;
+    const NUV: u8 = 40;
+
+    let mut b = ModuleBuilder::new();
+    let name = b.intern_string("f");
+
+    let mut child = Emitter::new();
+    child.emit_u8_u8(Opcode::GetUpval, 0, 0);
+    child.emit_u8_u8(Opcode::LoadCell, 1, 0);
+    child.emit_u8(Opcode::Ret, 1);
+    let child_id = u32::from(b.add_function(fn_build(name, 3, u16::from(NUV), child.finish())));
+
+    let mut outer = Emitter::new();
+    for i in 0..ROTATE_REGS {
+        outer.emit_u8_u8(Opcode::GetUpval, 5 + i, i);
+    }
+    let loop_top = outer.pos();
+    outer.emit_u8(Opcode::LoadZero, 0);
+    outer.emit_u8_u8(Opcode::NewCell, 1, 0);
+    for _ in 0..CLOSURES_PER_PASS {
+        outer.emit_u8_u16_u8(Opcode::NewClosure, 2, child_id as u16, NUV);
+        for uv in 0..NUV {
+            outer.emit_u8_u8_u8(Opcode::SetClosureUpval, 2, uv, 1);
+        }
+    }
+    outer.emit_u8_u8(Opcode::Mov, 3, 5);
+    for i in 0..(ROTATE_REGS - 1) {
+        outer.emit_u8_u8(Opcode::Mov, 5 + i, 6 + i);
+    }
+    outer.emit_u8_u8(Opcode::Mov, 5 + (ROTATE_REGS - 1), 3);
+    outer.emit_u8(Opcode::LoadZero, 0);
+    let (slot, pos) = outer.emit_jcond1(Opcode::JTrue, 0);
+    outer.patch_i16(slot, pos, loop_top);
+    outer.emit_u8(Opcode::Ret, 0);
+    let outer_id = u32::from(b.add_function(fn_build(
+        name,
+        5 + u16::from(ROTATE_REGS),
+        u16::from(ROTATE_REGS),
+        outer.finish(),
+    )));
+
+    let mut main_e = Emitter::new();
+    main_e.emit_u8(Opcode::LoadZero, 0);
+    main_e.emit_u8_u16_u8(Opcode::NewClosure, 1, outer_id as u16, ROTATE_REGS);
+    for uv in 0..ROTATE_REGS {
+        main_e.emit_u8_u8_u8(Opcode::SetClosureUpval, 1, uv, 0);
+    }
+    main_e.emit_u8(Opcode::Ret, 1);
+    let main_id = u32::from(b.add_function(fn_build(name, 3, 0, main_e.finish())));
+    b.set_entry(main_id);
+
+    let bytes = b.finish();
+    let view = verify_module_header(&bytes).unwrap();
+    verify_module_all(&view).unwrap();
+
+    // Verify the exact pool bound deterministically via caller-owned `AnalyzeScratch`.
+    let mut cache = VerifyCache::new_dense(3);
+    verify_function_cached(&view, child_id, &mut cache).unwrap();
+    let mut struct_scratch = super::super::StructScratch::default();
+    let meta = super::super::verify_function_structure_into_scratch(
+        &view,
+        outer_id,
+        &mut struct_scratch,
+    )
+    .unwrap();
+    let decoded = struct_scratch.as_view(meta, &view);
+    let mut analyze_scratch = AnalyzeScratch::default();
+    super::super::verify_types::analyze_single_borrowed_with_scratch(
+        &view,
+        outer_id,
+        &decoded,
+        Some(&cache),
+        &mut analyze_scratch,
+    )
+    .unwrap();
+
+    // Only `NUV + 1` distinct wide closure types plus at most `ROTATE_REGS * ROTATE_REGS`
+    // distinct rotated `MaybeUpvals` masks exist across all passes; total entries must stay
+    // bounded by `INDEX_THRESHOLD + distinct_types` (far below unindexed
+    // `ROTATE_REGS * CLOSURES_PER_PASS * (NUV + 1)`).
+    let distinct_upper =
+        usize::from(NUV) + 1 + usize::from(ROTATE_REGS) * usize::from(ROTATE_REGS);
+    let unindexed_writes =
+        usize::from(ROTATE_REGS) * CLOSURES_PER_PASS * (usize::from(NUV) + 1);
+    assert!(
+        analyze_scratch.wide_types_len() <= WideTypePool::INDEX_THRESHOLD + distinct_upper,
+        "wide_types grew unboundedly: len={}",
+        analyze_scratch.wide_types_len()
+    );
+    assert!(
+        analyze_scratch.wide_types_len() < unindexed_writes / 2,
+        "expected deduplication well below unindexed writes ({unindexed_writes}), got {}",
+        analyze_scratch.wide_types_len()
+    );
+    assert!(analyze_scratch.wide_types_indexed());
 }
