@@ -167,16 +167,54 @@ assert.equal(inspect(eProto), 'Error: m {a}\n    at f:1:1');
 eProto.x = 1;
 assert.equal(inspect(eProto), 'Error: m {a}\n    at f:1:1 {\n  x: 1\n}');
 
-// AggregateError [errors], [cause] after symbols, null-prototype Error, and DOMException
+// Function-style error with enumerable message + stack prints its stack (not as a record)
+function FnErr(m) { this.name = 'FnErr'; this.message = m; this.stack = 'FnErr: ' + m + '\n    at f:1:1'; }
+FnErr.prototype = Object.create(Error.prototype);
+FnErr.prototype.constructor = FnErr;
+assert.equal(inspect(new FnErr('boom')), 'FnErr: boom\n    at f:1:1');
+assert.equal(inspect({ e: new FnErr('boom') }), '{\n  e: FnErr: boom\n      at f:1:1\n}');
+const fnErrCode = new FnErr('boom');
+fnErrCode.code = 'E1';
+assert.equal(inspect(fnErrCode), "FnErr: boom\n    at f:1:1 {\n  code: 'E1'\n}");
+const eNonEnumStack = Object.create(Error.prototype);
+eNonEnumStack.message = 'm';
+Object.defineProperty(eNonEnumStack, 'stack', { value: 'Error: m\n    at f:1:1', enumerable: false });
+assert.equal(inspect(eNonEnumStack), 'Error: m\n    at f:1:1');
+
+// AggregateError [errors] (only when array), [error]/[suppressed], [cause] after symbols,
+// null-prototype Error & TypeError, and DOMException
 const ae = new AggregateError(['a'], 'agg', { cause: 5 });
 ae.stack = 'AggregateError: agg\n    at f:1:1';
 ae[Symbol('q')] = 1;
 ae.x = 2;
 assert.equal(inspect(ae), "AggregateError: agg\n    at f:1:1 {\n  x: 2,\n  Symbol(q): 1,\n  [cause]: 5,\n  [errors]: [ 'a' ]\n}");
 
+const eNonArrErrors = new Error('m');
+eNonArrErrors.stack = 'Error: m\n    at f:1:1';
+Object.defineProperty(eNonArrErrors, 'errors', { value: 'not-array', enumerable: false });
+assert.equal(inspect(eNonArrErrors), 'Error: m\n    at f:1:1');
+
+const eSuppressed = new Error('m');
+eSuppressed.stack = 'Error: m\n    at f:1:1';
+Object.defineProperty(eSuppressed, 'error', { value: 'a', enumerable: false });
+Object.defineProperty(eSuppressed, 'suppressed', { value: 'b', enumerable: false });
+assert.equal(inspect(eSuppressed), "Error: m\n    at f:1:1 {\n  [error]: 'a',\n  [suppressed]: 'b'\n}");
+if (typeof SuppressedError === 'function') {
+  const se = new SuppressedError('a', 'b', 'm');
+  se.stack = 'SuppressedError: m\n    at f:1:1';
+  assert.equal(inspect(se), "SuppressedError: m\n    at f:1:1 {\n  [error]: 'a',\n  [suppressed]: 'b'\n}");
+}
+
 const eNull = Object.setPrototypeOf(new Error('m'), null);
 eNull.stack = 'Error: m\n    at f:1:1';
 assert.equal(inspect(eNull), '[Error: null prototype]: m\n    at f:1:1');
+
+const teNull = new TypeError('m');
+teNull.stack = 'TypeError: m\n    at f:1:1';
+Object.setPrototypeOf(teNull, null);
+assert.equal(inspect(teNull), '[TypeError: null prototype]: m\n    at f:1:1');
+teNull.x = 1;
+assert.equal(inspect({ e: teNull }, { depth: 0 }), '{ e: [TypeError: null prototype] }');
 
 const domErr = new DOMException('m', 'AbortError');
 assert.equal(domErr.code, 20);
@@ -186,10 +224,18 @@ assert.ok(!inspect({ a: { b: { c: AbortSignal.abort().reason } } }).includes('[D
 // Built-in Error subclass showHidden does not include inherited [name]
 assert.ok(!inspect(new TypeError('t'), { showHidden: true }).includes("[name]: 'TypeError'"));
 
-// TypedArray multiline grouping, empty typed array past depth limit, and Buffer showHidden
+// TypedArray multiline grouping, breakLength edge cases, compact modes, Float -0, empty past depth, Buffer showHidden
 const u24 = inspect(new Uint8Array(24));
-assert.ok(u24.split('\n').length <= 6, u24);
+assert.ok(u24.split('\n').length >= 4 && u24.split('\n').length <= 6, u24);
 assert.equal(inspect(new Uint8Array(24), { compact: false }).split('\n').length, 26);
+assert.equal(inspect(new Uint8Array(24), { compact: 0 }).split('\n').length, 26);
+assert.equal(inspect(new Uint8Array(24), { compact: 1 }).split('\n').length, 8);
+assert.equal(inspect(new Uint8Array(6), { breakLength: 10 }).split('\n').length, 8);
+assert.equal(inspect(new Uint8Array(3), { breakLength: undefined }), 'Uint8Array(3) [ 0, 0, 0 ]');
+assert.equal(inspect(new Uint8Array(3), { breakLength: NaN }), 'Uint8Array(3) [ 0, 0, 0 ]');
+const u32 = inspect(new Uint8Array(32).fill(200));
+assert.ok(Math.max(...u32.split('\n').map(l => l.length)) <= 80, u32);
+assert.equal(inspect(new Float64Array([-0, 1.5])), 'Float64Array(2) [ -0, 1.5 ]');
 assert.equal(inspect({ a: { b: { c: new Uint8Array(0) } } }), '{ a: { b: { c: Uint8Array(0) [] } } }');
 assert.equal(inspect(new Uint8Array(0), { showHidden: true, depth: -1 }), '[Uint8Array]');
 

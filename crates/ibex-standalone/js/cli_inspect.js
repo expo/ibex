@@ -122,7 +122,9 @@ export function init(host, handle) {
   function errorHeader(value, native = false) {
     if (value === null || typeof value !== "object" || host.isProxy(value)) return;
     const desc = Object.getOwnPropertyDescriptor(value,"message");
-    if (!native && (desc ? typeof desc.value !== "string" || desc.enumerable : !host.isNativeError(value))) return;
+    const ownStack = Object.getOwnPropertyDescriptor(value,"stack")?.value;
+    if (!native && (typeof ownStack !== "string" || !ownStack) &&
+        (desc ? typeof desc.value !== "string" || desc.enumerable : !host.isNativeError(value))) return;
     const msg = typeof desc?.value === "string" ? desc.value : "";
     let name, found = native;
     for (let obj = value, i = 0; obj && i < 32; obj = Object.getPrototypeOf(obj), i++) {
@@ -132,18 +134,23 @@ export function init(host, handle) {
     }
     if (!found) return;
     const stack = Object.getOwnPropertyDescriptor(value,"stack");
-    const rawLabel = typeof name?.value === "string" ? name.value : "Error";
     const nullProto = Object.getPrototypeOf(value) === null;
-    const displayLabel = nullProto ? "["+rawLabel+": null prototype]" : rawLabel;
-    const baseTitle = displayLabel + (msg ? ": " + msg : "");
-    const cached = stack?.value ?? stacks.get(stack?.get) ?? stackFormatters.get(stack?.get)?.(baseTitle);
-    let title = typeof cached === "string" && cached ? cached : baseTitle;
-    if (nullProto && title !== baseTitle && title.startsWith(rawLabel)) {
-      const next = title[rawLabel.length];
-      if (next === ":" || next === "\n" || next === undefined)
-        title = displayLabel + title.slice(rawLabel.length);
+    const rawCached = stack?.value ?? stacks.get(stack?.get);
+    let label = typeof name?.value === "string" ? name.value : "Error";
+    if (nullProto && !name && typeof rawCached === "string" && rawCached) {
+      const m = /^([A-Za-z_$][\w$]*)(?:[:\n]|$)/.exec(rawCached);
+      if (m) label = m[1];
     }
-    return { title, label: rawLabel };
+    const displayLabel = nullProto ? "["+label+": null prototype]" : label;
+    const baseTitle = displayLabel + (msg ? ": " + msg : "");
+    const cached = rawCached ?? stackFormatters.get(stack?.get)?.(baseTitle);
+    let title = typeof cached === "string" && cached ? cached : baseTitle;
+    if (nullProto && title !== baseTitle && title.startsWith(label)) {
+      const next = title[label.length];
+      if (next === ":" || next === "\n" || next === undefined)
+        title = displayLabel + title.slice(label.length);
+    }
+    return { title, label };
   }
   function errorText(value, text, level = 0) {
     const info = errorHeader(value);
@@ -157,7 +164,8 @@ export function init(host, handle) {
   const simple = /^[ -&(-[\]-~]*$/, identifier = /^[a-zA-Z_$][\w$]*$/, arrayIndex = /^(0|[1-9]\d*)$/;
   const mapSize = Object.getOwnPropertyDescriptor(Map.prototype,"size").get;
   const setSize = Object.getOwnPropertyDescriptor(Set.prototype,"size").get;
-  const dateTime = Date.prototype.getTime, dateISO = Date.prototype.toISOString;
+  const dateProto = Date.prototype;
+  const dateTime = dateProto.getTime, dateISO = dateProto.toISOString;
   const taProto = Object.getPrototypeOf(Uint8Array.prototype);
   const taLength = Object.getOwnPropertyDescriptor(taProto,"length").get;
   const taTag = Object.getOwnPropertyDescriptor(taProto,Symbol.toStringTag).get;
@@ -204,7 +212,8 @@ export function init(host, handle) {
 
   function inspectValue(value,options,level,custom) {
     const object = value !== null && (typeof value === "object" || typeof value === "function");
-    const {depth,colors,maxArrayLength,maxStringLength,breakLength,numericSeparator} = options;
+    const {depth,colors,maxArrayLength,maxStringLength,numericSeparator} = options;
+    const breakLength = Number.isNaN(Number(options.breakLength)) ? 80 : Number(options.breakLength);
     const special = options.showHidden || options.getters || options.sorted || options.compact === false || depth < 0;
     const levels = depth === null ? Infinity : (depth ?? defaults.depth)+1-level;
     const items = maxArrayLength === null ? Infinity : maxArrayLength;
@@ -212,7 +221,7 @@ export function init(host, handle) {
     // Ordinary data has no hooks, proxies, errors or context references, so
     // ask for it first. Undefined means that something needs the full checks.
     if (object && ctx.standalone && !special && !colors) {
-      const text = host.inspect(value,levels,false,items,chars,breakLength,!!numericSeparator,undefined,level,customInspect);
+      const text = host.inspect(value,levels,false,items,chars,breakLength,!!numericSeparator,undefined,level,customInspect,dateProto);
       if (text !== undefined) return text;
     }
     if (object && custom && host.inspectHook && !host.isProxy(value)) {
@@ -261,7 +270,7 @@ export function init(host, handle) {
     const colors = !!options.colors;
     const maxDepth = Number.isNaN(Number(depth)) ? 2 : Math.min(63, depth ?? Infinity);
     const items = Math.max(0,Math.min(10000,options.maxArrayLength ?? Infinity));
-    const width = options.breakLength;
+    const width = Number.isNaN(Number(options.breakLength)) ? 80 : Number(options.breakLength);
     const paint = colors ? stylize : String;
     const active = new Set(), references = new Map();
     let nodes = 2048, remaining = 65536;
@@ -437,7 +446,12 @@ export function init(host, handle) {
         if (showHidden || Object.getOwnPropertyDescriptor(val,key)?.enumerable) keys.push(key);
       if (errInfo && !showHidden) {
         if (Object.hasOwn(val,"cause") && !keys.includes("cause")) keys.push("cause");
-        if (Object.hasOwn(val,"errors") && !keys.includes("errors")) keys.push("errors");
+        if (Object.hasOwn(val,"errors") && !keys.includes("errors")) {
+          const d = Object.getOwnPropertyDescriptor(val,"errors");
+          if (d && "value" in d && Array.isArray(d.value)) keys.push("errors");
+        }
+        if (Object.hasOwn(val,"error") && !keys.includes("error")) keys.push("error");
+        if (Object.hasOwn(val,"suppressed") && !keys.includes("suppressed")) keys.push("suppressed");
       }
       if (isGenerator) {
         keys = keys.filter(k => {
@@ -470,7 +484,7 @@ export function init(host, handle) {
         fields.push(part);
       }
       const available = () => nodes > 0 && remaining > 0;
-      let taElemCount = 0;
+      let taElemCount = 0, taMaxW = 0;
       if (array) {
         // A run of holes consumes one display slot. Bound the scan even
         // when the last occupied index is billions of elements away.
@@ -488,9 +502,24 @@ export function init(host, handle) {
         if (holes) add(emptyItems(holes));
         if (index < size) add("... "+(size-index)+" more item"+(size-index===1?"":"s"));
       } else if (isTypedArray) {
+        const isBig = taBase.startsWith("Big");
+        const isFloat = taBase.startsWith("Float");
+        const fastNum = !colors && !separate && !isBig;
+        const end = Math.min(size,items,10000);
         let index = 0;
-        for (; index < size && index < 10000 && fields.length < items && available(); index++)
-          add(render(val[index],level+1));
+        if (fastNum) {
+          for (; index < end && nodes > 0 && remaining > 0; index++) {
+            const v = val[index];
+            const s = isFloat && v === 0 && 1/v < 0 ? "-0" : "" + v;
+            nodes--;
+            remaining -= s.length+2;
+            if (s.length > taMaxW) taMaxW = s.length;
+            fields.push(s);
+          }
+        } else {
+          for (; index < end && available(); index++)
+            add(render(val[index],level+1));
+        }
         taElemCount = fields.length;
         if (index < size) add("... "+(size-index)+" more item"+(size-index===1?"":"s"));
         if (showHidden && available()) {
@@ -527,7 +556,8 @@ export function init(host, handle) {
       let count = 0;
       function append(owner,key) {
         const d = Object.getOwnPropertyDescriptor(owner,key);
-        const allowHidden = errInfo && owner === val && (key === "cause" || key === "errors");
+        const allowHidden = errInfo && owner === val &&
+          (key === "cause" || key === "errors" || key === "error" || key === "suppressed");
         if (!d || !showHidden && !d.enumerable && !allowHidden || owner !== val && typeof d.value === "function") return;
         count++;
         add(property(key,d)+": "+field(val,d,level+1));
@@ -568,26 +598,27 @@ export function init(host, handle) {
       if (compact !== false && !flat.includes("\n") &&
           (colors ? stripVTControlCharacters(flat) : flat).length + level*2 + (compact === true ? 0 : 9) <= width) return flat;
       const indent = "\n"+"  ".repeat(level);
-      if (isTypedArray && compact !== false && taElemCount > 1) {
-        const elems = fields.slice(0,taElemCount), rest = fields.slice(taElemCount);
-        let maxW = 0;
-        for (let i = 0; i < elems.length; i++) {
-          const w = (colors ? stripVTControlCharacters(elems[i]) : elems[i]).length;
-          if (w > maxW) maxW = w;
+      if (isTypedArray && typeof compact === "number" && compact >= 1 && taElemCount > 6) {
+        let maxW = taMaxW;
+        if (!maxW) {
+          for (let i = 0; i < taElemCount; i++) {
+            const w = (colors ? stripVTControlCharacters(fields[i]) : fields[i]).length;
+            if (w > maxW) maxW = w;
+          }
         }
         const avail = Math.max(1,width-(level+1)*2);
-        const maxCols = Math.max(1,Math.floor((avail+2)/(maxW+2)));
-        const cols = Math.ceil(elems.length/Math.ceil(elems.length/maxCols));
+        const maxCols = Math.min(Math.max(1,Math.floor((avail+1)/(maxW+2))),compact*4,15);
+        const cols = Math.ceil(taElemCount/Math.ceil(taElemCount/maxCols));
         const lines = [];
-        for (let i = 0; i < elems.length; i += cols) {
+        for (let i = 0; i < taElemCount; i += cols) {
           let row = "";
-          for (let j = i, end = Math.min(i+cols,elems.length); j < end; j++) {
-            const s = elems[j], w = (colors ? stripVTControlCharacters(s) : s).length;
+          for (let j = i, end = Math.min(i+cols,taElemCount); j < end; j++) {
+            const s = fields[j], w = colors ? stripVTControlCharacters(s).length : s.length;
             row += (j > i ? ", " : "") + (maxW > w ? " ".repeat(maxW-w)+s : s);
           }
           lines.push(row);
         }
-        for (let i = 0; i < rest.length; i++) lines.push(rest[i]);
+        for (let i = taElemCount; i < fields.length; i++) lines.push(fields[i]);
         return open+indent+"  "+lines.join(","+indent+"  ")+indent+close;
       }
       return open+indent+"  "+fields.join(","+indent+"  ")+indent+close;
@@ -641,6 +672,7 @@ export function init(host, handle) {
     ReferenceError.prototype, SyntaxError.prototype, URIError.prototype, EvalError.prototype,
     AggregateError.prototype, Number.prototype, String.prototype,
     Boolean.prototype, Symbol.prototype, BigInt.prototype,
+    ...(typeof SuppressedError === "function" ? [SuppressedError.prototype] : []),
     ...(typeof DOMException === "function" ? [DOMException.prototype] : [])]);
   function hasConversion(value, key) {
     for (let p = value, i = 0; p && i < 64; p = Object.getPrototypeOf(p), i++) {
