@@ -1451,5 +1451,7 @@ impl Vm {
     }
 }
 
+#[path = "reenter.rs"]
+mod reenter;
 #[path = "vm_exec.rs"]
 mod exec;

@@ -220,6 +220,9 @@ impl Vm {
         }
         let ptr = callee.as_ptr()?;
         let hdr = unsafe { *(self.heap.ptr_to_raw(ptr) as *const CellHeader) };
+        if hdr.kind() == Some(CellKind::Closure) && self.roots.active_frames > 0 {
+            return self.try_reenter_closure(ptr, callee, this_val, args);
+        }
         if hdr.kind() == Some(CellKind::Closure)
             && self.roots.active_frames == 0
             && self.nested_rust_depth == 0
@@ -229,8 +232,7 @@ impl Vm {
             && self.state.fuel_remaining_u64 == u64::MAX
             && self.deadline.is_none()
             && self.preempt_check.is_none()
-            && self.interrupt_handle.is_none()
-            && !self.interrupted_abort
+            && !self.interrupt_requested()
             && !self.timed_out
             && !self.overdraw_exceeded
             && self.state.nursery_ptr == self.heap.nursery_ptr
@@ -395,19 +397,7 @@ impl Vm {
             prev_mod,
             root_depth_before,
         );
-        Some(match outcome {
-            Ok(RunOutcome::Completed(v)) => Ok(v),
-            Ok(RunOutcome::OutOfFuel) | Err(VmError::BudgetExceeded) => {
-                self.state.status = DISPATCH_BUDGET;
-                Err(Value::UNDEFINED)
-            }
-            Err(VmError::Thrown(_)) => Err(self.roots.pending_exception),
-            Err(VmError::OutOfMemory) => {
-                self.state.status = DISPATCH_OOM;
-                Err(Value::UNDEFINED)
-            }
-            Err(e) => Err(self.make_type_error(&e.to_string())),
-        })
+        Some(self.entry_value(outcome))
     }
 
     fn enter_closure_in(

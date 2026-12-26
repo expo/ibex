@@ -417,6 +417,11 @@ fn apply_rel_ord(ord: Option<Ordering>, op: RelOp) -> bool {
 /// ECMA-262 relational comparisons (`<`, `<=`, `>`, `>=`) with left-to-right `ToPrimitive(Number)`,
 /// exact mixed `BigInt`/Number comparison around `2^53`, and `BigInt`/String parsing.
 pub fn js_relational_cmp(vm: &mut Vm, a: Value, b: Value, op: RelOp) -> Result<bool, Value> {
+    if a.is_string() && b.is_string() {
+        // SAFETY: both strings are live, and comparing them allocates nothing.
+        let order = unsafe { heap_strings_cmp(&vm.heap, a.as_ptr().unwrap(), b.as_ptr().unwrap()) };
+        return Ok(apply_rel_ord(Some(order), op));
+    }
     let saved = vm.push_root(a);
     vm.push_root(b);
     let pa = match to_primitive(vm, vm.root_at(saved), PrimHint::Number) {
