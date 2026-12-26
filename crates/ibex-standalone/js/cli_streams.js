@@ -381,14 +381,16 @@ export function init(host, handle, web) {
     let settled = false;
     const result = joinStreams(input,output,job.promise,(err,close) => {
       if (settled) return close(err);
-      if (!err && (!head.readableEnded || !tail.writableFinished)) err = aborted();
+      const cause = err || (!head.readableEnded || !tail.writableFinished ? aborted() : undefined);
       for (const stage of stages) {
         if (!stage.destroyed && !stage.readableEnded) stage._detachUpload?.();
-        stage.destroy(err);
       }
+      tail.destroy(cause);
       // The source can have asynchronous cleanup. Report its failure
       // before notifying the caller waiting on the outer stream.
-      job.promise.then(() => close(err),cause => close(err || cause));
+      // When a stage closed right before destroy(), prefer the abort if the tail accepted it.
+      job.promise.then(() => close(err),reason => close(err ||
+        (reason?.code === "ERR_STREAM_PREMATURE_CLOSE" && tail.errored === cause ? cause : reason)));
     });
     if (!input && !output) result._waitForClose = true;
     stream.pipeline(...stages,err => {

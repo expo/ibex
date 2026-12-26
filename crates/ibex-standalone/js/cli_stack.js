@@ -89,9 +89,24 @@ export function init(callSites, webcrypto, ...constructors) {
       set(value) {
         cached = value;
         frames = null;
-        context()?.formattedStacks?.delete(descriptor.get);
+        const c = context();
+        c?.formattedStacks?.delete(descriptor.get);
+        c?.stackFormatters?.delete(descriptor.get);
       },
     };
+    if (frames) context()?.stackFormatters?.set(descriptor.get, title => {
+      if (!frames) return;
+      const pd = source ? descriptorOf(source,"prepareStackTrace") : {value:formatter};
+      if (!pd || !("value" in pd) || (pd.value !== ErrorPrepareStackTrace && pd.value !== undefined)) return;
+      if (typeof frames[0] === "number") frames = callSites(frames);
+      const map = context()?.mapStackFrame;
+      let str = title;
+      for (const record of frames) {
+        const frame = map?.(record);
+        str += "\n    at " + new CallSite(frame || record);
+      }
+      return str;
+    });
     define(target,"stack",descriptor);
   }
   if (inner) {

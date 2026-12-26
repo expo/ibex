@@ -101,8 +101,8 @@ pub fn async_generator_proto(vm: &Vm) -> HeapPtr32 {
     proto_prop_of(vm, async_generator_fn_proto(vm))
 }
 
-/// Returns `(is_async, is_generator)` for a `ClosureCell`.
-pub fn closure_async_gen_flags(vm: &Vm, ptr: HeapPtr32) -> (bool, bool) {
+/// Returns the bytecode function flags (`FUNC_FLAG_*`) for a `ClosureCell`.
+pub fn closure_func_flags(vm: &Vm, ptr: HeapPtr32) -> u16 {
     let (fn_id, mod_id) = unsafe {
         let cl = &*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::ClosureCell);
         (cl.header.extra as usize, cl.module_id as usize)
@@ -110,12 +110,16 @@ pub fn closure_async_gen_flags(vm: &Vm, ptr: HeapPtr32) -> (bool, bool) {
     vm.modules
         .get(mod_id)
         .and_then(|m| m.function_flags(fn_id))
-        .map_or((false, false), |flags| {
-            (
-                (flags & ibex_bc::FUNC_FLAG_ASYNC) != 0,
-                (flags & ibex_bc::FUNC_FLAG_GENERATOR) != 0,
-            )
-        })
+        .unwrap_or(0)
+}
+
+/// Returns `(is_async, is_generator)` for a `ClosureCell`.
+pub fn closure_async_gen_flags(vm: &Vm, ptr: HeapPtr32) -> (bool, bool) {
+    let flags = closure_func_flags(vm, ptr);
+    (
+        (flags & ibex_bc::FUNC_FLAG_ASYNC) != 0,
+        (flags & ibex_bc::FUNC_FLAG_GENERATOR) != 0,
+    )
 }
 
 /// Returns true if `ptr` is a `ClosureCell` with `FUNC_FLAG_GENERATOR` set.

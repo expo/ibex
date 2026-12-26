@@ -76,6 +76,48 @@ const YELLOW: &str = "\x1b[33m";
 const MAGENTA: &str = "\x1b[35m";
 const CYAN: &str = "\x1b[36m";
 
+/// Side-effect-free classification of a live `Closure` cell for inspection.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ClosureInspectKind {
+    Function,
+    Class,
+    AsyncFunction,
+    GeneratorFunction,
+    AsyncGeneratorFunction,
+}
+
+/// Inspect a `Closure` cell's metadata flags without allocating or invoking JS.
+pub fn closure_inspect_kind(vm: &Vm, ptr: HeapPtr32) -> ClosureInspectKind {
+    let flags = crate::es2024_ops::closure_func_flags(vm, ptr);
+    if flags & ibex_bc::FUNC_FLAG_CLASS_CTOR != 0 {
+        return ClosureInspectKind::Class;
+    }
+    match (
+        flags & ibex_bc::FUNC_FLAG_ASYNC != 0,
+        flags & ibex_bc::FUNC_FLAG_GENERATOR != 0,
+    ) {
+        (true, true) => ClosureInspectKind::AsyncGeneratorFunction,
+        (true, false) => ClosureInspectKind::AsyncFunction,
+        (false, true) => ClosureInspectKind::GeneratorFunction,
+        (false, false) => ClosureInspectKind::Function,
+    }
+}
+
+/// Inertly read a `Promise` cell's `(state, result)` without marking unhandled rejections handled.
+pub fn inspect_promise_state(vm: &Vm, value: Value) -> Option<(u16, Value)> {
+    let ptr = value.as_ptr().filter(|_| value.is_object())?;
+    // SAFETY: live object argument; only copies the cell header and packed result.
+    let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
+    if hdr.kind() != Some(CellKind::Promise) {
+        return None;
+    }
+    let (state, result) = unsafe {
+        let pr = &*(vm.heap.ptr_to_raw(ptr) as *const PromiseCell);
+        (pr.header.aux(), vm.unpack_small_value(pr.result))
+    };
+    Some((state, result))
+}
+
 /// Side-effect-free own/prototype data-property lookup (never invokes JS getters).
 pub fn read_data_prop_inert(vm: &Vm, mut cur: Value, atom: u32) -> Option<Value> {
     if vm.heap.is_corrupt() {
@@ -215,7 +257,8 @@ pub fn is_plain_tree(
             }
             (0..len).map(|i| array_get(vm, ptr, i)).collect::<Vec<_>>()
         }
-        Some(CellKind::Map | CellKind::Set) if proto == known.map_proto || proto == known.set_proto => {
+        Some(k @ (CellKind::Map | CellKind::Set))
+            if proto == (if k == CellKind::Map { known.map_proto } else { known.set_proto }) => {
             if header.extra as usize > items.min(*nodes) {
                 return false;
             }
@@ -235,7 +278,10 @@ pub fn is_plain_tree(
             let values = slots.iter().map(|&sv| vm.unpack_small_value(sv));
             values.filter(|v| !v.is_empty()).collect()
         }
-        Some(CellKind::Object) if proto == known.object_proto && !vm.shapes.is_iterator(header.extra) => {
+        Some(CellKind::Object)
+            if proto == known.object_proto
+                && !vm.shapes.is_iterator(header.extra)
+                && vm.shapes.get(header.extra).flags & crate::shape::SHAPE_FLAG_GENERATOR == 0 => {
             let atoms = &vm.roots.atoms;
             let keys = vm.shapes.own_keys_in_order(header.extra);
             let plain = keys.iter().all(|&(atom, desc)| {

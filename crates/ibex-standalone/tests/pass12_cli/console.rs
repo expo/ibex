@@ -1210,3 +1210,234 @@ setTimeout(() => process.exit(9), 20000);
         assert_eq!((child.wait().unwrap().code(), errors.as_str()), (Some(0), ""));
     }
 }
+
+#[test]
+fn inspect_promises_subclasses_classes_and_generators() {
+    check_both(r#"
+import assert from 'node:assert/strict';
+import { inspect } from 'node:util';
+
+// Rejected Promise with Error (inertly formats default stack without running user hooks)
+const unhandled = [];
+process.on('unhandledRejection', r => unhandled.push(r));
+const rejErr = new RangeError('x');
+const pRej = Promise.reject(rejErr);
+const rejText = inspect(pRej);
+assert.match(rejText, /^Promise \{\n  <rejected> RangeError: x\n      at /);
+assert.ok(rejText.endsWith('\n}'));
+assert.equal(inspect(pRej, { depth: 0 }), rejText);
+assert.equal(inspect(pRej, { depth: -1 }), '[Promise]');
+assert.match(inspect({ p: pRej }), /^\{\n  p: Promise \{\n    <rejected> RangeError: x\n        at /);
+assert.match(inspect(pRej, { colors: true }), /\x1b\[36m<rejected>\x1b\[39m RangeError: x/);
+assert.equal(inspect(new Promise(() => {})), 'Promise { <pending> }');
+assert.equal(inspect(new Promise(() => {}), { colors: true }), 'Promise { \x1b[36m<pending>\x1b[39m }');
+const pFul = Promise.resolve(1);
+assert.equal(inspect(pFul), 'Promise { 1 }');
+pFul.self = pFul;
+assert.equal(inspect(pFul), '<ref *1> Promise { 1, self: [Circular *1] }');
+assert.equal(inspect(Object.setPrototypeOf(Promise.resolve(1), null)), '[Promise: null prototype] { 1 }');
+
+// Custom Error.prepareStackTrace must not run during inspection
+let prepCalls = 0;
+const savedPrep = Error.prepareStackTrace;
+Error.prepareStackTrace = () => { prepCalls++; return 'custom'; };
+const pPrep = Promise.reject(new RangeError('y'));
+pPrep.catch(() => {});
+assert.equal(inspect(pPrep), 'Promise { <rejected> RangeError: y }');
+assert.equal(prepCalls, 0);
+Error.prepareStackTrace = savedPrep;
+
+// Promise, Map, and Set subclasses
+class P extends Promise {}
+const pSub = P.resolve(1);
+assert.equal(inspect(pSub), 'P [Promise] { 1 }');
+assert.equal(inspect(new P(() => {})), 'P [Promise] { <pending> }');
+assert.equal(inspect(pSub, { depth: -1 }), '[P [Promise]]');
+
+class M extends Map {}
+assert.equal(inspect(new M()), 'M(0) [Map] {}');
+assert.equal(inspect(new M([[1, 2]])), 'M(1) [Map] { 1 => 2 }');
+assert.equal(inspect(new M([[1, 2]]), { depth: -1 }), '[M [Map]]');
+assert.equal(inspect(Object.setPrototypeOf(new Map([[1, 2]]), null)), '[Map(1): null prototype] { 1 => 2 }');
+
+class S extends Set {}
+assert.equal(inspect(new S()), 'S(0) [Set] {}');
+assert.equal(inspect(new S([1])), 'S(1) [Set] { 1 }');
+assert.equal(inspect(new S([1]), { depth: -1 }), '[S [Set]]');
+assert.equal(inspect(Object.setPrototypeOf(new Set([1]), null)), '[Set(1): null prototype] { 1 }');
+
+// Classes and async/generator functions
+class A {}
+class B extends A {}
+class C extends null {}
+const Anon = (() => class {})();
+const AnonSub = (() => class extends A {})();
+class WithStatic { static x = 1; }
+async function af() {}
+function* gf() {}
+async function* agf() {}
+assert.equal(inspect(A), '[class A]');
+assert.equal(inspect(B), '[class B extends A]');
+assert.equal(inspect(C), '[class C]');
+assert.equal(inspect(Anon), '[class (anonymous)]');
+assert.equal(inspect(AnonSub), '[class (anonymous) extends A]');
+assert.equal(inspect(WithStatic), '[class WithStatic] { x: 1 }');
+assert.equal(inspect(af), '[AsyncFunction: af]');
+assert.equal(inspect(gf), '[GeneratorFunction: gf]');
+assert.equal(inspect(agf), '[AsyncGeneratorFunction: agf]');
+assert.equal(inspect((0, async () => {})), '[AsyncFunction (anonymous)]');
+assert.equal(inspect((0, function*() {})), '[GeneratorFunction (anonymous)]');
+assert.equal(inspect((0, async function*() {})), '[AsyncGeneratorFunction (anonymous)]');
+
+// Null-prototype functions, classes, and containers at depth limit
+function npFn() {} Object.setPrototypeOf(npFn, null);
+const npAnon = Object.setPrototypeOf(function() {}, null);
+async function npAsync() {} Object.setPrototypeOf(npAsync, null);
+function* npGenFn() {} Object.setPrototypeOf(npGenFn, null);
+async function* npAGenFn() {} Object.setPrototypeOf(npAGenFn, null);
+class NpCls {} Object.setPrototypeOf(NpCls, null);
+const NpAnonCls = Object.setPrototypeOf(class {}, null);
+assert.equal(inspect(npFn), '[Function (null prototype): npFn]');
+assert.equal(inspect(npAnon), '[Function (null prototype) (anonymous)]');
+assert.equal(inspect(npAsync), '[AsyncFunction (null prototype): npAsync]');
+assert.equal(inspect(npGenFn), '[GeneratorFunction (null prototype): npGenFn]');
+assert.equal(inspect(npAGenFn), '[AsyncGeneratorFunction (null prototype): npAGenFn]');
+assert.equal(inspect(NpCls), '[class NpCls extends [null prototype]]');
+assert.equal(inspect(NpAnonCls), '[class (anonymous) extends [null prototype]]');
+assert.equal(inspect(Object.setPrototypeOf(new Map([[1, 2]]), null), { depth: -1 }), '[Map: null prototype]');
+assert.equal(inspect(Object.setPrototypeOf(new Set([1]), null), { depth: -1 }), '[Set: null prototype]');
+assert.equal(inspect(Object.setPrototypeOf(Promise.resolve(1), null), { depth: -1 }), '[Promise: null prototype]');
+
+// colors: true leaves function/class labels plain when own fields are present
+class WithField { static x = 1; }
+class EmptyCls {}
+const fnWithField = Object.assign(function foo() {}, { a: 1 });
+assert.equal(inspect(WithField, { colors: true }), '[class WithField] { x: \x1b[33m1\x1b[39m }');
+assert.equal(inspect(EmptyCls, { colors: true }), '\x1b[36m[class EmptyCls]\x1b[39m');
+assert.equal(inspect(fnWithField, { colors: true }), '[Function: foo] { a: \x1b[33m1\x1b[39m }');
+assert.equal(inspect(fnWithField, { colors: true, depth: -1 }), '\x1b[36m[Function: foo]\x1b[39m');
+
+// Generator and async generator objects
+function* gfn() { yield 1; }
+async function* agfn() { yield 1; }
+const g = gfn(), ag = agfn();
+assert.equal(inspect(g), 'Object [Generator] {}');
+assert.equal(inspect(ag), 'Object [AsyncGenerator] {}');
+assert.equal(inspect(g, { depth: -1 }), 'Object [Generator] {}');
+assert.equal(inspect(ag, { depth: -1 }), 'Object [AsyncGenerator] {}');
+assert.equal(inspect(g, { showHidden: true }), "Object [Generator] { [Symbol(Symbol.toStringTag)]: 'Generator' }");
+assert.equal(inspect(ag, { showHidden: true }), "Object [AsyncGenerator] {\n  [Symbol(Symbol.toStringTag)]: 'AsyncGenerator'\n}");
+g.a = 1;
+ag.b = 2;
+assert.equal(inspect(g), 'Object [Generator] { a: 1 }');
+assert.equal(inspect(ag), 'Object [AsyncGenerator] { b: 2 }');
+assert.equal(inspect(g, { depth: -1 }), '[Object [Generator]]');
+assert.equal(inspect(ag, { depth: -1 }), '[Object [AsyncGenerator]]');
+
+// Inspecting pRej did not mark it handled.
+await new Promise(resolve => setImmediate(resolve));
+assert.deepEqual(unhandled, [rejErr]);
+console.log('ok');
+"#);
+}
+
+#[test]
+fn compose_destroy_on_source_end_matches_node() {
+    check_both(r#"
+import assert from 'node:assert/strict';
+import { Readable, PassThrough, Writable, Transform, compose } from 'node:stream';
+
+function runCase(setup) {
+  return new Promise(resolve => {
+    const events = [];
+    const c = setup();
+    c.on('error', e => events.push('error:' + (e.code || e.message)));
+    c.on('close', () => { events.push('close'); resolve(events); });
+  });
+}
+
+assert.deepEqual(await runCase(() => {
+  const src = Readable.from(['a']), c = compose(src, new PassThrough());
+  src.on('end', () => c.destroy());
+  return c.resume();
+}), ['close']);
+
+assert.deepEqual(await runCase(() => {
+  const src = Readable.from(['a']), c = src.compose(new PassThrough());
+  src.on('end', () => c.destroy());
+  return c.resume();
+}), ['close']);
+
+assert.deepEqual(await runCase(() => {
+  const src = Readable.from(['a']), c = compose(src, new PassThrough());
+  src.on('end', () => c.destroy());
+  return c;
+}), ['close']);
+
+assert.deepEqual(await runCase(() => {
+  const src = Readable.from(['a']), c = compose(src, new PassThrough());
+  src.on('end', () => c.destroy(new Error('boom')));
+  return c.resume();
+}), ['error:boom', 'close']);
+
+assert.deepEqual(await runCase(() => {
+  const src = Readable.from(['a', 'b']), c = compose(src, new PassThrough());
+  src.once('data', () => c.destroy());
+  return c.resume();
+}), ['error:ABORT_ERR', 'close']);
+
+assert.deepEqual(await runCase(() => {
+  const src = Readable.from(['a']);
+  const slow = new Transform({ transform(chunk, _, cb) { setTimeout(() => cb(null, chunk), 20); } });
+  const c = compose(src, slow);
+  src.on('end', () => c.destroy());
+  return c.resume();
+}), ['error:ABORT_ERR', 'close']);
+
+assert.deepEqual(await runCase(() => {
+  const src = Readable.from(['a']);
+  const sink = new Writable({ write(chunk, _, cb) { cb(); } });
+  const c = compose(src, sink);
+  src.on('end', () => c.destroy());
+  return c;
+}), ['error:ABORT_ERR', 'close']);
+
+assert.deepEqual(await runCase(() => {
+  const src = Readable.from(['a']);
+  const sink = new Writable({ write(chunk, _, cb) { cb(); }, final(cb) { cb(); } });
+  const c = compose(src, sink);
+  src.on('end', () => c.destroy());
+  return c;
+}), ['close']);
+
+assert.deepEqual(await runCase(() => {
+  const a = new PassThrough(), b = new PassThrough(), c = compose(a, b);
+  a.on('end', () => c.destroy());
+  c.end('a');
+  return c;
+}), ['close']);
+
+// Destroying head right before c.destroy() prefers ABORT_ERR when tail accepted the abort;
+// destroying tail before c.destroy() keeps ERR_STREAM_PREMATURE_CLOSE.
+assert.deepEqual(await runCase(() => {
+  const a = new Readable({ read() {} }), c = compose(a, new PassThrough());
+  setTimeout(() => { a.destroy(); c.destroy(); }, 5);
+  return c;
+}), ['error:ABORT_ERR', 'close']);
+
+assert.deepEqual(await runCase(() => {
+  const a = new Readable({ read() {} }), tail = new PassThrough(), c = compose(a, tail);
+  setTimeout(() => { tail.destroy(); c.destroy(); }, 5);
+  return c;
+}), ['error:ERR_STREAM_PREMATURE_CLOSE', 'close']);
+
+assert.deepEqual(await runCase(() => {
+  const src = Readable.from(['a']);
+  const c = compose(src, new PassThrough(), new PassThrough());
+  src.on('end', () => c.destroy());
+  return c.resume();
+}), ['error:ABORT_ERR', 'close']);
+
+console.log('ok');
+"#);
+}
