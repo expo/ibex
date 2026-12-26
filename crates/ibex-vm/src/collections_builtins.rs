@@ -914,7 +914,7 @@ pub fn builtin_weakset_method(
             Ok(out)
         }
         1 => Ok(Value::from_bool(
-            can_be_held_weakly(vm, k) && set_has(vm, ptr, k),
+            can_be_held_weakly(vm, k) && crate::collection_hash::set_has_refresh(vm, ptr, k),
         )),
         2 => Ok(Value::from_bool(
             can_be_held_weakly(vm, k) && set_delete(vm, ptr, k),

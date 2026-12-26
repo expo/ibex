@@ -387,31 +387,30 @@ pub fn hash_insert_after_append(
 /// Rebuild a stale post-GC object-key hash table on demand before `Map`/`WeakMap` `get`/`has`.
 #[inline]
 pub fn map_get_refresh(vm: &mut Vm, col_ptr: HeapPtr32, key: Value) -> Option<Value> {
-    let (live_count, pad, ht_null) = unsafe {
-        let c = &*(vm.heap.ptr_to_raw(col_ptr) as *const CollectionCell);
-        (c.header.extra, c.pad, c.hash_table.is_null())
-    };
-    if (pad != 0 && pad != vm.state.obj_hash_epoch) || (ht_null && live_count >= HASH_ENABLE_THRESHOLD)
-    {
-        let (col_live, key_live) = refresh_table_rooted(vm, col_ptr, key, 2);
-        return crate::collections::map_get(vm, col_live, key_live);
-    }
+    let (col_ptr, key) = refresh(vm, col_ptr, key, 2);
     crate::collections::map_get(vm, col_ptr, key)
 }
 
 /// Rebuild a stale post-GC object-key hash table on demand before `Set` `has`.
 #[inline]
 pub fn set_has_refresh(vm: &mut Vm, col_ptr: HeapPtr32, key: Value) -> bool {
+    let (col_ptr, key) = refresh(vm, col_ptr, key, 1);
+    crate::collections::set_has(vm, col_ptr, key)
+}
+
+/// Rebuild the table if a collection moved its object keys. This can collect too, so use the
+/// collection and key that it returns.
+#[inline]
+pub(crate) fn refresh(vm: &mut Vm, col_ptr: HeapPtr32, key: Value, stride: usize) -> (HeapPtr32, Value) {
     let (live_count, pad, ht_null) = unsafe {
         let c = &*(vm.heap.ptr_to_raw(col_ptr) as *const CollectionCell);
         (c.header.extra, c.pad, c.hash_table.is_null())
     };
     if (pad != 0 && pad != vm.state.obj_hash_epoch) || (ht_null && live_count >= HASH_ENABLE_THRESHOLD)
     {
-        let (col_live, key_live) = refresh_table_rooted(vm, col_ptr, key, 1);
-        return crate::collections::set_has(vm, col_live, key_live);
+        return refresh_table_rooted(vm, col_ptr, key, stride);
     }
-    crate::collections::set_has(vm, col_ptr, key)
+    (col_ptr, key)
 }
 
 #[cold]

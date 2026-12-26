@@ -8,7 +8,7 @@ use crate::collections::collections_builtins::{is_intrinsic_native, iter_close_a
 use crate::builtin_ids::BuiltinId;
 use crate::coerce::to_number;
 use crate::collections::{
-    ActiveCollCursor, alloc_collection, collection_size, set_add, set_delete, set_has,
+    ActiveCollCursor, alloc_collection, collection_size, set_add, set_delete,
 };
 use crate::object::get_prop_result;
 use crate::string::value_to_bool;
@@ -150,6 +150,16 @@ fn other_has(vm: &mut Vm, r_has: usize, r_other: usize, elem: Value) -> Result<b
     }
     let found = vm.call_value(has, other, &[elem])?;
     Ok(unsafe { value_to_bool(vm.heap.cage_base(), found) })
+}
+
+/// Whether the set in the root `r_set` has `elem`. This can move `elem`.
+fn root_has(vm: &mut Vm, r_set: usize, elem: &mut Value) -> bool {
+    let r_el = vm.push_root(*elem);
+    let set = vm.root_at(r_set).as_ptr().unwrap();
+    let found = crate::collection_hash::set_has_refresh(vm, set, *elem);
+    *elem = vm.root_at(r_el);
+    vm.pop_roots(r_el);
+    found
 }
 
 /// Next live element under a GC-visible native cursor, matching `Set.prototype.forEach`: user
@@ -302,7 +312,7 @@ pub fn builtin_set_es2025(
                 let r_nxt = vm.push_root(nxt);
                 let mut steps = 0u32;
                 loop {
-                    let elem = match iter_step_value(vm, vm.root_at(r_it), vm.root_at(r_nxt)) {
+                    let mut elem = match iter_step_value(vm, vm.root_at(r_it), vm.root_at(r_nxt)) {
                         Ok(Some(v)) => v,
                         Ok(None) => break,
                         Err(e) => {
@@ -310,8 +320,7 @@ pub fn builtin_set_es2025(
                             return Err(e);
                         }
                     };
-                    let this_ptr = vm.root_at(saved).as_ptr().unwrap();
-                    if set_has(vm, this_ptr, elem) {
+                    if root_has(vm, saved, &mut elem) {
                         let dst = vm.root_at(r_res).as_ptr().unwrap();
                         if set_add(vm, dst, elem, false).is_err() {
                             let oom = vm.make_range_error("Out of memory");
@@ -416,7 +425,7 @@ pub fn builtin_set_es2025(
             let r_res = vm.push_root(Value::from_object(res_set));
             let mut steps = 0u32;
             loop {
-                let elem = match iter_step_value(vm, vm.root_at(r_it), vm.root_at(r_nxt)) {
+                let mut elem = match iter_step_value(vm, vm.root_at(r_it), vm.root_at(r_nxt)) {
                     Ok(Some(v)) => v,
                     Ok(None) => break,
                     Err(e) => {
@@ -424,10 +433,10 @@ pub fn builtin_set_es2025(
                         return Err(e);
                     }
                 };
-                let this_ptr = vm.root_at(saved).as_ptr().unwrap();
+                let in_res = root_has(vm, r_res, &mut elem);
+                let in_this = root_has(vm, saved, &mut elem);
                 let dst = vm.root_at(r_res).as_ptr().unwrap();
-                let in_res = set_has(vm, dst, elem);
-                if set_has(vm, this_ptr, elem) {
+                if in_this {
                     if in_res {
                         let _ = set_delete(vm, dst, elem);
                     }
@@ -488,7 +497,7 @@ pub fn builtin_set_es2025(
                 let mut steps = 0u32;
                 let mut answer = Value::TRUE;
                 loop {
-                    let elem = match iter_step_value(vm, vm.root_at(r_it), vm.root_at(r_nxt)) {
+                    let mut elem = match iter_step_value(vm, vm.root_at(r_it), vm.root_at(r_nxt)) {
                         Ok(Some(v)) => v,
                         Ok(None) => break,
                         Err(e) => {
@@ -496,8 +505,7 @@ pub fn builtin_set_es2025(
                             return Err(e);
                         }
                     };
-                    let this_ptr = vm.root_at(saved).as_ptr().unwrap();
-                    if !set_has(vm, this_ptr, elem) {
+                    if !root_has(vm, saved, &mut elem) {
                         if let Err(e) = iter_close_normal(vm, vm.root_at(r_it)) {
                             vm.pop_roots(saved);
                             return Err(e);
@@ -549,7 +557,7 @@ pub fn builtin_set_es2025(
                 let mut steps = 0u32;
                 let mut answer = Value::TRUE;
                 loop {
-                    let elem = match iter_step_value(vm, vm.root_at(r_it), vm.root_at(r_nxt)) {
+                    let mut elem = match iter_step_value(vm, vm.root_at(r_it), vm.root_at(r_nxt)) {
                         Ok(Some(v)) => v,
                         Ok(None) => break,
                         Err(e) => {
@@ -557,8 +565,7 @@ pub fn builtin_set_es2025(
                             return Err(e);
                         }
                     };
-                    let this_ptr = vm.root_at(saved).as_ptr().unwrap();
-                    if set_has(vm, this_ptr, elem) {
+                    if root_has(vm, saved, &mut elem) {
                         if let Err(e) = iter_close_normal(vm, vm.root_at(r_it)) {
                             vm.pop_roots(saved);
                             return Err(e);

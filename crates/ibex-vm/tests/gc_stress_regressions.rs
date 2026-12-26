@@ -476,3 +476,51 @@ fn gc_stress_typed_array_from_keeps_earlier_elements() {
     );
     assert_eq!(out, "1,2,3,4,5,6 3,1,2");
 }
+
+#[test]
+fn delete_rebuilds_the_index_of_moved_keys() {
+    use ibex_heap::CollectionCell;
+    use ibex_vm::collections::{map_delete, set_delete};
+
+    let source = "globalThis.keys = Array.from({ length: 64 }, (_, i) => ({ i }));
+        globalThis.a = new Set(keys); globalThis.b = new WeakSet(keys);
+        globalThis.c = new Map(keys.map(k => [k, 1])); globalThis.d = new WeakMap(keys.map(k => [k, 1]));
+        globalThis.key = keys[40];";
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+    let ibc = compile_source(source, &CompileOptions::default()).unwrap();
+    vm.run_module(ibc).unwrap();
+    for (name, is_map) in [("a", false), ("b", false), ("c", true), ("d", true)] {
+        vm.collect_major().unwrap();
+        let col = vm.get_global(name).as_ptr().unwrap();
+        let key = vm.get_global("key");
+        let delete = if is_map { map_delete } else { set_delete };
+        assert!(delete(&mut vm, col, key), "{name}");
+        let col = vm.get_global(name).as_ptr().unwrap();
+        let cell = unsafe { &*(vm.heap.ptr_to_raw(col) as *const CollectionCell) };
+        assert!(!cell.hash_table.is_null(), "{name} searched every entry");
+        assert_eq!((cell.header.extra, cell.pad), (63, vm.state.obj_hash_epoch), "{name}");
+        let key = vm.get_global("key");
+        assert!(!delete(&mut vm, col, key), "{name}");
+    }
+}
+
+#[test]
+fn gc_stress_set_methods_with_moving_keys() {
+    let out = eval_gc_stress(
+        r#"
+        const keys = Array.from({ length: 12 }, (_, i) => ({ i }));
+        const set = new Set(keys.slice(0, 8)), late = keys.slice(4);
+        // `keys` makes a new object for each step, so a collection runs between them.
+        const other = { size: 1, has: k => late.includes(k), *keys() { for (const k of late) { ({ k }); yield k; } } };
+        const ids = s => [...s].map(k => k.i).join();
+        const weak = new WeakSet(keys);
+        globalThis.__out = JSON.stringify([
+            ids(set.symmetricDifference(other)), ids(set.difference(other)), ids(set.intersection(other)),
+            set.isSupersetOf(other), set.isDisjointFrom(other), new Set(keys).isSupersetOf(other),
+            keys.every(k => weak.has(k)), keys.every(k => weak.delete(k)), keys.some(k => weak.has(k)),
+            keys.map(k => set.delete(k)).filter(Boolean).length, set.size,
+        ]);
+        "#,
+    );
+    assert_eq!(out, r#"["0,1,2,3,8,9,10,11","0,1,2,3","4,5,6,7",false,false,true,true,true,false,8,0]"#);
+}
