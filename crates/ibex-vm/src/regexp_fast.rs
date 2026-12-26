@@ -93,6 +93,12 @@ pub(crate) enum FastMatcher {
         latin1_mask: [u64; 4],
         min_len: usize,
     },
+    /// A repeated character class before the end of input (`C+$`), or at either end (`^C+|C+$`).
+    /// @ref LLP 0007.005#2-regexp-fastmatcherasciiliteralalt-cratesibex-vmsrcregexp_fastrs — read a trailing run from its end
+    TrailingRun {
+        latin1_mask: [u64; 4],
+        leading: bool,
+    },
     /// Necessary-condition Latin-1 first-byte ASCII mask for unanchored complex alternations.
     FirstByteMask {
         ascii_mask: [u64; 2],
@@ -104,6 +110,21 @@ pub(crate) enum FastMatcher {
 fn mask_has(mask: &[u64; 2], b: u8) -> bool {
     let m = if b < 64 { mask[0] } else { mask[1] };
     ((m >> (b & 63)) & 1) != 0
+}
+
+// The span of a [`FastMatcher::TrailingRun`] at or after `from`.
+#[inline]
+fn outer_run(bytes: &[u8], from: usize, mask: &[u64; 4], leading: bool) -> Option<(usize, usize)> {
+    let miss = |b: &u8| (mask[usize::from(b / 64)] >> (b % 64)) & 1 == 0;
+    if leading && from == 0 {
+        let end = bytes.iter().position(miss).unwrap_or(bytes.len());
+        if end > 0 {
+            return Some((0, end));
+        }
+    }
+    let tail = &bytes[from..];
+    let start = tail.iter().rposition(miss).map_or(0, |last| last + 1);
+    (start < tail.len()).then_some((from + start, bytes.len()))
 }
 
 impl FastMatcher {
@@ -253,6 +274,18 @@ impl FastMatcher {
                     caps,
                 })
             }
+            Self::TrailingRun { latin1_mask, leading } => {
+                let mut caps = Vec::with_capacity(4);
+                let mut from = 0;
+                while let Some((start, end)) = outer_run(bytes, from, latin1_mask, *leading) {
+                    caps.extend([start, end]);
+                    if !global {
+                        break;
+                    }
+                    from = end;
+                }
+                Some(FlatMatches { num_captures: 1, caps })
+            }
             // Each of these can produce at most one match, including in global mode.
             Self::DelimitedSuffix { .. }
             | Self::AnchoredClassRun { .. }
@@ -401,6 +434,14 @@ impl FastMatcher {
                     }
                 }
                 Ok(Some(candidate))
+            }
+            Self::TrailingRun { latin1_mask, leading } => {
+                let cost = ((len - start_index) / 32).max(1);
+                if cost > *steps_left {
+                    return Ok(None);
+                }
+                charge_fast_steps(steps_left, cost)?;
+                Ok(Some(outer_run(bytes, start_index, latin1_mask, *leading)))
             }
             Self::AnchoredClassRun {
                 ascii_mask,
