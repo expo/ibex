@@ -12,11 +12,26 @@ static inline __attribute__((always_inline)) int native_regexp(
     uint8_t *re = cage + (uint32_t)rx;
     if (re[0] != CELL_REGEXP || rd_u32(re + 8) != vm->regexp_proto || rd_u32(re + 24)) return 0;
     uint32_t id = rd_u32(re + 4), flags = rd_u32(re + 16), last = rd_u32(re + 20);
-    if (id >= vm->num_regexp_fast || (flags & 32u) || (rd_u32(re) & FLAG_FROZEN)) return 0;
+    if (id >= vm->num_regexp_fast || (rd_u32(re) & FLAG_FROZEN)) return 0;
     const RegExpFastEntry *fe = &vm->regexp_fast[id];
     int global = flags & 1u;
     /* @ref LLP 0003#2 — a global replacement resets lastIndex before coercion. */
     if (!(replace && global) && (last & 7u) != STAG_SMI) return 0;
+    if (bid == BID_REGEXP_EXEC) {
+        RegExpScan span;
+        int hit = ibex_regexp_scan(vm, cage, fe, flags, text, (flags & 33u) && (int32_t)last > 0 ? last >> 3 : 0u, 0, &span);
+        if (hit == 0) {
+            ibex_charge_regexp_scan(vm, span);
+            if (flags & 33u) {
+                uint32_t zero = STAG_SMI;
+                memcpy(re + 20, &zero, sizeof(zero));
+            }
+            *out = ETAG_NULL;
+            return 1;
+        }
+        if (hit > 0 && fe->kind != 19u) return 0;
+    }
+    if (flags & 32u) return 0;
     int class_scan = fe->kind == 1u || fe->kind == 6u || fe->kind == 7u;
     if (replace) {
         if (argc < 2u || vm->regexp_replace_valid_epoch != vm->proto_epoch || !fe->flat_replace) return 0;

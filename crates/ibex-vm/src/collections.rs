@@ -4,9 +4,7 @@
 
 use crate::bigint::bigint_eq;
 use crate::builtins::BuiltinId;
-use crate::object::{
-    alloc_array, array_get, array_len, array_push, get_prop_result, typed_array_get,
-};
+use crate::object::{alloc_array, array_len, array_push, get_prop_result, typed_array_get};
 use crate::string::{heap_strings_equal, value_to_bool};
 use crate::vm::Vm;
 use ibex_heap::{

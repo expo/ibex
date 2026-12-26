@@ -947,8 +947,21 @@ impl Vm {
                 self.roots.intrinsics.set_iter_proto,
             ];
             self.state.proto_epoch = self.shapes.proto_epoch;
+            self.forget_compact_sites();
+        } else if self.state.proto_mutation_epoch != self.shapes.proto_mutation_epoch {
+            self.forget_compact_sites();
         }
         self.state.proto_mutation_epoch = self.shapes.proto_mutation_epoch;
+    }
+
+    /// Compact AOT code checks no epoch, so it hears of each change.
+    /// @ref LLP 0024#242-property-access — what its sites remember
+    #[inline]
+    pub(crate) fn forget_compact_sites(&self) {
+        if !self.state.lean_owner.is_null() {
+            // SAFETY: `ln_enter` sets the owner to a static record that starts with this function.
+            unsafe { (*self.state.lean_owner.cast::<extern "C" fn()>())() }
+        }
     }
 
     pub(crate) fn clear_proxy_handlers(&mut self) {

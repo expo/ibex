@@ -50,7 +50,7 @@ print(log.join(','));
     let ibc = compile_js(&[PACKED_MAP, driver].concat());
     let expected = run_interpreted(&ibc, false, false);
     assert_eq!(expected.0, "135,246,246,246,1,81,3,7,8,7:11:9,8:12:10");
-    let code = ibex_aot::emit_c_module(&ibc).unwrap();
+    let code = ibex_aot::emit_c_module_with_options(&ibc, &ibex_aot::EmitOptions { ordinary: true, ..Default::default() }).unwrap();
     let row = "budget-=cost; r";
     assert!(code.contains("row_store(vm,cage,") && code.contains(row));
     let marked = code.replace(row, &format!("fputs(\"row\\n\",stderr); {row}"));

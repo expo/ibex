@@ -561,7 +561,7 @@ fn split_species_keeps_the_first_constructor_across_small_grants() {
 fn replace_all_preserves_the_symbol_getter_before_matching() {
     check_resumable_matcher(r#"
         globalThis.reads = 0;
-        const x = /(?=z)z/g;
+        const x = /(?=z.?)z/g;
         Object.defineProperty(x, Symbol.replace, {
             get() {
                 if (++globalThis.reads !== 1) throw Error("repeated lookup");

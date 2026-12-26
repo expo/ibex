@@ -51,12 +51,20 @@ fn fresh(f: &FuncAnalysis, view: &ModuleView<'_>, at: usize, dest: u8) -> bool {
     incoming[at] == Some(true)
 }
 
+/// Where a loop has its method: in a register, in a cell or in an array of variables.
+#[derive(Clone, Copy)]
+pub(crate) enum Method {
+    Value(u8),
+    Cell(u8),
+    Element(u8, u16),
+}
+
 /// A matched loop: the registers it reads, its method site, the filtered names and where it exits.
 pub(crate) struct FilteredCopy {
     pub argument: u8,
     pub source: u8,
     pub dest: u8,
-    pub holder: u8,
+    pub method: Method,
     pub atom: u16,
     pub ic: u8,
     pub excluded: Vec<u32>,
@@ -86,20 +94,14 @@ pub(crate) fn find(f: &FuncAnalysis, view: &ModuleView<'_>, pos: usize) -> Optio
         return None;
     };
     let exit = code.binary_search_by_key(&after, |d| d.pc).ok()?;
-    let [
-        get,
-        has,
-        absent,
-        save,
-        load,
-        call,
-        skip,
-        filters @ ..,
-        read,
-        put,
-        back,
-    ] = code.get(pos + 5..exit)?
-    else {
+    let [get, has, absent, save, rest @ ..] = code.get(pos + 5..exit)? else {
+        return None;
+    };
+    let (load, rest) = match rest {
+        [load, rest @ ..] if matches!(load.op, LoadCell { .. } | GetByIdx { .. }) => (Some(load.op), rest),
+        _ => (None, rest),
+    };
+    let [call, skip, filters @ .., read, put, back] = rest else {
         return None;
     };
     let GetByVal {
@@ -121,10 +123,6 @@ pub(crate) fn find(f: &FuncAnalysis, view: &ModuleView<'_>, pos: usize) -> Optio
     let Mov { dst: key, src } = save.op else {
         return None;
     };
-    let (receiver, holder) = match load.op {
-        LoadCell { dst, cell } => (dst, cell),
-        _ => return None,
-    };
     let CallProp2 {
         dst,
         obj: callee,
@@ -135,6 +133,11 @@ pub(crate) fn find(f: &FuncAnalysis, view: &ModuleView<'_>, pos: usize) -> Optio
     } = call.op
     else {
         return None;
+    };
+    let (receiver, holder, method) = match load {
+        Some(LoadCell { dst, cell }) => (dst, cell, Method::Cell(cell)),
+        Some(GetByIdx { dst, obj, idx }) => (dst, obj, Method::Element(obj, idx)),
+        _ => (test, callee, Method::Value(callee)),
     };
     let PutByVal {
         obj: dest,
@@ -163,7 +166,7 @@ pub(crate) fn find(f: &FuncAnalysis, view: &ModuleView<'_>, pos: usize) -> Optio
             })
         || src != item
         || receiver != test
-        || callee != receiver
+        || load.is_some() && callee != receiver
         || a1 != key
         || dst != item
         || skip.op
@@ -234,7 +237,7 @@ pub(crate) fn find(f: &FuncAnalysis, view: &ModuleView<'_>, pos: usize) -> Optio
         return None;
     }
     let site = (u64::from(f.fn_id) << 32) | start.pc as u64;
-    Some(FilteredCopy { argument, source, dest, holder, atom, ic, excluded, after, site })
+    Some(FilteredCopy { argument, source, dest, method, atom, ic, excluded, after, site })
 }
 
 pub(crate) fn emit(
@@ -243,7 +246,8 @@ pub(crate) fn emit(
     ctx: &EmitCtx<'_>,
     pos: usize,
 ) -> Option<()> {
-    let FilteredCopy { argument, source, dest, holder, atom, ic, excluded, after, site } = find(ctx.fa, ctx.view, pos)?;
+    let FilteredCopy { argument, source, dest, method, atom, ic, excluded, after, site } = find(ctx.fa, ctx.view, pos)?;
+    let (Method::Value(holder) | Method::Cell(holder) | Method::Element(holder, _)) = method;
     if [source, argument, holder, dest].iter().any(|r| ctx.lazy.contains_key(r)) {
         return None;
     }
@@ -255,10 +259,15 @@ pub(crate) fn emit(
         .map(u32::to_string)
         .collect::<Vec<_>>()
         .join(", ");
+    let method = match method {
+        Method::Value(r) => format!("r{r}"),
+        Method::Cell(r) => format!("ibex_aot_copy_cell(cage, r{r})"),
+        Method::Element(r, k) => format!("ibex_aot_copy_element(cage, r{r}, {k}u)"),
+    };
     write!(
         out,
         "    if (r{argument} == r{source} && ibex_aot_filtered_copy(vm, cage, UINT64_C({site}), \
-         r{source}, r{dest}, r{holder}, {atom}u, &ics[{ic}], (const uint32_t[]){{{ids}}}, {}u, &budget)) {{",
+         r{source}, r{dest}, {method}, {atom}u, &ics[{ic}], (const uint32_t[]){{{ids}}}, {}u, &budget)) {{",
         excluded.len()
     ).ok()?;
     for n in 0..ctx.cse.num_slots {

@@ -966,6 +966,14 @@ pub(crate) fn check_array_iterator_unmodified(vm: &mut Vm) -> bool {
             return false;
         }
     }
+    // A hole reads through both prototypes.
+    for proto in [ap, vm.roots.intrinsics.object_proto] {
+        let shape = unsafe { (*vm.heap.ptr_to_raw(proto).cast::<ObjectCell>()).header.extra };
+        let index = |&(key, _): &(u32, _)| vm.roots.atoms.get_str(key).starts_with(|c: char| c.is_ascii_digit());
+        if vm.shapes.own_keys_in_order(shape).iter().any(index) {
+            return false;
+        }
+    }
     let a_ctor = vm.roots.atoms.intern("constructor");
     let ac = vm.roots.intrinsics.array_ctor;
     if ac.is_null() || lookup_data_prop_pure(vm, ap, a_ctor) != Some(Value::from_object(ac)) {

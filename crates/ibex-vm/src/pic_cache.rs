@@ -930,7 +930,7 @@ pub(crate) fn record_regexp_ctor_cache(
 ) {
     // 64 sets x 4 ways (fixed 256 entries). High bits of full 32-bit products
     // reduce collisions on average for regularly spaced literals and disperse
-    // low-offset flag strings. Keep in sync with regexp_ctor_lookup in dispatch_coll.c.
+    // low-offset flag strings. Keep in sync with regexp_ctor_lookup in dispatch_regexp_scan.h.
     // shortcut: deterministic victim way `(hash >> 24) & 3` has no aging metadata
     // (ping-pongs if two hot overflow keys share bits 24..25); upgrade only if a
     // real workload saturates >4 hot patterns per 4-way set.

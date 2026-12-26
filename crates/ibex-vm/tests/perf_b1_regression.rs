@@ -693,11 +693,14 @@ fn spread_dense_arrays_keeps_values_without_sharing_writable_slots() {
         own[Symbol.iterator] = function() { return [5][Symbol.iterator](); };
         const sparse = [obj, , 7];
         Object.setPrototypeOf(sparse, { __proto__: Array.prototype, 1: 6 });
-        globalThis.__out = [hits, a[0].k, a.length, copy(access).join(","),
-                            calls, copy(Object.freeze(own))[0], copy(Object.freeze(sparse))[1]].join("/");
+        globalThis.__out = [hits, a[0].k, a.length, copy(access).join(","), calls,
+                            copy(Object.freeze(own))[0], copy(sparse)[1], copy(Object.freeze(sparse))[1]].join("/");
         "#,
-        "24/7/4/8/1/5/6",
+        "24/7/4/8/1/5/6/6",
     );
+    let src = "Array.prototype[1] = 5; globalThis.__out = [...[1, , 3], ...[1, , 3].map((v) => v)].join('');";
+    let config = VmConfig { lockdown: false, ..VmConfig::default() };
+    assert_eq!(run_configured(src, false, None, config).0, "153153");
 }
 
 #[test]

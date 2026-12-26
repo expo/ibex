@@ -1250,38 +1250,28 @@ fn jit_preserves_first_constructor_overflow_slots() {
 }
 
 #[test]
-fn frozen_lengths_share_an_immutable_descriptor_but_keep_their_values() {
-    // @ref LLP 0007.017#2.1 — a new length descriptor needs no dictionary.
-    use crate::object_es2024::{aux_props_of, set_integrity_level};
+fn frozen_arrays_need_no_side_properties() {
+    // @ref LLP 0007.017#2.1 — the header freezes elements and `length`.
+    let src = r#"
+        "use strict";
+        const throws = f => { try { f(); return 0; } catch (e) { return e instanceof TypeError ? 1 : 100; } };
+        let count = 0;
+        for (const make of [() => [], () => [3, 1, 2], () => [2.5, 1.5], () => ["b", {}, null], () => [1, , 3]]) {
+            const a = Object.freeze(make()), n = a.length, text = a.join(), child = Object.create(a);
+            for (const f of [() => a.push(1), () => a.pop(), () => a.shift(), () => a.unshift(0), () => a.splice(0, 1), () => { a[0] = 9; }, () => { a[n] = 9; }, () => { a[-1] = 9; },
+                () => { a.extra = 1; }, () => { a.length = 0; }, () => Object.defineProperty(a, n, { value: 1 }), () => Object.setPrototypeOf(a, null), () => { child.length = 7; }]) count += throws(f);
+            if (n > 1) for (const f of [() => a.sort(), () => a.reverse(), () => a.fill(0), () => { delete a[0]; }]) count += throws(f);
+            const length = Object.getOwnPropertyDescriptor(a, "length");
+            if (length.writable || length.value !== n || child.length !== n || a.length !== n || a.join() !== text || !Object.isFrozen(a) || Object.freeze(a) !== a) throw 1;
+        }
+        globalThis.answer = count;
+    "#;
+    check_cached_calls(src, 5.0 * 13.0 + 4.0 * 4.0, true);
     let mut vm = Vm::new(VmConfig::default()).unwrap();
-    let mut shape = None;
-    let epoch = vm.shapes.proto_mutation_epoch;
-    let optimized = !vm.heap.gc_stress && vm.state.gc_stress == 0;
-    for n in [0, 2, 1, 4] {
-        let array = alloc_array(&mut vm, 4, ElementsKind::PackedDouble).unwrap();
-        let r = vm.push_root(Value::from_object(array));
-        for _ in 0..n {
-            let current = vm.root_at(r).as_ptr().unwrap();
-            array_push(&mut vm, current, Value::from_f64(4.0)).unwrap();
-        }
-        let live = vm.root_at(r);
-        let frozen = set_integrity_level(&mut vm, live, true).unwrap();
-        assert_eq!(vm.root_at(r), frozen);
-        let props = aux_props_of(&vm, frozen.as_ptr().unwrap());
-        assert!(!props.is_null());
-        let id = unsafe { (*vm.heap.ptr_to_raw(props).cast::<ibex_heap::CellHeader>()).extra };
-        let length = vm.shapes.lookup(id, vm.wk.length).unwrap();
-        assert_eq!(length.attrs, 0);
-        assert_eq!(
-            crate::object::read_own_slot(&vm, props, length.slot).as_f64(),
-            Some(f64::from(n))
-        );
-        if optimized {
-            assert!(!vm.shapes.is_dict(id));
-            assert_eq!(id, *shape.get_or_insert(id));
-            assert_eq!(vm.shapes.proto_mutation_epoch, epoch);
-        }
-        vm.pop_roots(r);
+    let array = alloc_array(&mut vm, 4, ElementsKind::PackedDouble).unwrap();
+    let frozen = crate::object_es2024::set_integrity_level(&mut vm, Value::from_object(array), true).unwrap();
+    if !cfg!(feature = "jit") {
+        assert!(crate::object_es2024::aux_props_of(&vm, frozen.as_ptr().unwrap()).is_null());
     }
 }
 
@@ -1343,6 +1333,42 @@ fn warm_element_writes_follow_changes_to_prototype_arrays() {
     "#;
     // Six own writes, then six that throw, or call the setter after a removal.
     check_cached_calls(src, (24.0 * 600.0 + 18.0 * 6.0) * 1000.0 + 36.0, false);
+}
+
+// @ref LLP 0001#33-object-model-hidden-classes-and-inline-caches — a delete undoes the last addition.
+#[test]
+fn deleting_the_newest_property_restores_the_earlier_shape() {
+    let src = r#"
+        "use strict";
+        const proto = { get up() { return this.a * 10; }, late: 7 };
+        let sum = 0;
+        for (let i = 0; i < 6; i++) {
+            const o = Object.create(proto);
+            o.a = i; o.b = 1; o.late = 2;
+            delete o.late; sum += o.late + o.up;
+            o.late = 3; sum += o.late;
+            for (const k in o) { if (k === "a") delete o.late; sum += k.length; }
+            delete o.b; delete o.a; sum += Object.keys(o).length;
+            for (let j = 0; j < 9; j++) o["p" + j] = j;
+            for (let j = 8; j >= 0; j--) { delete o["p" + j]; sum += Object.keys(o).length + ("p" + j in o); }
+            o.p1 = 5; sum += o.p1 + (o.p0 === undefined);
+            Object.freeze(o); try { delete o.p1; } catch { sum += 100; }
+            sum += o.p1;
+        }
+        globalThis.answer = sum;
+    "#;
+    check_cached_calls(src, 1140.0, true);
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+    let mut shapes_after = |src: &str| {
+        vm.run_module(ibex_compile::compile_source(src, &Default::default()).unwrap()).unwrap();
+        (vm.shapes.len(), vm.shapes.live_dict_shapes)
+    };
+    let (before, _) = shapes_after("");
+    let (repeated, dictionaries) = shapes_after("for (let i = 0; i < 900; i++) { const o = {}; o[i % 9] = 1; delete o[i % 9]; o[i % 7] = 1; }");
+    assert!(repeated < before + 40 && dictionaries < 20, "{before} {repeated} {dictionaries}");
+    // One shape for the first key and one dictionary per object.
+    let (endless, _) = shapes_after("for (let i = 0; i < 300; i++) { const o = {}; for (let j = 0; j < 5; j++) { o['n' + i + j] = 1; delete o['n' + i + j]; } }");
+    assert!(endless < repeated + 700, "{repeated} {endless}");
 }
 
 // @ref LLP 0037.000#211 — a shared deletion arms one collection.

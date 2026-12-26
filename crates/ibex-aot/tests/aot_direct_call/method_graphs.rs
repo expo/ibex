@@ -23,7 +23,8 @@ pub(super) fn roots(source: &str) -> usize {
 /// many activations entered the graph there.
 pub(super) fn check_graph(name: &str, source: &str, hits: usize, exits: usize) -> usize {
     let ibc = compile_script(source);
-    check_graph_c(name, &ibc, ibex_aot::emit_c_module(&ibc).unwrap(), hits, exits)
+    let ordinary = ibex_aot::EmitOptions { ordinary: true, ..Default::default() };
+    check_graph_c(name, &ibc, ibex_aot::emit_c_module_with_options(&ibc, &ordinary).unwrap(), hits, exits)
 }
 
 /// `check_graph` for C that a test has edited.

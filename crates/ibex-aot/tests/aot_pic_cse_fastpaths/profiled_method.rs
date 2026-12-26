@@ -11,6 +11,7 @@ pub(super) fn check(src: &str) {
     };
     let emit = EmitOptions {
         pgo_feedback: Some(Arc::new(feedback)),
+        ordinary: true,
         ..Default::default()
     };
     let code = emit_c_module_with_options(&ibc, &emit).unwrap();
@@ -164,6 +165,7 @@ body();
     }
     let emit = EmitOptions {
         pgo_feedback: Some(Arc::new(fb)),
+        ordinary: true,
         ..Default::default()
     };
     let code = emit_c_module_with_options(&ibc, &emit).unwrap();

@@ -113,6 +113,7 @@ print(trail.get()===a,looks);
     );
     let opts = ibex_aot::EmitOptions {
         pgo_feedback: Some(Arc::new(feedback)),
+        ordinary: true,
         ..Default::default()
     };
     let code = ibex_aot::emit_c_module_with_options(&ibc, &opts).unwrap();

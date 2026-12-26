@@ -1283,6 +1283,23 @@ pub fn delete_prop_by_atom(vm: &mut Vm, receiver: Value, atom: u32) -> bool {
         vm.note_dict_shape_growth_no_gc();
         return true;
     }
+    // @ref LLP 0001#33-object-model-hidden-classes-and-inline-caches — undo the last addition;
+    // the first delete on a post-template shape still becomes a dictionary so endless unique keys do not leak shapes.
+    if hdr.kind() == Some(CellKind::Object) && !is_proto && ptr != vm.roots.intrinsics.global_obj {
+        let s = vm.shapes.get(shape_id);
+        let parent = s.parent;
+        if parent != 0
+            && s.key == atom
+            && s.attrs == crate::shape::PROP_DEFAULT
+            && s.flags == vm.shapes.get(parent).flags
+            && (shape_id < vm.shapes.rewind_base_len
+                || vm.shapes.integrity_transitions.insert((shape_id, 0, crate::shape::PROP_DEFAULT), parent).is_some())
+        {
+            let _ = write_own_slot(vm, ptr, desc.slot, Value::EMPTY);
+            unsafe { (*vm.heap.ptr_to_raw(ptr).cast::<ObjectCell>()).header.extra = parent };
+            return true;
+        }
+    }
     // Transition to dictionary shape and remove `atom`.
     let keys = vm.shapes.own_keys_in_order(shape_id);
     let flags = vm.shapes.get(shape_id).flags;

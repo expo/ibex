@@ -76,7 +76,8 @@ make();
         src.replace("PARAMS", &params)
     };
     let ibc = compile_js(&src);
-    let code = ibex_aot::emit_c_module_with_options(&ibc, &Default::default()).unwrap();
+    let ordinary = ibex_aot::EmitOptions { ordinary: true, ..Default::default() };
+    let code = ibex_aot::emit_c_module_with_options(&ibc, &ordinary).unwrap();
     assert!(code.contains("if (!sr_char("), "missing character path");
     assert!(code.contains("=sr_array("), "missing array path");
     let code = code
@@ -178,7 +179,8 @@ test();
 "#
     .replace("PRESSURE", &pressure());
     let ibc = compile_js(&src);
-    let code = ibex_aot::emit_c_module_with_options(&ibc, &Default::default()).unwrap();
+    let ordinary = ibex_aot::EmitOptions { ordinary: true, ..Default::default() };
+    let code = ibex_aot::emit_c_module_with_options(&ibc, &ordinary).unwrap();
     let decision = "switch ((uint32_t)u64_to_f64(unit))";
     assert!(code.contains(decision));
     assert!(code.contains(" = _fr["));

@@ -123,7 +123,7 @@ fn literal_reads_resume_at_mutated_prototypes() {
 #[test]
 fn short_suffix_replacement_charges_hits_misses_and_empty_inputs() {
     let re = compile_regexp(r"1\d{2,}$", 0).unwrap();
-    let entry = crate::fast_paths_w21::build_regexp_fast_entry_w21(&re, &mut Vec::new());
+    let entry = crate::fast_paths_w21::build_regexp_fast_entry_w21(&re);
     assert_eq!((entry.kind, entry.flat_replace), (21, 1));
     let bytes = ibex_compile::compile_source(
         r#"

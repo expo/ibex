@@ -16,6 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub use ibex_bc::liveness::{Inst, RegSet, RegSetIter, op_use_def};
 pub use ibex_bc::liveness::op_normal_succs;
 use ibex_bc::liveness::compute_liveness;
+use ibex_bc::record_copy::IS_FAST_ARRAY;
 
 /// Maximum single-function bytecode length eligible for AOT C emission. Larger synthetic
 /// state machines (e.g. async `for..of` drivers with >15 KiB bytecode and >500 labels)
@@ -393,6 +394,45 @@ const fn aot_op_reqs(op: Opcode) -> (bool, bool, bool) {
     }
 }
 
+/// A `for...of` loop starts its index after the test for a plain array. Start it before the test, so that its register
+/// holds a number on both paths. The path for other values never reads it.
+fn start_indexes(insts: &mut [Inst], labels: &BTreeSet<usize>, handlers: &[ExceptionHandler], num_regs: u16) {
+    let places: BTreeMap<usize, usize> = insts.iter().enumerate().map(|(i, inst)| (inst.pc, i)).collect();
+    for i in (2..insts.len()).rev() {
+        if let (DecodedOp::CallBuiltin { dst, bid: IS_FAST_ARRAY, .. }, DecodedOp::JFalse { cond, target }, DecodedOp::LoadZero(index)) = (insts[i - 2].op, insts[i - 1].op, insts[i].op)
+            && dst == cond
+            && index != cond
+            && !labels.contains(&insts[i].pc)
+            && places.get(&target).is_some_and(|&start| !is_read(insts, &places, handlers, num_regs, start, index, cond))
+        {
+            (insts[i - 1].op, insts[i].op) = (insts[i].op, insts[i - 1].op);
+        }
+    }
+}
+
+/// Can the code from instruction `start` on, where `flag` is false, read what `reg` holds there?
+fn is_read(insts: &[Inst], places: &BTreeMap<usize, usize>, handlers: &[ExceptionHandler], num_regs: u16, start: usize, reg: u8, flag: u8) -> bool {
+    let (mut todo, mut seen) = (vec![(start, true)], BTreeSet::new());
+    while let Some((i, mut known)) = todo.pop() {
+        if !seen.insert((i, known)) { continue; }
+        let Inst { pc, op, .. } = insts[i];
+        let (uses, defs) = op_use_def(op, num_regs);
+        if uses.contains(reg) { return true; }
+        known &= !defs.contains(flag) && !matches!(op, DecodedOp::IterNext { dst, .. } if dst == flag);
+        for h in handlers.iter().filter(|h| (h.try_start as usize..h.try_end as usize).contains(&pc)) { todo.extend(places.get(&(h.handler_pc as usize)).map(|&at| (at, known && h.exc_reg != u16::from(flag)))); }
+        if defs.contains(reg) { continue; }
+        for (edge, next) in op_normal_succs(op, i, insts.len(), places).into_iter().enumerate() {
+            let falsy = match op {
+                DecodedOp::JTrue { cond, .. } if cond == flag => edge == 1,
+                DecodedOp::JFalse { cond, .. } if cond == flag => edge == 0,
+                _ => known,
+            };
+            if falsy || !known { todo.extend(next.map(|next| (next, falsy))); }
+        }
+    }
+    false
+}
+
 pub fn analyze_function(view: &ModuleView<'_>, fn_id: u32) -> Result<FuncAnalysis, String> {
     let meta = view
         .function_meta(fn_id)
@@ -448,6 +488,7 @@ pub fn analyze_function(view: &ModuleView<'_>, fn_id: u32) -> Result<FuncAnalysi
         needs_budget = true;
     }
 
+    start_indexes(&mut insts, &label_pcs, &handlers, meta.num_regs);
     let (live_in, live_after, pc_to_idx) = compute_liveness(&insts, &handlers, meta.num_regs);
     let cfg_label_pcs = label_pcs.clone();
     let counted_loops = crate::loop_opt::detect_counted_loops(&insts, &mut label_pcs);
@@ -483,4 +524,28 @@ pub fn analyze_function(view: &ModuleView<'_>, fn_id: u32) -> Result<FuncAnalysi
     };
     fa.is_fast_leaf = crate::fast_leaf::is_fast_leaf_candidate(view, &fa);
     Ok(fa)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_index_of_a_loop_starts_on_both_paths() {
+        let mut bytes = ibex_compile::compile_source("function sum(list) { let n = 0; for (const v of list) n += v; for (const v of list) n -= v; return n; } sum([1]);", &Default::default()).unwrap();
+        let starts = |bytes: &[u8]| {
+            let view = ibex_bc::verify_module_header(bytes).unwrap();
+            let insts = analyze_function(&view, 1).unwrap().insts;
+            let at = view.function_code(&view.function_meta(1).unwrap()).unwrap().as_ptr().addr() - bytes.as_ptr().addr();
+            let found: Vec<_> = insts.windows(3).filter(|w| matches!(w[0].op, DecodedOp::CallBuiltin { bid: IS_FAST_ARRAY, .. })).map(|w| (w[1].op, w[2].op)).collect();
+            (at, found)
+        };
+        let (at, found) = starts(&bytes);
+        let [(DecodedOp::LoadZero(index), DecodedOp::JFalse { target, .. }), (DecodedOp::LoadZero(_), DecodedOp::JFalse { .. })] = found[..] else { panic!("{found:?}") };
+        // Now the other path of the first loop reads it.
+        assert_eq!(bytes[at + target], Opcode::IterOpen as u8);
+        bytes[at + target] = Opcode::Mov as u8;
+        bytes[at + target + 2] = index;
+        assert!(matches!(starts(&bytes).1[..], [(DecodedOp::JFalse { .. }, DecodedOp::LoadZero(_)), (DecodedOp::LoadZero(_), DecodedOp::JFalse { .. })]));
+    }
 }

@@ -1,7 +1,7 @@
 //! Move whole blocks of a plain array instead of one element at a time.
 //!
 //! A plain array has the original prototype, no named properties, and no hole
-//! below its length, so no script can observe the order of the moves.
+//! among the elements to move, so no script can observe the order of the moves.
 //! @ref LLP 0024.001#21-full-chain-validated-epoch-guard-in-vmstate-iter_proto_clean_epoch — the same storage checks as direct iteration
 
 use crate::array::{MAX_DENSE_ARRAY_CAP, array_len, array_push, array_transition_double_to_values};
@@ -18,8 +18,8 @@ enum Slots<'a> {
     Values(&'a mut [SmallValue]),
 }
 
-/// The elements of a plain array. Allocation invalidates the slice.
-fn plain<'a>(vm: &mut Vm, value: Value) -> Option<(HeapPtr32, Slots<'a>)> {
+/// The elements of a plain array that moves those from `start` on. Allocation invalidates the slice.
+fn plain<'a>(vm: &mut Vm, value: Value, start: usize) -> Option<(HeapPtr32, Slots<'a>)> {
     let ptr = value.as_ptr().filter(|_| value.is_object())?;
     refresh_array_push_clean_epoch(vm);
     if vm.state.array_push_clean_epoch != vm.shapes.proto_epoch {
@@ -52,7 +52,7 @@ fn plain<'a>(vm: &mut Vm, value: Value) -> Option<(HeapPtr32, Slots<'a>)> {
             return None;
         }
         let slots = core::slice::from_raw_parts_mut(cell.add(1).cast::<SmallValue>(), len);
-        (!slots.contains(&SmallValue::EMPTY)).then_some((ptr, Slots::Values(slots)))
+        (!slots.get(start..)?.contains(&SmallValue::EMPTY)).then_some((ptr, Slots::Values(slots)))
     }
 }
 
@@ -64,9 +64,9 @@ fn charge(vm: &mut Vm, moved: usize) -> Result<(), Value> {
 }
 
 pub(crate) fn reverse(vm: &mut Vm, this: Value) -> Result<bool, Value> {
-    let Some((ptr, _)) = plain(vm, this) else { return Ok(false) };
+    let Some((ptr, _)) = plain(vm, this, 0) else { return Ok(false) };
     charge(vm, array_len(vm, ptr))?;
-    match plain(vm, this) {
+    match plain(vm, this, 0) {
         Some((_, Slots::Doubles(s))) => s.reverse(),
         Some((_, Slots::Values(s))) => s.reverse(),
         None => return Ok(false),
@@ -92,7 +92,7 @@ fn insert(vm: &mut Vm, this: Value, start: usize, args: &[Value]) -> Result<(), 
     }
     let this = vm.root_at(saved);
     vm.pop_roots(saved);
-    match plain(vm, this) {
+    match plain(vm, this, start) {
         Some((_, Slots::Doubles(s))) => s[start..].rotate_right(args.len()),
         Some((_, Slots::Values(s))) => s[start..].rotate_right(args.len()),
         None => unreachable!("appending to a plain array leaves it plain"),
@@ -101,7 +101,7 @@ fn insert(vm: &mut Vm, this: Value, start: usize, args: &[Value]) -> Result<(), 
 }
 
 pub(crate) fn unshift(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Option<Value>, Value> {
-    let Some((ptr, _)) = plain(vm, this) else { return Ok(None) };
+    let Some((ptr, _)) = plain(vm, this, 0) else { return Ok(None) };
     let len = array_len(vm, ptr);
     if len + args.len() > MAX_DENSE_ARRAY_CAP {
         return Ok(None);
@@ -119,8 +119,9 @@ pub(crate) fn splice(
     count: u64,
     items: &[Value],
 ) -> Result<Option<Value>, Value> {
-    let Some((ptr, _)) = plain(vm, this) else { return Ok(None) };
-    let (len, start, count) = (array_len(vm, ptr), start as usize, count as usize);
+    let (start, count) = (start as usize, count as usize);
+    let Some((ptr, _)) = plain(vm, this, start) else { return Ok(None) };
+    let len = array_len(vm, ptr);
     // Converting the arguments can run script that shortens the array.
     if start + count > len || len + items.len() > MAX_DENSE_ARRAY_CAP {
         return Ok(None);
@@ -154,7 +155,7 @@ pub(crate) fn splice(
 }
 
 fn remove(vm: &mut Vm, this: Value, start: usize, count: usize) {
-    let Some((ptr, slots)) = plain(vm, this) else {
+    let Some((ptr, slots)) = plain(vm, this, start) else {
         unreachable!("inserting into a plain array leaves it plain")
     };
     let len = array_len(vm, ptr) - count;
@@ -181,12 +182,12 @@ fn remove(vm: &mut Vm, this: Value, start: usize, count: usize) {
 /// if `dst` holds exactly `at` elements.
 pub(crate) fn concat(vm: &mut Vm, dst: usize, src: usize, at: u64) -> Result<bool, Value> {
     let (target, source) = (vm.root_at(dst), vm.root_at(src));
-    let (count, doubles) = match plain(vm, source) {
+    let (count, doubles) = match plain(vm, source, 0) {
         Some((_, Slots::Doubles(from))) => (from.len(), true),
         Some((_, Slots::Values(from))) => (from.len(), false),
         None => return Ok(false),
     };
-    let Some((to, slots)) = plain(vm, target) else { return Ok(false) };
+    let Some((to, slots)) = plain(vm, target, 0) else { return Ok(false) };
     if array_len(vm, to) as u64 != at {
         return Ok(false);
     }

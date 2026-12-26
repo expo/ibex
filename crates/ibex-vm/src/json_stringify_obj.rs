@@ -283,7 +283,7 @@ fn same_object(vm: &Vm, ptr: HeapPtr32, shape: u32) -> bool {
     let h = unsafe { &*raw.cast::<CellHeader>() };
     h.extra == shape
         && h.kind() == Some(CellKind::Object)
-        && unsafe { (*raw.cast::<ObjectCell>()).proto } == vm.roots.intrinsics.object_proto
+        && plain_proto(vm, unsafe { (*raw.cast::<ObjectCell>()).proto })
 }
 
 impl RowLayout {
@@ -1394,6 +1394,25 @@ mod row_tests {
         "#;
         let mut vm = Vm::new(VmConfig::default()).unwrap();
         vm.run_module(ibex_compile::compile_source(source, &Default::default()).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn objects_without_a_prototype_take_the_plain_walk() {
+        let source = r#"
+            const bare = o => Object.assign(Object.create(null), o);
+            globalThis.rows = Array.from({length:20}, (_, i) => (i % 5 ? bare : Object)({id:i, child:bare({a:"x"})}));
+            const hook = bare({toJSON:key => key});
+            if (JSON.stringify(bare({hook, list:[hook]})) !== '{"hook":"hook","list":["0"]}') throw Error("toJSON");
+        "#;
+        let mut vm = Vm::new(VmConfig::default()).unwrap();
+        vm.run_module(ibex_compile::compile_source(source, &Default::default()).unwrap()).unwrap();
+        let atom = vm.roots.atoms.intern("toJSON");
+        let mut ctx = FastStringifyCtx::new(&mut vm, atom, vec![], vec![], vec![]);
+        let mut out = vec![];
+        let rows = vm.get_global("rows");
+        assert!(write_plain(&vm, rows, &mut out, &mut ctx));
+        let expected: Vec<_> = (0..20).map(|i| format!(r#"{{"id":{i},"child":{{"a":"x"}}}}"#)).collect();
+        assert_eq!(out, format!("[{}]", expected.join(",")).as_bytes());
     }
 
     #[test]

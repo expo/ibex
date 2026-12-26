@@ -15,7 +15,7 @@
 //!    `alloc_external_gc` so major GC near `max_heap_bytes` never sweeps live payloads.
 //! 9. `Object.{keys,values,entries}` does not leak GC root-stack slots on throwing getters.
 
-use ibex_aot::{CompileAotOptions, compile_aot_binary};
+use ibex_aot::{CompileAotOptions, EmitOptions, compile_aot_binary_with_emit};
 use ibex_compile::{CompileOptions, compile_source};
 use ibex_vm::{Vm, VmConfig};
 use std::env::consts::EXE_EXTENSION;
@@ -248,7 +248,7 @@ print(testThrowingValuesNoRootLeak());
     );
 
     let bin = dir.path().join("pass6_aot").with_extension(EXE_EXTENSION);
-    compile_aot_binary(
+    compile_aot_binary_with_emit(
         &ibc,
         &bin,
         &CompileAotOptions {
@@ -256,6 +256,7 @@ print(testThrowingValuesNoRootLeak());
             ubsan: true,
             ..Default::default()
         },
+        &EmitOptions { ordinary: true, ..Default::default() },
     )
     .expect("AOT compile failed");
 

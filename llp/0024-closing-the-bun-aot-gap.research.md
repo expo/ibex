@@ -637,6 +637,8 @@ Half of the time of a short `re.exec(s)` was spent around the matcher: the gener
 
 The entry never collects, never calls guest code, and writes `lastIndex` and the fuel only after the result is final. So the caller does not spill its registers. Any doubt declines without a trace and the ordinary call runs: limited fuel, a deadline, a host interrupt or poll, a callee with a bound capability, long text, more than 4,096 steps, no room in the nursery.
 
+Compact code (§24) calls the same entry for these three built-ins, with the same fact about the result below. A `test` of a simple pattern goes to the C scan of the ordinary call first, which takes a third of the time.
+
 The compiler passes one fact from liveness, whether the result is read. An unread `exec` runs the matcher and updates `lastIndex`, but builds no array. An unread `replace` with a text template builds no text. Both pay the same fuel as the interpreter. The entry uses the trials the interpreter already has for unread results and short repeated matches (LLP 0003, section 2). A result is skipped only when the largest possible one fits the free nursery, because the ordinary call would otherwise have collected or run out of memory. For a template that is every match times the template times the text, or times one for an empty text.
 
 Compiled V8 v7 RegExp needs 70% less CPU time on x86-64: 60 rounds take 0.49 s instead of 1.65 s, as in the interpreter, which had these trials before. Marked gains 3%. The other applications stay within 3%, and most of that is noise. C code per literal was measured against an earlier matcher and left out: it would have replaced 21% of the remaining time of V8 v7 RegExp and 7% of the matcher time of marked, which builds most of its patterns at run time.
@@ -814,9 +816,11 @@ Each function that calls checks the root area and the native stack, of which hal
 
 Sites that use one object share one shape check until the next call. Each group of sites learns a shape and the offsets of its fields. A static analysis finds where the check still holds. After each call the shape is checked again, and if it has changed, the function goes on in a second copy that assumes nothing. Three or more stores in a row to `this` are written at once when they add the same properties as before.
 
-Sites with several shapes share one table keyed by shape and name. It also holds inherited, absent and getter properties, and has one key each for unmodified strings, numbers, arrays, functions and collections. The runtime does not cache `prototype`, `name` and `length` for functions, because some have them without a slot and others inherit them.
+Sites with several shapes share one table keyed by shape and name. It also holds inherited, absent and getter properties, own properties in the overflow storage, and has one key each for unmodified strings, numbers, arrays, functions and collections. A collection with the prototype of a class has the key that the runtime makes of that prototype. The keys that are array indices are in it too, as numbers. Stores share a second table of this kind. The runtime does not cache `prototype`, `name` and `length` for functions, because some have them without a slot and others inherit them.
 
 What the sites learn is static C data that belongs to the first VM that enters it. Another VM of the process, or the same VM after a realm reset, runs ordinary code. The shared table takes no dictionaries: `delete` changes them without a new shape id, and a major collection can give the id of a dead one to an object with other slots. It takes no built-in iterators either, because they share one shape and have different prototypes.
+
+Sites learn only what a minor collection does not move. In a program that allocates little, its methods would stay in the nursery for good, and each call would look them up again. After 4,096 such reads the next refill of fuel at the start of a function runs one minor collection. A refill later in a function does not, because its values have no roots there. This takes Richards from 23.1 to 6.8 ms per iteration.
 
 A lookup [pays for each block of 64 prototypes](0031.017-stepped-array-traversals.rfc.md#execution-mode). After the first payment the compact shared table takes no more inherited or absent properties.
 
@@ -832,15 +836,33 @@ SSA code reaches both probes through the [helper table](../crates/ibex-vm/src/ji
 
 For fixed-length typed arrays, the subclass key depends on the live prototype as described in [LLP 0007.021](0007.021-wave19-callprop-hof-gval-iter-promise.rfc.md) §2.3. The C11 helpers delegate both operations to the corresponding VM probes. The [subclass regression](../crates/ibex-aot/tests/aot_integration/forwarded_calls.rs) warms two sites, then checks a cold call through 135 prototypes, two distinct Uint8Array subclasses, an own getter and a replaced method under collection and short grants.
 
+A call of `push`, `pop`, `at`, `get`, `has`, `call`, `apply` or `charCodeAt` remembers that its receiver had the builtin of that name. Any change of a prototype value moves `proto_epoch`, which ends that.
+
+A read from a proxy takes the steps of the interpreter: resolve the trap, call it like any function, check its result. The runtime alone would run the trap without the charge for a call.
+
 ### 24.3 Which functions and modules
 
-Async functions, generators, derived constructors and functions that read the frame of their caller stay in ordinary code. So does every run with a fuel limit, a deadline, an interrupt handle or a profiler, or under GC stress, because these need resumable frames or a collection at each allocation. `ln_enter` decides that at run time.
+Generators and functions that read the frame of their caller stay in ordinary code. So does every run with a fuel limit, a deadline, an interrupt handle or a profiler, or under GC stress, because these need resumable frames or a collection at each allocation. `ln_enter` decides that at run time.
 
-Ordinary code is much faster on loops over numbers, strings and typed arrays, which have their own forms. Calls between the two kinds of code are slow, so a module uses one or the other. It takes this convention if it has at least 320 functions, less than 5% of its instructions are arithmetic or element accesses inside loops, and it does not mention `Proxy`. The interpreter charges proxy traps in a way this code cannot repeat. Executables of `ibex build` never qualify: their host always installs an interrupt handle, and their main turn can pause. `IBEX_AOT_LEAN=0` and `=1` override the choice. `=stress` also keeps the code under GC stress, to test its roots.
+An async function is no exception, because no native frame of it is ever suspended. It makes a closure that holds its state and calls that closure for each step, through drivers of the runtime library that are compact too.
+
+A derived constructor finds its `new.target` in the root slot below its own. Only `new` and `super(...)` start one in compact code, and both put it there. The runtime calls a parent that is not compact and takes the same value. A frame that enters a derived constructor runs its ordinary code, which leaves the rest of the function to the interpreter at `super(...)`.
+
+Ordinary code has the typed graphs of §11 and forms for whole loops over numbers, strings and typed arrays, with which it can be twenty times faster. Everywhere else compact code is faster. Calls between the two are slow, so a module uses one or the other. It stays in ordinary code in three cases:
+
+- A graph holds at least 5% of its functions.
+- More than 20% of the instructions in its loops belong to loops with such a form. In a module of fewer than 16 functions one such loop is enough, because it can be all the work.
+- Such loops call typed copies of functions, and at least 7% of all instructions are arithmetic or element accesses in loops.
+
+The size of a module tells nothing else. Of 52 programs with 2 to 2,852 functions, measured in both kinds of code, this picks the slower kind for two: fflate, which compact code runs 2.1 times faster, and V8 v7 RegExp, which ordinary code runs 5% faster. The helpers take 90 to 280 KB and up to a second to compile, and executables with compact code are 2 to 46% larger.
+
+A build of selected functions stays in ordinary code too. Many calls would leave the compact code, and its helpers alone can exceed a limit on the size of the code.
+
+`IBEX_AOT_LEAN=0` and `=1` override the choice. `=stress` also keeps the code under GC stress, to test its roots. Executables of `ibex build` never qualify: their host always installs an interrupt handle, and their main turn can pause.
 
 ### 24.4 Results and limits
 
-On an M4 Mac the reconciler takes 11.2 ms per iteration instead of 19.5 ms, and server rendering 8.7 ms instead of 9.2 ms (medians of 13 runs). Among the programs of `bench/real-apps.mjs` the rule also picks `graphql-engine` (18.7 ms instead of 23.6 ms for the whole process), `react-dom-ssr` (13.8 instead of 14.3) and `react-reconciler` (17.0 instead of 25.7). The other applications of both sets keep ordinary code and stay within about 1%. Results and fuel are unchanged. Binaries of these programs grow by 24–28%, because ordinary code stays for the cases above.
+On an M4 Mac the reconciler takes 11.2 ms per iteration instead of 19.5 ms, and server rendering 8.7 ms instead of 9.2 ms (medians of 13 runs). Among the programs of `bench/real-apps.mjs` the rule also picks `graphql-engine` (18.7 ms instead of 23.6 ms for the whole process), `react-dom-ssr` (13.8 instead of 14.3) and `react-reconciler` (17.0 instead of 25.7). At that time the other applications of both sets kept ordinary code and stayed within about 1%. Results and fuel are unchanged. Binaries of these programs grow by 24–28%, because ordinary code stays for the cases above.
 
 One difference remains: recursion goes deeper before the `RangeError`.
 
@@ -855,7 +877,100 @@ in the concatenated function bodies. A separate entry mark from
 encodings. Collection updates the closure and skips the marks.
 
 Stack capture walks the same published prefix as collection, in reverse.
-`Error.captureStackTrace(o, f)` skips through the actual closure `f`.
-Two calls of the same function body can have different cutoffs. If the
-closure is absent, no caller is shown. The regression exercises both
-orders of two sibling closures and a third that was never entered.
+`Error.captureStackTrace(o, f)` skips through the actual closure `f`,
+including inside copied functions (§24.10), where each copy keeps its
+closure in its own root slot. Two calls of the same function body can
+have different cutoffs. If the closure is absent, no caller is shown.
+The regression exercises both orders of two sibling closures and a third
+that was never entered.
+
+### 24.6 Arguments, callbacks and text
+
+A function that reads `arguments` or a rest parameter only as a length and as elements gets no array. The caller leaves the values in root slots just below those of the function and passes their number. Any key that is not the index of an argument builds the array after all. `React.createElement` is such a function, called about 15,000 times per iteration in both programs.
+
+`map`, `filter`, `reduce`, `forEach`, `some`, `every` and `find` call a compiled callback directly, for up to 256 elements. The rules for holes, for changes to the array during the loop and for fuel are those of `ibex_try_array_hof_fast`, which takes every other case. Key lists for `for-in` and `Object.keys` come straight from the shape cache of the interpreter.
+
+Appending copies up to 16 bytes with one store whatever the length, because a branch on the length of each piece mispredicts. The buffer of a two-byte string grows in place too. A small integer is formatted into the result. A search in a short one-byte string looks for the first character of the text at eight places at once.
+
+A function with own properties, such as a component with `defaultProps`, has a key made of the shape of those properties.
+
+Together this takes the reconciler from 10.63 to 9.96 ms per iteration and server rendering from 8.60 to 7.84 ms (medians of 15 runs on the same Mac, without other changes).
+
+### 24.7 Numbers and elements
+
+A value that is only used as a number lives in a C `double` from its definition to its uses, so loops over fractions allocate no boxes. A comparison of two such values still tries small integers first. A constant operand of a bitwise operator is part of the code. An element of a typed array or of an array of doubles goes there directly, and a store of such a number does too. The checks are those of the interpreter: a live buffer of a fixed length, an index inside it, and storage that is neither shared nor frozen.
+
+A hole or an index outside an array is `undefined` without a lookup while no prototype has indexed keys.
+
+`Math.min` and `Math.max` of up to three numbers, `Math.pow`, `DataView` reads and writes, `pop`, `sort` and lookups in collections run without a frame. So does arithmetic on booleans, which count as 0 and 1. `sort` moves positions of a snapshot in the root area and keeps the order of comparisons of `ibex_try_array_sort_fast`. Comparisons with a string literal compare its bytes, without the string itself. Iterators over packed arrays, sets and maps step without the runtime, and a loop keeps their place in C variables until its next call. Small numbers find their entry in a collection by the hash of the runtime.
+
+A comparison of two numbers or of two short one-byte strings runs in a function that cannot collect, so the caller writes no roots for it.
+
+Milliseconds per iteration in ordinary code and in compact code with all of §24, the lowest of 15 runs on an M4 Mac that was also busy with other work:
+
+| Program | Ordinary | Compact |
+| --- | ---: | ---: |
+| React reconciler | 20.3 | 9.8 |
+| React server rendering | 9.7 | 7.4 |
+| GraphQL | 17.9 | 12.4 |
+| Prettier | 43.2 | 37.4 |
+| PostCSS linter | 14.1 | 12.0 |
+| MessagePack, XML and CSV | 28.9 | 23.6 |
+
+Results and fuel are those of the interpreter.
+
+### 24.8 Known kinds
+
+The compiler infers which kinds of values each name can hold: undefined, null, boolean, object, number, string or anything else. Operations tell the kind of their result, and a call tells it when only one function can be its target and the kinds of what that function returns are known. The search repeats until nothing changes, so recursion and loops are covered. Nothing about properties, elements or arguments is assumed.
+
+A comparison of values that cannot be equal with other bits is one compare. A condition tests only the kinds that can occur. The result of `typeof` that is only compared with names of types stays a number and never becomes a string. A call with one possible target does not look at the function again; builds with `IBEX_AOT_LEAN=stress` check that claim and stop on a mistake.
+
+Reads that miss their site look first in one table of own fields by shape and name, then for a cached absence or a field of a prototype. Natives that need neither a frame nor wide values have their own table. They include `Object.is`, `Object.hasOwn`, `hasOwnProperty`, `Array.isArray`, `Math.clz32`, `push` and bound functions.
+
+This executes 7.6% fewer instructions in server rendering and takes the reconciler from 9.94 to 9.46 ms per iteration and server rendering from 7.62 to 7.27 ms (lowest of 15 interleaved runs on the same Mac, which was busy with other work).
+
+Two larger ideas were measured with edited C and are not worth building. Keeping every root slot in a register, with collection switched off, saves only 2% in server rendering and 3% in the reconciler. Knowing the layouts of objects at build time saves at most 3%.
+
+Three more were built, measured and left out. A guess of the slot of each property at build time changes the times of seven applications by between −1.9 and 1.2%, with executables up to 1.2% larger. Passing captured variables that never change by value avoids up to 28% of the reads of cells and saves no time. A second copy of every function, which leaves for the first one where a guess fails, shows no gain above the noise of 3% in the reconciler and in server rendering, with executables a fifth larger and 2.5 times the compile time. Such a copy pays only where numbers stay plain (§24.11).
+
+### 24.9 Builtin methods
+
+A call of a method with the name of a builtin, such as `push`, `get`, `charCodeAt` or `Math.floor`, first tries a short form of that builtin in C. A form belongs to a name, a number of arguments and a kind of receiver. It runs once a lookup of that name on such a receiver has found the builtin, and not through a getter, until any prototype value changes (§24.2). Forms call nothing, collect nothing and throw nothing. They decline for lists and texts so long that the runtime charges for them. When a form declines, nothing has happened, and the call goes on as usual. Most other builtins are called as C functions, without a frame.
+
+### 24.10 Copied functions
+
+A call that most likely has one target gets a copy of the target in its place, if that has at most 24 instructions, no loop and no handler (up to 48 when it mostly computes, and 60 — including loops — for a private function with a single module-wide call site). Copies nest up to four deep; a function takes no more past 1,500 instructions. The target is a guess from how closures, variables and properties are made. The copy starts with a test of the callee, or of the method of the receiver, and the call stays behind it for everything else. Instructions of a copy keep their positions, so stack traces show its function.
+
+### 24.11 Loops over plain numbers
+
+A loop of up to 240 instructions that computes or that reads elements, lengths or characters has a second copy. Its numbers are C integers of a known range or doubles, and a list is an address, a length and a type. The first jump back enters the copy, because most loops that a program comes to are over before it. An instruction that meets anything else goes on at the same place of the first loop. A copy that is left within four rounds waits twice as long before the next try, up to 1,024 rounds.
+
+The range of a result follows from those of its operands, and only one that can leave the range of its type has a test. What an index is made of stays whole, so `n * i + j` is integer arithmetic. The bytecode of a `for...of` loop starts the index only after the test for a plain array. Compiled code starts it before, so that it is a number on both paths.
+
+A list is an array, a string or a typed array whose buffer cannot change its length. What the loop knows of it ends with each call and with each write that can change it, and the next read looks again.
+
+The kind of a typed array is a guess. The compiler follows constructors, `from`, `of` and methods such as `subarray` through variables, properties, parameters and results, like targets in §24.10, but ignores writes that it does not understand, and the first of two kinds stays. The copy asks for the kind once and keeps a second length, which is zero for any other list. The test of an index against it is the only one before an element. A wrong guess costs one call for each element. A loop with such arrays can have 960 instructions.
+
+A function of up to 240 instructions, of which a third computes, is a copy as a whole. It starts on plain numbers when its arguments are numbers, and only its result becomes a value again. Calls of `Math` functions count as computing, also of those that a variable holds. Each compares its function with the builtin.
+
+On an M4 Mac (lowest quarter of 7 to 12 interleaved runs) an index for text search takes 22.9 ms per iteration instead of 31.8 ms since copies start at a jump back and look at lists only before a read. Whole indices, characters and the places of iterators (§24.7) bring it to 18.4 ms. Numeric functions, their larger copies and the kinds of typed arrays take a program with a Delaunay triangulation and an R-tree from 17.4 to 6.3 ms.
+
+### 24.12 Direct constructors, module getters, and fast paths
+
+`new F(...)` calls a compiled constructor directly through a per-site `LCtor` cache that remembers the prototype and initial shape of `F`, allocating and zeroing the inline slots in the nursery without entering the runtime. Own module-export getters that only read a fixed slot from a settled object or variable cell are cached in 64-byte-aligned `LAway` entries and resolved directly without invoking a getter frame while preserving exact fuel charges.
+
+Overflow property reads (`LN_FAR`) stay inline via `ln_ov_cell`. Write barriers are elided on `PutOwnBySlot` and `SetClosureUpval` for objects and closures freshly allocated in the same basic block with no intervening collection.
+
+`ln_small` and `ln_int` pack doubles and 32-bit integers directly (using `fjcvtzs` on AArch64) without round-tripping through 64-bit NaN-boxed values. Bitwise masking with constants (`ln_mask`) stays on tagged small integers directly and moves boxed-double handling out of line. Short forms cover `Array.prototype.join` (with exact loop-fuel charging above 1,024 elements) and `String.prototype.localeCompare`. Non-escaping `for-in` and `Object.keys` arrays track the source shape (`ln_flat_shape`) so property reads and `hasOwnProperty` checks hit inline slots directly. Stack-trace mark stores (`LN_PUT_MARK`) prevent the C compiler from hoisting constant-pool loads out of hot loops.
+
+### 24.13 One way through a call
+
+When a call passes known constants or a fresh object literal to a small compiled target, `lean_known.rs` specializes a single straight-line path through the callee up to a bounded step limit. Fresh object literals consumed only by the specialized path stay in registers and are materialized only if a runtime guard falls back to the general call. Literal property-name tables are deduplicated per function.
+
+### 24.14 Planned offsets
+
+`lean_layouts.rs` collects property names from object literals and constructor `this` stores across the module to predict the inline slot order of grouped objects with at least three fields when every matching layout agrees with no conflicting layout in the module. Each planned group checks a single `LFront.exact` shape header (`LN_EXACT_HIT`) and reads or writes its predicted slots at constant offsets; mismatches fall back to `ln_planned`, which caches the primary or secondary non-exact `LView` in `LGroup.first` with a precomputed `LView.marked` pointer. A forward may-be-checked analysis (`Fact::May`) lets subsequent accesses skip redundant header reloads when an earlier path already verified the shape. In copied loops (`lean_loops.rs`), planned groups whose intervening operations are pure or bail to the original loop on slow paths (`Loop::exact`) drop all per-access `LN_EXACT` checks and fallback blocks inside the loop body.
+
+### 24.15 Tables of cases
+
+Chains of strict-equality and ordered comparisons against small integer constants targeting distinct blocks are recognized by `lean_switch.rs` and emitted as C `switch` statements so the backend can lower them to jump tables or binary trees.

@@ -1,10 +1,7 @@
 /*
  * Wave 23b C fast-path helpers:
- *   1. `ibex_try_regexp_w23_fast` — RegExp kinds 16..19:
- *      - Kind 16: `<pref>(<cap_pref>[CLASS]+)<suf>` (`var(--[a-z0-9-]+)` in PostCSS `String.match`)
- *      - Kind 17: PapaParse float regex (`/^\s*-?(\d+\.?|\.\d+|\d+\.\d+)([eE][-+]?\d+)?\s*$/`)
- *      - Kind 18: fast-xml-parser `numRegex` (`/^([\-\+])?(0*)([0-9]*(\.[0-9]*)?)$/`)
- *      - Kind 19: fast-xml-parser global `attrsRegx` (`/([^\s=]+)\s*(=\s*(?:"([^"]*)"|'([^']*)'))?/gm`)
+ *   1. `ibex_try_regexp_attrs_exec_fast` — RegExp kind 19, fast-xml-parser global `attrsRegx`
+ *      (`/([^\s=]+)\s*(=\s*(?:"([^"]*)"|'([^']*)'))?/gm`)
  *   2. `ibex_try_coll_foreach_fast` — `Set.prototype.forEach(225)` / `Map.prototype.forEach(216)`.
  *   3. `ibex_try_array_splice_fast` — dense 2-arg `Array.prototype.splice(start, deleteCount)`.
  *   4. `ibex_try_f64_to_str_fast` / `ibex_try_add_str_prim_fast` — clean 1..6 decimal float &
@@ -24,16 +21,6 @@ extern int32_t ibex_dispatch_enter(
     Pic4 *ics,
     uint32_t budget
 );
-
-static inline int w23_ascii_eq(const uint8_t *s, const uint8_t *lit, uint32_t len, uint32_t icase) {
-    if (!icase) return len == 0u || memcmp(s, lit, len) == 0;
-    for (uint32_t i = 0u; i < len; i++) {
-        uint8_t c = s[i];
-        if (c >= (uint8_t)'A' && c <= (uint8_t)'Z') c = (uint8_t)(c + 32u);
-        if (c != lit[i]) return 0;
-    }
-    return 1;
-}
 
 static inline int w23_is_js_space_ascii(uint8_t c) {
     return c == ' ' || (c >= 0x09u && c <= 0x0du);
@@ -129,127 +116,6 @@ static int w23_build_match_array(
     memcpy(ar, &aw0, 8); memcpy(ar + 8, &aw1, 8); memcpy(ar + 16, &aw2, 8);
     *out_res = PTAG_OBJECT | (uint64_t)arr_off;
     return 1;
-}
-
-/*
- * Pure-C RegExp fast paths for kinds 16..18 (non-global/non-sticky test/exec/match)
- * and kind 19 (global `attrsRegx` exec).
- */
-int ibex_try_regexp_w23_fast(
-    VmState *vm,
-    uint8_t *cage,
-    const RegExpFastEntry *fe,
-    uint32_t bid,
-    uint32_t str_off,
-    const uint8_t *sdata,
-    uint32_t slen,
-    uint64_t *out_res
-) {
-    uint32_t kind = fe->kind;
-    if (kind == 16u && fe->lit_ptr != NULL) {
-        /* `<pref>(<cap_pref>[CLASS]+)<suf>` e.g. `/var\((--[a-z0-9-]+)\)/i`. */
-        uint32_t plen = fe->aux & 0xffu;
-        uint32_t cplen = (fe->aux >> 8) & 0xffu;
-        uint32_t suflen = (fe->aux >> 16) & 0xffu;
-        uint32_t icase = (fe->aux >> 24) & 1u;
-        uint32_t min_len = plen + cplen + 1u + suflen;
-        if (slen < min_len) {
-            *out_res = (bid == BID_REGEXP_TEST) ? ETAG_FALSE : ETAG_NULL;
-            return 1;
-        }
-        const uint8_t *pref = fe->lit_ptr;
-        const uint8_t *cpref = pref + plen;
-        const uint8_t *suf = cpref + cplen;
-        uint8_t c0 = pref[0];
-        uint8_t c0u = (icase && c0 >= (uint8_t)'a' && c0 <= (uint8_t)'z') ? (uint8_t)(c0 - 32u) : c0;
-        uint64_t m0 = fe->mask_lo, m1 = fe->mask_hi;
-        uint32_t limit = slen - min_len + 1u;
-        for (uint32_t i = 0u; i < limit; i++) {
-            uint8_t ch = sdata[i];
-            if (ch != c0 && ch != c0u) continue;
-            if (plen > 1u && !w23_ascii_eq(sdata + i + 1u, pref + 1u, plen - 1u, icase)) continue;
-            uint32_t cs = i + plen;
-            if (cplen > 0u && !w23_ascii_eq(sdata + cs, cpref, cplen, icase)) continue;
-            uint32_t p = cs + cplen;
-            uint32_t run_start = p;
-            while (p < slen) {
-                uint8_t b = sdata[p];
-                if (b >= 128u || (((((b < 64u) ? m0 : m1) >> (b & 63u)) & 1ull) == 0ull)) break;
-                p++;
-            }
-            if (p == run_start) continue;
-            if (suflen > 0u) {
-                if (p + suflen > slen || !w23_ascii_eq(sdata + p, suf, suflen, icase)) continue;
-            }
-            if (bid == BID_REGEXP_TEST) {
-                *out_res = ETAG_TRUE;
-                return 1;
-            }
-            /* @ref LLP 0007.018#2.4 — The capture cost depends on the
-             * matcher instructions and input. Always let Rust charge and
-             * materialize a hit, even when the nursery has space here. */
-            return 0;
-        }
-        *out_res = (bid == BID_REGEXP_TEST) ? ETAG_FALSE : ETAG_NULL;
-        return 1;
-    }
-
-    if (kind == 17u) {
-        /* PapaParse `/^\s*-?(\d+\.?|\.\d+|\d+\.\d+)([eE][-+]?\d+)?\s*$/` (test only). */
-        if (bid != BID_REGEXP_TEST) return 0;
-        uint32_t p = 0u;
-        while (p < slen) {
-            uint8_t c = sdata[p];
-            if (w23_is_js_space_ascii(c)) { p++; continue; }
-            if (c >= 128u) return 0;
-            break;
-        }
-        if (p < slen && sdata[p] == '-') p++;
-        uint32_t d1 = 0u, d2 = 0u;
-        while (p < slen && sdata[p] >= '0' && sdata[p] <= '9') { d1++; p++; }
-        if (p < slen && sdata[p] == '.') {
-            p++;
-            while (p < slen && sdata[p] >= '0' && sdata[p] <= '9') { d2++; p++; }
-        }
-        if (d1 == 0u && d2 == 0u) { *out_res = ETAG_FALSE; return 1; }
-        if (p < slen && (sdata[p] == 'e' || sdata[p] == 'E')) {
-            p++;
-            if (p < slen && (sdata[p] == '+' || sdata[p] == '-')) p++;
-            uint32_t ed = 0u;
-            while (p < slen && sdata[p] >= '0' && sdata[p] <= '9') { ed++; p++; }
-            if (ed == 0u) { *out_res = ETAG_FALSE; return 1; }
-        }
-        while (p < slen) {
-            uint8_t c = sdata[p];
-            if (w23_is_js_space_ascii(c)) { p++; continue; }
-            if (c >= 128u) return 0;
-            *out_res = ETAG_FALSE;
-            return 1;
-        }
-        *out_res = ETAG_TRUE;
-        return 1;
-    }
-
-    if (kind == 18u) {
-        /* fast-xml-parser `numRegex = /^([\-\+])?(0*)([0-9]*(\.[0-9]*)?)$/` */
-        uint32_t p = 0u;
-        if (p < slen && (sdata[p] == '-' || sdata[p] == '+')) p++;
-        while (p < slen && sdata[p] >= '0' && sdata[p] <= '9') p++;
-        if (p < slen && sdata[p] == '.') {
-            p++;
-            while (p < slen && sdata[p] >= '0' && sdata[p] <= '9') p++;
-        }
-        if (p != slen) {
-            *out_res = (bid == BID_REGEXP_TEST) ? ETAG_FALSE : ETAG_NULL;
-            return 1;
-        }
-        if (bid == BID_REGEXP_TEST) { *out_res = ETAG_TRUE; return 1; }
-        /* @ref LLP 0007.018#2.4 — as for kind 16, let the matcher charge
-         * successful captures independently of nursery space. */
-        return 0;
-    }
-
-    return 0;
 }
 
 /*

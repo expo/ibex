@@ -117,7 +117,7 @@ pub(super) fn select(
         return None;
     };
     let capture = Capture::select(load, callee, |r| match inputs[r as usize] {
-        Input::Upval(i) => Some(i),
+        Input::Upval(i) | Input::Capture(_, i) => Some(i),
         _ => None,
     })?;
     if a0 != data

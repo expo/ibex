@@ -7,7 +7,7 @@
 //!    and Wave 18 opcodes (`ShlI8`, `ShrI8`, `UShrI8`, `BitAndU16N`, `JStrictEqI8`,
 //!    `JStrictNeqI8`, `CallProp1`).
 
-use ibex_aot::{CompileAotOptions, compile_aot_binary};
+use ibex_aot::{CompileAotOptions, EmitOptions, compile_aot_binary_with_emit};
 use ibex_compile::{CompileOptions, compile_source};
 use ibex_vm::{Vm, VmConfig};
 use std::env::consts::EXE_EXTENSION;
@@ -150,7 +150,7 @@ console.log([
     assert_eq!(run_interpreted(&ibc), expected);
 
     let bin = dir.path().join("pass9_aot").with_extension(EXE_EXTENSION);
-    compile_aot_binary(
+    compile_aot_binary_with_emit(
         &ibc,
         &bin,
         &CompileAotOptions {
@@ -158,6 +158,7 @@ console.log([
             ubsan: true,
             ..Default::default()
         },
+        &EmitOptions { ordinary: true, ..Default::default() },
     )
     .expect("parallel sharded AOT UBSan build failed");
 
