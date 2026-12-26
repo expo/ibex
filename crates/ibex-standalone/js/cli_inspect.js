@@ -115,25 +115,29 @@ export function init(host, handle) {
   }
   const errorProto = Error.prototype;
   const stacks = ctx.formattedStacks = new WeakMap();
+  const stackFormatters = ctx.stackFormatters = new WeakMap();
   // @ref LLP 0019.003#3-built-in-identity-and-discovery — packages also
   // construct errors by inheriting Error.prototype and capturing a stack.
-  // Never force a lazy formatter or call a user getter during inspection.
-  function errorText(value, text) {
+  // Never force a user prepareStackTrace hook or user getter during inspection.
+  function errorText(value, text, level = 0) {
     if (value === null || typeof value !== "object" || host.isProxy(value)) return text;
     const desc = Object.getOwnPropertyDescriptor(value,"message");
-    if (typeof desc?.value !== "string" || desc.enumerable) return text;
+    if (desc ? typeof desc.value !== "string" || desc.enumerable : !host.isNativeError(value)) return text;
+    const msg = desc ? desc.value : "";
     let name;
     for (let obj = value, i = 0; obj && i < 32; obj = Object.getPrototypeOf(obj), i++) {
       if (host.isProxy(obj)) break;
       name ??= Object.getOwnPropertyDescriptor(obj,"name");
       if (obj !== errorProto) continue;
       const stack = Object.getOwnPropertyDescriptor(value,"stack");
-      const cached = stack?.value ?? stacks.get(stack?.get);
       const label = typeof name?.value === "string" ? name.value : "Error";
-      const title = typeof cached === "string" ? cached : label + (desc.value ? ": " + desc.value : "");
+      const baseTitle = label + (msg ? ": " + msg : "");
+      const cached = stack?.value ?? stacks.get(stack?.get) ?? stackFormatters.get(stack?.get)?.(baseTitle);
+      const title = typeof cached === "string" ? cached : baseTitle;
       const fields = text.indexOf("{");
       const suffix = fields < 0 || text.endsWith("{}") ? "" : " " + text.slice(fields);
-      return (title + suffix).slice(0,32768);
+      const out = (title + suffix).slice(0,32768);
+      return level ? out.replace(/\n/g,"\n"+"  ".repeat(level)).slice(0,32768) : out;
     }
     return text;
   }
@@ -218,7 +222,7 @@ export function init(host, handle) {
     const result = host.inspect(value,levels,!!colors,items,chars,
       breakLength,!!numericSeparator,ctx.standalone && object ? !!detailed : undefined);
     if (typeof result !== "string") return result;
-    const text = object ? errorText(value,result) : result;
+    const text = object ? errorText(value,result,level) : result;
     return colors ? text.replace(/\x1b\[(\d+)m([^\x1b]*)\x1b\[0m/g,
       (_,code,s)=>"\x1b["+code+"m"+s+"\x1b["+(code==="1"?"22":"39")+"m") : text;
   }
@@ -319,21 +323,53 @@ export function init(host, handle) {
         if (typeof name === "string") return name;
       }
     }
+    function findTag(val) {
+      for (let p = val, n = 0; p && n < 32; p = Object.getPrototypeOf(p), n++) {
+        if (host.isProxy(p)) break;
+        const d = Object.getOwnPropertyDescriptor(p,Symbol.toStringTag);
+        if (d) return typeof d.value === "string" && d.value ? d.value : undefined;
+      }
+    }
     // InspectContainer in proc_ops.rs distinguishes ordinary properties
-    // from Map key/value pairs and Set values without consulting a tag getter.
+    // from Map/Set collections, Promises, classes and generators without
+    // consulting a user tag getter.
     function container(val,level,kind) {
       const array = Array.isArray(val), fn = typeof val === "function";
       const proto = Object.getPrototypeOf(val);
       const name = constructorName(proto);
-      const cursor = kind > 2;
-      const size = array ? val.length : cursor || !kind ? 0 : Reflect.apply(kind === 1 ? mapSize : setSize,val,[]);
+      const isCollection = kind === 1 || kind === 2;
+      const cursor = kind >= 3 && kind <= 6;
+      const isPromise = kind === 9;
+      const isGenerator = kind === 11;
+      const genTag = isGenerator ? findTag(val) : undefined;
+      const size = array ? val.length : isCollection ? Reflect.apply(kind === 1 ? mapSize : setSize,val,[]) : 0;
       let tag = "";
       if (fn) {
         const label = Object.getOwnPropertyDescriptor(val,"name")?.value;
-        tag = paint(typeof label === "string" && label ? "[Function: "+label+"]" : "[Function (anonymous)]","special");
+        if (kind === 10) {
+          const sup = proto;
+          const supName = typeof sup === "function" && sup !== Function.prototype && !host.isProxy(sup)
+            ? Object.getOwnPropertyDescriptor(sup,"name")?.value : "";
+          const cls = typeof label === "string" && label ? label : "(anonymous)";
+          const ext = typeof supName === "string" && supName ? " extends "+supName : "";
+          tag = paint("[class "+cls+ext+"]","special");
+        } else {
+          const fnKind = kind === 12 ? "AsyncFunction" : kind === 13 ? "GeneratorFunction" :
+            kind === 14 ? "AsyncGeneratorFunction" : "Function";
+          tag = paint(typeof label === "string" && label ? "["+fnKind+": "+label+"]" : "["+fnKind+" (anonymous)]","special");
+        }
       } else if (cursor) tag = ["[Map Entries]","[Map Iterator]","[Set Entries]","[Set Iterator]"][kind-3];
-      else if (kind) tag = (kind === 1 ? "Map" : "Set")+"("+size+")";
-      else if (array) tag = name && name !== "Array" ? name+"("+size+")" : "";
+      else if (isCollection) {
+        const base = kind === 1 ? "Map" : "Set";
+        tag = !proto ? "["+base+"("+size+"): null prototype]" :
+          name && name !== base ? name+"("+size+") ["+base+"]" : base+"("+size+")";
+      } else if (isPromise) {
+        tag = !proto ? "[Promise: null prototype]" :
+          name && name !== "Promise" ? name+" [Promise]" : "Promise";
+      } else if (isGenerator) {
+        if (!proto) tag = genTag ? "[Object: null prototype] ["+genTag+"]" : "[Object: null prototype]";
+        else tag = (name || "Object") + (genTag && genTag !== name ? " ["+genTag+"]" : "");
+      } else if (array) tag = name && name !== "Array" ? name+"("+size+")" : "";
       else if (!proto) tag = "[Object: null prototype]";
       else if (name && name !== "Object") tag = name;
 
@@ -349,9 +385,25 @@ export function init(host, handle) {
       }
       for (const key of Object.getOwnPropertySymbols(val))
         if (showHidden || Object.getOwnPropertyDescriptor(val,key)?.enumerable) keys.push(key);
-      if (level > maxDepth && (size || keys.length || cursor)) {
+      if (isGenerator) {
+        keys = keys.filter(k => {
+          if (k !== "next" && k !== "return" && k !== "throw" && k !== Symbol.asyncIterator) return true;
+          const d = Object.getOwnPropertyDescriptor(val,k);
+          if (!d || typeof d.value !== "function") return true;
+          if (k === Symbol.asyncIterator && genTag !== "AsyncGenerator" &&
+              Object.getOwnPropertyDescriptor(d.value,"name")?.value !== "[Symbol.iterator]") return true;
+          return false;
+        });
+      }
+      if (level > maxDepth && (size || keys.length || cursor || isPromise)) {
         if (fn) return tag;
         if (cursor) return paint(kind <= 4 ? "[Object [Map Iterator]]" : "[Object [Set Iterator]]","special");
+        if (isPromise) return paint("["+(name && name !== "Promise" ? name+" [Promise]" : "Promise")+"]","special");
+        if (isCollection) {
+          const base = kind === 1 ? "Map" : "Set";
+          return paint("["+(name && name !== base ? name+" ["+base+"]" : base)+"]","special");
+        }
+        if (isGenerator) return paint("["+tag+"]","special");
         return paint("["+(name || (array ? "Array" : "Object"))+"]","special");
       }
       const fields = [];
@@ -376,7 +428,12 @@ export function init(host, handle) {
         }
         if (holes) add(emptyItems(holes));
         if (index < size) add("... "+(size-index)+" more item"+(size-index===1?"":"s"));
-      } else if (kind) {
+      } else if (isPromise) {
+        const info = host.collectionKind(val,true);
+        if (!info || info[0] === 0) add(paint("<pending>","special"));
+        else if (info[0] === 1) add(render(info[1],level+1));
+        else add(paint("<rejected>","special")+" "+render(info[1],level+1));
+      } else if (isCollection || cursor) {
         const entries = kind === 1 ? Map.prototype.entries : Set.prototype.values;
         const it = cursor ? host.collectionKind(val,true) ?? [] : Reflect.apply(entries,val,[]);
         let total = size;
@@ -407,7 +464,7 @@ export function init(host, handle) {
         }
         append(val,keys[i]);
       }
-      if (showHidden && !fn && !kind && !array) {
+      if (showHidden && !fn && !isCollection && !cursor && !isPromise && !array) {
         const seen = new Set(keys);
         for (let p=proto,n=0; p && n<3 && count<64 && available(); n++,p=Object.getPrototypeOf(p)) {
           if (inspectPrototypes.has(p) || host.isProxy(p)) break;

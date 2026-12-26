@@ -307,6 +307,12 @@ enum InspectContainer {
     SetIterator = 6,
     WeakMap = 7,
     WeakSet = 8,
+    Promise = 9,
+    Class = 10,
+    Generator = 11,
+    AsyncFunction = 12,
+    GeneratorFunction = 13,
+    AsyncGeneratorFunction = 14,
 }
 
 fn object_header(vm: &Vm, value: Value) -> Option<ibex_heap::CellHeader> {
@@ -443,7 +449,15 @@ fn inspect_container(vm: &mut Vm, value: Value, detailed: bool, limit: usize) ->
     let header = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
     match header.kind()? {
         kind @ (CellKind::Map | CellKind::Set) => collection_kind(vm, value, kind),
-        CellKind::Closure | CellKind::NativeFn => Some(InspectContainer::Properties),
+        CellKind::Promise => Some(InspectContainer::Promise),
+        CellKind::Closure => Some(match ibex_vm::inspect_fmt::closure_inspect_kind(vm, ptr) {
+            ibex_vm::inspect_fmt::ClosureInspectKind::Class => InspectContainer::Class,
+            ibex_vm::inspect_fmt::ClosureInspectKind::AsyncFunction => InspectContainer::AsyncFunction,
+            ibex_vm::inspect_fmt::ClosureInspectKind::GeneratorFunction => InspectContainer::GeneratorFunction,
+            ibex_vm::inspect_fmt::ClosureInspectKind::AsyncGeneratorFunction => InspectContainer::AsyncGeneratorFunction,
+            ibex_vm::inspect_fmt::ClosureInspectKind::Function => InspectContainer::Properties,
+        }),
+        CellKind::NativeFn => Some(InspectContainer::Properties),
         CellKind::Array => {
             let expand = detailed || !ibex_vm::object_es2024::aux_props_of(vm, ptr).is_null()
                 || ibex_vm::es2024_ops::prototype_of(vm, value) != vm.roots.intrinsics.array_proto
@@ -454,6 +468,9 @@ fn inspect_container(vm: &mut Vm, value: Value, detailed: bool, limit: usize) ->
         CellKind::Object => {
             if vm.shapes.is_iterator(header.extra) {
                 return collection_kind(vm, value, CellKind::Object);
+            }
+            if vm.shapes.get(header.extra).flags & ibex_vm::shape::SHAPE_FLAG_GENERATOR != 0 {
+                return Some(InspectContainer::Generator);
             }
             if ibex_vm::es2024_ops::object_to_string_special_tag(vm, value).is_some() {
                 return None;
@@ -720,6 +737,27 @@ pub fn dispatch_proc(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Valu
         OP_COLLECTION => {
             let value = args.first().copied().unwrap_or(Value::UNDEFINED);
             if args.get(1) == Some(&Value::TRUE) {
+                if let Some((state, inner)) = ibex_vm::inspect_fmt::inspect_promise_state(vm, value) {
+                    let r_inner = vm.push_root(inner);
+                    let arr = ibex_vm::array::alloc_array(vm, 2, ibex_heap::ElementsKind::PackedValues)
+                        .map_err(|_| {
+                            vm.pop_roots(r_inner);
+                            throw_io(vm, "Cannot preview promise")
+                        })?;
+                    let r_arr = vm.push_root(Value::from_object(arr));
+                    let res = (|| -> Result<Value, Value> {
+                        let ptr = vm.root_at(r_arr).as_ptr().unwrap();
+                        ibex_vm::array::array_push(vm, ptr, Value::from_f64(state as f64))
+                            .map_err(|_| throw_io(vm, "Cannot preview promise"))?;
+                        let ptr = vm.root_at(r_arr).as_ptr().unwrap();
+                        let val = vm.root_at(r_inner);
+                        ibex_vm::array::array_push(vm, ptr, val)
+                            .map_err(|_| throw_io(vm, "Cannot preview promise"))?;
+                        Ok(vm.root_at(r_arr))
+                    })();
+                    vm.pop_roots(r_inner);
+                    return res;
+                }
                 if let Some(it) = ibex_web_core::url_api::copy_query_iterator(vm, value)? {
                     return Ok(it);
                 }
