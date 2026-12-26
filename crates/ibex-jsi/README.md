@@ -19,10 +19,12 @@ Prototype React Native JSI (`facebook::jsi::Runtime`) adapter over `ibex-vm`, ta
 
 ## Building `libibex_jsi.a` (Android)
 
+Supported Android ABIs are `arm64-v8a` and `x86_64`.
+
 ```sh
 ./crates/ibex-jsi/scripts/build-android.sh
 # Pass --no-compiler to omit ibex-compile when shipping precompiled .ibc bytecode only.
-# Pass --abis arm64-v8a,x86_64 to target specific ABIs (defaults to all installed Android Rust targets).
+# Pass --abis arm64-v8a,x86_64 to target specific ABIs (defaults to installed supported targets).
 ```
 
 ## Using in an Expo SDK 59 / React Native 0.89 iOS app
@@ -59,6 +61,13 @@ Add `crates/ibex-jsi` as a local Swift package (with `apple/Products/IbexJSICore
 
 ## Using in an Expo SDK 59 / React Native 0.89 Android app
 
+In `android/gradle.properties`, match `reactNativeArchitectures` to the prebuilt slices (for example `arm64-v8a` for devices or `arm64-v8a,x86_64` when also using x86_64 emulators) and disable Hermes bytecode compilation for release builds:
+
+```properties
+reactNativeArchitectures=arm64-v8a
+hermesEnabled=false
+```
+
 In `android/settings.gradle`:
 
 ```groovy
@@ -66,12 +75,27 @@ include(":ibex-jsi")
 project(":ibex-jsi").projectDir = new File("/path/to/ibex/crates/ibex-jsi/android")
 ```
 
-In `android/app/build.gradle`:
+In `android/app/build.gradle`, link `:ibex-jsi` and keep `.ibc` bytecode assets uncompressed in the APK so `AAsset_getBuffer` maps them zero-copy:
 
 ```groovy
+android {
+  androidResources {
+    noCompress += ["ibc"]
+  }
+}
+
 dependencies {
   implementation(project(":ibex-jsi"))
 }
+```
+
+For release builds with precompiled bytecode and prewarming, export the JS bundle and compile it with `ibex3c` into `android/app/src/main/assets/index-ibex.ibc`:
+
+```sh
+npx expo export:embed --platform android --dev false --minify false \
+  --entry-file index.js --bundle-output /tmp/index.android.js
+ibex3c --script --bundle /tmp/index.android.js \
+  -o android/app/src/main/assets/index-ibex.ibc
 ```
 
 In `MainApplication.kt`:
@@ -83,6 +107,7 @@ override val reactHost: ReactHost by lazy {
   ExpoReactHostFactory.getDefaultReactHost(
     context = applicationContext,
     packageList = PackageList(this).packages,
+    jsBundleAssetPath = "index-ibex.ibc",
     jsRuntimeFactory = IbexInstance()
   )
 }
@@ -91,7 +116,8 @@ override fun onCreate() {
   super.onCreate()
   loadReactNative(this)
   // Call after loadReactNative(this) so SoLoader is initialized.
-  IbexInstance.prewarmAsset(assets, "index.android.bundle")
+  // Requires an uncompressed IBC0/IBXB asset (see androidResources.noCompress above).
+  IbexInstance.prewarmAsset(assets, "index-ibex.ibc")
   ApplicationLifecycleDispatcher.onApplicationCreate(this)
 }
 ```

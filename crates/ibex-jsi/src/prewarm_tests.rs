@@ -881,3 +881,84 @@ fn live_bg_cancel_lifecycle_registers_cancels_on_destroy_throw_and_prunes() {
         ibex_jsi_clear_prewarm_cache();
     }
 }
+
+#[test]
+fn prewarm_buffer_drop_fn_runs_outside_cache_lock_on_evict_and_clear() {
+    let _lock = TEST_PREWARM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    unsafe extern "C" fn reentrant_clear_drop(ctx: *mut c_void) {
+        // Calling back into `ibex_jsi_clear_prewarm_cache` from `drop_fn` would deadlock if
+        // `PREWARM_CACHE` were still locked when `prev` drops.
+        unsafe { ibex_jsi_clear_prewarm_cache() };
+        let counter = unsafe { &*(ctx as *const AtomicUsize) };
+        counter.fetch_add(1, Ordering::SeqCst);
+    }
+
+    let b1 = ibex_compile::compile_source(
+        "10 + 20",
+        &ibex_compile::CompileOptions::classic_script(),
+    )
+    .unwrap();
+    let b2 = ibex_compile::compile_source(
+        "30 + 40",
+        &ibex_compile::CompileOptions::classic_script(),
+    )
+    .unwrap();
+
+    unsafe {
+        ibex_jsi_clear_prewarm_cache();
+
+        // 1. Replacing a completed job invokes its `drop_fn` outside `PREWARM_CACHE`.
+        let drops_evict = AtomicUsize::new(0);
+        assert!(ibex_jsi_prewarm_buffer(
+            b1.as_ptr(),
+            b1.len(),
+            Some(reentrant_clear_drop),
+            (&raw const drops_evict) as *mut c_void,
+        ));
+        // Wait for the background worker to finish so `PREWARM_CACHE` holds the sole Arc.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            let sole = PREWARM_CACHE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .is_some_and(|j| Arc::strong_count(j) == 1);
+            if sole {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(ibex_jsi_prewarm_buffer(
+            b2.as_ptr(),
+            b2.len(),
+            None,
+            std::ptr::null_mut(),
+        ));
+        assert_eq!(drops_evict.load(Ordering::SeqCst), 1);
+        ibex_jsi_clear_prewarm_cache();
+
+        // 2. `ibex_jsi_clear_prewarm_cache` also invokes `drop_fn` outside `PREWARM_CACHE`.
+        let drops_clear = AtomicUsize::new(0);
+        assert!(ibex_jsi_prewarm_buffer(
+            b1.as_ptr(),
+            b1.len(),
+            Some(reentrant_clear_drop),
+            (&raw const drops_clear) as *mut c_void,
+        ));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            let sole = PREWARM_CACHE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .is_some_and(|j| Arc::strong_count(j) == 1);
+            if sole {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        ibex_jsi_clear_prewarm_cache();
+        assert_eq!(drops_clear.load(Ordering::SeqCst), 1);
+    }
+}

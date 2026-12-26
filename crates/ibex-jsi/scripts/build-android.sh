@@ -65,7 +65,9 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-export PATH="$HOME/.cargo/bin:$PATH"
+if [[ -n "${HOME:-}" ]]; then
+  export PATH="$HOME/.cargo/bin:$PATH"
+fi
 
 find_ndk() {
   local candidates=()
@@ -75,14 +77,14 @@ find_ndk() {
   if [[ -n "${ANDROID_NDK_ROOT:-}" ]]; then
     candidates+=("$ANDROID_NDK_ROOT")
   fi
-  local sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Library/Android/sdk}}"
-  if [[ -d "$sdk/ndk" ]]; then
+  local sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-${HOME:+$HOME/Library/Android/sdk}}}"
+  if [[ -n "$sdk" && -d "$sdk/ndk" ]]; then
     local d
     while IFS= read -r d; do
       candidates+=("$d")
     done < <(find "$sdk/ndk" -mindepth 1 -maxdepth 1 -type d | sort -rV)
   fi
-  for dir in "${candidates[@]}"; do
+  for dir in ${candidates[@]+"${candidates[@]}"}; do
     if [[ -d "$dir/toolchains/llvm/prebuilt" ]]; then
       echo "$dir"
       return 0
@@ -113,11 +115,9 @@ TOOLCHAIN_BIN="$NDK_DIR/toolchains/llvm/prebuilt/$HOST_TAG/bin"
 abi_to_triple() {
   case "$1" in
     arm64-v8a) echo "aarch64-linux-android" ;;
-    armeabi-v7a) echo "armv7-linux-androideabi" ;;
     x86_64) echo "x86_64-linux-android" ;;
-    x86) echo "i686-linux-android" ;;
     *)
-      echo "Unsupported Android ABI: $1" >&2
+      echo "Unsupported Android ABI: $1 (supported: arm64-v8a, x86_64)" >&2
       return 1
       ;;
   esac
@@ -126,9 +126,7 @@ abi_to_triple() {
 abi_to_clang_prefix() {
   case "$1" in
     arm64-v8a) echo "aarch64-linux-android" ;;
-    armeabi-v7a) echo "armv7a-linux-androideabi" ;;
     x86_64) echo "x86_64-linux-android" ;;
-    x86) echo "i686-linux-android" ;;
     *) return 1 ;;
   esac
 }
@@ -148,7 +146,7 @@ if [[ -n "$ABIS_ARG" ]]; then
     ABIS+=("$abi")
   done
 else
-  for abi in arm64-v8a armeabi-v7a x86_64 x86; do
+  for abi in arm64-v8a x86_64; do
     triple="$(abi_to_triple "$abi")"
     if printf '%s\n' "$INSTALLED_TARGETS" | grep -qx "$triple"; then
       ABIS+=("$abi")

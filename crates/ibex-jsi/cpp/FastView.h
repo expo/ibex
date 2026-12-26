@@ -521,7 +521,7 @@ __attribute__((always_inline)) inline bool isAsciiBytes(
     const uint8_t* data,
     size_t len) noexcept {
   size_t i = 0;
-#if defined(__ARM_NEON)
+#if defined(__ARM_NEON) && defined(__aarch64__)
   if (len >= 16) {
     for (; i + 64 <= len; i += 64) {
       uint8x16_t v0 = vld1q_u8(data + i);

@@ -6,7 +6,7 @@ def safeExtGet(String prop, Object fallback) {
 }
 
 def prebuiltDir = new File(projectDir, "prebuilt")
-def supportedAbis = ["arm64-v8a", "armeabi-v7a", "x86_64", "x86"]
+def supportedAbis = ["arm64-v8a", "x86_64"]
 def availableAbis = supportedAbis.findAll { abi ->
   new File(prebuiltDir, "$abi/libibex_jsi.a").isFile()
 }
@@ -15,14 +15,33 @@ def requestedAbisProp = findProperty("reactNativeArchitectures")
 def requestedAbis = requestedAbisProp
   ? requestedAbisProp.toString().split(",").collect { it.trim() }.findAll { !it.isEmpty() }
   : availableAbis
-def activeAbis = availableAbis.intersect(requestedAbis)
 
-if (activeAbis.isEmpty()) {
+if (requestedAbis.isEmpty()) {
   throw new GradleException(
-    "No prebuilt libibex_jsi.a found under ${prebuiltDir} for ABIs ${requestedAbis}. " +
+    "No prebuilt libibex_jsi.a found under ${prebuiltDir}. " +
     "Run `./crates/ibex-jsi/scripts/build-android.sh` first."
   )
 }
+
+def unsupportedAbis = requestedAbis - supportedAbis
+if (!unsupportedAbis.isEmpty()) {
+  throw new GradleException(
+    "Unsupported Android ABI(s) for ibex-jsi: ${unsupportedAbis.join(', ')}. " +
+    "Supported ABIs are ${supportedAbis.join(', ')}. " +
+    "Update `reactNativeArchitectures` in gradle.properties."
+  )
+}
+
+def missingAbis = requestedAbis - availableAbis
+if (!missingAbis.isEmpty()) {
+  throw new GradleException(
+    "Missing prebuilt libibex_jsi.a for ${missingAbis.join(', ')} under ${prebuiltDir}. " +
+    "Run `./crates/ibex-jsi/scripts/build-android.sh --abis ${missingAbis.join(',')}` " +
+    "or narrow `reactNativeArchitectures`."
+  )
+}
+
+def activeAbis = requestedAbis
 
 android {
   namespace "dev.expo.ibex.jsi"
@@ -49,6 +68,18 @@ android {
 
   buildFeatures {
     prefab true
+  }
+
+  packagingOptions {
+    jniLibs {
+      // Gradle packages CMake link dependencies; React Native provides these in the app APK.
+      excludes += [
+        "**/libc++_shared.so",
+        "**/libfbjni.so",
+        "**/libjsi.so",
+        "**/libreactnative.so",
+      ]
+    }
   }
 
   externalNativeBuild {

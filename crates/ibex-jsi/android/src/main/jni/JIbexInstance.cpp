@@ -5,10 +5,13 @@
 
 #include <android/asset_manager.h>
 #include <android/asset_manager_jni.h>
+#include <android/log.h>
 #include <cxxreact/MessageQueueThread.h>
+#include <unistd.h>
 
 #include <cstdint>
 #include <cstring>
+#include <exception>
 #include <limits>
 #include <new>
 #include <string>
@@ -128,6 +131,23 @@ bool JIbexInstance::prewarmAsset(
     return false;
   }
 
+  // Only prewarm uncompressed APK assets so we never inflate a multi-MB bundle synchronously on
+  // the calling thread (typically Application.onCreate on the main thread).
+  off64_t fdStart = 0;
+  off64_t fdLength = 0;
+  const int assetFd = AAsset_openFileDescriptor64(asset, &fdStart, &fdLength);
+  if (assetFd < 0) {
+    __android_log_print(
+        ANDROID_LOG_WARN,
+        "IbexInstance",
+        "Skipping prewarm for compressed asset '%s'; add its extension to androidResources.noCompress for zero-copy prewarming",
+        name.c_str());
+    AAsset_close(asset);
+    env->DeleteGlobalRef(globalAssetMgr);
+    return false;
+  }
+  close(assetFd);
+
   const void* data = AAsset_getBuffer(asset);
   const off64_t len64 = AAsset_getLength64(asset);
   if (data == nullptr || len64 < 4 ||
@@ -135,6 +155,13 @@ bool JIbexInstance::prewarmAsset(
     AAsset_close(asset);
     env->DeleteGlobalRef(globalAssetMgr);
     return false;
+  }
+  if (AAsset_isAllocated(asset) != 0) {
+    __android_log_print(
+        ANDROID_LOG_WARN,
+        "IbexInstance",
+        "Asset '%s' was copied into heap memory instead of mapped zero-copy",
+        name.c_str());
   }
 
   auto* ctx = new (std::nothrow) AssetDropCtx{asset, jvm, globalAssetMgr};
@@ -176,7 +203,18 @@ std::unique_ptr<JSRuntime> JIbexInstance::createJSRuntime(
                           .getPropertyAsObject(*runtime, "prototype");
     errorProto.setProperty(*runtime, "jsEngine", "ibex");
     return std::make_unique<IbexJSRuntimeHolder>(std::move(runtime));
+  } catch (const std::exception& e) {
+    __android_log_print(
+        ANDROID_LOG_ERROR,
+        "IbexInstance",
+        "Failed to create Ibex JSRuntime: %s",
+        e.what());
+    return nullptr;
   } catch (...) {
+    __android_log_print(
+        ANDROID_LOG_ERROR,
+        "IbexInstance",
+        "Failed to create Ibex JSRuntime: unknown C++ exception");
     return nullptr;
   }
 }

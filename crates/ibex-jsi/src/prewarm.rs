@@ -585,8 +585,13 @@ fn start_prewarm_job(identity: PrewarmIdentity, root: ModuleBytes) -> bool {
     if spawned.is_err() {
         return false;
     }
-    let mut guard = PREWARM_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(prev) = guard.replace(job) {
+    // Release `PREWARM_CACHE` before dropping `prev` because dropping the last `Arc<PrewarmJob>`
+    // can invoke an external `drop_fn` (which may take locks or call into prewarm APIs).
+    let prev = PREWARM_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .replace(job);
+    if let Some(prev) = prev {
         prev.cancelled.store(true, Ordering::Relaxed);
     }
     true
@@ -679,8 +684,12 @@ pub unsafe extern "C" fn ibex_jsi_prewarm_buffer(
 /// Evict and cancel any cached prewarmed bundle.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ibex_jsi_clear_prewarm_cache() {
-    let mut guard = PREWARM_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(prev) = guard.take() {
+    // Drop `prev` outside `PREWARM_CACHE` so external `drop_fn` callbacks never run under the lock.
+    let prev = PREWARM_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    if let Some(prev) = prev {
         prev.cancelled.store(true, Ordering::Relaxed);
     }
 }
