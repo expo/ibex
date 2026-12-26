@@ -39,6 +39,14 @@ export function init(host, handle) {
   // it, and looking up a missing name on `ctx` would be slow in every callback.
   const domains = ctx.domains = {resume:undefined, link:undefined, callback:undefined, listening:undefined};
   const hooks = new Set();
+  const promiseFrames = new WeakMap();
+  const promiseStack = [];
+  const readFrame = Symbol();
+  const Ref = globalThis.WeakRef;
+  const trackedPromises = new Set();
+  let initFns = [], beforeFns = [], afterFns = [], destroyFns = [], resolveFns = [];
+  let hookMask = -1;
+  let hookFailed = false;
   let nextId = 1;
   const root = {id:1, trigger:0, resource:{}, stores:new Map(), dispatch:undefined};
   let current = root;
@@ -49,7 +57,14 @@ export function init(host, handle) {
   function activate(frame) {
     // A Promise reaction holds this closure from registration until delivery.
     // Recreate the VM's private reference on snapshot restore as well.
-    frame.dispatch ||= (fn, ...args) => runJob(frame, fn, args);
+    // Read-only `arguments.length` avoids allocating a rest array on every job.
+    frame.dispatch ||= function(fn, a0, a1) {
+      const n = arguments.length;
+      if (n <= 3) return runJob(frame, fn, n, a0, a1);
+      const extra = [];
+      for (let i = 1; i < n; i++) extra.push(arguments[i]);
+      return runJob(frame, fn, n, a0, a1, extra);
+    };
     setContext(frame.dispatch);
     current = frame;
   }
@@ -74,20 +89,38 @@ export function init(host, handle) {
       ctx.uncaught(err);
     } finally { if (current !== saved) activate(saved); }
   }
+  function callN(fn, n, a0, a1, extra) {
+    return n === 2 ? fn(a0) : n === 1 ? fn() : n === 3 ? fn(a0, a1) : fn(...extra);
+  }
   // The VM and the host call this for promise jobs, reads of `then`, rejection
   // reports and native callbacks. As in `run`, avoid Reflect.apply.
-  function runJob(frame, fn, args) {
+  function runJobDirect(frame, fn, n, a0, a1, extra) {
     const saved = current;
     if (saved !== frame) activate(frame);
     try {
       domains.resume?.(saved);
-      return args.length === 1 ? fn(args[0]) : fn(...args);
+      return callN(fn, n, a0, a1, extra);
     } finally {
       // After an enterWith, the promise of the job settles in the new frame.
       if (current !== frame) host.asyncContext(current.dispatch,true);
       if (current !== saved) activate(saved);
     }
   }
+  function runJobHooked(frame, fn, n, a0, a1, extra) {
+    if (fn === readFrame) return frame;
+    const top = promiseStack[promiseStack.length - 1];
+    if (top && top.frame === frame && !top.enteredCb) {
+      top.enteredCb = true;
+      try {
+        domains.resume?.(top.saved);
+        return callN(fn, n, a0, a1, extra);
+      } finally {
+        if (current !== top) host.asyncContext(current.dispatch,true);
+      }
+    }
+    return runJobDirect(frame, fn, n, a0, a1, extra);
+  }
+  let runJob = runJobDirect;
   function validate(fn, name = "fn") {
     if (typeof fn !== "function")
       throw Object.assign(new TypeError('The "' + name + '" argument must be of type function'), {code:"ERR_INVALID_ARG_TYPE"});
@@ -160,10 +193,148 @@ export function init(host, handle) {
     }
   }
 
-  function notify(name,...args) {
-    for (const hook of Array.from(hooks)) {
-      const fn = hook[name];
-      if (fn) fn(...args);
+  function emitInit(id, type, trigger, resource) {
+    for (let i = 0, list = initFns; i < list.length; i += 2) {
+      list[i].call(list[i + 1], id, type, trigger, resource);
+    }
+  }
+  function emit1(list, id) {
+    for (let i = 0; i < list.length; i += 2) {
+      list[i].call(list[i + 1], id);
+    }
+  }
+  function syncHooks() {
+    initFns = []; beforeFns = []; afterFns = []; destroyFns = []; resolveFns = [];
+    for (const h of hooks) {
+      if (h.init) initFns.push(h.init, h.hook);
+      if (h.before) beforeFns.push(h.before, h.hook);
+      if (h.after) afterFns.push(h.after, h.hook);
+      if (h.destroy) destroyFns.push(h.destroy, h.hook);
+      if (h.promiseResolve) resolveFns.push(h.promiseResolve, h.hook);
+    }
+    if (!hooks.size) {
+      if (!promiseStack.length) runJob = runJobDirect;
+      if (hookMask !== -1) {
+        hookMask = -1;
+        host.asyncContext(undefined, false, 0);
+      }
+      return;
+    }
+    runJob = runJobHooked;
+    const mask = (initFns.length ? 1 : 0) | (beforeFns.length ? 2 : 0) |
+      (afterFns.length ? 4 : 0) | (resolveFns.length ? 8 : 0);
+    if (mask !== hookMask) {
+      hookMask = mask;
+      host.asyncContext(promiseHook, false, mask);
+    }
+  }
+  function fatalHook(err) {
+    // Match Node: an error thrown from an async_hooks promise callback is fatal.
+    if (hookFailed) return;
+    hookFailed = true;
+    hooks.clear();
+    syncHooks();
+    try {
+      console.error(err?.stack ?? err);
+      ctx.proc.exit(1);
+    } finally { host.exit(1); }
+  }
+  function sweepPromises() {
+    for (const entry of trackedPromises) {
+      if (entry.ref.deref() !== undefined) continue;
+      trackedPromises.delete(entry);
+      if (destroyFns.length) deferDestroy(entry.id);
+    }
+    if (!trackedPromises.size) ctx.setPromiseSweep?.(undefined);
+  }
+  function trackPromiseDestroy(promise, id) {
+    if (!destroyFns.length || !Ref || !ctx.setPromiseSweep) return;
+    const first = !trackedPromises.size;
+    trackedPromises.add({ref:new Ref(promise), id});
+    if (first) ctx.setPromiseSweep(sweepPromises);
+  }
+  function promiseInfo(promise) {
+    let info = promiseFrames.get(promise);
+    if (!info) {
+      info = {id:++nextId, trigger:current.id};
+      promiseFrames.set(promise, info);
+      if (destroyFns.length) trackPromiseDestroy(promise, info.id);
+    }
+    return info;
+  }
+  function promiseHook(event, promise, arg) {
+    if (event === 0) {
+      const trigger = arg !== undefined ? promiseInfo(arg).id : current.id;
+      const id = ++nextId;
+      promiseFrames.set(promise, {id, trigger});
+      if (destroyFns.length) trackPromiseDestroy(promise, id);
+      if (initFns.length) {
+        try { emitInit(id, "PROMISE", trigger, promise); }
+        catch (err) { fatalHook(err); }
+      }
+      return;
+    }
+    if (event === 1) {
+      const info = promiseInfo(promise);
+      const saved = current;
+      const savedOwner = saved.dispatchFrame ?? saved;
+      const captured = arg === undefined ? undefined :
+        arg === saved.dispatch ? savedOwner :
+        typeof arg === "function" && runJob === runJobHooked ? arg(readFrame) : undefined;
+      const owner = captured ?? savedOwner;
+      const dispatch = owner.dispatch;
+      const entered = {
+        id:info.id,
+        trigger:info.trigger,
+        resource:promise,
+        stores:captured ? captured.stores : saved.stores,
+        dispatch,
+        dispatchFrame:dispatch ? owner : undefined,
+        saved,
+        frame:captured,
+        enteredCb:false,
+      };
+      promiseStack.push(entered);
+      if (!dispatch) activate(entered);
+      else {
+        if (dispatch !== saved.dispatch) setContext(dispatch);
+        current = entered;
+      }
+      if (beforeFns.length) {
+        try { emit1(beforeFns, info.id); }
+        catch (err) { fatalHook(err); }
+      }
+      if (captured !== undefined && !domains.resume && current.dispatch === dispatch) {
+        entered.enteredCb = true;
+        return true;
+      }
+      return false;
+    }
+    if (event === 2) {
+      const entry = promiseStack.pop();
+      if (!entry) return;
+      try {
+        if (afterFns.length) {
+          try { emit1(afterFns, entry.id); }
+          catch (err) { fatalHook(err); }
+        }
+      } finally {
+        const saved = entry.saved;
+        if (current !== saved) {
+          if (!saved.dispatch || current.dispatch !== saved.dispatch) activate(saved);
+          else current = saved;
+        }
+        if (!hooks.size && !promiseStack.length) runJob = runJobDirect;
+      }
+      return;
+    }
+    if (event === 3) {
+      if (resolveFns.length) {
+        const top = promiseStack[promiseStack.length - 1];
+        const id = top && top.resource === promise ? top.id : promiseInfo(promise).id;
+        try { emit1(resolveFns, id); }
+        catch (err) { fatalHook(err); }
+      }
     }
   }
   function createHook(options) {
@@ -173,18 +344,30 @@ export function init(host, handle) {
       validate(options[name],name);
       callbacks[name] = options[name];
     }
-    return {
-      enable() { enable(); hooks.add(callbacks); return this; },
-      disable() { hooks.delete(callbacks); return this; },
+    const hook = {
+      enable() {
+        enable();
+        if (!hooks.has(callbacks)) {
+          hooks.add(callbacks);
+          syncHooks();
+        }
+        return this;
+      },
+      disable() {
+        if (hooks.delete(callbacks)) syncHooks();
+        return this;
+      },
     };
+    callbacks.hook = hook;
+    return hook;
   }
   const wrap = Symbol();
   function runInScope(frame, fn, receiver, args) {
-    if (!hooks.size) return invoke(frame, fn, receiver, args);
+    if (!beforeFns.length && !afterFns.length) return invoke(frame, fn, receiver, args);
     return invoke(frame, () => {
-      notify("before",frame.id);
+      if (beforeFns.length) emit1(beforeFns, frame.id);
       try { return Reflect.apply(fn,receiver,args); }
-      finally { notify("after",frame.id); }
+      finally { if (afterFns.length) emit1(afterFns, frame.id); }
     }, undefined, []);
   }
   class AsyncResource {
@@ -199,7 +382,7 @@ export function init(host, handle) {
       const resource = token === wrap ? owner : this;
       this._frame = {id, trigger, resource, stores:current.stores};
       domains.link?.(resource);
-      if (hooks.size) notify("init", id, type, trigger, resource);
+      if (initFns.length) emitInit(id, type, trigger, resource);
     }
     asyncId() { return this._frame.id; }
     triggerAsyncId() { return this._frame.trigger; }
@@ -210,7 +393,7 @@ export function init(host, handle) {
     emitDestroy() {
       if (!this._destroyed) {
         this._destroyed = true;
-        if (hooks.size) notify("destroy",this.asyncId());
+        if (destroyFns.length) emit1(destroyFns,this.asyncId());
       }
       return this;
     }
@@ -240,7 +423,7 @@ export function init(host, handle) {
       const type = String(name);
       enable();
       const frame = {id:++nextId, trigger:current.id, resource:Object(resource), stores:current.stores};
-      if (hooks.size) notify("init",frame.id,type,frame.trigger,frame.resource);
+      if (initFns.length) emitInit(frame.id,type,frame.trigger,frame.resource);
       return frame;
     },
     call(frame,receiver,fn,...args) {
@@ -249,13 +432,13 @@ export function init(host, handle) {
       let owner;
       try {
         return invoke(frame || unscoped(receiver), () => {
-          if (frame && hooks.size) notify("before",frame.id);
+          if (frame && beforeFns.length) emit1(beforeFns,frame.id);
           owner = domains.callback?.(receiver);
           owner?.enter();
           const result = Reflect.apply(fn,receiver,args);
           owner?.exit();
           owner = undefined;
-          if (frame && hooks.size) notify("after",frame.id);
+          if (frame && afterFns.length) emit1(afterFns,frame.id);
           return result;
         },undefined,[]);
       } catch (err) {
@@ -272,7 +455,7 @@ export function init(host, handle) {
       const {id,trigger,resource} = frame;
       activate({id,trigger,resource,stores:new Map()});
       try {
-        if (hooks.size) notify("before",id);
+        if (beforeFns.length) emit1(beforeFns,id);
         return {previous,id};
       } catch (err) {
         activate(previous);
@@ -281,7 +464,7 @@ export function init(host, handle) {
     },
     close({previous,id},failed) {
       try {
-        if (!failed && hooks.size) notify("after",id);
+        if (!failed && afterFns.length) emit1(afterFns,id);
       } finally { activate(previous); }
     },
     destroy(frame) { deferDestroy(frame.id); },
@@ -290,13 +473,13 @@ export function init(host, handle) {
   // @ref LLP 0019.003#4-scheduling — deliver destroy hooks after both
   // queues drain. Retain IDs only, never the callback or its arguments.
   function deferDestroy(id) {
-    if (hooks.size) destroyed.push(id);
+    if (destroyFns.length) destroyed.push(id);
   }
   ctx.flushAsyncDestroy = () => {
     if (!destroyed.length) return false;
     const ids = destroyed.splice(0);
     invoke(unscoped({}), () => {
-      for (const id of ids) notify("destroy",id);
+      for (const id of ids) if (destroyFns.length) emit1(destroyFns,id);
     },undefined,[]);
     return true;
   };
@@ -396,7 +579,7 @@ export function init(host, handle) {
     if (!hooks.size) return;
     const owner = new Job();
     const resource = new AsyncResource(type,undefined,wrap,owner);
-    syncJobs ??= new FinalizationRegistry(id => notify("destroy",id));
+    syncJobs ??= new FinalizationRegistry(id => { if (destroyFns.length) emit1(destroyFns,id); });
     syncJobs.register(owner,resource.asyncId());
   };
   ctx.asyncTracking = () => enabled;
@@ -411,7 +594,13 @@ export function init(host, handle) {
     return dispatch;
   };
   installCapture(ctx,AsyncLocalStorage);
-  ctx.restoreContext = () => { if (enabled) activate(current); };
+  ctx.restoreContext = () => {
+    if (enabled) activate(current);
+    if (hooks.size) {
+      runJob = runJobHooked;
+      host.asyncContext(promiseHook, false, hookMask);
+    }
+  };
   // @ref LLP 0019.003#43-async-context — pool events run in the context of the pool's creation.
   class EventEmitterAsyncResource extends ctx.EventEmitter {
     constructor(options = {}) {

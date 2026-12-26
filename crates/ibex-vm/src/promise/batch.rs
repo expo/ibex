@@ -72,6 +72,7 @@ fn next_verified_job(vm: &mut Vm, in_frame: bool, _warmup: bool) -> Option<Verif
     let settles_child = settles_child(vm, job);
     let mut callback = job.callback;
     if (!settles_child && !callback.is_object())
+        || promise_hooks_active(vm)
         || vm.roots.active_frames != usize::from(in_frame)
         || vm.roots.frames.is_empty()
         || vm.profiler.is_some()

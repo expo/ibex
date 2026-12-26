@@ -298,7 +298,9 @@ pub(crate) fn is_non_thenable_plain_object_and_cache(vm: &mut Vm, val: Value) ->
 /// without creating resolver closures or invoking JS callbacks.
 #[inline]
 fn alloc_fulfilled_promise_fast(vm: &mut Vm, val: Value) -> Result<HeapPtr32, Value> {
-    if let Ok(sv) = ibex_value::SmallValue::try_pack_inline(val) {
+    if !crate::promise::promise_hooks_active(vm)
+        && let Ok(sv) = ibex_value::SmallValue::try_pack_inline(val)
+    {
         let mut scope = vm.root_scope();
         let h_v = scope.root(val);
         let p =
@@ -442,8 +444,9 @@ pub fn builtin_promise_then_es2024(
         crate::regexp_es2024::species_constructor(scope.vm(), this, default_ctor)?
     };
     if c == default_ctor {
-        let child =
-            alloc_promise(scope.vm()).map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+        let parent = scope.get(h_this);
+        let child = crate::promise::alloc_promise_with_parent(scope.vm(), parent)
+            .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
         let h_child = scope.root(Value::from_object(child));
         let p_live = scope.get_ptr(h_this);
         let f_live = scope.get(h_f);
@@ -454,7 +457,7 @@ pub fn builtin_promise_then_es2024(
     }
     let cap = new_promise_capability(scope.vm(), c)?;
     let h_p = scope.root(cap.promise);
-    let child = capability_child(scope.vm(), cap.resolve, cap.reject)
+    let child = capability_child(scope.vm(), cap.resolve, cap.reject, cap.promise)
         .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
     let p_live = scope.get_ptr(h_this);
     let f_live = scope.get(h_f);
@@ -485,7 +488,7 @@ pub fn builtin_promise_catch_es2024(
 // ordinary then method. Recheck after each guest call.
 fn direct_chain(vm: &mut Vm, this: Value) -> bool {
     #[cfg(feature = "host-async-context")]
-    if vm.state.async_context_atom != 0 {
+    if vm.state.async_context_flags != 0 {
         return false;
     }
     !vm.heap.gc_stress
@@ -868,6 +871,7 @@ pub fn builtin_promise_combinator_es2024(
     }
     let iterable = args.first().copied().unwrap_or(Value::UNDEFINED);
     if kind == 0
+        && !crate::promise::promise_hooks_active(vm)
         && ctor == Value::from_object(vm.roots.intrinsics.promise_ctor)
         && crate::object_fast::is_promise_combinator_clean(vm)
         && let Some(fast_p) = try_fast_promise_all_array(vm, iterable)?
@@ -1234,6 +1238,29 @@ pub fn builtin_await_promise_then(vm: &mut Vm, args: &[Value]) -> Result<Value, 
     let val = args.first().copied().unwrap_or(Value::UNDEFINED);
     let on_ful = args.get(1).copied().unwrap_or(Value::UNDEFINED);
     let on_rej = args.get(2).copied().unwrap_or(Value::UNDEFINED);
+    if crate::promise::promise_hooks_active(vm) {
+        let mut scope = vm.root_scope();
+        let h_val = scope.root(val);
+        let h_f = scope.root(on_ful);
+        let h_r = scope.root(on_rej);
+        let promise_ctor = Value::from_object(scope.vm_ref().roots.intrinsics.promise_ctor);
+        let v_live = scope.get(h_val);
+        let p = builtin_promise_resolve_es2024(scope.vm(), promise_ctor, &[v_live])?;
+        if !is_promise(scope.vm_ref(), p) {
+            return Err(scope.vm().make_type_error("Await expected Promise"));
+        }
+        let h_p = scope.root(p);
+        let child = crate::promise::alloc_promise_with_parent(scope.vm(), p)
+            .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+        let h_child = scope.root(Value::from_object(child));
+        let p_ptr = scope.get_ptr(h_p);
+        let f_live = scope.get(h_f);
+        let r_live = scope.get(h_r);
+        let c_ptr = scope.get_ptr(h_child);
+        perform_promise_then(scope.vm(), p_ptr, f_live, r_live, c_ptr)
+            .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+        return Ok(Value::UNDEFINED);
+    }
     if !val.is_object() || is_non_thenable_plain_object_and_cache(vm, val) {
         let cb = if is_callable(vm, on_ful) {
             on_ful

@@ -740,3 +740,606 @@ setTimeout(() => as(Promise.resolve(1), C).then(x => x), 5);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("boom-cap"), "stderr: {stderr}");
 }
+
+#[test]
+fn async_hooks_promise_lifecycle_events() {
+    check(
+        "promise-hooks.mjs",
+        r#"
+import assert from 'node:assert/strict';
+import ah from 'node:async_hooks';
+
+// 1. init, before, after, promiseResolve, asyncIds, and executionAsyncResource
+const pMap = new Map();
+const events = [];
+const h1 = ah.createHook({
+  init(id, type, triggerId, resource) {
+    if (type !== 'PROMISE') return;
+    assert.ok(resource instanceof Promise);
+    pMap.set(resource, { id, triggerId });
+    events.push(['init', id, triggerId]);
+  },
+  before(id) {
+    if ([...pMap.values()].some(v => v.id === id)) events.push(['before', id, ah.executionAsyncId()]);
+  },
+  after(id) {
+    if ([...pMap.values()].some(v => v.id === id)) events.push(['after', id, ah.executionAsyncId()]);
+  },
+  promiseResolve(id) {
+    if ([...pMap.values()].some(v => v.id === id)) events.push(['resolve', id, ah.executionAsyncId()]);
+  },
+}).enable();
+
+const rootId = ah.executionAsyncId();
+let thenExec, thenTrig, thenRes;
+const p1 = new Promise(resolve => resolve(42));
+const p2 = p1.then(v => {
+  assert.equal(v, 42);
+  thenExec = ah.executionAsyncId();
+  thenTrig = ah.triggerAsyncId();
+  thenRes = ah.executionAsyncResource();
+  return v + 1;
+});
+assert.equal(await p2, 43);
+h1.disable();
+
+const i1 = pMap.get(p1), i2 = pMap.get(p2);
+assert.ok(i1 && i2);
+assert.equal(i1.triggerId, rootId);
+assert.equal(i2.triggerId, i1.id);
+assert.equal(thenExec, i2.id);
+assert.equal(thenTrig, i1.id);
+assert.equal(thenRes, p2);
+const p2Evs = events.filter(e => e[1] === i2.id).map(e => e[0]);
+assert.deepEqual(p2Evs, ['init', 'before', 'resolve', 'after']);
+// resolve(p2) runs inside p2's own execution scope before after(p2).
+const p2ResEv = events.find(e => e[0] === 'resolve' && e[1] === i2.id);
+assert.equal(p2ResEv[2], i2.id);
+
+// 2. Passthrough .then(), throwing callback + .catch(), reject + double-settle
+const resCounts = new Map();
+const h2 = ah.createHook({
+  init(id, type, _, resource) { if (type === 'PROMISE') resCounts.set(resource, { id, count: 0 }); },
+  promiseResolve(id) {
+    for (const entry of resCounts.values()) if (entry.id === id) entry.count++;
+  },
+}).enable();
+
+const r1 = Promise.reject(new Error('r1')); r1.catch(() => {});
+const r2 = new Promise((_, rej) => rej(new Error('r2'))); r2.catch(() => {});
+const r3 = new Promise((res, rej) => { res(1); res(2); rej(3); });
+const r4 = new Promise((res, rej) => { rej('x'); res(1); }); r4.catch(() => {});
+const wr = Promise.withResolvers();
+wr.resolve(9);
+const allP = Promise.all([Promise.resolve(1), Promise.resolve(2)]);
+assert.deepEqual(await allP, [1, 2]);
+const thrown = Promise.resolve(1).then().then(() => { throw new Error('boom'); }).catch(e => e.message);
+assert.equal(await thrown, 'boom');
+assert.equal(await wr.promise, 9);
+await new Promise(r => setImmediate(r));
+h2.disable();
+
+for (const p of [r1, r2, r3, r4, wr.promise, allP, thrown]) {
+  assert.equal(resCounts.get(p)?.count, 1);
+}
+
+// 3. AsyncLocalStorage + enterWith + disable between registration and execution
+const als = new ah.AsyncLocalStorage();
+const stores = [];
+const h3 = ah.createHook({
+  before(id) { stores.push(['before', als.getStore()]); },
+  after(id) { stores.push(['after', als.getStore()]); },
+}).enable();
+await als.run('outer', () => Promise.resolve(1).then(() => {
+  stores.push(['cb', als.getStore()]);
+  als.enterWith('inner');
+}));
+h3.disable();
+const cbIdx = stores.findIndex(e => e[0] === 'cb');
+assert.deepEqual(stores[cbIdx - 1], ['before', 'outer']);
+assert.deepEqual(stores[cbIdx], ['cb', 'outer']);
+assert.deepEqual(stores[cbIdx + 1], ['after', 'inner']);
+
+// Disabling a hook between .then() registration and settlement keeps ALS intact.
+let resolveLate, lateStore;
+const lateP = new Promise(r => { resolveLate = r; });
+const lateEvents = [];
+const hLate = ah.createHook({
+  before() { lateEvents.push('before'); },
+  after() { lateEvents.push('after'); },
+  promiseResolve() { lateEvents.push('resolve'); },
+}).enable();
+const lateChild = als.run('kept', () => lateP.then(() => { lateStore = als.getStore(); }));
+hLate.disable();
+resolveLate(1);
+await lateChild;
+assert.equal(lateStore, 'kept');
+assert.deepEqual(lateEvents, []);
+
+// 4. Promise created before enable, resolved after enable; disable inside callback
+let resolvePre;
+const pre = new Promise(r => { resolvePre = r; });
+const preChild = pre.then(v => v * 2);
+const preEvs = [];
+const hPre = ah.createHook({
+  before(id) { preEvs.push(['before', id]); },
+  after(id) { preEvs.push(['after', id]); },
+  promiseResolve(id) { preEvs.push(['resolve', id]); },
+}).enable();
+resolvePre(5);
+assert.equal(await preChild, 10);
+hPre.disable();
+assert.ok(preEvs.some(e => e[0] === 'resolve'));
+assert.ok(preEvs.some(e => e[0] === 'before'));
+assert.ok(preEvs.some(e => e[0] === 'after'));
+
+const disEvs = [];
+const hDis = ah.createHook({
+  init(_, t) { if (t === 'PROMISE') disEvs.push('init'); },
+  before() { disEvs.push('before'); },
+  after() { disEvs.push('after'); },
+  promiseResolve() { disEvs.push('resolve'); },
+}).enable();
+await Promise.resolve(1).then(() => { disEvs.push('disabling'); hDis.disable(); });
+await Promise.resolve(2).then(x => x + 1);
+assert.equal(disEvs.at(-1), 'disabling');
+
+// 5. Multiple hooks, await primitive, async generator, subclass, thenable, Promise.all, destroy
+const hAEvs = [], hBEvs = [];
+let reentrantDepth = 0, reentrantHits = 0;
+const hA = ah.createHook({
+  init(_, t) {
+    if (t !== 'PROMISE') return;
+    hAEvs.push('init');
+    if (reentrantDepth === 0) {
+      reentrantDepth++;
+      Promise.resolve(77);
+      reentrantDepth--;
+      reentrantHits++;
+    }
+  },
+}).enable();
+const hB = ah.createHook({
+  init(_, t) { if (t === 'PROMISE') hBEvs.push('init'); },
+  promiseResolve() { hBEvs.push('resolve'); },
+}).enable();
+async function awaitPrim() { return (await 123) + 1; }
+assert.equal(await awaitPrim(), 124);
+async function* gen() { yield await 10; }
+for await (const v of gen()) assert.equal(v, 10);
+hA.disable();
+const bCountBefore = hBEvs.length;
+await Promise.resolve(1).then(x => x);
+assert.ok(hBEvs.length > bCountBefore);
+hB.disable();
+assert.ok(hAEvs.length > 0 && reentrantHits > 0);
+
+// 6. Promise subclass order (before -> cb -> promiseResolve -> after), reject, enterWith, thenable, Promise.all
+class Sub extends Promise {}
+const detailIds = new Map();
+const detailEvs = [];
+const hDet = ah.createHook({
+  init(id, t, trig, res) {
+    if (t === 'PROMISE') {
+      detailIds.set(res, id);
+      detailEvs.push(['init', id, trig]);
+    }
+  },
+  before(id) { detailEvs.push(['before', id, ah.executionAsyncId(), als.getStore()]); },
+  after(id) { detailEvs.push(['after', id, ah.executionAsyncId(), als.getStore()]); },
+  promiseResolve(id) { detailEvs.push(['resolve', id, ah.executionAsyncId(), als.getStore()]); },
+}).enable();
+
+let subExec, subRejExec;
+const subChild = als.run('sub-outer', () => Sub.resolve(3).then(x => {
+  subExec = ah.executionAsyncId();
+  als.enterWith('sub-inner');
+  return x + 4;
+}));
+const subRej = Sub.resolve(1).then(() => {
+  subRejExec = ah.executionAsyncId();
+  throw new Error('sub-fail');
+});
+subRej.catch(() => {});
+
+let thenExecId, thenStore;
+const tp = als.run('then-store', () => new Promise(r => r({
+  then(f) {
+    thenExecId = ah.executionAsyncId();
+    thenStore = als.getStore();
+    f(9);
+  },
+})));
+
+const pa1 = Promise.resolve(10), pa2 = Promise.resolve(20);
+const paOut = Promise.all([pa1, pa2]);
+
+assert.equal(await subChild, 7);
+assert.equal(await tp, 9);
+assert.deepEqual(await paOut, [10, 20]);
+hDet.disable();
+
+const subId = detailIds.get(subChild);
+assert.equal(subExec, subId);
+const subLog = detailEvs.filter(e => e[1] === subId);
+assert.deepEqual(subLog.map(e => e[0]), ['init', 'before', 'resolve', 'after']);
+assert.equal(subLog[1][3], 'sub-outer');
+assert.equal(subLog[2][2], subId);
+assert.equal(subLog[2][3], 'sub-inner');
+assert.equal(subLog[3][2], subId);
+assert.equal(subLog[3][3], 'sub-inner');
+
+const subRejId = detailIds.get(subRej);
+assert.equal(subRejExec, subRejId);
+const subRejLog = detailEvs.filter(e => e[1] === subRejId);
+assert.deepEqual(subRejLog.map(e => e[0]), ['init', 'before', 'resolve', 'after']);
+assert.equal(subRejLog[2][2], subRejId);
+
+const tpId = detailIds.get(tp);
+assert.equal(thenExecId, tpId);
+assert.equal(thenStore, 'then-store');
+const tpLog = detailEvs.filter(e => e[1] === tpId);
+assert.deepEqual(tpLog.map(e => e[0]), ['init', 'before', 'resolve', 'after']);
+assert.equal(tpLog[2][2], tpId);
+
+const pa1Id = detailIds.get(pa1), pa2Id = detailIds.get(pa2), paOutId = detailIds.get(paOut);
+assert.ok(pa1Id && pa2Id && paOutId);
+// Promise.all creates derived reactions triggered by pa1 and pa2 and resolves paOut inside a scope.
+const paDerived = detailEvs.filter(e => e[0] === 'init' && (e[2] === pa1Id || e[2] === pa2Id));
+assert.ok(paDerived.length >= 2);
+for (const [, did] of paDerived) {
+  assert.ok(detailEvs.some(e => e[0] === 'before' && e[1] === did));
+  assert.ok(detailEvs.some(e => e[0] === 'after' && e[1] === did));
+}
+const paOutRes = detailEvs.find(e => e[0] === 'resolve' && e[1] === paOutId);
+assert.ok(paOutRes && paOutRes[2] !== rootId);
+
+// 7. destroy callback drains collected promise asyncIds on weak-ref sweep without TickObject spam
+const liveIds = new Set();
+let destroyedCount = 0;
+let tickInits = 0;
+const hDes = ah.createHook({
+  init(id, t) {
+    if (t === 'PROMISE') liveIds.add(id);
+    if (t === 'TickObject') tickInits++;
+  },
+  destroy(id) {
+    if (liveIds.delete(id)) destroyedCount++;
+  },
+}).enable();
+for (let i = 0; i < 32; i++) await Promise.resolve(i);
+process.once('beforeExit', () => {
+  hDes.disable();
+  assert.ok(destroyedCount > 0, 'expected promise destroy events after GC sweep');
+  assert.equal(tickInits, 0, 'promise destroy sweep must not emit TickObject init events');
+  console.log('ok');
+});
+"#,
+        &[],
+        &[],
+        0,
+        "ok",
+    );
+
+    // 8. Hook enabled inside a top-level microtask must immediately leave the batch drain.
+    check(
+        "promise-hooks-mid-batch.mjs",
+        r#"
+import assert from 'node:assert/strict';
+import ah from 'node:async_hooks';
+
+const rootId = ah.executionAsyncId();
+const seen = [];
+const hook = ah.createHook({
+  before(id) { seen.push(['before', id]); },
+  after(id) { seen.push(['after', id]); },
+});
+const execIds = [];
+for (let k = 0; k < 3; k++) {
+  Promise.resolve(k).then(v => {
+    execIds.push([v, ah.executionAsyncId()]);
+    if (v === 0) hook.enable();
+  });
+}
+setTimeout(() => {
+  hook.disable();
+  assert.equal(execIds.length, 3);
+  assert.notEqual(execIds[1][1], rootId);
+  assert.notEqual(execIds[2][1], rootId);
+  assert.notEqual(execIds[1][1], execIds[2][1]);
+  assert.ok(seen.some(e => e[0] === 'before' && e[1] === execIds[1][1]));
+  assert.ok(seen.some(e => e[0] === 'after' && e[1] === execIds[1][1]));
+  assert.ok(seen.some(e => e[0] === 'before' && e[1] === execIds[2][1]));
+  assert.ok(seen.some(e => e[0] === 'after' && e[1] === execIds[2][1]));
+  console.log('ok');
+}, 1);
+"#,
+        &[],
+        &[],
+        0,
+        "ok",
+    );
+
+    // 8b. Disabling a hook inside a subclass reaction with a closure `resolve` must still finish
+    // the deferred `after` before the next ordinary job runs (no leaked deferred_hook_active).
+    check(
+        "promise-hooks-subclass-disable-closure-resolve.mjs",
+        r#"
+import assert from 'node:assert/strict';
+import ah from 'node:async_hooks';
+
+class ClosureSub extends Promise {
+  constructor(ex) {
+    super((res, rej) => ex(v => res(v), rej));
+  }
+}
+const als = new ah.AsyncLocalStorage();
+const rootId = ah.executionAsyncId();
+let nextExec = -1, nextStore = 'unset';
+const h = ah.createHook({ before() {}, after() {} }).enable();
+const p = als.run('sub-store', () => Object.setPrototypeOf(Promise.resolve(1), ClosureSub.prototype).then(v => {
+  h.disable();
+  return v + 1;
+}));
+const q = Promise.resolve(10).then(() => {
+  nextExec = ah.executionAsyncId();
+  nextStore = als.getStore();
+});
+assert.equal(await p, 2);
+await q;
+assert.equal(nextExec, rootId);
+assert.equal(nextStore, undefined);
+console.log('ok');
+"#,
+        &[],
+        &[],
+        0,
+        "ok",
+    );
+
+    // 8c. Subclass capability `resolve` throwing while `after` allocates under GC stress must
+    // preserve the rooted error object intact.
+    {
+        let dir = TempDir::new("promise_hook_cap_throw_gc");
+        let entry = dir.path().join("cap-throw.mjs");
+        std::fs::write(
+            &entry,
+            r#"
+import ah from 'node:async_hooks';
+class ThrowingSub extends Promise {
+  constructor(ex) {
+    super((res, rej) => ex(() => { throw new Error('cap-gc-boom'); }, rej));
+  }
+}
+let afterRan = 0;
+const junk = [];
+ah.createHook({
+  after() {
+    afterRan++;
+    for (let i = 0; i < 32; i++) junk.push({ i, s: 'alloc-' + i });
+  },
+}).enable();
+process.on('exit', () => console.log('afterRan=' + afterRan));
+Object.setPrototypeOf(Promise.resolve(1), ThrowingSub.prototype).then(() => 2);
+"#,
+        )
+        .unwrap();
+        let out = crate::compat::trusted(Command::new(ibex_bin()))
+            .env("IBEX_GC_STRESS", "1")
+            .arg(&entry)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stderr.contains("cap-gc-boom"), "{out:?}");
+        assert!(stdout.contains("afterRan=1"), "{out:?}");
+    }
+
+    // 8d. Dynamic promiseResolve mask toggles, enterWith inside before / direct reaction
+    // (including returned thenable propagation), and variadic (>3 arg) async-context dispatch.
+    check(
+        "promise-hooks-fast-path-edges.mjs",
+        r#"
+import assert from 'node:assert/strict';
+import ah from 'node:async_hooks';
+import { createRequire } from 'node:module';
+
+const als = new ah.AsyncLocalStorage();
+let initCount = 0, beforeCount = 0, afterCount = 0, resolveCount = 0;
+const hMain = ah.createHook({
+  init(_, t) { if (t === 'PROMISE') initCount++; },
+  before() { beforeCount++; },
+  after() { afterCount++; },
+}).enable();
+const hRes = ah.createHook({
+  promiseResolve() { resolveCount++; },
+});
+
+// Phase 1: hMain only (promiseResolve bit clear)
+await Promise.resolve(1).then(x => x + 1);
+assert.equal(resolveCount, 0);
+assert.ok(initCount > 0 && beforeCount > 0 && afterCount > 0);
+
+// Phase 2: enable hRes dynamically (sets promiseResolve bit)
+hRes.enable();
+await Promise.resolve(2).then(x => x + 1);
+const resAfterEnable = resolveCount;
+assert.ok(resAfterEnable >= 2);
+
+// Phase 3: disable hRes while hMain remains active (clears promiseResolve bit)
+hRes.disable();
+const initBefore3 = initCount;
+await Promise.resolve(3).then(x => x + 1);
+assert.equal(resolveCount, resAfterEnable);
+assert.ok(initCount > initBefore3);
+
+// enterWith inside before() must flow into the reaction callback and its after()
+let beforeSaw, cbSaw, afterSaw, armed = false;
+const hBeforeEnter = ah.createHook({
+  before() {
+    if (!armed) return;
+    armed = false;
+    beforeSaw = als.getStore();
+    als.enterWith('from-before');
+  },
+  after() {
+    if (cbSaw !== undefined && afterSaw === undefined) afterSaw = als.getStore();
+  },
+}).enable();
+await als.run('outer', () => {
+  const p = Promise.resolve(10).then(v => {
+    cbSaw = als.getStore();
+    return v + 1;
+  });
+  armed = true;
+  return p;
+});
+hBeforeEnter.disable();
+assert.equal(beforeSaw, 'outer');
+assert.equal(cbSaw, 'from-before');
+assert.equal(afterSaw, 'from-before');
+
+// enterWith inside direct-invoked reaction must propagate into a returned thenable's getter and then()
+let getterStore, thenMethodStore;
+const thenableOut = await als.run('start', () => Promise.resolve(1).then(() => {
+  als.enterWith('propagated');
+  return {
+    get then() {
+      getterStore = als.getStore();
+      return resolve => {
+        thenMethodStore = als.getStore();
+        resolve(42);
+      };
+    },
+  };
+}));
+assert.equal(thenableOut, 42);
+assert.equal(getterStore, 'propagated');
+assert.equal(thenMethodStore, 'propagated');
+
+// Variadic >3 argument dispatch through AsyncLocalStorage.snapshot / frame.dispatch
+const snap = als.run('snap-val', () => ah.AsyncLocalStorage.snapshot());
+const got = snap((a, b, c, d, e) => [als.getStore(), a + b + c + d + e], 1, 2, 3, 4, 5);
+assert.deepEqual(got, ['snap-val', 15]);
+
+// First-time node:domain load inside a reaction after before() returned true (domains.resume was unset)
+const req = createRequire(import.meta.url);
+let domainMod, firstInnerDomain, firstInnerStack, firstInnerStore;
+await als.run('dom-first', () => Promise.resolve(1).then(() => {
+  domainMod = req('node:domain');
+  const p = domainMod.create();
+  const c = domainMod.create();
+  return p.run(() => c.run(() => Promise.resolve(2).then(() => {
+    firstInnerDomain = process.domain === c;
+    firstInnerStack = domainMod._stack.slice();
+    firstInnerStore = als.getStore();
+  })));
+}));
+assert.equal(firstInnerDomain, true);
+assert.equal(firstInnerStack.length, 1);
+assert.equal(firstInnerStore, 'dom-first');
+assert.equal(process.domain, null);
+assert.deepEqual(domainMod._stack, []);
+
+// Active hook with node:domain loaded: domains.resume must collapse [parent, child] -> [child]
+const dParent = domainMod.create();
+const dChild = domainMod.create();
+let domSeen, domStack, domStore;
+await als.run('dom-steady', () => dParent.run(() => dChild.run(() => Promise.resolve(3).then(() => {
+  domSeen = process.domain;
+  domStack = domainMod._stack.slice();
+  domStore = als.getStore();
+}))));
+assert.equal(domSeen, dChild);
+assert.deepEqual(domStack, [dChild]);
+assert.equal(domStore, 'dom-steady');
+assert.equal(process.domain, undefined);
+assert.deepEqual(domainMod._stack, []);
+
+// Hook receiver matches Node: `this` is the hook object (not an internal array),
+// mutating `this.length = 0` cannot clear other listeners, and `this.disable()` works.
+const thisChecks = { init: false, before: false, after: false, resolve: false, destroy: false };
+let peerBeforeRuns = 0;
+const hSelf = ah.createHook({
+  init() { if (this === hSelf) thisChecks.init = true; this.length = 0; },
+  before() { if (this === hSelf) thisChecks.before = true; this.length = 0; },
+  after() { if (this === hSelf) thisChecks.after = true; },
+  promiseResolve() { if (this === hSelf) thisChecks.resolve = true; },
+  destroy() { if (this === hSelf) thisChecks.destroy = true; },
+}).enable();
+const hPeer = ah.createHook({
+  before() { peerBeforeRuns++; },
+}).enable();
+await Promise.resolve(1).then(v => v + 1);
+const res = new ah.AsyncResource('HOOK_THIS');
+res.runInAsyncScope(() => {});
+res.emitDestroy();
+hPeer.disable();
+hSelf.disable();
+assert.deepEqual(thisChecks, { init: true, before: true, after: true, resolve: true, destroy: true });
+assert.ok(peerBeforeRuns > 0);
+
+let selfDisableCalls = 0;
+const hAutoOff = ah.createHook({
+  before() { selfDisableCalls++; this.disable(); },
+}).enable();
+await Promise.resolve(1).then(v => v + 1);
+await Promise.resolve(2).then(v => v + 1);
+assert.equal(selfDisableCalls, 1);
+
+hMain.disable();
+console.log('ok');
+"#,
+        &[],
+        &[],
+        0,
+        "ok",
+    );
+
+    // 9. Throws from promise hook callbacks are fatal, even with uncaughtException registered.
+    for (name, script) in [
+        (
+            "promise-hook-fatal-init.mjs",
+            r#"
+import ah from 'node:async_hooks';
+let once = true;
+ah.createHook({
+  init(id, type) {
+    if (type === 'PROMISE' && once) { once = false; throw new Error('boom-init'); }
+  },
+}).enable();
+new Promise(() => {});
+console.log('sync after');
+setTimeout(() => console.log('TIMER AFTER FATAL'), 5);
+"#,
+        ),
+        (
+            "promise-hook-fatal-before.mjs",
+            r#"
+import ah from 'node:async_hooks';
+process.on('uncaughtException', () => console.log('UE RAN'));
+let once = true;
+ah.createHook({
+  before() {
+    if (once) { once = false; throw new Error('boom-before'); }
+  },
+}).enable();
+Promise.resolve(1).then(() => console.log('then after fatal'));
+setTimeout(() => console.log('TIMER AFTER FATAL'), 5);
+"#,
+        ),
+    ] {
+        let dir = TempDir::new("promise_hook_fatal");
+        let entry = dir.path().join(name);
+        std::fs::write(&entry, script).unwrap();
+        let out = crate::compat::trusted(Command::new(ibex_bin()))
+            .arg(&entry)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{name}: {out:?}");
+        assert_eq!(out.stdout, b"", "{name}: {out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("Error: boom-"), "{name}: {out:?}");
+    }
+}

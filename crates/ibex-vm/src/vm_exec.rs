@@ -232,8 +232,7 @@ impl Vm {
             && self.state.fuel_remaining_u64 == u64::MAX
             && self.deadline.is_none()
             && self.preempt_check.is_none()
-            && self.interrupt_handle.is_none()
-            && !self.interrupted_abort
+            && !self.interrupt_requested()
             && !self.timed_out
             && !self.overdraw_exceeded
             && self.state.nursery_ptr == self.heap.nursery_ptr
@@ -900,10 +899,17 @@ mod fast_path_tests {
 
     std::thread_local! {
         static FAST_CALL_VALUE_HITS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+        static FAST_CALL_VALUE_ENTERED: RefCell<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>> =
+            const { RefCell::new(None) };
     }
 
     pub(super) fn record_fast_call_value_hit() {
         FAST_CALL_VALUE_HITS.with(|c| c.set(c.get() + 1));
+        FAST_CALL_VALUE_ENTERED.with(|slot| {
+            if let Some(flag) = slot.borrow().as_ref() {
+                flag.store(true, std::sync::atomic::Ordering::Release);
+            }
+        });
     }
 
     fn fast_call_value_hits() -> usize {
@@ -924,8 +930,10 @@ mod fast_path_tests {
                 globalThis.noop = function() {};
                 globalThis.boom = function() { throw new TypeError("fast_throw"); };
                 globalThis.Cls = class {};
+                globalThis.spin = function(forever) { let i = 0; while (forever) i++; return i; };
                 add(1, 2);
                 noop();
+                spin(false);
                 "#,
                 &CompileOptions::default(),
             )
@@ -942,10 +950,12 @@ mod fast_path_tests {
             let f_noop = vm.get_global("noop");
             let f_boom = vm.get_global("boom");
             let f_cls = vm.get_global("Cls");
+            let f_spin = vm.get_global("spin");
             let r_base = vm.push_root(f_add);
             let r_noop = vm.push_root(f_noop);
             let r_boom = vm.push_root(f_boom);
             let r_cls = vm.push_root(f_cls);
+            let r_spin = vm.push_root(f_spin);
 
             // 1. Verified closure fast path + prev_mod restoration, even when prior module execution
             // left pending shape/atom aux bytes that must be charged on entry.
@@ -1082,6 +1092,88 @@ mod fast_path_tests {
             );
             assert!(vm.budget_exhausted());
             vm.set_deadline(None);
+            vm.timed_out = false;
+
+            // 7. InterruptHandle: idle handle stays on the fast path, pre-requested abort
+            // bypasses it with interrupted_abort(), and a cross-thread abort stops a loop
+            // started on the fast path.
+            let interrupt = crate::InterruptHandle::new();
+            vm.set_interrupt_handle(Some(interrupt.clone()));
+
+            let hits_before = fast_call_value_hits();
+            let idle_sum = vm
+                .call_value(
+                    vm.root_at(r_base),
+                    Value::UNDEFINED,
+                    &[Value::from_f64(8.0), Value::from_f64(9.0)],
+                )
+                .unwrap();
+            assert_eq!(idle_sum.as_f64(), Some(17.0));
+            if !gc_stress {
+                assert_eq!(
+                    fast_call_value_hits() - hits_before,
+                    1,
+                    "idle InterruptHandle must stay on fast path"
+                );
+            }
+
+            interrupt.request_abort();
+            let hits_before = fast_call_value_hits();
+            assert!(
+                vm.call_value(
+                    vm.root_at(r_base),
+                    Value::UNDEFINED,
+                    &[Value::from_f64(1.0), Value::from_f64(2.0)],
+                )
+                .is_err()
+            );
+            assert_eq!(
+                fast_call_value_hits(),
+                hits_before,
+                "requested abort must bypass fast path"
+            );
+            assert!(vm.interrupted_abort());
+            interrupt.clear();
+            vm.interrupted_abort = false;
+
+            let entered = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            if !gc_stress {
+                FAST_CALL_VALUE_ENTERED.with(|slot| *slot.borrow_mut() = Some(entered.clone()));
+            }
+            let hits_before = fast_call_value_hits();
+            let abort_handle = interrupt.clone();
+            let wait_fast = !gc_stress;
+            let aborter = std::thread::spawn(move || {
+                if wait_fast {
+                    let start = Instant::now();
+                    while !entered.load(std::sync::atomic::Ordering::Acquire)
+                        && start.elapsed() < Duration::from_secs(10)
+                    {
+                        std::thread::yield_now();
+                    }
+                } else {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                abort_handle.request_abort();
+            });
+            let spin_res = vm.call_value(
+                vm.root_at(r_spin),
+                Value::UNDEFINED,
+                &[Value::from_bool(true)],
+            );
+            aborter.join().unwrap();
+            FAST_CALL_VALUE_ENTERED.with(|slot| *slot.borrow_mut() = None);
+            assert!(spin_res.is_err());
+            assert!(vm.interrupted_abort());
+            if !gc_stress {
+                assert_eq!(
+                    fast_call_value_hits() - hits_before,
+                    1,
+                    "loop should enter on fast path before cross-thread abort"
+                );
+            }
+            interrupt.clear();
+            vm.set_interrupt_handle(None);
             vm.pop_roots(r_base);
         }
     }

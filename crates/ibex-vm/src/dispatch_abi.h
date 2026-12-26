@@ -292,7 +292,8 @@ struct VmState {
 #endif
     uint32_t *lean_sp, *lean_base, *lean_end; uintptr_t lean_limit; const void *lean_owner; uint32_t lean_deep_chain; uintptr_t native_low, native_reserve;
 #ifdef IBEX_HOST_ASYNC_CONTEXT
-    uint32_t async_context_atom;
+    /* Bit 0: async context active (1 when set). Bit 31: promise hooks active. */
+    uint32_t async_context_flags;
 #endif
 #ifdef IBEX_SSA_ABI
     const struct AotEditRow *aot_edit_rows;

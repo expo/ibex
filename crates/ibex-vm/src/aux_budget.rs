@@ -196,6 +196,11 @@ impl Vm {
             *job = crate::abi::CMicrotaskJob::default();
         }
         self.state.c_microtasks_len = 0;
+        #[cfg(feature = "host-async-context")]
+        {
+            self.deferred_hook_active = false;
+            self.roots.deferred_promise_hook = Value::UNDEFINED;
+        }
     }
 
     /// Flush all C-staged `AwaitPromiseThen(572)` microtasks into `roots.microtasks` in strict FIFO order.

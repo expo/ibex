@@ -79,6 +79,7 @@ pub(crate) fn alloc_promise_with_resolvers(
     let total = p_sz + nf_sz * 2;
     let empty_str = vm.roots.empty_str;
     if vm.can_nursery_bump()
+        && !crate::promise::promise_hooks_active(vm)
         && !empty_str.is_null()
         && vm.state.nursery_ptr.checked_add(total).is_some_and(|n| n <= vm.state.nursery_end)
     {

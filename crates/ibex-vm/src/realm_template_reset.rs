@@ -635,6 +635,10 @@ impl Vm {
                 subsystems: _subsystems_preserved,
                 host_seam_registry,
                 host_ext: _host_ext_preserved,
+                #[cfg(feature = "host-async-context")]
+                promise_hook_mask,
+                #[cfg(feature = "host-async-context")]
+                deferred_hook_active,
                 #[cfg(feature = "jit")]
                 jit_compile_hook: _jit_compile_preserved,
                 #[cfg(feature = "jit")]
@@ -649,6 +653,11 @@ impl Vm {
                 host_native_state: _host_native_state_cleared,
             } = self;
             *host_seam_registry = None;
+            #[cfg(feature = "host-async-context")]
+            {
+                *promise_hook_mask = 0;
+                *deferred_hook_active = false;
+            }
             *lazy_globals_mask = 0;
             #[cfg(feature = "aot-census")]
             aot_census.clear();
@@ -698,6 +707,12 @@ impl Vm {
                 rejection_events,
                 #[cfg(feature = "host-async-context")]
                 left_context,
+                #[cfg(feature = "host-async-context")]
+                deferred_promise_hook,
+                #[cfg(feature = "host-async-context")]
+                promise_hook_fn,
+                #[cfg(feature = "host-async-context")]
+                async_context_fn,
                 last_throw_exc,
                 template_cache: _template_cache_cleared,
                 template_cache_bytes: _template_cache_bytes_cleared,
@@ -740,6 +755,9 @@ impl Vm {
             {
                 *rejection_events = None;
                 *left_context = Value::UNDEFINED;
+                *deferred_promise_hook = Value::UNDEFINED;
+                *promise_hook_fn = Value::UNDEFINED;
+                *async_context_fn = Value::UNDEFINED;
             }
             *unhandled_rejections_overflow = 0;
             console_state.clear();
@@ -896,6 +914,10 @@ impl Vm {
         self.state.fast_ext_ctx = core::ptr::null_mut();
         self.state.fast_ext_mod_id = u32::MAX;
         self.state.fast_ext_guards = 0;
+        #[cfg(feature = "host-async-context")]
+        {
+            self.state.async_context_flags = 0;
+        }
         if !self.modules.is_empty() {
             self.activate_module(tmpl.active_module);
         } else {
@@ -1216,4 +1238,47 @@ fn template_reset_preserves_second_jit_loops_array_with_lazy_strings() {
         table[nf + str_fid].entry.is_some(),
         "loop entry in second array (fid >= num_functions) must be preserved"
     );
+}
+
+#[cfg(all(test, feature = "host-async-context"))]
+#[test]
+fn template_reset_clears_async_context_flags_and_hooks() {
+    let cfg = || crate::VmConfig {
+        lockdown: false,
+        ..crate::VmConfig::default()
+    };
+    let mut vm = Vm::new(cfg()).unwrap();
+    let tmpl = vm.capture_realm_template().unwrap();
+
+    let setup = ibex_compile::compile_source(
+        "globalThis.disp = (fn, v) => fn(v); globalThis.hook = () => {};",
+        &ibex_compile::CompileOptions::default(),
+    )
+    .unwrap();
+    vm.run_module(setup).unwrap();
+    let disp = vm.get_global("disp");
+    let hook = vm.get_global("hook");
+    crate::promise::set_async_context(&mut vm, disp);
+    crate::promise::set_promise_hook(&mut vm, hook, 0x0f);
+    assert_ne!(vm.state.async_context_flags, 0);
+    assert!(crate::promise::promise_hooks_active(&vm));
+    assert!(crate::promise::current_async_context(&vm).is_some());
+
+    vm.reset_from_template(&tmpl).unwrap();
+    assert_eq!(vm.state.async_context_flags, 0);
+    assert!(!crate::promise::promise_hooks_active(&vm));
+    assert!(crate::promise::current_async_context(&vm).is_none());
+    assert!(vm.roots.async_context_fn.is_undefined());
+    assert!(vm.roots.promise_hook_fn.is_undefined());
+    assert_eq!(vm.promise_hook_mask, 0);
+    assert!(!vm.deferred_hook_active);
+
+    let after = ibex_compile::compile_source(
+        "globalThis.out = 0; Promise.resolve(21).then(v => { globalThis.out = v * 2; });",
+        &ibex_compile::CompileOptions::default(),
+    )
+    .unwrap();
+    vm.run_module(after).unwrap();
+    vm.drain_microtasks().unwrap();
+    assert_eq!(vm.get_global("out").as_f64(), Some(42.0));
 }
