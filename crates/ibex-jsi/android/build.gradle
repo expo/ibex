@@ -1,0 +1,72 @@
+apply plugin: "com.android.library"
+apply plugin: "org.jetbrains.kotlin.android"
+
+def safeExtGet(String prop, Object fallback) {
+  return rootProject.ext.has(prop) ? rootProject.ext.get(prop) : fallback
+}
+
+def prebuiltDir = new File(projectDir, "prebuilt")
+def supportedAbis = ["arm64-v8a", "armeabi-v7a", "x86_64", "x86"]
+def availableAbis = supportedAbis.findAll { abi ->
+  new File(prebuiltDir, "$abi/libibex_jsi.a").isFile()
+}
+
+def requestedAbisProp = findProperty("reactNativeArchitectures")
+def requestedAbis = requestedAbisProp
+  ? requestedAbisProp.toString().split(",").collect { it.trim() }.findAll { !it.isEmpty() }
+  : availableAbis
+def activeAbis = availableAbis.intersect(requestedAbis)
+
+if (activeAbis.isEmpty()) {
+  throw new GradleException(
+    "No prebuilt libibex_jsi.a found under ${prebuiltDir} for ABIs ${requestedAbis}. " +
+    "Run `./crates/ibex-jsi/scripts/build-android.sh` first."
+  )
+}
+
+android {
+  namespace "dev.expo.ibex.jsi"
+
+  compileSdk safeExtGet("compileSdkVersion", 35)
+  if (rootProject.ext.has("ndkVersion")) {
+    ndkVersion rootProject.ext.ndkVersion
+  }
+
+  defaultConfig {
+    minSdk safeExtGet("minSdkVersion", 24)
+    consumerProguardFiles "consumer-rules.pro"
+
+    ndk {
+      abiFilters(*activeAbis)
+    }
+
+    externalNativeBuild {
+      cmake {
+        arguments "-DANDROID_STL=c++_shared"
+      }
+    }
+  }
+
+  buildFeatures {
+    prefab true
+  }
+
+  externalNativeBuild {
+    cmake {
+      path "src/main/jni/CMakeLists.txt"
+    }
+  }
+
+  compileOptions {
+    sourceCompatibility JavaVersion.VERSION_17
+    targetCompatibility JavaVersion.VERSION_17
+  }
+
+  kotlinOptions {
+    jvmTarget = "17"
+  }
+}
+
+dependencies {
+  implementation("com.facebook.react:react-android")
+}
