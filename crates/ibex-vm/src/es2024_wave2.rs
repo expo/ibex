@@ -643,6 +643,14 @@ pub(crate) fn builtin_array_concat(
     Ok(scope.get(h_out))
 }
 
+/// An element that an array holds itself, with nothing for a script to observe in reading it.
+pub(crate) fn own_plain_elem(vm: &Vm, value: Value, index: u64) -> Option<Value> {
+    let array = crate::array_generic::is_array_cell(vm, value)?;
+    // SAFETY: the kind was just checked.
+    let plain = unsafe { (*vm.heap.ptr_to_raw(array).cast::<ibex_heap::ArrayCell>()).props }.is_null();
+    crate::array::array_get_dense(vm, array, usize::try_from(index).ok()?).filter(|_| plain)
+}
+
 /// ES2024 §23.1.3.13.1 `FlattenIntoArray`.
 fn flatten_into_array(
     vm: &mut Vm,
@@ -657,24 +665,29 @@ fn flatten_into_array(
     let h_tgt = scope.root(target);
     let h_src = scope.root(source);
     let h_map = mapper_fn.map(|(f, t)| (scope.root(f), scope.root(t)));
+    let fast = mapper_fn.and_then(|(f, _)| crate::array::resolve_fast_closure(scope.vm(), f));
     let mut target_index = start;
     for source_index in 0..source_len {
         if (source_index & 1023) == 1023 {
             scope.vm().charge_runtime_fuel(1024).map_err(|_| Value::UNDEFINED)?;
         }
+        let mut scope = scope.sub_scope();
         let s = scope.get(h_src);
-        if !crate::array_generic::elem_has(scope.vm(), s, source_index)? {
-            continue;
-        }
-        let s = scope.get(h_src);
-        let mut elem = crate::array_generic::elem_get(scope.vm(), s, source_index)?;
+        let mut elem = if let Some(own) = own_plain_elem(scope.vm_ref(), s, source_index) {
+            own
+        } else {
+            if !crate::array_generic::elem_has(scope.vm(), s, source_index)? {
+                continue;
+            }
+            let s = scope.get(h_src);
+            crate::array_generic::elem_get(scope.vm(), s, source_index)?
+        };
         if let Some((hf, ht)) = h_map {
             let f = scope.get(hf);
             let t = scope.get(ht);
             let s = scope.get(h_src);
-            elem = scope
-                .vm()
-                .call_value(f, t, &[elem, Value::from_f64(source_index as f64), s])?;
+            let args = [elem, Value::from_f64(source_index as f64), s];
+            elem = crate::array::call_iter_cb(scope.vm(), fast, f, t, &args)?;
         }
         let h_el = scope.root(elem);
         let should_flatten = if depth > 0.0 {
@@ -686,6 +699,14 @@ fn flatten_into_array(
             let el = scope.get(h_el);
             let el_len = crate::array_generic::to_length(scope.vm(), el)?;
             let next_depth = if depth.is_infinite() { depth } else { depth - 1.0 };
+            // Whole blocks pay for finding out whether they can move at once.
+            if next_depth <= 0.0 && el_len >= 16 {
+                let (dst, src) = (h_tgt.index(), h_el.index());
+                if crate::array_bulk::concat(scope.vm(), dst, src, target_index)? {
+                    target_index += el_len;
+                    continue;
+                }
+            }
             let tgt = scope.get(h_tgt);
             let el = scope.get(h_el);
             target_index =

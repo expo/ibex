@@ -1098,11 +1098,8 @@ pub fn builtin_object_from_entries(vm: &mut Vm, iterable: Value) -> Result<Value
         .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
     let h_out = scope.root(Value::from_object(out_obj));
 
-    let a_done = scope.vm().roots.atoms.intern("done");
-    let a_val = scope.vm().roots.atoms.intern("value");
     let a0 = scope.vm().roots.atoms.intern("0");
     let a1 = scope.vm().roots.atoms.intern("1");
-    let a_ret = scope.vm().roots.atoms.intern("return");
 
     let mut steps = 0usize;
     loop {
@@ -1119,19 +1116,9 @@ pub fn builtin_object_from_entries(vm: &mut Vm, iterable: Value) -> Result<Value
         let mut iter_scope = scope.sub_scope();
         let nf = iter_scope.get_local(h_next).value();
         let it = iter_scope.get_local(h_iter).value();
-        let step = iter_scope.vm().call_value(nf, it, &[])?;
-        if !step.is_object() {
-            return Err(iter_scope
-                .vm()
-                .make_type_error("Iterator result is not an object"));
-        }
-        let h_step = iter_scope.root(step);
-        let done_v = get_prop_result(iter_scope.vm(), step, a_done, None)?;
-        if unsafe { value_to_bool(iter_scope.vm_ref().heap.cage_base(), done_v) } {
+        let Some(entry) = crate::collections::collections_builtins::iter_step_value(iter_scope.vm(), it, nf)? else {
             break;
-        }
-        let sv = iter_scope.get_local(h_step).value();
-        let entry = get_prop_result(iter_scope.vm(), sv, a_val, None)?;
+        };
         let h_entry = iter_scope.root(entry);
 
         let body_res: Result<(), Value> = (|| {
@@ -1142,10 +1129,16 @@ pub fn builtin_object_from_entries(vm: &mut Vm, iterable: Value) -> Result<Value
                     .make_type_error("Iterator value is not an entry object"));
             }
             let e_val = e.value();
-            let k = get_prop_result(iter_scope.vm(), e_val, a0, None)?;
+            let k = match crate::es2024_wave2::own_plain_elem(iter_scope.vm_ref(), e_val, 0) {
+                Some(k) => k,
+                None => get_prop_result(iter_scope.vm(), e_val, a0, None)?,
+            };
             let h_k = iter_scope.root(k);
             let e2 = iter_scope.get_local(h_entry).value();
-            let v = get_prop_result(iter_scope.vm(), e2, a1, None)?;
+            let v = match crate::es2024_wave2::own_plain_elem(iter_scope.vm_ref(), e2, 1) {
+                Some(v) => v,
+                None => get_prop_result(iter_scope.vm(), e2, a1, None)?,
+            };
             let h_v = iter_scope.root(v);
             let kv = iter_scope.get_local(h_k).value();
             let atom = to_property_key_atom(iter_scope.vm(), kv)?;
@@ -1157,20 +1150,8 @@ pub fn builtin_object_from_entries(vm: &mut Vm, iterable: Value) -> Result<Value
         })();
 
         if let Err(err) = body_res {
-            let h_err = iter_scope.root(err);
             let it = iter_scope.get_local(h_iter).value();
-            iter_scope.vm().state.exception = Value::UNDEFINED;
-            iter_scope.vm().roots.pending_exception = Value::UNDEFINED;
-            if let Ok(ret_fn) = get_prop_result(iter_scope.vm(), it, a_ret, None)
-                && !ret_fn.is_undefined()
-                && !ret_fn.is_null()
-            {
-                let it2 = iter_scope.get_local(h_iter).value();
-                let _ = iter_scope.vm().call_value(ret_fn, it2, &[]);
-                iter_scope.vm().state.exception = Value::UNDEFINED;
-                iter_scope.vm().roots.pending_exception = Value::UNDEFINED;
-            }
-            return Err(iter_scope.get_local(h_err).value());
+            return Err(crate::collections::collections_builtins::iter_close_abrupt(iter_scope.vm(), it, err));
         }
     }
     Ok(scope.get_local(h_out).value())
