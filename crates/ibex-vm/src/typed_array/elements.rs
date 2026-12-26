@@ -11,8 +11,6 @@ use super::*;
 trait Element: Copy {
     fn number(self) -> f64;
     fn from_number(n: f64) -> Self;
-    /// Ascending, with `-0` before `+0` and `NaN` last.
-    fn sort(items: &mut [Self]);
 }
 
 macro_rules! integer_element {
@@ -25,9 +23,6 @@ macro_rules! integer_element {
             #[inline(always)]
             fn from_number(n: f64) -> Self {
                 to_int32(n) as $t
-            }
-            fn sort(items: &mut [Self]) {
-                items.sort_unstable();
             }
         }
     )*};
@@ -45,14 +40,6 @@ macro_rules! float_element {
             fn from_number(n: f64) -> Self {
                 $from(n)
             }
-            fn sort(items: &mut [Self]) {
-                items.sort_unstable_by(|a, b| {
-                    let (a, b) = (a.number(), b.number());
-                    a.is_nan().cmp(&b.is_nan()).then_with(|| {
-                        if a.is_nan() { core::cmp::Ordering::Equal } else { a.total_cmp(&b) }
-                    })
-                });
-            }
         }
     };
 }
@@ -63,7 +50,7 @@ float_element!(f32, |x| x as f64, |n| n as f32);
 float_element!(f64, |x| x, |n| n);
 float_element!(Half, |x: Half| half::unpack(x.0), |n| Half(half::pack(n)));
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy)]
 #[repr(transparent)]
 struct Clamped(u8);
 impl Element for Clamped {
@@ -74,9 +61,6 @@ impl Element for Clamped {
     #[inline(always)]
     fn from_number(n: f64) -> Self {
         Self(n.clamp(0.0, 255.0).round_ties_even() as u8)
-    }
-    fn sort(items: &mut [Self]) {
-        items.sort_unstable();
     }
 }
 
@@ -173,15 +157,31 @@ fn load_range(vm: &Vm, ptr: HeapPtr32, first: usize, out: &mut [f64]) -> bool {
     }, false)
 }
 
-/// The first `len` numbers. One that can't be read any more is `NaN`, as `undefined` would be.
-pub(crate) fn numbers(vm: &Vm, ptr: HeapPtr32, len: usize) -> Vec<f64> {
-    let mut out = vec![0.0; len];
-    if !load_range(vm, ptr, 0, &mut out) {
+/// Read the numbers from index `first` on. One that can't be read any more is `NaN`, as
+/// `undefined` would be.
+fn read_numbers(vm: &Vm, ptr: HeapPtr32, first: usize, out: &mut [f64]) {
+    if !load_range(vm, ptr, first, out) {
         for (i, n) in out.iter_mut().enumerate() {
-            *n = typed_array_get_f64(vm, ptr, i);
+            *n = typed_array_get_f64(vm, ptr, first + i);
         }
     }
+}
+
+/// The first `len` numbers.
+pub(crate) fn numbers(vm: &Vm, ptr: HeapPtr32, len: usize) -> Vec<f64> {
+    let mut out = vec![0.0; len];
+    read_numbers(vm, ptr, 0, &mut out);
     out
+}
+
+/// Pass the first `len` numbers to `each` in short ranges, without a copy of them all.
+pub(crate) fn for_ranges(vm: &Vm, ptr: HeapPtr32, len: usize, mut each: impl FnMut(usize, &[f64])) {
+    let mut chunk = [0.0; 128];
+    for at in (0..len).step_by(chunk.len()) {
+        let chunk = &mut chunk[..(len - at).min(128)];
+        read_numbers(vm, ptr, at, chunk);
+        each(at, chunk);
+    }
 }
 
 /// Store numbers from index `first` on, leaving out those that the view doesn't cover.
@@ -203,16 +203,7 @@ pub(crate) fn store_numbers(vm: &Vm, ptr: HeapPtr32, first: usize, numbers: &[f6
 
 /// Copy `count` numbers between arrays that share no buffer.
 pub(crate) fn convert(vm: &Vm, src: HeapPtr32, dst: HeapPtr32, first: usize, count: usize) {
-    let mut chunk = [0.0; 128];
-    for at in (0..count).step_by(chunk.len()) {
-        let chunk = &mut chunk[..(count - at).min(128)];
-        if !load_range(vm, src, at, chunk) {
-            for (i, n) in chunk.iter_mut().enumerate() {
-                *n = typed_array_get_f64(vm, src, at + i);
-            }
-        }
-        store_numbers(vm, dst, first + at, chunk);
-    }
+    for_ranges(vm, src, count, |at, chunk| store_numbers(vm, dst, first + at, chunk));
 }
 
 /// `false` if nothing was stored.
@@ -231,9 +222,11 @@ pub(crate) fn fill(vm: &Vm, ptr: HeapPtr32, first: usize, count: usize, n: f64) 
     }, false)
 }
 
-/// The first (or last) index in `range` for which `found` is true.
-fn position(vm: &Vm, ptr: HeapPtr32, range: core::ops::Range<usize>, last: bool, found: impl Fn(f64) -> bool) -> Option<usize> {
+/// The first (or last) index in `range` of a number, compared with `===`. `NaN` finds a `NaN`.
+pub(crate) fn index_of(vm: &Vm, ptr: HeapPtr32, range: core::ops::Range<usize>, last: bool, target: f64) -> Option<usize> {
     const CHUNK: usize = 64;
+    let nan = target.is_nan();
+    let found = |n: f64| (n == target) | (nan & n.is_nan());
     let ta = view(vm, ptr);
     let Some(p) = readable(vm, ta, range.start, range.len()) else {
         let mut range = range;
@@ -243,26 +236,18 @@ fn position(vm: &Vm, ptr: HeapPtr32, range: core::ops::Range<usize>, last: bool,
     by_kind!(ta.header.aux(), E => {
         // SAFETY: `p` is readable for the whole range.
         let hit = |i: usize| found(unsafe { p.cast::<E>().add(i).read_unaligned() }.number());
-        // Without a way out in the middle, the compiler can test a chunk with vector instructions.
-        let any = |chunk: core::ops::Range<usize>| chunk.fold(false, |any, i| any | hit(i));
         let (len, chunks) = (range.len(), range.len().div_ceil(CHUNK));
-        let within = |c: usize| c * CHUNK..((c + 1) * CHUNK).min(len);
-        let at = if last {
-            (0..chunks).rfind(|&c| any(within(c))).and_then(|c| within(c).rfind(|&i| hit(i)))
-        } else {
-            (0..chunks).find(|&c| any(within(c))).and_then(|c| within(c).find(|&i| hit(i)))
-        };
-        at.map(|i| range.start + i)
+        for c in 0..chunks {
+            let c = if last { chunks - 1 - c } else { c };
+            let mut within = c * CHUNK..((c + 1) * CHUNK).min(len);
+            // Without a way out in the middle, the compiler can test a chunk with vector instructions.
+            if within.clone().fold(false, |any, i| any | hit(i)) {
+                let at = if last { within.rfind(|&i| hit(i)) } else { within.find(|&i| hit(i)) };
+                return at.map(|i| range.start + i);
+            }
+        }
+        None
     }, None)
-}
-
-/// Where a number is, compared with `===`.
-pub(crate) fn index_of(vm: &Vm, ptr: HeapPtr32, range: core::ops::Range<usize>, last: bool, target: f64) -> Option<usize> {
-    position(vm, ptr, range, last, |n| n == target)
-}
-
-pub(crate) fn has_nan(vm: &Vm, ptr: HeapPtr32, range: core::ops::Range<usize>) -> bool {
-    position(vm, ptr, range, false, f64::is_nan).is_some()
 }
 
 /// Reverse all `len` elements of any kind in place. `false` if nothing was changed.
@@ -288,21 +273,28 @@ pub(crate) fn reverse(vm: &Vm, ptr: HeapPtr32, len: usize) -> bool {
 /// Sort the first `len` numbers in place. `false` if nothing was changed.
 pub(crate) fn sort(vm: &Vm, ptr: HeapPtr32, len: usize) -> bool {
     let ta = view(vm, ptr);
-    let Some(p) = writable(vm, ta, 0, len) else {
+    if matches!(ta.header.aux(), 9 | 10) || writable(vm, ta, 0, len).is_none() {
         return false;
-    };
-    by_kind!(ta.header.aux(), E => {
-        // SAFETY: `p` is readable and writable for `len` elements.
-        let mut items: Vec<E> = (0..len).map(|i| unsafe { p.cast::<E>().add(i).read_unaligned() }).collect();
-        E::sort(&mut items);
-        for (i, item) in items.into_iter().enumerate() {
-            unsafe { p.cast::<E>().add(i).write_unaligned(item) };
-        }
-        true
-    }, false)
+    }
+    let mut items = numbers(vm, ptr, len);
+    sort_numbers(&mut items);
+    store_numbers(vm, ptr, 0, &items);
+    true
 }
 
-/// Sort a copy that no script can see.
+/// Sort a copy that no script can see: ascending, with `-0` before `+0` and `NaN` last.
 pub(crate) fn sort_numbers(items: &mut [f64]) {
-    f64::sort(items);
+    // As an integer, a number sorts by its size once the other bits of a negative one are flipped.
+    // So one sort does for every kind, and BigInt arrays already bring it.
+    let flip = |bits: i64| bits ^ ((bits >> 63) as u64 >> 1) as i64;
+    // SAFETY: an `i64` has the size and alignment of an `f64`, and any bits are valid for both.
+    let keys = unsafe { core::slice::from_raw_parts_mut(items.as_mut_ptr().cast::<i64>(), items.len()) };
+    for key in keys.iter_mut() {
+        let n = f64::from_bits(*key as u64);
+        *key = flip(if n.is_nan() { f64::NAN.to_bits() as i64 & i64::MAX } else { *key });
+    }
+    keys.sort_unstable();
+    for key in keys.iter_mut() {
+        *key = flip(*key);
+    }
 }
