@@ -58,28 +58,40 @@ std::u16string withoutPunctuation(std::u16string_view text, CFCharacterSetRef pu
   return result;
 }
 
+/// A surrogate can be a part of a mark.
+bool canBeMark(char16_t unit) {
+  static const auto marks = CFCharacterSetGetPredefined(kCFCharacterSetNonBase);
+  return unit >= 0x300 &&
+      (CFCharacterSetIsCharacterMember(marks, unit) || CFStringIsSurrogateHighCharacter(unit) ||
+       CFStringIsSurrogateLowCharacter(unit));
+}
+
 /// Without a mark, the text cannot have marks in a wrong order.
 bool hasMarks(std::u16string_view text) {
-  static const auto marks = CFCharacterSetGetPredefined(kCFCharacterSetNonBase);
-  return std::any_of(text.begin(), text.end(), [](char16_t unit) {
-    return unit >= 0x300 &&
-        (CFCharacterSetIsCharacterMember(marks, unit) || CFStringIsSurrogateHighCharacter(unit));
-  });
+  return std::any_of(text.begin(), text.end(), canBeMark);
 }
 
 /// Puts the marks of each letter in the canonical order. CoreFoundation does not ask ICU to do it.
+/// `CFStringNormalize` needs quadratic time if the text gets longer, so it gets short pieces. No
+/// piece ends before a mark.
 std::u16string decomposed(std::u16string_view text) {
-  const CFOwned<CFMutableStringRef> string(CFStringCreateMutable(nullptr, 0));
-  CFStringAppendCharacters(
-      string.get(),
-      reinterpret_cast<const UniChar*>(text.data()),
-      static_cast<CFIndex>(text.size()));
-  CFStringNormalize(string.get(), kCFStringNormalizationFormD);
-  std::u16string result(static_cast<size_t>(CFStringGetLength(string.get())), u'\0');
-  CFStringGetCharacters(
-      string.get(),
-      CFRangeMake(0, static_cast<CFIndex>(result.size())),
-      reinterpret_cast<UniChar*>(result.data()));
+  std::u16string result;
+  while (!text.empty()) {
+    size_t size = std::min<size_t>(text.size(), 256);
+    while (size < text.size() && canBeMark(text[size])) {
+      ++size;
+    }
+    const CFOwned<CFMutableStringRef> piece(CFStringCreateMutable(nullptr, 0));
+    CFStringAppendCharacters(
+        piece.get(), reinterpret_cast<const UniChar*>(text.data()), static_cast<CFIndex>(size));
+    CFStringNormalize(piece.get(), kCFStringNormalizationFormD);
+    const CFIndex length = CFStringGetLength(piece.get());
+    const size_t start = result.size();
+    result.resize(start + static_cast<size_t>(length));
+    CFStringGetCharacters(
+        piece.get(), CFRangeMake(0, length), reinterpret_cast<UniChar*>(result.data() + start));
+    text.remove_prefix(size);
+  }
   return result;
 }
 
