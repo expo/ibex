@@ -26,18 +26,19 @@ using CaseFirst = IbexCollatorOptions::CaseFirst;
 constexpr std::u16string_view kLowest = u"\uFFFE";
 constexpr std::u16string_view kLowestWithAccent = u"\uFFFE\u0300";
 
+/// Replaces the punctuation with a character that ICU ignores, because it must still end a number:
+/// `1.10` is not 110.
 std::u16string withoutPunctuation(std::u16string_view text) {
   static const auto punctuation = CFCharacterSetGetPredefined(kCFCharacterSetPunctuation);
   static const auto space = CFCharacterSetGetPredefined(kCFCharacterSetWhitespaceAndNewline);
-  std::u16string kept;
-  kept.reserve(text.size());
-  for (const char16_t unit : text) {
-    if (!CFCharacterSetIsCharacterMember(punctuation, unit) &&
-        !CFCharacterSetIsCharacterMember(space, unit)) {
-      kept.push_back(unit);
+  std::u16string result(text);
+  for (char16_t& unit : result) {
+    if (CFCharacterSetIsCharacterMember(punctuation, unit) ||
+        CFCharacterSetIsCharacterMember(space, unit)) {
+      unit = u'\u0001';
     }
   }
-  return kept;
+  return result;
 }
 
 /// CoreFoundation is correct only if all differences count. Its options to ignore the case or the
@@ -81,19 +82,28 @@ class AppleCollator final : public IbexCollator {
       std::u16string_view higher,
       std::u16string_view left,
       std::u16string_view right) const {
-    const auto join = [](std::u16string_view text, std::u16string_view ending) {
-      return std::u16string(text).append(ending);
-    };
-    if (compareAll(join(left, lower), join(right, higher), 0) > 0) {
+    if (compareAll(left, right, 0, lower, higher) > 0) {
       return 1;
     }
-    return compareAll(join(left, higher), join(right, lower), 0) < 0 ? -1 : 0;
+    return compareAll(left, right, 0, higher, lower) < 0 ? -1 : 0;
   }
 
+  /// CoreFoundation skips a common prefix, also if it ends inside a letter, and gives ICU only the
+  /// rest. The first characters added here are different, so ICU gets the whole strings. It ignores
+  /// these characters.
   int compareAll(
       std::u16string_view left,
       std::u16string_view right,
-      CFStringCompareFlags flags) const {
+      CFStringCompareFlags flags,
+      std::u16string_view leftEnding = {},
+      std::u16string_view rightEnding = {}) const {
+    const auto join = [](char16_t first, std::u16string_view text, std::u16string_view ending) {
+      std::u16string joined;
+      joined.reserve(1 + text.size() + ending.size());
+      return joined.append(1, first).append(text).append(ending);
+    };
+    const auto leftText = join(u'\u0001', left, leftEnding);
+    const auto rightText = join(u'\u0002', right, rightEnding);
     const auto view = [](std::u16string_view text) {
       return CFOwned<CFStringRef>(CFStringCreateWithCharactersNoCopy(
           nullptr,
@@ -101,8 +111,8 @@ class AppleCollator final : public IbexCollator {
           static_cast<CFIndex>(text.size()),
           kCFAllocatorNull));
     };
-    const auto a = view(left);
-    const auto b = view(right);
+    const auto a = view(leftText);
+    const auto b = view(rightText);
     if (!a || !b) {
       return left.compare(right);
     }

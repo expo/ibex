@@ -8,7 +8,7 @@ namespace {
 using CreateCollatorFn = decltype(IbexRuntimeConfig::createCollator);
 
 /// `context` is the address of the function from the config.
-void* createCollator(void* context, const IbexJsiCollatorOptions* options) {
+void* createCollator(void* context, const IbexJsiCollatorOptions* options) noexcept {
   using Sensitivity = IbexCollatorOptions::Sensitivity;
   using CaseFirst = IbexCollatorOptions::CaseFirst;
   constexpr Sensitivity kSensitivities[] = {

@@ -1386,6 +1386,9 @@ void testAppleCollator() {
   assert(compare({.locale = "en"}, u"\u00E9", u"e\u0301") == 0);
   assert(compare({.locale = "en"}, u"", u"") == 0);
   assert(compare({.locale = "en"}, u"\xD83D", u"a") != 0);
+  // The common prefix ends inside a letter.
+  assert(compare({.locale = "ko"}, u"사과", u"산") == -1);
+  assert(compare({.locale = "zh"}, u"José", u"Jose") == -1);
 
   using CaseFirst = ibex::IbexCollatorOptions::CaseFirst;
   assert(compare({.locale = "en"}, u"a", u"A") == -1);
@@ -1396,8 +1399,11 @@ void testAppleCollator() {
   assert(compare({.locale = "da", .caseFirst = CaseFirst::Upper}, u"a", u"A") == 1);
   assert(compare({.locale = "en"}, u"a10", u"a2") == -1);
   assert(compare({.locale = "en", .numeric = true}, u"a10", u"a2") == 1);
+  assert(compare({.locale = "en", .numeric = true}, u"2", u"18446744073709551617") == -1);
   assert(compare({.locale = "en"}, u"a-b", u"ab") == -1);
   assert(compare({.locale = "en", .ignorePunctuation = true}, u"a - b", u"ab") == 0);
+  assert(
+      compare({.locale = "en", .numeric = true, .ignorePunctuation = true}, u"1.10", u"2") == -1);
 
   // `ñ` is a letter in Spanish, and `n` with an accent in English.
   constexpr struct {
