@@ -1385,6 +1385,9 @@ void testAppleCollator() {
   assert(compare({.locale = "de-u-co-phonebk"}, u"Äa", u"Ad") == 1);
   assert(compare({.locale = "en"}, u"\u00E9", u"e\u0301") == 0);
   assert(compare({.locale = "yo"}, u"e\u0301\u0323", u"\u1EB9\u0301") == 0);
+  // The marks are at the end of a piece of 256 units.
+  const std::u16string piece(254, u'a');
+  assert(compare({.locale = "yo"}, piece + u"e\u0301\u0323", piece + u"\u1EB9\u0301") == 0);
   assert(compare({.locale = "en"}, u"", u"") == 0);
   assert(compare({.locale = "en"}, u"\xD83D", u"a") != 0);
   // The common prefix ends inside a letter.
