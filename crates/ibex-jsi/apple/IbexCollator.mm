@@ -2,8 +2,10 @@
 
 #include <CoreFoundation/CoreFoundation.h>
 
+#include <algorithm>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <type_traits>
 
 namespace facebook::ibex {
@@ -22,22 +24,62 @@ using CFOwned = std::unique_ptr<std::remove_pointer_t<T>, Release>;
 using Sensitivity = IbexCollatorOptions::Sensitivity;
 using CaseFirst = IbexCollatorOptions::CaseFirst;
 
-/// U+FFFE has the lowest weight of all characters. U+0300 after it is only an accent.
+/// U+FFFE has the lowest weight of all characters. U+0300 after it is only an accent. The order for
+/// `base` is not consistent if the text itself has U+FFFE, which is not a character.
 constexpr std::u16string_view kLowest = u"\uFFFE";
 constexpr std::u16string_view kLowestWithAccent = u"\uFFFE\u0300";
 
+/// The characters that `ignorePunctuation` ignores.
+CFOwned<CFCharacterSetRef> createPunctuation(std::string_view locale) {
+  CFOwned<CFMutableCharacterSetRef> set(CFCharacterSetCreateMutableCopy(
+      nullptr, CFCharacterSetGetPredefined(kCFCharacterSetPunctuation)));
+  CFCharacterSetUnion(set.get(), CFCharacterSetGetPredefined(kCFCharacterSetWhitespaceAndNewline));
+  if (locale == "th" || locale.starts_with("th-")) {
+    // Thai also ignores the marks for an abbreviation and for a repeated word.
+    CFCharacterSetAddCharactersInString(set.get(), CFSTR("\u0E2F\u0E46"));
+  }
+  return CFOwned<CFCharacterSetRef>(CFCharacterSetCreateCopy(nullptr, set.get()));
+}
+
 /// Replaces the punctuation with a character that ICU ignores, because it must still end a number:
 /// `1.10` is not 110.
-std::u16string withoutPunctuation(std::u16string_view text) {
-  static const auto punctuation = CFCharacterSetGetPredefined(kCFCharacterSetPunctuation);
-  static const auto space = CFCharacterSetGetPredefined(kCFCharacterSetWhitespaceAndNewline);
+std::u16string withoutPunctuation(std::u16string_view text, CFCharacterSetRef punctuation) {
   std::u16string result(text);
-  for (char16_t& unit : result) {
-    if (CFCharacterSetIsCharacterMember(punctuation, unit) ||
-        CFCharacterSetIsCharacterMember(space, unit)) {
-      unit = u'\u0001';
+  for (size_t i = 0, length = 1; i < result.size(); i += length) {
+    const bool pair = i + 1 < result.size() && CFStringIsSurrogateHighCharacter(result[i]) &&
+        CFStringIsSurrogateLowCharacter(result[i + 1]);
+    length = pair ? 2 : 1;
+    const UTF32Char character =
+        pair ? CFStringGetLongCharacterForSurrogatePair(result[i], result[i + 1]) : result[i];
+    if (CFCharacterSetIsLongCharacterMember(punctuation, character)) {
+      result.replace(i, length, length, u'\u0001');
     }
   }
+  return result;
+}
+
+/// Without a mark, the text cannot have marks in a wrong order.
+bool hasMarks(std::u16string_view text) {
+  static const auto marks = CFCharacterSetGetPredefined(kCFCharacterSetNonBase);
+  return std::any_of(text.begin(), text.end(), [](char16_t unit) {
+    return unit >= 0x300 &&
+        (CFCharacterSetIsCharacterMember(marks, unit) || CFStringIsSurrogateHighCharacter(unit));
+  });
+}
+
+/// Puts the marks of each letter in the canonical order. CoreFoundation does not ask ICU to do it.
+std::u16string decomposed(std::u16string_view text) {
+  const CFOwned<CFMutableStringRef> string(CFStringCreateMutable(nullptr, 0));
+  CFStringAppendCharacters(
+      string.get(),
+      reinterpret_cast<const UniChar*>(text.data()),
+      static_cast<CFIndex>(text.size()));
+  CFStringNormalize(string.get(), kCFStringNormalizationFormD);
+  std::u16string result(static_cast<size_t>(CFStringGetLength(string.get())), u'\0');
+  CFStringGetCharacters(
+      string.get(),
+      CFRangeMake(0, static_cast<CFIndex>(result.size())),
+      reinterpret_cast<UniChar*>(result.data()));
   return result;
 }
 
@@ -52,16 +94,26 @@ class AppleCollator final : public IbexCollator {
             kCFCompareLocalized | kCFCompareNonliteral |
             (options.numeric ? kCFCompareNumerically : 0)),
         sensitivity_(options.sensitivity),
-        ignorePunctuation_(options.ignorePunctuation) {}
+        punctuation_(options.ignorePunctuation ? createPunctuation(options.locale) : nullptr) {}
 
   int compare(std::u16string_view left, std::u16string_view right) noexcept override {
-    if (ignorePunctuation_) {
-      return compareLevel(withoutPunctuation(left), withoutPunctuation(right));
-    }
-    return compareLevel(left, right);
+    std::u16string leftText;
+    std::u16string rightText;
+    return compareLevel(prepare(left, leftText), prepare(right, rightText));
   }
 
  private:
+  /// Returns `text`, or the changed text in `storage`.
+  std::u16string_view prepare(std::u16string_view text, std::u16string& storage) const {
+    if (punctuation_) {
+      text = storage = withoutPunctuation(text, punctuation_.get());
+    }
+    if (hasMarks(text)) {
+      text = storage = decomposed(text);
+    }
+    return text;
+  }
+
   int compareLevel(std::u16string_view left, std::u16string_view right) const {
     if (sensitivity_ == Sensitivity::Variant) {
       return compareAll(left, right, 0);
@@ -124,7 +176,7 @@ class AppleCollator final : public IbexCollator {
   CFOwned<CFLocaleRef> locale_;
   CFStringCompareFlags flags_;
   Sensitivity sensitivity_;
-  bool ignorePunctuation_;
+  CFOwned<CFCharacterSetRef> punctuation_;
 };
 
 } // namespace

@@ -1384,6 +1384,7 @@ void testAppleCollator() {
   assert(compare({.locale = "de"}, u"Äa", u"Ad") == -1);
   assert(compare({.locale = "de-u-co-phonebk"}, u"Äa", u"Ad") == 1);
   assert(compare({.locale = "en"}, u"\u00E9", u"e\u0301") == 0);
+  assert(compare({.locale = "yo"}, u"e\u0301\u0323", u"\u1EB9\u0301") == 0);
   assert(compare({.locale = "en"}, u"", u"") == 0);
   assert(compare({.locale = "en"}, u"\xD83D", u"a") != 0);
   // The common prefix ends inside a letter.
@@ -1402,6 +1403,8 @@ void testAppleCollator() {
   assert(compare({.locale = "en", .numeric = true}, u"2", u"18446744073709551617") == -1);
   assert(compare({.locale = "en"}, u"a-b", u"ab") == -1);
   assert(compare({.locale = "en", .ignorePunctuation = true}, u"a - b", u"ab") == 0);
+  assert(compare({.locale = "en", .ignorePunctuation = true}, u"a\U0001E95Eb", u"ab") == 0);
+  assert(compare({.locale = "th", .ignorePunctuation = true}, u"เด็กๆ", u"เด็ก") == 0);
   assert(
       compare({.locale = "en", .numeric = true, .ignorePunctuation = true}, u"1.10", u"2") == -1);
 
