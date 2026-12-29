@@ -5,8 +5,31 @@
 #include <jsi/jsi.h>
 #include <cstddef>
 #include <memory>
+#include <string>
+#include <string_view>
 
 namespace facebook::ibex {
+
+/// How a collator compares two strings. The values are the same as in `Intl.Collator`.
+struct IbexCollatorOptions {
+  enum class Sensitivity { Base, Accent, Case, Variant };
+  enum class CaseFirst { False, Upper, Lower };
+
+  /// A BCP 47 tag. It can select a special order: `de-u-co-phonebk`, or `de-u-co-search` for a search.
+  std::string locale;
+  Sensitivity sensitivity = Sensitivity::Variant;
+  CaseFirst caseFirst = CaseFirst::False;
+  bool numeric = false;
+  bool ignorePunctuation = false;
+};
+
+class IbexCollator {
+ public:
+  virtual ~IbexCollator() = default;
+
+  /// Returns a negative number, 0 or a positive number.
+  virtual int compare(std::u16string_view left, std::u16string_view right) noexcept = 0;
+};
 
 struct IbexRuntimeConfig {
   /// Maximum heap size in bytes. Pass 0 to use Ibex's default heap limit.
@@ -24,6 +47,13 @@ struct IbexRuntimeConfig {
   /// that runs the script. The function must not throw, and must not use the runtime. Without it the
   /// default locale is `en-US`. The React Native factories for Apple platforms and Android set it.
   size_t (*locale)(char* out, size_t capacity) = nullptr;
+
+  /// Creates a collator for `Intl.Collator` and `localeCompare`, or returns null if the platform has
+  /// none for these options. The runtime calls the function and its collators on the thread that runs
+  /// the script, and deletes the collators at the latest with itself. They must not throw, and must
+  /// not use the runtime. Without the function there is no `Intl.Collator`, and `localeCompare`
+  /// compares the UTF-16 units. The React Native factories for Apple platforms and Android set it.
+  std::unique_ptr<IbexCollator> (*createCollator)(const IbexCollatorOptions& options) = nullptr;
 };
 
 /// Create a new React Native JSI Runtime backed by the Ibex JS/TS VM.

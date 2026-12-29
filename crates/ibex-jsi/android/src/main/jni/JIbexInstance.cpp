@@ -1,5 +1,6 @@
 #include "JIbexInstance.h"
 
+#include "AndroidCollator.h"
 #include "ibex/IbexRuntime.h"
 #include "ibex_jsi.h"
 
@@ -230,6 +231,7 @@ std::unique_ptr<JSRuntime> JIbexInstance::createJSRuntime(
     cfg.maxHeapBytes = maxHeapBytes_;
     cfg.bindToCreatingThread = false;
     cfg.locale = currentLocale;
+    cfg.createCollator = facebook::ibex::createAndroidCollator;
     auto runtime = facebook::ibex::makeIbexRuntime(cfg);
     auto errorProto = runtime->global()
                           .getPropertyAsObject(*runtime, "Error")

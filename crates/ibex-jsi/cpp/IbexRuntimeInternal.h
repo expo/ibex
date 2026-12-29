@@ -1118,6 +1118,8 @@ class IbexRuntime final : public Runtime {
 
   IbexJsiRuntime* rt_{nullptr};
 
+  decltype(IbexRuntimeConfig::createCollator) createCollator_;
+
   const IbexJsiFastView* fv_{nullptr};
 
   uint8_t* cageBase_{nullptr};

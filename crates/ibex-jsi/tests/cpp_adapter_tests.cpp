@@ -4,6 +4,10 @@
 #include "ibex/IbexRuntime.h"
 #include "IbexRuntimeInternal.h"
 
+#ifdef __APPLE__
+#include "IbexCollator.h"
+#endif
+
 #include <jsi/jsi.h>
 
 #include <atomic>
@@ -1316,6 +1320,109 @@ void testHostLocale() {
   std::printf("[pass] testHostLocale\n");
 }
 
+/// Compares the lengths of the strings.
+class LengthCollator final : public ibex::IbexCollator {
+ public:
+  inline static int count = 0;
+
+  LengthCollator() {
+    ++count;
+  }
+
+  ~LengthCollator() override {
+    --count;
+  }
+
+  int compare(std::u16string_view left, std::u16string_view right) noexcept override {
+    return static_cast<int>(left.size()) - static_cast<int>(right.size());
+  }
+};
+
+void testHostCollator() {
+  ibex::IbexRuntimeConfig cfg;
+  cfg.createCollator =
+      [](const ibex::IbexCollatorOptions& options) -> std::unique_ptr<ibex::IbexCollator> {
+    using Options = ibex::IbexCollatorOptions;
+    if (options.locale != "de-AT-u-co-phonebk") {
+      return nullptr;
+    }
+    assert(options.sensitivity == Options::Sensitivity::Accent);
+    assert(options.caseFirst == Options::CaseFirst::Lower);
+    assert(options.numeric && !options.ignorePunctuation);
+    return std::make_unique<LengthCollator>();
+  };
+  auto rt = ibex::makeIbexRuntime(cfg);
+  auto sorted = evalJs(
+      *rt,
+      "var options = { sensitivity: 'accent', caseFirst: 'lower', numeric: true };"
+      "var { compare } = new Intl.Collator('de-AT-u-co-phonebk', options);"
+      "['ööö', '', 'öö'].sort(compare).join() + 'z'.localeCompare('ö')");
+  assert(sorted.asString(*rt).utf8(*rt) == ",öö,ööö-1");
+  assert(LengthCollator::count == 1);
+  rt.reset();
+  assert(LengthCollator::count == 0);
+  std::printf("[pass] testHostCollator\n");
+}
+
+#ifdef __APPLE__
+/// The expected values are those of Node 26.
+void testAppleCollator() {
+  using Sensitivity = ibex::IbexCollatorOptions::Sensitivity;
+  const auto compare = [](const ibex::IbexCollatorOptions& options,
+                          std::u16string_view left,
+                          std::u16string_view right) {
+    auto collator = ibex::createAppleCollator(options);
+    assert(collator);
+    const int order = collator->compare(left, right);
+    assert(collator->compare(right, left) == -order);
+    return order;
+  };
+  assert(compare({.locale = "pl"}, u"łoś", u"lody") == 1);
+  assert(compare({.locale = "pl"}, u"łoś", u"zebra") == -1);
+  assert(compare({.locale = "de"}, u"ä", u"z") == -1);
+  assert(compare({.locale = "sv"}, u"ä", u"z") == 1);
+  assert(compare({.locale = "de"}, u"Äa", u"Ad") == -1);
+  assert(compare({.locale = "de-u-co-phonebk"}, u"Äa", u"Ad") == 1);
+  assert(compare({.locale = "en"}, u"\u00E9", u"e\u0301") == 0);
+  assert(compare({.locale = "en"}, u"", u"") == 0);
+  assert(compare({.locale = "en"}, u"\xD83D", u"a") != 0);
+
+  using CaseFirst = ibex::IbexCollatorOptions::CaseFirst;
+  assert(compare({.locale = "en"}, u"a", u"A") == -1);
+  assert(compare({.locale = "en", .caseFirst = CaseFirst::Upper}, u"a", u"A") == 1);
+  assert(
+      compare({.locale = "de-u-co-phonebk", .caseFirst = CaseFirst::Upper}, u"ä", u"Ä") == 1);
+  assert(compare({.locale = "da"}, u"a", u"A") == -1);
+  assert(compare({.locale = "da", .caseFirst = CaseFirst::Upper}, u"a", u"A") == 1);
+  assert(compare({.locale = "en"}, u"a10", u"a2") == -1);
+  assert(compare({.locale = "en", .numeric = true}, u"a10", u"a2") == 1);
+  assert(compare({.locale = "en"}, u"a-b", u"ab") == -1);
+  assert(compare({.locale = "en", .ignorePunctuation = true}, u"a - b", u"ab") == 0);
+
+  // `ñ` is a letter in Spanish, and `n` with an accent in English.
+  constexpr struct {
+    Sensitivity sensitivity;
+    int accent, letterCase, both, spanish, prefix;
+  } kLevels[] = {
+      {Sensitivity::Base, 0, 0, 0, 1, -1},
+      {Sensitivity::Accent, 1, 0, 1, 1, -1},
+      {Sensitivity::Case, 0, -1, -1, 1, -1},
+      {Sensitivity::Variant, 1, -1, 1, 1, -1},
+  };
+  for (const auto& level : kLevels) {
+    const auto in = [&](const char* locale) {
+      return ibex::IbexCollatorOptions{.locale = locale, .sensitivity = level.sensitivity};
+    };
+    assert(compare(in("en"), u"ñu", u"nu") == level.accent);
+    assert(compare(in("en"), u"nu", u"Nu") == level.letterCase);
+    assert(compare(in("en"), u"ñu", u"Nu") == level.both);
+    assert(compare(in("es"), u"ñu", u"nu") == level.spanish);
+    assert(compare(in("en"), u"ñ", u"nu") == level.prefix);
+  }
+  std::printf("[pass] testAppleCollator\n");
+}
+#endif
+
 } // namespace
 
 int main() {
@@ -1330,6 +1437,10 @@ int main() {
   testInlineFastPaths();
   testHostObjectEnumerationAndExternalMemoryPressure();
   testHostLocale();
+  testHostCollator();
+#ifdef __APPLE__
+  testAppleCollator();
+#endif
   std::printf("ALL C++ ADAPTER TESTS PASSED\n");
   return 0;
 }

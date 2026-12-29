@@ -169,6 +169,39 @@ void ibex_jsi_runtime_destroy(IbexJsiRuntime* rt);
  * thread that runs the script. The function must not throw, and must not use the runtime. */
 typedef size_t (*IbexJsiLocaleFn)(char* out, size_t capacity);
 void ibex_jsi_set_locale_fn(IbexJsiRuntime* rt, IbexJsiLocaleFn locale);
+
+/* The options of `Intl.Collator`. The `locale` has no NUL. It is a BCP 47 tag that can select a
+ * special order: `de-u-co-phonebk`, or `de-u-co-search` for a search. */
+typedef struct {
+  const char* locale;
+  size_t locale_len;
+  uint8_t sensitivity; /* 0 base, 1 accent, 2 case, 3 variant */
+  uint8_t case_first; /* 0 false, 1 upper, 2 lower */
+  bool numeric;
+  bool ignore_punctuation;
+} IbexJsiCollatorOptions;
+
+/* Returns null if the platform has no collator for the options. */
+typedef void* (*IbexJsiCollatorCreateFn)(void* context, const IbexJsiCollatorOptions* options);
+/* Returns a negative number, 0 or a positive number. */
+typedef int32_t (*IbexJsiCollatorCompareFn)(
+    void* collator,
+    const uint16_t* left,
+    size_t left_len,
+    const uint16_t* right,
+    size_t right_len);
+typedef void (*IbexJsiCollatorDestroyFn)(void* collator);
+
+/* Gives `Intl.Collator` and `localeCompare` the collators of the platform. Call it before the first
+ * script. The runtime calls the functions on the thread that runs the script, and destroys all
+ * collators at the latest in `ibex_jsi_runtime_destroy`. The functions must not throw, and must not
+ * use the runtime. If one of them is null, there is no `Intl.Collator`. */
+void ibex_jsi_set_collator_fns(
+    IbexJsiRuntime* rt,
+    void* context,
+    IbexJsiCollatorCreateFn create,
+    IbexJsiCollatorCompareFn compare,
+    IbexJsiCollatorDestroyFn destroy);
 IbexJsiHandleSink* ibex_jsi_runtime_clone_sink(const IbexJsiRuntime* rt);
 void ibex_jsi_sink_release_handle(
     const IbexJsiHandleSink* sink,
