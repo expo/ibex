@@ -195,7 +195,8 @@ typedef void (*IbexJsiCollatorDestroyFn)(void* collator);
 /* Gives `Intl.Collator` and `localeCompare` the collators of the platform. Call it before the first
  * script. The runtime calls the functions on the thread that runs the script, and destroys all
  * collators at the latest in `ibex_jsi_runtime_destroy`. The functions must not throw, and must not
- * use the runtime. If one of them is null, there is no `Intl.Collator`. */
+ * use the runtime. If one of them is null, there is no `Intl.Collator`. A library with the ICU4X data
+ * (`--collator-data`) ignores the functions. */
 void ibex_jsi_set_collator_fns(
     IbexJsiRuntime* rt,
     void* context,

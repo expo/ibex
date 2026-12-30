@@ -52,7 +52,8 @@ struct IbexRuntimeConfig {
   /// none for these options. The runtime calls the function and its collators on the thread that runs
   /// the script, and deletes the collators at the latest with itself. They must not throw, and must
   /// not use the runtime. Without the function there is no `Intl.Collator`, and `localeCompare`
-  /// compares the UTF-16 units. The React Native factories for Apple platforms and Android set it.
+  /// compares the UTF-16 units. The React Native factories for Apple platforms and Android set it. A
+  /// library with the ICU4X data (`--collator-data`) never calls it.
   std::unique_ptr<IbexCollator> (*createCollator)(const IbexCollatorOptions& options) = nullptr;
 };
 

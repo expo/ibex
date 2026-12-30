@@ -60,6 +60,10 @@ if [[ "$WITH_INTL" -eq 1 ]]; then
 fi
 # The order of strings from ICU4X, the same on all devices, instead of the platform (LLP 0038 §7).
 if [[ "$WITH_COLLATOR_DATA" -eq 1 ]]; then
+  if [[ "$WITH_INTL" -eq 0 ]]; then
+    echo "--collator-data needs Intl, so it does not work with --no-intl" >&2
+    exit 1
+  fi
   FEATURES_LIST+=("collator-data")
 fi
 FEATURES_CSV="$(IFS=,; echo "${FEATURES_LIST[*]}")"
