@@ -15,6 +15,7 @@ Prototype React Native JSI (`facebook::jsi::Runtime`) adapter over `ibex-vm`, ta
 ./crates/ibex-jsi/scripts/build-xcframework.sh
 # Pass --no-compiler to omit ibex-compile when shipping precompiled .ibc bytecode only.
 # Pass --with-macos to also include an arm64 macOS slice.
+# Pass --collator-data to sort strings with ICU4X (+1.2 MB) and not with the platform (LLP 0038 §7).
 ```
 
 ## Building `libibex_jsi.a` (Android)
@@ -25,6 +26,7 @@ Supported Android ABIs are `arm64-v8a` and `x86_64`.
 ./crates/ibex-jsi/scripts/build-android.sh
 # Pass --no-compiler to omit ibex-compile when shipping precompiled .ibc bytecode only.
 # Pass --abis arm64-v8a,x86_64 to target specific ABIs (defaults to installed supported targets).
+# Pass --collator-data to sort strings with ICU4X (+1.2 MB) and not with the platform (LLP 0038 §7).
 ```
 
 ## Using in an Expo SDK 59 / React Native 0.89 iOS app

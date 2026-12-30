@@ -5,7 +5,7 @@ set -euo pipefail
 # into crates/ibex-jsi/android/prebuilt/<abi>/libibex_jsi.a.
 #
 # Usage:
-#   ./scripts/build-android.sh [--debug] [--size] [--no-compiler] [--no-intl] [--abis <csv>] [--api <level>]
+#   ./scripts/build-android.sh [--debug] [--size] [--no-compiler] [--no-intl] [--collator-data] [--abis <csv>] [--api <level>]
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CRATE_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -15,6 +15,7 @@ PROFILE="release"
 CARGO_PROFILE_FLAG=(--release)
 WITH_COMPILER=1
 WITH_INTL=1
+WITH_COLLATOR_DATA=0
 ABIS_ARG=""
 ANDROID_API="${ANDROID_API_LEVEL:-24}"
 
@@ -36,6 +37,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --no-intl)
       WITH_INTL=0
+      shift
+      ;;
+    --collator-data)
+      WITH_COLLATOR_DATA=1
       shift
       ;;
     --abis)
@@ -166,6 +171,10 @@ if [[ "$WITH_COMPILER" -eq 1 ]]; then
 fi
 if [[ "$WITH_INTL" -eq 1 ]]; then
   FEATURES_LIST+=("intl")
+fi
+# The order of strings from ICU4X, the same on all devices, instead of the platform (LLP 0038 §7).
+if [[ "$WITH_COLLATOR_DATA" -eq 1 ]]; then
+  FEATURES_LIST+=("collator-data")
 fi
 FEATURES_CSV="$(IFS=,; echo "${FEATURES_LIST[*]}")"
 CARGO_FEATURE_FLAGS=(--no-default-features --features "$FEATURES_CSV")

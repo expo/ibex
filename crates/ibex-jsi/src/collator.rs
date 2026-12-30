@@ -1,5 +1,7 @@
 //! The collators of the platform, for `Intl.Collator` and `localeCompare`.
 //!
+//! With the feature `collator-data`, the engine uses the data of ICU4X, and never calls the host.
+//!
 //! @ref LLP 0038#7-collation — the collation data of ICU4X is large, so the host compares the strings
 use crate::handles::IbexJsiRuntime;
 #[cfg(feature = "intl")]
@@ -43,7 +45,7 @@ pub unsafe extern "C" fn ibex_jsi_set_collator_fns(
     compare: Option<IbexJsiCollatorCompareFn>,
     destroy: Option<IbexJsiCollatorDestroyFn>,
 ) {
-    if rt.is_null() {
+    if rt.is_null() || cfg!(feature = "collator-data") {
         return;
     }
     #[cfg(feature = "intl")]
@@ -204,6 +206,22 @@ mod tests {
         assert!(passed, "{source}");
     }
 
+    #[cfg(feature = "collator-data")]
+    #[test]
+    fn the_host_does_not_compare_strings_with_the_data_of_icu4x() {
+        let log: *mut Log = Box::into_raw(Box::default());
+        let rt = unsafe { crate::ibex_jsi_runtime_create(0) };
+        let (create, compare, destroy) = (Some(create as _), Some(compare as _), Some(destroy as _));
+        unsafe { ibex_jsi_set_collator_fns(rt, log.cast(), create, compare, destroy) };
+        check(rt, "['żaba', 'łoś', 'zebra', 'lody'].sort(new Intl.Collator('pl').compare).join() === 'lody,łoś,zebra,żaba'");
+        unsafe {
+            crate::ibex_jsi_runtime_destroy(rt);
+            assert!((*log).created.is_empty());
+            drop(Box::from_raw(log));
+        }
+    }
+
+    #[cfg(not(feature = "collator-data"))]
     #[test]
     fn the_host_compares_strings() {
         let log: *mut Log = Box::into_raw(Box::default());
