@@ -19,7 +19,7 @@
 #define DISPATCH_VERIFY_ERR 4
 
 /* AOT ABI constants (exact lockstep with crates/ibex-vm/src/abi.rs) */
-#define IBEX_AOT_ABI_VERSION 20u
+#define IBEX_AOT_ABI_VERSION 21u
 #define FUNC_FLAG_CLASS_CTOR 1u
 #define FUNC_FLAG_NEEDS_ARGC 2u
 #define FUNC_FLAG_DERIVED_CTOR (1u << 7)
@@ -295,6 +295,7 @@ struct VmState {
     StrAppendTip str_append_tips[12];
     /* Bit 0: async context active (1 when set). Bit 31: promise hooks active. */
     uint32_t async_context_flags;
+    uint32_t has_collation; /* Not 0 if `localeCompare` needs a collator. C compares only the UTF-16 units. */
 #ifdef IBEX_SSA_ABI
     const struct AotEditRow *aot_edit_rows;
 #endif

@@ -1294,9 +1294,9 @@ fn intl_package_sort_uses_bound_compare_and_locale() {
             globalThis.__p6_out = [compare === en.compare, names.slice().sort(compare).join(),
               names.slice().sort(sv.compare).join(), Object.keys(globalThis).includes("Intl"),
               fallback.resolvedOptions().locale === Intl.Collator().resolvedOptions().locale,
-              fallback.compare("é", "e")].join('/');
+              fallback.compare("é", "e"), "ä".localeCompare("z")].join('/');
         "#),
-        "true/ä,pkg2,pkg10,z/pkg10,pkg2,z,ä/false/true/0"
+        "true/ä,pkg2,pkg10,z/pkg10,pkg2,z,ä/false/true/0/-1"
     );
 }
 

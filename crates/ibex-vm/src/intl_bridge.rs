@@ -11,6 +11,7 @@ use crate::collections::collections_builtins::for_each_iterated;
 use crate::collections::{SYM_TO_STRING_TAG, symbol_to_prop_key};
 use crate::es2024_ops::to_object;
 use crate::host::HostEnv;
+use crate::intl_collator::CollatorState;
 use crate::intrinsics::def_prop_attrs;
 use crate::object::{
     alloc_native_fn, alloc_object_with_proto, get_prop_by_atom, get_prop_result,
@@ -45,7 +46,7 @@ const LF_SPEC: &str = "\0@intl_lf_spec";
 
 /// Formatters keyed by the spec string that each JS object stores, most recently used last.
 /// An evicted or snapshot-restored formatter is rebuilt from its key.
-struct FormatterCache<T>(Vec<(String, T)>);
+pub(crate) struct FormatterCache<T>(Vec<(String, T)>);
 
 impl<T> Default for FormatterCache<T> {
     fn default() -> Self {
@@ -73,7 +74,7 @@ impl<T> FormatterCache<T> {
         self.0.push((key.to_string(), formatter));
     }
 
-    fn get_or_rebuild(
+    pub(crate) fn get_or_rebuild(
         &mut self,
         key: &str,
         rebuild: impl FnOnce(&str) -> Result<T, IntlError>,
@@ -91,15 +92,17 @@ pub struct IntlState {
     dtf_cache: FormatterCache<DateTimeFormatter>,
     pr_cache: FormatterCache<PluralSelector>,
     lf_cache: FormatterCache<ListJoiner>,
+    pub(crate) collators: CollatorState,
 }
 
 impl IntlState {
-    pub fn cache_len(&self) -> [usize; 4] {
+    pub fn cache_len(&self) -> [usize; 5] {
         [
             self.nf_cache.0.len(),
             self.dtf_cache.0.len(),
             self.pr_cache.0.len(),
             self.lf_cache.0.len(),
+            self.collators.cache.0.len(),
         ]
     }
 
@@ -162,7 +165,7 @@ pub(crate) enum LocaleDateMode {
     TimeOnly,
 }
 
-fn def_method(
+pub(crate) fn def_method(
     vm: &mut Vm,
     target: HeapPtr32,
     name: &str,
@@ -238,7 +241,7 @@ const INTL_CLASSES: [IntlClass; 4] = [
     },
 ];
 
-/// Register `globalThis.Intl` with `getCanonicalLocales`, [`INTL_CLASSES`] and `Locale`.
+/// Register `globalThis.Intl` with `getCanonicalLocales`, [`INTL_CLASSES`], `Locale` and `Collator`.
 pub fn init_intl_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
     let op = vm.roots.intrinsics.object_proto;
     let intl_obj = alloc_object_with_proto(vm, op, 6)?;
@@ -254,6 +257,7 @@ pub fn init_intl_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
         init_intl_class(vm, r_intl, class)?;
     }
     crate::intl_locale::init(vm, r_intl)?;
+    crate::intl_collator::init(vm, r_intl)?;
     let intl_v = vm.root_at(r_intl);
     let g = vm.roots.intrinsics.global_obj;
     def_member(vm, g, "Intl", intl_v)?;
@@ -313,7 +317,7 @@ pub fn lockdown_intl_intrinsics(vm: &mut Vm) {
     for name in INTL_CLASSES
         .map(|class| class.name)
         .into_iter()
-        .chain(["Locale"])
+        .chain(["Locale", "Collator"])
     {
         let a_ctor = vm.roots.atoms.intern(name);
         let ctor = get_prop_by_atom(vm, intl_v, a_ctor);
@@ -363,7 +367,7 @@ pub(crate) fn root_to_object(vm: &mut Vm, root: usize) -> Result<(), Value> {
 }
 
 /// ECMA-402 `CanonicalizeLocaleList`, without the canonicalization.
-fn extract_locale_list(vm: &mut Vm, locales: usize) -> Result<Vec<String>, Value> {
+pub(crate) fn extract_locale_list(vm: &mut Vm, locales: usize) -> Result<Vec<String>, Value> {
     let v = vm.root_at(locales);
     if v.is_undefined() {
         return Ok(Vec::new());
@@ -435,7 +439,7 @@ fn opt_style_prop(vm: &mut Vm, opts: usize, name: &str) -> Result<Option<StyleLe
 }
 
 /// An option with a fixed set of values, or the default if it is undefined.
-fn opt_enum_prop<T: Default>(
+pub(crate) fn opt_enum_prop<T: Default>(
     vm: &mut Vm,
     opts: usize,
     class: &str,
@@ -522,15 +526,20 @@ pub(crate) fn alloc_instance(
 /// Read the spec string from the object itself, as an internal slot: a Proxy or an object that
 /// inherits from an instance has none, and no guest code runs.
 pub(crate) fn instance_spec(vm: &mut Vm, value: Value, spec: &str) -> Option<String> {
+    let spec = instance_slot(vm, value, spec)?;
+    Some(vm.format_value(spec))
+}
+
+/// The value of an internal property of the object itself.
+pub(crate) fn instance_slot(vm: &mut Vm, value: Value, name: &str) -> Option<Value> {
     let ptr = value.as_ptr().filter(|_| value.is_object())?;
-    let a_spec = vm.roots.atoms.intern_internal(spec);
+    let atom = vm.roots.atoms.intern_internal(name);
     let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
     if hdr.kind() != Some(CellKind::Object) {
         return None;
     }
-    let slot = vm.shapes.lookup(hdr.extra, a_spec)?.slot;
-    let spec = read_own_slot(vm, ptr, slot);
-    Some(vm.format_value(spec))
+    let slot = vm.shapes.lookup(hdr.extra, atom)?.slot;
+    Some(read_own_slot(vm, ptr, slot))
 }
 
 /// The spec string of the receiver `this`, which must be an instance of `Intl[class]`.

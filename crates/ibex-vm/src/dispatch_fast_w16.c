@@ -815,7 +815,8 @@ static int ibex_try_str_locale_compare_fast(
     uint64_t *out_res
 ) {
     if (__builtin_expect((slow_this & PTAG_MASK) != PTAG_STRING
-                         || slow_argc < 1u || (slow_args[0] & PTAG_MASK) != PTAG_STRING, 0)) return 0;
+                         || slow_argc < 1u || (slow_args[0] & PTAG_MASK) != PTAG_STRING
+                         || vm->has_collation != 0u, 0)) return 0;
     if (slow_this == slow_args[0]) { *out_res = f64_to_u64(0.0); return 1; }
     const uint8_t *sa = cage + (uint32_t)slow_this, *sb = cage + (uint32_t)slow_args[0];
     uint32_t ma, mb; memcpy(&ma, sa, 4); memcpy(&mb, sb, 4);

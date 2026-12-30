@@ -630,7 +630,7 @@ globalThis.intlRegOut = [
         out,
         "RangeError|TypeError|3|1.23|$0.13|$13|1/15/2025|1/15/25|25|Wednesday, January 15, 2025|January 15, 2025|2,3|1/15/2025|true"
     );
-    let [nf_len, dtf_len, pr_len, lf_len] = vm.intl_cache_len();
+    let [nf_len, dtf_len, pr_len, lf_len, _] = vm.intl_cache_len();
     assert!(
         nf_len <= 64 && dtf_len <= 64 && pr_len == 64 && lf_len == 64,
         "Intl cache must stay bounded: ({nf_len}, {dtf_len}, {pr_len}, {lf_len})"
@@ -639,7 +639,7 @@ globalThis.intlRegOut = [
     // Snapshot restore into a fresh VM (empty IntlState) must rebuild formatters cleanly!
     let snap = save_snapshot(&mut vm).unwrap();
     let mut vm2 = restore_snapshot(&snap, make_cfg()).unwrap();
-    assert_eq!(vm2.intl_cache_len(), [0; 4]);
+    assert_eq!(vm2.intl_cache_len(), [0; 5]);
     let post = eval_global_str(
         &mut vm2,
         r#"

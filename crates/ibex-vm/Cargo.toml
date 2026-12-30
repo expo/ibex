@@ -7,6 +7,8 @@ license.workspace = true
 [features]
 default = ["laser-vm-simd"]
 intl = ["dep:ibex-intl", "dep:emojis"]
+# ICU4X collation for `Intl.Collator` and `localeCompare`, for a host that has none.
+collator-data = ["intl", "ibex-intl/collator-data"]
 web-apis = ["dep:unicode-normalization"]
 host-error-stack = []
 host-time-zone = []

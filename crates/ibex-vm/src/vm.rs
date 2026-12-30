@@ -434,6 +434,7 @@ impl Vm {
             ta_subarray_clean_epoch: 0,
             uint8_array_proto: HeapPtr32::NULL, int32_array_proto: HeapPtr32::NULL, float64_array_proto: HeapPtr32::NULL,
             async_context_flags: 0,
+            has_collation: 0,
             #[cfg(ibex_direct_dispatch)]
             dispatch_window: [0; 3],
             fast_ext_fn: None,
@@ -916,6 +917,8 @@ impl Vm {
         self.state.arena_ept_entries = arena_ept_entries;
         self.state.ept_len = ept_len;
         self.state.arena_ept_len = arena_ept_len;
+        #[cfg(feature = "intl")]
+        { self.state.has_collation = crate::intl_collator::has_collation(&self.host_env).into(); }
         self.sync_cap_fast_state();
         self.sync_bound_fn_fast();
         self.state.global_obj = self.roots.intrinsics.global_obj;
@@ -1394,7 +1397,7 @@ impl Vm {
     }
 
     #[cfg(feature = "intl")]
-    pub fn intl_cache_len(&self) -> [usize; 4] {
+    pub fn intl_cache_len(&self) -> [usize; 5] {
         self.intl_state.cache_len()
     }
 

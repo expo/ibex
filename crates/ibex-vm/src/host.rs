@@ -17,6 +17,8 @@ use std::sync::Arc;
 
 #[cfg(feature = "host-time-zone")]
 pub use crate::host_time_zone::{HostTimeZone, TimeZone};
+#[cfg(feature = "intl")]
+pub use ibex_intl::{CaseFirst, Collate, ResolvedCollatorOptions, Sensitivity};
 
 /// Deterministic or wall-clock time source for `Date.now()`, `new Date()`, and `Intl`.
 ///
@@ -231,6 +233,36 @@ impl HostLocale {
     }
 }
 
+#[cfg(feature = "intl")]
+type CreateCollator = dyn Fn(&ResolvedCollatorOptions) -> Option<Box<dyn Collate>> + Send + Sync;
+
+/// Creates the collators of `Intl.Collator` and `localeCompare` from the data of the platform.
+/// The function returns `None` if the platform cannot create a collator.
+#[cfg(feature = "intl")]
+#[derive(Clone)]
+pub struct HostCollation(Arc<CreateCollator>);
+
+#[cfg(feature = "intl")]
+impl core::fmt::Debug for HostCollation {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("HostCollation(..)")
+    }
+}
+
+#[cfg(feature = "intl")]
+impl HostCollation {
+    pub fn new<F>(f: F) -> Self
+    where
+        F: Fn(&ResolvedCollatorOptions) -> Option<Box<dyn Collate>> + Send + Sync + 'static,
+    {
+        Self(Arc::new(f))
+    }
+
+    pub(crate) fn create(&self, options: &ResolvedCollatorOptions) -> Option<Box<dyn Collate>> {
+        (self.0)(options)
+    }
+}
+
 /// Cryptographic RNG source backing Web Crypto (`crypto.getRandomValues`, `crypto.randomUUID`,
 /// `subtle.generateKey`, and multipart boundaries). Strictly isolated from `Math.random()` /
 /// `Vm::rng_state` so non-crypto PRNGs and `RealmTemplate` resets can NEVER replay or correlate
@@ -311,6 +343,10 @@ pub struct HostEnv {
     pub default_locale: String,
     /// When supplied by the host, takes precedence over `default_locale`.
     pub locale: Option<HostLocale>,
+    /// When supplied by the host, takes precedence over the compiled collation data.
+    /// Change it later only with `Vm::set_host_collation`.
+    #[cfg(feature = "intl")]
+    pub collation: Option<HostCollation>,
     /// Local time zone offset in minutes east of UTC (e.g. `0` for UTC, `-480` for UTC-8,
     /// `+540` for UTC+9). JS `Date.prototype.getTimezoneOffset()` returns `-tz_offset_minutes`.
     pub tz_offset_minutes: i32,
@@ -341,6 +377,8 @@ impl HostEnv {
             time_origin_ms: Some(fixed_epoch_ms as f64),
             default_locale: "en-US".to_string(),
             locale: None,
+            #[cfg(feature = "intl")]
+            collation: None,
             tz_offset_minutes: 0,
             #[cfg(feature = "host-time-zone")]
             time_zone: None,
@@ -373,6 +411,8 @@ impl Default for HostEnv {
             time_origin_ms: None,
             default_locale: "en-US".to_string(),
             locale: None,
+            #[cfg(feature = "intl")]
+            collation: None,
             tz_offset_minutes: 0,
             #[cfg(feature = "host-time-zone")]
             time_zone: None,

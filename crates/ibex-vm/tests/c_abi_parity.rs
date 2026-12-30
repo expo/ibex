@@ -1160,7 +1160,7 @@ fn vm_state_tail_fields_match_compiled_c_layout() {
 
     // Compact AOT C compiles without runtime-only feature defines (IBEX_SSA_ABI,
     // IBEX_RELATIVE_PROOF, IBEX_WANT_DIRECT_DISPATCH, IBEX_HOST_ASYNC_CONTEXT), so
-    // `str_append_tips`, `c_microtasks_head`, and `async_context_flags` must match Rust's VmState.
+    // `str_append_tips`, `c_microtasks_head`, `async_context_flags`, and `has_collation` must match Rust's VmState.
     // The JIT's fields come before them, so the probe has to follow that feature.
     let jit = if cfg!(feature = "jit") { "#define IBEX_JIT 1" } else { "" };
     let probe = format!(
@@ -1171,12 +1171,14 @@ fn vm_state_tail_fields_match_compiled_c_layout() {
 int main(void) {{
     return offsetof(VmState, str_append_tips) == {off_tips}
         && offsetof(VmState, c_microtasks_head) == {off_head}
-        && offsetof(VmState, async_context_flags) == {off_ctx} ? 0 : 1;
+        && offsetof(VmState, async_context_flags) == {off_ctx}
+        && offsetof(VmState, has_collation) == {off_collation} ? 0 : 1;
 }}
 "#,
         off_tips = offset_of!(VmState, str_append_tips),
         off_head = offset_of!(VmState, c_microtasks_head),
         off_ctx = offset_of!(VmState, async_context_flags),
+        off_collation = offset_of!(VmState, has_collation),
     );
     let bin = compile_c_probe(&probe, "str_append_tips_offset");
     let status = Command::new(&bin).status().unwrap();

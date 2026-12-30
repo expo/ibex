@@ -866,6 +866,10 @@ fn call_builtin_inner(
         BuiltinId::IntlLocaleCtor => crate::intl_locale::construct(vm, args),
         #[cfg(feature = "intl")]
         BuiltinId::IntlLocaleMember => crate::intl_locale::call_member(vm, bound_cap, this_val),
+        #[cfg(feature = "intl")]
+        BuiltinId::IntlCollator => crate::intl_collator::call(vm, bound_cap, this_val, args),
+        #[cfg(feature = "intl")]
+        BuiltinId::StringLocaleCompare => crate::intl_collator::locale_compare(vm, this_val, args),
         other => crate::builtins_extra::call_builtin_extra(vm, other, this_val, args),
     }
 }

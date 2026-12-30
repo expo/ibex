@@ -489,7 +489,7 @@ LN_LEAF_STORE uint32_t lq_localeCompare(uint32_t s, uint32_t t) {
     LN_VM;
     const uint8_t *a, *b;
     uint32_t n, m;
-    if (UNLIKELY(ln_std[LQ_localeCompare] == 1u) || UNLIKELY(TAG(t) != STAG_STRING)) return SV_EMPTY;
+    if (UNLIKELY(ln_std[LQ_localeCompare] == 1u) || UNLIKELY(vm->has_collation != 0u) || UNLIKELY(TAG(t) != STAG_STRING)) return SV_EMPTY;
     if (s == t) return STAG_SMI;
     if (UNLIKELY(!ln_text(vm, s, &a, &n)) || UNLIKELY(!ln_text(vm, t, &b, &m)) || UNLIKELY(n > 256u || m > 256u)) return SV_EMPTY;
     uint32_t ml = n < m ? n : m;

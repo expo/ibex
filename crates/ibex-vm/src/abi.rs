@@ -349,7 +349,7 @@ pub struct JitLoop {
 }
 
 /// Current AOT ABI version verified at module registration time.
-pub const IBEX_AOT_ABI_VERSION: u32 = 20;
+pub const IBEX_AOT_ABI_VERSION: u32 = 21;
 
 /// Maximum native C-stack recursion depth for AOT functions (protects 512 KiB iOS stacks).
 pub const AOT_MAX_DEPTH: u32 = 256;
@@ -1215,6 +1215,7 @@ pub struct VmState {
     pub native_low: usize, pub native_reserve: usize,
     pub str_append_tips: [StrAppendTip; 12],
     pub async_context_flags: u32, // Bit 0: async context active; bit 31: PROMISE_HOOK_FLAG.
+    pub has_collation: u32, // Not 0 if `localeCompare` needs a collator. C compares only the UTF-16 units.
     #[cfg(feature = "ssa-abi")]
     pub aot_edit_rows: *const AotEditRow,
     /// @ref LLP 0037.000#95 — weak IbexRelativeProof offsets, invalid when the key is zero.

@@ -354,6 +354,8 @@ pub enum BuiltinId {
     /// All methods and getters of `Intl.Locale.prototype`. The bound value selects one.
     #[cfg(feature = "intl")]
     IntlLocaleMember = 417,
+    #[cfg(feature = "intl")]
+    IntlCollator = 418,
     // ES2024 DataView, Error subclasses, Object.groupBy, Array/TypedArray non-mutating, & external native dispatch (420..=459)
     DataViewCtor = 420,
     DataViewGetBuffer = 421,
@@ -877,6 +879,8 @@ impl BuiltinId {
             416 => Self::IntlLocaleCtor,
             #[cfg(feature = "intl")]
             417 => Self::IntlLocaleMember,
+            #[cfg(feature = "intl")]
+            418 => Self::IntlCollator,
             420 => Self::DataViewCtor,
             421 => Self::DataViewGetBuffer,
             422 => Self::DataViewGetByteLength,
@@ -1443,6 +1447,8 @@ impl BuiltinId {
             | Self::IntlListFormatCtor
             | Self::IntlLocaleCtor
             | Self::IntlPluralRulesCtor => true,
+            #[cfg(feature = "intl")]
+            Self::IntlCollator => bound_cap == 0,
             #[cfg(feature = "web-apis")]
             Self::WebApi => matches!(bound_cap, 1 | 4 | 10 | 30 | 40 | crate::web_apis::finalizers::FIRST),
             _ => false,

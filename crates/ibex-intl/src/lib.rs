@@ -23,6 +23,12 @@ use std::borrow::Cow;
 use std::fmt;
 use writeable::Writeable;
 
+mod collator;
+#[cfg(feature = "collator-data")]
+pub use collator::IcuCollator;
+pub use collator::{
+    AsciiOrder, CaseFirst, Collate, CollatorOptions, ResolvedCollatorOptions, Sensitivity,
+};
 mod currency;
 use currency::CurrencyPatterns;
 mod list_format;

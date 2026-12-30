@@ -4,14 +4,20 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# The ICU4X collation data for all languages.
+collator-data = ["dep:icu_collator", "dep:icu_normalizer"]
+
 [dependencies]
 fixed_decimal = "0.7"
 icu_calendar = "2.3"
+icu_collator = { version = "2.4", optional = true }
 icu_datetime = "2.3"
 icu_decimal = "2.3"
 icu_experimental = "0.7"
 icu_list = "2.4"
 icu_locale = "2.3"
+icu_normalizer = { version = "2.4", optional = true }
 icu_plurals = "2.4"
 icu_provider = "2.4"
 icu_time = "2.3"
