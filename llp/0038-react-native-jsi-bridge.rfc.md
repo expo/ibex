@@ -75,7 +75,23 @@ When a script names no locale, `Intl` and the `toLocale...String` methods of `Da
 
 ---
 
-## 7. Non-Goals & Constraints
+## 7. Collation
+
+`Intl.Collator` and `localeCompare` use the collation of the platform, because the ICU4X data adds 1.2 MB (`LLP 0005.005 §2`) and this bridge adds about 0.06 MB. This is an exception to the rule of one ICU4X backend, only for collation and only in this crate. The host gives a function that creates collators (`IbexRuntimeConfig::createCollator`, `ibex_jsi_set_collator_fns`). Without it there is no `Intl.Collator`, and `localeCompare` compares the UTF-16 units.
+
+- **No promise of equal results:** `ibex-jsi` does not promise the same collation on different devices and versions of an operating system. A script can do different work after a comparison, so it also does not promise the same fuel use.
+- **ICU4X instead:** an app that needs the same order on all devices can use the feature `collator-data` (`--collator-data` in both build scripts). The library then has the ICU4X data and never uses the collation of the platform.
+- **Source:** the same as Hermes, CoreFoundation on Apple platforms ([`IbexCollator.mm`](../crates/ibex-jsi/apple/IbexCollator.mm)) and `android.icu.text.Collator` on Android ([`AndroidCollator.cpp`](../crates/ibex-jsi/android/src/main/jni/AndroidCollator.cpp)). Both React Native factories set the function. The engine checks and resolves the options, so errors and `resolvedOptions()` are the same everywhere.
+- **Apple sensitivities:** the CoreFoundation options that ignore the case or the accents also ignore the letters of a language: `ñ` is equal to `n` in Spanish. So the collator uses only the default comparison, and finds the more important differences with two endings. If `a` + U+FFFE and `b` give the opposite order of `a` and `b` + U+FFFE, the two strings have the same letters. For `ignorePunctuation` it replaces punctuation and spaces with U+0001, which ICU ignores.
+- **Apple prefixes:** CoreFoundation skips a common prefix, also if it ends inside a letter, and gives ICU only the rest. Then `사과` and `산` are each greater than the other. So the collator puts U+0001 before one string and U+0002 before the other, and ICU gets the whole strings. It also puts the marks of each letter in the canonical order first, because CoreFoundation does not ask ICU to do it.
+- **Apple variants:** the case is the only difference of the third level that CoreFoundation finds. Some languages put more on this level, for example the vowel marks in Arabic, and `þ` and `th` in Swedish. So if two strings are equal with the sensitivity `variant`, the collator compares them in the root order, which has these differences on a higher level. After that it compares the letters themselves, because `a` and `ａ`, `כ` and `ך`, and `あ` and `ア` are different. In Japanese, `あ` and `ア` stay equal, as in ICU. This also makes letters different that a language makes equal, for example `ş` and `ș` in Romanian, and `ﻻ` and `لا` in Arabic.
+- **Long runs of marks:** both platforms need quadratic time for a long run of different marks. So the engine puts U+034F, which has no weight, after each 256 marks of a longer run. Two such strings can then be different, even if they are canonically equivalent.
+- **Speed:** a call through JNI is slow, so the engine compares printable ASCII text itself in most languages (`LLP 0005.005 §2`).
+- **Limit:** the order of unusual strings can be different. Of 19,305 random pairs in all languages and options, 20 had a different order from Node on iOS 26.0, 18 on iOS 26.4 and 27.2, 58 on Android 7, 33 on Android 10, 27 on Android 13 and 22 on Android 16. On Android, Japanese has kana before Latin letters. The order was consistent in all these versions, also for each three strings of a group with ASCII, accented, fullwidth and punctuation text.
+
+---
+
+## 8. Non-Goals & Constraints
 
 - `crates/ibex-jsi` must never depend on React Native C++ headers or `cxx`/`bindgen` at Cargo build time.
 - The crate must compile and pass its non-source tests with `--no-default-features --features intl,web-apis` (precompiled `.ibc` only, no runtime compiler).

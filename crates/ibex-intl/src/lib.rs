@@ -2,7 +2,8 @@
 //!
 //! Zero OS-backend divergence: compiled CLDR data ensures bit-identical deterministic output
 //! across Linux, macOS, Windows, iOS, and Android. Uses `FixedCalendarDateTimeFormatter<Gregorian>`
-//! and static fieldsets to keep stripped binary footprint lean.
+//! and static fieldsets to keep stripped binary footprint lean. Only collation can come from the
+//! host, because its data is large.
 //!
 //! @ref LLP 0005.005#2-deterministic-hostenv-complete-date-unicode-p-and-opt-in-icu4x-intl — opt-in pure-Rust icu4x Intl
 

@@ -88,6 +88,10 @@ IBEX_SOURCES=(
   "$REPO_ROOT/crates/ibex-jsi/cpp/IbexRuntimeHost.cpp"
   "$REPO_ROOT/crates/ibex-jsi/cpp/IbexRuntimeObjects.cpp"
 )
+if [[ "$UNAME_S" == "Darwin" ]]; then
+  COMMON_INCLUDES+=(-I"$REPO_ROOT/crates/ibex-jsi/apple")
+  IBEX_SOURCES+=("$REPO_ROOT/crates/ibex-jsi/apple/IbexCollator.mm")
+fi
 
 run_config() {
   local label="$1"

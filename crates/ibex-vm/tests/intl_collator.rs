@@ -175,6 +175,35 @@ fn long_texts_use_fuel_and_have_a_limit() {
     assert_eq!(take(&log), "");
 }
 
+/// A platform can need quadratic time for a long run of marks.
+#[test]
+fn the_host_gets_no_long_run_of_marks() {
+    struct Runs(Log);
+    impl Collate for Runs {
+        fn compare(&self, left: &[u16], right: &[u16]) -> Ordering {
+            for text in [left, right] {
+                let runs: Vec<_> = text.split(|&unit| unit == 0x34F).map(<[u16]>::len).collect();
+                self.0.lock().unwrap().push(format!("{runs:?}"));
+            }
+            Ordering::Less
+        }
+    }
+    let log = Log::default();
+    let runs = log.clone();
+    let collation = HostCollation::new(move |_| Some(Box::new(Runs(runs.clone()))));
+    let mut vm = Vm::new(config(Some(collation))).unwrap();
+    let out = run(
+        &mut vm,
+        r#"
+const marks = n => "\u0301\u0323".repeat(n / 2);
+show(("é" + marks(256)).localeCompare("é" + marks(256) + "é" + marks(256)),
+     ("é" + marks(600) + "é").localeCompare("\u{1E8D0}".repeat(300)));
+"#,
+    );
+    assert_eq!(out, "-1|-1");
+    assert_eq!(take(&log), "[257] [514] [257, 256, 89] [512, 88]");
+}
+
 /// The shortcuts of the interpreter compare the UTF-16 units, so they need to know the current host.
 #[test]
 fn shortcuts_follow_the_collation_of_the_host() {

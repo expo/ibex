@@ -1,5 +1,6 @@
 #import "IbexRuntimeFactory.h"
 
+#include "IbexCollator.h"
 #include "ibex/IbexRuntime.h"
 #include "ibex_jsi.h"
 
@@ -53,6 +54,7 @@ class RCTIbexInstance final : public JSRuntimeFactory {
       cfg.maxHeapBytes = maxHeapBytes_;
       cfg.bindToCreatingThread = false;
       cfg.locale = currentLocale;
+      cfg.createCollator = facebook::ibex::createAppleCollator;
       auto runtime = facebook::ibex::makeIbexRuntime(cfg);
       auto errorProto = runtime->global()
                             .getPropertyAsObject(*runtime, "Error")

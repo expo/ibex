@@ -70,6 +70,7 @@ let package = Package(
         "cpp/IbexRuntime.cpp",
         "cpp/IbexRuntimeHost.cpp",
         "cpp/IbexRuntimeObjects.cpp",
+        "apple/IbexCollator.mm",
         "apple/IbexRuntimeFactory.mm",
       ],
       publicHeadersPath: "apple/include",

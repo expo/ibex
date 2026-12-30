@@ -5,7 +5,7 @@ set -euo pipefail
 # (and optionally macOS arm64).
 #
 # Usage:
-#   ./scripts/build-xcframework.sh [--debug] [--size] [--no-compiler] [--no-intl] [--with-macos]
+#   ./scripts/build-xcframework.sh [--debug] [--size] [--no-compiler] [--no-intl] [--collator-data] [--with-macos]
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CRATE_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -15,6 +15,7 @@ PROFILE="release"
 CARGO_PROFILE_FLAG=(--release)
 WITH_COMPILER=1
 WITH_INTL=1
+WITH_COLLATOR_DATA=0
 WITH_MACOS=0
 
 for arg in "$@"; do
@@ -32,6 +33,9 @@ for arg in "$@"; do
       ;;
     --no-intl)
       WITH_INTL=0
+      ;;
+    --collator-data)
+      WITH_COLLATOR_DATA=1
       ;;
     --with-macos)
       WITH_MACOS=1
@@ -53,6 +57,14 @@ if [[ "$WITH_COMPILER" -eq 1 ]]; then
 fi
 if [[ "$WITH_INTL" -eq 1 ]]; then
   FEATURES_LIST+=("intl")
+fi
+# The order of strings from ICU4X, the same on all devices, instead of the platform (LLP 0038 §7).
+if [[ "$WITH_COLLATOR_DATA" -eq 1 ]]; then
+  if [[ "$WITH_INTL" -eq 0 ]]; then
+    echo "--collator-data needs Intl, so it does not work with --no-intl" >&2
+    exit 1
+  fi
+  FEATURES_LIST+=("collator-data")
 fi
 FEATURES_CSV="$(IFS=,; echo "${FEATURES_LIST[*]}")"
 CARGO_FEATURE_FLAGS=(--no-default-features --features "$FEATURES_CSV")

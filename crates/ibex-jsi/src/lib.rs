@@ -7,6 +7,7 @@
 #![allow(clippy::missing_safety_doc)]
 
 mod base64;
+pub mod collator;
 pub mod error;
 pub mod fast;
 pub mod handles;

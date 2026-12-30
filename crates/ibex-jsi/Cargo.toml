@@ -12,6 +12,9 @@ crate-type = ["staticlib", "rlib"]
 default = ["compiler", "intl", "web-apis"]
 compiler = ["dep:ibex-compile"]
 intl = ["ibex-vm/intl"]
+# Compare strings with the data of ICU4X (1.2 MB) and not with the platform, for the same order on all
+# devices (LLP 0038 §7).
+collator-data = ["intl", "ibex-vm/collator-data"]
 web-apis = ["ibex-vm/web-apis"]
 
 [dependencies]

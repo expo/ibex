@@ -26,6 +26,7 @@ add_library(ibexinstancejni SHARED
   "${IBEX_JSI_DIR}/cpp/IbexRuntime.cpp"
   "${IBEX_JSI_DIR}/cpp/IbexRuntimeHost.cpp"
   "${IBEX_JSI_DIR}/cpp/IbexRuntimeObjects.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/AndroidCollator.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/JIbexInstance.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/OnLoad.cpp"
 )

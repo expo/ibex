@@ -3,12 +3,56 @@
 namespace facebook::ibex {
 namespace detail {
 
-IbexRuntime::IbexRuntime(const IbexRuntimeConfig& config) {
+namespace {
+
+using CreateCollatorFn = decltype(IbexRuntimeConfig::createCollator);
+
+/// `context` is the address of the function from the config.
+void* createCollator(void* context, const IbexJsiCollatorOptions* options) noexcept {
+  using Sensitivity = IbexCollatorOptions::Sensitivity;
+  using CaseFirst = IbexCollatorOptions::CaseFirst;
+  constexpr Sensitivity kSensitivities[] = {
+      Sensitivity::Base, Sensitivity::Accent, Sensitivity::Case, Sensitivity::Variant};
+  constexpr CaseFirst kCaseFirsts[] = {CaseFirst::False, CaseFirst::Upper, CaseFirst::Lower};
+  const auto create = *static_cast<CreateCollatorFn*>(context);
+  return create({
+                    .locale = std::string(options->locale, options->locale_len),
+                    .sensitivity = kSensitivities[options->sensitivity],
+                    .caseFirst = kCaseFirsts[options->case_first],
+                    .numeric = options->numeric,
+                    .ignorePunctuation = options->ignore_punctuation,
+                })
+      .release();
+}
+
+int32_t compareStrings(
+    void* collator,
+    const uint16_t* left,
+    size_t leftLength,
+    const uint16_t* right,
+    size_t rightLength) {
+  return static_cast<IbexCollator*>(collator)->compare(
+      {reinterpret_cast<const char16_t*>(left), leftLength},
+      {reinterpret_cast<const char16_t*>(right), rightLength});
+}
+
+void destroyCollator(void* collator) {
+  delete static_cast<IbexCollator*>(collator);
+}
+
+} // namespace
+
+IbexRuntime::IbexRuntime(const IbexRuntimeConfig& config)
+    : createCollator_(config.createCollator) {
   rt_ = ibex_jsi_runtime_create(config.maxHeapBytes);
   if (rt_ == nullptr) {
     throw JSINativeException("Failed to create IbexJsiRuntime");
   }
   ibex_jsi_set_locale_fn(rt_, config.locale);
+  if (createCollator_ != nullptr) {
+    ibex_jsi_set_collator_fns(
+        rt_, &createCollator_, createCollator, compareStrings, destroyCollator);
+  }
   fv_ = ibex_jsi_runtime_fast_view(rt_);
   cageBase_ = fast::cageBase(fv_);
   eptEntriesPtr_ = fv_->ept_entries_ptr;
