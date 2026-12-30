@@ -1394,6 +1394,19 @@ void testAppleCollator() {
   assert(compare({.locale = "ko"}, u"사과", u"산") == -1);
   assert(compare({.locale = "zh"}, u"José", u"Jose") == -1);
 
+  // CoreFoundation returns 0 for these.
+  assert(compare({.locale = "ar"}, u"مُحَمَّد", u"محمد") == 1);
+  assert(compare({.locale = "sv"}, u"þ", u"th") == 1);
+  assert(compare({.locale = "en"}, u"a1", u"a１") == -1);
+  assert(compare({.locale = "en"}, u"a", u"ａ") == -1);
+  assert(compare({.locale = "en"}, u"あ", u"ア") == -1);
+  assert(compare({.locale = "ja"}, u"1", u"①") == -1);
+  // These are equal in Node too.
+  assert(compare({.locale = "ja"}, u"あがa1", u"ｱガａ１") == 0);
+  assert(compare({.locale = "ar"}, u"١ محـــمد", u"1 محمد") == 0);
+  assert(compare({.locale = "en"}, u"é\u00AD", u"e\u0301") == 0);
+  assert(compare({.locale = "en", .numeric = true}, u"a01", u"a1") == 0);
+
   using CaseFirst = ibex::IbexCollatorOptions::CaseFirst;
   assert(compare({.locale = "en"}, u"a", u"A") == -1);
   assert(compare({.locale = "en", .caseFirst = CaseFirst::Upper}, u"a", u"A") == 1);

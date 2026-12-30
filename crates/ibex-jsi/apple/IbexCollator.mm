@@ -29,6 +29,9 @@ using CaseFirst = IbexCollatorOptions::CaseFirst;
 constexpr std::u16string_view kLowest = u"\uFFFE";
 constexpr std::u16string_view kLowestWithAccent = u"\uFFFE\u0300";
 
+/// Makes an Arabic word longer. ICU ignores it.
+constexpr char16_t kTatweel = u'\u0640';
+
 /// The characters that `ignorePunctuation` ignores.
 CFOwned<CFCharacterSetRef> createPunctuation(std::string_view locale) {
   CFOwned<CFMutableCharacterSetRef> set(CFCharacterSetCreateMutableCopy(
@@ -71,6 +74,22 @@ bool hasMarks(std::u16string_view text) {
   return std::any_of(text.begin(), text.end(), canBeMark);
 }
 
+/// Returns the text after `change`, which gets a `CFMutableStringRef`.
+template <typename Change>
+std::u16string changed(std::u16string_view text, Change change) {
+  const CFOwned<CFMutableStringRef> string(CFStringCreateMutable(nullptr, 0));
+  CFStringAppendCharacters(
+      string.get(),
+      reinterpret_cast<const UniChar*>(text.data()),
+      static_cast<CFIndex>(text.size()));
+  change(string.get());
+  const CFIndex length = CFStringGetLength(string.get());
+  std::u16string result(static_cast<size_t>(length), u'\0');
+  CFStringGetCharacters(
+      string.get(), CFRangeMake(0, length), reinterpret_cast<UniChar*>(result.data()));
+  return result;
+}
+
 /// Puts the marks of each letter in the canonical order. CoreFoundation does not ask ICU to do it.
 /// `CFStringNormalize` needs quadratic time if the text gets longer, so it gets short pieces. No
 /// piece ends before a mark.
@@ -81,15 +100,9 @@ std::u16string decomposed(std::u16string_view text) {
     while (size < text.size() && canBeMark(text[size])) {
       ++size;
     }
-    const CFOwned<CFMutableStringRef> piece(CFStringCreateMutable(nullptr, 0));
-    CFStringAppendCharacters(
-        piece.get(), reinterpret_cast<const UniChar*>(text.data()), static_cast<CFIndex>(size));
-    CFStringNormalize(piece.get(), kCFStringNormalizationFormD);
-    const CFIndex length = CFStringGetLength(piece.get());
-    const size_t start = result.size();
-    result.resize(start + static_cast<size_t>(length));
-    CFStringGetCharacters(
-        piece.get(), CFRangeMake(0, length), reinterpret_cast<UniChar*>(result.data() + start));
+    result += changed(text.substr(0, size), [](CFMutableStringRef piece) {
+      CFStringNormalize(piece, kCFStringNormalizationFormD);
+    });
     text.remove_prefix(size);
   }
   return result;
@@ -101,17 +114,22 @@ class AppleCollator final : public IbexCollator {
  public:
   AppleCollator(CFOwned<CFLocaleRef> locale, const IbexCollatorOptions& options)
       : locale_(std::move(locale)),
+        root_(CFLocaleCreate(nullptr, CFSTR("en-u-kf-false"))),
         // `é` is equal to `e` and U+0301 only with `kCFCompareNonliteral`.
         flags_(
             kCFCompareLocalized | kCFCompareNonliteral |
             (options.numeric ? kCFCompareNumerically : 0)),
         sensitivity_(options.sensitivity),
-        punctuation_(options.ignorePunctuation ? createPunctuation(options.locale) : nullptr) {}
+        punctuation_(options.ignorePunctuation ? createPunctuation(options.locale) : nullptr),
+        isJapanese_(options.locale == "ja" || options.locale.starts_with("ja-")) {}
 
   int compare(std::u16string_view left, std::u16string_view right) noexcept override {
     std::u16string leftText;
     std::u16string rightText;
-    return compareLevel(prepare(left, leftText), prepare(right, rightText));
+    left = prepare(left, leftText);
+    right = prepare(right, rightText);
+    const int order = compareLevel(left, right);
+    return order == 0 && sensitivity_ == Sensitivity::Variant ? compareVariants(left, right) : order;
   }
 
  private:
@@ -124,6 +142,42 @@ class AppleCollator final : public IbexCollator {
       text = storage = decomposed(text);
     }
     return text;
+  }
+
+  /// CoreFoundation finds no other difference of the third level than the case, so different texts can
+  /// be equal for it.
+  int compareVariants(std::u16string_view left, std::u16string_view right) const {
+    // A language can put a difference on the third level: vowel marks in Arabic, `þ` and `th` in
+    // Swedish. In the root order it is on a higher level.
+    const int order = compareAll(left, right, 0, {}, {}, root_.get());
+    if (order != 0) {
+      return order;
+    }
+    // `כ` and `ך`, `a` and `ａ`.
+    const int variants = letters(left).compare(letters(right));
+    return (variants > 0) - (variants < 0);
+  }
+
+  /// The text without the characters that ICU ignores, and without what is equal here: the other
+  /// marks, and digits. `1` is equal to `١`, and to `01` in the numeric order, but not to `１`.
+  std::u16string letters(std::u16string_view text) const {
+    static const auto marks = CFCharacterSetGetPredefined(kCFCharacterSetNonBase);
+    static const auto controls = CFCharacterSetGetPredefined(kCFCharacterSetControl);
+    static const auto digits = CFCharacterSetGetPredefined(kCFCharacterSetDecimalDigit);
+    std::u16string result = decomposed(text);
+    if (isJapanese_) {
+      // ICU has these differences on the fourth level in Japanese: `あ` is equal to `ア` and `ｱ`.
+      result = changed(result, [](CFMutableStringRef string) {
+        CFStringTransform(string, nullptr, kCFStringTransformHiraganaKatakana, false);
+        CFStringTransform(string, nullptr, kCFStringTransformFullwidthHalfwidth, false);
+      });
+    }
+    std::erase_if(result, [](char16_t unit) {
+      return unit == kTatweel || CFCharacterSetIsCharacterMember(marks, unit) ||
+          CFCharacterSetIsCharacterMember(controls, unit) ||
+          (unit < u'０' && CFCharacterSetIsCharacterMember(digits, unit));
+    });
+    return result;
   }
 
   int compareLevel(std::u16string_view left, std::u16string_view right) const {
@@ -160,7 +214,8 @@ class AppleCollator final : public IbexCollator {
       std::u16string_view right,
       CFStringCompareFlags flags,
       std::u16string_view leftEnding = {},
-      std::u16string_view rightEnding = {}) const {
+      std::u16string_view rightEnding = {},
+      CFLocaleRef locale = nullptr) const {
     const auto join = [](char16_t first, std::u16string_view text, std::u16string_view ending) {
       std::u16string joined;
       joined.reserve(1 + text.size() + ending.size());
@@ -182,13 +237,15 @@ class AppleCollator final : public IbexCollator {
     }
     const auto range = CFRangeMake(0, CFStringGetLength(a.get()));
     return static_cast<int>(CFStringCompareWithOptionsAndLocale(
-        a.get(), b.get(), range, flags_ | flags, locale_.get()));
+        a.get(), b.get(), range, flags_ | flags, locale != nullptr ? locale : locale_.get()));
   }
 
   CFOwned<CFLocaleRef> locale_;
+  CFOwned<CFLocaleRef> root_;
   CFStringCompareFlags flags_;
   Sensitivity sensitivity_;
   CFOwned<CFCharacterSetRef> punctuation_;
+  bool isJapanese_;
 };
 
 } // namespace
