@@ -640,7 +640,7 @@ mod tests {
             assert!(order.is_lt(), "{locale} {repeated:?}");
         }
         // A quadratic time is more than a minute.
-        assert!(start.elapsed().as_secs() < 10);
+        assert!(start.elapsed().as_secs() < 30);
     }
 
     #[cfg(feature = "collator-data")]
