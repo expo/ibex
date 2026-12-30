@@ -7,6 +7,7 @@
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <utility>
 
 namespace facebook::ibex {
 
@@ -44,68 +45,84 @@ CFOwned<CFCharacterSetRef> createPunctuation(std::string_view locale) {
   return CFOwned<CFCharacterSetRef>(CFCharacterSetCreateCopy(nullptr, set.get()));
 }
 
+/// Returns the character at `index`, and its length in UTF-16 units.
+std::pair<UTF32Char, size_t> characterAt(std::u16string_view text, size_t index) {
+  const bool pair = index + 1 < text.size() && CFStringIsSurrogateHighCharacter(text[index]) &&
+      CFStringIsSurrogateLowCharacter(text[index + 1]);
+  if (pair) {
+    return {CFStringGetLongCharacterForSurrogatePair(text[index], text[index + 1]), 2};
+  }
+  return {text[index], 1};
+}
+
 /// Replaces the punctuation with a character that ICU ignores, because it must still end a number:
 /// `1.10` is not 110.
 std::u16string withoutPunctuation(std::u16string_view text, CFCharacterSetRef punctuation) {
   std::u16string result(text);
-  for (size_t i = 0, length = 1; i < result.size(); i += length) {
-    const bool pair = i + 1 < result.size() && CFStringIsSurrogateHighCharacter(result[i]) &&
-        CFStringIsSurrogateLowCharacter(result[i + 1]);
-    length = pair ? 2 : 1;
-    const UTF32Char character =
-        pair ? CFStringGetLongCharacterForSurrogatePair(result[i], result[i + 1]) : result[i];
+  for (size_t i = 0; i < text.size();) {
+    const auto [character, length] = characterAt(text, i);
     if (CFCharacterSetIsLongCharacterMember(punctuation, character)) {
       result.replace(i, length, length, u'\u0001');
     }
+    i += length;
   }
   return result;
 }
 
-/// A surrogate can be a part of a mark.
-bool canBeMark(char16_t unit) {
+bool isMark(UTF32Char character) {
   static const auto marks = CFCharacterSetGetPredefined(kCFCharacterSetNonBase);
-  return unit >= 0x300 &&
-      (CFCharacterSetIsCharacterMember(marks, unit) || CFStringIsSurrogateHighCharacter(unit) ||
-       CFStringIsSurrogateLowCharacter(unit));
+  return character >= 0x300 && CFCharacterSetIsLongCharacterMember(marks, character);
 }
 
-/// Without a mark, the text cannot have marks in a wrong order.
+/// Without a mark, the text cannot have marks in a wrong order. A surrogate can be a part of a mark.
 bool hasMarks(std::u16string_view text) {
-  return std::any_of(text.begin(), text.end(), canBeMark);
+  return std::any_of(text.begin(), text.end(), [](char16_t unit) {
+    return CFStringIsSurrogateHighCharacter(unit) || isMark(unit);
+  });
 }
 
-/// Returns the text after `change`, which gets a `CFMutableStringRef`.
-template <typename Change>
-std::u16string changed(std::u16string_view text, Change change) {
-  const CFOwned<CFMutableStringRef> string(CFStringCreateMutable(nullptr, 0));
-  CFStringAppendCharacters(
-      string.get(),
-      reinterpret_cast<const UniChar*>(text.data()),
-      static_cast<CFIndex>(text.size()));
-  change(string.get());
-  const CFIndex length = CFStringGetLength(string.get());
-  std::u16string result(static_cast<size_t>(length), u'\0');
-  CFStringGetCharacters(
-      string.get(), CFRangeMake(0, length), reinterpret_cast<UniChar*>(result.data()));
+/// Changes the text in short pieces, because the functions of CoreFoundation need quadratic time if
+/// the text gets longer. No piece ends before a mark, except U+034F, which starts a new letter.
+std::u16string changed(std::u16string_view text, void (*change)(CFMutableStringRef)) {
+  std::u16string result;
+  while (!text.empty()) {
+    size_t size = std::min<size_t>(text.size(), 256);
+    // The Japanese transforms can join a halfwidth sound mark with the letter before it.
+    if (size < text.size() &&
+        (CFStringIsSurrogateLowCharacter(text[size]) || text[size] == u'ﾞ' || text[size] == u'ﾟ')) {
+      ++size;
+    }
+    while (size < text.size()) {
+      const auto [character, length] = characterAt(text, size);
+      if (character == 0x34F || !isMark(character)) {
+        break;
+      }
+      size += length;
+    }
+    const CFOwned<CFMutableStringRef> piece(CFStringCreateMutable(nullptr, 0));
+    CFStringAppendCharacters(
+        piece.get(), reinterpret_cast<const UniChar*>(text.data()), static_cast<CFIndex>(size));
+    change(piece.get());
+    const CFIndex length = CFStringGetLength(piece.get());
+    const size_t start = result.size();
+    result.resize(start + static_cast<size_t>(length));
+    CFStringGetCharacters(
+        piece.get(), CFRangeMake(0, length), reinterpret_cast<UniChar*>(result.data() + start));
+    text.remove_prefix(size);
+  }
   return result;
 }
 
 /// Puts the marks of each letter in the canonical order. CoreFoundation does not ask ICU to do it.
-/// `CFStringNormalize` needs quadratic time if the text gets longer, so it gets short pieces. No
-/// piece ends before a mark.
-std::u16string decomposed(std::u16string_view text) {
-  std::u16string result;
-  while (!text.empty()) {
-    size_t size = std::min<size_t>(text.size(), 256);
-    while (size < text.size() && canBeMark(text[size])) {
-      ++size;
-    }
-    result += changed(text.substr(0, size), [](CFMutableStringRef piece) {
-      CFStringNormalize(piece, kCFStringNormalizationFormD);
-    });
-    text.remove_prefix(size);
-  }
-  return result;
+void decompose(CFMutableStringRef text) {
+  CFStringNormalize(text, kCFStringNormalizationFormD);
+}
+
+/// ICU has these differences on the fourth level in Japanese: `あ` is equal to `ア` and `ｱ`.
+void decomposeJapanese(CFMutableStringRef text) {
+  decompose(text);
+  CFStringTransform(text, nullptr, kCFStringTransformHiraganaKatakana, false);
+  CFStringTransform(text, nullptr, kCFStringTransformFullwidthHalfwidth, false);
 }
 
 /// CoreFoundation is correct only if all differences count. Its options to ignore the case or the
@@ -139,7 +156,7 @@ class AppleCollator final : public IbexCollator {
       text = storage = withoutPunctuation(text, punctuation_.get());
     }
     if (hasMarks(text)) {
-      text = storage = decomposed(text);
+      text = storage = changed(text, decompose);
     }
     return text;
   }
@@ -161,22 +178,20 @@ class AppleCollator final : public IbexCollator {
   /// The text without the characters that ICU ignores, and without what is equal here: the other
   /// marks, and digits. `1` is equal to `١`, and to `01` in the numeric order, but not to `１`.
   std::u16string letters(std::u16string_view text) const {
-    static const auto marks = CFCharacterSetGetPredefined(kCFCharacterSetNonBase);
     static const auto controls = CFCharacterSetGetPredefined(kCFCharacterSetControl);
     static const auto digits = CFCharacterSetGetPredefined(kCFCharacterSetDecimalDigit);
-    std::u16string result = decomposed(text);
-    if (isJapanese_) {
-      // ICU has these differences on the fourth level in Japanese: `あ` is equal to `ア` and `ｱ`.
-      result = changed(result, [](CFMutableStringRef string) {
-        CFStringTransform(string, nullptr, kCFStringTransformHiraganaKatakana, false);
-        CFStringTransform(string, nullptr, kCFStringTransformFullwidthHalfwidth, false);
-      });
+    const std::u16string all = changed(text, isJapanese_ ? decomposeJapanese : decompose);
+    std::u16string result;
+    for (size_t i = 0; i < all.size();) {
+      const auto [character, length] = characterAt(all, i);
+      const bool isEqual = character == kTatweel || isMark(character) ||
+          CFCharacterSetIsLongCharacterMember(controls, character) ||
+          (character < u'０' && CFCharacterSetIsLongCharacterMember(digits, character));
+      if (!isEqual) {
+        result.append(all, i, length);
+      }
+      i += length;
     }
-    std::erase_if(result, [](char16_t unit) {
-      return unit == kTatweel || CFCharacterSetIsCharacterMember(marks, unit) ||
-          CFCharacterSetIsCharacterMember(controls, unit) ||
-          (unit < u'０' && CFCharacterSetIsCharacterMember(digits, unit));
-    });
     return result;
   }
 

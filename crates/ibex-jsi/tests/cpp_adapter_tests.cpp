@@ -12,6 +12,7 @@
 
 #include <atomic>
 #include <cassert>
+#include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
@@ -1385,6 +1386,16 @@ void testAppleCollator() {
   assert(compare({.locale = "de-u-co-phonebk"}, u"Äa", u"Ad") == 1);
   assert(compare({.locale = "en"}, u"\u00E9", u"e\u0301") == 0);
   assert(compare({.locale = "yo"}, u"e\u0301\u0323", u"\u1EB9\u0301") == 0);
+  // A quadratic time is more than ten seconds for each of these.
+  const auto start = std::chrono::steady_clock::now();
+  for (const std::u16string_view letter : {u"が", u"\U0002F800", u"\u0344\u034F"}) {
+    std::u16string text;
+    while (text.size() < 1'000'000) {
+      text += letter;
+    }
+    assert(compare({.locale = "ja"}, u"あ" + text, u"ア" + text) == 0);
+  }
+  assert(std::chrono::steady_clock::now() - start < std::chrono::seconds(30));
   // The marks are at the end of a piece of 256 units.
   const std::u16string piece(254, u'a');
   assert(compare({.locale = "yo"}, piece + u"e\u0301\u0323", piece + u"\u1EB9\u0301") == 0);
@@ -1403,6 +1414,10 @@ void testAppleCollator() {
   assert(compare({.locale = "ja"}, u"1", u"①") == -1);
   // These are equal in Node too.
   assert(compare({.locale = "ja"}, u"あがa1", u"ｱガａ１") == 0);
+  assert(compare({.locale = "ja"}, u"葛", u"葛\U000E0100") == 0);
+  // `ゝﾞ` is one letter, also at the end of a piece.
+  const auto sound = std::u16string(254, u'あ') + u"ゝﾞ";
+  assert(compare({.locale = "ja"}, u"é" + sound, u"e\u0301" + sound) == 0);
   assert(compare({.locale = "ar"}, u"١ محـــمد", u"1 محمد") == 0);
   assert(compare({.locale = "en"}, u"é\u00AD", u"e\u0301") == 0);
   assert(compare({.locale = "en", .numeric = true}, u"a01", u"a1") == 0);
