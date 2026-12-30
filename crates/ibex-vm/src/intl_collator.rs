@@ -276,9 +276,9 @@ fn root_to_string(vm: &mut Vm, root: usize) -> Result<(), Value> {
     Ok(())
 }
 
-/// An estimate of what a collator needs for one UTF-16 unit: a copy, and in ICU4X a collation element
-/// of 8 bytes. Some characters have more elements, for example 3 for a Hangul syllable.
-const COLLATOR_BYTES_PER_UNIT: usize = 10;
+/// An estimate of what a collator needs for one UTF-16 unit: two copies, and in ICU4X a collation
+/// element of 8 bytes. Some characters have more elements, for example 3 for a Hangul syllable.
+const COLLATOR_BYTES_PER_UNIT: usize = 12;
 
 /// A collator does a table lookup for each unit.
 const COLLATOR_UNITS_PER_FUEL: usize = 16;

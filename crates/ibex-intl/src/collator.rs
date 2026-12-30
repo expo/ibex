@@ -5,6 +5,8 @@
 
 use crate::{DefaultLocale, IntlError, resolve_locale};
 use icu_locale::{Locale, extensions::unicode::key};
+#[cfg(feature = "collator-data")]
+use std::borrow::Cow;
 use std::cmp::Ordering;
 
 /// Which differences between two strings count.
@@ -370,11 +372,79 @@ impl IcuCollator {
     }
 }
 
+/// The longest run of marks that ICU4X gets. It is the limit of the Stream-Safe Text Format in
+/// UAX #15, and longer than the runs in any language.
+#[cfg(feature = "collator-data")]
+const MAX_MARKS: usize = 30;
+
+/// The longest common prefix that ICU4X gets.
+#[cfg(feature = "collator-data")]
+const MAX_PREFIX: usize = 256;
+
+#[cfg(feature = "collator-data")]
+const CLASSES: icu_normalizer::properties::CanonicalCombiningClassMapBorrowed<'static> =
+    icu_normalizer::properties::CanonicalCombiningClassMapBorrowed::new();
+
+/// ICU4X 2.4 keeps the characters that it reads ahead in a buffer, and moves the whole buffer for
+/// each one. So its time is quadratic for a long run of marks, and for a long common prefix without
+/// a place where a comparison can start, such as `เกเกเก` in Thai. It gets no such text here.
 #[cfg(feature = "collator-data")]
 impl Collate for IcuCollator {
     fn compare(&self, left: &[u16], right: &[u16]) -> Ordering {
-        self.0.compare_utf16(left, right)
+        let [mut left, mut right] = [left, right].map(split_marks);
+        let prefix = left.get(..=MAX_PREFIX);
+        if prefix.is_some() && prefix == right.get(..=MAX_PREFIX) {
+            // No collation gives a weight to these characters, but now there is no common prefix.
+            left.to_mut().insert(0, 1);
+            right.to_mut().insert(0, 2);
+        }
+        self.0.compare_utf16(&left, &right)
     }
+}
+
+/// Puts U+034F, which has no weight, after each [`MAX_MARKS`] marks of a longer run. The marks are
+/// in the canonical order first, so canonically equivalent texts stay equal.
+#[cfg(feature = "collator-data")]
+fn split_marks(text: &[u16]) -> Cow<'_, [u16]> {
+    if !may_have_long_run(text) {
+        return Cow::Borrowed(text);
+    }
+    let chars = char::decode_utf16(text.iter().copied()).map(|c| c.unwrap_or('\u{FFFD}'));
+    let mut result = Vec::with_capacity(text.len() + text.len() / MAX_MARKS);
+    let mut marks = 0;
+    for c in icu_normalizer::DecomposingNormalizerBorrowed::new_nfd().normalize_iter(chars) {
+        if CLASSES.get_u8(c) == 0 {
+            marks = 0;
+        } else if marks == MAX_MARKS {
+            result.push(0x34F);
+            marks = 1;
+        } else {
+            marks += 1;
+        }
+        result.extend_from_slice(c.encode_utf16(&mut [0; 2]));
+    }
+    Cow::Owned(result)
+}
+
+/// Without a long run of units that can be marks, the decomposed text has no run of more than
+/// [`MAX_MARKS`] marks: a letter has at most 3 marks of its own, and a mark is at most 2 marks.
+#[cfg(feature = "collator-data")]
+fn may_have_long_run(text: &[u16]) -> bool {
+    const RUN: usize = (MAX_MARKS - 3) / 2 + 1;
+    // The three vowels consist of marks, but are not in a class.
+    let can_be_mark = |unit: u16| {
+        unit >= 0x300
+            && (CLASSES.get32_u8(unit.into()) != 0
+                || matches!(unit, 0xF73 | 0xF75 | 0xF81 | 0xD800..=0xDFFF))
+    };
+    let mut start = 0;
+    while let Some(units) = text.get(start..start + RUN) {
+        match units.iter().rposition(|&unit| !can_be_mark(unit)) {
+            Some(i) => start += i + 1,
+            None => return true,
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -545,6 +615,57 @@ mod tests {
         // Canonically equivalent.
         assert!(equal("\u{e9}", "e\u{301}", Variant, None));
     }
+
+    #[cfg(feature = "collator-data")]
+    #[test]
+    fn long_texts_need_linear_time() {
+        let units = |s: &str| s.encode_utf16().collect::<Vec<_>>();
+        let numeric = CollatorOptions {
+            numeric: Some(true),
+            ..Default::default()
+        };
+        let start = std::time::Instant::now();
+        for (locale, opts, first, repeated, last) in [
+            ("en", CollatorOptions::default(), "a", "\u{301}", "x"),
+            ("en", CollatorOptions::default(), "", "\u{301}\u{323}", ""),
+            ("en", CollatorOptions::default(), "", "\u{344}\u{f73}", ""),
+            ("th", CollatorOptions::default(), "", "เก", ""),
+            ("hu", CollatorOptions::default(), "", "dzs", ""),
+            ("en", numeric, "", "7", ""),
+        ] {
+            let collator = IcuCollator::try_new(&resolve(locale, opts)).unwrap();
+            let text = format!("{first}{}{last}", repeated.repeat(200_000));
+            let order = collator.compare(&units(&text), &units(&format!("{text}y")));
+            assert!(order.is_lt(), "{locale} {repeated:?}");
+        }
+        // A quadratic time is more than a minute.
+        assert!(start.elapsed().as_secs() < 10);
+    }
+
+    #[cfg(feature = "collator-data")]
+    #[test]
+    fn long_runs_of_marks_keep_the_order() {
+        let compare = |a: &str, b: &str| {
+            let collator = IcuCollator::try_new(&resolve("en", CollatorOptions::default()));
+            let [a, b] = [a, b].map(|s| s.encode_utf16().collect::<Vec<_>>());
+            collator.unwrap().compare(&a, &b)
+        };
+        for count in [MAX_MARKS - 1, MAX_MARKS, MAX_MARKS + 1, 100] {
+            let run = "\u{301}".repeat(count);
+            // Canonically equivalent: the mark below is always the first one.
+            let [below, above] = [format!("a\u{323}{run}"), format!("á{}\u{323}", &run[2..])];
+            assert!(compare(&below, &above).is_eq(), "{count}");
+            assert!(compare(&format!("a{run}"), &format!("a{run}\u{301}")).is_lt());
+            assert!(compare(&format!("a{run}b"), &format!("a{run}\u{301}a")).is_gt());
+        }
+        let is_changed = |text: &str| {
+            let text = text.encode_utf16().collect::<Vec<_>>();
+            split_marks(&text) != text
+        };
+        assert!(!is_changed(&"e\u{302}\u{323}".repeat(100)));
+        assert!(is_changed(&"\u{301}".repeat(MAX_MARKS + 1)));
+    }
+
     #[cfg(feature = "collator-data")]
     #[test]
     fn ascii_order_is_the_order_of_the_collator() {
