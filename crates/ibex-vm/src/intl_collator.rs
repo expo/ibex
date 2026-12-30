@@ -17,6 +17,7 @@ use crate::intl_bridge::{
 };
 use crate::intrinsics::def_prop_attrs;
 use crate::object::{alloc_native_fn, alloc_object_with_proto, put_own_prop_unchecked};
+use crate::regexp_unicode::UnicodeProperty;
 use crate::string::string_parts;
 use crate::string_es2024::append_raw_units;
 use crate::subsystems::define_bound_getter;
@@ -30,6 +31,7 @@ use ibex_value::Value;
 use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::cmp::Ordering;
+use std::sync::LazyLock;
 
 /// The internal properties of an instance: its cache key, and the function of `compare`.
 const SPEC: &str = "\0@intl_collator_spec";
@@ -99,10 +101,56 @@ impl Collate for Units {
     }
 }
 
+/// The longest run of marks that a collator of the host gets.
+const MAX_HOST_MARKS: usize = 256;
+
+/// A collator of the host. The time of CoreFoundation and of `android.icu` is quadratic for a long
+/// run of different marks, so they get no such run.
+struct HostCollate(Box<dyn Collate>);
+
+impl Collate for HostCollate {
+    fn compare(&self, left: &[u16], right: &[u16]) -> Ordering {
+        let [left, right] = [left, right].map(split_marks);
+        self.0.compare(&left, &right)
+    }
+}
+
+/// Puts U+034F, which has no weight, after each [`MAX_HOST_MARKS`] marks of a longer run.
+fn split_marks(text: &[u16]) -> Cow<'_, [u16]> {
+    static MARKS: LazyLock<UnicodeProperty> =
+        LazyLock::new(|| UnicodeProperty::parse("M").expect("a general category"));
+    if text.len() <= MAX_HOST_MARKS {
+        return Cow::Borrowed(text);
+    }
+    let (mut result, mut copied) = (Vec::new(), 0);
+    let (mut position, mut marks) = (0, 0);
+    for c in char::decode_utf16(text.iter().copied()) {
+        let c = c.unwrap_or(char::REPLACEMENT_CHARACTER);
+        if !MARKS.matches(c.into()) {
+            marks = 0;
+        } else if marks == MAX_HOST_MARKS {
+            result.extend_from_slice(&text[copied..position]);
+            result.push(0x34F);
+            copied = position;
+            marks = 1;
+        } else {
+            marks += 1;
+        }
+        position += c.len_utf16();
+    }
+    if copied == 0 {
+        return Cow::Borrowed(text);
+    }
+    result.extend_from_slice(&text[copied..]);
+    Cow::Owned(result)
+}
+
 fn create(host: &HostEnv, key: &str) -> Result<Collator, IntlError> {
     let resolved = ResolvedCollatorOptions::from_cache_key(key)?;
     let collate = match &host.collation {
-        Some(collation) => collation.create(&resolved),
+        Some(collation) => collation
+            .create(&resolved)
+            .map(|collate| Box::new(HostCollate(collate)) as _),
         #[cfg(feature = "collator-data")]
         None => Some(Box::new(ibex_intl::IcuCollator::try_new(&resolved)?) as _),
         #[cfg(not(feature = "collator-data"))]
