@@ -101,7 +101,9 @@ fn ta_index_of(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value, Va
         ((len as f64) + from).max(0.0) as usize
     };
     let ta = unsafe { &*(vm.heap.ptr_to_raw(ptr) as *const TypedArrayCell) };
-    if is_typed_array_detached(vm, ta) {
+    // Converting `fromIndex` can shrink or detach the buffer. Elements that are gone never match.
+    let end = len.min(typed_array_effective_len(vm, ta));
+    if start >= end {
         vm.pop_roots(saved);
         return Ok(Value::from_f64(-1.0));
     }
@@ -110,7 +112,7 @@ fn ta_index_of(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value, Va
             vm.pop_roots(saved);
             return Ok(Value::from_f64(-1.0));
         }
-        for i in start..len {
+        for i in start..end {
             let p_live = vm.root_at(saved).as_ptr().unwrap();
             let v = typed_array_get_val(vm, p_live, i).inspect_err(|_| vm.pop_roots(saved))?;
             let s_live = vm.root_at(r_search);
@@ -130,7 +132,7 @@ fn ta_index_of(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value, Va
     if target.is_nan() {
         return Ok(Value::from_f64(-1.0));
     }
-    let at = elements::index_of(vm, ptr, start..len, false, target);
+    let at = elements::index_of(vm, ptr, start..end, false, target);
     Ok(Value::from_f64(at.map_or(-1.0, |i| i as f64)))
 }
 
@@ -159,7 +161,9 @@ fn ta_last_index_of(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Valu
         return Ok(Value::from_f64(-1.0));
     }
     let ta = unsafe { &*(vm.heap.ptr_to_raw(ptr) as *const TypedArrayCell) };
-    if is_typed_array_detached(vm, ta) {
+    // Converting `fromIndex` can shrink or detach the buffer. Elements that are gone never match.
+    let end = (k as usize + 1).min(typed_array_effective_len(vm, ta));
+    if end == 0 {
         vm.pop_roots(saved);
         return Ok(Value::from_f64(-1.0));
     }
@@ -168,7 +172,7 @@ fn ta_last_index_of(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Valu
             vm.pop_roots(saved);
             return Ok(Value::from_f64(-1.0));
         }
-        for i in (0..=(k as usize)).rev() {
+        for i in (0..end).rev() {
             let p_live = vm.root_at(saved).as_ptr().unwrap();
             let v = typed_array_get_val(vm, p_live, i).inspect_err(|_| vm.pop_roots(saved))?;
             let s_live = vm.root_at(r_search);
@@ -188,7 +192,7 @@ fn ta_last_index_of(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Valu
     if target.is_nan() {
         return Ok(Value::from_f64(-1.0));
     }
-    let at = elements::index_of(vm, ptr, 0..k as usize + 1, true, target);
+    let at = elements::index_of(vm, ptr, 0..end, true, target);
     Ok(Value::from_f64(at.map_or(-1.0, |i| i as f64)))
 }
 

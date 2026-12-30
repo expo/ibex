@@ -206,6 +206,34 @@ fn built_in_methods_are_not_enumerable() {
 }
 
 #[test]
+fn typed_array_index_searches_survive_a_shrinking_from_index() {
+    let out = eval_str(
+        r#"
+        const search = (Kind, method, value, from, bytes, length) => {
+            const rab = new ArrayBuffer(32, { maxByteLength: 64 });
+            const view = new Kind(rab, 0, length).fill(value);
+            return view[method](value, { valueOf() { rab.resize(bytes); return from; } });
+        };
+        const out = [];
+        for (const [Kind, value] of [[BigInt64Array, 7n], [BigUint64Array, 7n], [Float64Array, 7]]) {
+            out.push([
+                search(Kind, "indexOf", value, 1, 16),
+                search(Kind, "indexOf", value, 2, 16),
+                search(Kind, "indexOf", value, 0, 0),
+                search(Kind, "indexOf", value, 0, 16, 4),
+                search(Kind, "lastIndexOf", value, 3, 16),
+                search(Kind, "lastIndexOf", value, -4, 16),
+                search(Kind, "lastIndexOf", value, 3, 0),
+                search(Kind, "lastIndexOf", value, 3, 16, 4),
+            ].join());
+        }
+        return out.join(";");
+        "#,
+    );
+    assert_eq!(out, ["1,-1,-1,-1,1,0,-1,-1"; 3].join(";"));
+}
+
+#[test]
 fn typed_array_array_buffer_and_iterator_es2024_edge_cases() {
     let out = eval_str(
         r#"
