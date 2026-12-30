@@ -177,14 +177,14 @@ impl ResolvedCollatorOptions {
             locale: kept.to_string(),
             search: opts.search,
             sensitivity: opts.sensitivity,
-            // Thai ignores punctuation only for sorting.
+            // The defaults of a language are only for sorting.
             ignore_punctuation: opts
                 .ignore_punctuation
                 .unwrap_or(language.as_str() == "th" && !opts.search),
             collation,
             numeric: numeric.unwrap_or(false),
             case_first: case_first.unwrap_or(match language.as_str() {
-                "da" | "mt" => CaseFirst::Upper,
+                "da" | "mt" if !opts.search => CaseFirst::Upper,
                 _ => CaseFirst::False,
             }),
         })
@@ -525,6 +525,7 @@ mod tests {
                 "de - false false",
             ),
             ("da", CollatorOptions::default(), "da - false upper"),
+            ("da", search(), "da - false false"),
         ] {
             let r = resolve(locale, opts);
             let order = r.collation.as_deref().unwrap_or("-");
