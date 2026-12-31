@@ -1223,7 +1223,7 @@ pub struct VmState {
     /// @ref LLP 0001#3.4 — active code range and interpreter table bias.
     #[cfg(ibex_direct_dispatch)]
     pub(crate) dispatch_window: [usize; 3],
-    pub fast_ext_fn: Option<IbexFastExtFn>, pub fast_ext_ctx: *mut core::ffi::c_void, pub fast_ext_guards: u32, pub fast_ext_mod_id: u32,
+    pub fast_ext_fn: Option<IbexFastExtFn>, pub fast_ext_ctx: *mut core::ffi::c_void, pub fast_ext_guards: u32, pub fast_ext_mod_id: u32, pub date_now_system: u32,
 }
 #[repr(C)] #[derive(Clone, Copy)] pub struct StrAppendTip { pub base: *mut u8, pub ext_id: u32, pub ept_handle: u32, pub used: u32, pub cap: u32 }
 

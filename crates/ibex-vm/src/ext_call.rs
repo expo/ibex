@@ -220,6 +220,7 @@ impl Vm {
     /// slow-stats tracking are active.
     #[inline(always)]
     pub(crate) fn refresh_fast_ext_guards(&mut self) {
+        self.state.date_now_system = u32::from(matches!(self.host_env.clock, crate::host::HostClock::System));
         if self.state.fast_ext_fn.is_none() {
             self.state.fast_ext_guards = 0;
             return;

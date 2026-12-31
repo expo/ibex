@@ -439,7 +439,7 @@ impl Vm {
             fast_ext_fn: None,
             fast_ext_ctx: core::ptr::null_mut(),
             fast_ext_guards: 0,
-            fast_ext_mod_id: u32::MAX,
+            fast_ext_mod_id: u32::MAX, date_now_system: u32::from(matches!(cfg.host_env.clock, crate::host::HostClock::System)),
             str_append_tips: [crate::abi::StrAppendTip { base: core::ptr::null_mut(), ext_id: u32::MAX, ept_handle: 0, used: 0, cap: 0 }; 12],
             #[cfg(feature = "ssa-abi")]
             aot_edit_rows: core::ptr::null(),

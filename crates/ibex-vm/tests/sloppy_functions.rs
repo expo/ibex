@@ -189,3 +189,85 @@ d\n\
 4501500",
     );
 }
+
+#[test]
+fn sloppy_arguments_escape_flow_preserves_observable_links() {
+    check(
+        r#"
+function mut(a) { a[0] = 99; return a[0] + a[1]; }
+function sum3(a, b, c) { return a + b + c; }
+
+// Unlinked fast cases (no parameter write and no parameter read after escape).
+function fwd(a, b, c) { if (a < 0) return b; return sum3.apply(this, arguments); }
+function beforeEscape(a, b) { return a + mut(arguments); }
+
+// Must-stay-linked soundness cases.
+function readAfterEscape(a, b) { mut(arguments); return a; }
+function writeBeforeEscape(a, b) { a = 50; return sum3.apply(this, arguments); }
+function loopCarriedEscape(a, b) {
+  let s = 0;
+  for (let i = 0; i < 2; i++) {
+    if (i === 1) s += a;
+    mut(arguments);
+  }
+  return s;
+}
+function finallyAfterReturnEscape(a, b) {
+  let seen = 0;
+  try {
+    if (a > 0) return mut(arguments);
+  } finally {
+    seen = a;
+  }
+  return seen;
+}
+let finSeen = 0;
+function finallyAfterReturnEscapeCheck(a, b) {
+  try {
+    if (a > 0) return mut(arguments);
+  } finally {
+    finSeen = a;
+  }
+}
+function catchAfterThrowEscape(a, b) {
+  try {
+    throw mut(arguments);
+  } catch (e) {
+    return a + e;
+  }
+}
+function innerReadsParam(a, b) {
+  const r = () => a;
+  mut(arguments);
+  return r();
+}
+function sameExprReadAfterEscape(a, b) {
+  return [mut(arguments), a].join(':');
+}
+function switchFallthroughEscape(a, b) {
+  switch (a) {
+    case 1: mut(arguments);
+    case 2: return a;
+  }
+  return -1;
+}
+const rFin = finallyAfterReturnEscapeCheck(1, 2);
+var result = [
+  fwd(1, 2, 3),
+  fwd(-1, 7, 3),
+  beforeEscape(1, 2),
+  readAfterEscape(1, 2),
+  writeBeforeEscape(1, 2, 3),
+  loopCarriedEscape(1, 2),
+  finallyAfterReturnEscape(1, 2),
+  rFin,
+  finSeen,
+  catchAfterThrowEscape(1, 2),
+  innerReadsParam(1, 2),
+  sameExprReadAfterEscape(1, 2),
+  switchFallthroughEscape(1, 2),
+].join(' ');
+"#,
+        "6 7 102 99 55 99 101 101 99 200 99 101:99 99",
+    );
+}

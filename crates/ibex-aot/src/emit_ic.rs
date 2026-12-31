@@ -98,9 +98,10 @@ pub(crate) fn emit_cold_ic_helpers(
 ) {
     // @ref LLP 0024#123-property-access — share the interpreter's leaf getter decoder.
     use ibex_bc::Opcode;
-    let _ = writeln!(out, "enum {{ OP_RET = {}, OP_GET_UPVAL = {}, OP_GET_BY_IDX = {}, OP_LOAD_THIS = {},
+    let _ = writeln!(out, "enum {{ OP_RET = {}, OP_GET_UPVAL = {}, OP_GET_BY_IDX = {}, OP_LOAD_THIS = {}, OP_GET_BY_ID = {}, OP_GET_BY_ID8 = {},
         IBEX_GETTER_EXCLUDED = {} }};",
         Opcode::Ret as u8, Opcode::GetUpval as u8, Opcode::GetByIdx as u8, Opcode::LoadThis as u8,
+        Opcode::GetById as u8, Opcode::GetById8 as u8,
         ibex_bc::FUNC_FLAG_CLASS_CTOR | ibex_bc::FUNC_FLAG_ASYNC | ibex_bc::FUNC_FLAG_GENERATOR);
     out.push_str(include_str!("../../ibex-vm/src/dispatch_leaf_getter.h"));
     out.push_str(include_str!("method_getter.h"));

@@ -6,6 +6,9 @@
 #include "dispatch_abi.h"
 #include "dispatch_fast_inline.h"
 #include "dispatch_string_unit.h"
+#if !defined(_WIN32)
+#include <time.h>
+#endif
 
 extern int ibex_try_replace_ascii_suffix(VmState *vm, uint8_t *cage, const RegExpFastEntry *fe,
     uint64_t source, const uint8_t *bytes, uint32_t len, uint64_t replacement, uint64_t *out);
@@ -120,6 +123,78 @@ int ibex_try_str_indexof_1(
 static inline void check_native_args(VmState *vm, uint8_t *cage, uint64_t *out_res) {
     IBEX_ASSERT(vm != NULL && cage != NULL && out_res != NULL);
     IBEX_ASSERT((vm->nursery_ptr & 7u) == 0u && vm->nursery_ptr >= vm->nursery_start && vm->nursery_ptr <= vm->nursery_end);
+}
+
+static int ibex_try_str_replace_str_fast(
+    VmState *vm, uint8_t *cage, uint64_t slow_this, uint64_t search_v, uint64_t repl_v, uint64_t *out_res
+) {
+    if (__builtin_expect(vm->gc_stress != 0u, 0)) return 0;
+    const uint8_t *sc = cage + (uint32_t)slow_this;
+    const uint8_t *pc = cage + (uint32_t)search_v;
+    const uint8_t *rc = cage + (uint32_t)repl_v;
+    uint32_t smeta, pmeta, rmeta;
+    memcpy(&smeta, sc, 4);
+    memcpy(&pmeta, pc, 4);
+    memcpy(&rmeta, rc, 4);
+    if (__builtin_expect(((smeta | pmeta | rmeta) & FLAG_TWO_BYTE) != 0u, 0)) return 0;
+    const uint8_t *sdata, *pdata, *rdata;
+    uint32_t slen, sbytes, plen, pbytes, rlen, rbytes;
+    if (!str_raw_view(vm, cage, sc, smeta, &sdata, &slen, &sbytes)
+        || !str_raw_view(vm, cage, pc, pmeta, &pdata, &plen, &pbytes)
+        || !str_raw_view(vm, cage, rc, rmeta, &rdata, &rlen, &rbytes)) return 0;
+    if (slen > 4096u || plen > 256u || rlen > 4096u) return 0;
+    if (rlen > 0u && memchr(rdata, '$', rlen) != NULL) return 0;
+    int32_t pos = -1;
+    if (plen == 0u) {
+        pos = 0;
+    } else if (plen > slen) {
+        *out_res = slow_this;
+        return 1;
+    } else if (plen >= 2u && plen <= 16u && slen >= plen + 15u) {
+        pos = short_byte_search(sdata, slen, pdata, plen);
+    } else {
+        uint8_t first = pdata[0];
+        const uint8_t *p = sdata, *end = sdata + (slen - plen + 1u);
+        while (p < end) {
+            const uint8_t *hit = (const uint8_t *)memchr(p, first, (size_t)(end - p));
+            if (!hit) break;
+            if (plen == 1u || memcmp(hit + 1, pdata + 1, plen - 1u) == 0) {
+                pos = (int32_t)(hit - sdata);
+                break;
+            }
+            p = hit + 1;
+        }
+    }
+    if (pos < 0) {
+        *out_res = slow_this;
+        return 1;
+    }
+    uint32_t upos = (uint32_t)pos;
+    uint32_t out_len = slen - plen + rlen;
+    if (out_len > 1024u) return 0;
+    if (out_len == 1u) {
+        uint8_t ch = upos > 0u ? sdata[0] : (rlen > 0u ? rdata[0] : sdata[upos + plen]);
+        if (ch < 128u && vm->ascii_chars[ch] != 0u) {
+            *out_res = PTAG_STRING | (uint64_t)vm->ascii_chars[ch];
+            return 1;
+        }
+    }
+    uint32_t sz = (16u + out_len + 7u) & ~7u;
+    if (__builtin_expect(vm->nursery_ptr + sz > vm->nursery_end, 0)) return 0;
+    uint32_t off = vm->nursery_ptr;
+    vm->nursery_ptr = off + sz;
+    uint8_t *dst = cage + off;
+    uint64_t hdr0 = (uint64_t)CELL_STRING_INLINE | ((uint64_t)out_len << 32);
+    uint64_t hdr1 = (uint64_t)out_len << 32;
+    memcpy(dst, &hdr0, 8);
+    memcpy(dst + 8, &hdr1, 8);
+    uint8_t *cur = dst + 16;
+    if (upos > 0u) { memcpy(cur, sdata, upos); cur += upos; }
+    if (rlen > 0u) { memcpy(cur, rdata, rlen); cur += rlen; }
+    uint32_t tail = slen - upos - plen;
+    if (tail > 0u) memcpy(cur, sdata + upos + plen, tail);
+    *out_res = PTAG_STRING | (uint64_t)off;
+    return 1;
 }
 
 /* @ref LLP 0003#2 — constant builtin and arity for direct dispatch,
@@ -278,6 +353,18 @@ IBEX_NATIVE_ROUTER {
     case BID_STRING_TRIM_END: return ibex_try_str_trim_end_fast(vm, cage, slow_this, out_res);
     case BID_SYMBOL_FOR: return ibex_try_symbol_for_fast(vm, cage, slow_args, slow_argc, out_res);
     case BID_MAP_CLEAR: case BID_SET_CLEAR: return ibex_try_coll_clear_fast(vm, cage, bid, slow_this, out_res);
+    case BID_DATE_NOW:
+#if !defined(_WIN32)
+        if (__builtin_expect(vm->date_now_system != 0u, 1)) {
+            struct timespec ts;
+            if (__builtin_expect(clock_gettime(CLOCK_REALTIME, &ts) == 0 && ts.tv_sec >= 0, 1)) {
+                int64_t ms = (int64_t)ts.tv_sec * 1000 + (int64_t)(ts.tv_nsec / 1000000);
+                *out_res = f64_to_u64((double)ms);
+                return 1;
+            }
+        }
+#endif
+        return 0;
     case BID_DATAVIEW_GET_INT8: case BID_DATAVIEW_GET_UINT8: case BID_DATAVIEW_GET_INT16: case BID_DATAVIEW_GET_UINT16:
     case BID_DATAVIEW_GET_INT32: case BID_DATAVIEW_GET_UINT32: case BID_DATAVIEW_GET_FLOAT32: case BID_DATAVIEW_GET_FLOAT64:
     case BID_DATAVIEW_SET_INT8: case BID_DATAVIEW_SET_UINT8: case BID_DATAVIEW_SET_INT16: case BID_DATAVIEW_SET_UINT16:

@@ -4,6 +4,12 @@ static inline __attribute__((always_inline)) int native_regexp(
     VmState *vm, uint8_t *cage, uint32_t bid, uint64_t slow_this,
     const uint64_t *args, uint32_t argc, uint64_t *out
 ) {
+    if (bid == BID_STRING_REPLACE && argc >= 2u
+        && (slow_this & PTAG_MASK) == PTAG_STRING
+        && (args[0] & PTAG_MASK) == PTAG_STRING
+        && (args[1] & PTAG_MASK) == PTAG_STRING) {
+        return ibex_try_str_replace_str_fast(vm, cage, slow_this, args[0], args[1], out);
+    }
     if (vm->fuel_remaining_u64 != UINT64_MAX || !argc) return 0;
     int replace = bid == BID_STRING_REPLACE;
     uint64_t rx = replace ? args[0] : slow_this;

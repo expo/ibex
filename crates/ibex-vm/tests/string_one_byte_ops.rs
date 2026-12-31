@@ -93,3 +93,93 @@ fn short_matches_of_wide_text_equal_plain_strings() {
     );
     assert_eq!(out, "2,2,2,2,2,2,2,2849");
 }
+
+#[test]
+fn string_replace_str_fast_path_and_edge_cases() {
+    let out = eval(
+        r#"
+        const out = [];
+        const s = "  /api/v1/users/profile?tab=settings  ";
+        out.push(s.replace("/v1/", "/v2/").trim());
+        out.push(s.replace("/v9/", "/v2/").trim());
+        out.push("abc".replace("", "X"));
+        out.push("ab".replace("b", ""));
+        out.push("a".replace("a", ""));
+        out.push("hello world".replace("world", "$&$&"));
+        out.push("hello world".replace("world", "$$"));
+        out.push("abc".replace("b", "$`|$'"));
+        out.push("héllo".replace("é", "e"));
+        out.push("hello".replace("e", "€"));
+        out.push("abc".replace("b"));
+        out.push("aaa".replace("a", "b"));
+        // Verify long strings and fuel parity.
+        const longS = "x".repeat(500) + "NEEDLE" + "y".repeat(500);
+        out.push(longS.replace("NEEDLE", "OK").length);
+        globalThis.__out = out.join("|");
+    "#,
+    );
+    assert_eq!(
+        out,
+        "/api/v2/users/profile?tab=settings|/api/v1/users/profile?tab=settings|Xabc|a||hello worldworld|hello $|aa|cc|hello|h€llo|aundefinedc|baa|1002"
+    );
+}
+
+#[test]
+fn date_now_c_fast_path_respects_host_clocks() {
+    use ibex_vm::host::HostClock;
+    let src = "let s = 0; for (let i = 0; i < 64; i++) s = Date.now(); globalThis.__out = s;";
+    let ibc = compile_source(src, &CompileOptions::default()).unwrap();
+
+    // System clock returns realistic epoch ms.
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+    vm.run_module(ibc.clone()).unwrap();
+    let sys_ms = vm.get_global("__out").as_f64().unwrap();
+    assert!(sys_ms >= 1_700_000_000_000.0, "expected system epoch ms, got {sys_ms}");
+
+    // Switching to Fixed via set_host_clock disables the C system-clock fast path.
+    vm.set_host_clock(HostClock::Fixed(1_234_567_890));
+    vm.run_module(ibc.clone()).unwrap();
+    assert_eq!(vm.get_global("__out").as_f64(), Some(1_234_567_890.0));
+
+    // Direct mutation of host_env.clock is also respected at dispatch entry.
+    vm.host_env.clock = HostClock::Fixed(42);
+    vm.run_module(ibc.clone()).unwrap();
+    assert_eq!(vm.get_global("__out").as_f64(), Some(42.0));
+
+    // Switching back to System re-enables the C fast path.
+    vm.set_host_clock(HostClock::System);
+    vm.run_module(ibc).unwrap();
+    assert!(vm.get_global("__out").as_f64().unwrap() >= sys_ms);
+}
+
+#[test]
+fn leaf_getter_this_field_handles_inline_overflow_deleted_and_poly() {
+    let out = eval(
+        r#"
+        class Box {
+          constructor(v) { this._v = v; }
+          get val() { return this._v; }
+        }
+        const a = new Box(10);
+        const b = new Box(20);
+        b.extra = 1; // different shape (polymorphic)
+        let sum = 0;
+        for (let i = 0; i < 100; i++) sum += a.val;
+        a._v = 15;
+        const afterMut = a.val;
+        const poly = b.val;
+        delete a._v;
+        const afterDel = String(a.val);
+        const own = { _v: 7, get val() { return this._v; } };
+        let ownSum = 0;
+        for (let i = 0; i < 100; i++) ownSum += own.val;
+        // Overflow property beyond inline slots.
+        const big = new Box(1);
+        for (let i = 0; i < 40; i++) big["k" + i] = i;
+        Object.defineProperty(big, "k39g", { get() { return this.k39; } });
+        const ovf = big.k39g + big.k39g;
+        globalThis.__out = [sum, afterMut, poly, afterDel, ownSum, ovf].join(",");
+    "#,
+    );
+    assert_eq!(out, "1000,15,20,undefined,700,78");
+}
