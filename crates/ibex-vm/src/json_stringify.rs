@@ -671,7 +671,8 @@ pub(super) fn apply_to_json(vm: &mut Vm, val: Value, key: KeyArg<'_>, a_to_json:
 
 #[inline(never)]
 pub(super) fn write_number_fast(out: &mut Vec<u8>, n: f64) {
-    if n.abs() < 1_000_000_000_000_000.0 {
+    let abs = n.abs();
+    if abs < 1_000_000_000_000_000.0 {
         // SAFETY: the magnitude check excludes NaNs, infinities and
         // everything outside the signed 64-bit conversion range.
         let i = unsafe { n.to_int_unchecked::<i64>() };
@@ -681,22 +682,37 @@ pub(super) fn write_number_fast(out: &mut Vec<u8>, n: f64) {
         }
     }
     if n.is_finite() {
-        // @ref LLP 0008#1.2 — integers already returned. One decimal
-        // place is shortest only when it recovers the original number.
-        if n > 0.0 && n < 100.0 {
-            let scaled = (n * 10.0 + 0.5) as u32;
-            if f64::from(scaled) / 10.0 == n {
-                let digits = [
-                    b'0' + (scaled / 100) as u8,
-                    b'0' + (scaled / 10 % 10) as u8,
-                    b'.',
-                    b'0' + (scaled % 10) as u8,
-                ];
-                if scaled < 100 {
-                    out.extend_from_slice(&digits[1..]);
-                } else {
-                    out.extend_from_slice(&digits);
+        // @ref LLP 0008#1.2 — integers already returned. For |n| < 1e8, half an ULP
+        // is <= 7.5e-9 << 1e-6, so recovering `abs` from `m / 1e6` proves shortest decimal.
+        if abs < 1e8 {
+            let m = (abs * 1e6 + 0.5) as u64;
+            let whole = (m / 1_000_000) as u32;
+            let frac = (m - u64::from(whole) * 1_000_000) as u32;
+            if (m as f64) / 1e6 == abs && frac != 0 {
+                if n.is_sign_negative() {
+                    out.push(b'-');
                 }
+                if whole < 10 {
+                    out.push(b'0' + whole as u8);
+                } else {
+                    write_i64(out, i64::from(whole));
+                }
+                let mut f = frac;
+                let digits = [
+                    b'.',
+                    b'0' + (f / 100_000) as u8,
+                    b'0' + (f / 10_000 % 10) as u8,
+                    b'0' + (f / 1_000 % 10) as u8,
+                    b'0' + (f / 100 % 10) as u8,
+                    b'0' + (f / 10 % 10) as u8,
+                    b'0' + (f % 10) as u8,
+                ];
+                let mut len = 7usize;
+                while f.is_multiple_of(10) {
+                    f /= 10;
+                    len -= 1;
+                }
+                out.extend_from_slice(&digits[..len]);
                 return;
             }
         }
@@ -1259,6 +1275,42 @@ mod tests {
         ] {
             let value = vm.get_global(name);
             assert_eq!(vm.format_value(value), expected);
+        }
+    }
+
+    #[test]
+    fn write_number_fast_matches_zmij_on_short_decimals() {
+        let mut cases = vec![
+            0.0, -0.0, 1e-7, -1e-7, 1e-6, -1e-6, 0.1, -0.1, 0.2, 0.3, 0.1 + 0.2,
+            19.99, -19.99, 37.774929, -122.419416, -1042.5675, 99_999_999.999999,
+            -99_999_999.999999, 1e8 - 1e-6, 1e8 + 0.5, 1e-5, 0.000012, 0.123456,
+            0.1234567, 12345678.5, f64::NAN, f64::INFINITY, f64::NEG_INFINITY,
+        ];
+        // Sweep prices, coordinates, multi-decimal values, and ULP neighbors.
+        for scale in [1e1, 1e2, 1e3, 1e4, 1e5, 1e6] {
+            for k in 1u64..=2000 {
+                let v = (k as f64) / scale;
+                cases.push(v);
+                cases.push(-v);
+                cases.push(f64::from_bits(v.to_bits() + 1));
+                cases.push(f64::from_bits(v.to_bits().saturating_sub(1)));
+            }
+        }
+        let mut out = Vec::with_capacity(32);
+        for n in cases {
+            out.clear();
+            write_number_fast(&mut out, n);
+            let got = std::str::from_utf8(&out).unwrap();
+            let expected = if n.is_finite() {
+                if n == 0.0 {
+                    "0".to_owned()
+                } else {
+                    zmij_ecma::Buffer::new().format_finite(n).to_owned()
+                }
+            } else {
+                "null".to_owned()
+            };
+            assert_eq!(got, expected, "mismatch for {n:?} (bits={:#018x})", n.to_bits());
         }
     }
 }

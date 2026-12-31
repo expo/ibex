@@ -72,11 +72,15 @@ Split `crates/ibex-vm/src/json.rs` (currently 1,400 lines) cleanly at its natura
 7. **Out-of-line `StringInline` parse stack buffer (`builtins.rs`):**
    - For `StringInline` 1-byte ASCII inputs (`<= 4 KiB`), copy bytes into an out-of-line `#[inline(never)]` `MaybeUninit<[u8; 4096]>` helper (`parse_inline_ascii_json`) instead of heap-allocating a fresh `String` on every `JSON.parse` call.
 
-The compact JSON writer handles integers first. For positive fractions below
-100 it tries one decimal place and writes those digits only if dividing the
-candidate integer by ten recovers the input exactly. That representation is
-shortest because integers already returned. Other finite numbers, including
-the adjacent floating-point values, use the shortest ECMAScript decimal from
+The compact JSON writer handles integers first. For signed finite fractions
+with `|n| < 1e8` it multiplies the magnitude by `10^6`, checks whether the
+nearest integer recovers the exact IEEE 754 input when divided back by `10^6`
+(half an ULP at `1e8` is `7.45e-9 < 5e-7`, so at most one candidate integer
+matches), and trims trailing fractional zeros. A decimal with fewer fractional
+digits is also a multiple of `10^-6`, so it would be the same candidate. That guarantees
+shortest ECMAScript output without calling `zmij_ecma` for typical decimals
+such as prices and coordinates. Other finite numbers, including larger values
+and adjacent floating-point values, use the shortest ECMAScript decimal from
 a stack buffer. Runtime number-to-string conversion (`format_js_f64`), compiler numeric
 property keys, and the JSON writer share the same
 stack-allocated `zmij_ecma` formatter, matching `Number::toString` ties-to-even

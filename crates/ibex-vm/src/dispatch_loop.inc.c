@@ -188,7 +188,7 @@ L_call_getter_slow: {
         }
 #endif
         if (budget > 1u && _fm->aot_fn == NULL && !vm->gc_stress
-            && try_leaf_getter(cage, slow_callee, slow_this, IBEX_GETTER_SOURCE(_fm, _code), &value)) {
+            && try_leaf_getter(cage, slow_callee, slow_this, _fm, &value)) {
             --budget;
             regs[slow_dst] = value;
             NEXT_AT(slow_ret_ip);

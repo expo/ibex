@@ -77,6 +77,7 @@ impl Drop for SlowEntryGuard<'_> {
         // even when returning from a nested invocation.
         // @ref LLP 0031.020#revised-ownership-boundary — end the nursery interval
         self.vm.state.record_box_floor = 0;
+        self.vm.state.date_now_system = u32::from(matches!(self.vm.host_env.clock, crate::host::HostClock::System));
         let after = self.vm.roots.handles.len();
         if after != self.saved_root_depth {
             handle_slow_root_imbalance(self.vm, self.saved_root_depth, after);

@@ -20,5 +20,5 @@ static inline int aot_method_getter(VmState *vm, CallFrame *fp, uint8_t *cage,
     const FuncExecMeta *gm = &vm->funcs[id];
     if (!gm->aot_fn || !gm->code || (gm->flags & IBEX_GETTER_EXCLUDED) ||
         vm->reg_stack_end - (fp->regs + fp->num_regs) < gm->num_regs) return 0;
-    return try_leaf_getter(cage, PTAG_OBJECT | sv, receiver, gm->code, value);
+    return try_leaf_getter(cage, PTAG_OBJECT | sv, receiver, gm, value);
 }

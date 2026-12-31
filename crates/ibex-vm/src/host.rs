@@ -845,6 +845,7 @@ impl Vm {
     /// Replace the realm's clock source (preserving explicit `host_env.time_origin_ms`).
     #[inline]
     pub fn set_host_clock(&mut self, clock: HostClock) {
+        self.state.date_now_system = u32::from(matches!(clock, HostClock::System));
         self.host_env.clock = clock;
     }
 

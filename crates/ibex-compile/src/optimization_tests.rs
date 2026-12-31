@@ -1375,3 +1375,34 @@ fn for_initializer_helpers_must_dominate_their_calls() {
         assert_eq!(call_count(&code(&bytes, "work")), 1, "{body}");
     }
 }
+
+#[test]
+fn sloppy_arguments_apply_skips_mapped_cells_when_unobservable() {
+    let has_builtin = |body: &[u8], target_bid: u16| -> bool {
+        let mut pc = 0;
+        while pc < body.len() {
+            let op = Opcode::from_u8(body[pc]).unwrap();
+            if op == Opcode::CallBuiltin
+                && u16::from_le_bytes([body[pc + 2], body[pc + 3]]) == target_bid
+            {
+                return true;
+            }
+            pc += op.byte_len();
+        }
+        false
+    };
+    let src = "\
+function fwd(a, b, c) { if (a < 0) return b; return g.apply(this, arguments); }
+function readAfter(a, b) { g.apply(this, arguments); return a; }
+function writeBefore(a, b) { a = 1; return g.apply(this, arguments); }
+";
+    let bytes = crate::compile_source(
+        src,
+        &crate::CompileOptions { is_script: true, ..Default::default() },
+    )
+    .unwrap();
+    let fwd = code(&bytes, "fwd");
+    assert!(!has_builtin(&fwd, 606) && !has_builtin(&fwd, 607), "unobservable escape should skip mapped parameter builtins");
+    assert!(has_builtin(&code(&bytes, "readAfter"), 606), "read after escape must keep PARAMETER_GET(606)");
+    assert!(has_builtin(&code(&bytes, "writeBefore"), 607), "write before escape must keep PARAMETER_SET(607)");
+}

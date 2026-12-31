@@ -189,3 +189,139 @@ d\n\
 4501500",
     );
 }
+
+#[test]
+fn sloppy_arguments_escape_flow_preserves_observable_links() {
+    check(
+        r#"
+function mut(a) { a[0] = 99; return a[0] + a[1]; }
+function sum3(a, b, c) { return a + b + c; }
+
+// Unlinked fast cases (no parameter write and no parameter read after escape).
+function fwd(a, b, c) { if (a < 0) return b; return sum3.apply(this, arguments); }
+function beforeEscape(a, b) { return a + mut(arguments); }
+
+// Must-stay-linked soundness cases.
+function readAfterEscape(a, b) { mut(arguments); return a; }
+function writeBeforeEscape(a, b) { a = 50; return sum3.apply(this, arguments); }
+function loopCarriedEscape(a, b) {
+  let s = 0;
+  for (let i = 0; i < 2; i++) {
+    if (i === 1) s += a;
+    mut(arguments);
+  }
+  return s;
+}
+function finallyAfterReturnEscape(a, b) {
+  let seen = 0;
+  try {
+    if (a > 0) return mut(arguments);
+  } finally {
+    seen = a;
+  }
+  return seen;
+}
+let finSeen = 0;
+function finallyAfterReturnEscapeCheck(a, b) {
+  try {
+    if (a > 0) return mut(arguments);
+  } finally {
+    finSeen = a;
+  }
+}
+function catchAfterThrowEscape(a, b) {
+  try {
+    throw mut(arguments);
+  } catch (e) {
+    return a + e;
+  }
+}
+function innerReadsParam(a, b) {
+  const r = () => a;
+  mut(arguments);
+  return r();
+}
+function sameExprReadAfterEscape(a, b) {
+  return [mut(arguments), a].join(':');
+}
+function switchFallthroughEscape(a, b) {
+  switch (a) {
+    case 1: mut(arguments);
+    case 2: return a;
+  }
+  return -1;
+}
+function catchParamDefaultRead(a) {
+  try { mut(arguments); throw {}; } catch ({ x = a }) { return x; }
+}
+function catchParamComputedKey(a) {
+  try { mut(arguments); throw { 1: "old", 99: "new" }; } catch ({ [a]: x }) { return x; }
+}
+function catchParamDefaultEscape(a) {
+  try { throw {}; } catch ({ x = mut(arguments) }) { return a; }
+}
+function setArg1() { this[1] = 77; }
+function taggedTemplateEscapeWithLaterEscape(fn, b) {
+  arguments[0]`x`;
+  const r = b;
+  if (r === 0) mut(arguments);
+  return r;
+}
+function taggedTemplateEscapeOnly(fn, b) {
+  arguments[0]`x`;
+  return b;
+}
+function parenChainCallWithLaterEscape(fn, b) {
+  (arguments?.[0])();
+  const r = b;
+  if (r === 0) mut(arguments);
+  return r;
+}
+function parenChainCallOnly(fn, b) {
+  (arguments?.[0])();
+  return b;
+}
+function mutArg1(a) { a[1] = 98; }
+function optCallComputedIndex(a, b, c) {
+  mutArg1(arguments);
+  return String(arguments[b]?.());
+}
+function parenOptCallComputedIndex(a, b, c) {
+  mutArg1(arguments);
+  return String((arguments?.[b])());
+}
+function deleteOptChainArg(a) {
+  delete (arguments?.[0]);
+  if (a === 0) mut(arguments);
+  return a;
+}
+const rFin = finallyAfterReturnEscapeCheck(1, 2);
+var result = [
+  fwd(1, 2, 3),
+  fwd(-1, 7, 3),
+  beforeEscape(1, 2),
+  readAfterEscape(1, 2),
+  writeBeforeEscape(1, 2, 3),
+  loopCarriedEscape(1, 2),
+  finallyAfterReturnEscape(1, 2),
+  rFin,
+  finSeen,
+  catchAfterThrowEscape(1, 2),
+  innerReadsParam(1, 2),
+  sameExprReadAfterEscape(1, 2),
+  switchFallthroughEscape(1, 2),
+  catchParamDefaultRead(1),
+  catchParamComputedKey(1),
+  catchParamDefaultEscape(1),
+  taggedTemplateEscapeWithLaterEscape(setArg1, 2),
+  taggedTemplateEscapeOnly(setArg1, 2),
+  parenChainCallWithLaterEscape(setArg1, 2),
+  parenChainCallOnly(setArg1, 2),
+  optCallComputedIndex(1, 2, () => "c"),
+  (() => { try { return parenOptCallComputedIndex(1, 2, () => "c"); } catch (e) { return e.name; } })(),
+  deleteOptChainArg(1),
+].join(' ');
+"#,
+        "6 7 102 99 55 99 101 101 99 200 99 101:99 99 99 new 99 77 77 77 77 undefined TypeError 1",
+    );
+}

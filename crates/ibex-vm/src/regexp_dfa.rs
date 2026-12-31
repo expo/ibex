@@ -645,26 +645,50 @@ pub(crate) fn build_ascii_dfa(c: &CompiledRegExp) -> Option<AsciiDfa> {
         accept_eof |= 1;
     }
 
+    let mut first_mask = [0u64; 2];
+    let mut active_masks = [([0u64; 2], 0usize); MAX_NFA_NODES];
     let mut q = 0usize;
     while q < state_keys.len() {
         let (mask_nodes, _, _) = state_keys[q];
         let mut row = [DEAD; 128];
         if mask_nodes != 0 {
-            for (b, slot) in row.iter_mut().enumerate() {
-                let word = b >> 6;
-                let bit = 1u64 << (b & 63);
+            let mut active_len = 0usize;
+            let mut m = mask_nodes;
+            while m != 0 {
+                let i = m.trailing_zeros() as usize;
+                m &= m - 1;
+                if let NfaNode::Mask(bm, dst) = nodes[i]
+                    && dst < nodes.len()
+                {
+                    active_masks[active_len] = (bm, dst);
+                    active_len += 1;
+                }
+            }
+            // Partition the 128 ASCII bytes by equivalence classes of active masks so
+            // `eps_closure` runs once per character class instead of 128 times per state.
+            let mut left = [u64::MAX, u64::MAX];
+            while (left[0] | left[1]) != 0 {
+                let ch = if left[0] != 0 {
+                    left[0].trailing_zeros() as usize
+                } else {
+                    64 + left[1].trailing_zeros() as usize
+                };
+                let word = ch >> 6;
+                let bit = 1u64 << (ch & 63);
+                let mut cls = left;
                 let mut next_raw = 0u64;
-                let mut m = mask_nodes;
-                while m != 0 {
-                    let i = m.trailing_zeros() as usize;
-                    m &= m - 1;
-                    if let NfaNode::Mask(ref bm, dst) = nodes[i]
-                        && (bm[word] & bit) != 0
-                        && dst < nodes.len()
-                    {
+                for &(bm, dst) in &active_masks[..active_len] {
+                    if (bm[word] & bit) != 0 {
                         next_raw |= 1u64 << dst;
+                        cls[0] &= bm[0];
+                        cls[1] &= bm[1];
+                    } else {
+                        cls[0] &= !bm[0];
+                        cls[1] &= !bm[1];
                     }
                 }
+                left[0] &= !cls[0];
+                left[1] &= !cls[1];
                 if next_raw == 0 {
                     continue;
                 }
@@ -687,18 +711,24 @@ pub(crate) fn build_ascii_dfa(c: &CompiledRegExp) -> Option<AsciiDfa> {
                     }
                     id
                 };
-                *slot = next_id;
+                if q == 0 {
+                    first_mask[0] |= cls[0];
+                    first_mask[1] |= cls[1];
+                }
+                let mut lo = cls[0];
+                while lo != 0 {
+                    row[lo.trailing_zeros() as usize] = next_id;
+                    lo &= lo - 1;
+                }
+                let mut hi = cls[1];
+                while hi != 0 {
+                    row[64 + hi.trailing_zeros() as usize] = next_id;
+                    hi &= hi - 1;
+                }
             }
         }
         trans[q] = row;
         q += 1;
-    }
-
-    let mut first_mask = [0u64; 2];
-    for b in 0..128u8 {
-        if trans[0][b as usize] != DEAD {
-            set_bit(&mut first_mask, b);
-        }
     }
 
     let only_eof_accept = accept == 0 && accept_eof != 0;
@@ -1122,6 +1152,39 @@ mod tests {
                     let got = dfa.find_latin1(&re, hay, 0, false, false, &mut steps).unwrap().unwrap().is_some();
                     let nfa = re.exec_at(RegExpInput::Latin1(hay), 0).unwrap().is_some();
                     assert_eq!(got, nfa, "test mismatch for /{pat}/{fl} on {:?}", s);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn char_class_dfa_first_mask_and_transitions_match_nfa() {
+        let patterns = [
+            r"^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-z]+$",
+            r"^https?://[a-z0-9.-]+/[a-zA-Z0-9_-]+$",
+            r"(?:foo|bar|baz)[0-9]+",
+            r"[a-z]+[0-9]+",
+            r"[^\s;]+$",
+            r"[A-F0-9]+",
+        ];
+        for pat in patterns {
+            let re = compile_regexp(pat, 0).unwrap();
+            let dfa = build_ascii_dfa(&re).unwrap_or_else(|| panic!("expected DFA for /{pat}/"));
+            for b in 0..128u8 {
+                let in_first = ((dfa.first_mask[(b >> 6) as usize] >> (b & 63)) & 1) != 0;
+                assert_eq!(in_first, dfa.trans[0][b as usize] != DEAD, "first_mask mismatch at byte {b} for /{pat}/");
+            }
+            for sample in [
+                "a@b.co", "user.name+1@sub.domain.org", "http://example.com/a_1",
+                "https://a.b/Z-9", "foo123", "bar0", "baz99", "ac", "bbcc", "hello;", "hello", "DEADBEEF", "",
+            ] {
+                let mut steps = 100_000usize;
+                let got = dfa.find_latin1(&re, sample.as_bytes(), 0, false, dfa.exact_end, &mut steps).unwrap().unwrap();
+                let nfa = re.exec_at(RegExpInput::Latin1(sample.as_bytes()), 0).unwrap().map(|m| (m.start, m.end));
+                if dfa.exact_end {
+                    assert_eq!(got, nfa, "span mismatch for /{pat}/ on {sample:?}");
+                } else {
+                    assert_eq!(got.is_some(), nfa.is_some(), "match mismatch for /{pat}/ on {sample:?}");
                 }
             }
         }
