@@ -3,7 +3,6 @@
 /* @ref LLP 0001#8 — charge the same entry tick as a getter frame.
  * Read only the verified straight-line prefix. Each matched opcode falls through
  * to the next instruction. A hole or an indexed property needs ordinary access. */
-#define IBEX_GETTER_SOURCE(fm, code) (fm)
 #ifdef IBEX_JIT
 static __attribute__((noinline)) int try_leaf_getter(
     uint8_t *cage, uint64_t callee, uint64_t receiver, const FuncExecMeta *fm, uint64_t *value

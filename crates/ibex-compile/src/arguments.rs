@@ -20,7 +20,7 @@ use crate::{
 impl<'a> Analysis<'a> {
     /// Conservative check that `expr` is strictly numeric (never a string key like `"callee"`/`"map"`).
     /// Also avoids `a + b` when one side is a string (requires both sides numeric or unary numeric).
-    fn expr_is_numeric_arg_idx(expr: &Expression<'_>) -> bool {
+    pub(crate) fn expr_is_numeric_arg_idx(expr: &Expression<'_>) -> bool {
         match expr.without_parentheses() {
             Expression::NumericLiteral(_) => true,
             Expression::BinaryExpression(b) => matches!(
@@ -94,16 +94,25 @@ impl<'a> Analysis<'a> {
             }
             _ => return false,
         };
-        let gp = nodes.parent_node(mem_id);
-        let mem_span = nodes.get_node(mem_id).kind().span();
+        let mut outer = mem_id;
+        let mut gp = nodes.parent_node(outer);
+        while matches!(
+            gp.kind(),
+            AstKind::ParenthesizedExpression(_) | AstKind::ChainExpression(_)
+        ) {
+            outer = gp.id();
+            gp = nodes.parent_node(outer);
+        }
+        let outer_span = nodes.get_node(outer).kind().span();
         // Reject writes/updates/deletes/calls with `arguments` as `this` receiver.
         match gp.kind() {
-            AstKind::AssignmentExpression(a) if a.left.span() == mem_span => false,
+            AstKind::AssignmentExpression(a) if a.left.span() == outer_span => false,
             AstKind::UpdateExpression(_) => false,
             AstKind::UnaryExpression(u) if u.operator.as_str() == "delete" => false,
-            AstKind::CallExpression(c) if c.callee.span() == mem_span => false,
-            AstKind::ForInStatement(f) if f.left.span() == mem_span => false,
-            AstKind::ForOfStatement(f) if f.left.span() == mem_span => false,
+            AstKind::CallExpression(c) if c.callee.span() == outer_span => false,
+            AstKind::TaggedTemplateExpression(t) if t.tag.span() == outer_span => false,
+            AstKind::ForInStatement(f) if f.left.span() == outer_span => false,
+            AstKind::ForOfStatement(f) if f.left.span() == outer_span => false,
             AstKind::AssignmentTargetPropertyIdentifier(_)
             | AstKind::AssignmentTargetPropertyProperty(_)
             | AstKind::AssignmentTargetRest(_)

@@ -1363,6 +1363,7 @@ impl Vm {
     /// Mutably borrow the realm host environment (e.g., to advance a fixed replay clock).
     #[inline]
     pub fn host_env_mut(&mut self) -> &mut HostEnv {
+        self.state.date_now_system = 0;
         &mut self.host_env
     }
 

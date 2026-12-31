@@ -212,6 +212,7 @@ impl Vm {
             self.state.nursery_end = self.state.nursery_ptr;
             self.state.fast_ext_guards = 1;
         }
+        self.state.date_now_system = u32::from(matches!(self.host_env.clock, crate::host::HostClock::System));
         crate::slow::settle_slow_call(self, res)
     }
 

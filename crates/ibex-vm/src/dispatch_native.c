@@ -172,6 +172,10 @@ static int ibex_try_str_replace_str_fast(
     uint32_t upos = (uint32_t)pos;
     uint32_t out_len = slen - plen + rlen;
     if (out_len > 1024u) return 0;
+    if (out_len == 0u && vm->empty_str != 0u) {
+        *out_res = PTAG_STRING | (uint64_t)vm->empty_str;
+        return 1;
+    }
     if (out_len == 1u) {
         uint8_t ch = upos > 0u ? sdata[0] : (rlen > 0u ? rdata[0] : sdata[upos + plen]);
         if (ch < 128u && vm->ascii_chars[ch] != 0u) {

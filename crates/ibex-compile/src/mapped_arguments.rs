@@ -62,6 +62,11 @@ impl<'a, 'b> ArgumentsLinkFlow<'a, 'b> {
         match expr.without_parentheses() {
             Expression::StaticMemberExpression(m) => self.is_implicit_arguments(&m.object),
             Expression::ComputedMemberExpression(m) => self.is_implicit_arguments(&m.object),
+            Expression::ChainExpression(c) => match &c.expression {
+                ChainElement::StaticMemberExpression(m) => self.is_implicit_arguments(&m.object),
+                ChainElement::ComputedMemberExpression(m) => self.is_implicit_arguments(&m.object),
+                _ => false,
+            },
             _ => false,
         }
     }
@@ -285,6 +290,12 @@ impl<'a, 'b> ArgumentsLinkFlow<'a, 'b> {
                 let mut catch_esc = false;
                 let mut catch_live = false;
                 if let Some(h) = &t.handler {
+                    if h.param.as_ref().is_some_and(|p| {
+                        !matches!(p.pattern, BindingPattern::BindingIdentifier(_))
+                    }) {
+                        self.linked = true;
+                        return;
+                    }
                     self.escaped = before_esc || try_esc;
                     self.live = true;
                     self.visit_stmts(&h.body.body);
@@ -336,6 +347,9 @@ impl<'a, 'b> ArgumentsLinkFlow<'a, 'b> {
             Expression::ComputedMemberExpression(m) => {
                 if self.is_implicit_arguments(&m.object) {
                     self.visit_expr(&m.expression);
+                    if !Analysis::expr_is_numeric_arg_idx(&m.expression) {
+                        self.escape();
+                    }
                     return;
                 }
                 self.visit_expr(&m.object);
@@ -420,13 +434,9 @@ impl<'a, 'b> ArgumentsLinkFlow<'a, 'b> {
                     self.linked = true;
                     return;
                 }
+                self.visit_expr(&c.callee);
                 if self.is_arguments_member(&c.callee) {
                     self.escape();
-                    if let Expression::ComputedMemberExpression(m) = c.callee.without_parentheses() {
-                        self.visit_expr(&m.expression);
-                    }
-                } else {
-                    self.visit_expr(&c.callee);
                 }
                 for arg in &c.arguments {
                     self.visit_arg(arg);
@@ -479,6 +489,9 @@ impl<'a, 'b> ArgumentsLinkFlow<'a, 'b> {
             }
             Expression::TaggedTemplateExpression(t) => {
                 self.visit_expr(&t.tag);
+                if self.is_arguments_member(&t.tag) {
+                    self.escape();
+                }
                 for e in &t.quasi.expressions {
                     self.visit_expr(e);
                 }
@@ -487,10 +500,9 @@ impl<'a, 'b> ArgumentsLinkFlow<'a, 'b> {
                 let before = self.escaped;
                 match &c.expression {
                     ChainElement::CallExpression(call) => {
+                        self.visit_expr(&call.callee);
                         if self.is_arguments_member(&call.callee) {
                             self.escape();
-                        } else {
-                            self.visit_expr(&call.callee);
                         }
                         for arg in &call.arguments {
                             self.visit_arg(arg);
@@ -502,10 +514,15 @@ impl<'a, 'b> ArgumentsLinkFlow<'a, 'b> {
                         }
                     }
                     ChainElement::ComputedMemberExpression(m) => {
-                        if !self.is_implicit_arguments(&m.object) {
+                        if self.is_implicit_arguments(&m.object) {
+                            self.visit_expr(&m.expression);
+                            if !Analysis::expr_is_numeric_arg_idx(&m.expression) {
+                                self.escape();
+                            }
+                        } else {
                             self.visit_expr(&m.object);
+                            self.visit_expr(&m.expression);
                         }
-                        self.visit_expr(&m.expression);
                     }
                     ChainElement::PrivateFieldExpression(m) => self.visit_expr(&m.object),
                     ChainElement::TSNonNullExpression(e) => self.visit_expr(&e.expression),

@@ -150,6 +150,42 @@ fn date_now_c_fast_path_respects_host_clocks() {
     vm.set_host_clock(HostClock::System);
     vm.run_module(ibc).unwrap();
     assert!(vm.get_global("__out").as_f64().unwrap() >= sys_ms);
+
+    // Mid-run clock mutations from an external native (both via host_env_mut() and direct
+    // host_env.clock writes) must immediately take effect on Date.now() within the same run.
+    fn clock_mutator(
+        vm: &mut Vm,
+        _this: ibex_value::Value,
+        _args: &[ibex_value::Value],
+        op_id: u16,
+    ) -> Result<ibex_value::Value, ibex_value::Value> {
+        match op_id {
+            0 => vm.host_env_mut().clock = HostClock::Fixed(42),
+            1 => vm.host_env.clock = HostClock::Fixed(99),
+            _ => vm.host_env.clock = HostClock::System,
+        }
+        Ok(ibex_value::Value::UNDEFINED)
+    }
+    let mod_id = ibex_vm::host::register_external_native(&mut vm, clock_mutator);
+    for (name, op_id) in [("freezeMut", 0u16), ("freezeDirect", 1u16), ("unfreeze", 2u16)] {
+        let f = ibex_vm::host::alloc_external_native_fn(&mut vm, name, mod_id, op_id).unwrap();
+        vm.set_global(name, ibex_value::Value::from_object(f)).unwrap();
+    }
+
+    let mid_src = r#"
+        const t0 = Date.now();
+        freezeMut();
+        const a = Date.now() + "," + new Date().getTime();
+        freezeDirect();
+        const b = Date.now() + "," + new Date().getTime();
+        unfreeze();
+        const t1 = Date.now();
+        globalThis.__out = a + "|" + b + "|" + (t1 >= t0);
+    "#;
+    let mid_ibc = compile_source(mid_src, &CompileOptions::default()).unwrap();
+    vm.run_module(mid_ibc).unwrap();
+    let mid_out = vm.get_global("__out");
+    assert_eq!(vm.format_value(mid_out), "42,42|99,99|true");
 }
 
 #[test]

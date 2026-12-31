@@ -251,6 +251,50 @@ function switchFallthroughEscape(a, b) {
   }
   return -1;
 }
+function catchParamDefaultRead(a) {
+  try { mut(arguments); throw {}; } catch ({ x = a }) { return x; }
+}
+function catchParamComputedKey(a) {
+  try { mut(arguments); throw { 1: "old", 99: "new" }; } catch ({ [a]: x }) { return x; }
+}
+function catchParamDefaultEscape(a) {
+  try { throw {}; } catch ({ x = mut(arguments) }) { return a; }
+}
+function setArg1() { this[1] = 77; }
+function taggedTemplateEscapeWithLaterEscape(fn, b) {
+  arguments[0]`x`;
+  const r = b;
+  if (r === 0) mut(arguments);
+  return r;
+}
+function taggedTemplateEscapeOnly(fn, b) {
+  arguments[0]`x`;
+  return b;
+}
+function parenChainCallWithLaterEscape(fn, b) {
+  (arguments?.[0])();
+  const r = b;
+  if (r === 0) mut(arguments);
+  return r;
+}
+function parenChainCallOnly(fn, b) {
+  (arguments?.[0])();
+  return b;
+}
+function mutArg1(a) { a[1] = 98; }
+function optCallComputedIndex(a, b, c) {
+  mutArg1(arguments);
+  return String(arguments[b]?.());
+}
+function parenOptCallComputedIndex(a, b, c) {
+  mutArg1(arguments);
+  return String((arguments?.[b])());
+}
+function deleteOptChainArg(a) {
+  delete (arguments?.[0]);
+  if (a === 0) mut(arguments);
+  return a;
+}
 const rFin = finallyAfterReturnEscapeCheck(1, 2);
 var result = [
   fwd(1, 2, 3),
@@ -266,8 +310,18 @@ var result = [
   innerReadsParam(1, 2),
   sameExprReadAfterEscape(1, 2),
   switchFallthroughEscape(1, 2),
+  catchParamDefaultRead(1),
+  catchParamComputedKey(1),
+  catchParamDefaultEscape(1),
+  taggedTemplateEscapeWithLaterEscape(setArg1, 2),
+  taggedTemplateEscapeOnly(setArg1, 2),
+  parenChainCallWithLaterEscape(setArg1, 2),
+  parenChainCallOnly(setArg1, 2),
+  optCallComputedIndex(1, 2, () => "c"),
+  (() => { try { return parenOptCallComputedIndex(1, 2, () => "c"); } catch (e) { return e.name; } })(),
+  deleteOptChainArg(1),
 ].join(' ');
 "#,
-        "6 7 102 99 55 99 101 101 99 200 99 101:99 99",
+        "6 7 102 99 55 99 101 101 99 200 99 101:99 99 99 new 99 77 77 77 77 undefined TypeError 1",
     );
 }
