@@ -347,9 +347,6 @@ impl<'a, 'b> ArgumentsLinkFlow<'a, 'b> {
             Expression::ComputedMemberExpression(m) => {
                 if self.is_implicit_arguments(&m.object) {
                     self.visit_expr(&m.expression);
-                    if !Analysis::expr_is_numeric_arg_idx(&m.expression) {
-                        self.escape();
-                    }
                     return;
                 }
                 self.visit_expr(&m.object);
@@ -514,15 +511,10 @@ impl<'a, 'b> ArgumentsLinkFlow<'a, 'b> {
                         }
                     }
                     ChainElement::ComputedMemberExpression(m) => {
-                        if self.is_implicit_arguments(&m.object) {
-                            self.visit_expr(&m.expression);
-                            if !Analysis::expr_is_numeric_arg_idx(&m.expression) {
-                                self.escape();
-                            }
-                        } else {
+                        if !self.is_implicit_arguments(&m.object) {
                             self.visit_expr(&m.object);
-                            self.visit_expr(&m.expression);
                         }
+                        self.visit_expr(&m.expression);
                     }
                     ChainElement::PrivateFieldExpression(m) => self.visit_expr(&m.object),
                     ChainElement::TSNonNullExpression(e) => self.visit_expr(&e.expression),

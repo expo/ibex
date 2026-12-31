@@ -76,8 +76,8 @@ The compact JSON writer handles integers first. For signed finite fractions
 with `|n| < 1e8` it multiplies the magnitude by `10^6`, checks whether the
 nearest integer recovers the exact IEEE 754 input when divided back by `10^6`
 (half an ULP at `1e8` is `7.45e-9 < 5e-7`, so at most one candidate integer
-matches), trims trailing fractional zeros, and verifies that no shorter
-decimal with fewer fractional digits already rounds to `n`. That guarantees
+matches), and trims trailing fractional zeros. A decimal with fewer fractional
+digits is also a multiple of `10^-6`, so it would be the same candidate. That guarantees
 shortest ECMAScript output without calling `zmij_ecma` for typical decimals
 such as prices and coordinates. Other finite numbers, including larger values
 and adjacent floating-point values, use the shortest ECMAScript decimal from

@@ -20,7 +20,7 @@ use crate::{
 impl<'a> Analysis<'a> {
     /// Conservative check that `expr` is strictly numeric (never a string key like `"callee"`/`"map"`).
     /// Also avoids `a + b` when one side is a string (requires both sides numeric or unary numeric).
-    pub(crate) fn expr_is_numeric_arg_idx(expr: &Expression<'_>) -> bool {
+    fn expr_is_numeric_arg_idx(expr: &Expression<'_>) -> bool {
         match expr.without_parentheses() {
             Expression::NumericLiteral(_) => true,
             Expression::BinaryExpression(b) => matches!(
