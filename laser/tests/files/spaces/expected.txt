@@ -1,0 +1,15 @@
+1 1 2 undefined z z
+9 9 dflt true
+9 q
+{"default":"dflt","obj":{"deep":{"y":5}},"x":9} [["C","function"],["default","string"],["f","function"],["obj","object"],["set","function"],["tag","function"],["x","number"]]
+C
+default
+f
+obj
+set
+tag
+x
+9 v v s q|1
+local
+given
+function undefined 9 9 true

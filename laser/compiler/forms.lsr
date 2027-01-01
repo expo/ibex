@@ -1,0 +1,54 @@
+// Does each operation become instructions with the operands that the interpreter expects? Only `ask` runs this.
+use ir
+use lists
+use flow
+use plan
+use code
+use handed
+use image
+
+fn length_at(code: u16[], at: u32) -> u32:                   // of the instruction there, in words, as OPERANDS has it
+	read form = OPERANDS[code[at]]
+	var n = 1
+	for c in form:
+		match c:
+			'd', 'r', 'p', 'i': n += 1
+			'w', 's', 'j': n += 2
+			'l': n += 1 + code[at + n]
+			'M': n += 1 + code[at + n] * 2
+			'N': n += 1 + code[at + n] * 3
+			'O': n += 1 + code[at + n] * 4
+			'T': n += 1 + code[at + n] * 5
+			'E': n += 1 + code[at + n] * 8
+			_: break
+	return n
+fn made_of(kind: u32, given: Arg[], trains: bool, n: u32[3]) -> Code: // the code for one operation of that kind
+	var p = Program()
+	let _ = [p.names.entry("length"), p.names.entry("12"), p.names.entry([PRIVATE, 'b']), p.names.entry([BRANDED, '0', ':', '#', 'c'])]
+	p.classes.add(Class(ctor: 0, simple: true, brand: true, private: true))
+	var f = Func()
+	for _ in 0..<9: let _ = f.new(Op.This, [], 0)
+	let v = f.new(made(kind, n, Fact.Truthy, n[1] == 1), given, 0)
+	var c = Code()
+	c.image = image_for(p)
+	c.trains = trains
+	var s = Flow()
+	for x in 0..<f.vals.len: s.of.add(Held(root: x, b: 0, at: x, takes: 0, join: NONE, reg: u16(x), needed: true, used: true, over: false, grows: false, shut: false))
+	c.one(p, 0, f, s, v, [])
+	return c
+law each_has_the_right_operands(given: Arg[], trains: bool, n: u32[3]):
+	var args: Arg[+]
+	for i in 0..<6: args.add(Arg(v: i, with: i % 4, how: How.Plain))
+	for a, i in given: args.add(Arg(v: a.v % 9, with: a.with % 4, how: a.how))
+	for kind in 0..<90:
+		if kind == 48 or kind == 89: continue // no kind, and IsFn, which is only part of a jump
+		var many = args.len
+		match kind:                             // those for which `one` writes whatever they use
+			32, 62: many = 2
+			33, 74: many = 3
+			_: pass
+		let c = made_of(kind, args[0..<many], trains, [1 if kind == 55 else n[0] % 4, n[1] % 4, n[2]])
+		var at = 0
+		while at < c.code.len: at += length_at(c.code, at)
+		note "kind", kind
+		assert at == c.code.len

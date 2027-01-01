@@ -1,0 +1,91 @@
+// What the interpreter gets to run a program: its bytecode and tables, section after section, as vm/vm.h has them.
+use ir
+use image
+use code
+use map
+use text
+
+const SECTIONS = 14                                     // what the interpreter gets, in the order in which vm/vm.h has them
+// What a program may do if nothing else is said: it can only print, and gets 64 MB. The last number says whether it has private names.
+fn policy_of(p: Program) -> u8[+]:
+	var private: u64 = 0
+	for e in p.names.entries:
+		if e.key.len > 0 and (e.key[0] == PRIVATE or e.key[0] == BRANDED): private = 1
+	var all: u8[+]
+	all.add_all([1, 0, 64, 0] as u8[])
+	all.add_all([9223372036854775807, private] as u8[])
+	all.add(0)
+	return all
+fn begin(edit out: u8[+], n, many: u32):                // section n, with so many things in it
+	out.add_many((16 - out.len % 16) % 16, 0)
+	let at = out.len
+	edit head = out[8 + 8 * n..+8] as u32[2]
+	head = [at, many]
+fn section(edit out: u8[+], n: u32, words: u32[], each: u32): // the same, and `each` words are one thing
+	out.begin(n, words.len / each)
+	out.add_all(words as u8[])
+record FuncMore:                                        // what compiled code adds for each function
+	header, cell: u32                               // of its closures, and where the only one is if they hold nothing
+	caps: u32                                       // where the slots of what it captures are
+	copies, many: u32                               // its first compiled copy, and how many there are
+	env: u32                                        // 1: its closures hold something, 2: and it asks which one it is
+record ClassMore: cell, header: u32                     // where it is, and the header of its objects
+record More:                                            // nothing if there is no compiled code
+	funcs: FuncMore[+]
+	classes: ClassMore[+]
+	names: Map[F, u32]                              // functions that get their names from a literal with computed ones: where those are
+fn write(edit c: Code, p: Program, more: More, edit out: u8[+]):
+	var brands, funcs, classes, methods, templates, parts, enums, globals: u32[+]
+	for k, i in p.classes: brands.add(c.image.brand(i) if k.brand else 0)
+	for f, i in p.funcs:
+		let m = c.funcs[i]
+		var sort = f.sort
+		for v in f.vals:
+			if v.op == Op.Home: sort |= HOME
+		var name = more.names.get_or(i, 0)
+		if name == 0: name = c.image.name(p, f.js)
+		let x = more.funcs[i] if more.funcs.len > 0 else FuncMore()
+		let late = m.taken == NONE              // a call can't leave out how the arguments are fetched
+		funcs.add_all([m.entry, m.regs, f.caps, name, f.length, sort, x.header, x.cell, x.caps, x.copies, x.many, f.params, x.env,
+			m.entry + (0 if late else m.taken), NONE if late else 0, 0])
+	for k, i in p.classes:
+		let x = more.classes[i] if more.classes.len > 0 else ClassMore()
+		classes.add_all([k.ctor, methods.len / 6, k.methods.len, x.cell, x.header, brands[i], u32(k.private)])
+		for m in k.methods:
+			let key = m.at if m.at != NONE else c.image.name(p, m.key)
+			methods.add_all([key, m.f, u32(m.kind), u32(m.fixed), u32(m.at != NONE), m.caps])
+	for t in p.templates:
+		templates.add(parts.len)
+		parts.add(t.len)
+		for x in t:
+			parts.add(0 if x.text == NONE else c.image.name(p, x.text))
+			parts.add(c.image.name(p, x.raw))
+	for n in p.enums: enums.add(c.image.name(p, n))
+	for g in p.globals: globals.add(c.image.name(p, g.name))
+
+	out.add_many(8 + 8 * SECTIONS, 0)
+	edit head = out[0..+8] as u32[2]
+	head = [0x36786269, c.caches]
+	out.begin(0, c.image.bytes.len)
+	out.add_all(c.image.bytes)
+	out.begin(1, c.code.len)
+	out.add_all(c.code[0..<c.code.len] as u8[])
+	out.begin(2, c.ks.entries.len)
+	for k in c.ks.entries: out.add_all([k.key] as u8[])
+	out.begin(3, c.lines.len)
+	out.add_all(c.lines[0..<c.lines.len] as u8[])
+	out.section(4, funcs, 16)
+	out.section(5, classes, 7)
+	out.section(6, methods, 6)
+	out.begin(7, c.handlers.len)
+	out.add_all(c.handlers[0..<c.handlers.len] as u8[])
+	out.section(8, templates, 1)
+	out.section(9, c.image.list, 1)
+	out.add_all(parts[0..<parts.len] as u8[])
+	out.section(10, globals, 1)
+	out.begin(11, p.globals.len)
+	for g in p.globals: out.add(u8(g.lexical))
+	out.begin(12, 1)
+	if p.policy.len > 0: out.add_all(p.policy)
+	else: out.add_all(policy_of(p))
+	out.section(13, enums, 1)

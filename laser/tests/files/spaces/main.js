@@ -1,0 +1,11 @@
+import * as a from "./a.js";
+import { b as inner, all } from "./b.js";
+import dflt, * as rest from "./a.js";
+console.log(a.x, a.f(), a.obj.deep.y, a.missing, inner.z, all.b.z);
+a.obj.deep.y = 5; a.set(9); console.log(a.x, rest.x, dflt, rest.default === dflt);
+const pick = (ns, k) => ns[k]; console.log(pick(a, "x"), pick(all, "q"));
+console.log(JSON.stringify(a), JSON.stringify(Object.entries(rest).map(([k, v]) => [k, typeof v])));
+for (const k in a) console.log(k);
+const { x, C } = a; console.log(x, new C().v, new a.C().v, a.C.s, a.tag`q${1}`);
+{ const a = { x: "local" }; console.log(a.x); } ((a) => console.log(a.x))({ x: "given" });
+console.log(typeof a.f, typeof a.missing, a?.x, a?.["x"], "x" in a);

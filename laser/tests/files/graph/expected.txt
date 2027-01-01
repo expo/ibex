@@ -1,0 +1,11 @@
+shape runs
+more runs
+lib runs
+effect runs
+hi x0 0 { a: 1 }
+2 2 6 8 8 10
+Color,Shape,count,default,later,nothingElse,twice,up object 2 false undefined
+inner a 0 inner,name
+8 red 1,2
+shadow mine
+[ 2, 4 ] TypeError

@@ -1,0 +1,382 @@
+// Which variables a program has, where each is known, and what each name in it means. Ask it like this:
+//	s.of[n]                 of a Bound or a Name: its variable, or NONE for one that the program doesn't declare. Of a node that opens a scope: that
+//	s.vars[y], s.scopes[x]  what is known about them
+//	var y = s.scopes[x].first … y = s.vars[y].next      the variables of a scope, in the order in which they are declared
+// First `declare` goes through the tree and finds all that is declared, and what can't stand beside each other. Then uses.lsr finds what the names mean.
+use ir
+use tree
+use words
+
+type Y = u32                                            // the number of a variable
+type S = u32                                            // the number of a scope. 0 is the whole program. One that is inside of another has a larger number
+
+sum Kind: Var, Parameter, Function, Import, Untold,     // Untold: an enum or namespace of TypeScript
+	Caught,                                         // `catch (e)`, beside which a `var e` can stand
+	CaughtPart, Own,                                // catch ({a}). The name that a function expression has for itself
+	Let, Const, Class                               // from here on it is an error to use one before it is declared
+record Variable:
+	name: Atom
+	scope: S
+	next: Y                                         // the next one of the scope
+	hides: Y                                        // what the name means outside of it. Only holds while the scope is open
+	kind: Kind
+	function: bool                                  // a function is declared by this name, maybe besides something else
+	again: bool                                     // it is declared more than once
+	at: u32                                         // where the last `var` for it stands
+	// From here on it is uses.lsr that fills them in
+	written: bool                                   // something else than its declaration sets it
+	repeats: bool                                   // a `var` that its declaration sets in each turn of a loop
+	cell: bool                                      // inner functions use it and it is not final by then, so it lives in a cell
+	early: bool                                     // its own function may use it before it is declared
+	late: bool                                      // a parameter that is used before it has its value
+	sets: bool                                      // the program sets a property of it
+	asked: bool                                     // it is used like a class: `new x`, `x.prototype`
+	uses, news, reads: u32                          // how often a name means it, how often that is `new x`, and how often `x.a`
+	since: u32                                      // the first `x.a` comes behind so many places where any property could be set
+	ends: u32                                       // where its declaration ends, or NONE before that is known
+	first: u32                                      // where the first function starts that is inside of its own and uses it. 0 for one that is there from the start. Or NONE
+	given: u32                                      // a parameter, if not all of them are plain names, or the scope of the loop that gives it its values. Or NONE
+	global: u32                                     // its number among the globals, or NONE. Here on it belongs to the translation
+	maker: u32                                      // its number among the functions that only make another one, or NONE
+const PARAMETER = 0xfffffffe                            // for `given`
+sum Opens: Program, Function, Class, Static, Block, Catch
+record Scope:
+	up: S
+	home: S                                         // that of the function that it is in. For a function its own
+	vars: S                                         // where a `var` in it belongs
+	node: N
+	first, last: Y
+	given: Y                                        // the last one that is there before the body: the last parameter, or what `catch` declares. Or NONE
+	opens: Opens
+	once: bool                                      // a function that runs at most once
+	single: bool                                    // a class that there is only one of
+	switch: bool                                    // of a `switch`, where a declaration can be jumped over
+	head: bool                                      // of a loop that uses its own variables where it says what it goes over
+	old: bool                                       // a function that the program uses as a class
+	_: u8[2]
+	depth: u32                                      // how many functions are around it
+record Hidden: name: Atom, fixed, get, set, private: bool // the name of a part of a class. In JavaScript only the private ones are here
+record Twin: scope: S, given, own: Y                    // `function f(x, g = () => x) { var x = 2 }` has two of them: g sees the parameter, and the body its own, which starts with the same value
+// Programs of several files, see linked.lsr. What they declare at the top is all in scope 0, but each file only sees its own part and what it imports
+record Give: name: Atom, y: Y, file: u32, of: Atom      // what is exported by that name: a variable, or if `y` is NONE what another file exports as `of`, or if that is NONE too all of it
+record Take:                                            // an import: `name` is what `file` exports as `of`, or if that is NONE all of it
+	name: Atom
+	file: u32
+	of: Atom
+	at: u32                                         // where it stands, or NONE if it isn't in the source
+	real: Y                                         // the variable, or NONE
+	space: u32                                      // the file, if it is all of it, or NONE
+record Plain: n: N, within, file: u32, name: Atom       // a.b, where `a` is all of a file
+record File:
+	from, to: u32                                   // where it is in the source
+	name: u8[+]
+	aims: u32[+]                                    // the files that its statements name, in the order of the source. NONE for what is none of them
+	body: List
+	default: Atom                                   // the variable that is exported as `default`, or NONE
+	first, last: Y                                  // its variables in scope 0
+	low, high: Y                                    // all variables of it are vars[low..<high]
+	gives: Give[+]
+	stars: u32[+]                                   // the files of `export * from`
+	takes: Take[+]
+	more: Take[+]                                   // those among them that aren't in the source
+	typed, jsx: bool
+	object: bool                                    // its first statement declares the object for `import * as a`
+	_: u8[1]
+record Scopes:
+	scopes: Scope[+]
+	vars: Variable[+]
+	of: u32[+]
+	visible: Y[+]                                   // for each atom what it means now
+	now: S
+	hidden: Hidden[+]                               // the private names of the classes around it
+	exports: bool[+]                                // for each atom if something is exported by that name
+	typed, script: bool
+	again: N[+]                                     // where the body of a function declares the name of a parameter
+	twins: Twin[+]
+	todo: N[+]
+	files: File[+]                                  // empty if there is only one
+	why: u8[+]                                      // the first mistake, and where
+	wrong: u32
+
+fn wrong(edit s: Scopes, at: u32, why: u8[]):
+	ships
+	if s.why.len > 0: return
+	s.wrong = at
+	s.why.add_all(why)
+fn wrong_name(edit s: Scopes, t: Tree, at: u32, name: Atom, before, behind: u8[]):
+	ships
+	if s.why.len > 0: return
+	s.wrong = at
+	s.why.add_all(before)
+	spell(t.atoms, name, edit s.why)
+	s.why.add_all(behind)
+fn open(edit s: Scopes, n: N, opens: Opens) -> S:       // gives the one that was open before
+	let was = s.now
+	let new = s.scopes.len
+	let own = opens == Opens.Function or opens == Opens.Program
+	let home = new if own or s.scopes.len == 0 else s.scopes[was].home
+	let vars = new if own or opens == Opens.Static else s.scopes[was].vars
+	s.scopes.add(Scope(up: was, home:, vars:, node: n, first: NONE, last: NONE, given: NONE, opens:, once: false, single: false, switch: false, head: false, old: false, depth: 0))
+	if n != NONE: s.of[n] = new
+	s.now = new
+	return was
+fn show(edit s: Scopes, from, to: Y):                   // what comes behind `from` in its scope, up to `to`, or all of it if that is NONE, is known from here on
+	var y = from
+	while y != NONE:
+		edit v = s.vars[y]
+		v.hides = s.visible[v.name]
+		s.visible[v.name] = y
+		if y == to: return
+		y = v.next
+fn close(edit s: Scopes, was: S):
+	var y = s.scopes[s.now].first
+	while y != NONE:
+		let v = s.vars[y].name
+		if s.visible[v] != NONE and s.vars[s.visible[v]].scope == s.now: s.visible[v] = s.vars[s.visible[v]].hides
+		y = s.vars[y].next
+	s.now = was
+fn is_lexical(k: Kind) -> bool:                         // nothing else can have its name in the same scope
+	match k:
+		Import, Untold, CaughtPart, Let, Const, Class: return true
+		_: return false
+
+fn unused(name: Atom, scope: S, hides: Y, kind: Kind) -> Variable: // as long as nobody has looked at how it is used
+	return Variable(name:, scope:, next: NONE, hides:, kind:, function: kind == Kind.Function or kind == Kind.Own, again: false, at: 0, written: false, repeats: false, cell: false, early: false,
+		late: false, sets: false, asked: false, uses: 0, news: 0, reads: 0, since: 0, ends: NONE, first: NONE, given: NONE, global: NONE, maker: NONE)
+fn add(edit s: Scopes, name: Atom, scope: S, kind: Kind, above: Y) -> Y: // above: what has the same name in a scope inside of this one, or NONE
+	let new = s.vars.len
+	let hides = s.visible[name] if above == NONE else s.vars[above].hides
+	s.vars.add(unused(name, scope, hides, kind))
+	if above == NONE: s.visible[name] = new
+	else: s.vars[above].hides = new
+	edit x = s.scopes[scope]
+	if x.last == NONE: x.first = new
+	else: s.vars[x.last].next = new
+	x.last = new
+	return new
+fn declare_name(edit s: Scopes, t: Tree, n: N, name: Atom, kind: Kind):
+	let at = t.nodes[n].from
+	let vars = s.scopes[s.now].vars
+	let top = kind == Kind.Function and s.now == vars and (vars != 0 or s.script) // functions at the top of another one are like `var`
+	let free = kind == Kind.Var or kind == Kind.Parameter or top
+	var y = s.visible[name]
+	var above, caught = NONE
+	while y != NONE and s.vars[y].scope > vars:             // what stands between here and the scope for `var`
+		if kind == Kind.Var and s.vars[y].kind != Kind.Caught or s.vars[y].scope == s.now:
+			if kind != Kind.Var or s.vars[y].kind != Kind.Caught: return declared_twice(edit s, t, at, name, y, kind, n)
+		if s.vars[y].kind == Kind.Caught and caught == NONE: caught = y
+		above = y
+		y = s.vars[y].hides
+	let here = y != NONE and s.vars[y].scope == vars and s.vars[y].kind != Kind.Own
+	if not free:
+		// A `var` that stands somewhere in here goes to the function, and its name can't be used for something else on the way
+		if here and (s.now == vars or s.vars[y].at > t.nodes[s.scopes[s.now].node].from): return declared_twice(edit s, t, at, name, y, kind, n)
+		s.of[n] = add(edit s, name, s.now, kind, NONE)
+		return
+	if here:
+		if is_lexical(s.vars[y].kind) or kind == Kind.Parameter or vars == 0 and not s.script and s.vars[y].kind == Kind.Function: return declared_twice(edit s, t, at, name, y, kind, n)
+		s.vars[y].again = true
+		if s.vars[y].kind == Kind.Parameter: s.again.add(n)
+		s.vars[y].function = s.vars[y].function or top
+	else: y = add(edit s, name, vars, kind, above)
+	if kind == Kind.Var: s.vars[y].at = at
+	// In `catch (e) { var e = 1 }` there are two of them, and it is the inner one that gets the value
+	s.of[n] = y if caught == NONE else caught
+fn is_shared(s: Scopes, y: Y) -> bool:                  // a property of the global object, as those at the top of a program are that is no module
+	return s.script and s.vars[y].scope == 0 and (s.vars[y].kind == Kind.Var or s.vars[y].kind == Kind.Function)
+fn declared_twice(edit s: Scopes, t: Tree, at: u32, name: Atom, y: Y, kind: Kind, n: N):
+	let was = s.vars[y].kind
+	s.of[n] = y
+	if s.typed and (was == Kind.Untold or kind == Kind.Untold) and s.vars[y].scope == s.now: return // TypeScript puts them together
+	wrong_name(edit s, t, at, name, "`", "` is declared already")
+fn bind(edit s: Scopes, t: Tree, n: N, kind: Kind):     // all names of a pattern
+	match t.nodes[n].what:
+		Bound(name): declare_name(edit s, t, n, name, kind)
+		Default(target, _): bind(edit s, t, target, kind)
+		ArrayPattern(items, rest):
+			for k in t.kids[items.at..+items.many]: bind(edit s, t, k, kind)
+			if rest != NONE: bind(edit s, t, rest, kind)
+		ObjectPattern(parts, rest):
+			for k in t.kids[parts.at..+parts.many]:
+				let Prop(_, _, _, _, _, value) = t.what(k) else: continue
+				bind(edit s, t, value, kind)
+			if rest != NONE: bind(edit s, t, rest, kind)
+		_: pass
+
+fn declare(edit s: Scopes, t: Tree, n: N):              // all that is declared in there
+	match t.nodes[n].what:
+		Name, Bound, Str, Num, Bool, Null, This, Key: pass
+		Var(how, vars):
+			let kind = Kind.Var if how == Decl.Var else (Kind.Let if how == Decl.Let else Kind.Const)
+			for k in t.kids[vars.at..+vars.many]:
+				let Declarator(target, value) = t.what(k) else: continue
+				bind(edit s, t, target, kind)
+				if not is_simple(t, target): declare(edit s, t, target)
+				if value != NONE: declare(edit s, t, value)
+		Function(f):
+			let x = t.functions[f]
+			if x.name != NONE and x.sort == Sort.Declaration and not x.bodiless: bind(edit s, t, x.name, Kind.Function)
+			if x.bodiless: return
+			let was = open(edit s, n, Opens.Function)
+			if x.name != NONE and x.sort == Sort.Expression: bind(edit s, t, x.name, Kind.Own)
+			for k in t.kids[x.params.at..+x.params.many]:
+				bind(edit s, t, k, Kind.Parameter)
+				declare(edit s, t, k)
+			if x.rest != NONE:
+				bind(edit s, t, x.rest, Kind.Parameter)
+				declare(edit s, t, x.rest)
+			s.scopes[s.now].given = s.scopes[s.now].last
+			declare_all(edit s, t, x.body)
+			if x.value != NONE: declare(edit s, t, x.value)
+			close(edit s, was)
+		Class(c):
+			let x = t.classes[c]
+			declare_all(edit s, t, x.marks)
+			if x.name != NONE and x.declared: bind(edit s, t, x.name, Kind.Class)
+			let was = open(edit s, n, Opens.Class)
+			if x.name != NONE and not x.declared: bind(edit s, t, x.name, Kind.Class)
+			if x.parent != NONE: declare(edit s, t, x.parent)
+			let hidden = s.hidden.len
+			for k in t.kids[x.parts.at..+x.parts.many]: hide(edit s, t, k, hidden)
+			declare_all(edit s, t, x.inner)
+			declare_all(edit s, t, x.parts)
+			s.hidden.cut(hidden)
+			close(edit s, was)
+		Block(body):
+			let was = open(edit s, n, Opens.Block)
+			declare_all(edit s, t, body)
+			close(edit s, was)
+		Static(body):
+			let was = open(edit s, n, Opens.Static)
+			declare_all(edit s, t, body)
+			close(edit s, was)
+		For, ForIn, ForOf:
+			let was = open(edit s, n, Opens.Block)
+			declare_parts(edit s, t, n)
+			close(edit s, was)
+		Switch(on, cases):
+			declare(edit s, t, on)
+			let was = open(edit s, n, Opens.Block)
+			s.scopes[s.now].switch = true
+			declare_all(edit s, t, cases)
+			close(edit s, was)
+		Catch(target, body):                            // what it declares and what its block declares is all in one scope
+			let was = open(edit s, n, Opens.Catch)
+			if target != NONE:
+				bind(edit s, t, target, Kind.Caught if is_simple(t, target) else Kind.CaughtPart)
+				declare(edit s, t, target)
+				s.scopes[s.now].given = s.scopes[s.now].last
+			declare_parts(edit s, t, body)
+			close(edit s, was)
+		Private(of, name, _):
+			seek(edit s, t, n, name)
+			declare(edit s, t, of)
+		HasPrivate(name, right):
+			seek(edit s, t, n, name)
+			declare(edit s, t, right)
+		ImportFrom(names, _, _):
+			for k in t.kids[names.at..+names.many]: bind(edit s, t, k, Kind.Import)
+		Untold(names):
+			for k in t.kids[names.at..+names.many]: bind(edit s, t, k, Kind.Untold)
+		Export(of):
+			declare(edit s, t, of)
+			match t.nodes[of].what:
+				Function(f):
+					if t.functions[f].name != NONE and not t.functions[f].bodiless: exports_of(edit s, t, t.functions[f].name)
+				Class(c):
+					if t.classes[c].name != NONE: exports_of(edit s, t, t.classes[c].name)
+				Var(_, vars):
+					for k in t.kids[vars.at..+vars.many]:
+						let Declarator(target, _) = t.what(k) else: continue
+						exports_of(edit s, t, target)
+				_: pass
+		ExportDefault(of):
+			if not is_bodiless(t, of): export(edit s, t, n, word(Tok.Default))
+			declare(edit s, t, of)
+		ExportNames(names, _):
+			for k in t.kids[names.at..+names.many]:
+				let Alias(_, as) = t.what(k) else: continue
+				export(edit s, t, k, as)
+		ExportAll(as, _):
+			if as != NONE: export(edit s, t, n, as)
+		_: declare_parts(edit s, t, n)
+fn declare_all(edit s: Scopes, t: Tree, l: List):
+	for k in t.kids[l.at..+l.many]: declare(edit s, t, k)
+fn declare_parts(edit s: Scopes, t: Tree, n: N):
+	let from = s.todo.len
+	parts(t, n, edit s.todo)
+	for i in from..<s.todo.len: declare(edit s, t, s.todo[i])
+	s.todo.cut(from)
+fn hide(edit s: Scopes, t: Tree, n: N, from: u32):      // the private name of a part of a class, if it has one. In TypeScript no other name can stand there twice either
+	var new = Hidden(name: NONE, fixed: false, get: true, set: true, private: false)
+	var key = NONE
+	var by_value = false                            // it is worked out: [x]
+	match t.nodes[n].what:
+		Method(kind, fixed, computed, k, _):
+			key = k
+			by_value = computed
+			new = Hidden(name: NONE, fixed:, get: kind != MKind.Set, set: kind != MKind.Get, private: false)
+		Field(fixed, computed, k, _):
+			key = k
+			by_value = computed
+			new.fixed = fixed
+		Accessor(computed, k, _):
+			key = k
+			by_value = computed
+		_: return
+	match t.nodes[key].what:
+		PrivateKey(name):
+			new.name = name
+			new.private = true
+		Key(name): new.name = name
+		Str(text): new.name = text
+		_: return
+	if not new.private and (by_value or not s.typed): return
+	var twice, found = false
+	for edit h in s.hidden[from..<s.hidden.len]:
+		if h.name != new.name or h.private != new.private or not h.private and h.fixed != new.fixed: continue
+		twice = twice or h.fixed != new.fixed or h.get and new.get or h.set and new.set
+		h.get = true
+		h.set = true
+		found = true
+	if twice: wrong_name(edit s, t, t.nodes[key].from, new.name, "`#" if new.private else "`", "` is declared already")
+	if found: return
+	s.hidden.add(new)
+fn seek(edit s: Scopes, t: Tree, n: N, name: Atom):
+	for i in 0..<s.hidden.len:
+		let h = s.hidden[s.hidden.len - 1 - i]
+		if h.name == name and h.private: return
+	wrong_name(edit s, t, t.nodes[n].from, name, "No class around it has `#", "`")
+fn is_bodiless(t: Tree, n: N) -> bool:                  // one of several ways in which TypeScript says that a function can be called
+	let Function(f) = t.what(n) else: return false
+	return t.functions[f].bodiless
+fn export(edit s: Scopes, t: Tree, n: N, name: Atom):
+	if s.exports.len == 0: s.exports.add_many(t.atoms.all.len, false)
+	if s.exports[name]: wrong_name(edit s, t, t.nodes[n].from, name, "Something is exported as `", "` already")
+	s.exports[name] = true
+fn exports_of(edit s: Scopes, t: Tree, n: N):           // all names of a pattern
+	match t.nodes[n].what:
+		Bound(name): export(edit s, t, n, name)
+		_:
+			let from = s.todo.len
+			parts(t, n, edit s.todo)
+			for i in from..<s.todo.len:
+				match t.nodes[s.todo[i]].what:
+					Bound, Default, ArrayPattern, ObjectPattern, Prop: exports_of(edit s, t, s.todo[i])
+					_: pass
+			s.todo.cut(from)
+
+fn scopes_of(t: Tree, typed, script: bool) -> Scopes:
+	var s = Scopes(now: 0, typed:, script:, wrong: 0)
+	s.of.add_many(t.nodes.len, NONE)
+	s.visible.add_many(t.atoms.all.len, NONE)
+	open(edit s, NONE, Opens.Program)
+	declare_all(edit s, t, t.body)
+	if typed: return s
+	for n in t.kids[t.body.at..+t.body.many]:
+		let ExportNames(names, from) = t.what(n) else: continue
+		if from != NONE: continue
+		for a in t.kids[names.at..+names.many]:
+			let Alias(name, _) = t.what(a) else: continue
+			if s.visible[name] == NONE: wrong_name(edit s, t, t.nodes[a].from, name, "The program doesn't declare `", "`, so it can't export it")
+	return s

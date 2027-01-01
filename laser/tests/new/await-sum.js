@@ -1,0 +1,12 @@
+// `x += await y`: what x was before the wait counts, whatever happens to it meanwhile
+let total = 0, text = "", mixed = 0, big = 2147483000, seen = 0; const wait = async (v, n = 1) => { for (let i = 0; i < n; i++) await null; return v; }; const fail = async (i) => { await null; if (i % 50 === 7) throw new Error("no " + i); return i; };
+async function num(n) { for (let i = 0; i < n; i++) total += await wait(i, i % 3); } async function str(n) { for (let i = 0; i < n; i++) text += await wait("t" + i, i % 3); }
+await num(400); await str(400); console.log(total, text.length, text.slice(-9));
+await Promise.all([num(30), num(20), num(25)]); await Promise.all([str(30), str(20), str(25)]); console.log(total, text.length, text.slice(-40));
+async function worker(l) { while (seen < l.length) { const i = l[seen++]; try { total += await fail(i); } catch (e) { mixed++; } } } await Promise.all(Array.from({ length: 5 }, () => worker(Array.from({ length: 600 }, (_, i) => i)))); console.log(total, mixed, seen);
+async function grow() { for (let i = 0; i < 40; i++) big += await wait(100, 1); return big; } console.log(await grow(), big > 2 ** 31);
+let v = 1; async function turn(l) { for (const x of l) v += await wait(x); return v; } console.log(await turn([1, 2, 3]), await turn([0.5, 1e10]), await turn(["a", 1, "b"]), await turn([null, undefined, { toString: () => "o" }]));
+async function local(l) { let s = 0, t = ""; const add = (x) => { s += x; t += x; }; for (const x of l) { s += await wait(x); t += await wait(x); if (x % 5 === 0) add(x); } return s + ":" + t; } for (let i = 0; i < 50; i++) if (i % 49 === 0) console.log(await local([1, 2, 3, 5, 10, i])); else await local([i, 5]);
+let race = "start"; const keep = async () => { race += await wait("+late", 5); }; const p = keep(); race += "|lost"; race += "|also"; const before = race; await p; console.log(before, race);
+let q = "q"; async function same() { const o = q; q += await wait("1", 2); q += o; q += await wait("2", 1); return o; } for (let i = 0; i < 3; i++) console.log(await same(), q);
+function* g() { let a = 0; for (;;) a += yield a; } const it = g(); it.next(); for (let i = 0; i < 300; i++) it.next(i); console.log(it.next(1).value, it.next("x").value, it.next(2).value); let gt = "s"; function* h() { for (;;) gt += yield gt.length; } const ht = h(); ht.next(); for (let i = 0; i < 100; i++) { if (i % 10 === 0) gt += "!"; ht.next("h" + i); } console.log(gt.length, gt.slice(0, 40));

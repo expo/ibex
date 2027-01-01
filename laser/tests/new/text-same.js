@@ -1,0 +1,4 @@
+// Texts of the same length that differ in one place, of every length and kind
+let bad = 0, n = 0; const m = new Map(), o = {}; for (const wide of ["", "\u0416"]) for (let len = 1; len < 150; len++) { const base = Array.from({ length: len }, (_, i) => String.fromCharCode(97 + (i * 7) % 26)).join("") + wide, twin = (base + "!").slice(0, -1); if (base !== twin || !(base === twin) || new Set([base, twin]).size !== 1) bad++; m.set(base, len); o[base] = len; if (m.get(twin) !== len || o[twin] !== len) bad++;
+  for (let at = 0; at < len; at++) { const other = base.slice(0, at) + "Z" + base.slice(at + 1); n++; if (other === base || base === other || m.has(other) || other in o || new Set([base, other]).size !== 2 || [base].includes(other)) bad++; } }
+console.log(bad, n, m.size, Object.keys(o).length);

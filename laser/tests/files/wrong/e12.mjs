@@ -1,0 +1,1 @@
+const p = import("./dep.js"); p.then(m => console.log(m.a));

@@ -1,0 +1,1203 @@
+// Number, Boolean, parseInt, parseFloat, isNaN, isFinite, eval and Math.
+// Ported from mine/vm/lib_number.c and mine/vm/tens.h.
+use cage
+use heap
+use props
+use loop
+use names
+use runtime
+use digits
+use values
+use big
+use text
+use math
+held a1, at                                             // C calls these for a program, which holds what it hands over
+
+const ALPHA_NUM: u8[36] = "0123456789abcdefghijklmnopqrstuvwxyz"
+
+// ---- helpers for Number and Boolean receivers
+
+fn this_num_slow(edit m: Cage, self: u64, what: u8[]) -> f64 or Thrown:
+	ships
+	let r = body(edit m, self)
+	if r != 0 and low(m.h, r, 0) == G_BOX:
+		let x = unboxed(m, r)
+		if number(x): return of_bits(x)
+	var msg: u8[100] = unset
+	var o: u32 = 0
+	for c in "TypeError: Number.prototype.":
+		msg[o] = c
+		o += 1
+	for c in what:
+		msg[o] = c
+		o += 1
+	for c in " requires that 'this' be a Number":
+		msg[o] = c
+		o += 1
+	return fail(edit m, msg[0..<o])
+
+inline fn this_num(edit m: Cage, self: u64, what: u8[]) -> f64 or Thrown:
+	if guess(number(self)): return of_bits(self)
+	return this_num_slow(edit m, self, what)
+
+fn this_bool(edit m: Cage, self: u64) -> u64 or Thrown:
+	if boolean(self): return self
+	let r = body(edit m, self)
+	if r != 0 and low(m.h, r, 0) == G_BOX:
+		let x = unboxed(m, r)
+		if boolean(x): return x
+	return fail(edit m, "TypeError: Boolean.prototype.valueOf requires that 'this' be a Boolean")
+
+fn num_text_ref(edit m: Cage, x: f64) -> u32:
+	if x >= 0 and x < 10 and x == trunc(x): return CHARS +% (48 +% u32(x)) *% 16
+	var b: u8[64] = unset
+	let len = s_num_text(x, edit b)
+	return new_text_short(edit m, b[0..<len])
+
+// ---- exact decimal digits (for toPrecision, toExponential, and long toFixed)
+
+fn limb_mul(edit a: u32[36], n, by: u32) -> u32:
+	needs n <= 35
+	var c: u64 = 0
+	for i in 0..<n:
+		c +%= u64(a[i]) *% u64(by)
+		a[i] = u32(c & LOW)
+		c = c >> 32
+	if c != 0:
+		a[n] = u32(c & LOW)
+		return n + 1
+	return n
+
+fn limb_mul_pow5(edit a: u32[36], n0, p0: u32) -> u32:
+	var n = n0
+	var p = p0
+	while p >= 13 and n <= 34:
+		n = limb_mul(edit a, n, 1220703125)
+		p -= 13
+	if p > 0 and n <= 34:
+		var f: u32 = 1
+		for _ in 0..<p: f *%= 5
+		n = limb_mul(edit a, n, f)
+	return n
+
+fn limb_shl(edit a: u32[36], n, count: u32) -> u32:
+	if count == 0 or n == 0: return n
+	let w = count >> 5
+	let s = count & 31
+	if n + w + 1 > 36: return n
+	if s == 0:
+		var i = n
+		while i > 0:
+			i -= 1
+			a[i + w] = a[i]
+		for k in 0..<w: a[k] = 0
+		return n + w
+	let top = a[n - 1] >> (32 - s)
+	if top != 0: a[n + w] = top
+	var i = n - 1
+	while i > 0:
+		a[i + w] = a[i] <<% s | a[i - 1] >> (32 - s)
+		i -= 1
+	a[w] = a[0] <<% s
+	for k in 0..<w: a[k] = 0
+	return n + w + (1 if top != 0 else 0)
+
+fn limb_ge(a: u32[36], na: u32, b: u32[36], nb: u32) -> bool:
+	needs na <= 36 and nb <= 36
+	if na != nb: return na > nb
+	var i = na
+	while i > 0:
+		i -= 1
+		if a[i] != b[i]: return a[i] > b[i]
+	return true
+
+fn limb_sub(edit a: u32[36], na: u32, b: u32[36], nb: u32) -> u32:
+	needs na <= 36 and nb <= na
+	var borrow: u64 = 0
+	for i in 0..<nb:
+		let x = u64(a[i])
+		let y = u64(b[i]) +% borrow
+		borrow = 1 if x < y else 0
+		a[i] = u32(x -% y & LOW)
+	var i = nb
+	while borrow != 0 and i < na:
+		let x = u64(a[i])
+		borrow = 1 if x == 0 else 0
+		a[i] = u32(x -% 1 & LOW)
+		i += 1
+	var rn = na
+	while rn > 0 and a[rn - 1] == 0: rn -= 1
+	return rn
+
+fn limb_ge_scaled(a: u32[36], na: u32, b: u32[36], nb, mult: u32) -> bool:
+	var tmp = b
+	let nt = limb_mul(edit tmp, nb, mult)
+	return limb_ge(a, na, tmp, nt)
+
+record Ratio:
+	num, den: u32[36]
+	nn, dn: u32
+	e: i32
+
+fn dragon_ratio(x: f64) -> Ratio:
+	let u = bits(x)
+	let be = i32(u >> 52 & 0x7ff)
+	let f = u & 0xfffffffffffff
+	let m = f | u64(1) << 52 if be > 0 else f
+	let q = be - 1075 if be > 0 else -1074
+	let lz = i32(leading(m))
+	var e = (q - lz + 63) * 1262611 >> 22
+	var num: u32[36]
+	var den: u32[36]
+	num[0] = u32(m & LOW)
+	num[1] = u32(m >> 32)
+	var nn: u32 = 2 if num[1] != 0 else 1
+	den[0] = 1
+	var dn: u32 = 1
+	let p2 = q - e
+	if e >= 0:
+		if p2 > 0: nn = limb_shl(edit num, nn, u32(p2))
+		dn = limb_mul_pow5(edit den, dn, u32(e))
+		if p2 < 0: dn = limb_shl(edit den, dn, u32(-p2))
+	else:
+		nn = limb_mul_pow5(edit num, nn, u32(-e))
+		if p2 > 0: nn = limb_shl(edit num, nn, u32(p2))
+		if p2 < 0: dn = limb_shl(edit den, dn, u32(-p2))
+	if limb_ge_scaled(num, nn, den, dn, 10):
+		e += 1
+		dn = limb_mul(edit den, dn, 10)
+	return Ratio(num:, den:, nn:, dn:, e:)
+
+fn digits_exact(x: f64, nd: u32, edit out: u8[128]) -> i32:
+	ships
+	needs nd >= 1 and nd <= 105
+	var r = dragon_ratio(x)
+	for i in 0..<nd:
+		var dig: u8 = 0
+		while limb_ge(r.num, r.nn, r.den, r.dn):
+			r.nn = limb_sub(edit r.num, r.nn, r.den, r.dn)
+			dig += 1
+		out[i] = '0' + dig
+		if i + 1 < nd: r.nn = limb_mul(edit r.num, r.nn, 10)
+	r.nn = limb_shl(edit r.num, r.nn, 1)
+	if limb_ge(r.num, r.nn, r.den, r.dn):
+		var up = true
+		var i = nd
+		while up and i > 0:
+			i -= 1
+			if out[i] == '9': out[i] = '0'
+			else:
+				out[i] += 1
+				up = false
+		if up:
+			out[0] = '1'
+			r.e += 1
+	return r.e
+
+// Fast 128-bit scaled digits for 1 <= nd <= 18 using std/text `ten_to`, with exact fallback on ambiguity or extreme subnormals.
+fn digits_of(x: f64, nd: u32, edit out: u8[128]) -> i32:
+	needs nd >= 1 and nd <= 105
+	if guess(nd <= 18):
+		let u = bits(x)
+		let be = i32(u >> 52 & 0x7ff)
+		let f = u & 0xfffffffffffff
+		let m = f | u64(1) << 52 if be > 0 else f
+		let q = be - 1075 if be > 0 else -1074
+		let lz = leading(m)
+		let m_norm = m <<% lz
+		let q_norm = q - i32(lz)
+		var e = (q_norm + 63) * 1262611 >> 22
+		let s = i32(nd) - 1 - e
+		if guess(s >= -342 and s <= 324):
+			let g = ten_to(s)
+			let p0 = high(m_norm, g.lo)
+			let p1 = m_norm *% g.hi
+			let lo = p1 +% p0
+			let hi = high(m_norm, g.hi) +% u64(lo < p1)
+			let b_ten = s * 1741647 >> 19
+			let sh = u32(-1 - q_norm - b_ten)
+			var val = hi >> sh
+			let frac = (hi & (u64(1) <<% sh) -% 1) <<% (64 - sh) | lo >> sh
+			let pnd = POWERS[nd]
+			var ok = true
+			if val >= pnd:
+				e += 1
+				let r10 = val % 10
+				val /= 10
+				if r10 == 4 and frac >= 0xfffffffffffffff0: ok = false
+				else if r10 >= 5: val +%= 1
+			else:
+				if frac >= 0x7ffffffffffffff0 and frac < 0x8000000000000000: ok = false
+				else if frac >= 0x8000000000000000: val +%= 1
+			if guess(ok):
+				if val >= pnd:
+					val /= 10
+					e += 1
+				var tmp: u8[20] = unset
+				let from = digits(edit tmp, val)
+				let len = 20 - from
+				for i in 0..<len: out[i] = tmp[from + i]
+				return e
+	return digits_exact(x, nd, edit out)
+
+// Exact toFixed for |x| < 1e21 and d in 0..100 where s_fixed_text doesn't apply (|x| >= 2^53 or d > 19).
+fn fixed_exact(x: f64, d: u32, edit out: u8[160]) -> u32:
+	ships
+	needs d <= 100
+	var o: u32 = 0
+	var y = x
+	if y < 0:
+		out[0] = '-'
+		o = 1
+		y = -y
+	if y == 0:
+		out[o] = '0'
+		o += 1
+		if d > 0:
+			out[o] = '.'
+			o += 1
+			for _ in 0..<d:
+				out[o] = '0'
+				o += 1
+		return o
+	var r = dragon_ratio(y)
+	let nd_i = r.e + 1 + i32(d)
+	if nd_i < 0:
+		out[o] = '0'
+		o += 1
+		if d > 0:
+			out[o] = '.'
+			o += 1
+			for _ in 0..<d:
+				out[o] = '0'
+				o += 1
+		return o
+	if nd_i == 0:
+		let up = limb_ge_scaled(r.num, r.nn, r.den, r.dn, 5)
+		if d == 0:
+			out[o] = '1' if up else '0'
+			return o + 1
+		out[o] = '0'
+		out[o + 1] = '.'
+		o += 2
+		for _ in 0..<d - 1:
+			out[o] = '0'
+			o += 1
+		out[o] = '1' if up else '0'
+		return o + 1
+	let nd = u32(nd_i)
+	var digs: u8[128] = unset
+	for i in 0..<nd:
+		var dig: u8 = 0
+		while limb_ge(r.num, r.nn, r.den, r.dn):
+			r.nn = limb_sub(edit r.num, r.nn, r.den, r.dn)
+			dig += 1
+		digs[i] = '0' + dig
+		if i + 1 < nd: r.nn = limb_mul(edit r.num, r.nn, 10)
+	var carry = false
+	r.nn = limb_shl(edit r.num, r.nn, 1)
+	if limb_ge(r.num, r.nn, r.den, r.dn):
+		var up = true
+		var i = nd
+		while up and i > 0:
+			i -= 1
+			if digs[i] == '9': digs[i] = '0'
+			else:
+				digs[i] += 1
+				up = false
+		if up:
+			carry = true
+			r.e += 1
+	if r.e >= 0:
+		let whole = u32(r.e) + 1
+		if carry:
+			out[o] = '1'
+			o += 1
+			for _ in 1..<whole:
+				out[o] = '0'
+				o += 1
+			if d > 0:
+				out[o] = '.'
+				o += 1
+				for _ in 0..<d:
+					out[o] = '0'
+					o += 1
+		else:
+			for i in 0..<whole:
+				out[o] = digs[i]
+				o += 1
+			if d > 0:
+				out[o] = '.'
+				o += 1
+				for i in 0..<d:
+					out[o] = digs[whole + i]
+					o += 1
+		return o
+	out[o] = '0'
+	out[o + 1] = '.'
+	o += 2
+	let zeros = u32(-(r.e + 1))
+	for _ in 0..<zeros:
+		out[o] = '0'
+		o += 1
+	if carry:
+		out[o] = '1'
+		o += 1
+		for _ in 0..<nd:
+			out[o] = '0'
+			o += 1
+	else:
+		for i in 0..<nd:
+			out[o] = digs[i]
+			o += 1
+	return o
+
+pub fn s_fixed_long(x: f64, d: u32, edit to: u8[160]) -> u32: return fixed_exact(x, d, edit to)
+
+fn fixed_ref_slow(edit m: Cage, x: f64, d: u32) -> u32:
+	ships
+	if x != x or abs(x) >= 1e21: return num_text_ref(edit m, x)
+	var b160: u8[160] = unset
+	let len = fixed_exact(x, d, edit b160)
+	return new_text_short(edit m, b160[0..<len])
+
+fn fixed_ref(edit m: Cage, x: f64, d: u32) -> u32:
+	if guess(abs(x) < 9007199254740992 and d <= 19):
+		var b64: u8[64] = unset
+		let n = s_fixed_text(x, d, edit b64)
+		if n > 0: return new_text_short(edit m, b64[0..<n])
+	return fixed_ref_slow(edit m, x, d)
+
+fn write_exp(edit b: u8[300], at: u32, e: i32) -> u32:
+	needs at <= 280
+	var o = at
+	b[o] = 'e'
+	b[o + 1] = '-' if e < 0 else '+'
+	o += 2
+	var tmp: u8[20] = unset
+	let ae = u64(-e if e < 0 else e)
+	let from = digits(edit tmp, ae)
+	for i in from..<20:
+		b[o] = tmp[i]
+		o += 1
+	return o
+
+// ---- Number.prototype methods
+
+pub fn s_n_tofixed(edit m: Cage, self, a0: u64, n: u32) -> u64 or Thrown:
+	let x = try this_num(edit m, self, "toFixed")
+	var k: f64 = 0.0
+	if n > 0:
+		k = try to_whole(edit m, a0)
+	if k < 0 or k > 100:
+		return fail(edit m, "RangeError: toFixed() digits argument must be between 0 and 100")
+	return text_at(fixed_ref(edit m, x, u32(k)))
+
+pub fn s_n_toprecision(edit m: Cage, self, a0: u64) -> u64 or Thrown:
+	var x = try this_num(edit m, self, "toPrecision")
+	if a0 == UNDEFINED: return text_at(num_text_ref(edit m, x))
+	let k = try to_whole(edit m, a0)
+	if not is_finite(x): return text_at(num_text_ref(edit m, x))
+	if k < 1 or k > 100:
+		return fail(edit m, "RangeError: toPrecision() argument must be between 1 and 100")
+	let p = u32(k)
+	var d: u8[128] = unset
+	var b: u8[300] = unset
+	var e: i32 = 0
+	var o: u32 = 0
+	if x < 0:
+		b[0] = '-'
+		o = 1
+		x = -x
+	if x == 0:
+		for i in 0..<p: d[i] = '0'
+	else: e = digits_of(x, p, edit d)
+	if e < -6 or e >= i32(p):
+		b[o] = d[0]
+		o += 1
+		if p > 1:
+			b[o] = '.'
+			o += 1
+			for i in 1..<p:
+				b[o] = d[i]
+				o += 1
+		o = write_exp(edit b, o, e)
+	else if e == i32(p) - 1:
+		for i in 0..<p:
+			b[o] = d[i]
+			o += 1
+	else if e >= 0:
+		let w = u32(e) + 1
+		for i in 0..<w:
+			b[o] = d[i]
+			o += 1
+		b[o] = '.'
+		o += 1
+		for i in w..<p:
+			b[o] = d[i]
+			o += 1
+	else:
+		b[o] = '0'
+		b[o + 1] = '.'
+		o += 2
+		for _ in 0..<u32(-(e + 1)):
+			b[o] = '0'
+			o += 1
+		for i in 0..<p:
+			b[o] = d[i]
+			o += 1
+	return text_at(new_text_short(edit m, b[0..<o]))
+
+pub fn s_n_toexponential(edit m: Cage, self, a0: u64) -> u64 or Thrown:
+	var x = try this_num(edit m, self, "toExponential")
+	var k: f64 = 0.0
+	if a0 != UNDEFINED:
+		k = try to_whole(edit m, a0)
+	if not is_finite(x): return text_at(num_text_ref(edit m, x))
+	if k < 0 or k > 100:
+		return fail(edit m, "RangeError: toExponential() argument must be between 0 and 100")
+	var p = u32(k) + 1
+	var d: u8[128] = unset
+	var b: u8[300] = unset
+	var e: i32 = 0
+	var o: u32 = 0
+	if x < 0:
+		b[0] = '-'
+		o = 1
+		x = -x
+	if a0 == UNDEFINED and x != 0:
+		let s = shortest(x, false)
+		var nv = s.digits
+		var ten = s.ten
+		while nv % 10 == 0 and nv > 0:
+			nv /= 10
+			ten +%= 1
+		var tmp: u8[20] = unset
+		let from = digits(edit tmp, nv)
+		p = 20 - from
+		for i in 0..<p: d[i] = tmp[from + i]
+		e = ten +% i32(p) -% 1
+	else if x == 0:
+		for i in 0..<p: d[i] = '0'
+	else: e = digits_of(x, p, edit d)
+	b[o] = d[0]
+	o += 1
+	if p > 1:
+		b[o] = '.'
+		o += 1
+		for i in 1..<p:
+			b[o] = d[i]
+			o += 1
+	o = write_exp(edit b, o, e)
+	return text_at(new_text_short(edit m, b[0..<o]))
+
+// Number.prototype.toString in radix 2..36 (other than 10) for non-integers or >= 2^53.
+fn in_radix_float(edit m: Cage, v: f64, neg: bool, radix: u32) -> u32:
+	ships
+	needs radix >= 2 and radix <= 36
+	var b: u8[2200] = unset
+	var ic: u32 = 1100
+	var fc: u32 = 1100
+	var iv = floor(v)
+	var fr = v - iv
+	// nextafter(v, +inf) for finite positive v is of_bits(bits(v) + 1)
+	var delta = 0.5 * (of_bits(bits(v) +% 1) - v)
+	if delta < 4.9e-324: delta = 4.9e-324
+	let frad = f64(radix)
+	if fr >= delta:
+		b[fc] = '.'
+		fc += 1
+		while true:
+			fr *= frad
+			delta *= frad
+			let d = u32(trunc(fr))
+			b[fc] = ALPHA_NUM[d]
+			fc += 1
+			fr -= f64(d)
+			if (fr > 0.5 or fr == 0.5 and d & 1 != 0) and fr + delta > 1:
+				while true:
+					fc -= 1
+					if fc == 1100:
+						iv += 1
+						break
+					let ch = b[fc]
+					let q = u32(ch - 'a' + 10) if ch > '9' else u32(ch - '0')
+					if q + 1 < radix:
+						b[fc] = ALPHA_NUM[q + 1]
+						fc += 1
+						break
+				break
+			if not (fr >= delta): break
+	while iv / frad >= 9007199254740992:
+		iv /= frad
+		ic -= 1
+		b[ic] = '0'
+	// Match V8/C float step when iv >= 2^53; (iv - r) / frad can have a fractional rounding error so truncate before u64.
+	if iv >= 9007199254740992:
+		let r = iv % frad
+		ic -= 1
+		b[ic] = ALPHA_NUM[u32(trunc(r))]
+		iv = (iv - r) / frad
+	if iv > 0 or ic == 1100:
+		var uv = u64(trunc(iv))
+		let rad = u64(radix)
+		while true:
+			ic -= 1
+			b[ic] = ALPHA_NUM[u32(uv % rad)]
+			uv /= rad
+			if uv == 0: break
+	if neg:
+		ic -= 1
+		b[ic] = '-'
+	return new_text_short(edit m, b[ic..<fc])
+
+pub fn s_in_radix(edit m: Cage, v0: f64, radix: u32) -> u32:
+	if radix < 2 or radix > 36: return num_text_ref(edit m, v0)
+	return in_radix(edit m, v0, radix)
+
+fn in_radix(edit m: Cage, v0: f64, radix: u32) -> u32:
+	needs radix >= 2 and radix <= 36
+	if not is_finite(v0) or v0 == 0: return num_text_ref(edit m, v0)
+	let neg = v0 < 0
+	let v = -v0 if neg else v0
+	if guess(v < 9007199254740992 and v == trunc(v)):
+		var b: u8[72] = unset
+		var ic: u32 = 72
+		var iv = u64(v)
+		let rad = u64(radix)
+		while true:
+			ic -= 1
+			b[ic] = ALPHA_NUM[u32(iv % rad)]
+			iv /= rad
+			if iv == 0: break
+		if neg:
+			ic -= 1
+			b[ic] = '-'
+		return new_text_short(edit m, b[ic..<72])
+	return in_radix_float(edit m, v, neg, radix)
+
+pub fn s_n_string(edit m: Cage, self, a0: u64) -> u64 or Thrown:
+	let x = try this_num(edit m, self, "toString")
+	var k: f64 = 10.0
+	if a0 != UNDEFINED:
+		let kv = try number_of(edit m, a0)
+		k = trunc(kv)
+	if not (k >= 2 and k <= 36):
+		return fail(edit m, "RangeError: toString() radix argument must be between 2 and 36")
+	let rad = u32(k)
+	return text_at(num_text_ref(edit m, x) if rad == 10 else in_radix(edit m, x, rad))
+
+// en-US locale formatting: groups of three, and [least..most] fractional digits.
+pub fn s_num_locale(edit m: Cage, x: f64, least, most: u32) -> u32:
+	if x != x: return new_text_short(edit m, "NaN")
+	if not is_finite(x):
+		if x < 0:
+			let u: u16[2] = [45, 0x221e]
+			return new_text16(edit m, u)
+		let u: u16[1] = [0x221e]
+		return new_text16(edit m, u)
+	let neg = bits(x) >> 63 != 0
+	let ax = abs(x)
+	var raw_buf: u8[460] = unset
+	var rn: u32 = 0
+	if ax >= 1e21:
+		let s = shortest(ax, false)
+		var tmp: u8[20] = unset
+		let from = digits(edit tmp, s.digits)
+		let nd = 20 - from
+		for i in 0..<nd:
+			raw_buf[rn] = tmp[from + i]
+			rn += 1
+		let trailing_z = u32(s.ten)
+		for _ in 0..<trailing_z:
+			raw_buf[rn] = '0'
+			rn += 1
+		if least > 0:
+			raw_buf[rn] = '.'
+			rn += 1
+			for _ in 0..<least:
+				raw_buf[rn] = '0'
+				rn += 1
+	else:
+		var b64: u8[64] = unset
+		let sn = s_fixed_text(ax, most, edit b64)
+		if sn > 0:
+			for i in 0..<sn: raw_buf[i] = b64[i]
+			rn = sn
+		else:
+			var b160: u8[160] = unset
+			rn = fixed_exact(ax, most, edit b160)
+			for i in 0..<rn: raw_buf[i] = b160[i]
+	var whole = rn
+	for i in 0..<rn:
+		if raw_buf[i] == '.':
+			whole = i
+			break
+	if whole < rn:
+		while rn - whole - 1 > least and raw_buf[rn - 1] == '0': rn -= 1
+		if rn - 1 == whole: rn = whole
+	var out: u8[600] = unset
+	var o: u32 = 0
+	if neg:
+		out[0] = '-'
+		o = 1
+	for i in 0..<whole:
+		if i > 0 and (whole - i) % 3 == 0:
+			out[o] = ','
+			o += 1
+		out[o] = raw_buf[i]
+		o += 1
+	for i in whole..<rn:
+		out[o] = raw_buf[i]
+		o += 1
+	return new_text_short(edit m, out[0..<o])
+
+fn digits_asked(edit m: Cage, x0: u64, is_max: bool) -> i32 or Thrown:
+	if x0 == UNDEFINED: return -1
+	let v = try number_of(edit m, x0)
+	if not (v >= 0 and v <= 100):
+		return fail(edit m, "RangeError: maximumFractionDigits value is out of range." if is_max else "RangeError: minimumFractionDigits value is out of range.")
+	return i32(trunc(v))
+
+pub fn s_n_locale(edit m: Cage, self, opts: u64) -> u64 or Thrown:
+	let x = try this_num(edit m, self, "toLocaleString")
+	var least: u32 = 0
+	var most: u32 = 3
+	if body(edit m, opts) != 0:
+		let was = m.held()
+		let fx = try field(edit m, opts, T_minimumFractionDigits)
+		m.hold(fx)
+		let fy = try field(edit m, opts, T_maximumFractionDigits)
+		m.hold(fy)
+		let p = try digits_asked(edit m, fx, false)
+		let q = try digits_asked(edit m, fy, true)
+		m.drop(was)
+		if p > q and q >= 0:
+			return fail(edit m, "RangeError: maximumFractionDigits value is out of range.")
+		if p >= 0:
+			least = u32(p)
+			if most < least: most = least
+		if q >= 0: most = u32(q)
+	return text_at(s_num_locale(edit m, x, least, most))
+
+pub fn s_n_value(edit m: Cage, self: u64) -> u64 or Thrown:
+	let x = try this_num(edit m, self, "valueOf")
+	return number_value(x)
+
+// ---- parseFloat and parseInt
+
+fn parsefloat_wide(m: Cage, s, start, e: u32) -> u64:
+	ships
+	let mlen = e - start
+	if mlen <= 128:
+		var buf: u8[128] = unset
+		for k in 0..<mlen: buf[k] = u8(text_unit(m, s, start + k))
+		let x = to_f64(buf[0..<mlen]) else: return NOT_A_NUMBER
+		return number_value(x)
+	var big_buf: u8[+]
+	big_buf.room(mlen)
+	for k in 0..<mlen: big_buf.add(u8(text_unit(m, s, start + k)))
+	let x = to_f64(big_buf) else: return NOT_A_NUMBER
+	return number_value(x)
+
+pub fn s_g_parsefloat(edit m: Cage, a0: u64) -> u64 or Thrown:
+	let s = try to_text(edit m, a0)
+	let len = count_of(m, s)
+	took(edit m, len)
+	let at = u64(chars_at(m.h, s))
+	let is8 = low(m.h, s, 0) == 0
+	var i: u32 = 0
+	if guess(is8):
+		while i < len:
+			let c = u32(m.h.b[at + u64(i)])
+			if not is_js_space(c): break
+			i += 1
+		if i == len: return NOT_A_NUMBER
+		let start = i
+		let c0 = m.h.b[at + u64(i)]
+		let neg = c0 == '-'
+		if neg or c0 == '+': i += 1
+		if i == len: return NOT_A_NUMBER
+		let c1 = m.h.b[at + u64(i)]
+		if c1 == 'I' and i + 8 <= len:
+			read inf_str = "Infinity"
+			if m.h.b[at + u64(i)..+8] == inf_str: return number_value(-inf if neg else inf)
+		var e = i
+		var any_ = false
+		while e < len and m.h.b[at + u64(e)] -% '0' < 10:
+			e += 1
+			any_ = true
+		if e < len and m.h.b[at + u64(e)] == '.':
+			e += 1
+			while e < len and m.h.b[at + u64(e)] -% '0' < 10:
+				e += 1
+				any_ = true
+		if not any_: return NOT_A_NUMBER
+		if e < len and (m.h.b[at + u64(e)] | 32) == 'e':
+			var f = e + 1
+			if f < len and (m.h.b[at + u64(f)] == '+' or m.h.b[at + u64(f)] == '-'): f += 1
+			if f < len and m.h.b[at + u64(f)] -% '0' < 10:
+				while f < len and m.h.b[at + u64(f)] -% '0' < 10: f += 1
+				e = f
+		let x = to_f64(m.h.b[at + u64(start)..<at + u64(e)]) else: return NOT_A_NUMBER
+		return number_value(x)
+	while i < len and is_js_space(text_unit(m, s, i)): i += 1
+	if i == len: return NOT_A_NUMBER
+	let start = i
+	let c0 = text_unit(m, s, i)
+	let neg = c0 == '-'
+	if neg or c0 == '+': i += 1
+	if i == len: return NOT_A_NUMBER
+	if i + 8 <= len and text_unit(m, s, i) == 'I':
+		read inf_str = "Infinity"
+		var match_inf = true
+		for k in 1..<8:
+			if text_unit(m, s, i + k) != u32(inf_str[k]):
+				match_inf = false
+				break
+		if match_inf: return number_value(-inf if neg else inf)
+	var e = i
+	var any_ = false
+	while e < len and text_unit(m, s, e) -% 48 < 10:
+		e += 1
+		any_ = true
+	if e < len and text_unit(m, s, e) == '.':
+		e += 1
+		while e < len and text_unit(m, s, e) -% 48 < 10:
+			e += 1
+			any_ = true
+	if not any_: return NOT_A_NUMBER
+	if e < len and (text_unit(m, s, e) | 32) == 'e':
+		var f = e + 1
+		if f < len and (text_unit(m, s, f) == '+' or text_unit(m, s, f) == '-'): f += 1
+		if f < len and text_unit(m, s, f) -% 48 < 10:
+			while f < len and text_unit(m, s, f) -% 48 < 10: f += 1
+			e = f
+	return parsefloat_wide(m, s, start, e)
+
+fn parseint_large(m: Cage, s, from, to, radix: u32) -> f64:
+	ships
+	let at = u64(chars_at(m.h, s))
+	if radix == 10:
+		if low(m.h, s, 0) == 0:
+			let x = to_f64(m.h.b[at + u64(from)..<at + u64(to)]) else: return nan
+			return x
+		let mlen = to - from
+		var buf: u8[+]
+		buf.room(mlen)
+		for k in 0..<mlen: buf.add(u8(text_unit(m, s, from + k)))
+		let x = to_f64(buf) else: return nan
+		return x
+	if radix & (radix -% 1) == 0:
+		let bp = trailing(radix)
+		var i = from
+		while i < to and text_unit(m, s, i) == '0': i += 1
+		if i == to: return 0
+		var acc: u64 = 0
+		var bits_have: u32 = 0
+		var shift_bits: i64 = 0
+		var sticky = false
+		while i < to:
+			let d = digit_val(text_unit(m, s, i))
+			if bits_have == 0:
+				let lz = leading(d)
+				acc = u64(d)
+				bits_have = 32 - lz
+			else if bits_have + bp <= 64:
+				acc = acc <<% bp | u64(d)
+				bits_have += bp
+			else if bits_have < 64:
+				let take_b = 64 - bits_have
+				let rem_b = bp - take_b
+				acc = acc <<% take_b | u64(d >> rem_b)
+				bits_have = 64
+				shift_bits += i64(rem_b)
+				if d & (u32(1) <<% rem_b) -% 1 != 0: sticky = true
+			else:
+				shift_bits += i64(bp)
+				if d != 0: sticky = true
+			i += 1
+		if bits_have < 64:
+			acc = acc <<% (64 - bits_have)
+			shift_bits -= i64(64 - bits_have)
+		var nb = i64(64) + shift_bits
+		if nb > 1024: return inf
+		var k = acc >> 11
+		let low11 = acc & 2047
+		if low11 > 1024 or low11 == 1024 and (sticky or k & 1 != 0): k +%= 1
+		if k == u64(1) << 53:
+			k = k >> 1
+			nb += 1
+		let exp = nb - 1 + 1023
+		if exp >= 2047: return inf
+		return of_bits(u64(u32(exp)) << 52 | k & 0xfffffffffffff)
+	var x: f64 = 0
+	let frad = f64(radix)
+	for i in from..<to: x = x * frad + f64(digit_val(text_unit(m, s, i)))
+	return x
+
+pub fn s_g_parseint(edit m: Cage, a0, a1: u64) -> u64 or Thrown:
+	if number(a0) and a1 == UNDEFINED:
+		let x = of_bits(a0)
+		if x == trunc(x) and abs(x) < 1e15: return raw(x + 0.0)
+	let s = try to_text(edit m, a0)
+	took(edit m, count_of(m, s))
+	var radix: i32 = 0
+	if a1 != UNDEFINED:
+		if guess(number(a1)): radix = js_i32(of_bits(a1))
+		else:
+			let was = m.held()
+			m.hold(text_at(s))
+			let rv = try number_of(edit m, a1)
+			m.drop(was)
+			radix = js_i32(rv)
+	let len = count_of(m, s)
+	let at = u64(chars_at(m.h, s))
+	let is8 = low(m.h, s, 0) == 0
+	var i: u32 = 0
+	if guess(is8):
+		while i < len and is_js_space(u32(m.h.b[at + u64(i)])): i += 1
+	else:
+		while i < len and is_js_space(text_unit(m, s, i)): i += 1
+	var neg = false
+	if i < len:
+		let c = u32(m.h.b[at + u64(i)]) if is8 else text_unit(m, s, i)
+		if c == '-' or c == '+':
+			neg = c == '-'
+			i += 1
+	var strip = true
+	if radix != 0:
+		if radix < 2 or radix > 36: return NOT_A_NUMBER
+		strip = radix == 16
+	else: radix = 10
+	if strip and i + 1 < len:
+		let c0 = u32(m.h.b[at + u64(i)]) if is8 else text_unit(m, s, i)
+		if c0 == '0':
+			let c1 = u32(m.h.b[at + u64(i + 1)]) if is8 else text_unit(m, s, i + 1)
+			if c1 | 32 == 'x':
+				i += 2
+				radix = 16
+	let urad = u32(radix)
+	let from = i
+	var iv: u64 = 0
+	let limit = (u64(1) << 53) / u64(urad)
+	if guess(is8):
+		while i < len:
+			let d = digit_val(u32(m.h.b[at + u64(i)]))
+			if d >= urad: break
+			if guess(iv < limit):
+				iv = iv *% u64(urad) +% u64(d)
+				i += 1
+			else:
+				var end = i + 1
+				while end < len and digit_val(u32(m.h.b[at + u64(end)])) < urad: end += 1
+				let x = parseint_large(m, s, from, end, urad)
+				return number_value(-x if neg else x)
+	else:
+		while i < len:
+			let d = digit_val(text_unit(m, s, i))
+			if d >= urad: break
+			if guess(iv < limit):
+				iv = iv *% u64(urad) +% u64(d)
+				i += 1
+			else:
+				var end = i + 1
+				while end < len and digit_val(text_unit(m, s, end)) < urad: end += 1
+				let x = parseint_large(m, s, from, end, urad)
+				return number_value(-x if neg else x)
+	if i == from: return NOT_A_NUMBER
+	let x = f64(iv)
+	return raw(-x if neg else x)
+
+// ---- Global checks, eval, Number/Boolean constructors and checks
+
+pub fn s_g_eval(edit m: Cage, a0: u64) -> u64 or Thrown:
+	if is_text(m, a0):
+		return fail(edit m, "EvalError: Code generation from strings disallowed for this context")
+	return a0
+
+pub fn s_g_isnan(edit m: Cage, a0: u64) -> u64 or Thrown:
+	let x = try number_of(edit m, a0)
+	return truth(x != x)
+
+pub fn s_g_isfinite(edit m: Cage, a0: u64) -> u64 or Thrown:
+	let x = try number_of(edit m, a0)
+	return truth(is_finite(x))
+
+pub fn s_n_isnan(a0: u64) -> u64: return truth(number(a0) and of_bits(a0) != of_bits(a0))
+
+pub fn s_n_isfinite(a0: u64) -> u64: return truth(number(a0) and is_finite(of_bits(a0)))
+
+pub fn s_n_isinteger(a0: u64) -> u64:
+	if not number(a0): return TAGB
+	let d = of_bits(a0)
+	return truth(is_finite(d) and trunc(d) == d)
+
+pub fn s_n_issafe(a0: u64) -> u64:
+	if not number(a0): return TAGB
+	let d = of_bits(a0)
+	return truth(is_finite(d) and trunc(d) == d and abs(d) <= 9007199254740991)
+
+fn boxed(edit m: Cage, nt, plain v: u64, proto_idx: u32) -> u64 or Thrown:
+	// `v` is always a number or boolean (never a heap reference), and `prototype_for` holds `nt`.
+	let p = try prototype_for(edit m, nt, proto_idx)
+	return text_at(new_box(edit m, p, v))
+
+fn c_number_new(edit m: Cage, nt, a0: u64, n: u32) -> u64:
+	ships
+	// `nt` (`new.target`) is held by the caller of `construct()`, so it survives `numeric(a0)` even if nested `new` overwrites W.newt.
+	var v: u64 = 0
+	if n > 0:
+		v = numeric(edit m, a0) else: return UNDEFINED
+		if is_big(m, v): v = number_value(s_big_num(m, ref(v)))
+	let res = boxed(edit m, nt, v, I_NUMBER) else: return UNDEFINED
+	return res
+
+pub fn s_c_number(edit m: Cage, a0: u64, n: u32) -> u64 or Thrown:
+	let nt = new_target(m)
+	if guess(nt == UNDEFINED):
+		if n == 0: return 0
+		if number(a0): return a0
+		let v = try numeric(edit m, a0)
+		return number_value(s_big_num(m, ref(v))) if is_big(m, v) else v
+	return c_number_new(edit m, nt, a0, n)
+
+pub fn s_c_boolean(edit m: Cage, a0: u64) -> u64 or Thrown:
+	let v = truth(counts(m, a0))
+	let nt = new_target(m)
+	if guess(nt == UNDEFINED): return v
+	let res = try boxed(edit m, nt, v, I_BOOLEAN)
+	return res
+
+pub fn s_b_value(edit m: Cage, self: u64) -> u64 or Thrown:
+	let v = try this_bool(edit m, self)
+	return v
+
+pub fn s_b_string(edit m: Cage, self: u64) -> u64 or Thrown:
+	let v = try this_bool(edit m, self)
+	return text_at(T_true if is_true(v) else T_false)
+
+// ---- Math
+
+inline fn js_round_num(x: f64) -> f64:
+	let r = floor(x)
+	let n = r + 1.0 if x - r >= 0.5 else r
+	return of_bits(bits(n) & 0x7fffffffffffffff | bits(x) & 0x8000000000000000) if x == x else nan
+
+inline fn js_sign_num(x: f64) -> f64: return 1.0 if x > 0 else -1.0 if x < 0 else x
+
+inline fn js_f16round_num(x: f64) -> f64:
+	let u = bits(x)
+	let sign = u & 0x8000000000000000
+	var exp = u32(u >> 52 & 0x7ff)
+	let frac = u & 0xfffffffffffff
+	if exp == 0x7ff: return x
+	if exp > 1038: return of_bits(sign | 0x7ff0000000000000)
+	if exp < 998: return of_bits(sign)
+	if exp >= 1009:
+		let half: u64 = 1 << 41
+		let low42 = frac & (u64(1) << 42) -% 1
+		var mant = frac >> 42
+		if low42 > half or low42 == half and mant & 1 != 0:
+			mant +%= 1
+			if mant == 1024:
+				mant = 0
+				exp +%= 1
+				if exp > 1038: return of_bits(sign | 0x7ff0000000000000)
+		return of_bits(sign | u64(exp) << 52 | mant <<% 42)
+	let full = u64(1) << 52 | frac
+	let sh = 1051 -% exp
+	var mant = full >> sh
+	let half = u64(1) <<% (sh -% 1)
+	let low_b = full & (u64(1) <<% sh) -% 1
+	if low_b > half or low_b == half and mant & 1 != 0: mant +%= 1
+	if mant == 0: return of_bits(sign)
+	let val = f64(mant) * 5.960464477539063e-8
+	return -val if sign != 0 else val
+
+fn math_max_slow(edit m: Cage, at, n: u32) -> u64:
+	ships
+	var r: u64 = raw(-inf)
+	took(edit m, n)
+	for i in 0..<n:
+		let y = number_of(edit m, arg(m, at, n, i)) else: return UNDEFINED
+		r = js_max2(r, number_value(y))
+	return r
+
+pub fn s_math_max(edit m: Cage, self: u64, at, n: u32, made: u64) -> u64:
+	if guess(n == 2):
+		let a0 = arg(m, at, n, 0)
+		let a1 = arg(m, at, n, 1)
+		if guess(number(a0) and number(a1)): return js_max2(a0, a1)
+	return math_max_slow(edit m, at, n)
+
+fn math_min_slow(edit m: Cage, at, n: u32) -> u64:
+	ships
+	var r: u64 = raw(inf)
+	took(edit m, n)
+	for i in 0..<n:
+		let y = number_of(edit m, arg(m, at, n, i)) else: return UNDEFINED
+		r = js_min2(r, number_value(y))
+	return r
+
+pub fn s_math_min(edit m: Cage, self: u64, at, n: u32, made: u64) -> u64:
+	if guess(n == 2):
+		let a0 = arg(m, at, n, 0)
+		let a1 = arg(m, at, n, 1)
+		if guess(number(a0) and number(a1)): return js_min2(a0, a1)
+	return math_min_slow(edit m, at, n)
+
+fn hypot_of(xs: f64[]) -> f64:
+	var mx: f64 = 0
+	var has_nan = false
+	for x in xs:
+		if x == inf or x == -inf: return inf
+		if x != x: has_nan = true
+		let a = abs(x)
+		if a > mx: mx = a
+	if has_nan: return nan
+	if mx == 0: return 0
+	var sum: f64 = 0
+	var c: f64 = 0
+	for x in xs:
+		let q = abs(x) / mx
+		let s = q * q - c
+		let p = sum + s
+		c = p - sum - s
+		sum = p
+	return sqrt(sum) * mx
+
+fn math_hypot_many(edit m: Cage, at, n: u32) -> u64:
+	ships
+	if n <= 16:
+		var xs: f64[16] = unset
+		for i in 0..<n:
+			let y = number_of(edit m, arg(m, at, n, i)) else: return UNDEFINED
+			xs[i] = y
+		return number_value(hypot_of(xs[0..<n]))
+	var xs: f64[+]
+	xs.room(n)
+	for i in 0..<n:
+		let y = number_of(edit m, arg(m, at, n, i)) else: return UNDEFINED
+		xs.add(y)
+	return number_value(hypot_of(xs))
+
+inline fn hypot2(x, y: f64) -> f64:
+	let ax = abs(x)
+	let ay = abs(y)
+	if ax == inf or ay == inf: return inf
+	if ax != ax or ay != ay: return nan
+	let mx = ax if ax > ay else ay
+	if mx == 0: return 0
+	let qx = ax / mx
+	let qy = ay / mx
+	return sqrt(qx * qx + qy * qy) * mx
+
+inline fn hypot3(x, y, z: f64) -> f64:
+	let ax = abs(x)
+	let ay = abs(y)
+	let az = abs(z)
+	if ax == inf or ay == inf or az == inf: return inf
+	if ax != ax or ay != ay or az != az: return nan
+	var mx = ax if ax > ay else ay
+	if az > mx: mx = az
+	if mx == 0: return 0
+	let qx = ax / mx
+	let qy = ay / mx
+	let qz = az / mx
+	// Kahan summation matching js_hypot
+	var sum = qx * qx
+	let sy = qy * qy
+	let py = sum + sy
+	let c = py - sum - sy
+	sum = py
+	let sz = qz * qz - c
+	return sqrt(sum + sz) * mx
+
+pub fn s_math_hypot2(x, y: f64) -> u64: return number_value(hypot2(x, y))
+pub fn s_math_hypot3(x, y, z: f64) -> u64: return number_value(hypot3(x, y, z))
+
+pub fn s_math_hypot(edit m: Cage, self: u64, at, n: u32, made: u64) -> u64 or Thrown:
+	if n == 0: return 0
+	if guess(n == 2):
+		let x = try number_of(edit m, arg(m, at, n, 0))
+		let y = try number_of(edit m, arg(m, at, n, 1))
+		return number_value(hypot2(x, y))
+	if n == 3:
+		let x = try number_of(edit m, arg(m, at, n, 0))
+		let y = try number_of(edit m, arg(m, at, n, 1))
+		let z = try number_of(edit m, arg(m, at, n, 2))
+		return number_value(hypot3(x, y, z))
+	return math_hypot_many(edit m, at, n)
+
+pub fn s_math_random(edit m: Cage) -> u64 or Thrown:
+	try may(edit m, MAY_RANDOM)
+	return raw(ask_rand())
+
+pub fn s_math_atan2(edit m: Cage, a0, a1: u64) -> u64 or Thrown:
+	let x = try number_of(edit m, a0)
+	let y = try number_of(edit m, a1)
+	return number_value(s_atan2(x, y))
+
+pub fn s_math_pow(edit m: Cage, a0, a1: u64) -> u64 or Thrown:
+	let x = try number_of(edit m, a0)
+	let y = try number_of(edit m, a1)
+	return number_value(power(x, y))
+
+fn math_imul_slow(edit m: Cage, a0, a1: u64) -> u64:
+	ships
+	let x = number_of(edit m, a0) else: return UNDEFINED
+	let y = number_of(edit m, a1) else: return UNDEFINED
+	let p = plain(js_i32(x)) *% plain(js_i32(y))
+	return raw(f64(signed(p)))
+
+pub fn s_math_imul(edit m: Cage, a0, a1: u64) -> u64:
+	if guess(number(a0) and number(a1)):
+		let p = plain(js_i32(of_bits(a0))) *% plain(js_i32(of_bits(a1)))
+		return raw(f64(signed(p)))
+	return math_imul_slow(edit m, a0, a1)
+
+pub fn s_math_abs(edit m: Cage, a0: u64) -> u64 or Thrown:
+	let x = try number_of(edit m, a0)
+	return number_value(abs(x))
+
+pub fn s_math_floor(edit m: Cage, a0: u64) -> u64 or Thrown:
+	let x = try number_of(edit m, a0)
+	return number_value(floor(x))
+
+pub fn s_math_ceil(edit m: Cage, a0: u64) -> u64 or Thrown:
+	let x = try number_of(edit m, a0)
+	return number_value(ceil(x))
+
+pub fn s_math_trunc(edit m: Cage, a0: u64) -> u64 or Thrown:
+	let x = try number_of(edit m, a0)
+	return number_value(trunc(x))
+
+pub fn s_math_round(edit m: Cage, a0: u64) -> u64 or Thrown:
+	let x = try number_of(edit m, a0)
+	return number_value(js_round_num(x))
+
+pub fn s_math_sign(edit m: Cage, a0: u64) -> u64 or Thrown:
+	let x = try number_of(edit m, a0)
+	return number_value(js_sign_num(x))
+
+pub fn s_math_fround(edit m: Cage, a0: u64) -> u64 or Thrown:
+	let x = try number_of(edit m, a0)
+	return number_value(f64(f32(x)))
+
+pub fn s_math_f16round(edit m: Cage, a0: u64) -> u64 or Thrown:
+	let x = try number_of(edit m, a0)
+	return number_value(js_f16round_num(x))
+
+pub fn s_math_clz32(edit m: Cage, a0: u64) -> u64 or Thrown:
+	let x = try number_of(edit m, a0)
+	let u = plain(js_i32(x))
+	return raw(f64(leading(u))) if u != 0 else raw(32.0)
+
+pub fn s_math_sqrt(edit m: Cage, a0: u64) -> u64 or Thrown:
+	let x = try number_of(edit m, a0)
+	return number_value(sqrt(x))
+
+pub fn s_math_libm(edit m: Cage, plain which: u32, a0: u64) -> u64 or Thrown:
+	let x = try number_of(edit m, a0)
+	return number_value(by_number(which, x))

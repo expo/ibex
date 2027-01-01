@@ -1,0 +1,290 @@
+// An operation as Rust shows it, for the comments in C: `Call(12, 13, [(14, false)])`. After 40 letters it ends.
+use ir
+use text
+
+const BINS = "Add Sub Mul Div Mod Pow And Or Xor Shl Shr Ushr Lt Le Gt Ge Eq Ne SEq SNe In InstOf"
+const UNS = "Neg Plus Not BitNot Typeof Str Numeric"
+const FACTS = "Cmp Truthy Falsy Nullish NotNullish TypeIs TypeNot InstIs InstNot"
+fn add_word(edit t: u8[+], list: u8[], i: u32):         // the ith one
+	let words = split(list, " ")
+	t.add_all(list[words[i].from..<words[i].to])
+fn add_bool(edit t: u8[+], is: bool): t.add_all("true" if is else "false")
+fn told(f: Func, v: V) -> u8[+]:
+	var t: u8[+]
+	add_told(edit t, f, v, f.args[f.vals[v].from..+f.vals[v].many])
+	for c, i in t:
+		if i < 40 and c != '*' and c != '\\': continue
+		t.cut(i)
+		break
+	return t
+fn call(edit t: u8[+], name: u8[], with: u32[], args: Arg[]): // `Name(1, 2, 12)`: numbers, and then values
+	t.add_all(name)
+	t.add('(')
+	for x, i in with:
+		if i > 0: t.add_all(", ")
+		t.add_number(x)
+	for x, i in args:
+		if i + with.len > 0: t.add_all(", ")
+		t.add_number(x.v)
+	t.add(')')
+fn values(edit t: u8[+], args: Arg[]):                  // `[12, 13]`
+	t.add('[')
+	for x, i in args:
+		if i > 0: t.add_all(", ")
+		t.add_number(x.v)
+	t.add(']')
+fn elems(edit t: u8[+], args: Arg[]):                   // `[(12, false)]`, with whether each is spread
+	t.add('[')
+	for x, i in args:
+		t.add_all(", (" if i > 0 else "(")
+		t.add_number(x.v)
+		t.add_all(", true)" if x.how == How.Spread else ", false)")
+	t.add(']')
+fn part(edit t: u8[+], x: Arg, before: How, key: V, lit: bool): // of an object
+	if lit:
+		match x.how:
+			Spread: t.add_all("(Spread, ")
+			Method: t.add_all("(Method, ")
+			Get: t.add_all("(Get, ")
+			Set: t.add_all("(Set, ")
+			Proto: t.add_all("(Proto, ")
+			_: t.add_all("(Value, ")
+		if x.with == NONE: t.add_all("None")
+		else: call(edit t, "Some", [x.with], [])
+		t.add_all(", true)" if before == How.Naming else ", false)")
+		return
+	t.add('(')
+	if x.how == How.Spread: t.add_all("Spread")
+	else if key != NONE:
+		t.add_all("At(")
+		t.add_number(key)
+		t.add_all(", true)" if before == How.Naming else ", false)")
+	else: call(edit t, "Name", [x.with], [])
+	t.add_all(", ")
+	t.add_number(x.v)
+	t.add(')')
+fn parts(edit t: u8[+], args: Arg[], lit: bool):
+	var before = How.Plain
+	var key = NONE
+	var many = 0
+	t.add('[')
+	for x in args:
+		if x.how == How.Key or x.how == How.Naming:
+			before = x.how
+			key = x.v
+			continue
+		if many > 0: t.add_all(", ")
+		part(edit t, x, before, key, lit)
+		many += 1
+		before = How.Plain
+		key = NONE
+	t.add(']')
+fn ext(edit t: u8[+], name: u8[], with: u32[], args: Arg[]): // `Ext(Name(1), [12, 13])`
+	t.add_all("Ext(")
+	if with.len == 0: t.add_all(name)
+	else: call(edit t, name, with, [])
+	t.add_all(", ")
+	values(edit t, args)
+	t.add(')')
+fn ext_bool(edit t: u8[+], name: u8[], is: bool, args: Arg[]):
+	t.add_all("Ext(")
+	t.add_all(name)
+	t.add('(')
+	add_bool(edit t, is)
+	t.add_all("), ")
+	values(edit t, args)
+	t.add(')')
+fn super_at(edit t: u8[+], name: u8[], class: u32, fixed: bool, args: Arg[]):
+	t.add_all("Ext(")
+	t.add_all(name)
+	t.add('(')
+	t.add_number(class)
+	t.add_all(", ")
+	add_bool(edit t, fixed)
+	t.add_all("), ")
+	values(edit t, args)
+	t.add(')')
+fn super_of(edit t: u8[+], class, name: u32, fixed: bool, args: Arg[]):
+	t.add_all("Super(")
+	t.add_number(class)
+	t.add_all(", ")
+	t.add_number(name)
+	t.add_all(", ")
+	add_bool(edit t, fixed)
+	t.add_all(", ")
+	values(edit t, args)
+	t.add(')')
+fn add_told(edit t: u8[+], f: Func, v: V, args: Arg[]):
+	match f.vals[v].op:
+		Undef: t.add_all("Undef")
+		Null: t.add_all("Null")
+		Bool(is): t.add_all("Bool(true)" if is else "Bool(false)")
+		Num(x):
+			t.add_all("Num(")
+			t.add_number(x)
+			t.add(')')
+		Str(name): call(edit t, "Str", [name], [])
+		BigInt(digits): ext(edit t, "BigInt", [digits], args)
+		Regex(text, flags): call(edit t, "Regex", [text, flags], [])
+		Template(n): ext(edit t, "Template", [n], args)
+		Param(n): call(edit t, "Param", [n], [])
+		Rest(from): call(edit t, "Rest", [from], [])
+		This: t.add_all("This")
+		Callee: t.add_all("Callee")
+		Cap(n): call(edit t, "Cap", [n], [])
+		Args: ext(edit t, "Args", [], args)
+		Argc: ext(edit t, "Argc", [], args)
+		ArgAt: ext(edit t, "ArgAt", [], args)
+		Active: t.add_all("Active")
+		Home: t.add_all("Home")
+		Newt: t.add_all("Newt")
+		Phi: t.add_all("Phi")
+		Is(fact): call(edit t, "Is", [], args)
+		Check(sought): call(edit t, "Check", [], args)
+		Bin(how):
+			t.add_all("Bin(")
+			add_word(edit t, BINS, u32(how))
+			t.add_all(", ")
+			t.add_number(args[0].v)
+			t.add_all(", ")
+			t.add_number(args[1].v)
+			t.add(')')
+		Un(how):
+			t.add_all("Un(")
+			add_word(edit t, UNS, u32(how))
+			t.add_all(", ")
+			t.add_number(args[0].v)
+			t.add(')')
+		Cat:
+			t.add_all("Cat(")
+			values(edit t, args)
+			t.add(')')
+		IsFn(g): ext(edit t, "IsFn", [g], args)
+		Native(name): call(edit t, "Native", [name], [])
+		TypeofGlobal(name): ext(edit t, "TypeofGlobal", [name], args)
+		SetGlobal(name): ext(edit t, "SetGlobal", [name], args)
+		GGet(g): call(edit t, "GGet", [g], [])
+		GSet(g, unset): call(edit t, "GSet", [g], args)
+		NewCell: call(edit t, "NewCell", [], args)
+		CGet(unset): call(edit t, "CGet", [], args)
+		CSet(unset): call(edit t, "CSet", [], args)
+		Early(unset): named(edit t, "Early", unset, args)
+		Const: ext(edit t, "Const", [], args)
+		SetThis: ext(edit t, "SetThis", [], args)
+		Get(name): named(edit t, "Get", name, args)
+		Set(name): named(edit t, "Set", name, args)
+		Del(name): named(edit t, "Del", name, args)
+		GetI: call(edit t, "GetI", [], args)
+		SetI: call(edit t, "SetI", [], args)
+		DelAt: ext(edit t, "DelAt", [], args)
+		Def(name): named(edit t, "Def", name, args)
+		DefAt: ext(edit t, "DefAt", [], args)
+		HasPrivate(name): ext(edit t, "HasPrivate", [name], args)
+		Key: ext(edit t, "Key", [], args)
+		Brand(class): ext(edit t, "Brand", [class], args)
+		Obj:
+			t.add_all("Obj(")
+			parts(edit t, args, false)
+			t.add(')')
+		Lit:
+			t.add_all("Ext(Lit(")
+			parts(edit t, args, true)
+			t.add_all("), ")
+			values(edit t, args)
+			t.add(')')
+		Arr:
+			t.add_all("Arr(")
+			elems(edit t, args)
+			t.add(')')
+		Holey:
+			t.add_all("Ext(Holey([")
+			for x, i in args:
+				if i > 0: t.add_all(", ")
+				add_bool(edit t, x.how == How.Spread)
+			t.add_all("]), ")
+			values(edit t, args)
+			t.add(')')
+		Omit: ext(edit t, "Omit", [], args)
+		CopyIn: ext(edit t, "CopyIn", [], args)
+		Fun(g):
+			t.add_all("Fun(")
+			t.add_number(g)
+			t.add_all(", ")
+			values(edit t, args)
+			t.add(')')
+		Class(class, heir):
+			t.add_all("Class(")
+			t.add_number(class)
+			t.add_all(", ")
+			if heir: call(edit t, "Some", [args[0].v], [])
+			else: t.add_all("None")
+			t.add_all(", ")
+			values(edit t, args[u32(heir)..<args.len])
+			t.add(')')
+		Call:
+			t.add_all("Call(")
+			t.add_number(args[0].v)
+			t.add_all(", ")
+			t.add_number(args[1].v)
+			t.add_all(", ")
+			elems(edit t, args[2..<args.len])
+			t.add(')')
+		New:
+			t.add_all("New(")
+			t.add_number(args[0].v)
+			t.add_all(", ")
+			elems(edit t, args[1..<args.len])
+			t.add(')')
+		SuperCall(class, own, all):
+			t.add_all("SuperCall { cid: ")
+			t.add_number(class)
+			t.add_all(", at: ")
+			values(edit t, args[0..<3])
+			t.add_all(", own: true" if own else ", own: false")
+			t.add_all(", all: true, args: " if all else ", all: false, args: ")
+			elems(edit t, args[3..<args.len])
+			t.add_all(" }")
+		Super(class, name): super_of(edit t, class, name, false, args)
+		SuperFixed(class, name): super_of(edit t, class, name, true, args)
+		SuperGet(class, fixed): super_at(edit t, "SuperGet", class, fixed, args)
+		SuperSet(class, fixed): super_at(edit t, "SuperSet", class, fixed, args)
+		ArgCut(from): ext_bool(edit t, "ArgCut", from, args)
+		Settled(n): ext(edit t, "Settled", [n], args)
+		Take(n): named(edit t, "Take", n, args)
+		IterOpen: call(edit t, "IterOpen", [], args)
+		IterStep: call(edit t, "IterStep", [], args)
+		IterMore: call(edit t, "IterMore", [], args)
+		IterAt: call(edit t, "IterAt", [], args)
+		IterNext: call(edit t, "IterNext", [], args)
+		IterClose(quiet):
+			t.add_all("IterClose(")
+			t.add_number(args[0].v)
+			t.add_all(", true)" if quiet else ", false)")
+		ForIn: ext(edit t, "ForIn", [], args)
+		Still: ext(edit t, "Still", [], args)
+		Pairs: ext(edit t, "Pairs", [], args)
+		StepOver: ext(edit t, "StepOver", [], args)
+		Step(n): ext(edit t, "Step", [n], args)
+		Steps(n): ext(edit t, "Steps", [n], args)
+		AsyncIter: ext(edit t, "AsyncIter", [], args)
+		IterRec: ext(edit t, "IterRec", [], args)
+		IterCall(what): ext(edit t, "IterCall", [what], args)
+		Missing: ext(edit t, "Missing", [], args)
+		IterRes: ext(edit t, "IterRes", [], args)
+		Try: ext(edit t, "Try", [], args)
+		Caught: ext(edit t, "Caught", [], args)
+		Gen(kind): ext(edit t, "Gen", [kind], args)
+		Yield(plain): ext_bool(edit t, "Yield", plain, args)
+		Resumed: ext(edit t, "Resumed", [], args)
+		Await: ext(edit t, "Await", [], args)
+		Unsup: t.add_all("Unsup")
+fn named(edit t: u8[+], name: u8[], n: u32, args: Arg[]): // `Set(12, 5, 13)`: the name comes after the first value
+	t.add_all(name)
+	t.add('(')
+	for x, i in args:
+		if i > 0: t.add_all(", ")
+		t.add_number(x.v)
+		if i > 0: continue
+		t.add_all(", ")
+		t.add_number(n)
+	t.add(')')

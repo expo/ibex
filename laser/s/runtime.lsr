@@ -1,0 +1,536 @@
+// What a part in Laser S asks of the rest of the runtime. A part says `use runtime` and declares no C function of its own if there is one here.
+//
+// **Failures.** Whatever can throw gives `… or Thrown`. What was thrown stands in Run already, so `try` is all that it takes.
+// **Who holds what.** A function here that can run something of the program holds what it is handed, as long as that runs. What you
+// need after such a call BESIDES what you handed over, you hold before it: `let was = m.held()`, `m.hold(x)`, and `m.drop(was)` on every way
+// out. Nothing under "Making things" and "Texts" collects.
+// Numbers of C, such as T_length, I_OBJECT or K_PROXY, are in names.lsr.
+use objects
+use elements
+use errors
+use values
+use defining
+use methods
+use calls
+use arrays
+use cage
+use heap
+use dict
+use props
+use forms
+use iter as i
+use json as j
+use loop
+use maps
+use names
+use world as realm
+use rare
+use layouts
+use fits
+use loosen
+use names_of
+use places
+use regex as x
+use limits
+
+sum Thrown for C u64(1): Thrown
+
+extern fn ask_led(edit m: Cage, r: u32) -> u32: quiet     // `s_led` and `s_loosen`, by way of C: no inline function may come back to itself, and on paper these two do, by way of a list that they fill
+extern fn ask_loosen(edit m: Cage, r: u32) -> u32: quiet
+extern fn ask_near_stack(m: Cage) -> bool: quiet
+extern fn ask_record_read(edit m: Cage, x: u64): quiet
+extern fn ask_text_new(edit m: Cage, bytes: u8[]) -> u32: quiet
+extern fn ask_text16(edit m: Cage, units: u16[]) -> u32: quiet
+extern fn ask_part(edit m: Cage, s, from, to: u32) -> u32: quiet
+extern fn ask_join(edit m: Cage, s, t: u32) -> u32: quiet
+extern fn ask_deep(edit m: Cage) -> bool: quiet
+extern fn ask_detach(edit m: Cage, r: u32)
+extern fn ask_write(which: u32, bytes: u8[]): quiet
+extern fn ask_clock() -> u64: quiet
+extern fn ask_running(m: Cage, edit name: u8[]) -> u32: quiet
+extern fn ask_lacks(edit m: Cage, what: u8[]): quiet
+extern fn ask_rand() -> f64
+extern fn ask_math2(which: u32, x, y: f64) -> f64      // 1: pow, 2: fmod
+
+// ---- What a value is
+const UNDEFINED: u64 = TAGR
+const NULL: u64 = TAGR | 1
+inline fn nothing(x: u64) -> bool: return x | 1 == NULL // undefined or null
+inline fn boolean(x: u64) -> bool: return x >> 48 == TAGB >> 48
+inline fn is_true(x: u64) -> bool: return x == TAGB | 1
+inline fn thing(x: u64) -> bool: return is_obj(x) and at_of(x) > 1  // something in the heap: a text, a symbol, a big integer or an object
+inline fn is_text(m: Cage, x: u64) -> bool: return thing(x) and low(m.h, at_of(x), 0) < 2
+record Symbol: hdr: u32, text: u32                      // text: what stands in its brackets, or 0. The registry has some symbols by theirs
+inline fn is_symbol(m: Cage, x: u64) -> bool: return thing(x) and m.kinds[low(m.h, at_of(x), 0) & 0xfffff].what == K_SYM  // compiled code has headers of its own for its symbols
+inline fn is_big(m: Cage, x: u64) -> bool: return thing(x) and low(m.h, at_of(x), 0) == G_BIG
+fn body(edit m: Cage, x: u64) -> u32:                   // where the object is, and 0 for all that is none. Objects can be somewhere else than their reference says
+	if not thing(x): return 0
+	let r = ref(x)
+	let what = m.kinds[low(m.h, r, 0) & 0xfffff].what
+	if what == K_TEXT or what == K_SYM or what == K_BIG: return 0
+	if what < K_LAZY: return r
+	let to = ask_led(edit m, r) held by x               // also an object that a program writes down and that isn't made yet, and one of a compiled program that has moved
+	if to == 0 or m.kinds[low(m.h, to, 0) & 0xfffff].what == K_SYM: return 0
+	return to
+inline fn led_if(edit m: Cage, r: u32) -> u32:
+	let what = m.kinds[low(m.h, r, 0) & 0xfffff].what
+	if what < K_LAZY: return r
+	return moved_to(edit m, r, what) held by r
+inline fn moved_to(edit m: Cage, r: u32, what: u8) -> u32:   // most have been there before, and say where it is
+	let to = high_of(m.h, r, 0)
+	return to if what != K_ICE and to != 0 else ask_led(edit m, r)
+inline fn callable(m: Cage, f: u64) -> bool:
+	if not thing(f): return false
+	let what = m.kinds[low(m.h, at_of(f), 0) & 0xfffff].what
+	return what -% K_FUNC <= K_CLASS - K_FUNC or what >= K_PROXY and callable_far(m, f, what)
+fn callable_far(m: Cage, f: u64, what: u8) -> bool:
+	ships
+	var r = at_of(f)
+	var w = what
+	while w == K_LAZY or w == K_FWD:                    // it stands for another object
+		r = high_of(m.h, r, 0)
+		if r == 0: return false                         // a regular expression that isn't made yet
+		w = m.kinds[low(m.h, r, 0) & 0xfffff].what
+	if w == K_PROXY: return high_of(m.h, r, 0) & 1 != 0
+	return w -% K_FUNC <= K_CLASS - K_FUNC
+inline fn counts(m: Cage, x: u64) -> bool:              // whether it counts as true
+	let t = holds(m.h, x)
+	return t == 1 or t == 2 and high_of(m.h, at_of(x), 0) != 0
+
+// ---- Failures
+inline fn threw(m: Cage) -> bool:
+	read run = m.h.b[RUN..+248] as Run
+	return run.unwind != 0
+inline fn asked(m: Cage, x: u64) -> u64 or Thrown:      // what C gave, if nothing was thrown
+	if threw(m): return Thrown.Thrown
+	return x
+fn fail(edit m: Cage, what: u8[]) -> Thrown:            // `fail(edit m, "TypeError: that isn't a list")`
+	ships
+	return thrown(edit m, what)
+fn fail_at(edit m: Cage, before: u8[], x: u64, after: u8[]) -> Thrown:      // with the value in the middle, as Node shows it
+	ships
+	return told(edit m, before, 1, x, after)
+fn fail_kind(edit m: Cage, before: u8[], x: u64, after: u8[]) -> Thrown:    // with what kind of thing it is, as in "number 5 is not iterable"
+	ships
+	return told(edit m, before, 2, x, after)
+fn fail_key(edit m: Cage, before: u8[], key: u64, after: u8[]) -> Thrown:   // with the name of a property, as Node writes it
+	ships
+	return told_key(edit m, before, key, after, HOLE, "")
+fn fail_key_at(edit m: Cage, before: u8[], key: u64, after: u8[], x: u64, end: u8[]) -> Thrown:     // and a value after that
+	ships
+	return told_key(edit m, before, key, after, x, end)
+fn lacks(edit m: Cage, what: u8[]) -> Thrown:           // what this engine doesn't have ends the program
+	ships
+	ask_lacks(edit m, what)
+	return Thrown.Thrown
+fn throw(edit m: Cage, x: u64) -> Thrown:               // a value of the program
+	return thrown_value(edit m, x)
+fn caught(edit m: Cage) -> u64: return s_caught(edit m) // what was thrown, which is over with this
+inline fn turn(edit m: Cage) or Thrown:                 // in each turn of a loop that a program can make long: its fuel, and its time
+	if not unhurried(edit m.h) and not enough(edit m, 1): return Thrown.Thrown
+inline fn deeper(edit m: Cage) or Thrown:               // before a function calls itself for something of the program: is there stack left?
+	if ask_deep(edit m): return Thrown.Thrown
+fn spend(edit m: Cage, much: u64) or Thrown:            // the same as `turn`, for `much` turns at once
+	if not enough(edit m, much): return Thrown.Thrown
+fn may(edit m: Cage, what: u32) or Thrown:              // whether the policy allows it: MAY_CLOCK, …
+	if not may_use(m, what): return denied(edit m, what)
+
+// ---- Properties. A key is what `key_of` gives, `word(T_length)`, or `index(i)`
+inline fn text_at(t: u32) -> u64: return TAGR | t       // a text or an object as a value
+inline fn index(i: u32) -> u64: return 0xfffd000000000000 | i
+fn key_of(edit m: Cage, x: u64) -> u64 or Thrown: return try name_for(edit m, x)
+inline fn known_key(edit m: Cage, x: u64) -> u64 or Thrown: return try name_known(edit m, x)     // the same for a text or a symbol
+fn key_value(edit m: Cage, key: u64) -> u64: return plain_key(edit m, key)    // a key as a program sees it
+fn get(edit m: Cage, x, key: u64) -> u64 or Thrown:
+	with m.hold_two(x, key): return try read_key(edit m, x, key, x, 0)
+fn field(edit m: Cage, x: u64, name: u32) -> u64 or Thrown:    // `field(edit m, x, T_length)`: sooner than `get` for a word that is known
+	let y = s_named(edit m, x, name)
+	return y if y != HOLE else try get(edit m, x, text_at(name))
+fn put(edit m: Cage, x, key, to: u64) or Thrown:        // x[key] = to
+	with m.hold_two(x, to): return put_strictly(edit m, x, key, to, 0)
+fn create(edit m: Cage, x, key, to: u64) -> bool or Thrown:    // CreateDataProperty
+	with m.hold_two(x, to), m.hold(key): return try create_key(edit m, x, key, to)
+fn has(edit m: Cage, x, key: u64) -> bool or Thrown:
+	with m.hold_two(x, key):
+		return try has_anywhere(edit m, x, key)
+fn has_own(edit m: Cage, x, key: u64) -> bool or Thrown:
+	var p: Own
+	with m.hold_two(x, key): return try look_own_v(edit m, x, key, edit p)
+fn remove(edit m: Cage, x, key: u64) -> bool or Thrown:        // false: it stays, as it can't be deleted
+	with m.hold_two(x, key): return try delete_key(edit m, x, key)
+fn keys(edit m: Cage, x: u64, which: u32) -> u32 or Thrown:    // the keys that it has itself, as a new list. KEYS_STR | KEYS_SHOWN is what Object.keys gives
+	if which == KEYS_STR | KEYS_SHOWN: return try keys_shown(edit m, x, which)
+	return try keys_there(edit m, x, which)
+fn keys_there(edit m: Cage, x: u64, which: u32) -> u32 or Thrown:      // of a proxy also those that aren't shown
+	with m.hold(x):
+		let l = s_own_keys(edit m, x, which)
+		if threw(m): return Thrown.Thrown
+		return l
+fn keys_shown(edit m: Cage, x: u64, which: u32) -> u32 or Thrown:
+	let l = try keys_there(edit m, x, which)
+	let r = body(edit m, x)
+	if r == 0 or layout(m, header(m.h, r)).what != K_PROXY: return l
+	// A proxy gives all its keys. Keep the enumerable ones in the private snapshot.
+	with m.hold(text_at(l)):
+		var plain n = 0
+		for i in 0..<count_of(m, l):
+			let k = word(m.h, high_of(m.h, l, 1), i) held by l
+			var p = Own()
+			if try own_at(edit m, x, try known_key(edit m, k), edit p) and p.flags & F_HID == 0:
+				m.h.b[u64(high_of(m.h, l, 1)) + u64(n) * 8..+8] as u64 = k
+				n += 1
+		m.h.b[u64(l) + 4..+4] as u32 = n
+	return l
+fn length_of(edit m: Cage, x: u64) -> i64 or Thrown:    // LengthOfArrayLike
+	with m.hold(x): return try length_in(edit m, x, false)
+
+// IsArray may throw for a revoked proxy. A named lookup that would run code gives HOLE.
+inline fn is_array(edit m: Cage, x: u64) -> bool or Thrown:
+	let yes = s_is_list(edit m, x)
+	if threw(m): return Thrown.Thrown
+	return yes
+inline fn data_field(edit m: Cage, x: u64, name: u32) -> u64: return s_named(edit m, x, name)
+
+// One of the program's layouts and a place in it. Copy, as the next call can change the header.
+inline fn layout(m: Cage, h: u32) -> Kind:
+	return m.kinds[h & 0xfffff]
+inline fn slot_at(m: Cage, i: u32) -> Slot:
+	return slot_there(m.h, i)
+
+// A value in each of the ways that it can lie, M_… in hand.h.
+inline fn stored(heap: Heap, at: u32, mem: u8, known: u64) -> u64:
+	match mem:
+		0: return known
+		1: return bits(f64(heap.b[at..+4] as i32))
+		2: return bits(f64(low(heap, at, 0)))
+		3: return bits(rounded(heap.b[at..+8] as i64))
+		4: return number_value(heap.b[at..+8] as f64)
+		5:
+			let x = word(heap, at, 0)
+			return x if x == UNDEFINED else number_value(of_bits(x))
+		6: return TAGB | heap.b[at]
+		7: return text_at(low(heap, at, 0))
+		8: return word(heap, at, 0)
+		12:
+			let x = low(heap, at, 0)
+			return HOLE if x == 2 else text_at(x)
+		_:
+			let x = heap.b[at..+4] as i32
+			if x == -2147483648: return HOLE if mem == 9 else NULL if mem == 10 else UNDEFINED
+			return bits(f64(x))
+
+// The key for a text already interned. Only a leading digit can make it an index.
+inline fn name_key(m: Cage, s: u32) -> u64:
+	let n = count_of(m, s)
+	if n -% 1 >= 10 or low(m.h, s, 0) != 0: return text_at(s)
+	let p = u64(chars_at(m.h, s))
+	if m.h.b[p] -% '0' > 9: return text_at(s)
+	if n > 1 and m.h.b[p] == '0': return text_at(s)
+	var x: u64 = 0
+	for i in 0..<n:
+		let d = m.h.b[p + i] -% '0'
+		if d > 9: return text_at(s)
+		x = x *% 10 +% d
+	return index(u32(x)) if x < NONE else text_at(s)
+
+// A program's private field or brand is a text of the image that starts with 1 or 2,
+// then a class number that actually has private members, a colon and either #name or nothing.
+pub fn s_private_tail(m: Cage, s: u32) -> bool:
+	if s >= m.gc.low or low(m.h, s, 0) > 1: return false
+	let n = count_of(m, s)
+	if n < 3 or text_unit(m, s, 0) -% 1 >= 2: return false
+	var id = 0
+	var i = 1
+	while i < n:
+		let d = text_unit(m, s, i) -% '0'
+		if d > 9: break
+		if id >= 65536: return false
+		id = id * 10 + d
+		i += 1
+	if i <= 1 or i >= n or text_unit(m, s, i) != ':': return false
+	return (i + 1 == n or text_unit(m, s, i + 1) == '#') and id < m.kept.layouts.n_classes and class_there(m, id).private != 0
+
+// ---- Functions of the program
+fn method(edit m: Cage, x, key: u64) -> u64 or Thrown:  // undefined if there is none, and it throws if it isn't a function
+	return try method_of(edit m, x, key)
+inline fn hold_all(edit m: Cage, xs: u64[]):            // as `hold`. Whoever does that asks for the room first, with `fits_stack`
+	undone by drop(held)
+	holds xs
+	for x in xs: m.hold(x)
+inline fn next_place(m: Cage) -> plain u32:              // where the next one that is held will lie. The same as `ref(m.held())`, but S can't count how many arguments follow, and here it doesn't try
+	read run = m.h.b[RUN..+248] as Run
+	return ref(run.vsp)
+fn call(edit m: Cage, f, self: u64, args: u64[]) -> u64 or Thrown:
+	ships
+	if not fits_stack(m, u64(args.len) + 2): return full_stack(edit m)
+	let at = next_place(m) + 16
+	with m.hold_two(f, self), m.hold_all(args):
+		let y = call_it(edit m, f, self, HEAP | at, u32(args.len), 0)
+		return asked(m, y)
+fn construct(edit m: Cage, f: u64, args: u64[]) -> u64 or Thrown:
+	ships
+	if not fits_stack(m, u64(args.len) + 1): return full_stack(edit m)
+	let at = next_place(m) + 8
+	with m.hold(f), m.hold_all(args): return try make(edit m, f, f, HEAP | at, u32(args.len), 0)
+// The same function again and again: `var g: Caller` once, and then its arguments lie on the stack of what is held, from `at` on.
+record Caller:                                          // struct Again in vm.h. `env` lies in the function, and whoever calls that again and again holds it
+	plain copy: u64
+	plain env, plain fn: u32
+	tried, direct: bool                                 // direct: the loop does it, and there is nothing to look at before each call
+	_: u8[6]
+inline fn call_again(edit m: Cage, edit g: Caller, f: u64, n, at: u32) -> u64 or Thrown:
+	let x = again(edit m, edit g, f, UNDEFINED, HEAP | at, n)
+	return asked(m, x)
+inline fn call_on(edit m: Cage, edit g: Caller, f, self: u64, n, at: u32) -> u64 or Thrown:      // the same with a `this`
+	let x = again(edit m, edit g, f, self, HEAP | at, n)
+	return asked(m, x)
+// The same without a look at what came of it: `threw(m)` says it. The arguments lie at `at` as before.
+inline fn call_there(edit m: Cage, edit g: Caller, f, self: u64, n, at: u32) -> u64: return again(edit m, edit g, f, self, HEAP | at, n)
+fn running(m: Cage, edit out: u8[+]):                   // the name of the built-in function that was called last. So ask before you call anything
+	var name: u8[80]
+	let n = ask_running(m, edit name)
+	out.add_all(name[0..<n])
+
+// ---- One kind of value as another, as JavaScript does it
+inline fn to_text(edit m: Cage, x: u64) -> u32 or Thrown:         // ToString
+	if is_text(m, x): return ref(x)
+	return try any_text(edit m, x)
+inline fn number_of(edit m: Cage, x: u64) -> f64 or Thrown:    // ToNumber
+	if number(x): return of_bits(x)
+	return try any_number(edit m, x)
+inline fn to_whole(edit m: Cage, x: u64) -> f64 or Thrown:        // ToIntegerOrInfinity
+	let y = try number_of(edit m, x)
+	return trunc(y) + 0.0 if y == y else 0.0
+inline fn numeric(edit m: Cage, x: u64) -> u64 or Thrown:      // a number or a big integer
+	if number(x) or is_big(m, x): return x
+	return try any_numeric(edit m, x)
+fn object(edit m: Cage, x: u64) -> u64 or Thrown: return try any_object(edit m, x)         // ToObject
+fn primitive(edit m: Cage, x: u64, hint: u32) -> u64 or Thrown:       // ToPrimitive. hint: H_ANY, H_NUM or H_STR
+	return try primitive_of(edit m, x, hint)
+inline fn number_value(x: f64) -> u64: return raw(x) if x == x else NOT_A_NUMBER      // a number as a value
+const NOT_A_NUMBER: u64 = 0x7ff8000000000000
+
+// ---- Looking at an object closely
+record Own:                                             // a property as it lies there: struct Prop in vm.h
+	val: u64
+	get, set, flags: u32                                      // F_ACC: it has `get` and `set`, which are functions or 0, and no value
+	_: u32
+record Look:                                            // what an object is, and not what it says about itself
+	what, sub, plain count, extra, sort: u32                                    // K_…; which typed array, or what an iterator gives; how many elements or entries; the dictionary with what a list has beside its elements, or 0; S_… of a function
+	error: u32
+fn own_at(edit m: Cage, x, key: u64, edit to: Own) -> bool or Thrown:     // getOwnPropertyDescriptor. false: there is none
+	to = Own()
+	with m.hold_two(x, key):
+		let ok = try look_own_v(edit m, x, key, edit to)
+		if to.flags & F_ACC != 0: to.val = UNDEFINED
+		return ok
+fn own_data(edit m: Cage, r, name: u32) -> u64:         // a value that lies there, or HOLE. Nothing is asked for it, neither a getter nor a proxy
+	var p: Own
+	return p.val if find_own(edit m, r, text_at(name), edit p) == Found.One and p.flags & F_ACC == 0 else HOLE
+fn prototype(edit m: Cage, x: u64) -> u64 or Thrown:    // of an object, or null
+	with m.hold(x): return try s_proto_val(edit m, x)
+fn instance(edit m: Cage, x, f: u64) -> bool or Thrown: // x instanceof f
+	with m.hold_two(x, f): return try is_instance(edit m, x, f)
+fn look(edit m: Cage, r: u32, edit to: Look):           // r: what `body` gives
+	to = Look()
+	let k = m.kinds[head(m, r)]
+	to.what = k.what
+	to.sub = k.sub
+	to.error = u32(error_body(m, r))
+	to.count = high_of(m.h, r, 0)
+	match k.what:
+		K_CLASS: to.sort = u32(fn_at(m, class_there(m, k.id).ctor).sort)
+		K_FUNC: to.sort = u32(fn_at(m, number_in(m, r)).sort)
+		K_ARR, K_ROW:
+			to.count = list_long_as(m, r)
+			if k.form == EXTRA: to.extra = low(m.h, r, 1)
+		K_MAP, K_SET: to.count = dict(m.h, Table(at: r)).live
+		K_TA:
+			let at = extras_seen(edit m, r)
+			if at != 0: to.extra = low(m.h, at, 0)
+		_: pass
+inline fn symbol(m: Cage, i: u32) -> u64: return text_at(low(m.h, realm_SYMBOLS +% i *% 4, 0)) held by m     // SY_ITERATOR and so on, as a key
+inline fn element_in(edit m: Cage, r, i: u32) -> u64:   // of a list or a typed array of any kind. HOLE if there is none, or an accessor
+	if low(m.h, r, 0) != G_ARR: return element_far(edit m, r, i)
+	return m.h.b[at_value(high_of(m.h, r, 1), i)..+8] as u64 if i < high_of(m.h, r, 0) else HOLE
+fn element_far(edit m: Cage, r, i: u32) -> u64:
+	read k = m.kinds[head(m, r)]
+	if k.what == K_TA:
+		let kind = k.sub
+		return typed_at(edit m, kind, low(m.h, r, 1), i) if i < high_of(m.h, r, 0) else HOLE
+	return element_here(m, r, i) if i < list_long_as(m, r) else HOLE
+fn over_map(edit m: Cage, how, map: u32) -> u32: return i_over_map(edit m, map, how)       // an iterator over a Map or Set. Hold it: it finds its way when the map changes
+fn over_rest(edit m: Cage, how, map, data, pos: u32) -> u32: return i_s_it_new(edit m, how, map, data, pos) if data != 0 else i_over_map(edit m, map, how)
+fn written_regexp(edit m: Cage, source, flags: u32) -> u32: return x_s_new_regexp(edit m, source, flags, built(m.h, I_REGEXP), false)     // one that the program writes down, or a copy
+fn next_of(edit m: Cage, t: u32) -> u32:                 // the number of its next entry, or NONE
+	let i = i_s_it_step(edit m, t)
+	return i if i < high_of(m.h, high_of(m.h, t, 0), 0) else NONE
+inline fn entry_at(m: Cage, map, i: u32) -> Ent: return m.h.b[high_of(m.h, map, 1) +% i *% 16..+16] as Ent
+inline fn stopped(m: Cage) -> bool:
+	read run = m.h.b[RUN..+248] as Run
+	return run.unwind == 2
+fn quiet(edit m: Cage) or Thrown:                       // what was thrown doesn't matter, unless it was the end of time, fuel or the program
+	if stopped(m): return Thrown.Thrown
+	let _ = caught(edit m)
+fn peek(edit m: Cage, x, key: u64) -> u64 or Thrown:    // `get`, but undefined if it throws
+	let y = get(edit m, x, key) else:
+		try quiet(edit m)
+		return UNDEFINED
+	return y
+fn json(edit m: Cage, x: u64) -> u64 or Thrown:         // JSON.stringify
+	with m.hold(x):
+		let y = j_s_write_json(edit m, x, UNDEFINED, UNDEFINED)
+		return asked(m, y)
+fn goes_as_ever(edit m: Cage, x: u64) -> bool: return i_known(edit m, x) != 0      // whether going over it is nothing that the program has a say in
+fn list_with(edit m: Cage, x, f: u64) -> u32 or Thrown: // the same with an `f` that has been read from its [Symbol.iterator]
+	let l = i_s_list_with(edit m, x, f, 0)
+	return Thrown.Thrown if l == 0 else l
+fn list_of(edit m: Cage, x: u64) -> u32 or Thrown:      // all that something gives, as a new list
+	let l = i_s_list_of(edit m, x, 0)
+	if threw(m): return Thrown.Thrown
+	return l
+fn is_key(m: Cage, t: u32, name: u8[]) -> bool:         // whether a text has these characters
+	if low(m.h, t, 0) != 0 or high_of(m.h, t, 0) != name.len: return false
+	let at = u64(chars_at(m.h, t))
+	for c, i in name:
+		if m.h.b[at + u64(i)] != c: return false
+	return true
+fn named(edit m: Cage, name: u8[]) -> u64:              // the key with this name, for what names.lsr doesn't have
+	ships
+	let t = new_text(edit m, name)
+	return text_at(atom_of(edit m, t))
+
+// ---- Making things
+fn new_object(edit m: Cage, room: u32) -> u32: return new_with(edit m, I_OBJECT, room)
+fn new_with(edit m: Cage, proto, room: u32) -> u32: return s_obj_new(edit m, G_OBJ, built(m.h, proto), room)   // proto: I_ARRAY, …
+fn add_new(edit m: Cage, o: u32, key, x: u64): s_d_add(edit m, o, key, x)       // to an object that is new, a key that it doesn't have yet
+fn put_own(edit m: Cage, o: u32, key, x: u64): s_d_put(edit m, o, key, x)       // the same if it may have it
+fn new_list(edit m: Cage, room: u32) -> u32: return s_list_new(edit m, room)
+inline fn push(edit m: Cage, l: u32, x: u64):           // to a list that nobody else has seen
+	let n = high_of(m.h, l, 0)
+	if guess(n >= low(m.h, l, 1) or low(m.h, l, 0) != G_ARR):
+		let _ = list_push(edit m, l, x)
+		return
+	m.h.b[high_of(m.h, l, 1) +% n *% 8..+8] as u64 = x
+	m.h.b[u64(l) + 4..+4] as u32 = n +% 1
+inline fn new_map(edit m: Cage, hdr, room: u32) -> u32: return map_new(edit m, hdr, room).at    // G_MAP or G_SET. room: a power of two, from 4 on
+inline fn map_put(edit m: Cage, map: u32, key, x: u64): map_set(edit m, Table(at: map), key, x)
+fn give_proto(edit m: Cage, r, proto: u32):            // another prototype than the usual one, for something that is new
+	let d = extras(edit m, r)
+	m.h.b[d +% 20..+4] as u32 = proto
+fn widen(edit m: Cage, map: u32, key, x: u64): map_loosened(edit m, map, key, x)      // before a Map or Set of a compiled program gets this: it can be of a kind that takes only certain things, and becomes an ordinary one then
+fn new_error(edit m: Cage, proto: u32, message: u64) -> u32: return s_make_error(edit m, proto, message)       // proto: a reference. message: a text, or undefined for none
+fn new_pair(edit m: Cage, a, b: u64) -> u64: return i_s_pair(edit m, a, b, 0)          // [a, b]
+fn iterator_result(edit m: Cage, x: u64, done: bool, made: u64) -> u64: return i_s_result(edit m, x, done, made)       // { value: x, done }
+inline fn count_of(m: Cage, l: u32) -> plain u32: return high_of(m.h, l, 0)             // how long a text or such a list is
+inline fn text_unit(m: Cage, s, i: u32) -> u32:                                    // character i of a text (8-bit or 16-bit)
+	let at = u64(chars_at(m.h, s))
+	return u32(m.h.b[at + u64(i)]) if low(m.h, s, 0) == 0 else u32(m.h.b[at + u64(i) *% 2..+2] as u16)
+inline fn is_js_space(c: u32) -> bool:                                             // JavaScript WhiteSpace and LineTerminator
+	if guess(c <= 32): return c == 32 or c >= 9 and c <= 13
+	return c == 0xa0 or c == 0xfeff or c == 0x2028 or c == 0x2029 or c == 0x1680 or c >= 0x2000 and c <= 0x200a or c == 0x202f or c == 0x205f or c == 0x3000
+inline fn started(m: Cage) -> bool: return m.h.b[realm_WAYS +% 11] != 0                   // W.begun: whether all that is built in is there
+inline fn new_target(m: Cage) -> u64: return m.h.b[WORLD +% 48..+8] as u64 held by m // W.newt for a constructor call, and whoever calls that holds it
+inline fn set_new_target(edit m: Cage, x: u64):
+	edit w = m.h.b[WORLD +% 48..+8] as u64
+	w = x
+inline fn unboxed(m: Cage, r: u32) -> u64: return word(m.h, low(m.h, r, 3), 1)     // boxed primitive inside a G_BOX object
+fn item(edit m: Cage, r, i: u32) -> u64: return element_here(m, r, i)              // an element as it lies there, or HOLE
+fn prototype_for(edit m: Cage, newt: u64, i: u32) -> u32 or Thrown:   // for a constructor: that of `new.target`, or I_…
+	with m.hold(newt): return try proto_for(edit m, newt, i)
+fn new_other(edit m: Cage, proto: u32) -> u32: return table_new(edit m, G_OTHER, proto, 4)       // of a kind of its own, with something at `slot` that no program sees
+fn new_box(edit m: Cage, proto: u32, x: u64) -> u32: return with_cell(edit m, G_BOX, proto, x)     // new Number(x) and the like
+fn with_cell(edit m: Cage, hdr, proto: u32, x: u64) -> u32:
+	let r = table_new(edit m, hdr, proto, 4)
+	let cell = s_cell_new(edit m, x)
+	m.h.b[r +% 24..+4] as u32 = cell
+	return r
+inline fn as_made(edit m: Cage, x, made: u64) -> u64: return made_as(edit m, x, made)  // in the form that compiled code expects at this place. `made` comes from the door
+
+// ---- Texts. A byte is a character below 256. One with a character above that has 16 bits for each: `low(m.h, t, 0)` is 1 then.
+// They begin at `chars_at(m.h, t)`, which for a long piece of another text is somewhere in that one: `t + 8` holds only for a text that you have just made
+inline fn new_text_short(edit m: Cage, bytes: u8[]) -> u32:        // fast bump allocation for short ASCII/Latin-1 texts
+	let n = bytes.len
+	if n == 0: return EMPTY
+	if n == 1: return CHARS +% u32(bytes[0]) *% 16
+	if n <= 8000:
+		let sz = up8(8 + u64(n))
+		let p = room(edit m, sz)
+		edit h = m.h.b[u64(p)..+8] as u64
+		h = u64(n) << 32
+		for i in 0..<n: m.h.b[u64(p) + 8 + u64(i)] = bytes[i]
+		return p
+	return ask_text_new(edit m, bytes)
+fn new_text(edit m: Cage, bytes: u8[]) -> u32:
+	ships
+	return ask_text_new(edit m, bytes)
+fn new_text16(edit m: Cage, units: u16[]) -> u32:       // also for units that all are below 256: those take a byte each then
+	ships
+	return ask_text16(edit m, units)
+fn part_of(edit m: Cage, t, from, to: u32) -> u32: return ask_part(edit m, t, from, to)
+fn join(edit m: Cage, s, t: u32) -> u32: return ask_join(edit m, s, t)
+fn atom_of(edit m: Cage, t: u32) -> u32: return one_name(edit m, t)     // the one text with these characters that is a key
+
+// ---- Built-in functions. DOOR in src/vm/doors.h leads to `pub fn s_NAME(edit m: Cage, self: u64, at, n: u32, made: u64) -> u64`.
+// `self` and the arguments are held by whoever calls. What such a function gives after a throw doesn't matter.
+inline fn arg(m: Cage, at, n, i: u32) -> u64:           // argument number i, or undefined
+	return m.h.b[at +% i *% 8..+8] as u64 if i < n else UNDEFINED held by m
+
+// System time. A JS entry point must ask may(MAY_CLOCK) before reading the wall clock.
+extern fn date_now() -> f64
+extern fn ask_zone(second: i64) -> i32                  // seconds east of UTC at a Unix second
+extern fn ask_zone_name(second: i64, edit name: u8[]) -> u32
+
+// Well-known symbol keys live in World.sy. world_check.c verifies its offset.
+inline fn symbol_key(m: Cage, id: u32) -> u64:
+	return text_at(m.h.b[realm_SYMBOLS +% id *% 4..+4] as u32)
+
+fn element_at(edit m: Cage, x: u64, i: i64) -> u64 or Thrown: // Get, also for decimal keys beyond the array index range
+	with m.hold(x): return try at_place(edit m, x, i)
+
+// For what is built in: a call with arguments that lie in the heap already, such as `at` and `n` of a door, the constructor that a class says it is made with, and prototypes that are counted on.
+fn call_at(edit m: Cage, f, self: u64, at, n: u32) -> u64 or Thrown:
+	if not fits_stack(m, u64(n) + 2): return full_stack(edit m)
+	with m.hold_two(f, self):
+		let to = next_place(m)
+		for i in 0..<n: m.hold(m.h.b[u64(at) + u64(i) * 8..+8] as u64)
+		let x = call_it(edit m, f, self, HEAP | to, n, 0)
+		return asked(m, x)
+inline fn is_constructor(edit m: Cage, f: u64) -> bool: return constructor(edit m, f)
+fn is_object(edit m: Cage, x: u64) -> bool:             // a frozen record of a compiled program stays where it is
+	if not thing(x): return false
+	let what = m.kinds[low(m.h, at_of(x), 0) & 0xfffff].what
+	return what != K_TEXT and what != K_SYM and what != K_BIG and (what < K_LAZY or what == K_ICE or body(edit m, x) != 0)
+fn species(edit m: Cage, x: u64, usual: u32) -> u64 or Thrown: return try species_or(edit m, x, built(m.h, usual) held by m)      // SpeciesConstructor. usual: I_CPROMISE and so on
+fn species_or(edit m: Cage, x: u64, usual: u32) -> u64 or Thrown:   // the same with the usual one itself
+	let c = try field(edit m, x, T_constructor)
+	if c == UNDEFINED: return text_at(usual)
+	if not is_object(edit m, c): return fail(edit m, "TypeError: The .constructor property is not an object")
+	let s = try get(edit m, c, symbol_key(m, SY_SPECIES))
+	if nothing(s): return text_at(usual)
+	if not is_constructor(edit m, s): return fail(edit m, "TypeError: object.constructor[Symbol.species] is not a constructor")
+	return s
+fn watch(edit m: Cage, r: u32): is_inherited(edit m, r)    // from now on `epoch` changes when this object does: what was found on it holds as long as `epoch` stays
+
+// Lists, as object.c has them. `r`: what `body` gives. None of these runs anything of the program but `must_create` and `object_text`.
+extern fn ask_room(edit m: Cage, l, need, size: u32): quiet
+fn list_room(edit m: Cage, l, need, plain size: u32): ask_room(edit m, l, need, size)      // for so many elements of so many bytes, in a list that has only elements. They can lie somewhere else then
+fn list_long(edit m: Cage, r: u32, n: i64) -> u32: return list_to(edit m, r, n)     // makes it as long as this, with holes. Gives where it is then
+fn list_append(edit m: Cage, r: u32, x: u64) -> u32: return list_push(edit m, r, x)      // puts it at the end, in whatever form the list is
+fn loosened(edit m: Cage, r: u32) -> u32: return ask_loosen(edit m, r)               // from now on it is of the general form, that of G_ARR
+inline fn fits(edit m: Cage, x: u64, plain fit: u32) -> bool: return it_fits(edit m, x, fit)  // whether compiled code takes this at a place of a list. fit: from its Kind
+fn must_create(edit m: Cage, x, key, to: u64) or Thrown:      // CreateDataPropertyOrThrow
+	with m.hold_two(x, to), m.hold(key): return create_strictly(edit m, x, key, to)
+fn object_text(edit m: Cage, x: u64) -> u64 or Thrown:   // Object.prototype.toString
+	with m.hold(x): return try s_op_string(edit m, x)
+fn arguments_of(edit m: Cage, at, n: u32) -> u32: return args_of(edit m, at, n)     // an `arguments` with these values
+
+extern fn ask_joined(edit m: Cage, s, len, t, own: u32) -> u32: quiet          // the first `len` characters of s with t behind them, in the same place if there is room
+extern fn ask_cat_all(edit m: Cage, texts: u32[]) -> u32: quiet                // ask_join for more than two
+fn get_rare(edit m: Cage, x, sym: u64) -> u64 or Thrown:    // the same as `get`, for a symbol that hardly anything has
+	with m.hold_two(x, sym): return try rarely(edit m, x, sym)
+fn must_define(edit m: Cage, o, key: u64, d: Desc) or Thrown:
+	with m.hold_two(o, key), m.hold_two(d.val, d.get), m.hold(d.set):
+		if not try define(edit m, o, key, d): return not_defined(edit m, o, key, false)
+inline fn new_under(edit m: Cage, proto, room: u32) -> u32:    // proto is the actual reference, or 0 for null
+	return s_obj_new(edit m, G_OBJ, proto, room)

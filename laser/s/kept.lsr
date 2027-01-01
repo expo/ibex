@@ -1,0 +1,132 @@
+// What each piece remembers from one call to the next: one field for each, and Laser S gives it its place. It is all zeros when a program starts,
+// and the collector doesn't look in here: what may be collected can only stand here if the piece forgets it at each collection, as JSON does, or marks it itself, as
+// the regular expressions do in `mark_regexps`.
+//
+// A new piece adds a record of its own and one line in `Kept`. In its file that is `m.kept.json`, and in C `CAGE->kept.json`.
+
+record Kept:
+	json: JsonKept
+	regex: RegexKept
+	arrays: ArraysKept
+	typed: TypedKept
+	objects: ObjectsKept
+	layouts: LayoutsKept
+	calls: CallsKept
+	places: PlacesKept
+	names: NamesKept
+	sums: SumsKept
+	realm: RealmKept
+
+record JsonKept:
+	names: Names
+	plain runs: u64                                     // how many collections there had been when `names` was begun
+
+// For a repeated sequence of distinct, already ordered names we can reuse that index.
+record Jshape:
+	n, cap, mask, _: u32
+	keys: u64[24]
+	find: u32[64]
+
+// Weak, strictly between collections. No JS runs between opening a container and
+// filling it. A cache hit is always checked against the input, including the closing quote.
+record Names:
+	after: u32[256]
+	found: u32[1024]
+	shapes: Jshape[16]
+
+record RegexKept:
+	store: Store
+	cases: Cases[2]
+
+// Those that programs begin with are found by where their text is, and all others by what it says. An entry goes at a collection if
+// nobody asked for it again since the last one. The object that uses an expression has it for itself.
+record Compiled: src, flags, prog, used: u32
+record Store:
+	epoch, intact: u32
+	rows: u64[16]                                      // a bit for each four in `all` that have something
+	near: Compiled[256]                                    // prog: the number in `all`
+	all: Compiled[4096]                                    // four with the same hash, one after the other
+
+// The characters that are the same as another one if case doesn't matter, in order, each with the number of the next one of
+// those that are the same. The last one leads back to the first. One table without the u flag and one with it, made when somebody first needs it.
+record Cased: c, next: u32
+record Cases: n, _: u32, at: Cased[8191]
+
+record ArraysKept:
+	plain seen: u32                                     // one more than the epoch when `usual` was looked up
+	plain usual: u32                                    // a bit each: a method makes an ordinary list out of one; nothing says of ordinary lists how `concat` takes them
+	plain joining: u32                                  // where on the stack of what is held the innermost list stands that is being joined, or 0
+	_: u32
+
+record TypedKept:
+	plain names: u32[12]                                // "Int8Array" and so on, as keys. They are among the words that stay
+	plain species, plain buffers: u32                   // the getters for @@species that are built in, of typed arrays and of ArrayBuffer
+	plain epoch: u32                                    // `usual` is what was found when the world was in this one
+	plain usual: u32                                    // whether every constructor is still what its prototype names, and every species too
+	plain bad: u32                                      // the epoch in which something for binary data was no longer as it was
+	_: u32
+	plain protos, plain epochs: u32[2]                  // of which prototype it is known that `length` and `byteLength` are still those that are built in, and when
+
+record ObjectsKept:
+	plain protos: u32                                   // a Map from functions to their prototypes: function_proto in objects.lsr. roots.lsr marks it
+	plain it_props: u32                                 // a WeakMap from iterators to the dictionaries with what they have of their own, or 0. so is this one
+	plain has_instance: u32                             // 1 once the program has made any Symbol.hasInstance of its own: OWN_INST in C
+	_: u32
+	free: Free[64]                                      // names of the global object, and whether nothing remembers their values
+record Free: plain name, plain is_free: u32
+
+// The tables that the compiler has written: layouts.lsr. C fills in the first lines when a program starts. A place is one in the heap, and 0 if there is no such table.
+record LayoutsKept:
+	plain kinds, plain n_classes, plain functions, plain caches: u32    // how many there are
+	plain classes, plain methods, plain parents, plain fit_kinds: u32   // where the tables are: `Class`, `Method`, which class each extends, and the lists of kinds that a `Fit` names
+	plain over, plain held, plain held_from: u32        // for functions that are used as classes: the parent of each, `Held`, and where that begins for each
+	plain top: u32                                      // of the room that stays: `lasting`
+	plain strict: u32                                   // 1 in a training run
+	plain errors: u32                                   // the header of errors in compiled code
+	plain protos, plain statics: u32                    // of each class the prototype and the dictionary with its static methods, once there is one. roots.lsr marks them
+	plain live, plain tries, plain early: u32           // a byte for each class: whether objects of it can have the form of compiled code, how often that was asked, and whether it lost its form before the program made it
+	plain methods_used: u32                             // a byte for each function: whether a class has the one that compiled code knows
+	plain masks, plain named: u32                       // for each kind: orders.lsr
+	plain n_orders: u32
+	plain signs, plain n_signs, plain room_signs: u32   // what stands for something else: loosen.lsr
+	plain tab: u32                                      // where the names of the last list lie in the object that they are from, or 0
+	plain own_epoch: u32                                // the epoch in which Object.prototype had nothing that shows up
+	plain last_proto, plain last_class: u32             // which class has this prototype
+	plain quiet_at, plain quiet_epoch: u32[16]          // prototypes that show nothing, and the epoch in which that was seen
+	plain plains: u32[128]                              // the forms of `{}`, by how much room there is
+	plain orders: u32[1024]                             // the first `Order` of those with the same hash
+	parsed: Parsed[256]                                 // what objects in a JSON text had for names, by a hash of these
+	plain fitted: u64[8192]                             // a fit, a header, and in the lowest bit whether it fits there
+	spots: Spotted[1024]                                // which place a kind has for a key
+record Parsed: plain sum: u64, plain form, plain cap: u32
+record Spotted: plain key: u64, plain h, plain at: u32
+record CallsKept:
+	spent: u32[32]                                      // asynchronous functions that have come to their end, by how many registers they have: the last of each, which leads to the one before. Every collection forgets them
+	plain loops: u32                                    // whether the table of the loops that compiled code can go on with is there
+	_: u32
+record PlacesKept:                                      // places.lsr and asks.lsr. All of it goes by the epoch, which each collection changes, or is only a guess
+	above: Above[512]                                   // what the prototypes give under a name
+	guess: u32[1024]                                    // which entry of a dictionary had this name the last time
+	kin: Kin[256]                                       // what `instanceof` gave
+record Kin: plain of, plain kind, plain epoch, plain gives: u32
+record Above: plain proto, plain epoch: u32, plain key, plain val: u64
+record NamesKept:                                       // names_of.lsr: the table of all names. It lies in the heap, and each collection hears of it there
+	plain at, plain mask, plain n: u32                  // where it is, or 0 before anybody has asked for a name; how many places it has, less one; how many names
+	plain few: u32                                      // how many collections in a row found it nearly empty
+	plain minus: u32[256]                               // the names of -1, -2 and so on, or 0. Every collection forgets them
+record SumsKept:                                        // sums.lsr. Every collection forgets which texts have room behind them
+	plain next, plain top: u32                          // where the next view of a text may lie, and how far there has ever been one: bytes from SLICES_AT on
+	plain stopped: u32                                  // 1 once no text may grow in place any more
+	_: u32
+	plain lately: u32[64]                               // sums that were made lately. Only a guess
+	room: Grow[1024]                                    // ROOM_OF in rt.h, for compiled programs
+// Room behind a text. own: the variable that alone has this text, if that is known: its cell, or for a global a number that no cell has. big: it is a long text. A short one never takes
+// the place of that: copying it costs little, the long one a lot.
+record Grow: plain r, plain end, plain own, plain big: u32
+record RealmKept:                                       // tables of the program as it runs, in the room that stays: roots.lsr marks what is in there
+	plain n_globals, plain grown: u32                   // for each global a text that nothing else can see and that can grow, or 0. The global itself is HOLE meanwhile
+	plain n_templates, plain templates: u32             // for each place with a tagged template its strings, once somebody has asked for them, else undefined
+	plain n_paths: u32                                  // realm.lsr, for a program with compiled code: the full names of what is built in, while it is made
+	_: u32
+	paths: Path[128]
+record Path: plain object, plain n: u32, name: u8[44]

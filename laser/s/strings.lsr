@@ -1,0 +1,1199 @@
+// String and the text operations used by RegExp.
+use cage
+use heap
+use props
+use regex as rx
+use methods as me
+use loop
+use names
+use runtime
+use text
+use unicode
+held self, x, y, v, form, at                           // D0 to D2 and DOOR in text_doors.c hand on what a program called them with. Give something else another name
+
+extern fn text_compare(a, b: u16[]) -> i32
+
+const MAX_TEXT = 536870888
+
+// Storage. Texts are immutable here. The unused bytes of the last word must
+// be zero for word-by-word equality. A long result needn't be zeroed twice.
+inline fn width(m: Cage, s: u32) -> u32: return low(m.h, s, 0)
+inline fn blank(edit m: Cage, n, w: u32) -> u32:
+	if n == 0: return EMPTY
+	let size = up8(8 + (u64(n) <<% w))
+	var r: u32
+	if size <= 8192: r = room(edit m, size)
+	else:
+		r = s_more(edit m, size, false)
+		set(edit m.h, r +% u32(size - 8), 0)
+	set(edit m.h, r, u64(n) << 32 | w)
+	return r
+
+inline fn char8(c: u32) -> u32: return CHARS +% c *% 16
+inline fn single(edit m: Cage, c: u32) -> u32:
+	if c < 256: return char8(c)
+	let r = blank(edit m, 1, 1)
+	m.h.b[r +% 8..+2] as u16 = u16(c)
+	return r
+
+pub fn s_of16(edit m: Cage, a: u16[]) -> u32:
+	if a.len == 0: return EMPTY
+	if a.len == 1: return single(edit m, a[0])
+	var all: u16
+	for c in a: all |= c
+	let r = blank(edit m, a.len, u32(all > 255))
+	let p = u64(r) + 8
+	if all > 255:
+		edit to = m.h.b[p..+u64(a.len) * 2] as u16[]
+		for c, i in a: to[i] = c
+	else:
+		edit to = m.h.b[p..+a.len]
+		for c, i in a: to[i] = u8(c & 255)
+	return r
+
+// Aliasing input to the str_of16 ABI is passed by offset. Copy the
+// units first so that the allocation cannot invalidate a loan of the heap.
+pub fn s_of16_at(edit m: Cage, p, n: u32) -> u32:
+	var a: u16[+]
+	a.room(n)
+	for i in 0..<n: a.add(word16(m.h, p +% i *% 2))
+	return s_of16(edit m, a)
+
+// A complete wide text has at least one wide unit. A part may have none.
+fn part_width(m: Cage, s, i, n: u32) -> u32:
+	if width(m, s) == 0: return 0
+	if n == count_of(m, s): return 1
+	let p = u64(chars_at(m.h, s)) + u64(i) * 2
+	var j = 0
+	while j +% 8 <= n:
+		if (u8x16(m.h.b[p + u64(j) * 2..+16]) as u16x8).most() > 255: return 1
+		j +%= 8
+	while j < n:
+		if m.h.b[p + u64(j) * 2..+2] as u16 > 255: return 1
+		j += 1
+	return 0
+
+// Non-overlapping ranges, including adjacent copies in repeat.
+inline fn move_bytes(edit h: Heap, to, p: u64, n: u32):
+	if n >= 8 and n <= 16:
+		h.b[to..+8] as u64 = h.b[p..+8] as u64
+		h.b[to + n - 8..+8] as u64 = h.b[p + n - 8..+8] as u64
+	else if n >= 4 and n < 8:
+		h.b[to..+4] as u32 = h.b[p..+4] as u32
+		h.b[to + n - 4..+4] as u32 = h.b[p + n - 4..+4] as u32
+	else if n > 16: h.b[to..+n] = h.b[p..+n]
+	else:
+		for i in 0..<n: h.b[to + i] = h.b[p + i]
+
+inline fn write_part(edit m: Cage, r, at, w, s, i, n: u32):
+	let v = width(m, s)
+	let to = u64(r) + 8 + (u64(at) <<% w)
+	let p = u64(chars_at(m.h, s)) + (u64(i) <<% v)
+	if v == w: move_bytes(edit m.h, to, p, n <<% v)
+	else if w == 1:
+		for j in 0..<n: m.h.b[to + u64(j) * 2..+2] as u16 = u16(m.h.b[p + j])
+	else:
+		for j in 0..<n: m.h.b[to + j] = u8((m.h.b[p + u64(j) * 2..+2] as u16) & 255)
+
+inline fn finished(m: Cage, r: u32) -> u32:
+	return char8(m.h.b[r +% 8]) if word(m.h, r, 0) == 0x100000000 else r
+
+// Private dense list of texts, also handed to us by RegExp. Consume it.
+pub fn s_cat_list(edit m: Cage, l: u32) -> u32:
+	let n = count_of(m, l)
+	let p = high_of(m.h, l, 1)
+	m.h.b[l +% 4..+4] as u32 = 0
+	var len: u64
+	var w = 0
+	for i in 0..<n:
+		let t = low(m.h, p, i)
+		len += count_of(m, t)
+		w |= width(m, t)
+	if len > MAX_TEXT:
+		let _ = fail(edit m, "RangeError: Invalid string length")
+		return EMPTY
+	let r = blank(edit m, u32(len), w)
+	var at = 0
+	for i in 0..<n:
+		let t = low(m.h, p, i)
+		let k = count_of(m, t)
+		write_part(edit m, r, at, w, t, 0, k)
+		at += k
+	return finished(m, r)
+
+// Coercion. Keep only new results that may cross another call. Existing text
+// arguments are held by the caller. The built-in's caller unwinds on a throw.
+fn null_receiver(edit m: Cage, name: u8[]) -> Thrown:
+	var msg: u8[+] = copy("TypeError: ")
+	msg.add_all(name)
+	msg.add_all(" called on null or undefined")
+	return fail(edit m, msg)
+
+inline fn receiver(edit m: Cage, x: u64, name: u8[]) -> u32 or Thrown:
+	if nothing(x): return null_receiver(edit m, name)
+	return to_text(edit m, x)
+
+
+inline fn kept_text(edit m: Cage, x: u64) -> u32 or Thrown:
+	if is_text(m, x): return ref(x)
+	let s = try to_text(edit m, x)
+	m.hold(text_at(s))
+	return s held by m                                  // until the built-in lets go, and a text that was there is held as `x`
+
+inline fn kept_self(edit m: Cage, x: u64, name: u8[]) -> u32 or Thrown:
+	if nothing(x): return null_receiver(edit m, name)
+	return kept_text(edit m, x)
+
+// ---- Constructor and statics
+pub fn s_c_string(edit m: Cage, x: u64, n: u32) -> u64 or Thrown:
+	let nt = new_target(m)
+	if nt == UNDEFINED:
+		if n == 0: return text_at(EMPTY)
+		if is_symbol(m, x): return text_at(me_s_sym_text(edit m, x))
+		let s = try to_text(edit m, x)
+		return text_at(s)
+	// construct's caller holds nt even when the conversion overwrites W.newt.
+	let was = m.held()
+	var s = EMPTY
+	if n != 0:
+		s = try kept_text(edit m, x)
+	let p = try prototype_for(edit m, nt, I_STRING)
+	m.drop(was)
+	return text_at(new_box(edit m, p, text_at(s)))
+
+fn own_text(edit m: Cage, self: u64, name: u8[]) -> u64:
+	if is_text(m, self): return self
+	let r = body(edit m, self)
+	if r != 0 and width(m, r) == G_BOX:
+		let v = unboxed(m, r)
+		if is_text(m, v): return v
+	var msg: u8[+] = copy("TypeError: ")
+	msg.add_all(name)
+	msg.add_all(" requires that 'this' be a String")
+	let _ = fail(edit m, msg)
+	return UNDEFINED
+pub fn s_string(edit m: Cage, self: u64) -> u64: return own_text(edit m, self, "String.prototype.toString")
+pub fn s_valueof(edit m: Cage, self: u64) -> u64: return own_text(edit m, self, "String.prototype.valueOf")
+
+fn from_codes(edit m: Cage, at, n: u32, points: bool) -> u32 or Thrown:
+	var a: u16[+]
+	a.room(n)
+	for i in 0..<n:
+		let v = arg(m, at, n, i)
+		let d = try number_of(edit m, v)
+		if not points: a.add(u16(js_i32(d) & 65535))
+		else:
+			let c = u32(d) else: return fail_at(edit m, "RangeError: Invalid code point ", bits(d), "")
+			if c > 0x10ffff: return fail_at(edit m, "RangeError: Invalid code point ", bits(d), "")
+			if c < 65536: a.add(u16(c))
+			else:
+				a.add(u16(0xd800 + ((c - 65536) >> 10)))
+				a.add(u16(0xdc00 + (c & 1023)))
+	return s_of16(edit m, a)
+
+pub fn s_fromcharcode(edit m: Cage, self: u64, at, n: u32, made: u64) -> u64 or Thrown:
+	if n == 1:
+		let d = try number_of(edit m, arg(m, at, n, 0))
+		return text_at(single(edit m, u32(js_i32(d) & 65535)))
+	if n == 2:
+		let x = try number_of(edit m, arg(m, at, n, 0))
+		let y = try number_of(edit m, arg(m, at, n, 1))
+		let a: u16[2] = [u16(js_i32(x) & 65535), u16(js_i32(y) & 65535)]
+		return text_at(s_of16(edit m, a))
+	let s = try from_codes(edit m, at, n, false)
+	return text_at(s)
+
+pub fn s_fromcodepoint(edit m: Cage, self: u64, at, n: u32, made: u64) -> u64 or Thrown:
+	let s = try from_codes(edit m, at, n, true)
+	return text_at(s)
+
+pub fn s_string_raw(edit m: Cage, self: u64, at, n: u32, made: u64) -> u64 or Thrown:
+	let o = try object(edit m, arg(m, at, n, 0))
+	let raw_value = try field(edit m, o, T_raw)
+	let a = try object(edit m, raw_value)
+	let k = try length_of(edit m, a)
+	if k == 0: return text_at(EMPTY)
+	let was = m.held()
+	let l = new_list(edit m, u32(k * 2) if k < 1000 else 0)
+	m.hold(a)
+	m.hold(text_at(l))
+	var i: i64 = 0
+	while i < k:
+		let v = try element_at(edit m, a, i)
+		let s = try to_text(edit m, v)
+		push(edit m, l, text_at(s))
+		i += 1
+		if i < k and i < n:
+			let t = try to_text(edit m, arg(m, at, n, u32(i)))
+			push(edit m, l, text_at(t))
+	m.drop(was)
+	return text_at(s_cat_list(edit m, l))
+
+pub fn s_concat(edit m: Cage, self: u64, at, plain n: u32, made: u64) -> u64 or Thrown:
+	let s = try receiver(edit m, self, "String.prototype.concat")
+	if n == 0: return text_at(s)
+	let was = m.held()
+	let l = new_list(edit m, n + 1)
+	push(edit m, l, text_at(s))
+	m.hold(text_at(l))
+	for i in 0..<n:
+		let t = try to_text(edit m, arg(m, at, n, i))
+		push(edit m, l, text_at(t))
+	m.drop(was)
+	return text_at(s_cat_list(edit m, l))
+
+// ---- Positions in UTF-16. whole saturates at both ends and maps NaN to 0.
+inline fn place(edit m: Cage, x: u64, plain len, fallback: u32, relative: bool) -> u32 or Thrown:
+	if x == UNDEFINED: return fallback
+	let d = try number_of(edit m, x)
+	let i = whole(d)
+	if i < 0: return u32(max(i + len, 0)) if relative else 0
+	return u32(min(i, i64(len)))
+
+inline fn pair(c, d: u32) -> bool: return c & 0xfc00 == 0xd800 and d & 0xfc00 == 0xdc00
+
+inline fn char_method(edit m: Cage, self, x: u64, how: u32, name: u8[]) -> u64:
+	let was = m.held()
+	let s = kept_self(edit m, self, name) else: return UNDEFINED
+	let len = count_of(m, s)
+	var i: i64
+	if x != UNDEFINED:
+		let d = number_of(edit m, x) else: return UNDEFINED
+		i = whole(d)
+	m.drop(was)
+	if how == 0 and i < 0: i += len
+	if i < 0 or i >= len:
+		if how == 1: return text_at(EMPTY)
+		return NOT_A_NUMBER if how == 2 else UNDEFINED
+	let j = u32(i)
+	let c = text_unit(m, s, j)
+	if how < 2: return text_at(single(edit m, c))
+	if how == 3 and c & 0xfc00 == 0xd800 and j + 1 < len:
+		let d = text_unit(m, s, j + 1)
+		if pair(c, d): return bits(f64(65536 + ((c & 1023) << 10) + (d & 1023)))
+	return bits(f64(c))
+
+pub fn s_at(edit m: Cage, self, x: u64) -> u64: return char_method(edit m, self, x, 0, "String.prototype.at")
+pub fn s_charat(edit m: Cage, self, x: u64) -> u64: return char_method(edit m, self, x, 1, "String.prototype.charAt")
+pub fn s_charcodeat(edit m: Cage, self, x: u64) -> u64: return char_method(edit m, self, x, 2, "String.prototype.charCodeAt")
+pub fn s_codepointat(edit m: Cage, self, x: u64) -> u64: return char_method(edit m, self, x, 3, "String.prototype.codePointAt")
+
+inline fn section(edit m: Cage, self, x, y: u64, how: u32, name: u8[]) -> u64:
+	let was = m.held()
+	let s = kept_self(edit m, self, name) else: return UNDEFINED
+	let len = count_of(m, s)
+	let a = place(edit m, x, len, 0, how != 1) else: return UNDEFINED
+	let b = place(edit m, y, len, len, how == 0) else: return UNDEFINED
+	m.drop(was)
+	if how == 1 and a > b: return text_at(part_of(edit m, s, b, a))
+	return text_at(part_of(edit m, s, a, min(a + b, len) if how == 2 else b))
+
+pub fn s_slice(edit m: Cage, self, x, y: u64) -> u64: return section(edit m, self, x, y, 0, "String.prototype.slice")
+pub fn s_substring(edit m: Cage, self, x, y: u64) -> u64: return section(edit m, self, x, y, 1, "String.prototype.substring")
+pub fn s_substr(edit m: Cage, self, x, y: u64) -> u64: return section(edit m, self, x, y, 2, "String.prototype.substr")
+
+inline fn trimmed(edit m: Cage, self: u64, left, right: bool, name: u8[]) -> u64:
+	let s = receiver(edit m, self, name) else: return UNDEFINED
+	var i = 0
+	var j = count_of(m, s)
+	if left:
+		while i < j and is_js_space(text_unit(m, s, i)): i += 1
+	if right:
+		while j > i and is_js_space(text_unit(m, s, j - 1)): j -= 1
+	took(edit m, count_of(m, s) - (j - i))
+	return text_at(part_of(edit m, s, i, j))
+
+pub fn s_trim(edit m: Cage, self: u64) -> u64: return trimmed(edit m, self, true, true, "String.prototype.trim")
+pub fn s_trimstart(edit m: Cage, self: u64) -> u64: return trimmed(edit m, self, true, false, "String.prototype.trimStart")
+pub fn s_trimend(edit m: Cage, self: u64) -> u64: return trimmed(edit m, self, false, true, "String.prototype.trimEnd")
+
+// One allocation for repeat and either padding direction. Copy the pattern
+// once, double the written prefix until enough, then copy the final fragment.
+pub fn s_padded(edit m: Cage, s, len, pad: u32, start: bool) -> u32:
+	let n = count_of(m, s)
+	let k = count_of(m, pad)
+	if len <= n or k == 0: return s
+	let need = len - n
+	let w = width(m, s) | part_width(m, pad, 0, min(need, k))
+	let r = blank(edit m, len, w)
+	let off = 0 if start else n
+	if n != 0: write_part(edit m, r, need if start else 0, w, s, 0, n)
+	let p = u64(r) + 8 + (u64(off) <<% w)
+	if k == 1 and w == 0:
+		let c = m.h.b[chars_at(m.h, pad)]
+		for i in 0..<need: m.h.b[p + i] = c
+	else:
+		var filled = min(need, k)
+		write_part(edit m, r, off, w, pad, 0, filled)
+		while filled < need:
+			let take = min(need - filled, filled)
+			move_bytes(edit m.h, p + (u64(filled) <<% w), p, take <<% w)
+			filled += take
+	return finished(m, r)
+
+fn too_long(edit m: Cage) -> u64:
+	let _ = fail(edit m, "RangeError: Invalid string length")
+	return UNDEFINED
+
+pub fn s_repeat(edit m: Cage, self, x: u64) -> u64 or Thrown:
+	let was = m.held()
+	let s = try kept_self(edit m, self, "String.prototype.repeat")
+	let k = try to_whole(edit m, x)
+	m.drop(was)
+	if k < 0 or k == inf:
+		return fail_at(edit m, "RangeError: Invalid count value: ", x, "")
+	let len = k * f64(count_of(m, s))
+	if len > MAX_TEXT: return too_long(edit m)
+	if k == 1: return text_at(s)
+	return text_at(s_padded(edit m, EMPTY, u32(len), s, false))
+
+inline fn padding(edit m: Cage, self, x, y: u64, start: bool, name: u8[]) -> u64:
+	let was = m.held()
+	let s = kept_self(edit m, self, name) else: return UNDEFINED
+	let len = to_whole(edit m, x) else: return UNDEFINED
+	var pad = char8(' ')
+	if len > f64(count_of(m, s)) and y != UNDEFINED:
+		pad = to_text(edit m, y) else: return UNDEFINED
+	m.drop(was)
+	if len <= f64(count_of(m, s)) or count_of(m, pad) == 0: return text_at(s)
+	if len > MAX_TEXT: return too_long(edit m)
+	return text_at(s_padded(edit m, s, u32(len), pad, start))
+
+pub fn s_padstart(edit m: Cage, self, x, y: u64) -> u64: return padding(edit m, self, x, y, true, "String.prototype.padStart")
+pub fn s_padend(edit m: Cage, self, x, y: u64) -> u64: return padding(edit m, self, x, y, false, "String.prototype.padEnd")
+
+// ---- Searching. Factor a long needle at the later of its two maximal
+// suffixes (opposite alphabet orders). cut is the start of the suffix.
+record Factor: cut, period: u32
+fn maximal(m: Cage, t, k: u32, reverse: bool) -> Factor:
+	var cut, j: u32
+	var gap = 1
+	var period = 1
+	while j + gap < k:
+		let a = text_unit(m, t, j + gap)
+		let b = text_unit(m, t, cut + gap - 1)
+		if a == b:
+			if gap == period:
+				j += period
+				gap = 1
+			else: gap += 1
+		else if (a < b) != reverse:
+			j += gap
+			gap = 1
+			period = j + 1 - cut
+		else:
+			cut = j + 1
+			j = cut
+			gap = 1
+			period = 1
+	return Factor(cut:, period:)
+
+// Crochemore-Perrin. After matching the right half we can skip a whole
+// period, even if the left half failed. Save the overlap already checked.
+// For lastIndexOf keep scanning, remembering the most recent full match.
+fn two_way(m: Cage, s, t, lo, hi, k: u32, back: bool) -> u32:
+	ships
+	let a = maximal(m, t, k, false)
+	let b = maximal(m, t, k, true)
+	let f = a if a.cut >= b.cut else b
+	let cut = f.cut
+	var period = f.period
+	var overlap = k - period
+	for i in 0..<cut:
+		if i >= overlap or text_unit(m, t, i) != text_unit(m, t, i + period):
+			period = max(cut, k - cut + 1)
+			overlap = 0
+			break
+	var found = NONE
+	var at = lo
+	var known = 0
+	while at < hi:
+		var j = max(cut, known)
+		while j < k and text_unit(m, t, j) == text_unit(m, s, at + j): j += 1
+		if j < k:
+			at += j - cut + 1
+			known = 0
+		else:
+			j = cut
+			while j > known and text_unit(m, t, j - 1) == text_unit(m, s, at + j - 1): j -= 1
+			if j <= known:
+				if not back: return at
+				found = at
+			at += period
+			known = overlap
+	return found
+
+inline fn equal_at(m: Cage, s, t, i, k: u32) -> bool:
+	let w = width(m, s)
+	if w == width(m, t):
+		let p = u64(chars_at(m.h, s)) + (u64(i) <<% w)
+		let q = u64(chars_at(m.h, t))
+		let bytes = k <<% w
+		return m.h.b[p..+bytes] == m.h.b[q..+bytes]
+	if w == 0: return false
+	let p = chars_at(m.h, s) +% i *% 2
+	let q = chars_at(m.h, t)
+	for j in 0..<k:
+		if word16(m.h, p +% j *% 2) != m.h.b[q +% j]: return false
+	return true
+
+// Vector lanes are possible *starts*, so both loads stay within the text.
+// Two comparisons screen a block. Only test the interior on a hit.
+inline fn candidates(m: Cage, p, delta: u64, x, y: u8x16, w: u32) -> u32:
+	if w == 0:
+		var v = u8x16(m.h.b[p..+16]).eq(x)
+		if delta != 0: v = v & u8x16(m.h.b[p + delta..+16]).eq(y)
+		return u32(v.bits()) if v.any() else 0
+	var v = (u8x16(m.h.b[p..+16]) as u16x8).eq(x as u16x8)
+	if delta != 0: v = v & (u8x16(m.h.b[p + delta..+16]) as u16x8).eq(y as u16x8)
+	return u32(v.bits()) if v.any() else 0
+
+inline fn all_of(x, w: u32) -> u8x16: return u8x16(u8(x)) if w == 0 else u16x8(u16(x)) as u8x16
+inline fn scan(m: Cage, s, t, lo, hi, k, w: u32, back: bool) -> u32:
+	let x = text_unit(m, t, 0)
+	let y = text_unit(m, t, k - 1)
+	let xs = all_of(x, w)
+	let ys = all_of(y, w)
+	let lanes = u32(16) >> w
+	let delta = u64(k - 1) <<% w
+	let data = u64(chars_at(m.h, s))
+	var a = lo
+	var b = hi
+	while b -% a >= lanes:
+		let at = b -% lanes if back else a
+		let p = data + (u64(at) <<% w)
+		var mask = candidates(m, p, delta, xs, ys, w)
+		while mask != 0:
+			let j = 31 -% leading(mask) if back else trailing(mask)
+			let i = at +% j
+			if k <= 2 or equal_at(m, s, t, i, k): return i
+			mask ^= u32(1) <<% j
+		if back: b = at
+		else: a +%= lanes
+	while a < b:
+		let i = b -% 1 if back else a
+		if text_unit(m, s, i) == x and (k == 1 or text_unit(m, s, i +% k -% 1) == y and (k == 2 or equal_at(m, s, t, i, k))): return i
+		if back: b = i
+		else: a +%= 1
+	return NONE
+
+// Where t is in s, from `pos` on or back from there. All of these look at LONG_WAY places, and nobody pays for that. Only what goes further than that calls something that does,
+// so whoever goes through a long text in small steps has the same short way as with a short one.
+inline fn locate(edit m: Cage, s, t, pos: u32, back: bool) -> u32:
+	if back: return locate_any(edit m, s, t, pos, true)
+	let i = near(m.h, s, t, pos, 0) if is_near(m, s, t) else near_wide(m, s, t, pos)
+	if i < BEHIND or i == NONE: return i
+	return locate_far(edit m, s, t, pos, false) if i == BEHIND else locate_on(edit m, s, t, pos)
+// What nearly all searches are: forwards, for up to 16 characters of a byte in others, or up to 8 in a wide text. The way for everything needs all registers for itself, these only a few.
+const ANY_WAY: u32 = 0xfffffffe                         // it isn't one of these
+const BEHIND: u32 = 0xfffffffd                          // not in the first LONG_WAY places
+inline fn is_near(m: Cage, s, t: u32) -> bool: return count_of(m, t) -% 1 < 16 and width(m, s) | width(m, t) == 0
+fn near_wide(m: Cage, s, t, pos: u32) -> u32:
+	ships
+	return near(m.h, s, t, pos, 1) if count_of(m, t) -% 1 < 8 and width(m, s) == 1 else ANY_WAY
+inline fn spaced(x: u64) -> u64:                        // four characters of a byte each as four of two
+	let y = (x | x <<% 16) & 0xffff0000ffff
+	return (y | y <<% 8) & 0xff00ff00ff00ff
+inline fn near(heap: Heap, s, t, pos, w: u32) -> u32:      // w: the width of s
+	let plain n = high_of(heap, s, 0)
+	let plain k = high_of(heap, t, 0)
+	if pos > n or k > n - pos: return NONE
+	let data = u64(chars_at(heap, s))
+	let from = u64(chars_at(heap, t))
+	let end = n - k + 1
+	let stop = min(end, pos + LONG_WAY)
+	let lanes = u32(16) >> w
+	var at = pos
+	if k == 1:                                          // half of all searches, and nothing to look at a second time
+		let c = u32(heap.b[from]) if low(heap, t, 0) == 0 else u32(heap.b[from..+2] as u16)
+		while at < stop:
+			let p = data + (u64(at) << w)
+			let j = overread(u8x16(heap.b[p..+16])).eq(u8x16(u8(c))).first() if w == 0 else (overread(u8x16(heap.b[p..+16])) as u16x8).eq(u16x8(u16(c))).first()
+			if j < lanes: return at + j if at + j < end else NONE
+			at += lanes
+		return NONE if stop == end else BEHIND
+	// t as its first 8 bytes and its last 8. If it has fewer, `cut` bits of the first ones don't count.
+	let each = u32(8) >> w
+	let bits = u32(8) << w
+	let rest = max(k, each) - each
+	var first = overread(heap.b[from..+8] as u64)
+	var last: u64
+	if low(heap, t, 0) == w: last = overread(heap.b[from + (u64(rest) << w)..+8] as u64)
+	else:
+		last = spaced(first >> rest * 8 & 0xffffffff)
+		first = spaced(first & 0xffffffff)
+	let cut = 64 - min(k, each) * bits
+	let x = first <<% (64 - bits) >> (64 - bits)
+	let y = (last if rest != 0 else first <<% cut) >> (64 - bits)
+	while at < stop:
+		let p = data + (u64(at) << w)
+		let q = p + (u64(k - 1) << w)
+		var mask: u32 = 0
+		if w == 0:
+			let hit = overread(u8x16(heap.b[p..+16])).eq(u8x16(u8(x))) & overread(u8x16(heap.b[q..+16])).eq(u8x16(u8(y)))
+			if hit.any(): mask = u32(hit.bits())
+		else:
+			let hit = (overread(u8x16(heap.b[p..+16])) as u16x8).eq(u16x8(u16(x))) & (overread(u8x16(heap.b[q..+16])) as u16x8).eq(u16x8(u16(y)))
+			if hit.any(): mask = u32(hit.bits())
+		while mask != 0:
+			let i = at + trailing(mask)
+			if (overread(heap.b[data + (u64(i) << w)..+8] as u64) ^ first) <<% cut == 0 and (rest == 0 or overread(heap.b[data + (u64(i + rest) << w)..+8] as u64) == last):
+				return i if i < end else NONE
+			mask &= mask - 1
+		at += lanes
+	return NONE if stop == end else BEHIND
+fn locate_on(edit m: Cage, s, t, pos: u32) -> u32:
+	ships
+	return locate_any(edit m, s, t, pos, false)
+inline fn locate_any(edit m: Cage, s, t, pos: u32, back: bool) -> u32:
+	if count_of(m, t) > 32: return locate_long(edit m, s, t, pos, back)
+	let i = seek(m, s, t, pos, back, LONG_WAY)
+	return i if i != NONE or count_of(m, s) <= LONG_WAY else locate_far(edit m, s, t, pos, back)
+inline fn seek(m: Cage, s, t, pos: u32, back: bool, most: u32) -> u32:                  // t has 32 characters at most, and only the first `most` places count
+	let n = count_of(m, s)
+	let k = count_of(m, t)
+	if pos > n or k > n: return NONE
+	if k == 0: return pos
+	var lo = 0 if back else pos
+	var hi = (min(pos, n - k) if back else n - k) + 1
+	if lo >= hi or width(m, s) < width(m, t): return NONE
+	if hi - lo > most:
+		if back: lo = hi - most
+		else: hi = lo + most
+	if width(m, s) == 0: return scan(m, s, t, lo, hi, k, 0, back)
+	return scan(m, s, t, lo, hi, k, 1, back)
+fn locate_far(edit m: Cage, s, t, pos: u32, back: bool) -> u32:                         // behind the places that `locate` has seen
+	ships
+	let n = count_of(m, s)
+	let k = count_of(m, t)
+	if k > n: return NONE
+	var lo = 0 if back else pos
+	var hi = (min(pos, n - k) if back else n - k) + 1
+	if hi <= lo or hi - lo <= LONG_WAY or width(m, s) < width(m, t): return NONE
+	if back: hi -= LONG_WAY
+	else: lo += LONG_WAY
+	let i = scan(m, s, t, lo, hi, k, 0, back) if width(m, s) == 0 else scan(m, s, t, lo, hi, k, 1, back)
+	took(edit m, LONG_WAY + (hi - lo if i == NONE else hi - i if back else i - lo))
+	return i
+fn locate_long(edit m: Cage, s, t, pos: u32, back: bool) -> u32:                        // for a t with more than 32 characters. It is gone through itself, too, before the search begins
+	ships
+	let n = count_of(m, s)
+	let k = count_of(m, t)
+	if pos > n or k > n: return NONE
+	let lo = 0 if back else pos
+	let hi = (min(pos, n - k) if back else n - k) + 1
+	if lo >= hi or width(m, s) < width(m, t): return NONE
+	let i = two_way(m, s, t, lo, hi, k, back)
+	took(edit m, k + (hi - lo if i == NONE else hi - i if back else i - lo))
+	return i
+
+inline fn found_index(i: u32) -> i64: return -1 if i == NONE else i64(i)
+pub fn s_find(edit m: Cage, s, t: u32, from: i64) -> i64:          // for compiled programs. Whatever it calls is the last thing that it does
+	if from < 0 or from > count_of(m, s): return -1
+	if not is_near(m, s, t): return find_wide(edit m, s, t, u32(from))
+	let i = near(m.h, s, t, u32(from), 0)
+	if i < BEHIND or i == NONE: return found_index(i)
+	return find_far(edit m, s, t, u32(from))
+fn find_wide(edit m: Cage, s, t, from: u32) -> i64:
+	ships
+	if count_of(m, t) -% 1 >= 8 or width(m, s) != 1: return find_on(edit m, s, t, from)
+	let i = near(m.h, s, t, from, 1)
+	if i < BEHIND or i == NONE: return found_index(i)
+	return find_far(edit m, s, t, from)
+fn find_far(edit m: Cage, s, t, from: u32) -> i64:
+	ships
+	return found_index(locate_far(edit m, s, t, from, false))
+fn find_on(edit m: Cage, s, t, from: u32) -> i64:
+	ships
+	return found_index(locate_any(edit m, s, t, from, false))
+
+// Get may run a getter or proxy. Resolve the body again after it returns.
+fn regexp_like(edit m: Cage, v: u64) -> bool or Thrown:
+	if body(edit m, v) == 0: return false
+	let key = symbol_key(m, SY_MATCH)
+	let y = try get(edit m, v, key)
+	if y != UNDEFINED: return counts(m, y)
+	let r = body(edit m, v)
+	return r != 0 and m.kinds[width(m, r) & 0xfffff].what == K_RE
+
+
+fn rejected_pattern(edit m: Cage, name: u8[], global: bool) -> u64:
+	ships
+	var msg: u8[+] = copy("TypeError: ")
+	if not global: msg.add_all("First argument to ")
+	msg.add_all(name)
+	if global: msg.add_all(" called with a non-global RegExp argument")
+	else: msg.add_all(" must not be a regular expression")
+	let _ = fail(edit m, msg)
+	return UNDEFINED
+
+inline fn looking(edit m: Cage, self, x, y: u64, how: u32, name: u8[]) -> u64:
+	let was = m.held()
+	let s = kept_self(edit m, self, name) else: return UNDEFINED
+	if how >= 2 and not is_text(m, x):
+		let re = regexp_like(edit m, x) else: return UNDEFINED
+		if re: return rejected_pattern(edit m, name, false)
+	let t = kept_text(edit m, x) else: return UNDEFINED
+	let plain n = count_of(m, s)
+	var p = n if how == 1 or how == 4 else 0
+	if y != UNDEFINED:
+		let d = number_of(edit m, y) else: return UNDEFINED
+		if how != 1 or d == d: p = u32(max(0, min(i64(n), whole(d))))
+	m.drop(was)
+	if how >= 3:
+		let k = count_of(m, t)
+		took(edit m, k)
+		if how == 4: return truth(k <= p and equal_at(m, s, t, p - k, k))
+		return truth(k <= n - p and equal_at(m, s, t, p, k))
+	let i = locate(edit m, s, t, p, how == 1)
+	return truth(i != NONE) if how == 2 else bits(f64(found_index(i)))
+
+pub fn s_indexof(edit m: Cage, self, x, y: u64) -> u64: return looking(edit m, self, x, y, 0, "String.prototype.indexOf")
+pub fn s_lastindexof(edit m: Cage, self, x, y: u64) -> u64: return looking(edit m, self, x, y, 1, "String.prototype.lastIndexOf")
+pub fn s_includes(edit m: Cage, self, x, y: u64) -> u64: return looking(edit m, self, x, y, 2, "String.prototype.includes")
+pub fn s_startswith(edit m: Cage, self, x, y: u64) -> u64: return looking(edit m, self, x, y, 3, "String.prototype.startsWith")
+pub fn s_endswith(edit m: Cage, self, x, y: u64) -> u64: return looking(edit m, self, x, y, 4, "String.prototype.endsWith")
+
+// ---- Symbol dispatch. HOLE is internal, so even a method that returns
+// undefined is distinguishable from a missing method.
+fn dispatch(edit m: Cage, self, v, x: u64, sym: u32, global: bool, name: u8[]) -> u64 or Thrown:
+	if nothing(self): return null_receiver(edit m, name)
+	if nothing(v): return HOLE
+	// Only an object is asked for its method, not a number or text whose prototype has one: ECMAScript has it so since 2025.
+	if body(edit m, v) == 0: return HOLE
+	if global:
+		let re = try regexp_like(edit m, v)
+		if re:
+			let flags = try field(edit m, v, T_flags)
+			if nothing(flags): return fail(edit m, "TypeError: Cannot convert undefined or null to object")
+			let f = try to_text(edit m, flags)
+			if seek(m, f, char8('g'), 0, false, NONE) == NONE:
+				let _ = rejected_pattern(edit m, name, true)
+				return Thrown.Thrown
+	let n = 2 if sym == SY_SPLIT or sym == SY_REPLACE else 1
+	var out = UNDEFINED
+	if rx_s_rx_direct(edit m, v, sym, self, x if n > 1 else UNDEFINED, edit out): return asked(m, out)
+	let key = symbol_key(m, sym)
+	let f = try method(edit m, v, key)
+	if f == UNDEFINED: return HOLE
+	let args: u64[2] = [self, x]
+	return call(edit m, f, v, args[0..<n])
+
+fn via_regexp(edit m: Cage, self, v: u64, sym: u32, name: u8[]) -> u64:
+	let x = dispatch(edit m, self, v, UNDEFINED, sym, sym == SY_MATCHALL, name) else: return UNDEFINED
+	if x != HOLE: return x
+	let was = m.held()
+	let s = kept_text(edit m, self) else: return UNDEFINED
+	var pattern = EMPTY
+	if v != UNDEFINED:
+		pattern = to_text(edit m, v) else: return UNDEFINED
+	let r = text_at(rx_s_new_regexp(edit m, pattern, char8('g') if sym == SY_MATCHALL else EMPTY, built(m.h, I_REGEXP), true))
+	if threw(m): return UNDEFINED
+	let key = symbol_key(m, sym)
+	let f = method(edit m, r, key) else: return UNDEFINED
+	if f == UNDEFINED:
+		let _ = fail(edit m, "TypeError: undefined is not a function")
+		return UNDEFINED
+	// method roots r through the lookup, call roots r, f and s on invocation.
+	m.drop(was)
+	let args: u64[1] = [text_at(s)]
+	let y = call(edit m, f, r, args) else: UNDEFINED
+	return y
+
+pub fn s_match(edit m: Cage, self, v: u64) -> u64: return via_regexp(edit m, self, v, SY_MATCH, "String.prototype.match")
+pub fn s_matchall(edit m: Cage, self, v: u64) -> u64: return via_regexp(edit m, self, v, SY_MATCHALL, "String.prototype.matchAll")
+pub fn s_search(edit m: Cage, self, v: u64) -> u64: return via_regexp(edit m, self, v, SY_SEARCH, "String.prototype.search")
+
+fn split_text(edit m: Cage, s, t, limit: u32) -> u32:
+	let n = count_of(m, s)
+	if limit == 0: return new_list(edit m, 0)
+	if t == 0:
+		let l = new_list(edit m, 1)
+		push(edit m, l, text_at(s))
+		return l
+	let k = count_of(m, t)
+	if k == 0:
+		let len = min(n, limit)
+		let l = new_list(edit m, len)
+		for i in 0..<len:
+			let c = text_unit(m, s, i)
+			let v = single(edit m, c)
+			push(edit m, l, text_at(v))
+		return l
+	let l = new_list(edit m, min(8, limit))
+	var i = 0
+	var left = limit
+	while left != 0:
+		let j = locate(edit m, s, t, i, false)
+		let part = part_of(edit m, s, i, min(j, n))
+		push(edit m, l, text_at(part))
+		if j == NONE: break
+		i = j + k
+		left -= 1
+	return l
+
+pub fn s_split(edit m: Cage, self, v, x, plain made: u64) -> u64 or Thrown:
+	let y = try dispatch(edit m, self, v, x, SY_SPLIT, false, "String.prototype.split")
+	if y != HOLE: return y
+	let was = m.held()
+	let s = try kept_text(edit m, self)
+	var limit = NONE
+	if x != UNDEFINED:
+		let d = try number_of(edit m, x)
+		limit = plain(js_i32(d))
+	var t = 0
+	if v != UNDEFINED:
+		t = try to_text(edit m, v)
+	m.drop(was)
+	let l = split_text(edit m, s, t, limit)
+	return as_made(edit m, text_at(l), made)
+
+// ---- GetSubstitution. A literal refers to the replacement. Captures are
+// one-based. Invalid escapes stay in the surrounding literal, so the next
+// dollar can still introduce a valid escape. Parse once for all matches.
+record Piece: code, at, n: u32
+fn template(m: Cage, t, caps: u32, named: bool) -> Piece[+]:
+	var pieces: Piece[+]
+	let len = count_of(m, t)
+	var literal, i: u32
+	var names = named
+	while i + 1 < len:
+		let d = seek(m, t, char8('$'), i, false, NONE)
+		if d == NONE or d + 1 == len: break
+		i = d + 1
+		let c = text_unit(m, t, i)
+		var item = Piece(code: c, at: d, n: 2)
+		if c -% '0' < 10:
+			var q = c -% '0'
+			if d + 2 < len:
+				let e = text_unit(m, t, d + 2) -% '0'
+				if e < 10 and q * 10 + e <= caps:
+					q = q * 10 + e
+					item.n = 3
+			if q == 0 or q > caps: continue
+			item.code = '0'
+			item.at = q - 1
+		else if c == '<' and names:
+			let end = seek(m, t, char8('>'), d + 2, false, NONE)
+			if end == NONE:
+				names = false
+				continue
+			item.n = end - d + 1
+		else if c != '$' and c != '&' and c != '`' and c != 39: continue
+		if d > literal: pieces.add(Piece(code: 0, at: literal, n: d - literal))
+		pieces.add(item)
+		i = d + item.n
+		literal = i
+	// An empty plan means the whole replacement is literal.
+	if literal != 0 and literal < len: pieces.add(Piece(code: 0, at: literal, n: len - literal))
+	return pieces
+
+// Only named substitutions can call out. The C ABI permits a capture
+// vector on the VM stack or in a separate allocation.
+inline fn capture(m: Cage, base: u32, caps: u64[], i: u32) -> u64:
+	return word(m.h, base, i) if base != 0 else caps[i]
+
+// Resolve each key only when its turn comes. The staging list, including the
+// destination and groups object, is held by expand. Each value is reread
+// through the list after earlier getters, never through a saved data pointer.
+fn resolve_groups(edit m: Cage, stage: u32, pieces: Piece[]) or Thrown:
+	let l = ref(item(edit m, stage, 0)) held by stage
+	let named = item(edit m, stage, 1) held by stage
+	for p, i in pieces:
+		let v = item(edit m, stage, i + 2)
+		var x = ref(v)
+		if p.code == '<':
+			let key = try key_of(edit m, v)
+			let value = try get(edit m, named, key)
+			x = EMPTY
+			if value != UNDEFINED: x = try to_text(edit m, value)
+		if count_of(m, x) != 0: push(edit m, l, text_at(x))
+
+pub fn s_expand(edit m: Cage, l, t, s: u32, from, to: i64, found, n, base: u32, caps: u64[], named: u64):
+	let len = count_of(m, s)
+	let a = u32(min(max(0, from), i64(len)))
+	let b = u32(min(max(0, to), i64(len)))
+	let pieces = template(m, t, n, named != UNDEFINED)
+	if pieces.len == 0:
+		if count_of(m, t) != 0: push(edit m, l, text_at(t))
+		return
+	// Resolve all fixed pieces and snapshot only the referenced captures
+	// before any JavaScript runs. A private list keeps the stack cost constant.
+	var dest = l
+	if named != UNDEFINED:
+		for p in pieces:
+			if p.code == '<':
+				dest = new_list(edit m, pieces.len + 2)
+				push(edit m, dest, text_at(l))
+				push(edit m, dest, named)
+				break
+	for p in pieces:
+		var x = EMPTY
+		match p.code:
+			0: x = part_of(edit m, t, p.at, p.at + p.n)
+			'$': x = char8('$')
+			'&': x = found if found != 0 else part_of(edit m, s, a, b)
+			'`': x = part_of(edit m, s, 0, a)
+			39: x = part_of(edit m, s, b, len)
+			'0':
+				let v = capture(m, base, caps, p.at)
+				if v != UNDEFINED: x = ref(v)
+			_: x = part_of(edit m, t, p.at + 2, p.at + p.n - 1)
+		if dest != l or count_of(m, x) != 0: push(edit m, dest, text_at(x))
+	if dest != l:
+		let was = m.held()
+		m.hold(text_at(dest))
+		let _ = fine(resolve_groups(edit m, dest, pieces))
+		m.drop(was)
+
+// For a text replacement the first pass counts and checks width. The second
+// fills exactly that space, with no list of matches or intervening substrings.
+record Writer: r, at, w: u32
+inline fn send_part(edit m: Cage, edit out: Writer, s, a, n: u32):
+	if n == 0: return
+	if out.r != 0: write_part(edit m, out.r, out.at, out.w, s, a, n)
+	else if out.w == 0: out.w = part_width(m, s, a, n)
+	out.at += n
+
+fn send_substitution(edit m: Cage, edit out: Writer, s, w, at, k, n: u32, pieces: Piece[]):
+	for p in pieces:
+		match p.code:
+			0: send_part(edit m, edit out, w, p.at, p.n)
+			'$': send_part(edit m, edit out, char8('$'), 0, 1)
+			'&': send_part(edit m, edit out, s, at, k)
+			'`': send_part(edit m, edit out, s, 0, at)
+			_: send_part(edit m, edit out, s, at + k, n - (at + k))
+		if out.at > MAX_TEXT: return
+
+inline fn next_match(edit m: Cage, s, t, n, at, k: u32) -> u32:
+	if k == 0: return at + 1 if at < n else NONE
+	return locate(edit m, s, t, at + k, false)
+
+fn substitute(edit m: Cage, s, t, w, first: u32, all: bool, pieces: Piece[]) -> u64:
+	let n = count_of(m, s)
+	let k = count_of(m, t)
+	let len = count_of(m, w)
+	var out: Writer
+	for pass_no in 0..<2:
+		var end = 0
+		var at = first
+		while at != NONE:
+			send_part(edit m, edit out, s, end, at - end)
+			if pieces.len == 0: send_part(edit m, edit out, w, 0, len)
+			else: send_substitution(edit m, edit out, s, w, at, k, n, pieces)
+			if out.at > MAX_TEXT: return too_long(edit m)
+			end = at + k
+			if not all: break
+			at = next_match(edit m, s, t, n, at, k)
+		send_part(edit m, edit out, s, end, n - end)
+		if pass_no == 0:
+			if out.at > MAX_TEXT: return too_long(edit m)
+			if out.at == 0: return text_at(EMPTY)
+			out.r = blank(edit m, out.at, out.w)
+			out.at = 0
+	return text_at(finished(m, out.r))
+
+fn replace_calls(edit m: Cage, s, t: u32, f: u64, first: u32, all: bool) -> u32 or Thrown:
+	let plain n = count_of(m, s)
+	let plain k = count_of(m, t)
+	let l = new_list(edit m, 8)
+	m.hold(text_at(l))
+	var end = 0
+	var plain at = first
+	while at != NONE:
+		if at > end:
+			let part = part_of(edit m, s, end, at)
+			push(edit m, l, text_at(part))
+		let args: u64[3] = [text_at(t), bits(f64(at)), text_at(s)]
+		let v = try call(edit m, f, UNDEFINED, args)
+		let r = try to_text(edit m, v)
+		push(edit m, l, text_at(r))
+		end = at + k
+		if not all: break
+		at = next_match(edit m, s, t, n, at, k)
+	if end < n:
+		let part = part_of(edit m, s, end, n)
+		push(edit m, l, text_at(part))
+	return s_cat_list(edit m, l)
+
+fn replacing(edit m: Cage, self, v, x: u64, all: bool, name: u8[]) -> u64:
+	let y = dispatch(edit m, self, v, x, SY_REPLACE, all, name) else: return UNDEFINED
+	if y != HOLE: return y
+	let was = m.held()
+	let s = kept_text(edit m, self) else: return UNDEFINED
+	let t = kept_text(edit m, v) else: return UNDEFINED
+	let fnc = not is_text(m, x) and callable(m, x)
+	var w = 0
+	if not fnc:
+		w = to_text(edit m, x) else: return UNDEFINED
+	let first = locate(edit m, s, t, 0, false)
+	if fnc and first != NONE:
+		let r = replace_calls(edit m, s, t, x, first, all) else: return UNDEFINED
+		m.drop(was)
+		return text_at(r)
+	m.drop(was)
+	if first == NONE: return text_at(s)
+	let pieces = template(m, w, 0, false)
+	return substitute(edit m, s, t, w, first, all, pieces)
+
+pub fn s_replace(edit m: Cage, self, v, x: u64) -> u64: return replacing(edit m, self, v, x, false, "String.prototype.replace")
+pub fn s_replaceall(edit m: Cage, self, v, x: u64) -> u64: return replacing(edit m, self, v, x, true, "String.prototype.replaceAll")
+
+// ---- Case and normal forms, see unicode.lsr. That takes UTF-16: what is wide is read where it lies, and bytes are widened, on the stack if they are few.
+fn widen(m: Cage, s: u32, edit a: u16[]):
+	let p = u64(chars_at(m.h, s))
+	for i in 0..<a.len: a[i] = m.h.b[p + i]
+
+fn convert(m: Cage, s, how: u32, edit dest: u16[]) -> u32:       // the length of all of it, also if `dest` has no room for that
+	let n = count_of(m, s)
+	if width(m, s) != 0:
+		read a = m.h.b[u64(chars_at(m.h, s))..+0x200000000] as u16[0x100000000]
+		return u_convert(how, a[0..<n], edit dest)
+	if n <= 96:
+		var a: u16[96] = unset
+		widen(m, s, edit a[0..<n])
+		return u_convert(how, a[0..<n], edit dest)
+	var a: u16[+]
+	a.add_many(n, 0)
+	widen(m, s, edit a)
+	return u_convert(how, a, edit dest)
+
+// Whether it gets longer than a text may be. One character can become 18, so for a very long text that isn't counted in one go.
+fn beyond_all(m: Cage, s, how: u32) -> bool:
+	let n = count_of(m, s)
+	if n < 0x08000000 or width(m, s) == 0: return false
+	read a = m.h.b[u64(chars_at(m.h, s))..+0x200000000] as u16[0x100000000]
+	var none: u16[+]
+	var all: u64
+	var at: u32 = 0
+	while at < n:
+		let k = min(n - at, 0x08000000)
+		all += u_convert(how, a[at..+k], edit none)
+		at += k
+	return all > MAX_TEXT + 64                          // where two parts meet, some may still come together
+
+fn unicode_text(edit m: Cage, s, how: u32) -> u32:
+	ships
+	var small: u16[192] = unset
+	let n = count_of(m, s)
+	took(edit m, u64(n) * 8)                            // these take far longer for each character
+	if n <= small.len:
+		let k = convert(m, s, how, edit small)
+		if k <= small.len: return s_of16(edit m, small[0..<k])
+	var dest: u16[+]
+	if not beyond_all(m, s, how):
+		dest.add_many(min(MAX_TEXT, n + 32), 0)
+		var k = convert(m, s, how, edit dest)
+		if k > dest.len and k <= MAX_TEXT:
+			dest.add_many(k - dest.len, 0)
+			k = convert(m, s, how, edit dest)
+		if k <= dest.len: return s_of16(edit m, dest[0..<k])
+	let _ = fail(edit m, "RangeError: Invalid string length")
+	return EMPTY
+
+// Latin-1 has no contextual mappings within a byte string. Only µ, ß and
+// ÿ need a wider result or multiple letters on the way to upper case.
+inline fn changes(c, base: u8) -> bool:
+	return c -% base < 26 or c -% (base +% 127) < 31 and c != base +% 150
+
+fn latin_case(edit m: Cage, s: u32, up: bool) -> u32:
+	let n = count_of(m, s)
+	let p = u64(chars_at(m.h, s))
+	let base: u8 = 'a' if up else 'A'
+	var i = 0
+	while i < n:
+		let c = m.h.b[p + i]
+		if changes(c, base): break
+		if up and (c == 181 or c == 223 or c == 255): return 0
+		i += 1
+	if i == n: return s
+	if n == 1: return char8(m.h.b[p] ^ 32)
+	let r = blank(edit m, n, 0)
+	let q = u64(r) + 8
+	var j = 0
+	while j +% 16 <= n:
+		let v = u8x16(m.h.b[p + j..+16])
+		if up and (v.eq(u8x16(181)) | v.eq(u8x16(223)) | v.eq(u8x16(255))).any(): return 0
+		let ascii = (v -% u8x16(base)).lt(u8x16(26))
+		let latin = (v -% u8x16(base +% 127)).lt(u8x16(31)) & v.ne(u8x16(base +% 150))
+		m.h.b[q + j..+16] = v ^ ((ascii | latin) & u8x16(32))
+		j +%= 16
+	while j < n:
+		let c = m.h.b[p + j]
+		if up and (c == 181 or c == 223 or c == 255): return 0
+		m.h.b[q + j] = c ^ 32 if changes(c, base) else c
+		j += 1
+	return r
+
+pub fn s_cased(edit m: Cage, s: u32, up: bool) -> u32:
+	took(edit m, count_of(m, s))
+	if width(m, s) == 0:
+		let r = latin_case(edit m, s, up)
+		if r != 0: return r
+	return unicode_text(edit m, s, u32(up))
+
+fn in_case(edit m: Cage, self: u64, up: bool, name: u8[]) -> u64:
+	let s = receiver(edit m, self, name) else: return UNDEFINED
+	return text_at(s_cased(edit m, s, up))
+pub fn s_upper(edit m: Cage, self: u64) -> u64: return in_case(edit m, self, true, "String.prototype.toUpperCase")
+pub fn s_lower(edit m: Cage, self: u64) -> u64: return in_case(edit m, self, false, "String.prototype.toLowerCase")
+pub fn s_locale_upper(edit m: Cage, self: u64) -> u64: return in_case(edit m, self, true, "String.prototype.toLocaleUpperCase")
+pub fn s_locale_lower(edit m: Cage, self: u64) -> u64: return in_case(edit m, self, false, "String.prototype.toLocaleLowerCase")
+
+fn form_id(m: Cage, f: u32) -> u32:
+	let n = count_of(m, f)
+	if n < 3 or n > 4 or width(m, f) != 0: return 0
+	read b = m.h.b[chars_at(m.h, f)..+4]
+	if b[0] != 'N' or b[1] != 'F' or n == 4 and b[2] != 'K': return 0
+	let c = b[n - 1]
+	if c != 'C' and c != 'D': return 0
+	return 2 + 2 * (n - 3) + u32(c == 'D')
+
+pub fn s_normalize(edit m: Cage, self, form: u64) -> u64 or Thrown:
+	let was = m.held()
+	let s = try kept_self(edit m, self, "String.prototype.normalize")
+	var how = 2
+	if form != UNDEFINED:
+		let f = try to_text(edit m, form)
+		how = form_id(m, f)
+	m.drop(was)
+	if how == 0:
+		return fail(edit m, "RangeError: The normalization form should be one of NFC, NFD, NFKC, NFKD.")
+	if width(m, s) == 0:
+		// Every Latin-1 string is already NFC.
+		if how == 2: return text_at(s)
+		var all: u8
+		let n = count_of(m, s)
+		let p = u64(chars_at(m.h, s))
+		for i in 0..<n: all |= m.h.b[p + i]
+		took(edit m, n)
+		if all < 128: return text_at(s)
+	return text_at(unicode_text(edit m, s, how))
+
+fn compare_with(m: Cage, a: u16[], t: u32) -> i32:
+	let n = count_of(m, t)
+	if width(m, t) != 0:
+		read b = m.h.b[u64(chars_at(m.h, t))..+0x200000000] as u16[0x100000000]
+		return text_compare(a, b[0..<n])
+	if n <= 64:
+		var b: u16[64] = unset
+		widen(m, t, edit b[0..<n])
+		return text_compare(a, b[0..<n])
+	var b: u16[+]
+	b.add_many(n, 0)
+	widen(m, t, edit b)
+	return text_compare(a, b)
+
+pub fn s_locale_compare(edit m: Cage, s, t: u32) -> i64:
+	let n = count_of(m, s)
+	took(edit m, n)
+	if s == t or n == count_of(m, t) and equal_at(m, s, t, 0, n): return 0
+	if width(m, s) != 0:
+		read a = m.h.b[u64(chars_at(m.h, s))..+0x200000000] as u16[0x100000000]
+		return compare_with(m, a[0..<n], t)
+	if n <= 64:
+		var a: u16[64] = unset
+		widen(m, s, edit a[0..<n])
+		return compare_with(m, a[0..<n], t)
+	var a: u16[+]
+	a.add_many(n, 0)
+	widen(m, s, edit a)
+	return compare_with(m, a, t)
+
+pub fn s_localecompare(edit m: Cage, self, v: u64) -> u64 or Thrown:
+	let was = m.held()
+	let s = try kept_self(edit m, self, "String.prototype.localeCompare")
+	let t = try to_text(edit m, v)
+	m.drop(was)
+	return bits(f64(s_locale_compare(edit m, s, t)))
+
+fn lonely(m: Cage, s, from, n: u32) -> u32:
+	var i = from
+	while i < n:
+		let c = text_unit(m, s, i)
+		if c & 0xf800 == 0xd800:
+			if i + 1 == n or not pair(c, text_unit(m, s, i + 1)): return i
+			i += 1
+		i += 1
+	return n
+
+pub fn s_iswell(edit m: Cage, self: u64) -> u64 or Thrown:
+	let s = try receiver(edit m, self, "String.prototype.isWellFormed")
+	let n = count_of(m, s)
+	took(edit m, n)
+	return truth(width(m, s) == 0 or lonely(m, s, 0, n) == n)
+
+pub fn s_towell(edit m: Cage, self: u64) -> u64 or Thrown:
+	let s = try receiver(edit m, self, "String.prototype.toWellFormed")
+	if width(m, s) == 0: return text_at(s)
+	let n = count_of(m, s)
+	took(edit m, n)
+	var i = lonely(m, s, 0, n)
+	if i == n: return text_at(s)
+	let r = blank(edit m, n, 1)
+	write_part(edit m, r, 0, 1, s, 0, n)
+	while i < n:
+		m.h.b[r +% 8 +% i *% 2..+2] as u16 = 0xfffd
+		i = lonely(m, s, i + 1, n)
+	return text_at(r)
+
+pub fn s_iterator(edit m: Cage, self: u64) -> u64 or Thrown:
+	let s = receiver(edit m, self, "String.prototype[Symbol.iterator]") else: return Thrown.Thrown
+	let r = room(edit m, 16)
+	m.h.b[r..+16] as Obj = Obj(hdr: G_AIT, n: 3, a: s, b: 0)
+	return text_at(r)
+
+// The quick search finds the first of all places from `pos` on. In texts of two letters, so that nearly every place begins like it: a piece of the text itself, or one that differs
+// from that in one letter, or that goes on where the text ends.
+law found_at_the_first_place(edit heap: Heap, letters: u16[], from, piece, flip, how: u8):
+	if letters.len > 6 or letters.len == 0: return
+	let s: u32 = 4096
+	let t: u32 = 8192
+	let ws = u32(how & 1)
+	let wt = ws & u32(how >> 1 & 1)
+	let n = u32(letters.len) * 16 - u32(how >> 6)
+	let k = 1 + u32(how >> 2 & 15) % (16 >> ws)
+	let at = u32(piece) % n
+	heap.b[s..+8] as Hdr = Hdr(hdr: ws, len: n)
+	heap.b[t..+8] as Hdr = Hdr(hdr: wt, len: k)
+	for i in 0..<128: put_unit(edit heap, s, i, ws, letter(letters, i))           // it goes on behind the end, as the memory of a view does
+	for i in 0..<24: put_unit(edit heap, t, i, wt, letter(letters, at + i) ^ (3 if i == u32(flip & 31) else 0))
+	let pos = u32(from & 127) % (n + 2)
+	var want = NONE
+	var i = pos
+	while want == NONE and i + k <= n:
+		want = i
+		for j in 0..<k:
+			if unit_at(heap, s, i + j, ws) != unit_at(heap, t, j, wt): want = NONE
+		i += 1
+	assert near(heap, s, t, pos, ws) == want
+fn letter(letters: u16[], i: u32) -> u32: return 97 + u32(letters[(i >> 4) % u32(letters.len)] >> (i & 15) & 1)
+fn unit_at(heap: Heap, r, i, w: u32) -> u32: return u32(heap.b[r + 8 + i]) if w == 0 else u32(heap.b[r + 8 + i * 2..+2] as u16)
+// The same around the place where the long way begins: t lies once in a long text of empty characters, or not at all, and half of it comes shortly before.
+law found_behind_the_border(edit m: Cage, d: i8, from, how: u8, none: bool):
+	let s: u32 = 32768
+	let t: u32 = 65536
+	let ws = u32(how & 1)
+	let back = how & 2 != 0
+	let k = [u32(1), 2, 5, 9, 16, 20, 32, 40][how >> 2 & 7]
+	let n = 4096 + 512 + u32(from)
+	clear(edit m.h.b[s..+16384])
+	clear(edit m.h.b[t..+128])
+	edit run = m.h.b[RUN..+248] as Run
+	run.fuel = 1 << 40
+	m.h.b[s..+8] as Hdr = Hdr(hdr: ws, len: n)
+	m.h.b[t..+8] as Hdr = Hdr(hdr: ws, len: k)
+	put_unit(edit m.h, t, 0, ws, 97)
+	put_unit(edit m.h, t, k - 1, ws, 98)
+	let away = u32(4096 + i32(d))
+	let pos = n - k - u32(from) if back else u32(from)
+	let at = pos - away if back else pos + away
+	if at > n - k: return
+	if not none:
+		put_unit(edit m.h, s, at, ws, 97)
+		put_unit(edit m.h, s, at + k - 1, ws, 98)
+	else if k > 1: put_unit(edit m.h, s, at, ws, 97)
+	assert locate(edit m, s, t, pos, back) == (NONE if none else at)
+fn put_unit(edit heap: Heap, r, i, w, x: u32):          // for the law
+	if w == 0: heap.b[r + 8 + i] = u8(x)
+	else: heap.b[r + 8 + i * 2..+2] as u16 = u16(x)

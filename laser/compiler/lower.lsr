@@ -1,0 +1,647 @@
+// The translation of the syntax tree into functions of basic blocks in SSA form. Here is what all of it stands on: blocks, values, what variables hold, and
+// the ways out of a block. Expressions, patterns, statements and functions have a file each, lower_….lsr, and finish.lsr puts a function in order.
+//
+// Variables become values as they are met (Braun et al. 2013, "Simple and efficient construction of SSA form"): `write` notes what a variable holds at the end
+// of the current block, and `read` looks there and then in the blocks that lead here, with a phi where several do. A block that something else will still lead
+// to isn't sealed yet, and its phis wait for that. Code in a `try` has a second way out of every block, to where exceptions are caught, and starts a new block
+// before it sets a variable after something that can throw.
+use arguments
+use finish
+use ir
+use lower_expressions
+use lower_functions
+use lower_patterns
+use lower_statements
+use scopes
+use sort
+use text
+use tree
+use uses
+use words
+
+type Var = u32                                          // what holds a value in a function: one of these, FIRST + y for a variable y of the program, or behind those a number from `temp`
+const OF_THIS = 0
+const OF_ARGS = 1
+const OF_NEWT = 2
+const OF_HOME = 3
+const OF_ACTIVE = 4
+const FIRST = 5
+const KEPT = 0x80000000                                 // with this bit it isn't a temporary one: the computed name of a field, which is worked out with its class, or the function that sets up fields
+
+sum Exit: Return, Jump(to: B, depth: u32)               // depth: how many ways out are around the place where that goes
+sum Way:                                                // what is around the current place, and what a `break`, `continue` or `return` has to go through
+	Loop(stop, next: B, open: bool, own, labels, many: u32), // `open`: a `break` without a label ends this. next: NONE if it is no loop. own: how many of the ways behind it are a part of the loop itself. Its labels are l.labels[labels..+many]
+	Iter(it: V, waits: bool),                       // a loop over an iterator, which has to hear about it
+	Region(outer: B, real: bool),                   // code whose exceptions are caught in the function. outer: where they went before that
+	Finally(entry: B, kind, val: Var)               // code that something follows in any case. kind: 0 if it got to its end, 1 for an exception, and from 2 on its `leaving`
+record Leaving: way: u32, exit: Exit                    // way: which `Finally`
+record Draft:                                           // a block that is being made
+	term: Term
+	exc: B
+	first, last, many: u32                          // the blocks that lead here, in `links`
+	waiting, waiting_last: u32                      // phis that wait until it is sealed
+	sealed: bool
+	throws: bool                                    // something in it can
+	calm: bool                                      // nothing in it can, so in the end it doesn't lead to `exc`
+	_: u8
+	ins: u32                                        // how many operations
+record Link: x: B, next: u32
+record Waiting: who: Var, phi: V, next: u32
+record Slot: b: B, who: Var, v: V, turn: u32            // what a variable holds at the end of a block
+record Making:                                          // a function that is being made
+	vals: Val[+]
+	args: Arg[+]
+	where: B[+]                                     // the block of each value. In a block they stand in the order in which they are made
+	phis, given: V[+]                               // given: what the call hands over
+	blocks: Draft[+]
+	links: Link[+]
+	waiting: Waiting[+]
+	slots: Slot[+]                                  // a hash table. Only those count that have the number of this turn
+	mask, turn, taken: u32
+	caps: Var[+]                                    // the variables that it captures
+	ways: Way[+]
+	leaving: Leaving[+]
+	seen: bool[+]                                   // from here on for finish.lsr
+	path: Turn[+]
+	to: V[+]
+	id: F
+	scope: S
+	now: B                                          // the block in which it goes on
+	sort: u32                                       // as in ir.lsr. NEWT and the like of the constructor around it also hold for an arrow function
+	home: u32                                       // the class whose method this is, for `super.x`, or NONE
+	fixed: bool                                     // it is a static one
+	derived, boxed: bool                            // `this` is not there before `super()` was called. boxed: it is in a cell, as an arrow function may call that, or look at `this` before
+	_: u8
+	fields: List                                    // what has to be set up as soon as `super()` is done, in l.fields
+	setup: Var                                      // the function that does that, or NONE
+	handler: B                                      // where exceptions go, or NONE
+	real: u32                                       // in how many regions a variable can still be needed after that
+	pos: u32
+record FieldOf: key, value: N, at: Var                  // of a class. at: what holds its computed name, or NONE
+record Private: name: Atom, is: Name
+record Kept: who: Var, depth: u32                       // in how many functions the one is that has it
+record Lower:
+	t: Tree
+	s: Scopes
+	p: Program
+	script: bool                                    // no module: `this` outside of functions is the global object
+	_: u8[3]
+	f: Making
+	outer: Making[+]                                // those around it. The first one is empty
+	spare: Making[+]                                // done, and their lists have room
+	caps: Var[+]                                    // what the function captures that was done last
+	temps: u32
+	labels: Atom[+]
+	fresh_labels: u32                               // so many of them belong to the statement that comes next
+	stack: Arg[+]                                   // what operations use that aren't made yet
+	fields: FieldOf[+]
+	hidden: Private[+]                              // the private names of the classes around it
+	inner: Y[+]                                     // the names of the classes around it. They can't be set there
+	kept: Kept[+]
+	named: Name[+]                                  // for each atom its number among the names, in the order in which they are needed first
+	names: Atom[+]
+	said: u64[+]                                    // the function and the value of each Unsup, as their texts are no names
+	makers: Maker[+]
+	helpers: Helper[+]
+	cleared: u32
+	old_calls: u32[+]
+	ahead: u32                                      // how many functions further in the one is that a program uses as a class, while a copy of what makes it is translated
+
+// ---- names
+
+fn name(edit l: Lower, x: Atom) -> Name:
+	if x >= l.named.len: l.named.add_many(l.t.atoms.all.len - l.named.len, NONE)
+	if l.named[x] == NONE:
+		l.named[x] = l.names.len
+		l.names.add(x)
+	return l.named[x]
+fn word_name(edit l: Lower, t: Tok) -> Name: return l.name(word(t))
+fn text_atom(edit l: Lower, before: u8[], x: Atom) -> Atom: // `before` and then the text of x, or nothing if x is NONE
+	var all: u8[+]
+	all.add_all(before)
+	if x != NONE: spell(l.t.atoms, x, edit all)
+	return atom(edit l.t.atoms, all)
+
+// ---- blocks and values
+
+fn block(edit l: Lower) -> B:
+	l.f.blocks.add(Draft(term: Term.None, exc: NONE, first: NONE, last: NONE, many: 0, waiting: NONE, waiting_last: NONE, sealed: false, throws: false, calm: false, ins: 0))
+	return l.f.blocks.len - 1
+fn leads(edit l: Lower, from, to: B):
+	l.f.links.add(Link(x: from, next: NONE))
+	edit b = l.f.blocks[to]
+	let new = l.f.links.len - 1
+	if b.many == 0: b.first = new
+	else: l.f.links[b.last].next = new
+	b.last = new
+	b.many += 1
+fn can_throw(op: Op, args: Arg[]) -> bool:              // as `throws` in ir.lsr has it
+	match op:
+		Get, Set, Call, GGet, Native, Check, GetI, SetI, New: return true
+		Undef, Null, Bool, Num, Str, BigInt, Regex, Template, Param, Rest, This, Callee, Cap, Args, Argc, ArgAt, Active, Home, Newt,
+			Phi, Is, Cat, IsFn, NewCell, Fun, Missing, Try, Caught, Gen, Resumed: return false
+		Un(how): return how != Un.Not and how != Un.Typeof
+		Bin(how): return how != Bin.SEq and how != Bin.SNe
+		GSet(_, unset): return unset != SURE
+		CGet(unset): return unset != SURE
+		CSet(unset): return unset != SURE
+		Obj, Arr:
+			for a in args:
+				if a.how != How.Plain: return true
+			return false
+		_: return true
+fn op_in(edit l: Lower, b: B, op: Op, from: u32) -> V:  // uses args[from..]
+	l.f.vals.add(Val(op:, pos: l.f.pos, from:, many: l.f.args.len - from))
+	l.f.where.add(b)
+	l.f.blocks[b].ins += 1
+	return l.f.vals.len - 1
+fn op_from(edit l: Lower, op: Op, from: u32) -> V:      // at the end of the current block
+	if can_throw(op, l.f.args[from..<l.f.args.len]): l.f.blocks[l.f.now].throws = true
+	return l.op_in(l.f.now, op, from)
+fn op(edit l: Lower, op: Op, args: V[]) -> V:
+	let from = l.f.args.len
+	for a in args: l.f.args.add(plain(a))
+	return l.op_from(op, from)
+fn op_of(edit l: Lower, op: Op, base: u32) -> V:        // uses what stands on the stack from `base` on, and takes it from there
+	let from = l.f.args.len
+	l.f.args.add_all(l.stack[base..<l.stack.len])
+	l.stack.cut(base)
+	return l.op_from(op, from)
+fn given(edit l: Lower, b: B, op: Op) -> V:            // something that the call hands over
+	let v = l.op_in(b, op, l.f.args.len)
+	l.f.given.add(v)
+	return v
+fn push(edit l: Lower, v: V, how: How, with: u32): l.stack.add(Arg(v:, with:, how:))
+
+fn seal(edit l: Lower, b: B):                           // nothing more will lead there
+	l.f.blocks[b].sealed = true
+	var i = l.f.blocks[b].waiting
+	while i != NONE:
+		let w = l.f.waiting[i]
+		l.fill(w.who, w.phi, b)
+		i = w.next
+fn end(edit l: Lower, t: Term):                         // of the current block. Whatever follows has no way in
+	let now = l.f.now
+	match t:
+		Jump(to): l.leads(now, to)
+		Br(_, yes, no):
+			l.leads(now, yes)
+			l.leads(now, no)
+		Throw: l.f.blocks[now].throws = true
+		None, Ret: pass
+	l.f.blocks[now].term = t
+	l.f.now = l.block()
+	l.f.blocks[l.f.now].sealed = true
+fn jump(edit l: Lower, to: B): l.end(Term.Jump(to))
+fn at(edit l: Lower, b: B):                             // goes on in a block. Its exceptions go where they go at this place in the program
+	l.f.now = b
+	if l.f.handler == NONE: return
+	l.f.blocks[b].exc = l.f.handler
+	l.leads(b, l.f.handler)
+fn into(edit l: Lower, b: B):                           // the same for a block that nothing else leads to from here on
+	l.seal(b)
+	l.at(b)
+fn go(edit l: Lower, b: B):
+	l.jump(b)
+	l.at(b)
+fn next_block(edit l: Lower):
+	let b = l.block()
+	l.go(b)
+	l.seal(b)
+record Two: yes, no: B
+fn branch(edit l: Lower, on: V) -> Two:                 // two ways on, both of which nothing else leads to
+	let yes = l.block()
+	let no = l.block()
+	l.end(Term.Br(on:, yes:, no:))
+	l.seal(yes)
+	l.seal(no)
+	return Two(yes:, no:)
+
+// ---- what variables hold
+
+inline fn slot_at(b: B, who: Var, mask: u32) -> u32: return u32(((u64(b) << 32 | who) *% 0x9e3779b97f4a7c15) >> 32) & mask
+fn find_slot(f: Making, b: B, who: Var) -> u32:         // where it is, or where it could be
+	var i = slot_at(b, who, f.mask)
+	while f.slots[i].turn == f.turn and (f.slots[i].b != b or f.slots[i].who != who): i = (i + 1) & f.mask
+	return i
+fn note(edit l: Lower, b: B, who: Var, v: V):           // it holds v at the end of b
+	let i = find_slot(l.f, b, who)
+	let new = l.f.slots[i].turn != l.f.turn
+	l.f.slots[i] = Slot(b:, who:, v:, turn: l.f.turn)
+	if not new: return
+	l.f.taken += 1
+	if l.f.taken * 2 > l.f.mask: more_slots(edit l.f)
+fn more_slots(edit f: Making):
+	ships
+	var all: Slot[+]
+	for x in f.slots[0..<f.mask + 1]:
+		if x.turn == f.turn: all.add(x)
+	f.mask = f.mask * 4 + 3
+	f.turn += 1
+	if f.slots.len <= f.mask: f.slots.add_many(f.mask + 1 - f.slots.len, Slot(b: 0, who: 0, v: 0, turn: 0))
+	for x in all: f.slots[find_slot(f, x.b, x.who)] = Slot(b: x.b, who: x.who, v: x.v, turn: f.turn)
+fn is_temp(who: Var, l: Lower) -> bool: return who >= FIRST + l.s.vars.len and who < KEPT
+fn write(edit l: Lower, who: Var, v: V):
+	// What a variable held before is still needed if something in this block has thrown
+	if l.f.real > 0 and l.f.blocks[l.f.now].throws and not is_temp(who, l): l.next_block()
+	l.note(l.f.now, who, v)
+fn read(edit l: Lower, who: Var) -> V: return l.read_in(l.f.now, who)
+fn read_in(edit l: Lower, b: B, who: Var) -> V:
+	var at = b
+	var v: V = NONE
+	while v == NONE:
+		let i = find_slot(l.f, at, who)
+		if l.f.slots[i].turn == l.f.turn:
+			v = l.f.slots[i].v
+			break
+		let x = l.f.blocks[at]
+		if x.sealed and x.many == 1:
+			at = l.f.links[x.first].x
+			continue
+		if x.many == 0 and x.sealed: v = l.initial(who) if at == 0 else l.op_in(at, Op.Undef(hole: false), l.f.args.len)
+		else:
+			v = l.op_in(at, Op.Phi, l.f.args.len)
+			l.f.phis.add(v)
+		l.note(at, who, v)
+		if not x.sealed: l.wait(at, who, v)
+		else if x.many > 1: l.fill(who, v, at)
+		if at == b: return v
+	if at != b: l.note(b, who, v)
+	return v
+fn wait(edit l: Lower, b: B, who: Var, phi: V):
+	let new = l.f.waiting.len
+	l.f.waiting.add(Waiting(who:, phi:, next: NONE))
+	edit x = l.f.blocks[b]
+	if x.waiting == NONE: x.waiting = new
+	else: l.f.waiting[x.waiting_last].next = new
+	x.waiting_last = new
+fn fill(edit l: Lower, who: Var, phi: V, b: B):         // what a phi gets from each block that leads to its own
+	let many = l.f.blocks[b].many
+	let from = l.f.args.len
+	l.f.args.add_many(many, plain(0))
+	l.f.vals[phi].from = from
+	l.f.vals[phi].many = many
+	var i = l.f.blocks[b].first
+	for n in 0..<many:
+		let p = l.f.links[i].x
+		let v = l.read_in(p, who)
+		l.f.args[from + n] = Arg(v:, with: p, how: How.Plain)
+		i = l.f.links[i].next
+fn initial(edit l: Lower, who: Var) -> V:               // what a variable holds when its function starts: something captured, or undefined
+	let depth = l.outer.len
+	let arrow = l.f.sort & ARROW > 0
+	var captured = arrow
+	if who >= KEPT:
+		for k in l.kept:
+			if k.who == who: captured = k.depth != depth
+	else if who >= FIRST + l.s.vars.len: captured = false
+	else if who >= FIRST: captured = l.s.scopes[l.s.vars[who - FIRST].scope].home != l.f.scope
+	else if who == OF_HOME: captured = arrow or l.f.sort & FIELDS > 0
+	if captured:
+		l.f.caps.add(who)
+		return l.given(0, Op.Cap(l.f.caps.len - 1))
+	if depth > 1:
+		match who:
+			OF_THIS: return l.given(0, Op.This)
+			OF_ARGS: return l.given(0, Op.Args)
+			OF_NEWT: return l.given(0, Op.Newt)
+			OF_HOME: return l.given(0, Op.Home)
+			OF_ACTIVE: return l.given(0, Op.Active)
+			_: pass
+	return l.op_in(0, Op.Native(l.word_name(Tok.GlobalThis)) if who == OF_THIS and depth == 1 and l.script else Op.Undef(hole: false), l.f.args.len)
+fn temp(edit l: Lower) -> Var:
+	l.temps += 1
+	return l.temps
+
+fn num(edit l: Lower, x: f64) -> V: return l.op(Op.Num(x), [])
+fn undef(edit l: Lower) -> V: return l.op(Op.Undef(hole: false), [])
+fn hole(edit l: Lower) -> V: return l.op(Op.Undef(hole: true), []) // what a variable holds that is not set yet
+fn str(edit l: Lower, x: Atom) -> V: return l.op(Op.Str(l.name(x)), [])
+fn get(edit l: Lower, of: V, x: Atom) -> V: return l.op(Op.Get(l.name(x)), [of])
+fn unsup(edit l: Lower, why: u8[]) -> V:                // nothing translates this. Who gets there stops
+	let v = l.op(Op.Unsup(atom(edit l.t.atoms, why)), [])
+	l.said.add(u64(l.f.id) << 32 | v)
+	return v
+fn throw(edit l: Lower, kind: Tok, text: u8[]):
+	let class = l.op(Op.Native(l.word_name(kind)), [])
+	let x = l.str(atom(edit l.t.atoms, text))
+	l.end(Term.Throw(l.op(Op.New, [class, x])))
+fn may_be_hole(l: Lower, v: V) -> bool:
+	match l.f.vals[v].op:
+		Undef(hole): return hole
+		Phi, This: return true
+		_: return false
+
+// ---- variables of the program
+
+fn is_lexical(s: Scopes, y: Y) -> bool:                 // is it an error to use it before it is declared?
+	match s.vars[y].kind:
+		Let, Const, Class: return true
+		_: return s.vars[y].late
+fn global(edit l: Lower, y: Y) -> u32:                  // its number, or NONE if it is none
+	let scope = l.s.vars[y].scope
+	if not is_top(l.s, scope): return NONE
+	if l.s.vars[y].global != NONE: return l.s.vars[y].global
+	var owner = NONE
+	for f in l.outer:
+		if f.scope == scope and owner == NONE: owner = f.id
+	if owner == NONE and l.f.scope == scope: owner = l.f.id
+	l.p.globals.add(Global(name: l.s.vars[y].name, owner:, lexical: is_lexical(l.s, y), within: scope != 0))
+	l.s.vars[y].global = l.p.globals.len - 1
+	return l.s.vars[y].global
+fn var_name(edit l: Lower, y: Y) -> Name: return l.name(l.s.vars[y].name)
+fn is_early(l: Lower, y: Y) -> bool:                    // may it not be set yet at the current place?
+	if not is_lexical(l.s, y): return false
+	read v = l.s.vars[y]
+	return v.early or v.cell and (l.f.scope != l.s.scopes[v.scope].home or v.ends == NONE or l.f.pos < v.ends)
+fn get_var(edit l: Lower, y: Y) -> V:
+	if is_shared(l.s, y): return l.op(Op.Native(l.var_name(y)), [])
+	let g = l.global(y)
+	if g != NONE: return l.op(Op.GGet(g), [])
+	let v = l.read(FIRST + y)
+	let early = is_early(l, y)
+	if l.s.vars[y].cell: return l.op(Op.CGet(l.var_name(y) if early else SURE), [v])
+	if early and may_be_hole(l, v): l.op(Op.Early(l.var_name(y)), [v])
+	return v
+fn set_var(edit l: Lower, y: Y, v: V):                  // gives it its first value
+	if is_shared(l.s, y):
+		l.op(Op.SetGlobal(l.var_name(y)), [v])
+		return
+	let g = l.global(y)
+	if g != NONE: l.op(Op.GSet(g:, unset: SURE), [v])
+	else if l.s.vars[y].cell: l.op(Op.CSet(SURE), [l.read(FIRST + y), v])
+	else: l.write(FIRST + y, v)
+fn assign_var(edit l: Lower, y: Y, v: V):
+	let kind = l.s.vars[y].kind
+	let early = is_early(l, y)
+	if kind == Kind.Const or kind == Kind.Own or has(l.inner, y):
+		if early: l.get_var(y)
+		l.op(Op.Const, [])
+		return
+	let top = is_top(l.s, l.s.vars[y].scope)
+	if early and not top:
+		if l.s.vars[y].cell:
+			let cell = l.read(FIRST + y)
+			l.op(Op.CSet(l.var_name(y)), [cell, v])
+			return
+		l.get_var(y)
+	if top and is_lexical(l.s, y) and (l.outer.len > 1 or early):
+		let g = l.global(y)
+		l.op(Op.GSet(g:, unset: l.var_name(y)), [v])
+		return
+	l.set_var(y, v)
+fn assign_name(edit l: Lower, n: N, v: V):              // a Name
+	let y = l.s.of[n]
+	if y != NONE: return l.assign_var(y, v)
+	l.op(Op.SetGlobal(l.name(name_at(l.t, n))), [v])
+fn is_value(s: Scopes, y: Y) -> bool: return not s.vars[y].cell and not is_top(s, s.vars[y].scope) // it lives in SSA form
+fn var_of(l: Lower, n: N) -> Var:                       // the variable whose value an expression just gave, if knowing more about the value helps later reads, or NONE
+	match l.t.nodes[n].what:
+		Name:
+			let y = l.s.of[n]
+			return FIRST + y if y != NONE and is_value(l.s, y) else NONE
+		This: return NONE if l.f.boxed else OF_THIS
+		Paren(of): return var_of(l, of)
+		Sequence(parts): return var_of(l, l.t.kids[parts.at + parts.many - 1])
+		Assign(left, _): return assigned_var(l, left)
+		Change(_, left, _): return assigned_var(l, left)
+		ChangeIf(_, left, _): return assigned_var(l, left)
+		_: return NONE
+fn assigned_var(l: Lower, left: N) -> Var:
+	let to = bare(l.t, left)
+	let y = meant(l.s, l.t, to)
+	return FIRST + y if y != NONE and is_value(l.s, y) and not is_const(l.s, y) else NONE
+fn learn(edit l: Lower, who: Var, v: V, fact: Fact, other: V): // other: NONE if the fact has none
+	if who == NONE or l.read(who) != v: return
+	let known = l.op(Op.Is(fact), [v, other]) if other != NONE else l.op(Op.Is(fact), [v])
+	l.note(l.f.now, who, known)
+fn enter_scope(edit l: Lower, x: S):                    // gets its variables ready that live in cells or are used before they are set
+	if x != NONE and not is_top(l.s, x): l.enter_vars(l.s.scopes[x].first, NONE)
+fn enter_vars(edit l: Lower, from, to: Y):              // from one up to the other of the same scope, or all behind it if `to` is NONE
+	var y = from
+	while y != NONE:
+		let v = l.s.vars[y]
+		let lexical = is_lexical(l.s, y)
+		if v.cell or v.early and lexical:
+			var now = l.hole() if lexical else l.undef()
+			if v.cell: now = l.op(Op.NewCell, [now])
+			l.write(FIRST + y, now)
+		if y == to: return
+		y = v.next
+
+// ---- ways out
+
+fn guard(edit l: Lower, handler: B, real: bool):        // from here on exceptions go to `handler`. real: what comes after that may need any variable
+	l.f.ways.add(Way.Region(outer: l.f.handler, real:))
+	l.f.handler = handler
+	l.f.real += u32(real)
+	l.next_block()
+fn guarded(edit l: Lower):                              // and up to here
+	l.unguard(l.f.ways.pop())
+	l.next_block()
+fn unguard(edit l: Lower, way: Way):
+	let Region(outer, real) = way else: assert false
+	l.f.handler = outer
+	l.f.real -= u32(real)
+fn catch(edit l: Lower, handler: B) -> V:               // the start of the block that the exceptions go to
+	l.into(handler)
+	return l.op(Op.Caught, [])
+fn leave(edit l: Lower, exit: Exit, val: V):            // through everything between here and where it ends. val: what a function gives, or NONE
+	var depth: u32 = 0
+	match exit:
+		Jump(_, d): depth = d
+		Return: pass
+	let handler = l.f.handler
+	let real = l.f.real
+	var i = l.f.ways.len
+	while i > depth:
+		i -= 1
+		let way = l.f.ways[i]
+		match way:
+			Loop: pass
+			Region:
+				l.unguard(way)
+				l.next_block()
+			Iter(it, waits): l.close(it, waits)
+			Finally(entry, kind, to):
+				l.write(kind, l.num(rounded(l.number_of(i, exit) + 2)))
+				l.write(to, val if val != NONE else l.undef())
+				l.jump(entry)
+				l.f.handler = handler
+				l.f.real = real
+				return
+	match exit:
+		Return: l.end(Term.Ret(l.result(val)))
+		Jump(to, _): l.jump(to)
+	l.f.handler = handler
+	l.f.real = real
+fn number_of(edit l: Lower, way: u32, exit: Exit) -> u32: // of an exit among those that lead through this `Finally`
+	var n: u32 = 0
+	for x in l.f.leaving:
+		if x.way != way: continue
+		if x.exit == exit: return n
+		n += 1
+	l.f.leaving.add(Leaving(way:, exit:))
+	return n
+fn close(edit l: Lower, it: V, waits: bool):            // tells an iterator that nobody wants the rest. An asynchronous one has an answer, which is waited for
+	if not waits:
+		l.op(Op.IterClose(false), [it])
+		return
+	let none = l.hole()
+	let r = l.op(Op.IterCall(1), [it, none])
+	let missing = l.branch(l.op(Op.Missing, [r]))
+	let end = l.block()
+	l.at(missing.no)
+	l.op(Op.IterRes, [l.op(Op.Await, [r])])
+	l.jump(end)
+	l.at(missing.yes)
+	l.jump(end)
+	l.into(end)
+fn over(edit l: Lower, it: V, waits: bool) -> B:        // here starts the body of a loop over an iterator that is told if the loop ends early. Gives what `end_over` needs
+	let handler = l.block()
+	l.f.ways.add(Way.Iter(it:, waits:))
+	l.guard(handler, false)
+	return handler
+fn end_over(edit l: Lower, it: V, waits: bool, handler: B):
+	l.guarded()
+	l.f.ways.pop()
+	let after = l.block()
+	l.jump(after)
+	let e = l.catch(handler)
+	if waits:
+		let again = l.block()
+		l.guard(again, false)
+		l.close(it, true)
+		l.guarded()
+		l.end(Term.Throw(e))
+		l.catch(again)
+	else: l.op(Op.IterClose(true), [it])
+	l.end(Term.Throw(e))
+	l.into(after)
+
+// ---- functions
+
+fn reserve(edit l: Lower) -> F:
+	l.p.funcs.add(Func())
+	return l.p.funcs.len - 1
+fn start(edit l: Lower, id: F, scope: S, sort: u32):
+	if l.s.scopes[scope].once: l.p.once.add(id)
+	var f: Making
+	if l.spare.len > 0: f = l.spare.pop()
+	f.vals.cut(0)
+	f.args.cut(0)
+	f.where.cut(0)
+	f.phis.cut(0)
+	f.given.cut(0)
+	f.blocks.cut(0)
+	f.links.cut(0)
+	f.waiting.cut(0)
+	f.caps.cut(0)
+	f.ways.cut(0)
+	f.leaving.cut(0)
+	if f.slots.len == 0: f.slots.add_many(64, Slot(b: 0, who: 0, v: 0, turn: 0))
+	f.mask = 63
+	f.turn += 1
+	f.taken = 0
+	f.id = id
+	f.scope = scope
+	f.sort = sort
+	f.home = NONE
+	f.fixed = false
+	f.derived = false
+	f.boxed = false
+	f.fields = List(at: 0, many: 0)
+	f.setup = NONE
+	f.handler = NONE
+	f.real = 0
+	f.pos = 0
+	l.outer.add(take(edit l.f))
+	l.f = take(edit f)
+	l.f.now = l.block()
+	l.f.blocks[0].sealed = true
+fn known(l: Lower, t: Tok) -> Name: return l.named[word(t)]
+fn done(edit l: Lower, name, js: Atom, params, length: u32): // the function is complete. What it captures is in `caps` then
+	let shown = l.name(js)
+	let known = Known(length: l.known(Tok.Length), call: l.known(Tok.Call), apply: l.known(Tok.Apply))
+	var g = func_of(edit l.f)
+	g.name = name                                   // still an atom. `lower` makes a name of it
+	g.js = shown
+	g.params = params
+	g.length = length
+	g.sort = l.f.sort
+	g.caps = l.f.caps.len
+	g.class = NONE
+	count_args(edit g, known)
+	g.passed = passed_on(g, known)
+	l.p.funcs[l.f.id] = take(edit g)
+	var f = l.outer.pop()
+	l.caps = take(edit l.f.caps)
+	l.spare.add(take(edit l.f))
+	l.f = take(edit f)
+fn captured(edit l: Lower):                             // puts what the last function captures on the stack
+	let caps = take(edit l.caps)
+	for c in caps: l.push(l.read(c), How.Plain, NONE)
+fn closure(edit l: Lower, f: F) -> V:
+	let base = l.stack.len
+	l.captured()
+	return l.op_of(Op.Fun(f), base)
+
+fn lower(edit t: Tree, edit u: Uses, source: u8[], script: bool) -> Program:
+	var l = Lower(t: take(edit t), s: take(edit u.s), p: Program(), f: Making(), script:, cleared: u.cleared, temps: 0, fresh_labels: 0, ahead: 0)
+	l.makers = take(edit u.makers)
+	l.helpers = take(edit u.helpers)
+	l.old_calls = take(edit u.old_calls)
+	l.temps = FIRST + l.s.vars.len
+	l.word_name(Tok.Undefined)
+	let main = l.reserve()
+	l.start(main, 0, 0)
+	let body = l.t.body
+	if script: l.share_all()
+	l.statements(body)
+	l.end(Term.Ret(l.undef()))
+	l.done(atom(edit l.t.atoms, "<main>"), EMPTY, 0, 0)
+	l.p.lines.add(0)
+	for c, i in source:
+		if c == '\n': l.p.lines.add(i + 1)
+	for f in l.s.files: l.p.starts.add_all([f.from, line_before(l.p.lines, f.from)])
+	l.spell_names()
+	return take(edit l.p)
+fn share_all(edit l: Lower):                            // puts the variables at the top of a program that is no module on the global object, where some may be already
+	var y = l.s.scopes[0].first
+	while y != NONE:
+		if is_shared(l.s, y):
+			let name = l.var_name(y)
+			let all = l.op(Op.Native(l.word_name(Tok.GlobalThis)), [])
+			let object = l.op(Op.Native(l.name(atom(edit l.t.atoms, "Object"))), [])
+			let asks = l.op(Op.Get(l.name(atom(edit l.t.atoms, "hasOwn"))), [object])
+			let s = l.short(Logic.Or, l.op(Op.Call, [asks, object, all, l.str(l.s.vars[y].name)]), NONE)
+			let v = l.op(Op.Set(name), [all, l.undef()])
+			l.long(s, v)
+		y = l.s.vars[y].next
+fn line_before(lines: u32[], at: u32) -> u32:           // how many lines are before a file that starts there. Its first line goes on where the last one of the file before it ends
+	var n: u32 = 0
+	for x in lines: n += u32(x < at)
+	return n - 1 if n > 0 else 0
+fn entry(edit l: Lower, x: Atom) -> Name:               // of a text that is already in the program or comes behind all others
+	if x < l.named.len and l.named[x] != NONE: return l.named[x]
+	let s = l.t.atoms.all[x]
+	let n = l.p.names.entry(l.t.atoms.text[s.from..+s.len])
+	l.name(x)
+	return n
+fn spell_names(edit l: Lower):                          // from here on names have their texts, and nothing is an atom any more
+	for x in l.names:
+		let s = l.t.atoms.all[x]
+		l.p.names.entry(l.t.atoms.text[s.from..+s.len])
+	let own = l.names.len                           // those behind are only in messages: the names of functions and globals, and what Unsup says
+	var said = 0
+	sort(edit l.said)
+	for f in 0..<l.p.funcs.len:
+		l.p.funcs[f].name = l.entry(l.p.funcs[f].name)
+		while said < l.said.len and l.said[said] >> 32 == f:
+			let v = u32(l.said[said] & 0xffffffff)
+			match l.p.funcs[f].vals[v].op:
+				Unsup(why): l.p.funcs[f].vals[v].op = Op.Unsup(l.entry(why))
+				_: pass
+			said += 1
+	for edit g in l.p.globals: g.name = l.entry(g.name)
+	l.p.extra_names = l.p.names.entries.len - own

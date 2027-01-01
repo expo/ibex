@@ -1,0 +1,11 @@
+// Text as bytes and back. Each part prints a sum, and what is short is printed as it is.
+let seed = 12345; const rnd = n => { seed = (Math.imul(seed, 1103515245) + 12345) >>> 0; return (seed >>> 8) % n };
+const sum = l => { let h = 0; for (let i = 0; i < l.length; i++) h = (Math.imul(h, 31) + (typeof l === 'string' ? l.charCodeAt(i) : l[i])) | 0; return h };
+const show = x => typeof x === 'string' ? JSON.stringify(x) : ArrayBuffer.isView(x) ? x.constructor.name + '(' + Array.from(x).join() + ')' : x && typeof x === 'object' ? '{' + Object.keys(x).map(k => k + ':' + show(x[k])).join() + '}' : String(x);
+const t = f => { try { return show(f()) } catch (e) { return e.name + ': ' + e.message } };
+const say = (n, f) => console.log(n, t(f));
+const E = new TextEncoder, D = new TextDecoder, F = new TextDecoder('utf-8', { fatal: true }), B = new TextDecoder('utf-8', { ignoreBOM: true });
+// all letters, one by one in groups and all pairs of bytes
+{ let h = 0, k = 0; const l = new Array(509).fill(0), w = new Uint8Array(2048), u = new Uint32Array(w.buffer); for (let c = 0; c < 0x110000; c += 509) { l.length = Math.min(509, 0x110000 - c); for (let j = 0; j < l.length; j++) l[j] = c + j; const s = String.fromCodePoint(...l); const b = E.encode(s), r = D.decode(b); w.fill(0); w.set(b); const lone = c + 508 >= 0xd800 && c < 0xe000; h = (Math.imul(h, 7) + sum(u.subarray(0, b.length + 3 >> 2)) + (lone ? sum(r) : 0) + b.length + r.length) | 0; if (!lone && r !== (c === 0xfeff ? s.slice(1) : s)) k++; if (F.decode(b) !== r) k++ } console.log('all letters', h, k) }
+for (const pad of ['', 'x', 'abcdefghijklmnop', 'é', '日本', 'abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijkl']) { let h = 0; for (const c of [0x24, 0x7f, 0x80, 0x7ff, 0x800, 0xd7ff, 0xe000, 0xfeff, 0xffff, 0x10000, 0x10ffff]) for (let i = 0; i < 20; i++) { const s = pad + 'a'.repeat(i) + String.fromCodePoint(c) + pad, b = E.encode(s), r = D.decode(b); if (r !== s) h += 1000003; h = (Math.imul(h, 31) + sum(b)) | 0 } console.log('padded', pad.length, h) }
+{ let h = 0; const b = new Uint8Array(192).fill(0x78); for (let i = 0; i < 65536; i += 64) { for (let j = 0; j < 64; j++) { b[j * 3] = (i + j) >> 8; b[j * 3 + 1] = (i + j) & 255 } const s = D.decode(b); h = (Math.imul(h, 31) + sum(s) + s.length) | 0 } console.log('pairs of bytes in a row', h) }

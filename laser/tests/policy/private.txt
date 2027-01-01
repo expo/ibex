@@ -1,0 +1,8 @@
+console.log(c["\x010:#x"]);
+console.log(c[`\x010:#x`]);
+const { "\x010:#x": x } = c; console.log(x);
+console.log({ "\x020:#m": 1 });
+console.log("\u000112:");
+console.log("\x01abc", "\x010", "\x01:#x", "\x0112:x", "0:#x");
+console.log("\x011:#x", "\x017:", "\x020001:#m", "\x0199999999999:#x");
+console.log(c["\x01000:#x"]);

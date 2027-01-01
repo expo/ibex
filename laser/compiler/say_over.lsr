@@ -1,0 +1,184 @@
+// What goes over a Map, a list or a text in Laser S, inside of one operation. The loops of the program itself are in say_going.lsr.
+use map
+use text
+use ir
+use names
+use number
+use value
+use found
+use an
+use calls
+use code
+use laid
+use fields
+use em
+use plans
+use conv
+use going
+use gc
+use say
+use say_conv
+use say_hand
+use say_fits
+use say_fields
+
+// ---- where a loop over a Map is: in which entries, and at which of them
+
+fn say_begin(edit s: Em, v: V, m: Text):                // it starts, with the first entry of m
+	let at = s.loop_at(v)
+	s.say_def(at.ep, Rep.R, s.e([m], "map_over(edit m, $)"))
+	s.say_def(at.ip, Rep.I, n(0))
+	s.say_keep(s.eps.get_or(v, NONE), m, at.ep)
+fn say_places(edit s: Em, v: V):                        // has two variables for that from now on
+	s.say.loops.set(v, LoopAt(ep: s.tmp(), ip: s.tmp()))
+	let k = s.kept_slot()
+	if k != NONE: s.eps.set(v, k)
+fn loop_at(s: Em, v: V) -> LoopAt: return s.say.loops.get_or(v, LoopAt(ep: Text.None, ip: Text.None))
+fn say_keep(edit s: Em, slot: u32, m, d: Text):         // the entries are kept from the collector
+	if slot != NONE: s.say_line([n(slot), m, d], "root(edit m, fp, $, store_of($, $))")
+fn say_entry_at(edit s: Em, m, i: Text, what: u8, out: Value) -> Ex or Not: // what entry i of a Map or Set gives to a loop
+	let is = out if out.only(UNDEF) else out.without(UNDEF)
+	let key = s.e([m, i], "key_at(m.h, $, $)")
+	let val = s.e([m, i], "val_at(m.h, $, $)")
+	if what == 0: return Ex(e: key, rep: Rep.V, is:)
+	if what == 1: return Ex(e: val, rep: Rep.V, is:)
+	let o = s.an.at(is, 0)
+	let w = s.halves(o)
+	let row = try s.say_row_of(o, [Ex(e: key, rep: Rep.V, is: w.key), Ex(e: val, rep: Rep.V, is: w.val)])
+	return row
+fn say_alive(edit s: Em, x: Ex) or Not:     // leaves if it is binary data whose memory is gone, see `alive`
+	if not s.an.some_is(x.is, TAS): return
+	let r = try s.say_conv(x, Rep.R)
+	let gone = s.say_rare(s.e([r], "(at32(m.h, $, 8) == 0)" if s.an.all_are(x.is, TAS) else "rt_is_gone(m, $)"))
+	s.say_leave()
+	s.say_end(gone)
+
+// ---- a piece of text for each thing that it holds, from the one with number `from` on, as `going` in going.lsr
+//
+//	var g = try s.say_going_over(x, 0)
+//	while true:
+//		let more = try s.say_next_elem(edit g)
+//		if not more: break
+//		… g.e …
+
+fn say_going_over(edit s: Em, x: Ex, from: u32) -> Going or Not:
+	let good = s.an.picked(x.is, ITERABLE)
+	let y = try s.say_only_these(x, STR, good)
+	let none = y.is.is_none()
+	let r = n(0) if none else s.say_held(Rep.R, try s.say_conv(y, Rep.R))
+	var g = Going(r:, from:, of: Cases(many: 0), at: 0, inner: Cases(many: 0), in: 0, open: false, live: false, i: Text.None, map: Text.None, ep: Text.None, k: Text.None, e: undef(), heads: s.kinds(y.is))
+	// Nothing has been done with the elements yet, so the interpreter can begin anew. It throws.
+	if not none: try s.say_alive(Ex(e: r, rep: Rep.R, is: y.is))
+	for h in g.heads:
+		g.ways.add(s.goes(h))
+		if s.goes(h) == Goes.Elems: g.elems.add(h)
+	g.of = s.say_cases(r, g.heads, g.ways)
+	return g
+fn say_next_elem(edit s: Em, edit g: Going) -> bool or Not:
+	while true:
+		if g.open:                              // ends the last one
+			let w = g.ways[g.at]
+			match w:
+				Chars:
+					s.say_counted(g)
+					s.say_def(g.i, Rep.I, s.e([g.i, g.r, g.i], "$ +% point_len(m.h, $, $)"))
+					s.say.out.add(Say.End)
+				Elems:
+					s.say_case_end(g.inner)
+					g.in += 1
+					if s.say_next_sort(edit g): return true
+					s.say_cases_end(g.inner)
+					if g.live: s.say_def(g.i, Rep.I, s.e([g.i], "$ +% 1"))
+					s.say.out.add(Say.End)
+				Map, It:
+					s.say_counted(g)
+					let moved = s.say_rare(s.e([g.map, g.ep], "(entries($, m.h) != $)"))
+					s.say_def(g.i, Rep.I, s.e([g.map, g.ep, g.i], "rt_map_moved(edit m, $, $, $ +% 1) -% 1"))
+					s.say_def(g.ep, Rep.R, s.e([g.map], "entries($, m.h)"))
+					s.say_end(moved)
+					s.say_def(g.i, Rep.I, s.e([g.map, g.i], "map_next(m, $, $ +% 1)"))
+					s.say.out.add(Say.End)
+					if is_it(w):            // the iterator is at its end, and stays there if the map grows
+						s.say_line([g.r], "put32(edit m.h, $, 8, 0xffffffff)")
+						s.say_line([g.r, g.map], "put32(edit m.h, $, 12, entries($, m.h))")
+				Inst: pass
+			s.say_case_end(g.of)
+			g.open = false
+			g.at += 1
+		while g.at < g.heads.len and not s.say_case(g.of, g.at): g.at += 1
+		if g.at == g.heads.len:
+			s.say_cases_end(g.of)
+			return false
+		g.open = true
+		let some = try s.say_first_elem(edit g)
+		if some: return true
+fn say_next_sort(edit s: Em, edit g: Going) -> bool:    // of arrays
+	while g.in < g.elems.len and not s.say_case(g.inner, g.in): g.in += 1
+	if g.in == g.elems.len: return false
+	let h = g.elems[g.in]
+	let is = s.laid.elems[h - KIND0].is
+	let x = s.say_elem(h, g.r, g.i, is)
+	g.e = s.say_hold(x)
+	return true
+fn say_first_elem(edit s: Em, edit g: Going) -> bool or Not: // for this kind. False if there is nothing to write
+	let h = g.heads[g.at]
+	let r = g.r
+	g.i = s.tmp()
+	let i = g.i
+	match g.ways[g.at]:
+		Chars:
+			s.say_def(i, Rep.I, n(0))
+			s.say_count(edit g)
+			s.say.out.add(Say.While(s.e([i, r], "$ < len(m.h, $)")))
+			s.say_from(g)
+			g.e = s.say_hold(str(s.e([r, i], "rt_point(edit m, $, $)")))
+			s.left = s.e([r, i, r, i], "rt_left_of(edit m, TAGR | $, $ +% point_len(m.h, $, $))")
+			return true
+		Elems:
+			s.left = s.e([r, i], "rt_left_of(edit m, TAGR | $, $ +% 1)")
+			if g.live:
+				s.say_def(i, Rep.I, n(g.from))
+				s.say.out.add(Say.While(s.e([i, r], "$ < len(m.h, $)")))
+			else: s.say.out.add(Say.For(i, s.e([n(g.from), r], "$..<len(m.h, $)")))
+			var keys: ElemKey[+]
+			for x in g.elems: keys.add(s.elem_key(x))
+			g.inner = s.say_cases(r, g.elems, keys)
+			g.in = 0
+			return s.say_next_sort(edit g)
+		Map(what):
+			g.map = r
+			try s.say_over_entries(edit g, h, n(0), what)
+			return true
+		It(what):
+			g.map = s.say_held(Rep.R, s.e([r], "at32(m.h, $, 4)"))
+			let moved = s.say_rare(s.e([g.map, r], "(entries($, m.h) != at32(m.h, $, 12))"))
+			s.say_line([r], "rt_it_moved(edit m, $)")
+			s.say_end(moved)
+			let start = s.e([r], "i64(at32(m.h, $, 8))")
+			try s.say_over_entries(edit g, h, start, what)
+			return true
+		Inst: return s.no("going over what a class gives, in one operation")
+fn say_over_entries(edit s: Em, edit g: Going, h: u32, start: Text, what: u8) or Not:
+	let out = s.gives_to_loop(h)
+	g.ep = s.tmp()
+	let kept = s.kept_slot()
+	s.say_def(g.ep, Rep.R, s.e([g.map], "map_over(edit m, $)"))
+	s.say_keep(kept, g.map, g.ep)
+	s.say_def(g.i, Rep.I, s.e([g.map, start], "map_next(m, $, $)"))
+	s.say_count(edit g)
+	s.say.out.add(Say.While(s.e([g.i, g.map], "$ < len(m.h, $)")))
+	s.say_from(g)
+	let e = try s.say_entry_at(g.map, g.i, what, out)
+	g.e = s.say_hold(e)
+	s.left = s.e([g.map, n(what), g.ep, g.i], "rt_left_in_map(edit m, $, $, $, $ +% 1)")
+// What has no numbers is counted, if the first ones are passed over.
+fn say_count(edit s: Em, edit g: Going):
+	if g.from == 0: return
+	g.k = s.tmp()
+	s.say_def(g.k, Rep.I, n(0))
+fn say_from(edit s: Em, g: Going):
+	if g.from > 0: s.say.out.add(Say.If(s.e([g.k, n(g.from)], "$ >= $")))
+fn say_counted(edit s: Em, g: Going):
+	if g.from == 0: return
+	s.say.out.add(Say.End)
+	s.say_def(g.k, Rep.I, s.e([g.k], "$ +% 1"))

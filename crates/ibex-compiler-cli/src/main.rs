@@ -7,6 +7,7 @@ mod aot_report;
 #[cfg(test)]
 mod bundle_tests;
 mod feedback;
+mod laser_aot;
 mod ssa_aot;
 mod typed_turn;
 mod ibx_cli;
@@ -32,7 +33,7 @@ use ibex_compile::{
 };
 
 const USAGE: &str = "Usage:
-  ibex3c <input.js|mjs|jsx|ts|tsx|-> [-o <output.ibc|bin|->] [--filename <name>] [--return-exports] [--emit-dts <out.d.ts>] [--admit] [--check-boundaries] [--check-all-casts] [--boundary-report-json] [--json|--diagnostics-json] [--max-source-mb <N>] [--max-ast-depth <N>] [--aot|--aot-size|--aot=size|--aot=speed|--aot=ssa] [--aot-no-lockdown] [--emit-obj <out.o> [--aot-inspect <new-dir>] [--aot-unit <name> --apple-target <macos|ios|ios-simulator>:<major.minor>]] [--target-cpu <cpu>] [--aot-select all|auto|observed|<manifest.json>|<file.cpuprofile>] [--aot-feedback <file.pgo>] [--aot-profile-generate|--aot-profile-use <file.profdata>] [--aot-text-budget-kb <N>] [--aot-text-report] [--aot-report] [--aot-report-json] [--emit-c <out.c>] [--ubsan] [--disasm] [--typescript] [--script] [--bundle] [-V|--version]
+  ibex3c <input.js|mjs|jsx|ts|tsx|-> [-o <output.ibc|bin|->] [--filename <name>] [--return-exports] [--emit-dts <out.d.ts>] [--admit] [--check-boundaries] [--check-all-casts] [--boundary-report-json] [--json|--diagnostics-json] [--max-source-mb <N>] [--max-ast-depth <N>] [--aot|--aot-size|--aot=size|--aot=speed|--aot=ssa|--aot=laser] [--aot-no-lockdown] [--emit-obj <out.o> [--aot-inspect <new-dir>] [--aot-unit <name> --apple-target <macos|ios|ios-simulator>:<major.minor>]] [--target-cpu <cpu>] [--aot-select all|auto|observed|<manifest.json>|<file.cpuprofile>] [--aot-feedback <file.pgo>] [--aot-profile-generate|--aot-profile-use <file.profdata>] [--aot-text-budget-kb <N>] [--aot-text-report] [--aot-report] [--aot-report-json] [--emit-c <out.c>] [--ubsan] [--disasm] [--typescript] [--script] [--bundle] [-V|--version]
   ibex3c <input.ibx.ts|-> [--ibx] [--certify] [--certify-json] [--certify-strict] [--diagnostics-json] [--target native|js|ibc] [-o <out>] [--emit-c <out.c>] [--emit-h <out.h>] [--fast] [--ubsan] [--no-main] [--runner] [--ibx-prelude]
   ibex3c feedback <begin|note|need|checkpoint|ack|audit|preview|stage|send|delete|status|ask|local|always|never|cohort|reset-id|clear>";
 
@@ -988,6 +989,9 @@ fn main() -> ExitCode {
     let raw_args: Vec<OsString> = std::env::args_os().skip(1).collect();
     if feedback::is_feedback_invocation(&raw_args) {
         return feedback::run_feedback_cli(&raw_args);
+    }
+    if laser_aot::asked(&raw_args) {
+        return laser_aot::run(&raw_args).map_or_else(|e| { eprintln!("ibex3c: {e}"); ExitCode::from(2) }, ExitCode::from);
     }
     let started = std::time::Instant::now();
     if ibx_cli::is_ibx_invocation(&raw_args) {

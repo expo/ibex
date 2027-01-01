@@ -1,0 +1,477 @@
+// Room in the heap, and the collector: it marks what can be reached and notes which lines that is in. All other lines are
+// free then. Nothing moves. Ported from rt.h (more, mark, collect) and object.c (any_size, any_trace) of Ibex 5.
+use cage
+use dict
+use roots
+use sums
+use limits
+
+record Fn: entry, nregs, ncaps, name, length, sort, hdr, cell, caps, clones, nclones, nparams, env, start, copies, pad: u32
+
+// What an object is: K_… in hand.h.
+const K_TEXT = 0
+const K_DICT = 1
+const K_REC = 2
+const K_ARR = 3
+const K_FUNC = 5
+const K_NATIVE = 6
+const K_BOUND = 7
+const K_CELL = 9
+const K_MAP = 10
+const K_SET = 11
+const K_IT = 12
+const K_AIT = 13
+const K_TA = 14
+const K_VIEW = 15
+const K_BUF = 16
+const K_RE = 17
+const K_SYM = 18
+const K_BIG = 19
+const K_PROXY = 20
+const K_INNER = 21
+const K_LAZY = 22
+const K_FWD = 23
+// What headers say: G_… there.
+const G_FWDT = 3
+const G_EXTRA = 12
+const G_WMAP = 21
+const G_WSET = 22
+const G_PAIR = 31
+const G_GSTATE = 32
+const G_PSTATE = 33
+const G_ITREC = 34
+const KIND0 = 64
+const STORE: u32 = 0xffffffff                           // the entries of a map that has outgrown its object
+
+extern fn no_memory() -> u32: quiet                     // says so and ends the program
+extern fn own_trace(heap: Heap, edit gc: Marks, r: u32) -> u64: quiet // the program's own kinds: marks what is in there and gives the size, or 0 if it has no such kind
+extern fn mark_rest(edit m: Cage): quiet                // what a compiled program holds in variables of its own
+
+// ---- room
+
+fn until(xs: u8[], x: u8) -> u32:                       // how many there are before the first x
+	gives result <= xs.len
+	var i: u32 = 0
+	while xs.len - i >= 16:
+		let hit = u8x16(xs[i..+16]).eq(u8x16(x))
+		if hit.any(): return i + hit.first()
+		i += 16
+	while i < xs.len and xs[i] != x: i += 1
+	return i
+
+fn use_lines(edit gc: Marks, at, n: u64):
+	if n == 0: return
+	for edit x in gc.lines[at >> 7..<((at + n - 1) >> 7) + 1]: x = 1
+
+// It is time to collect. The interpreter looks at `gc`, and compiled loops that create something only at `turns`: TICKPOLL in rt.h.
+pub fn due(edit x: Run):
+	x.gc = 1
+	look_soon(edit x)
+inline fn look_soon(edit x: Run):                       // the next turn of any such loop asks what is there
+	x.spare +%= x.turns
+	x.turns = 0
+
+// For steps of the library that take longer the more there is, and whose caller doesn't ask whether the program has ended: n characters or elements were gone through. It is paid for, and
+// if that was more than there is, the next turn of whatever loop looks, and the next call. Whoever can throw uses `spend` in runtime.lsr. What is short costs a comparison and nothing else.
+const LONG_WAY: u32 = 4096
+inline fn took(edit m: Cage, n: u64):
+	if n >= LONG_WAY: s_took(edit m, n)
+pub fn s_took(edit m: Cage, n: u64):
+	edit x = m.h.b[RUN..+248] as Run
+	x.fuel -%= (n >> 4) as i64
+	if x.fuel < 0: look_soon(edit x)
+
+// Room for so many bytes: free lines if there are any, else more of the heap. Small objects get at most 64 KB at once,
+// however much is free, so that memory is only cleared and counted shortly before it is used.
+pub fn s_more(edit m: Cage, size: u64, zeros: bool) -> u32:
+	if size > 0xfffff000: return no_memory()
+	let big = size > 8192
+	// In a tried build each object lies alone in its lines, with 16 closed bytes or more behind it, and no way is quicker than this one.
+	let need = (size + (143 if tried() else 127)) >> 7
+	let most = need if big or tried() else 512
+	read was = m.h.b[RUN..+248] as Run
+	let hw = was.hw
+	let fresh = was.total == 0
+	let left = was.cap -% was.side if was.side < was.cap else 0
+	let end = hw >> 7
+	var i = was.big if big else was.at
+	var got: u64 = 0
+	if not fresh:
+		while i < end:
+			i += until(m.gc.lines[i..<end], 0)
+			if i >= end: break
+			got = until(m.gc.lines[i..<min(end, i + most)], 1)
+			if got >= need: break
+			i += got
+			got = 0
+	var p = i << 7
+	var n = got << 7
+	var next = i + got
+	if got > 0:
+		unpoison(m.h.b[p..+n])
+		if zeros: clear(edit m.h.b[p..+n])
+	else:
+		p = hw
+		n = need << 7 if big or tried() else 65536
+		if p + n > left: return no_memory()
+		if not big and fresh: next = (p + n) >> 7
+	use_lines(edit m.gc, p, n)
+	edit x = m.h.b[RUN..+248] as Run
+	if got == 0: x.hw = p + n
+	if big: x.big = next
+	else:
+		x.at = next
+		x.top = u32(p + size)
+		x.end = u32(p + n & LOW)
+	if tried():
+		x.top = u32(p + n & LOW)
+		x.end = x.top
+	poison(m.h.b[p..+n])
+	if size & 7 == 0: unpoison(m.h.b[p..+size])          // any other size would put all that comes after it askew: whoever asked for it stops at the first touch
+	x.since += n
+	if big: x.fuel -%= (size >> 6) as i64               // who makes something long has filled it, too. So all such steps are paid for here
+	if x.since > x.limit or x.gc != 0: due(edit x)
+	else if x.fuel < 0: look_soon(edit x)
+	return u32(p)
+
+inline fn room(edit m: Cage, size: u64) -> u32:         // so many bytes, all zeros
+	edit x = m.h.b[RUN..+248] as Run
+	let p = x.top
+	if guess(size > x.end -% p): return s_more(edit m, size, true)
+	x.top = p +% u32(size)
+	return p
+
+// ---- marking
+
+inline fn is_marked(gc: Marks, r: u32) -> bool: return r < gc.low or gc.marks[r >> 9] >> (r >> 3 & 63) & 1 != 0
+fn mark(edit gc: Marks, r: u32):
+	if r < gc.low: return
+	edit w = gc.marks[r >> 9]
+	let bit = u64(1) <<% (r >> 3 & 63)
+	if w & bit != 0: return
+	w |= bit
+	gc.work[gc.n] = r held by gc
+	gc.n += 1
+fn mark_value(edit gc: Marks, x: u64):
+	if is_ref(x): mark(edit gc, ref(x))
+fn mark_all(edit gc: Marks, xs: u64[]):
+	for x in xs: mark_value(edit gc, x)
+
+inline fn map_bytes(cap: u32) -> u64: return u64(cap) * 16 + (u64(cap) * 8 if cap > 8 else 0)
+fn link_of(heap: Heap, at: u32) -> u32:                 // where the entries went that this link stood before, or 0
+	let to = low(heap, at, 0)
+	return (to & 0xfffffffe) -% 16 if to > 0 else 0
+// A root can also be the entries inside a Map, marked with a 2. Those may have moved on to a store that nothing else knows.
+fn mark_root(heap: Heap, edit gc: Marks, r: u32):
+	if r & 2 == 0: return mark(edit gc, r)
+	mark(edit gc, r -% 2)
+	mark(edit gc, link_of(heap, r +% 22))
+
+const TA_SHIFT: u8[12] = [0, 0, 0, 1, 1, 2, 2, 2, 3, 3, 3, 1]
+// Marks what an object leads to that the interpreter made, and gives its size.
+fn trace(edit heap: Heap, edit gc: Marks, kinds: Kind[0x100000], fns, lost, r: u32) -> u64:
+	let h = low(heap, r, 0)
+	let n = high_of(heap, r, 0)
+	if h == STORE:
+		mark(edit gc, link_of(heap, r +% 8))
+		return 16 + map_bytes(n)
+	read k = kinds[h & 0xfffff]
+	if h >= KIND0 and k.form == 0:
+		if k.what >= K_LAZY: mark(edit gc, n)
+		if k.mine != 0: return 8
+		if k.what == K_CELL:
+			mark_value(edit gc, word(heap, r, 1))
+			return 16
+		return 16 + up8(high_of(heap, r, 1)) if k.what == K_FWD and k.id == G_FWDT else 8
+	match k.what:
+		K_TEXT:
+			if r -% SLICES_AT < SLICES_SIZE:                // a view of another text: `struct Slice` in rt.h
+				mark(edit gc, high_of(heap, r, 2))
+				return 0
+			return up8(8 + (u64(n) << (h & 1)))
+		K_DICT:
+			let data = high_of(heap, r, 1)
+			if data != r +% 32: use_lines(edit gc, data, map_bytes(low(heap, r, 1)))
+			mark(edit gc, high_of(heap, r, 2) & 0xfffffff8)
+			for e in heap.b[data..+u64(n) * 16] as Ent[]:
+				if e.key >> 48 == 0xfffa: mark(edit gc, ref(e.key))
+				mark_value(edit gc, e.val)
+			if h != G_EXTRA: mark(edit gc, low(heap, r, 3))
+			// Entries of their own can also lie right behind an object that has no room for any.
+			return 32 + map_bytes(low(heap, r, 1) if data == r +% 32 else high_of(heap, r, 3) & 0xfffffff)
+		K_MAP, K_SET:
+			let data = high_of(heap, r, 1)
+			let cap = low(heap, r, 1)
+			mark(edit gc, high_of(heap, r, 2))
+			if data != r +% 32: use_lines(edit gc, data -% 16, 16 + map_bytes(cap))
+			if h == G_WMAP or h == G_WSET:
+				gc.weak[gc.n_weak] = r held by gc
+				gc.n_weak += 1
+			else: mark_all(edit gc, heap.b[data..+u64(n) * 16] as u64[])
+			return 32 + map_bytes(cap if data == r +% 32 else high_of(heap, r, 3))
+		K_ARR:
+			let data = high_of(heap, r, 1)
+			var cap = low(heap, r, 1)
+			if k.form == 2:                                 // `cap` leads to a dictionary, and that knows the real one
+				mark(edit gc, cap)
+				cap = low(heap, cap, 3)
+			mark_all(edit gc, heap.b[data..+u64(min(n, cap)) * 8] as u64[])
+			if data == r +% 16: return 16 + u64(cap) * 8
+			use_lines(edit gc, data, u64(cap) * 8)
+			return 16
+		K_REC:                                              // one that the interpreter made: forms.lsr. What is behind the last property is 0
+			mark_all(edit gc, heap.b[r +% 8..+u64(k.n) * 8] as u64[])
+			return k.size
+		K_FUNC:
+			read fn = heap.b[fns +% n *% 64..+64] as Fn
+			let caps = fn.ncaps
+			mark(edit gc, low(heap, r, 1))
+			mark(edit gc, high_of(heap, r, 1))
+			mark(edit gc, low(heap, r, 2))
+			mark(edit gc, high_of(heap, r, 2))
+			mark_all(edit gc, heap.b[r +% 24..+u64(caps) * 8] as u64[])
+			return 24 + u64(caps) * 8
+		K_NATIVE:
+			mark(edit gc, n)
+			mark_value(edit gc, word(heap, r, 2))
+			return 32
+		K_BOUND:
+			mark(edit gc, low(heap, r, 1))
+			mark_all(edit gc, heap.b[r +% 16..+u64(n) * 8 + 16] as u64[])
+			return 32 + u64(n) * 8
+		K_CELL:
+			mark_value(edit gc, word(heap, r, 1))
+			return 16
+		K_IT:
+			let data = high_of(heap, r, 1)
+			mark(edit gc, n)
+			mark_root(heap, edit gc, n | 2 if data == n +% 32 else data -% 16)
+			return 16
+		K_AIT:
+			mark(edit gc, low(heap, r, 1))
+			return 16
+		K_PROXY:
+			mark(edit gc, low(heap, r, 1))
+			mark(edit gc, high_of(heap, r, 1))
+			mark(edit gc, low(heap, r, 2))
+			return 24
+		K_RE:
+			mark(edit gc, n)
+			mark(edit gc, low(heap, r, 1))
+			mark(edit gc, high_of(heap, r, 1))
+			mark_value(edit gc, word(heap, r, 2))
+			mark(edit gc, low(heap, r, 3))                      // the compiled one
+			return 32
+		K_BUF:
+			mark(edit gc, high_of(heap, r, 1))
+			mark(edit gc, low(heap, r, 2))
+			let view = high_of(heap, r, 2)
+			if view != NONE: mark(edit gc, view)
+			return 24 + (up8(n) if low(heap, r, 1) == r +% 24 else 0)
+		K_TA, K_VIEW:
+			let size = 24 + (up8(u64(n) << TA_SHIFT[k.sub]) if k.what == K_TA and low(heap, r, 1) == r +% 24 else 0)
+			let of = high_of(heap, r, 1)
+			if guess(lost == 0 or of != lost): pass
+			else:                                           // its memory has gone to somebody else
+				if n != 0: gc.found += 1
+				edit was = heap.b[r..+16] as u64[2]
+				was[0] = h
+				was[1] = u64(of) << 32
+			mark(edit gc, of)
+			mark(edit gc, low(heap, r, 2))
+			return size
+		K_SYM:
+			mark(edit gc, n)
+			return 8
+		K_BIG: return up8(16 + u64(n) * 4)
+		K_INNER:
+			if h == G_GSTATE:
+				mark(edit gc, low(heap, r, 3))
+				mark(edit gc, high_of(heap, r, 3))
+				mark_all(edit gc, heap.b[r +% 40..+u64(n) * 8] as u64[])
+				return 40 + u64(n) * 8
+			mark(edit gc, low(heap, r, 1))
+			if h != G_PSTATE: mark(edit gc, high_of(heap, r, 1))
+			if h == G_PAIR: return 16
+			mark_value(edit gc, word(heap, r, 2))
+			return 24
+		K_FWD:
+			mark(edit gc, n)
+			return 16 + up8(high_of(heap, r, 1)) if h == G_FWDT else 8
+		_: return 8
+
+// Looks into all that is marked, until nothing new turns up. `noted`: there are notes, and what is marked can be the key of one.
+inline fn drain(edit m: Cage, fns, lost: u32, noted: bool):
+	while m.gc.n > 0:
+		if guess(m.gc.n <= m.gc.deep): pass
+		else: m.gc.deep = m.gc.n
+		m.gc.n -= 1
+		let r = m.gc.work[m.gc.n]
+		var size = own_trace(m.h, edit m.gc, r) if low(m.h, r, 0) -% KIND0 < STORE - KIND0 else 0
+		if size == 0: size = trace(edit m.h, edit m.gc, m.kinds, fns, lost, r)
+		// A small text or container can span at most two 128-byte lines.
+		// Mark both ends directly instead of calling memset per live object.
+		if size > 0 and size <= 128:
+			m.gc.lines[r >> 7] = 1
+			m.gc.lines[(u64(r) + (size - 1)) >> 7] = 1
+		else: use_lines(edit m.gc, r, size)
+		if noted: its_values(m.h, edit m.gc, r)
+fn drain_all(edit m: Cage, fns, lost: u32): drain(edit m, fns, lost, false)
+fn drain_noted(edit m: Cage, fns, lost: u32): drain(edit m, fns, lost, true)
+
+// ---- weak tables
+
+// An entry keeps its value as long as somebody has its key, and the way to that key may lead through another entry, of this table or of the next one. So nothing is known of an entry
+// until all has been looked into. Those whose key isn't marked yet are noted by that key, and whoever marks it later finds them there. Each entry is looked at once, however they lead
+// to each other: a list whose links are the entries of a WeakMap is as long as the program likes.
+fn note_entry(heap: Heap, edit gc: Marks, at, key: u32):
+	if gc.n_notes >= gc.mask:                           // chains stay short: twice as many of them, or the first 64
+		gc.mask = gc.mask * 2 + 1 if gc.mask > 0 else 63
+		clear(edit gc.chains[0..<gc.mask + 1])
+		for i in 1..<gc.n_notes + 1: put_in_chain(edit gc, i, ref((heap.b[gc.notes[i].at..+16] as Ent).key))
+	gc.n_notes += 1
+	gc.notes[gc.n_notes].at = at
+	put_in_chain(edit gc, gc.n_notes, key)
+inline fn put_in_chain(edit gc: Marks, i, key: u32):
+	edit last = gc.chains[hash_of(key) & gc.mask]
+	gc.notes[i].before = last
+	last = i
+fn look_at_entries(heap: Heap, edit gc: Marks, r: u32): // of a weak table
+	let data = u64(high_of(heap, r, 1))
+	for i in 0..<high_of(heap, r, 0):
+		let e = heap.b[data + u64(i) * 16..+16] as Ent
+		if e.key == HOLE: continue
+		if is_marked(gc, ref(e.key)): mark_value(edit gc, e.val)
+		else if is_ref(e.val) and not is_marked(gc, ref(e.val)): note_entry(heap, edit gc, u32(data + u64(i) * 16), ref(e.key))     // any other value needs nobody to mark it
+fn its_values(heap: Heap, edit gc: Marks, key: u32):    // of all that is noted for this key
+	var n = gc.chains[hash_of(key) & gc.mask]
+	while n != 0:
+		let e = heap.b[gc.notes[n].at..+16] as Ent
+		if ref(e.key) == key: mark_value(edit gc, e.val)
+		n = gc.notes[n].before
+// Marks what the weak tables lead to, once all else is marked. Then `clear_weak` takes out the entries whose keys nobody has.
+fn follow_weak(edit m: Cage, fns, lost: u32):
+	var at: u32 = 0
+	while at < m.gc.n_weak:                             // more can turn up on the way
+		look_at_entries(m.h, edit m.gc, m.gc.weak[at])
+		at += 1
+		if at < m.gc.n_weak: continue
+		if m.gc.n_notes == 0: drain_all(edit m, fns, lost)
+		else: drain_noted(edit m, fns, lost)
+fn clear_weak(edit m: Cage):
+	for r in m.gc.weak[0..<m.gc.n_weak]:
+		var gone: u32 = 0
+		let n = u64(high_of(m.h, r, 0)) * 16
+		for edit e in m.h.b[high_of(m.h, r, 1)..+n] as Ent[]:
+			if e.key == HOLE or is_marked(m.gc, ref(e.key)): continue
+			e = Ent(key: HOLE, val: TAGR)
+			gone += 1
+		edit o = m.h.b[r..+32] as Dict
+		o.live -= gone
+fn weak_done(edit m: Cage):
+	m.gc.n_weak = 0
+	m.gc.most_notes = max(m.gc.most_notes, m.gc.n_notes)
+	m.gc.n_notes = 0
+	m.gc.mask = 0
+
+// Three tables, whose keys and values are 24 objects, beside the plain way: over all entries again and again, until nothing changes. pairs: which key, which value, in which table.
+law reached_as_by_going_on(edit h: Heap, edit gc: Marks, pairs: u16[], first: u32):
+	if pairs.len > 90: return
+	let objects: u32 = 65536
+	gc.low = 0
+	gc.n = 0
+	gc.n_weak = 0
+	gc.n_notes = 0
+	gc.mask = 0
+	clear(edit gc.marks[0..<256])
+	var tables: u32[3] = [0, 0, 0]                      // how many entries each has
+	for p in pairs:
+		let t = u32(p >> 10) % 3
+		h.b[8192 + t * 4096 + tables[t] * 16..+16] as Ent = Ent(key: TAGR | u64(objects + u32(p & 31) % 24 * 8), val: TAGR | u64(objects + u32(p >> 5 & 31) % 24 * 8) if p >> 13 != 0 else HOLE)
+		tables[t] += 1
+	var reached = first & 0xffffff
+	var more = true
+	while more:
+		more = false
+		for p in pairs:
+			let value = u32(p >> 5 & 31) % 24
+			if p >> 13 != 0 and reached >> (u32(p & 31) % 24) & 1 != 0 and reached >> value & 1 == 0:
+				reached |= 1 << value
+				more = true
+	for i in 0..<24:
+		if first >> i & 1 != 0: mark(edit gc, objects + i * 8)
+	gc.n = 0                                            // those have been looked into
+	for t in 0..<3:
+		h.b[4096 + t * 32..+16] as u32[4] = [G_WMAP, tables[t], 256, 8192 + t * 4096]
+		look_at_entries(h, edit gc, 4096 + t * 32)
+	while gc.n > 0:
+		gc.n -= 1
+		if gc.n_notes > 0: its_values(h, edit gc, gc.work[gc.n])
+	for i in 0..<24: assert is_marked(gc, objects + i * 8) == (reached >> i & 1 != 0)
+
+// Takes the memory of `lost` from its views while nothing may be collected, and frees nothing: compiled code can have objects that nobody here knows of. If one of those is such a view,
+// or the only way to one, the next collection meets it, and says so.
+pub fn s_seek_views(edit m: Cage, fns, lost, roots: u32):
+	read was = m.h.b[RUN..+248] as Run
+	let exc = was.exc
+	clear(edit m.gc.marks[0..<(was.hw >> 9) + 1])
+	for r in m.roots[0..<roots]: mark_root(m.h, edit m.gc, r)
+	mark_rest(edit m)
+	mark_roots(edit m)
+	mark_value(edit m.gc, exc)
+	drain_all(edit m, fns, lost)
+	follow_weak(edit m, fns, lost)
+	weak_done(edit m)
+
+// Nobody may touch what the collector has found free.
+fn close_free(m: Cage, lines: u64):
+	var i: u64 = 0
+	while i < lines:
+		i += until(m.gc.lines[i..<lines], 0)
+		let n = until(m.gc.lines[i..<lines], 1)
+		poison(m.h.b[i << 7..+u64(n) << 7])
+		i += n
+
+pub fn s_collect(edit m: Cage, fns, lost, roots: u32, least, grow: u64):       // `least` and `grow`: GC_MIN and GC_GROW, when to collect again
+	read was = m.h.b[RUN..+248] as Run
+	let hw = was.hw
+	let exc = was.exc
+	let deep = u64(m.gc.deep) * 4 + u64(m.gc.most_notes) * 16
+	let first = was.first
+	let walled = was.walled
+	let lines = hw >> 7
+	clear(edit m.gc.lines[0..<lines])
+	clear(edit m.gc.marks[0..<(hw >> 9) + 1])
+	views_again(edit m)
+	use_lines(edit m.gc, 0, m.gc.low)
+	use_lines(edit m.gc, first, walled)
+	for r in m.roots[0..<roots]: mark_root(m.h, edit m.gc, r)
+	mark_rest(edit m)
+	mark_roots(edit m)
+	mark_value(edit m.gc, exc)
+	drain_all(edit m, fns, lost)
+	follow_weak(edit m, fns, lost)
+	clear_weak(edit m)
+	weak_done(edit m)
+	forget_unmarked(edit m)
+	var used: u64 = 0
+	for x in m.gc.lines[0..<lines]: used += x
+	let live = used << 7
+	edit x = m.h.b[RUN..+248] as Run
+	x.side += u64(m.gc.deep) * 4 + u64(m.gc.most_notes) * 16 - deep
+	x.total += x.since
+	x.since = 0
+	x.runs += 1
+	// Nothing is collected in the middle of an operation, so half of what is left is for those that go on for long.
+	let taken = live + x.side
+	let half = (x.cap - taken) / 2 if taken < x.cap else 0
+	let goal = max(live *% grow, least)
+	x.limit = goal if goal <= half else max(half, x.cap / 64)
+	x.top = 0
+	x.end = 0
+	if not tried() or x.runs % 16 == 0:                  // a tried build comes back to a place late, so that who still uses it is noticed
+		x.at = 0
+		x.big = 0
+	if tried(): close_free(m, lines)
+	x.gc = 0
+	no_fuel_if_stopped(edit m)

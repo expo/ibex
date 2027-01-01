@@ -1,0 +1,244 @@
+// Sets of characters for regular expressions: a bit for each one below 256, and what is above as spans in order, with a gap between any two.
+use cage
+use kept
+use sort
+use unicode
+
+const TOP: u32 = 0x10ffff
+record Span: lo, hi: u32
+record Chars:
+	low: u64[4]
+	high: Span[+]
+record Few: n, a, b: u32                                // how many there are, 3 for more than two, and which
+
+// What the system's Unicode library knows: vm/regexp_doors.c.
+
+fn span(edit s: Chars, lo, hi: u32):                    // adds lo to hi
+	if lo > hi: return
+	if lo < 256:
+		let end = min(hi, 255)
+		for i in lo >> 6..<(end >> 6) + 1:
+			let from = lo & 63 if i == lo >> 6 else 0
+			let to = end & 63 if i == end >> 6 else 63
+			s.low[i] |= ~u64(0) >> (63 - (to - from)) <<% from
+	if hi < 256: return
+	let x = Span(lo: max(lo, 256), hi:)
+	let n = s.high.len
+	if n == 0 or x.lo > s.high[n - 1].hi + 1: s.high.add(x)
+	else if x.lo >= s.high[n - 1].lo: s.high[n - 1].hi = max(s.high[n - 1].hi, hi)
+	else:
+		var t: Chars
+		t.high.add(x)
+		unite(edit s, t)
+
+fn unite(edit s: Chars, t: Chars):                       // adds all of t
+	for i in 0..<4: s.low[i] |= t.low[i]
+	if t.high.len == 0: return
+	if s.high.len == 0:
+		s.high.add_all(t.high)
+		return
+	let old = take(edit s.high)
+	var i, j: u32
+	while i < old.len or j < t.high.len:
+		let mine = j == t.high.len or i < old.len and old[i].lo <= t.high[j].lo
+		let x = old[i] if mine else t.high[j]
+		if mine: i += 1
+		else: j += 1
+		let n = s.high.len
+		if n > 0 and x.lo <= s.high[n - 1].hi + 1: s.high[n - 1].hi = max(s.high[n - 1].hi, x.hi)
+		else: s.high.add(x)
+
+fn others(s: Chars) -> Chars:                           // all that are not in it
+	var o: Chars
+	for i in 0..<4: o.low[i] = ~s.low[i]
+	var at: u32 = 256
+	for x in s.high:
+		if x.lo > at: o.high.add(Span(lo: at, hi: x.lo - 1))
+		at = x.hi + 1
+	if at <= TOP: o.high.add(Span(lo: at, hi: TOP))
+	return o
+
+fn others_if(s: Chars, neg: bool) -> Chars:
+	if neg: return others(s)
+	return copy(s)
+fn common(a, b: Chars) -> Chars:                        // what is in both
+	var o: Chars
+	for i in 0..<4: o.low[i] = a.low[i] & b.low[i]
+	var i, j: u32
+	while i < a.high.len and j < b.high.len:
+		let lo = max(a.high[i].lo, b.high[j].lo)
+		let hi = min(a.high[i].hi, b.high[j].hi)
+		if lo <= hi: o.high.add(Span(lo:, hi:))
+		if a.high[i].hi < b.high[j].hi: i += 1
+		else: j += 1
+	return o
+
+fn nobody(s: Chars) -> bool: return s.low[0] | s.low[1] | s.low[2] | s.low[3] == 0 and s.high.len == 0
+fn apart(a, b: Chars) -> bool: return nobody(common(a, b))
+fn same(a, b: Chars) -> bool:
+	if a.low != b.low or a.high.len != b.high.len: return false
+	for x, i in a.high:
+		if x != b.high[i]: return false
+	return true
+fn has(s: Chars, c: u32) -> bool:
+	if c < 256: return s.low[c >> 6] >> (c & 63) & 1 != 0
+	var a: u32 = 0
+	var b = s.high.len
+	while a < b:
+		let k = (a + b) / 2
+		if s.high[k].hi < c: a = k + 1
+		else: b = k
+	return a < s.high.len and s.high[a].lo <= c
+fn highest(s: Chars) -> u32:
+	if s.high.len > 0: return s.high[s.high.len - 1].hi
+	for i in 0..<4:
+		if s.low[3 - i] != 0: return (3 - i) * 64 + 63 - leading(s.low[3 - i])
+	return 0
+fn few(s: Chars) -> Few:
+	var f: Few
+	for i in 0..<4:
+		var w = s.low[i]
+		while w != 0:
+			f.n += 1
+			if f.n > 2: return f
+			let c = i * 64 + trailing(w)
+			if f.n == 1: f.a = c
+			else: f.b = c
+			w &= w - 1
+	for x in s.high:
+		f.n += 1 if x.lo == x.hi else 3
+		if f.n > 2: return Few(n: 3, a: 0, b: 0)
+		if f.n == 1: f.a = x.lo
+		else: f.b = x.lo
+	return f
+
+// ---- the same letter in another case
+
+// The tables are in `m.kept.regex.cases`, see kept.lsr.
+fn cases(edit m: Cage, u: bool) -> u32:                 // which one of them, once it is made
+	let place: u32 = 1 if u else 0
+	read was = m.kept.regex.cases[place & 1]
+	if was.n != 0: return place
+	var got: u32[8192] = unset
+	let n = u_cases(u, edit got)
+	var all: u64[+]                                     // what it is compared as, and the character
+	for i in 0..<n / 2:
+		let to = u64(got[i * 2 + 1])
+		all.add(to << 32 | got[i * 2])
+		all.add(to << 32 | to)
+	sort(edit all)
+	var k: u32 = 0
+	for i in 0..<all.len:
+		if i > 0 and all[i] == all[i - 1]: continue
+		all[k] = all[i]
+		k += 1
+	all.cut(k)
+	var by: u64[+]                                      // the character, and where it is in `all`
+	for x, i in all: by.add((x & LOW) << 32 | i)
+	sort(edit by)
+	var to: u32[+]
+	to.add_many(k, 0)
+	for x, i in by: to[u32(x & LOW)] = i
+	edit t = m.kept.regex.cases[place & 1]
+	t.n = k
+	for x, i in by:
+		let j = u32(x & LOW)
+		var next = j + 1
+		if next == k or all[next] >> 32 != all[j] >> 32:
+			next = j
+			while next > 0 and all[next - 1] >> 32 == all[j] >> 32: next -= 1
+		t.at[i] = Cased(c: u32(x >> 32), next: to[next])
+	return place
+
+const LETTERS: u64 = 0x7fffffe                          // A to Z, or a to z in the upper half
+fn close(edit m: Cage, edit s: Chars, u: bool):         // adds everything that only differs in case from what is there
+	let letters = (s.low[1] | s.low[1] >> 32) & LETTERS
+	s.low[1] |= letters | letters << 32
+	if highest(s) < 128:
+		if u and letters >> 11 & 1 != 0: span(edit s, 0x212a, 0x212a)
+		if u and letters >> 19 & 1 != 0: span(edit s, 0x17f, 0x17f)
+		return
+	if s.high.len == 1 and s.high[0].lo == 256 and s.high[0].hi == TOP and s.low[2] & s.low[3] == ~u64(0) and (not u or letters & 0x80800 == 0x80800): return
+	let place = cases(edit m, u)
+	read t = m.kept.regex.cases[place & 1]
+	var more: u32[+]
+	var i: u32 = 0
+	while i < t.n and t.at[i].c < 256:
+		if has(s, t.at[i].c): ring(s, t, i, edit more)
+		i += 1
+	for x in s.high:
+		var b = t.n
+		while i < b:
+			let k = (i + b) / 2
+			if t.at[k].c < x.lo: i = k + 1
+			else: b = k
+		while i < t.n and t.at[i].c <= x.hi:
+			ring(s, t, i, edit more)
+			i += 1
+	if more.len == 0: return
+	sort(edit more)
+	var add: Chars
+	for c in more: span(edit add, c, c)
+	unite(edit s, add)
+fn ring(s: Chars, t: Cases, i: u32, edit more: u32[+]):
+	var j = t.at[i].next
+	while j != i:
+		if not has(s, t.at[j].c): more.add(t.at[j].c)
+		j = t.at[j].next
+fn folded(edit m: Cage, c: u32) -> u32:                 // one character for all that are the same with the u flag
+	let place = cases(edit m, true)
+	read t = m.kept.regex.cases[place & 1]
+	for x, i in t.at[0..<t.n]:
+		if x.c != c: continue
+		var least = c
+		var j = x.next
+		while j != i:
+			least = min(least, t.at[j].c)
+			j = t.at[j].next
+		return least
+	return c
+
+// ---- \d, \w and \s
+
+const SPACES: Span[10] = [Span(lo: 9, hi: 13), Span(lo: 32, hi: 32), Span(lo: 0xa0, hi: 0xa0), Span(lo: 0x1680, hi: 0x1680), Span(lo: 0x2000, hi: 0x200a), Span(lo: 0x2028, hi: 0x2029),
+	Span(lo: 0x202f, hi: 0x202f), Span(lo: 0x205f, hi: 0x205f), Span(lo: 0x3000, hi: 0x3000), Span(lo: 0xfeff, hi: 0xfeff)]
+fn set_named(c: u32) -> Chars:
+	var s: Chars
+	match c | 32:
+		'd': s.low[0] = 0x3ff000000000000
+		'w':
+			s.low[0] = 0x3ff000000000000
+			s.low[1] = LETTERS << 32 | LETTERS | 0x80000000
+		_:
+			for x in SPACES: span(edit s, x.lo, x.hi)
+	return others_if(s, c < 'a')
+
+// ---- as the matcher has them
+
+// How a set lies in the heap: a bit for each character below 256, the same bits in another order for 16 characters at once, and the spans.
+// `near`: for a character c bit c >> 4 & 7 of byte c >> 7 << 4 | c & 15.
+record Packed:
+	bits: u32[8]
+	near: u8[32]
+	n, _: u32
+const PACKED = 72
+inline fn turned(x: u64x2) -> u64x2:                    // bit i of byte k becomes bit k of byte i
+	let a = (x ^ x >> 7) & u64x2(0xaa00aa00aa00aa)
+	let y = x ^ a ^ a <<% 7
+	let b = (y ^ y >> 14) & u64x2(0xcccc0000cccc)
+	let z = y ^ b ^ b <<% 14
+	let c = (z ^ z >> 28) & u64x2(0xf0f0f0f0)
+	return z ^ c ^ c <<% 28
+fn pack(edit h: Heap, at: u32, s: Chars):
+	edit p = h.b[at..+PACKED] as Packed
+	for i in 0..<4:
+		p.bits[i * 2] = u32(s.low[i] & LOW)
+		p.bits[i * 2 + 1] = u32(s.low[i] >> 32)
+	let a = u64x2([s.low[0], s.low[1]]) as u8x16
+	let b = u64x2([s.low[2], s.low[3]]) as u8x16
+	let even = turned(a.evens(b) as u64x2)
+	let odd = turned(a.odds(b) as u64x2)
+	p.near[0..+16] = u64x2([even[0], odd[0]]) as u8x16
+	p.near[16..+16] = u64x2([even[1], odd[1]]) as u8x16
+	p.n = s.high.len
+	for x, i in s.high: h.b[u64(at) + PACKED + u64(i) * 8..+8] as Span = x

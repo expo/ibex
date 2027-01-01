@@ -1,0 +1,11 @@
+"use strict";
+const join = Array.prototype.join;
+const a = ["x", "y"];
+a.length = 0;
+a.push("hello");
+const b = ["x", "y"];
+b.length = 0;
+b.push("a");
+const s = join.call(a, "Ω");
+const t = join.call(b, "Ω");
+console.log(s === "hello", t === "a", new Map([["hello", 1]]).get(s));

@@ -1,0 +1,283 @@
+// Calls: which copy of a function they get to, and what that gives. A copy is for arguments of certain kinds, its `key`.
+use map
+use ir
+use number
+use value
+use sets
+use names
+use found
+use look
+use an
+use classes
+
+record Given:                                           // an argument
+	is: Value
+	spread: bool
+record Answer:
+	is: Value
+	to: Target
+const ITERABLE = ARRS | TAS | MAPS | SETS | ITS | INSTS // what a loop can go over
+const MOST_WITH = 6                                     // so many copies a function gets for calls from general ones
+
+fn value_at(args: Given[], i: u32) -> Value: return args[i].is if i < args.len else prim(UNDEF)
+fn takes_rest(k: Copy) -> bool: return k.key.len > 0 and k.key[k.key.len - 1] == Way.Each // it gets what `...rest` would hold as arguments of its own
+// Small functions get a copy for each kind of object and each known text as well.
+fn way_of(s: An, a: Value, small: bool) -> Way:
+	if a.only(UNDEF): return Way.U
+	if a.is_num(): return Way.I if a.num.is_whole() else Way.D
+	if a.only(NUM | UNDEF): return Way.N
+	if a.only(BOOL): return Way.B
+	if small and a.only(STR) and a.text != NONE: return Way.T(a.text)
+	if a.bits & ~NULLISH != 0: return Way.A
+	let o = s.one(a)
+	if a.bits == 0 and o != NONE and (small or s.sort_of(o) == Sort.Func): return Way.F(o)
+	return Way.O
+fn way_of_this(s: An, a: Value) -> Way:
+	let o = s.one(a)
+	return Way.F(o) if a.bits == 0 and o != NONE else Way.O
+fn copy_for(s: An, f: F, key: Way[]) -> C:              // or NONE
+	for c in s.copies_of[f]:
+		if s.copies[c].key == key: return c
+	return NONE
+fn new_copy(p: Program, edit s: An, f: F, key: Way[], params: u32) -> C:
+	read fun = p.funcs[f]
+	let c = s.copies.len
+	var k = Copy(f:, this: none(), rest: none(), gives: none(), general: key.len > 0 and key[0] == Way.G, at: s.vals.len, blocks: s.went.len, calls: Map[V, Call]())
+	k.key.add_all(key)
+	k.params.add_many(params, none())
+	s.copies.add(take(edit k))
+	let room = fun.vals.len + params + 2
+	s.vals.add_many(room, none())
+	s.said.add_many(room, Said(error: 0, ask: 0))
+	s.flags.add_many(room, 0)
+	s.times.add_many(room, 0)
+	s.went.add_many(fun.blocks.len, 0)
+	s.news.add(ALL_NEWS)
+	s.went[s.went.len - fun.blocks.len] = EXEC
+	s.copies_of[f].add(c)
+	s.queue(c)
+	return c
+fn often(edit s: An, at: Place, most: u8) -> bool:      // one more change there. Were there more than so many?
+	let t = s.times[at]
+	if t < 255: s.times[at] = t + 1
+	return t >= most
+// Another call of the copy with this key, or of a new one. If there are too many already it is the one for all other arguments.
+fn enter(p: Program, edit s: An, f: F, key: Way[], this: Value, params: Value[], rest: Value) -> C:
+	var c = s.copy_for(f, key)
+	if c == NONE:
+		var k: Way[+]
+		k.add_all(key)
+		// Without a training run a small one gets a few: they cost little, and what they return makes their callers better
+		let most = 4 if not s.notes.some and p.funcs[f].vals.len <= 40 else s.most_copies
+		if s.copies_of[f].len >= most and (key.len == 0 or key[0] != Way.G):
+			for edit w in k:
+				if w != Way.Each: w = Way.A
+			c = s.copy_for(f, k)
+		if c == NONE: c = new_copy(p, edit s, f, k, params.len)
+	let at = s.copies[c].at + p.funcs[f].vals.len
+	var more = false
+	for a, i in params:
+		let old = s.copies[c].params[i]
+		var new = s.join(old, a)
+		if new == old: continue
+		if s.often(at + i, 3): new = new.widened(old)
+		s.copies[c].params[i] = new
+		more = true
+	let old_this = s.copies[c].this
+	let old_rest = s.copies[c].rest
+	let new_this = s.join(old_this, this)
+	let new_rest = s.join(old_rest, rest)
+	s.copies[c].this = new_this
+	s.copies[c].rest = new_rest
+	if more or new_this != old_this or new_rest != old_rest: s.queue(c)
+	return c
+
+// ---- calls from general copies
+
+fn is_known(s: An, a: Value) -> bool: return not s.is_any(a) and (a.is_num() or a.objs != 0)
+// A copy for a call from a general copy that knows something about what it passes on. That is how what is in the objects of a class gets to functions that the
+// training run did not come to. There are only some for each function.
+fn general_with(p: Program, edit s: An, f: F, this: Value, args: Given[]) -> C: // or NONE
+	read fun = p.funcs[f]
+	if fun.sort & (CLASS | ASYNC) != 0 or s.about[f].argc: return NONE
+	for c in s.copies_of[f]:                        // where a training run has been, its copies are better, and the general one looks for those
+		if not s.copies[c].general: return NONE
+	let any = s.any()
+	var l: Value[+]
+	let own = s.about[f].this and this.bits == 0 and s.is_known(this)
+	var some = own
+	for i in 0..<fun.params:
+		let a = value_at(args, i)
+		l.add(any if s.is_any(a) or a.is_none() else a)
+		some = some or s.is_known(l[i])
+	if not some: return NONE
+	var key: Way[+] = [Way.G, s.way_of_this(this) if own else Way.U]
+	for a in l: key.add(Way.A if s.is_any(a) else s.way_of(a, s.about[f].small))
+	if s.copy_for(f, key) == NONE:
+		if s.with[f] >= MOST_WITH: return NONE
+		s.with[f] += 1
+	return enter(p, edit s, f, key, this if own else any, l, none())
+fn general_for(edit s: An, f: F, this: Value) -> C:     // the general copy of a method for these objects, or NONE
+	if this.is_none() or this.bits != 0 or s.is_any(this): return NONE
+	for i in 0..<s.copies_of[f].len:
+		let c = s.copies_of[f][i]
+		read k = s.copies[c]
+		if not k.general or k.key.len != 2 or k.key[1] == Way.A: continue
+		let its = k.this
+		if s.covers(its, this): return c
+	return NONE
+fn general_of(p: Program, edit s: An, f: F, this: Value) -> C: // the general copy of a function. Constructors have one for each kind of object that they start
+	let any = s.any()
+	let key = [Way.G, Way.F(s.at(this, 0)) if this.bits == 0 and s.many(this) == 1 else Way.A]
+	let c = s.copy_for(f, key)
+	if c != NONE: return c
+	let rest = any if s.about[f].rest != NONE else none()
+	let all = table(p.funcs[f].params, any)
+	return enter(p, edit s, f, key, this, all, rest)
+// The copies for certain things of a function that has this general copy. What is called from general copies would otherwise be general all the way down,
+// however well it is known.
+fn others_of(p: Program, s: An, c: C) -> C[+]:
+	var l: C[+]
+	read k = s.copies[c]
+	read f = p.funcs[k.f]
+	if not k.general or k.key.len < 2 or k.key[1] != Way.A or not is_plain(f, k) or s.about[k.f].argc or f.sort & (GEN | ASYNC | NEWT | CLASS) != 0: return l
+	for x in s.copies_of[k.f]:
+		if x != c and is_plain(f, s.copies[x]): l.add(x)
+	return l
+fn is_plain(f: Func, k: Copy) -> bool: return not takes_rest(k) and k.rest.is_none() and k.params.len == f.params
+
+// ---- calls
+
+fn invoke(p: Program, edit s: An, o: O, this: Value, args: Given[], v: V, guess: bool) -> Answer: // of a function of the program. guess: a copy for when a number turns out to be an integer pays
+	let f = s.kind(o).n
+	if s.tight(): return invoke_general(p, edit s, o, this, args)
+	read fun = p.funcs[f]
+	let n = fun.params
+	if fun.sort & GEN != 0: s.error(v, "call of a generator")
+	else if fun.sort & NEWT != 0 or s.about[f].args: s.error(v, "call of a function that uses arguments or new.target")
+	var fixed = 0
+	while fixed < args.len and not args[fixed].spread: fixed += 1
+	if fixed + 1 < args.len: s.error(v, "spread that is not the last argument")
+	let spreads = fixed < args.len
+	if spreads and s.about[f].argc: s.error(v, "spread in a call of a function that uses arguments")
+	let more = s.elems_of(args[fixed].is, v) if spreads else none()
+	var params: Value[+]
+	for i in 0..<n: params.add(args[i].is if i < fixed else more.with(UNDEF))
+	var rest = none()
+	if s.about[f].rest != NONE:
+		let a = s.obj(made(Sort.Arr, f, s.about[f].rest))
+		s.generalize(a)
+		for i in n..<max(fixed, n): s.add_elem(a, args[i].is)
+		if spreads: s.add_elem(a, more)
+		rest = s.of(a)
+	let each = fun.passed != NONE and not spreads and fixed <= n + 8
+	if each:
+		for i in n..<max(fixed, n): params.add(args[i].is)
+	let small = s.about[f].small
+	var key: Way[+]
+	for a in params: key.add(s.way_of(a, small))
+	key.add(s.way_of_this(this))
+	if each: key.add(Way.Each)
+	// A number that is used as an index is worth a test for being an integer, and a copy of the function for when it is.
+	look_at(p, edit s, f)
+	var fast = NONE
+	if guess and not spreads:
+		var whole = copy(params)
+		var better, empty = false
+		for i in 0..<n:
+			let x = params[i].num
+			if not s.about[f].index[i] or key[i] != Way.D or x.lo > x.hi: continue
+			whole[i] = num(ints(ceil(max_number(x.lo, LOW32)), floor(min_number(x.hi, HIGH32))))
+			better = better or whole[i] != params[i]
+		for a in whole: empty = empty or a.is_none()
+		if better and not empty:
+			var way: Way[+]
+			for a in whole: way.add(s.way_of(a, small))
+			way.add_all(key[way.len..<key.len])
+			fast = enter(p, edit s, f, way, this, whole, rest)
+	let c = enter(p, edit s, f, key, this, params, rest)
+	// With too many copies there is one for everything else, which is not made for the same arguments.
+	if fast != NONE:
+		for i in 0..<n:
+			let is = s.copies[c].key[i]
+			if s.copies[fast].key[i] == is or s.about[f].index[i] and is == Way.D: continue
+			fast = NONE
+			break
+	s.of_gives.note(c, s.cur)
+	var r = s.copies[c].gives
+	if fast != NONE:
+		s.of_gives.note(fast, s.cur)
+		let faster = s.copies[fast].gives
+		r = s.join(r, faster)
+	return Answer(is: r, to: Target(obj: o, copy: c, fast:))
+fn invoke_general(p: Program, edit s: An, o: O, this: Value, args: Given[]) -> Answer: // from a general copy
+	let f = s.kind(o).n
+	read fun = p.funcs[f]
+	read a = s.about[f]
+	var fits = fun.sort & (GEN | NEWT) == 0 and a.rest == NONE and not a.args
+	for x in args: fits = fits and not x.spread
+	if not fits:
+		s.refused = true
+		return Answer(is: none(), to: Target(obj: o, copy: s.cur, fast: NONE))
+	var c = s.copy_that_takes(f, this, args)        // one from the first part if these arguments are nothing new for it, and the general one otherwise
+	if c == NONE: c = general_with(p, edit s, f, this, args)
+	if c == NONE: c = s.general_for(f, this)
+	if c == NONE:
+		let any = this if fun.sort & CLASS != 0 else s.any()
+		c = general_of(p, edit s, f, any)
+	s.of_gives.note(c, s.cur)
+	var r = s.copies[c].gives                       // or what one gives that is tried before it
+	for x in others_of(p, s, c):
+		s.of_gives.note(x, s.cur)
+		let its = s.copies[x].gives
+		r = s.join(r, its)
+	return Answer(is: r, to: Target(obj: o, copy: c, fast: NONE))
+fn copy_that_takes(edit s: An, f: F, this: Value, args: Given[]) -> C: // or NONE
+	for i in 0..<s.copies_of[f].len:
+		let c = s.copies_of[f][i]
+		if s.copies[c].general: continue
+		let its = s.copies[c].this
+		var fits = s.covers(its, this)
+		for j in 0..<s.copies[c].params.len:
+			let old = s.copies[c].params[j]
+			fits = fits and s.covers(old, value_at(args, j))
+		if fits: return c
+	return NONE
+
+// ---- what is in something
+
+fn elems_of(edit s: An, a: Value, v: V) -> Value:       // what going over a value gives
+	if s.is_any(a): return s.error(v, "iterating over something unknown")
+	var r = none()
+	let several = s.many(a) > 1 or a.may(STR)
+	for i in 0..<s.many(a):
+		let o = s.at(a, i)
+		let k = s.kind(o)
+		if several and bit(k.sort) & ITERABLE == 0: continue
+		match k.sort:
+			Arr:
+				s.generalize(o)
+				r = s.join(r, s.read_elem(o))
+			It: r = s.join(r, s.read_elem(o))
+			Set: r = s.join(r, s.read_key(o))
+			Map:
+				let x = s.pair(o, v)
+				r = s.join(r, x)
+			Ta: r = s.join(r, num(elem_of(k.n)))
+			_: return s.error(v, "iterating over this kind of object")
+	return s.join(r, prim(STR)) if a.may(STR) else r
+fn pair(edit s: An, map: O, v: V) -> Value:             // the `[key, value]` that going over a Map gives. A Set gives each value twice
+	let o = s.made_here(Sort.Arr, v | PAIR)
+	let key = s.read_key(map)
+	let is = key if s.sort_of(map) == Sort.Set else s.read_elem(map)
+	let both = s.join(key, is)
+	s.fill_pair(o, key, is, both)
+	return s.of(o)
+fn fill_pair(edit s: An, o: O, key, is, both: Value):
+	if s.objs[o].general:
+		s.add_elem(o, both)
+		return
+	let first = s.names.number_name(0)
+	s.add_prop(o, first, key, false)
+	let second = s.names.number_name(1)
+	s.add_prop(o, second, is, false)

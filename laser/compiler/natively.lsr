@@ -1,0 +1,165 @@
+// A program for this Mac: the C that the last stage has written, and the Laser S if there is some, together with the runtime.
+use sort
+use text
+use ir
+use image
+use commands
+use runtime
+use program
+
+const FEW = 20                                          // a pattern that ran less often isn't worth the size
+const HOT = "-mllvm -static-func-full-module-prefix=false -mllvm -hot-callsite-threshold=8000"
+
+record Ran:                                             // a regular expression
+	times: u64
+	line: u8[+]                                     // as `vmrun --patterns` reads it: flags, if it ran on texts with bytes, if on others, and its text
+fn more_often(a, b: Ran) -> bool: return a.times > b.times
+fn all_patterns(p: Program) -> Ran[+]:                  // of a program without notes: each one that it has
+	var l: Ran[+]
+	var seen: Map[u64, bool]
+	for f in p.funcs:
+		for x in f.vals:
+			let Regex(text, flags) = x.op else: continue
+			let key = u64(text) << 32 | flags
+			if seen.has(key): continue
+			seen.set(key, true)
+			var line: u8[+]
+			read of = p.names.entries[flags].key
+			line.said(of if of.len > 0 else "-", " 1 1 ", "")
+			for u in units(p.names.entries[text].key): line.add_hex(u, 4)
+			l.add(Ran(times: 0, line: take(edit line)))
+	return l
+fn noted_patterns(notes: u8[]) -> Ran[+]:               // those that ran in training, with what they ran on: `pattern FLAGS BYTES WIDE TEXT`
+	var l: Ran[+]
+	for n in split(notes, "\n"):
+		read line = notes[n.from..<n.to]
+		if not starts_with(line, "pattern "): continue
+		let p = split(line, " ")
+		if p.len < 4: continue
+		let bytes = to_u64(line[p[2].from..<p[2].to]) else: 0
+		let wide = to_u64(line[p[3].from..<p[3].to]) else: 0
+		if bytes + wide < FEW: continue
+		var out: u8[+]
+		out.said(line[p[1].from..<p[1].to], " ", "1 " if bytes > 0 else "0 ")
+		out.said("1" if wide > 0 else "0", " ", line[p[4].from..<p[4].to] if p.len > 4 else "")
+		l.add(Ran(times: bytes + wide, line: take(edit out)))
+	return l
+fn patterns(p: Program, code, notes, folder, vmrun: u8[]) or Stop: // writes them as C into patterns.h. The interpreter still does all others
+	var l = noted_patterns(notes)
+	if l.len == 0 and index_of(notes, "\npattern ") == Absent.NotFound: l = all_patterns(p)
+	sort_with(edit l, more_often)
+	var all: u8[+]
+	for x in l[0..<min(l.len, 1000)]: all.said(x.line, "\n", "")
+	let names = text_of(folder, "/patterns.txt", "")
+	let plain = text_of(folder, "/plain.bin", "")
+	try write_file(names, all)
+	try write_file(plain, code)
+	var c = Command()
+	c.add(vmrun)
+	c.add(plain)
+	c.add("--patterns")
+	c.add(names)
+	c.add(text_of(folder, "/patterns.h", ""))
+	c.set("LLVM_PROFILE_FILE", "/dev/null")
+	let gives = try c.run()
+	sys_remove(plain)
+	if gives != 0: return stopped("cannot compile the regular expressions", "")
+
+// The part in Laser S, as an object file. What it uses lies beside it: driver.sh has put that into `s`, and a link to the compiler of Laser S as well
+fn spoken_object(text, home, at, flags: u8[]) -> u8[+] or Stop:
+	let source = text_of(at, "/program_s.lsr", "")
+	let made = text_of(at, "/program_s.c", "")
+	let object = text_of(at, "/program_s.o", "")
+	try write_file(source, text)
+	// What the C is told by flags. For tests memory is collected wherever it can be
+	var how = text_of("const VIEWS: bool = ", "true" if any_starts(flags, "-DSLICES=") else "false", "\nconst OFTEN: bool = ")
+	how.said("true" if any_starts(flags, "-DGC=2") else "false", "\n", "")
+	try write_file(text_of(at, "/how.lsr", ""), how)
+	for w in split("cage kept with", " "):
+		let name = text_of("/", "cage kept with"[w.from..<w.to], ".lsr")
+		try write_file(text_of(at, name, ""), try file(text_of(home, "/s", name)))
+	var laser = Command()
+	laser.add_words("python3 -B")
+	laser.add(text_of(home, "/laser/laser.py", ""))
+	laser.add("build")
+	laser.add(source)
+	laser.add("-o")
+	laser.add(made)
+	if try laser.run() != 0: return stopped("Laser S refuses what this compiler has written, which is a mistake of this compiler: ", source)
+	let built = ways()
+	var c = Command()
+	c.add("clang")
+	c.add_words(ALWAYS)
+	c.add_words(here())
+	c.add_flags(flags)
+	c.add("-mno-outline")
+	if built.level >= 3: c.add(built.lto)
+	if any_starts(flags, "-fprofile-"): c.add_words(HOT)
+	c.add("-c")
+	c.add(made)
+	c.add("-o")
+	c.add(object)
+	if try c.run() != 0: return stopped("clang didn't take what Laser S has made of the program", "")
+	return object
+fn add_flags(edit c: Command, flags: u8[]):             // each ends with 0
+	for f in split(flags, "\0"):
+		if f.from < f.to: c.add(flags[f.from..<f.to])
+
+fn natively(w: Written, p: Program, code, notes, home, out, given: u8[]) or Stop:
+	var flags = copy(given)
+	if w.views and not any_starts(flags, "-DSLICES"): flags.add_all("-DSLICES=1\0")
+	let with = try runtime(home, flags)
+	let at = text_of(out, ".build", "")
+	let temp = text_of(at, "/temp", "")
+	sys_remove(temp)
+	if not sys_folder(temp): return stopped("cannot make ", temp)
+	let bin = text_of(at, "/program.bin", "")
+	let source = text_of(at, "/program.c", "")
+	try write_file(source, w.c)
+	try write_file(bin, w.blob)
+	try patterns(p, code, notes, at, text_of(with, "/vmrun", ""))
+	let how = ways()
+	var c = Command()
+	c.add("clang")
+	c.add_words(ALWAYS)
+	c.add_words(here())
+	c.add("-fstrict-aliasing")                      // here each field, element and header is read and written through a struct of its own, so that clang can tell them apart
+	c.add_flags(flags)
+	c.add("-I")
+	c.add(text_of(home, "/vm", ""))
+	c.add("-I")
+	c.add(at)
+	add_together(edit c)
+	c.add(out)
+	c.add(source)
+	if w.said.len > 0: c.add(try spoken_object(w.said, home, at, flags))
+	c.add_library(home)
+	c.add_objects(with, false)
+	if how.level >= 1: c.add("-mno-outline")
+	// Two neighbouring places that were just written one after the other can't be read as a pair until both have reached the memory, which costs about ten cycles
+	if sys_kind() != 2: c.add_words("-Xclang -target-feature -Xclang +ldp-aligned-only")
+	// The training run is another build in another place, whose functions have to have the same names. What is hardly ever run counts as much as the rest when clang
+	// asks if a function is small enough to be put where it is called
+	if any_starts(flags, "-fprofile-"):
+		c.add_words(HOT)
+		c.add("-Wl,-mllvm,-hot-callsite-threshold=8000")
+	// Most of the time for a large program goes into asking, for each thing that is read, whether it was read or written before. Without that it is built three to seven
+	// times as fast, and is as fast itself but for 1 % where a training run has said what is run often. So only that one waits for it. clang's cache doesn't count this
+	let quick = not any_starts(flags, "-fprofile-use")
+	if quick: c.add_words("-mllvm -enable-gvn-memdep=false -Wl,-mllvm,-enable-gvn-memdep=false")
+	if how.level >= 3:
+		c.add(how.lto)
+		c.add("-flto-jobs=2")
+		let mac = sys_kind() == 0
+		c.add(text_of("-Wl,-cache_path_lto," if mac else "-Wl,--thinlto-cache-dir=", with, "/lto-quick" if quick else "/lto"))
+		c.add_words("-Wl,-prune_after_lto,86400 -Wl,-max_relative_cache_size_lto,1" if mac else "-Wl,--thinlto-cache-policy=prune_after=86400s:cache_size=1%")
+		c.add(text_of("-DPROGRAM_BIN=\"", whole_name(bin), "\""))
+		var mark = copy("-DPROGRAM_MARK=\"")     // without it clang would take a program from its cache that has other bytes in it
+		mark.add_hex(marked(0xcbf29ce484222325, w.blob), 16)
+		mark.add('"')
+		c.add(mark)
+	c.add_words(setting("CC_MORE"))
+	c.set("TMPDIR", whole_name(temp))               // see `build` in runtime.lsr
+	let gives = try c.run()
+	sys_remove(temp)
+	if gives != 0: return stopped("clang didn't take the program", "")

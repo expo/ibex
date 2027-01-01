@@ -1,0 +1,192 @@
+// A regular expression as a function of its own, for the compiler: what that function does. How it is written down as C stands in matchers_c.lsr, and nothing of that is here.
+//
+// It does what the instructions of regex_code.lsr say, one after the other. They are taken as they are made, before `quicken`. What the interpreter of regex_run.lsr finds out at each
+// step is known here for each place in the code:
+// - whether anything gets there at all,
+// - whether there can be something by then that could be tried later. If not, nobody can ever want the old value of a register,
+// - whether the next character has just been looked at, so that it is known to fit.
+// A way that can be tried later is a choice, with a number.
+use cage
+use regex_sets
+use regex_code
+use regex_run
+
+const BYTES: u32 = 0                                    // what the text consists of: bytes, units, or units of which two can be one character
+const UNITS: u32 = 1
+const PAIRS: u32 = 2
+
+record Step:                                            // what is known about the instruction at this place
+	way: u8                                         // 0: nothing gets here. 1: with nothing that could be tried later. 2: maybe with something
+	aimed: bool                                     // something jumps here
+	fits: bool                                      // the next character is known to be one that it wants
+	_: u8
+	choice: u32                                     // the number of what can be tried later because of it, or NONE
+	to: u32                                         // R_CHAR, R_CHAR2, R_SET: where the ones end that are looked at together with it
+	look: u32                                       // R_END: the R_LOOK that it ends, or NONE
+sum Seek:                                               // how it finds the next place where a match can start
+	AtStart,                                        // it only fits at the start of the text
+	Never,                                          // it needs a character that this text doesn't have
+	Lit,                                            // some text is in every match
+	One(c: u32),                                    // it starts with this byte
+	OneOf,                                          // or with one of a set
+	Each                                            // nothing is known, so each place is tried
+record Plan:
+	kind: u32                                       // BYTES, UNITS or PAIRS
+	seek: Seek
+	steps: Step[+]
+	choices: u32                                    // how many
+
+fn is_choice(code: u32[], i: u32) -> bool:
+	match code[i]:
+		R_SPLIT, R_SPLIT2, R_SPLITF, R_SPLITG, R_LOOPC, R_LOOK: return true
+		R_GREEDY: return code[i + 3] == 0       // it can give back what it took
+		R_LAZY: return code[i + 2] > code[i + 1]
+		_: return false
+inline fn is_single(op: u32) -> bool: return op == R_CHAR or op == R_CHAR2 or op == R_SET
+
+// What gets where, until nothing new turns up.
+record Going: steps: Step[+], more: bool
+fn goes_to(edit g: Going, i: u32, way: u8):                // from one instruction on to the next
+	if g.steps[i].way >= way: return
+	g.steps[i].way = way
+	g.more = true
+fn jumps_to(edit g: Going, i: u32, way: u8):
+	g.steps[i].aimed = true
+	goes_to(edit g, i, way)
+fn ways_through(code: u32[]) -> Step[+]:
+	var g: Going
+	g.steps.add_many(code.len + 1, Step(way: 0, aimed: false, fits: false, choice: NONE, to: 0, look: NONE))
+	goes_to(edit g, 0, 1)
+	while g.more:
+		g.more = false
+		var i: u32 = 0
+		while i < code.len:
+			if g.steps[i].way != 0: one_through(edit g, code, i, g.steps[i].way)
+			i += length(code, i)
+	return take(edit g.steps)
+fn one_through(edit g: Going, code: u32[], i: u32, way: u8):
+	let next = i + length(code, i)
+	match code[i]:
+		R_END, R_FAIL: pass
+		R_JMP: jumps_to(edit g, code[i + 1], way)
+		R_SPLIT:
+			goes_to(edit g, next, 2)
+			jumps_to(edit g, code[i + 1], way)
+		R_SPLIT2:
+			jumps_to(edit g, code[i + 1], 2)
+			jumps_to(edit g, next, way)
+		R_IF:
+			goes_to(edit g, next, way)
+			jumps_to(edit g, code[i + 2], way)
+		R_SPLITF:
+			goes_to(edit g, next, 2)
+			jumps_to(edit g, code[i + 2], way)
+		R_SPLITG:
+			goes_to(edit g, next, 2)
+			jumps_to(edit g, code[i + 3], way)
+		R_SWITCH:
+			goes_to(edit g, next, way)
+			for to in code[i + 1..+256]:
+				if to != 0: jumps_to(edit g, to, way)
+		R_LOOPC:
+			jumps_to(edit g, next, 2)
+			jumps_to(edit g, code[i + 5], 2)
+		R_GREEDY, R_LAZY: jumps_to(edit g, next, 2 if is_choice(code, i) else way)
+		R_LOOK:
+			jumps_to(edit g, next, 2)
+			// What it has set is set back if something before it is tried later. So that has to be kept, unless it must not fit: then it is set back at once.
+			jumps_to(edit g, code[i + 2], way if code[i + 1] != 0 or not sets_any(code[next..<code[i + 2]]) else 2)
+		_: goes_to(edit g, next, way)
+fn sets_any(code: u32[]) -> bool:                       // whether this sets registers
+	var i: u32 = 0
+	while i < code.len:
+		match code[i]:
+			R_SAVE, R_RESET, R_SETPOS, R_SETCNT, R_INC: return true
+			_: i += length(code, i)
+	return false
+
+fn plan_of(p: Maker, s: Side, kind: u32) -> Plan:
+	read code = s.code
+	var o = Plan(kind:, seek: seek_for(s, kind), steps: ways_through(code), choices: 0)
+	var looks: u32[+]                               // those that haven't ended yet
+	var sure = NONE                                 // the set that the next character is in, as it was just looked at, or NONE
+	var i: u32 = 0
+	while i < code.len:
+		var next = i + length(code, i)
+		let op = code[i]
+		let was = NONE if o.steps[i].aimed else sure
+		sure = NONE
+		if op == R_END and looks.len > 0 and code[looks[looks.len - 1] + 2] == next: o.steps[i].look = looks.pop()
+		if o.steps[i].way == 0:
+			i = next
+			continue
+		if is_choice(code, i):
+			o.steps[i].choice = o.choices
+			o.choices += 1
+		match op:
+			R_LOOK: looks.add(i)
+			R_CHAR, R_CHAR2, R_SET:
+				o.steps[i].fits = was != NONE and is_just(p, code, i, was)
+				while kind != PAIRS and next < code.len and not o.steps[next].aimed and is_single(code[next]): next += length(code, next)
+				o.steps[i].to = next
+			R_PEEK:
+				o.steps[i].fits = was != NONE and same(p.sets[code[i + 1]], p.sets[was])
+				sure = was if o.steps[i].fits else code[i + 1]
+			R_IF, R_SPLITF, R_SPLITG: sure = code[i + 1]
+			_: pass
+		i = next
+	return o
+fn is_just(p: Maker, code: u32[], i, set: u32) -> bool: // whether it wants just what is in the set
+	if code[i] == R_SET: return same(p.sets[code[i + 1]], p.sets[set])
+	let f = few(p.sets[set])
+	return code[i] == R_CHAR and f.n == 1 and f.a == code[i + 1]
+fn seek_for(s: Side, kind: u32) -> Seek:
+	if s.start: return Seek.AtStart
+	// Text is looked for faster than a set, if it is more than one character, and then a match doesn't start far before it.
+	if s.lit.n >= (2 if s.filter else 1) and s.lit.hi - s.lit.lo <= 8:
+		for c in s.lit.c[0..<s.lit.n]:
+			if kind == BYTES and c > 255: return Seek.Never
+		return Seek.Lit
+	if not s.filter: return Seek.Each
+	let f = few(s.first)
+	return Seek.One(f.a) if kind == BYTES and f.n == 1 and f.a < 256 else Seek.OneOf
+
+// ---- sets as code compares with them
+
+record Ranges:
+	all: Span[+]                                    // in order, with a gap between any two
+	low, high: u32                                  // how many have a character below 256, and how many one from there on
+fn ranges_of(s: Chars) -> Ranges:
+	var o: Ranges
+	for c in 0..<256:
+		if not has(s, c): continue
+		let n = o.all.len
+		if n > 0 and o.all[n - 1].hi + 1 == c: o.all[n - 1].hi = c
+		else: o.all.add(Span(lo: c, hi: c))
+	o.low = o.all.len
+	for x in s.high:
+		let n = o.all.len
+		if n > 0 and o.all[n - 1].hi + 1 == x.lo: o.all[n - 1].hi = x.hi
+		else: o.all.add(x)
+		o.high += 1
+	return o
+// A table of 256 is quicker than more than two comparisons, and a search than more than six.
+inline fn wants_table(r: Ranges, kind: u32) -> bool: return r.low > 2 or kind != BYTES and wants_search(r)
+inline fn wants_search(r: Ranges) -> bool: return r.high > 6
+fn near_of(s: Chars, yes: bool) -> u8[32]:              // the bytes that are in there, or those that are not, as `next_byte` in regex_run.lsr wants them
+	var o: u8[32]
+	for c in 0..<256:
+		if has(s, c) == yes: o[(c >> 7) * 16 + (c & 15)] |= u8(1) << (c >> 4 & 7)
+	return o
+
+law ranges_say_the_same(words: u32[], x: u32):          // as the set that they are made of, and they are in order
+	if words.len > 60: return
+	var s: Chars
+	for i in 0..<words.len / 2: span(edit s, words[i * 2] & 1023, (words[i * 2] & 1023) + (words[i * 2 + 1] & 255))
+	let r = ranges_of(s)
+	var there, high: u32
+	for a, i in r.all:
+		assert a.lo <= a.hi and (i == 0 or r.all[i - 1].hi + 1 < a.lo)
+		if a.lo <= x & 1023 and x & 1023 <= a.hi: there += 1
+		if a.hi >= 256: high += 1
+	assert there == (1 if has(s, x & 1023) else 0) and high == r.high

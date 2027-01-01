@@ -1,0 +1,35 @@
+// Generators and asynchronous functions: going on, stopping, throwing, `return`, in each other, and used again.
+const say = (...a) => console.log(...a);
+const tried = f => { try { return f(); } catch (e) { return e && e.name ? e.name + ': ' + e.message.replace(/.*is not (iterable|a function).*/, 'not so').replace(/\.$/, '') : 'threw ' + String(e); } };
+function* count(n) { let got = 0; try { for (let i = 0; i < n; i++) got += (yield i) | 0; return 'done ' + got; } catch (e) { yield 'caught ' + e; return 'after'; } finally { say('finally', got); } }
+let g = count(3); say(JSON.stringify([g.next(9), g.next(1), g.next(2), g.next(3), g.next()]));
+g = count(3); g.next(); say(JSON.stringify([g.throw('x'), g.next(), g.next()])); g = count(3); g.next(); say(JSON.stringify([g.return(7), g.next()]));
+g = count(3); say(JSON.stringify(g.return(8)), JSON.stringify(g.next())); g = count(3); say(tried(() => g.throw(new TypeError('early'))), JSON.stringify(g.next()));
+function* stubborn() { try { yield 1; } finally { yield 2; yield 3; } } g = stubborn(); g.next(); say(JSON.stringify([g.return(5), g.next(), g.next(), g.next()]));
+function* over() { try { yield 1; } finally { return 'mine'; } } g = over(); g.next(); say(JSON.stringify(g.throw(1)));
+let self; function* busy() { say(tried(() => self.next()), tried(() => self.return(1))); yield 1; } self = busy(); self.next(); say(JSON.stringify(self.next()));
+// many registers, many kept values, and other kinds of values from some turn on
+function* wide(a, b, c) { let d = a + b, e = b + c, f = [d, e], h = { f }, i = 'i' + a, j = i + b, k = j + c, l = k.length, m = d * e, n = m - l, o = n + 1, p = o + 1, q = p + 1, r = q + 1, s = r + 1, t = s + 1, u = t + 1, v = u + 1, w = v + 1, x = w + 1, y = x + 1, z = y + 1, aa = z + 1, bb = aa + 1, cc = bb + 1, dd = cc + 1, ee = dd + 1, ff = ee + 1, gg = ff + 1; const got = yield [a, b, c]; yield got; return [d, e, f.length, h.f === f, i, j, k, l, m, n, o, p, q, r, s, t, u, v, w, x, y, z, aa, bb, cc, dd, ee, ff, gg].join(); }
+for (let r = 0; r < 50; r++) { g = wide(r, r + 1, r + 2); g.next(); const y = g.next({ r }).value; const z = g.next().value; if (r === 49) say(JSON.stringify(y), z); }
+function* sums() { let s = 0; while (true) { const x = yield s; if (x === undefined) return s; s += x; } } g = sums(); g.next(); for (let i = 0; i < 100; i++) g.next(i); say(JSON.stringify([g.next(0.5), g.next('t'), g.next([1]), g.next()]));
+// the prototype
+function* pr() { yield this === undefined || this === globalThis; } pr.prototype.extra = 5; say(pr().extra, Object.getPrototypeOf(pr()) === pr.prototype, pr() instanceof pr, tried(() => new pr()), [...pr.call(7)].join()); pr.prototype = null; say(Object.getPrototypeOf(pr()) === Object.getPrototypeOf(function* () { }.prototype));
+// yield*
+function* inner(n) { try { const a = yield 'i' + n; yield 'got ' + a; return 'r' + n; } finally { say('inner over'); } } function* outer() { const x = yield* inner(1); yield x; const y = yield* [1, 2]; yield String(y); const z = yield* { [Symbol.iterator]() { let i = 0; return { next(v) { return { done: i++ > 1, value: 'own ' + v }; }, return(v) { say('return', v); return { done: true, value: 'r' + v }; }, throw(e) { say('throw', e); return { done: false, value: 't' + e }; } }; } }; return z; }
+g = outer(); say(JSON.stringify([g.next(), g.next('A'), g.next('B'), g.next('C'), g.next(), g.next(), g.next('D'), g.next('E'), g.throw('F'), g.next('G'), g.next()])); g = outer(); for (let i = 0; i < 7; i++) g.next(i); say(JSON.stringify([g.return('R'), g.next()])); g = outer(); g.next(); say(JSON.stringify(g.return(4)));
+function* bad() { yield* { [Symbol.iterator]() { return { next() { return 5; } }; } }; } say(tried(() => bad().next())); function* bad2() { yield* 5; } say(tried(() => bad2().next())); function* bad3() { yield* { [Symbol.iterator]() { return 5; } }; } say(tried(() => bad3().next())); function* bad4() { yield* { [Symbol.iterator]: 5 }; } say(tried(() => bad4().next())); function* noThrow() { yield* { [Symbol.iterator]() { return { next() { return { done: false }; }, return() { say('closed'); return {}; } }; } }; } g = noThrow(); g.next(); say(tried(() => g.throw(1)));
+// async: one after the other, thousands that have come to their end, and some that never do
+const log = []; const nap = (x, how) => new Promise((a, b) => setTimeout(how ? b : a, 0, x));
+async function add(a, b) { const x = await a; const y = await b; return x + y; } async function fails(x) { try { await nap(x, 1); } catch (e) { return 'c' + e; } finally { log.push('f' + x); } } async function never() { await new Promise(() => { }); }
+async function* ticks(n) { try { for (let i = 0; i < n; i++) { const got = yield nap(i); if (got) log.push('got ' + got); } return 'end'; } finally { log.push('ticks over'); } }
+async function main() {
+  let s = 0; for (let i = 0; i < 3000; i++) { s = await add(s, i % 2 ? i : Promise.resolve(1)); if (i % 500 === 0) never(); } say(s);
+  say(await add('a', nap('b')), await fails('z'), await (async () => { try { await fails2(); } catch (e) { return e.message.replace(/.*is not (iterable|a function).*/, 'not so').replace(/\.$/, ''); } })()); async function fails2() { await null; throw new Error('two'); }
+  const t = ticks(3); say(JSON.stringify([await t.next(), await t.next('G'), await t.return('early'), await t.next()])); for await (const x of ticks(3)) { log.push(x); if (x === 1) break; } for await (const x of [nap(1), 2, nap(3)]) log.push('l' + x);
+  const u = ticks(5), all = [u.next(), u.next(), u.next(), u.return('q'), u.next()]; say(JSON.stringify(await Promise.all(all))); const w = ticks(2); await w.next(); say(await w.throw(new Error('in')).catch(e => e.message.replace(/.*is not (iterable|a function).*/, 'not so').replace(/\.$/, '')), JSON.stringify(await w.next()));
+  async function* deleg() { const r = yield* ticks(2); yield r; yield* [nap('p')]; const q = yield* { [Symbol.asyncIterator]() { let i = 0; return { next(v) { return Promise.resolve({ done: i++ > 0, value: 'o' + v }); }, return(v) { log.push('ret'); return { done: true, value: v }; } }; } }; return q; } const l = []; let r, d = deleg(); while (!(r = await d.next('N')).done) l.push(r.value); say(l.join(), r.value); d = deleg(); for (let i = 0; i < 5; i++) await d.next(); say(JSON.stringify(await d.return('X')));
+  const res = await Promise.all(Array.from({ length: 50 }, async (_, i) => { let x = i; for (let k = 0; k < i % 5; k++) x = await nap(x + 1); return i % 7 ? x : 'seven' + x; })); say(res.join());
+  say(await (async function (a, b = await_(a), ...c) { await null; return [a, b, c.length, arguments.length].join(); function await_(q) { return q; } })(1, undefined, 3, 4)); function await_(x) { return x * 2; }
+  const mix = await Promise.allSettled([add(1, 2), Promise.reject(new Error('r')), fails('k')]); say(JSON.stringify(mix.map(x => x.value || x.reason.message))); say(log.join());
+}
+main().catch(e => say('main threw', e.name, e.message.replace(/.*is not (iterable|a function).*/, 'not so').replace(/\.$/, '')));

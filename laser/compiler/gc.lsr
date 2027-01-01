@@ -1,0 +1,388 @@
+// What the collector needs from the compiled program. Collection happens only at polls: on the way back round a loop that allocates, and on entry to a function that does if it is
+// recursive or called by forEach and the like. Values that are alive across a poll, or across a call that can reach one, are kept in a stack of roots. Nothing moves, so they are
+// never read back.
+use say_over
+use say_fits
+use both
+use program
+use map
+use text
+use sort
+use ir
+use names
+use number
+use value
+use sets
+use found
+use an
+use asked
+use general
+use flow
+use bits
+use laid
+use em
+use fields
+use going
+use live
+use plans
+use turning
+use single
+
+const QUIET = "push pop shift unshift indexOf includes fill reverse sort set charCodeAt startsWith endsWith isArray now log error get has delete clear warn info debug hasOwnProperty hasOwn forEach some every find findIndex reduce" // built-in functions that make nothing
+
+fn makes_new(name: u8[]) -> bool:                // does this built-in function?
+	if starts_with(name, "Math.") or starts_with(name, "Number.is"): return false
+	var from = 0
+	for c, i in name:
+		if c == '.': from = i + 1
+	return not is_word(QUIET, name[from..<name.len])
+fn allocates(edit s: Em, p: Program, c: C, v: V) -> bool:
+	if s.asks(p, c, v) or s.ends(p, c, v): return true
+	let at = s.an.copies[c].at
+	read f = p.funcs[s.an.copies[c].f]
+	read x = f.vals[v]
+	match x.op:
+		Obj, Arr, NewCell, Cat, New, Class, Regex, Args, BigInt, Template, Key, Lit, Holey, Omit, CopyIn, ForIn, ArgCut, Gen, Await, AsyncIter, IterRec, IterCall, StepOver, Step, Steps: return true
+		Rest: return true                       // its list is made by whoever calls, or in here: either way each call makes one
+		Un(how): return how == Un.Str or s.an.bigs and s.an.said[at + v].ask != 0
+		Bin(how):
+			if s.an.bigs and s.an.said[at + v].ask != 0: return true
+			return how == Bin.Add and (s.an.vals[at + f.arg(v, 0)].may(STR) or s.an.vals[at + f.arg(v, 1)].may(STR))
+		Fun(g): return s.laid.env[g]
+		GetI:
+			let a = s.an.vals[at + f.arg(v, 0)]
+			return a.may(STR) or not s.an.vals[at + f.arg(v, 1)].only(STR) and s.an.some_is(a, LITS)
+		SetI:
+			let a = s.an.vals[at + f.arg(v, 0)]
+			for i in 0..<s.an.many(a):
+				if s.an.objs[s.an.at(a, i)].is_dict(): return true
+			return false
+		IterAt:
+			let a = s.an.vals[at + f.arg(v, 0)]
+			for i in 0..<s.an.many(a):
+				let k = s.an.kind(s.an.at(a, i))
+				if k.sort == Sort.Map or k.sort == Sort.It and k.a == 2: return true
+			return a.may(STR)
+		Call:
+			let i = s.an.copies[c].calls.find(v) else: return false
+			for b in s.an.copies[c].calls.entries[i].value.natives:
+				if s.an.many(b.out) == 1 and s.is_borrowed(s.an.at(b.out, 0)): continue
+				if makes_new(s.an.names.texts.entries[b.name].key): return true
+			return false
+		_: return false
+fn ends(s: Em, p: Program, c: C, v: V) -> bool:         // does the interpreter always take over here and do the rest of the function, whatever that is?
+	return s.an.said[s.an.copies[c].at + v].error != 0 and (s.an.copies[c].general or not is_cold(p, s.an, s.an.copies[c].f, v))
+fn runs_block(s: Em, c: C, b: B) -> bool: return s.an.went[s.an.copies[c].blocks + b] & EXEC != 0
+fn stuck(s: Em, p: Program, c: C) -> bool:              // compiled code does not get to the end of one of its blocks, as far as anyone knows, and not because the training run did not get there either. Then the interpreter goes on from there
+	let i = s.an.copies[c].f
+	read f = p.funcs[i]
+	for b in f.order:
+		if not s.runs_block(c, b): continue
+		match f.blocks[b].term:
+			Jump(to):
+				if can_go(s.an, f, c, b, to): continue
+			Br(on, yes, no):
+				if can_go(s.an, f, c, b, yes) or can_go(s.an, f, c, b, no): continue
+			Ret(x):
+				if not s.an.vals[s.an.copies[c].at + x].is_none(): continue
+			_: continue
+		var cold = false
+		for v in f.blocks[b].ins: cold = cold or is_cold(p, s.an, i, v)
+		if s.an.copies[c].general or not cold: return true
+	return false
+fn places_of(f: Func) -> u32[+]:                        // by block: where it stands in the order, or NONE
+	var at = table(f.blocks.len, NONE)
+	for b, i in f.order: at[b] = i
+	return at
+// Whether a call of this function can take long. Then the interpreter may have to do the rest of it at any guess that turns out wrong, and it creates things where compiled code
+// doesn't. Without a collection in all that time a program runs out of memory that it does not need. So whoever calls it in a loop polls there.
+fn can_last(f: Func) -> bool:
+	let at = places_of(f)
+	for b in f.order:
+		for q in f.blocks[b].preds:
+			if at[q] != NONE and at[q] >= at[b]: return true
+	for x in f.vals:
+		match x.op:
+			Call, New, SuperCall: return true
+			_: pass
+	return false
+fn asks(edit s: Em, p: Program, c: C, v: V) -> bool:    // does the interpreter do this one, which can collect?
+	read f = p.funcs[s.an.copies[c].f]
+	if is_turn(f, v): return is_step(f.vals[v].op)
+	if not can_run(f.vals[v].op): return false
+	return s.an.said[s.an.copies[c].at + v].ask != 0 or s.tests_of(p, c, v).alone
+fn callees(s: Em, c: C, v: V) -> C[+]:                  // the copies that an operation can get to
+	let i = s.an.copies[c].calls.find(v) else: return []
+	return s.reached(s.an.copies[c].calls.entries[i].value)
+fn reached(s: Em, k: Call) -> C[+]:
+	var l, all: C[+]
+	add_targets(edit l, k)
+	for c in l:
+		all.add(c)
+		all.add_all(s.closer[c])
+	return all
+fn some_in(l: C[], is: bool[]) -> bool:
+	for c in l:
+		if is[c]: return true
+	return false
+
+fn plan_waits(edit s: Em, p: Program):
+	let many = s.an.copies.len
+	var calls: C[+][+]                              // by copy: what it can get to
+	for c in 0..<many:
+		calls.add([])
+		if not s.ran[c]: continue
+		for k in s.an.copies[c].calls.entries: calls[c].add_all(s.reached(k.value))
+	s.gc.cyclic = s.find_cycles(p, calls)
+	var sorts = table(many, false)
+	for c in 0..<many:
+		if not s.ran[c]: continue
+		for k in s.an.copies[c].calls.entries:
+			for b in k.value.natives:
+				read name = s.an.names.texts.entries[b.name].key
+				if ends_with(name, ".sort"): sorts[c] = true
+	spread_to_callers(calls, edit sorts)
+	s.gc.sorts = take(edit sorts)
+	var lasts: bool[+]                              // by function
+	for f in p.funcs: lasts.add(can_last(f))
+	// What waits is kept by the collector, and running it is a chance to collect.
+	var allocs, reaches: bool[+]
+	var by_block = table(s.an.went.len, false)      // whether it allocates by itself
+	for c in 0..<many:
+		let i = s.an.copies[c].f
+		allocs.add(s.ran[c] and (stops(p.funcs[i]) or s.stuck(p, c) or c != 0 and lasts[i]))
+		reaches.add(s.ran[c] and (stops(p.funcs[i]) or s.stuck(p, c) or lasts[i]))
+		if not s.ran[c]: continue
+		for b in p.funcs[i].order:
+			if not s.runs_block(c, b): continue
+			for v in p.funcs[i].blocks[b].ins:
+				if s.allocates(p, c, v): by_block[s.an.copies[c].blocks + b] = true
+				if s.asks(p, c, v) or s.ends(p, c, v): reaches[c] = true
+			if by_block[s.an.copies[c].blocks + b]: allocs[c] = true
+	spread_to_callers(calls, edit allocs)
+	// What a built-in function calls is the body of a loop that has no way back to poll on.
+	var called = table(many, false)
+	for c in 0..<many:
+		if not s.ran[c]: continue
+		for k in s.an.copies[c].calls.entries:
+			for b in k.value.natives:
+				for t in b.calls:
+					called[t.copy] = true
+					if t.fast != NONE: called[t.fast] = true
+	// The general copy that takes over from one of these is that body then, and whoever calls has to keep what it holds.
+	for is, c in copy(called):
+		let g = stand_in(p, s.an, c) if is else NONE
+		if g == NONE: continue
+		called[g] = true
+		if allocs[g]: reaches[c] = true
+	for c in 0..<many:
+		s.gc.polls.add([])
+		s.gc.entry.add(s.ran[c] and allocs[c] and (called[c] or s.gc.cyclic[c]))
+		if not s.ran[c]: continue
+		s.gc.polls[c] = s.find_polls(p, c, by_block, allocs)
+		if s.gc.entry[c] or s.gc.polls[c].len > 0: reaches[c] = true
+	spread_to_callers(calls, edit reaches)
+	s.gc.allocs = take(edit allocs)
+	s.gc.reaches = take(edit reaches)
+fn spread_to_callers(calls: C[+][], edit is: bool[]):   // who calls one of these is one as well
+	var all: Row[C][+]
+	for l, c in calls:
+		for x in l: all.add(Row(of: x, x: c))
+	let by = rows(calls.len, all)
+	var todo: C[+]
+	for yes, c in is:
+		if yes: todo.add(c)
+	while todo.len > 0:
+		let c = todo.pop()
+		for x in by.items[by.from[c]..<by.from[c + 1]]:
+			if is[x]: continue
+			is[x] = true
+			todo.add(x)
+fn find_polls(s: Em, p: Program, c: C, by_block, allocs: bool[]) -> Edge[+]:
+	read f = p.funcs[s.an.copies[c].f]
+	let first = s.an.copies[c].blocks
+	let at = places_of(f)
+	var polls: Edge[+]
+	var makes: bool[+]                              // by block, once there is a loop
+	for b in f.order:
+		let l = after(f.blocks[b])
+		for t, i in l.to[0..<l.many]:
+			if s.an.went[first + b] & LEFT << i == 0 or at[t] > at[b]: continue
+			if makes.len == 0:
+				makes = copy(by_block[first..+f.blocks.len])
+				var asks = table(f.vals.len, false)
+				for k in s.an.copies[c].calls.entries: asks[k.key] = some_in(s.reached(k.value), allocs)
+				for x in f.order:
+					for v in f.blocks[x].ins: makes[x] = makes[x] or asks[v]
+			var walk = walk_in(f)
+			walk.begin()
+			walk.visit(t)
+			walk.todo.cut(0)
+			walk.visit(b)
+			var found = makes[t] and s.runs_block(c, t)
+			while walk.todo.len > 0:
+				let x = walk.todo.pop()
+				found = found or makes[x] and s.runs_block(c, x)
+				for q in f.blocks[x].preds: walk.visit(q)
+			if found: polls.add(Edge(from: b, to: t))
+	return polls
+fn find_cycles(s: Em, p: Program, calls: C[+][]) -> bool[+]: // which copies can end up calling themselves, or the one that takes over from them
+	var next: C[+][+]
+	for l, c in calls:
+		next.add(copy(l))
+		let g = stand_in(p, s.an, c) if s.ran[c] else NONE
+		if g != NONE: next[c].add(g)
+	var is = table(calls.len, false)
+	var seen = table(calls.len, 0)                  // when it was first seen, counted from 1
+	var low = table(calls.len, 0)
+	var open = table(calls.len, false)
+	var at = table(calls.len, 0)                    // how many of those behind it are done
+	var stack, path: C[+]
+	var turn = 0
+	for first in 0..<calls.len:
+		if seen[first] != 0: continue
+		path.add(first)
+		while path.len > 0:
+			let c = path[path.len - 1]
+			if at[c] == 0 and seen[c] == 0:
+				turn += 1
+				seen[c] = turn
+				low[c] = turn
+				open[c] = true
+				stack.add(c)
+			if at[c] < next[c].len:
+				let x = next[c][at[c]]
+				at[c] += 1
+				if x == c: is[c] = true
+				if seen[x] == 0: path.add(x)
+				else if open[x]: low[c] = min(low[c], seen[x])
+				continue
+			path.pop()
+			if path.len > 0:
+				let up = path[path.len - 1]
+				low[up] = min(low[up], low[c])
+			if low[c] != seen[c]: continue
+			let alone = stack[stack.len - 1] == c
+			while true:
+				let x = stack.pop()
+				open[x] = false
+				if not alone: is[x] = true
+				if x == c: break
+	return is
+
+// ---- what a function keeps from the collector
+
+fn is_kept(s: Em, v: V) -> bool:                        // can it be the only way to an object?
+	if v == s.listed: return false
+	let a = s.in_use(v)
+	return (s.reps[v] == Rep.R or s.reps[v] == Rep.V) and (a.may(STR) or a.objs != 0)
+fn find_roots(edit s: Em, p: Program):                  // each value of the current function that needs a place gets one
+	let c = s.c
+	read f = p.funcs[s.f]
+	read flow = s.flows[s.f]
+	var need = table(f.vals.len, false)
+	// What the interpreter would need counts as well. A value that only knows more about another is the same object.
+	for b in f.order:
+		if not s.runs_block(c, b): continue
+		for v in f.blocks[b].ins:
+			if not s.asks(p, c, v) and not some_in(s.callees(c, v), s.gc.reaches): continue
+			for i in s.live.after[v].from..<s.live.after[v].to:
+				let x = s.live.items[i]
+				let k = s.late.find(x) else: NONE
+				if k == NONE:
+					if s.is_kept(x): need[s.flows[s.f].root(x)] = true
+				else:
+					for y in s.late.entries[k].value:
+						if s.is_kept(y): need[s.flows[s.f].root(y)] = true
+			if not s.calls_back(c, v): continue
+			for a in f.args[f.vals[v].from..+f.vals[v].many]:
+				if s.is_kept(a.v): need[s.flows[s.f].root(a.v)] = true
+	for e in s.gc.polls[c]:
+		for i in s.live.start[e.to].from..<s.live.start[e.to].to:
+			let x = s.live.items[i]
+			if s.is_kept(x): need[s.flows[s.f].root(x)] = true
+	s.slots = 0
+	for is, v in need:
+		s.roots.add(s.slots if is else NONE)
+		if is: s.slots += 1
+	s.say.rooted = s.slots
+fn calls_back(s: Em, c: C, v: V) -> bool:               // is it a built-in function that calls the program?
+	let i = s.an.copies[c].calls.find(v) else: return false
+	for b in s.an.copies[c].calls.entries[i].value.natives:
+		if b.calls.len > 0: return true
+	return false
+fn slot(edit s: Em) -> u32:                             // a place for something that only this piece of C knows about
+	s.slots += 1
+	return s.slots - 1
+fn keep_in(edit s: Em, slot: u32, x: Ex):
+	if s.say.speaks: return s.say_root(slot, x)
+	if x.rep == Rep.R: s.w([n(slot), x.e], "ROOT($, $);")
+	if x.rep == Rep.V: s.w([n(slot), x.e], "ROOT($, ref_of($));")
+fn kept_slot(edit s: Em) -> u32: return s.slot() if s.gc.reaches[s.c] else NONE // the same for the entries of a Map that something goes over, if a collection can happen meanwhile
+fn keep_store(edit s: Em, slot: u32, m, d: Text):
+	if s.say.speaks: return s.say_keep(slot, m, d)
+	if slot != NONE: s.w([n(slot), m, d], "ROOT($, STORE_OF($, $));")
+
+// ---- how large each object is, and what it refers to
+
+const MAP_ROOM = "return 32 + MAP_BYTES(MAP(r)->data == r + 32 ? MAP(r)->cap : MAP(r)->l.cap);"
+fn write_tracing(edit s: Em):
+	s.line("extern u32 LOST;\nvoid lost_view(u32 r);\nstatic u64 size_of(u32 r) {\nu32 h = HDR(r);\nif (h < 2) return UP8(8 + ((u64)LEN(r) << h));\nif (h == STORE) return 16 + MAP_BYTES(LEN(r));\nswitch (h) {")
+	for o in 0..<s.an.objs.len: s.write_size(o)
+	s.line("}\nreturn 0;\n}\nstatic void trace(u32 r) {\nswitch (HDR(r)) {\ncase STORE: mark(link_of(r - 16)); break;")
+	for o in 0..<s.an.objs.len: s.write_trace(o)
+	s.line("default: break;\n}\n}\nstatic void mark_globals(void) {")
+	for x in s.sorted_statics():
+		if x.mem == Mem.R: s.w([x.name], "mark($);")
+		if x.mem == Mem.V: s.w([x.name], "mark(ref_of($));")
+	s.line("}")
+fn write_size(edit s: Em, o: O):
+	let h = n(o + KIND0)
+	let general = s.an.objs[o].general
+	let size = n(s.laid.sizes[o])
+	let k = s.an.kind(o)
+	match k.sort:
+		Arr:
+			if general: s.w([h, h, n(size_of(s.laid.elems[o].mem))], "case $: case $ + 3 * NKINDS: return 16 + (ARR(r)->data == r + 16 ? UP8((u64)ARR(r)->cap * $) : 0);")
+			else: s.w([h, size], "case $: return $;")
+		Ta: s.w([h, n(SIZES[k.n])], "case $: return 16 + (TA(r)->data == r + 16 ? UP8((u64)LEN(r) * $) : 0);")
+		Cell, It: s.w([h], "case $: return 16;")
+		Map, Set: s.w([h, s.t(MAP_ROOM)], "case $: $")
+		Lit, Inst:                              // the second one is frozen
+			if general: s.w([h, h, s.t(MAP_ROOM)], "case $: case $ + 2 * NKINDS: $")
+			else: s.w([h, h, size], "case $: case $ + 2 * NKINDS: return $;")
+		_: s.w([h, size], "case $: return $;")
+fn write_trace(edit s: Em, o: O):
+	let h = n(o + KIND0)
+	read b = s.an.objs[o]
+	if b.is_dict(): return s.w([h, h], "case $: case $ + 2 * NKINDS: if (MAP(r)->data != r + 32) use_lines(MAP(r)->data - 16, 16 + MAP_BYTES(MAP(r)->cap)); for (u32 i = 0, n = LEN(r); i < n; i++) { mark(ref_of(ENT(r)[i].key)); mark(ref_of(ENT(r)[i].val)); } break;")
+	match b.kind.sort:
+		It: s.w([h], "case $: mark(IT(r)->map); mark_root(STORE_OF(IT(r)->map, IT(r)->data)); break;")
+		Map, Set: s.w([h], "case $: if (MAP(r)->data != r + 32) use_lines(MAP(r)->data - 16, 16 + MAP_BYTES(MAP(r)->cap)); for (u32 i = 0, n = LEN(r); i < n; i++) { mark(ref_of(ENT(r)[i].key)); mark(ref_of(ENT(r)[i].val)); } break;")
+		Ta: s.w([h], "case $: if (UNLIKELY(LOST)) lost_view(r); mark(TA(r)->pad); break;")
+		Cell:
+			let m = s.laid.elems[o].mem
+			if m == Mem.R: s.w([h], "case $: mark(*(u32 *)(H + r + 8)); break;")
+			if m == Mem.V: s.w([h], "case $: mark(ref_of(*(u64 *)(H + r + 8))); break;")
+		Func:
+			var l: Text[+]
+			for c in copy(s.laid.caps[o]): s.mark_at(c.mem, c.off, edit l)
+			if l.len > 0: s.w([h, s.listed(l, " ")], "case $: $ break;")
+		Arr, Inst, Lit, Err:
+			if b.is_array(): return s.trace_array(o)
+			var l: Text[+]
+			for i in 0..<s.an.objs[o].props.entries.len:
+				let f = s.laid.fields[s.laid.at[o] + i]
+				s.mark_at(f.mem, f.off, edit l)
+			let ice = s.e([h], "case $ + 2 * NKINDS: ") if bit(s.an.sort_of(o)) & (INSTS | LITS) != 0 else Text.None
+			if l.len > 0: s.w([h, ice, s.listed(l, " ")], "case $: $$ break;")
+		_: pass
+fn mark_at(edit s: Em, m: Mem, off: u32, edit l: Text[+]):
+	if m == Mem.R: l.add(s.e([n(off)], "mark(*(u32 *)(H + r + $));"))
+	if m == Mem.V: l.add(s.e([n(off)], "mark(ref_of(*(u64 *)(H + r + $)));"))
+fn trace_array(edit s: Em, o: O):
+	let h = n(o + KIND0)
+	let m = s.laid.elems[o].mem
+	s.w([h, h, n(size_of(m))], "case $: case $ + 3 * NKINDS: if (ARR(r)->data != r + 16) use_lines(ARR(r)->data, (u64)ARR(r)->cap * $);")
+	if m == Mem.R or m == Mem.V or m == Mem.G: s.w([s.mtype(m), s.tag(m), s.t("ref_of(x)" if m == Mem.V else "x")], "for (u32 i = 0, n = LEN(r); i < n; i++) { $ x = get_$(ARR(r)->data, i); mark($); }")
+	s.line("break;")

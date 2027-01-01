@@ -1,0 +1,89 @@
+// The files of a program: the first one and all that it names with `from "./a"`, in the order in which they run. linked.lsr makes one program of them.
+use text
+use ir
+use commands
+
+extern fn front_makes(source, name: u8[], flags: u32) -> u64 // calls the parser. How long the answer is
+extern fn front_names(source, name: u8[]) -> u64        // the same for the files that a file names, each with a 0 behind it
+extern fn front_gives(edit to: u8[]) -> bool            // the answer: the program as bytes, or if this says false what is wrong with it
+const SEVERAL = 2                                       // for front_makes: see stage_front.lsr
+
+record Source:
+	path, text: u8[+]
+	aims: u32[+]                                    // for each file that it names which one of `found` that is. NONE for what is no file of the program, like "node:fs"
+record Gathered:
+	found: Source[+]                                // in the order in which they were found
+	order: u32[+]                                   // and in which they run: the ones that a file needs come before it
+fn folder_of(path: u8[]) -> u8[+]:                      // with the / at its end, or ""
+	var n = path.len
+	while n > 0 and path[n - 1] != '/': n -= 1
+	return copy(path[0..<n])
+// As `./a` can mean a.js, a.ts, a/index.js and so on. In TypeScript `./a.js` can mean a.ts, which will have become a.js by the time that it runs.
+const ENDS = ".js .mjs .jsx .ts .tsx .mts /index.js /index.mjs /index.jsx /index.ts /index.tsx"
+fn there(before, ends: u8[]) -> u8[+]:                  // the first file that is called so, or ""
+	for p in split(ends, " "):
+		let name = text_of(before, ends[p.from..<p.to], "")
+		if is_there(name): return whole_name(name)
+	return copy("")
+fn resolved(path: u8[]) -> u8[+]:                       // or "" if there is no such file
+	if is_there(path): return whole_name(path)
+	let name = there(path, ENDS)
+	if name.len > 0: return name
+	for p in split(".js .jsx .mjs", " "):
+		read end = ".js .jsx .mjs"[p.from..<p.to]
+		if ends_with(path, end): return there(path[0..<path.len - end.len], ".ts .tsx .mts")
+	return copy("")
+fn gather(edit g: Gathered, path, name: u8[]) -> u32 or Stop: // gives its number in `found`. name: what to call it
+	for x, i in g.found:
+		if x.path == path: return i
+	var text = try file(path)
+	if not is_utf8(text): return stopped(name, ": this is no text in UTF-8")
+	var names: u8[+]
+	names.add_many(u32(front_names(text, path)), 0)
+	front_gives(edit names)
+	let me = g.found.len
+	g.found.add(Source(path: copy(path), text: take(edit text)))
+	for p in split(names, "\0"):
+		if p.to == names.len: break
+		read to = names[p.from..<p.to]
+		if not starts_with(to, "./") and not starts_with(to, "../") and not starts_with(to, "/"):
+			g.found[me].aims.add(NONE)
+			continue
+		let other = resolved(text_of(folder_of(path) if not starts_with(to, "/") else copy(""), to, ""))
+		if other.len == 0: return stopped(text_of(name, ": there is no file ", to), "")
+		let k = try gather(edit g, other, other)
+		g.found[me].aims.add(k)
+	g.order.add(me)
+	return me
+fn parse(name: u8[], script: bool, edit answer: u8[+]) -> bool or Stop: // the whole program goes to the parser. Was it one? `answer` is the program, or what is wrong
+	var g = Gathered()
+	try gather(edit g, whole_name(name), name)
+	if not of_several(g.found[0].aims):
+		answer.add_many(u32(front_makes(g.found[0].text, name, u32(script))), 0)
+		return front_gives(edit answer)
+	if script: return stopped(name, ": a script can't import anything")
+	var place: u32[+]                               // of each file among those that run
+	place.add_many(g.found.len, 0)
+	for k, i in g.order: place[k] = i
+	// Between two files there are zeros, as behind the last one: the parser looks further than where it is
+	var all, list: u8[+]
+	for k in g.order:
+		read x = g.found[k]
+		if all.len > 0: all.add_many(64, 0)
+		list.add_number(all.len)
+		list.add(' ')
+		all.add_all(x.text)
+		list.add_number(all.len)
+		list.add(' ')
+		for a in x.aims:
+			list.add_number(place[a] + 1 if a != NONE else 0)
+			list.add(' ')
+		list.add('|')
+		list.add_all(name if k == 0 else x.path)
+		list.add('\n')
+	answer.add_many(u32(front_makes(all, list, SEVERAL)), 0)
+	return front_gives(edit answer)
+fn of_several(aims: u32[]) -> bool:
+	for a in aims:
+		if a != NONE: return true
+	return false

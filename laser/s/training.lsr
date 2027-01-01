@@ -1,0 +1,592 @@
+// The notes of a training run: what each value of a program was, for the next build of it. `cc X.js --record FILE` runs the program in an interpreter that is built with -DREC. There the
+// bytecode has a NOTE behind everything that the compiler wants to know, with the number of its place. At the end all is written as text, in `s_rec_out`, a line for each thing.
+//
+// **Places.** A place is a value of the program: which function, and which value in there. An object is called after the first place that had it, an instance after its class. So the notes
+// have to know an object again. Nothing is collected in such a run, and nothing moves, so it is known by where it lies (`Things.first`).
+//
+// **Nothing here runs the program, or stops it,** and nothing in the heap changes but for what a look at it makes: the prototype of a function, the text of a number.
+//
+// C has one `Training`, all zeros at first, and hands it to each `pub fn` here (vm/training.c). No other build has one, so it is no part of the cage.
+use map
+use text
+use cage
+use heap
+use dict
+use props
+use names
+use loop
+use objects
+use elements
+use maps
+use classes
+use layouts
+use runtime
+use names_of
+use iter as i
+use lines
+use olds
+use sums
+
+record Watched:                                           // a value that is noted
+	plain reg: u32                                  // the register that it is in, or ONLY_RAN
+	copies: bool                                    // another object gets all that this one has, so the names of its properties count
+	unfit: bool                                     // some name isn't fit for the notes, or there are too many: then none is written
+	gaps: bool                                      // a list from here was not filled from its start on, even if nothing is missing in the end
+	_: u8
+	names: Called[+]                                // what texts it was, and the names of its properties if `copies`
+	seen: Values
+record Called: plain from, plain n: u32                 // a piece of `Notes.words`. A copy, as a text that nobody else has grows in its place
+const ONLY_RAN = 0xffff
+const MOST_NAMES = 160
+const MOST_THINGS = 200
+record Values:                                            // what was there, at one place or in many things of one kind
+	plain bits: u32                                 // FOR_TRUE and so on in layouts.lsr, and two bits for undefined and null
+	real, nan, minus, more: bool                    // no whole number, NaN, -0, and something that `things` doesn't say
+	plain times: u64
+	lo, hi: f64                                     // of all numbers but NaN
+	plain things: u64[+]                            // what objects, each once: a letter in the highest 8 bits, and two numbers of 24 and 32 bits
+record Things:                                          // how objects are called
+	plain who: u64[+]                               // each place: its function in the upper half, its value in the lower one
+	plain first: u32[+]                             // for each 8 bytes of the heap the place that first had what begins there, and 0 if none had. Places count from 1
+	classes: Classes
+	read: u64                                       // what JSON.parse has just made. All of it is called after the place of the call
+record Class_:                                          // a class of the source
+	plain proto: u32                                // the prototype, of the last one that this class made
+	hung: bool                                      // it got something later that has no name for the notes
+	plain symbols: u8                               // 1: and a symbol that nobody knows, 2: that has more than a value
+	_: u16
+	late: Late[+]                                   // what it got after it was made
+record Late: plain name: u32, acc: bool, _: u8[3]       // acc: a setter or something read-only, so that it has a say when an object gets such a property
+record Expression: plain flags: u32, plain src: u16[+]  // a regular expression
+record Ran: times: u64[2]                               // on texts of bytes, and on others
+record Notes:
+	things: Things
+	places: Watched[+]
+	plain words: u8[+]
+	// What the program puts into properties of objects: of those of a class by the class, else by the place that made the object. And what functions take along from around them, by the
+	// function and the number of it. Which one of these it is stands in the upper half of the key: a class, or one of these numbers with OF_PLACE or CARRIED. In the lower half stands the name.
+	fields: Map[u64, Values]
+	classes: Class_[+]
+	by_proto: Map[u32, u32]                         // which class made this prototype
+	plain last_proto, plain last_class: u32         // the last one that was asked for
+	grew: bool                                      // an element was just put behind the last one of a list
+	_: u8[7]
+	pairs: Map[u64, bool]                           // a class in the upper half and a name in the lower one: an object of that class got such a getter or setter of its own
+	added: Map[u32, bool]                           // names that the program puts on what is built in
+	globals: Map[u32, bool]                         // and on the global object
+	expressions: Map[Expression, Ran]
+// A `pub fn` looks at each list of a record that it gets, whether it lies apart from the machine. With the twenty lists of `Notes` that took longer than to note a value. Here it is one list.
+record Training: notes: Notes[+]                        // one from `s_rec_start` on
+const OF_PLACE: u32 = 0x40000000
+const CARRIED: u32 = 0x80000000
+const MOST_FRESH = 32                                   // an object with more properties isn't one that the compiler makes a layout for
+const IS_UNDEFINED: u32 = 1
+const IS_NULL: u32 = 2
+const PLAIN_LAST: f64 = 9007199254740992                // from here on not every whole number is a float
+
+// ---- what an object is called
+
+inline fn first_had(o: Things, r: u32) -> plain u32:
+	let i = r >> 3
+	return o.first[i] if i < o.first.len else 0
+fn set_first(edit o: Things, r, plain at: u32):
+	let i = r >> 3
+	if i >= o.first.len: o.first.add_many(max(i + 1, min(o.first.len * 2, 1 << 29)) - o.first.len, 0)
+	o.first[i] = at
+inline fn thing_(letter: u8, plain a, plain b: u32) -> plain u64: return u64(letter) << 56 | u64(a) << 32 | b
+fn call_all(edit m: Cage, edit o: Things, r0, plain at: u32):  // a list of what is still to do, as JSON can be as deep as it likes
+	quiet
+	var todo: u32[+]
+	todo.add(r0)
+	while todo.len > 0:
+		let r = todo.pop()
+		let h = low(m.h, r, 0)
+		if h != G_ARR and h != G_OBJ or first_had(o, r) != 0: continue
+		set_first(edit o, r, at)
+		for i in 0..<count_of(m, r):
+			let y = list_word(m, r, i) if h == G_ARR else entry(m.h, r, i).val
+			if thing(y) and low(m.h, at_of(y), 0) > 1: todo.add(at_of(y))
+inline fn list_word(m: Cage, r, plain i: u32) -> u64: return m.h.b[u64(high_of(m.h, r, 1)) + u64(i) * 8..+8] as u64 held by r     // element i of a G_ARR
+// at: the place that has it now, or 0 if it is only found in something else.
+// C: a class. F: another function of the program. I: an instance. T: a typed array or a view. Then O, A, M and S for an object, a list, a Map and a Set, and X for anything else, with the
+// place that it is called after. An X without one is nothing that the compiler knows more about.
+fn name_thing(edit m: Cage, edit o: Things, x: u64, plain at: u32) -> plain u64:
+	quiet
+	let r = i_body(edit m, x)
+	let h = low(m.h, r, 0)
+	if h == G_FUNC: return function_called(edit m, edit o, r)
+	if h == G_OBJ:
+		let p = above_of(edit m, r)
+		let c = class_of_proto(o, p)
+		if c != NONE: return thing_('I', 0, c)
+	let what = what_at(m, r)
+	// One of a class of the program, as a Buffer, has a form that compiled code does not know.
+	if what == K_TA and not is_mine(m, r) and (m.h.b[r..+24] as View).props != 0: return thing_('X', h & 0xffffff, 0)
+	if what == K_TA: return thing_('T', m.kinds[head(m, r)].sub, 0)
+	if h == G_VIEW: return thing_('T', 12, 0)
+	var first = first_had(o, at_of(x))
+	if first == 0: first = first_had(o, r)
+	if first == 0:
+		if at == 0: return thing_('X', 0, 0)            // in a list, and no place of the program has had it
+		first = at
+		if x == o.read:
+			o.read = 0
+			call_all(edit m, edit o, r, at)
+	set_first(edit o, at_of(x), first)
+	set_first(edit o, r, first)
+	let who = o.who[first - 1]
+	let letter: u8 = 'O' if h == G_OBJ else 'A' if h == G_ARR or h == G_ARRX else 'M' if h == G_MAP else 'S' if h == G_SET else 'X'
+	return u64(letter) << 56 | who
+inline fn class_of_proto(o: Things, p: u32) -> plain u32: return o.classes.protos.get_or(p, NONE) if p != 0 else NONE
+fn function_called(edit m: Cage, edit o: Things, r: u32) -> plain u64:
+	quiet
+	let f = high_of(m.h, r, 0)
+	if fn_at(m, f).sort & S_CLASS == 0: return thing_('F', 0, f)
+	let c = o.classes.by[f]
+	if c == NONE: return thing_('X', 0, 0)
+	let p = get(edit m, text_at(r), PROTOTYPE) else: UNDEFINED
+	if i_is_object(edit m, p): o.classes.protos.set(i_body(edit m, p), c)
+	return thing_('C', 0, c)
+
+// ---- what a value is
+
+inline fn saw(edit m: Cage, edit o: Things, edit s: Values, x: u64, plain at: u32):
+	s.times += 1
+	if number(x): return saw_number(edit s, of_bits(x))
+	saw_other(edit m, edit o, edit s, x, at)
+inline fn saw_number(edit s: Values, d: f64):
+	if s.bits & FOR_NUMBER == 0:
+		s.bits |= FOR_NUMBER
+		s.lo = inf
+		s.hi = -inf
+	if d != d:
+		s.nan = true
+		return
+	if d == 0 and bits(d) != 0: s.minus = true
+	if d != trunc(d) or abs(d) > PLAIN_LAST: s.real = true
+	if d < s.lo: s.lo = d
+	if d > s.hi: s.hi = d
+fn saw_other(edit m: Cage, edit o: Things, edit s: Values, x: u64, plain at: u32):
+	quiet
+	if x == HOLE: s.bits |= FOR_HOLE
+	else if x >= TAGB: s.bits |= FOR_TRUE if x & LOW != 0 else FOR_FALSE
+	else if at_of(x) < 2: s.bits |= IS_NULL if at_of(x) == 1 else IS_UNDEFINED
+	else if low(m.h, at_of(x), 0) < 2: s.bits |= FOR_TEXT
+	else if low(m.h, at_of(x), 0) == G_BIG: s.more = true   // no object: it can be false, and two of them can be equal
+	else if not s.more:
+		let t = name_thing(edit m, edit o, x, at)
+		for y in s.things:
+			if y == t: return
+		if s.things.len == MOST_THINGS: s.more = true
+		else: s.things.add(t)
+inline fn saw_any(s: Values) -> bool: return s.times > 0 or s.more or s.bits != 0
+
+// ---- names
+
+fn saw_name(m: Cage, edit t: Notes, plain place, s: u32):      // a text that a value was, or a property that an object got from another one
+	edit p = t.places[place]
+	if p.unfit: return
+	if not fits_line(m, s, 99 if p.copies else 31):
+		p.unfit = true
+		return
+	read name = m.h.b[u64(chars_at(m.h, s))..+u64(count_of(m, s))]
+	for c in p.names:
+		if c.n == name.len and t.words[c.from..+c.n] == name: return
+	if p.names.len == MOST_NAMES:
+		p.unfit = true
+		return
+	p.names.add(Called(from: t.words.len, n: name.len))
+	t.words.add_all(name)
+fn saw_copied(edit m: Cage, edit t: Notes, plain place, r: u32):       // what has all properties of r now
+	quiet
+	for i in 0..<count_of(m, r):
+		let key = entry(m.h, r, i).key
+		if key == HOLE: continue
+		if is_symbol(m, key & ~FLAGS): t.places[place].unfit = true
+		else:
+			let name = plain_key(edit m, key)
+			saw_name(m, edit t, place, at_of(name))
+
+// ---- what the interpreter calls, and compiled code never
+
+// The place number `place` has a value now, and the registers of its function begin at `base`.
+pub fn s_rec_value(edit m: Cage, edit all: Training, plain place, base: u32):
+	quiet
+	edit t = all.notes[0]
+	let i = place - 1
+	let reg = t.places[i].reg
+	let grew = t.grew
+	t.grew = false
+	if reg == ONLY_RAN:
+		edit s = t.places[i].seen
+		s.times += 1
+		if grew: s.more = true
+		return
+	let x = m.h.b[u64(base) + u64(reg) * 8..+8] as u64
+	if number(x):
+		edit s = t.places[i].seen
+		s.times += 1
+		return saw_number(edit s, of_bits(x))
+	value_noted(edit m, edit t, i, x)
+fn value_noted(edit m: Cage, edit t: Notes, plain i: u32, x: u64):
+	quiet
+	let it = at_of(x) if is_obj(x) and at_of(x) >= 16 else 0
+	let h = low(m.h, it, 0) if it != 0 else NONE
+	let fresh = h == G_OBJ and first_had(t.things, it) == 0
+	t.places[i].seen.times += 1
+	saw_other(edit m, edit t.things, edit t.places[i].seen, x, i + 1)
+	if h < 2: return saw_name(m, edit t, i, it)
+	if h != G_OBJ: return
+	if fresh and first_had(t.things, it) == i + 1: fresh_fields(edit m, edit t, it, i + 1)
+	if t.places[i].copies: saw_copied(edit m, edit t, i, it)
+fn fresh_fields(edit m: Cage, edit t: Notes, r, plain at: u32):        // what an object is made with
+	quiet
+	if count_of(m, r) > MOST_FRESH: return
+	for i in 0..<count_of(m, r):
+		let e = entry(m.h, r, i)
+		if e.key == HOLE or e.key & FLAGS != 0 or is_index(e.key) or what_at(m, at_of(e.key)) == K_SYM or not fits_line(m, at_of(e.key), 80): continue
+		field_noted(edit m, edit t, at | OF_PLACE, at_of(e.key), e.val)
+fn field_noted(edit m: Cage, edit t: Notes, plain of, name: u32, x: u64):
+	quiet
+	let i = t.fields.entry(u64(of) << 32 | name)
+	saw(edit m, edit t.things, edit t.fields.entries[i].value, x, 0)
+// o[key] = x. `key` is HOLE if there is a name.
+pub fn s_rec_put(edit m: Cage, edit all: Training, o, x, key: u64, name: u32):
+	quiet
+	edit t = all.notes[0]
+	if key == HOLE: return put_noted(edit m, edit t, o, name, x)
+	if is_symbol(m, key): put_noted(edit m, edit t, o, at_of(key), x)
+	// Such a value never goes to a place of its own, so this is seen here
+	if number(key) and thing(o) and low(m.h, at_of(o), 0) == G_ARR and of_bits(key) == f64(count_of(m, at_of(o))): t.grew = true
+fn put_noted(edit m: Cage, edit t: Notes, o: u64, name: u32, x: u64):
+	quiet
+	if not thing(o) or at_of(o) < 16 or low(m.h, at_of(o), 0) != G_OBJ: return
+	let symbol = what_at(m, name) == K_SYM
+	if (first_had(t.things, name) == 0) if symbol else not fits_line(m, name, 80): return
+	let p = settled_at(edit m, proto_word(m.h, at_of(o)) & 0xfffffff8)
+	if p == 0: return
+	if p != t.last_proto:
+		let c = made_proto(t, p)
+		if c == NONE:
+			let at = first_had(t.things, at_of(o))
+			if at != 0 and count_of(m, at_of(o)) <= MOST_FRESH and not symbol: field_noted(edit m, edit t, at | OF_PLACE, name, x)
+			return
+		t.last_proto = p
+		t.last_class = c
+	field_noted(edit m, edit t, t.last_class, name, x)
+fn made_proto(t: Notes, p: u32) -> plain u32:           // the class whose last prototype this is, or NONE
+	let c = t.by_proto.get_or(p, NONE)
+	return c if c != NONE and t.classes[c].proto == p else NONE
+// A function has taken along what is in the registers whose numbers begin at `list`. What several of them share is a thing of its own, a cell.
+pub fn s_rec_taken(edit m: Cage, edit all: Training, fun, base, list: u32, f: u64):
+	quiet
+	edit t = all.notes[0]
+	for i in 0..<fn_at(m, fun).ncaps:
+		let x = m.h.b[u64(base) + u64(m.h.b[u64(list) + u64(i) * 2..+2] as u16) * 8..+8] as u64
+		let h = low(m.h, at_of(x), 0) if thing(x) and at_of(x) >= 16 else 0
+		if h != G_CELL and h != G_GROW: field_noted(edit m, edit t, fun | CARRIED, i, x)
+	if low(m.h, at_of(f), 0) == G_FUNC: saw_function(edit t.things.classes, fun, at_of(f))
+pub fn s_rec_read(edit all: Training, x: u64):
+	edit t = all.notes[0]
+	t.things.read = x
+pub fn s_rec_gap(edit all: Training, r: u32):  // this list got a gap, maybe only for now
+	edit t = all.notes[0]
+	t.grew = true
+	let at = first_had(t.things, r)
+	if at != 0: t.places[at - 1].gaps = true
+// `new` has made an object with the prototype p. f: the function itself if that is what `newt` says, else it runs for an object of a class that extends it
+pub fn s_rec_made(edit m: Cage, edit all: Training, f: u32, newt: u64, p: u32):
+	quiet
+	edit t = all.notes[0]
+	if i_body(edit m, newt) == f: saw_new(edit m, edit t.things.classes, f, p)
+	else: saw_under(edit m, edit t.things.classes, f)
+pub fn s_rec_class(edit m: Cage, edit all: Training, c: u32, parent: u64, f: u32):  // the class number c is there now
+	quiet
+	edit t = all.notes[0]
+	let p = get(edit m, text_at(f), PROTOTYPE) else: UNDEFINED
+	t.classes[c].proto = at_of(p)
+	t.by_proto.set(at_of(p), c)
+	if i_is_object(edit m, parent): saw_under(edit m, edit t.things.classes, i_body(edit m, parent))
+
+// Something got the property `key`. getter: an object got a getter or a setter.
+pub fn s_rec_property(edit m: Cage, edit all: Training, getter: bool, r: u32, key: u64):
+	quiet
+	edit t = all.notes[0]
+	let named = not is_index(key) and what_at(m, at_of(key)) != K_SYM
+	if getter:
+		if named: pair_noted(edit m, edit t, r, at_of(key))
+	else if r == settled_at(edit m, built(m.h, I_GLOBAL)) and named: t.globals.set(at_of(key), true)
+	else if r == settled_at(edit m, built(m.h, I_CONSOLE)): t.globals.set(word_for(edit m, "console"), true)
+	else:
+		late_noted(edit m, edit t, r, key)
+		if proto_word(m.h, r) & F_REALM != 0 and r != settled_at(edit m, built(m.h, I_OBJECT)) and named: t.added.set(at_of(key), true)
+fn is_built_in(m: Cage, key: u64) -> bool:              // Symbol.iterator and the like
+	for i in 0..<SY_COUNT:
+		if symbol(m, i) == key: return true
+	return false
+fn late_noted(edit m: Cage, edit t: Notes, r: u32, key: u64):          // the prototype of a class changes after that is made
+	quiet
+	let c = made_proto(t, r)
+	if c == NONE: return
+	// Setting such a name on an object is up to the prototype only if that has more than a value there.
+	let at = prop_find(m, r, key)
+	let acc = at >= 0 and flags_of(entry(m.h, r, u32(at)).key) & (F_ACC | F_RO) != 0
+	// A symbol goes by the place that made it, if that is known. The first place that had Symbol.iterator didn't make it, and the compiler knows that one by its name.
+	let symbol = not is_index(key) and what_at(m, at_of(key)) == K_SYM
+	edit k = t.classes[c]
+	if symbol and (first_had(t.things, at_of(key)) == 0 or is_built_in(m, key)): k.symbols |= 3 if acc else 1
+	else if is_index(key) or not symbol and not fits_line(m, at_of(key), 80): k.hung = true
+	else:
+		for edit l in k.late:
+			if l.name == at_of(key):
+				l.acc = l.acc or acc
+				return
+		k.late.add(Late(name: at_of(key), acc:))
+fn pair_noted(edit m: Cage, edit t: Notes, r, name: u32):
+	quiet
+	if low(m.h, r, 0) != G_OBJ or not one_part(m, name): return
+	let p = proto_word(m.h, r) & 0xfffffff8
+	let c = made_proto(t, settled_at(edit m, p)) if p != 0 else NONE
+	if c == NONE: return
+	t.pairs.set(u64(c) << 32 | name, true)
+fn one_part(m: Cage, s: u32) -> bool:                   // a name that can be the last part of a line: no space in it, and nothing that `write_name` makes one of
+	var out: u8[+]
+	write_name(m, edit out, s)
+	for c in out:
+		if c == ' ': return false
+	return out.len > 0
+
+// Which expressions ran, and how often on each kind of text, for the compiler: it writes a matcher for those that a program needs. Instead of a function of C each gets the number of its
+// row here, in `to`, and says that when it runs.
+pub fn s_rec_expression(m: Cage, edit all: Training, src, flags: u32, edit to: u64[2]):
+	edit t = all.notes[0]
+	let n = count_of(m, src)
+	if n > 4000: return
+	var x = Expression(flags:, src: [])
+	for i in 0..<n: x.src.add(u16(text_unit(m, src, i)))
+	let row = t.expressions.entry(x) + 1
+	to = [row, row]
+pub fn s_rec_ran(edit all: Training, row: u64, wide: u32):
+	edit t = all.notes[0]
+	t.expressions.entries[u32(row - 1)].value.times[wide] += 1
+
+// The names of properties in the notes stay, even if nothing has them any more: another text that says the same would be another name.
+pub fn s_rec_trace(edit m: Cage, all: Training):
+	read t = all.notes[0]
+	for e in t.fields.entries:
+		if e.key >> 32 & CARRIED == 0: mark(edit m.gc, u32(e.key & LOW))
+	for k in t.classes:
+		for l in k.late: mark(edit m.gc, l.name)
+	for e in t.pairs.entries: mark(edit m.gc, u32(e.key & LOW))
+	for e in t.added.entries: mark(edit m.gc, e.key)
+
+// ---- the start
+
+record Numbers: at: u32, bad: bool, _: u8[3]
+fn next_number(some: u8[], edit n: Numbers) -> plain u32:
+	while n.at < some.len and is_space(some[n.at]): n.at += 1
+	let from = n.at
+	var x: u64 = 0
+	while n.at < some.len and some[n.at] -% '0' < 10 and x <= LOW:
+		x = x * 10 + (some[n.at] - '0')
+		n.at += 1
+	if n.at == from or x > LOW: n.bad = true
+	return u32(x & LOW)
+// `some`: how many places there are, and for each, in the order of the code, where that is, its register, function and value, and whether it is a copy of something. False if it is not that.
+pub fn s_rec_start(edit m: Cage, edit all: Training, some: u8[]) -> bool:
+	all.notes.add(Notes())
+	edit t = all.notes[0]
+	var n: Numbers
+	let many = next_number(some, edit n)
+	if many > some.len: return false                    // each has a few characters of its own
+	t.places.room(many)
+	t.things.who.room(many)
+	for _ in 0..<many:
+		let _ = next_number(some, edit n)
+		let reg = next_number(some, edit n)
+		let f = next_number(some, edit n)
+		let v = next_number(some, edit n)
+		let copies = next_number(some, edit n) != 0
+		t.things.who.add(u64(f) << 32 | v)
+		t.places.add(Watched(reg:, copies:, unfit: false, gaps: false, seen: Values()))
+	if n.bad: return false
+	begin_classes(edit m, edit t.things.classes)
+	for _ in 0..<t.things.classes.of.len: t.classes.add(Class_())
+	return true
+
+// ---- the end
+
+// What lists, Maps and Sets have at the end, by the place that made them: of a list its first element in `keys`, and the others in `elems`. Of a Map its keys and its values.
+record Inside:
+	keys, elems: Values
+	odd: bool                                       // compiled code has no form for one that came from here
+	_: u8[7]
+fn look_inside(edit m: Cage, edit t: Notes) -> Inside[+]:
+	quiet
+	var all: Inside[+]
+	all.room(t.places.len)
+	for _ in 0..<t.places.len: all.add(Inside())
+	var at = (m.h.b[RUN..+248] as Run).low >> 3
+	while at < t.things.first.len and u64(at) < (m.h.b[RUN..+248] as Run).hw >> 3:
+		let first = t.things.first[at]
+		if first != 0: one_inside(edit m, edit t, edit all[first - 1], at << 3, t.places[first - 1].gaps)
+		at += 1
+	return all
+fn one_inside(edit m: Cage, edit t: Notes, edit to: Inside, r: u32, gaps: bool):
+	quiet
+	let h = low(m.h, r, 0)
+	match h:
+		G_OBJ:
+			// Getters, and properties that are hidden or fixed. But it has a form for a record that is frozen as a whole.
+			if not all_frozen(m, r) and any_special(m, r): to.odd = true
+		G_ARR, G_ARRX:
+			if m.kinds[head(m, r)].form == EXTRA:
+				let x = s_extras_at(edit m, r)
+				let d = low(m.h, x, 0) if x != 0 else 0
+				if d != 0 and (m.h.b[d..+32] as Dict).live != 0: to.odd = true
+			var n = count_of(m, r)
+			if n > list_cap(m, r):                          // a long list with few elements has the rest of them elsewhere
+				n = list_cap(m, r)
+				to.elems.more = true
+			if n > 0: saw(edit m, edit t.things, edit to.keys, list_word(m, r, 0), 0)
+			for i in 1..<max(n, 1): saw(edit m, edit t.things, edit to.elems, list_word(m, r, i), 0)
+			if gaps: to.elems.bits |= FOR_HOLE
+		G_MAP, G_SET:
+			for i in 0..<count_of(m, r):
+				let e = entry(m.h, r, i)
+				if e.key == HOLE: continue
+				saw(edit m, edit t.things, edit to.keys, e.key, 0)
+				if h == G_MAP: saw(edit m, edit t.things, edit to.elems, e.val, 0)
+		_: pass
+fn all_frozen(m: Cage, r: u32) -> bool:
+	if (m.h.b[r..+32] as Dict).inner & X_FROZEN == 0: return false
+	for i in 0..<count_of(m, r):
+		let key = entry(m.h, r, i).key
+		if key != HOLE and (hides(m, key) or is_index(key & ~FLAGS) or flags_of(key) & (F_ACC | F_RO | F_HID | F_FIX) != F_RO | F_FIX): return false
+	return true
+fn any_special(m: Cage, r: u32) -> bool:
+	for i in 0..<count_of(m, r):
+		let key = entry(m.h, r, i).key
+		if key != HOLE and flags_of(key) != 0 and not hides(m, key): return true
+	return false
+
+fn two_numbers(edit out: u8[+], what: u8[], who: u64):  // the function and the value of a place behind some word
+	out.add_all(what)
+	out.add_number(u32(who >> 32))
+	out.add(' ')
+	out.add_number(u32(who & LOW))
+fn write_seen(edit out: u8[+], what: u8[], who: u64, s: Values):
+	two_numbers(edit out, what, who)
+	out.add(' ')
+	out.add_number(s.bits)
+	for b in [s.real, s.nan, s.minus, s.more]: out.add_all(" 1" if b else " 0")
+	out.add(' ')
+	write_g17(edit out, s.lo)
+	out.add(' ')
+	write_g17(edit out, s.hi)
+	out.add(' ')
+	out.add_number(min(s.times, LOW))
+	for x in s.things:
+		out.add(' ')
+		out.add(u8(x >> 56))
+		out.add(':')
+		out.add_number(u32(x >> 32 & 0xffffff))
+		out.add(':')
+		out.add_number(u32(x & LOW))
+	out.add('\n')
+fn write_symbol(edit out: u8[+], t: Notes, before: u8[], s: u32):      // a symbol goes by the place that made it
+	let who = t.things.who[first_had(t.things, s) - 1]
+	out.add_all(before)
+	out.add_number(u32(who >> 32))
+	out.add(':')
+	out.add_number(u32(who & LOW))
+// long: how much of what texts take is long pieces that could have been views of other texts.
+pub fn s_rec_out(edit m: Cage, edit all: Training, long: u64):
+	quiet
+	edit t = all.notes[0]
+	var out: u8[+]
+	classes_out(edit m, edit t.things.classes, edit out)
+	let inside = look_inside(edit m, edit t)
+	for p, i in t.places:
+		let who = t.things.who[i]
+		if p.names.len > 0 and not p.unfit:
+			two_numbers(edit out, "names ", who)
+			for c in p.names:
+				out.add(' ')
+				out.add_all(t.words[c.from..+c.n])
+			out.add('\n')
+		if inside[i].odd:
+			two_numbers(edit out, "odd ", who)
+			out.add('\n')
+		if p.seen.times > 0: write_seen(edit out, "", who, p.seen)
+		else:
+			two_numbers(edit out, "cold ", who)
+			out.add('\n')
+		if saw_any(inside[i].elems): write_seen(edit out, "elem ", who, inside[i].elems)
+		if saw_any(inside[i].keys): write_seen(edit out, "key ", who, inside[i].keys)
+	for e in t.fields.entries: write_field(m, edit out, t, u32(e.key >> 32), u32(e.key & LOW), e.value)
+	for k, c in t.classes: write_late(m, edit out, t, k, c)
+	for e in t.pairs.entries:
+		out.add_all("pair ")
+		out.add_number(u32(e.key >> 32))
+		out.add(' ')
+		write_name(m, edit out, u32(e.key & LOW))
+		out.add('\n')
+	write_names(m, edit out, "added ", t.added)
+	for e in t.expressions.entries: write_expression(edit out, e.key, e.value)
+	read run = m.h.b[RUN..+248] as Run
+	out.add_all("long ")
+	out.add_number(long)
+	out.add(' ')
+	out.add_number(run.total + run.since)
+	out.add('\n')
+	write_names(m, edit out, "global ", t.globals)
+	ask_out(out)
+fn write_field(m: Cage, edit out: u8[+], t: Notes, plain of, name: u32, s: Values):
+	if of & CARRIED != 0:
+		two_numbers(edit out, "cap ", u64(of & ~CARRIED) << 32 | name)
+	else if of & OF_PLACE != 0:
+		two_numbers(edit out, "place ", t.things.who[(of & ~OF_PLACE) - 1])
+		out.add(' ')
+		write_word(m, edit out, name)
+	else:
+		out.add_all("field ")
+		out.add_number(of)
+		if what_at(m, name) == K_SYM: write_symbol(edit out, t, " @", name)
+		else:
+			out.add(' ')
+			write_word(m, edit out, name)
+	write_seen(edit out, " ", 0, s)
+// `hung CLASS SYMBOLS NAMES`, or only `hung CLASS` if it can be anything.
+fn write_late(m: Cage, edit out: u8[+], t: Notes, k: Class_, c: u32):
+	if not k.hung and k.symbols == 0 and k.late.len == 0: return
+	out.add_all("hung ")
+	out.add_number(c)
+	if not k.hung:
+		out.add(' ')
+		out.add_number(k.symbols)
+		for l in k.late:
+			if what_at(m, l.name) == K_SYM: write_symbol(edit out, t, " @", l.name)
+			else:
+				out.add(' ')
+				write_word(m, edit out, l.name)
+			if l.acc: out.add('!')
+	out.add('\n')
+fn write_names(m: Cage, edit out: u8[+], what: u8[], names: Map[u32, bool]):
+	for e in names.entries:
+		if count_of(m, e.key) > 0 and not one_part(m, e.key): continue
+		out.add_all(what)
+		write_name(m, edit out, e.key)
+		out.add('\n')
+fn write_expression(edit out: u8[+], x: Expression, n: Ran):
+	if n.times[0] | n.times[1] == 0: return
+	out.add_all("pattern ")
+	if x.flags == 0: out.add('-')
+	for c, i in "gimsuvyd":
+		if x.flags >> i & 1 != 0: out.add(c)
+	for k in n.times:
+		out.add(' ')
+		out.add_number(k)
+	out.add(' ')
+	for c in x.src: out.add_hex(c, 4)
+	out.add('\n')

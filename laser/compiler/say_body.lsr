@@ -1,0 +1,356 @@
+// One copy of a function in Laser S, block by block. shape.lsr makes loops and conditions of that.
+use both
+use say_turning
+use map
+use bits
+use text
+use ir
+use number
+use value
+use found
+use an
+use asked
+use loops
+use runs
+use grid
+use again
+use live
+use calls
+use facts
+use flow
+use laid
+use em
+use plans
+use conv
+use chain
+use hand
+use gc
+use fields
+use calling
+use turning
+use body
+use ops
+use say
+use say_conv
+use say_hand
+use say_fits
+use say_calls
+use say_ops
+use shape
+
+fn say_copy(edit s: Em, p: Program, c: C, part: SayPart, from, text, gos: u32): // the copy that has just been written in C. from: the first of the places where that one hands over, and
+// where its text begins, and the places where it goes on after a stop
+	s.say.part = part
+	var waits = copy(s.hand.gos[gos..<s.hand.gos.len])
+	if part == SayPart.Goes: s.hand.gos.cut(gos)
+	let theirs = copy(s.hand.sites[from..<s.hand.sites.len])
+	let node = s.node()
+	var calls = take(edit s.calls[node])
+	let leaves = s.leaving[node]
+	let slots = s.slots
+	let done = s.say.done.len
+	s.hand.sites.cut(from)
+	s.calls[node] = Bits()
+	s.slots = s.say.rooted
+	s.leaves = false
+	s.say.out.cut(0)
+	s.say.made.cut(0)
+	var works = true
+	s.say.gs = s.tmp() if part == SayPart.Begins else s.t("gs")
+	s.say.speaks = true
+	match s.say_function(p, c):
+		Fine: pass
+		Failed: works = false
+	s.say.speaks = false
+	s.over.cut(0)
+	s.taken = Map()
+	if works:
+		s.leaving[node] = s.leaves or part == SayPart.Goes or part == SayPart.Begins
+		if part == SayPart.Again:               // it belongs to the function that has just been written
+			s.leaving[node] = s.leaving[node] or leaves
+			var x = calls.next(0)
+			while x != NONE:
+				s.calls[node].set(x)
+				x = calls.next(x + 1)
+		s.text.cut(text)
+		s.helpers.cut(0)
+		s.keep_spoken()
+		return
+	s.say.fell = true
+	s.done.add_all(s.helpers)
+	s.say.moved += s.helpers.len
+	s.helpers.cut(0)
+	s.say.done.cut(done)
+	s.hand.gos.cut(gos)
+	for edit x in waits: s.hand.gos.add(take(edit x))
+	s.say.in_c.entry_for(copy(s.say.why), s.times_in(p, c))
+	s.hand.sites.cut(from)
+	s.hand.sites.add_all(theirs)
+	s.calls[node] = take(edit calls)
+	s.leaving[node] = leaves
+	s.slots = slots
+fn times_in(s: Em, p: Program, c: C) -> u32:            // how often the training run was in this function
+	var most = 0
+	for v in 0..<p.funcs[s.an.copies[c].f].vals.len: most = max(most, s.an.notes.times_at(s.an.site(s.an.copies[c].f, v)))
+	return most
+fn say_function(edit s: Em, p: Program, c: C) or Not:
+	read f = p.funcs[s.f]
+	if s.listed != NONE: s.list = Ex(e: try s.say_extras(), rep: Rep.R, is: s.an.copies[c].rest)
+	s.taken = Map()
+	s.eps = Map()
+	s.begun = Map()
+	s.say.loops = Map()
+	s.say.lens = Map()
+	s.plan_aside(p)
+	let places = places_of(f)
+	if s.gc.cyclic[c]:
+		s.leaves = true
+		let line = n(line_at(p, f.vals[0].pos if f.vals.len > 0 else 0))
+		for test in [s.e([line], "tick(edit m, $)"), s.e([line], "rt_deep(edit m, $)")]:
+			let at = s.say_rare(test)
+			s.say_nothing()
+			s.say_end(at)
+	if s.gc.entry[c] and s.say.part != SayPart.Goes and s.say.part != SayPart.Again:
+		// The arguments are kept as well: they may be the only way to reach what they refer to.
+		for x in s.taken_as(c):
+			if x.rep != Rep.R and x.rep != Rep.V: continue
+			let slot = s.slot()
+			let e = s.t(x.name)
+			s.say_root(slot, Ex(e:, rep: x.rep, is: none()))
+		s.say_line([], "poll(edit m)")
+	if s.say.part != SayPart.Whole:
+		match s.say.part:
+			Goes: try s.say_goes(p)
+			Again: try s.say_again(p)
+			_: try s.say_begins(p)
+		s.say.made = take(edit s.say.out)
+		return
+	let head = s.say.out.len
+	var t = Pieces(all: table(f.blocks.len, Stretch()), at: 0)
+	for b in f.order:
+		if runs(s.an, s.c, b): try s.say_block(p, places, b, edit t)
+	var l = copy(s.say.out[0..<head])
+	match shape(f.order[0], t.all, s.say.out, edit s.texts):
+		Fine(more): l.add_all(more)
+		Failed: return s.no("a loop with two ways in")
+	s.say.made = take(edit l)
+fn say_block(edit s: Em, p: Program, places: u32[], b: B, edit t: Pieces) or Not:
+	read f = p.funcs[s.f]
+	if s.say.part != SayPart.Whole: s.say.fresh = s.say.cells.len
+	s.say.b = b
+	t.at = b
+	t.all[b].from = s.say.out.len
+	t.all[b].runs = true
+	var asleep = s.say.part == SayPart.Goes and begin_of(f).b == b // up to where the function has become a generator
+	for v, i in f.blocks[b].ins:
+		s.line = line_at(p, f.vals[v].pos)
+		s.cur = v
+		if is_phi(f, v): continue
+		if s.is_left_out(p, v):
+			if s.taken.entries.len > 0: try s.say_given(p) // this may be all that stands before the first branch
+			continue
+		if is_gen(f.vals[v].op):
+			if s.say.part == SayPart.Begins:
+				s.say.stuck = false
+				s.begin_waiting(p)
+				if s.say.stuck: return Not.InS
+				t.all[b].to = s.say.out.len
+				return
+			asleep = false
+			s.goes_on(p)
+			let woke = s.say.woke
+			s.say_wakes(edit t, woke)
+			continue
+		if asleep: continue
+		if s.say.part == SayPart.Goes and not s.stress:
+			s.say.stuck = false
+			s.wait_shortly(p, f.blocks[b].ins[i..<f.blocks[b].ins.len])
+			if s.say.stuck: return Not.InS
+		if is_turn(f, v) and not s.in_use(v).is_none():
+			try s.say_turn(p, v, edit t)
+			continue
+		if try s.say_one(p, b, v): continue
+		t.all[t.at].to = s.say.out.len
+		return
+	assert s.taken.entries.len == 0         // else the arguments would get their values in one of the ways only
+	t.all[t.at].to = s.say.out.len
+	try s.say_ways(p, places, b, edit t.all[t.at])
+fn is_gen(op: Op) -> bool:
+	match op:
+		Gen: return true
+		_: return false
+fn say_ways(edit s: Em, p: Program, places: u32[], b: B, edit to: Stretch) or Not: // where a block leads
+	read f = p.funcs[s.f]
+	match f.blocks[b].term:
+		None: assert false
+		Jump(there):
+			to.ways = 1
+			to.yes = try s.say_edge(p, places, b, there)
+		Br(on, yes, no):
+			let there = can_go(s.an, f, s.c, b, yes)
+			to.ways = 1
+			if not there or not can_go(s.an, f, s.c, b, no):
+				to.yes = try s.say_edge(p, places, b, yes if there else no)
+				return
+			let e = try s.say_truthy(s.ex(on))
+			let one = try s.say_edge(p, places, b, yes)
+			let other = try s.say_edge(p, places, b, no)
+			if s.is_true(e) or yes == no and one.from == one.to and other.from == other.to: to.yes = one
+			else if s.is_false(e): to.yes = other
+			else:
+				to.ways = 2
+				to.on = e
+				to.yes = one
+				to.no = other
+		Ret(on):
+			let e = try s.say_conv(s.ex(on), Rep.V if s.say.part == SayPart.Goes or s.looping else s.rep(s.an.copies[s.c].gives))
+			s.say_return(e)
+			to.to = s.say.out.len
+		Throw(on):
+			let e = try s.say_conv(s.ex(on), Rep.V)
+			s.say_line([n(s.line), e], "rt_thrown(edit m, $, $)")
+			try s.say_gone(p)
+			to.to = s.say.out.len
+fn say_one(edit s: Em, p: Program, b: B, v: V) -> bool or Not: // an operation, with all that goes with it. False if nothing comes after it
+	let from = s.say.out.len
+	let more = try s.say_whole(p, b, v)
+	try s.say_leaves(p, from)
+	let lines = copy(s.say.out[from..<s.say.out.len])
+	s.say.out.cut(from)
+	var at: u32 = 0
+	let on = add_reached(lines, edit at, edit s.say.out, true)
+	return more and on
+fn add_reached(l: Say[], edit at: u32, edit to: Say[+], yet: bool) -> bool: // copies a block without what nothing gets to. Is its end reached?
+	var on = yet
+	while at < l.len:
+		let x = l[at]
+		if x == Say.End or x == Say.Else: return on
+		at += 1
+		if on: to.add(x)
+		let here = on
+		match x:
+			Return: on = false
+			If:
+				let yes = add_reached(l, edit at, edit to, here)
+				var no = here
+				if at < l.len and l[at] == Say.Else:
+					at += 1
+					if here: to.add(Say.Else)
+					no = add_reached(l, edit at, edit to, here)
+				at += 1
+				if here: to.add(Say.End)
+				on = yes or no
+			Match:
+				on = false
+				while at < l.len and l[at] != Say.End:
+					if here: to.add(l[at])
+					at += 1
+					let some = add_reached(l, edit at, edit to, here)
+					on = on or some
+					at += 1
+					if here: to.add(Say.End)
+				at += 1
+				if here: to.add(Say.End)
+			Turns, While, For, When:
+				add_reached(l, edit at, edit to, here)
+				at += 1
+				if here: to.add(Say.End)
+			_: pass
+	return on
+fn say_whole(edit s: Em, p: Program, b: B, v: V) -> bool or Not:
+	read f = p.funcs[s.f]
+	let out = s.in_use(v)
+	let entry = is_entry(f.vals[v].op)
+	s.say.given = s.t(RESULT)
+	s.say.called = false
+	s.say.left = false
+	if s.taken.entries.len > 0 and not entry: try s.say_given(p)
+	if s.stress and not entry:
+		let at = s.say_rare(s.t("rt_leave_now(edit m)"))
+		s.say_leave()
+		s.say_end(at)
+	if s.has_failed(v):
+		s.say_leave()
+		return false
+	try s.say_guarded(p, v, out)
+	s.say_shut(v)
+	if out.is_none():
+		if s.say.called and not s.say.left: s.say_nothing()
+		else: s.say_leave()
+		return false
+	if s.solid and not s.is_calm(f, v) and not s.only_calls(v): try s.say_crack_test(p, v)
+	try s.say_look_again(p, v, true)
+	s.say_has_read(p, v)
+	if not s.late.has(v) and not s.taken.has(v):
+		s.say_root_of(v)
+		try s.say_lay_aside(p, v)
+	return true
+fn say_edge(edit s: Em, p: Program, places: u32[], from, to: B) -> Road or Not:
+	read f = p.funcs[s.f]
+	let start = s.say.out.len
+	let back = places[to] <= places[from]
+	var moves: Moved[+]
+	for v in f.blocks[to].ins:
+		if not is_phi(f, v): break
+		let x = from_block(f, v, from)
+		if x == NONE or x == v or s.reps[v] == Rep.Z or not s.flows[s.f].of[v].needed: continue
+		moves.add(Moved(v:, e: try s.say_conv(s.raw_ex(x), s.reps[v])))
+	// One that a later one still reads gets its new value at the end.
+	var last: Moved[+]
+	for x, i in moves:
+		var read_later = false
+		for y in moves[i + 1..<moves.len]: read_later = read_later or s.mentions(y.e, x.v)
+		if read_later:
+			let t = s.tmp()
+			s.say_def(t, s.reps[x.v], x.e)
+			last.add(Moved(v: x.v, e: t))
+		else: s.say_def(Text.Var(x.v), s.reps[x.v], x.e)
+	for x in last: s.say_def(Text.Var(x.v), s.reps[x.v], x.e)
+	for v in f.blocks[to].ins:
+		if not is_phi(f, v): break
+		s.say_root_of(v)
+	if back:
+		let at = s.say_rare(s.e([n(s.line)], "tick(edit m, $)"))
+		try s.say_gone(p)
+		s.say_end(at)
+	if s.is_poll(from, to): s.say_line([], "poll(edit m)")
+	return Road(from: start, to: s.say.out.len, there: to)
+fn keep_spoken(edit s: Em):               // puts the function with those that are done
+	let from = s.say.lines.len
+	for x in copy(s.say.made): s.keep_line(x)
+	let more = Spoken(c: s.c, solid: s.solid, from:, to: s.say.lines.len, slots: s.slots, part: s.say.part, n: 0, rep: Rep.Z, again: false, cells: s.say.cells.len)
+	s.say.done.add(more)
+fn keep_line(edit s: Em, x: Say):
+	match x:
+		Def(name, rep, e):
+			let y = s.kept_text(e)
+			s.say.lines.add(Say.Def(name, rep, y))
+		Line(e):
+			let y = s.kept_text(e)
+			s.say.lines.add(Say.Line(y))
+		Return(e):
+			let y = s.kept_text(e)
+			s.say.lines.add(Say.Return(y))
+		If(e):
+			let y = s.kept_text(e)
+			s.say.lines.add(Say.If(y))
+		Match(e):
+			let y = s.kept_text(e)
+			s.say.lines.add(Say.Match(y))
+		Arm(e):
+			let y = s.kept_text(e)
+			s.say.lines.add(Say.Arm(y))
+		While(e):
+			let y = s.kept_text(e)
+			s.say.lines.add(Say.While(y))
+		For(i, e):
+			let y = s.kept_text(e)
+			s.say.lines.add(Say.For(i, y))
+		_: s.say.lines.add(x)
+fn kept_text(edit s: Em, e: Text) -> Text:
+	match e:
+		Piece(a, b):
+			let from = s.say.texts.len
+			s.say.texts.add_all(s.texts[a..<b])
+			return Text.Piece(from:, to: s.say.texts.len)
+		_: return e

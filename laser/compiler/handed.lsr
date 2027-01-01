@@ -1,0 +1,311 @@
+// Reads a program as src/handed.rs writes it: three words, MARK, how many words follow and how many bytes of text behind those, and then the words.
+// A case out of several is its number as src/ir.rs has them, and then its parts. What may be missing is 0, or 1 and what it is.
+use ir
+use map
+
+const MARK = 0x31524949
+record Reader: at: u32                                  // where it is among the words
+
+// What follows the number of an operation. n: a number. v: a value. l: a list of values. s: the same, and which are spread. b: one that may be missing.
+// f: a fact. p: a phi. o, i, g: Obj, Lit, Holey. t: a text. From EXT on it is what follows the number of an `Ext`.
+const EXT = 50
+const FORMS: u8[7][90] = [
+	"", "", "n", "nn", "n", "n", "n", "", "", "n",
+	"", "", "", "n", "nl", "nbl", "nvvvnns", "nnnvvv", "p", "vf",
+	"nvv", "nv", "l", "n", "nv", "v", "v", "vv", "vnv", "vn",
+	"vnv", "vn", "vv", "vvv", "o", "s", "nn", "vvs", "vs", "v",
+	"vn", "v", "vv", "vv", "vv", "vv", "vn", "vn", "", "t",
+	"l", "l", "l", "l", "l", "nl", "nl", "nl", "nl", "l",
+	"l", "l", "l", "i", "g", "l", "nnl", "nnl", "nl", "l",
+	"l", "l", "l", "nl", "nl", "nl", "nl", "l", "l", "l",
+	"l", "nl", "l", "l", "l", "nl", "nl", "l", "nl", "nl"]
+const BINS: Bin[22] = [Bin.Add, Bin.Sub, Bin.Mul, Bin.Div, Bin.Mod, Bin.Pow, Bin.And, Bin.Or, Bin.Xor, Bin.Shl, Bin.Shr, Bin.Ushr,
+	Bin.Lt, Bin.Le, Bin.Gt, Bin.Ge, Bin.Eq, Bin.Ne, Bin.SEq, Bin.SNe, Bin.In, Bin.InstOf]
+const UNS: Un[7] = [Un.Neg, Un.Plus, Un.Not, Un.BitNot, Un.Typeof, Un.Str, Un.Numeric]
+const PARTS: How[6] = [How.Plain, How.Method, How.Get, How.Set, How.Spread, How.Proto]
+const MKINDS: MKind[3] = [MKind.Method, MKind.Get, MKind.Set]
+
+fn next(edit r: Reader, w: u32[]) -> u32:
+	r.at += 1
+	return w[r.at - 1]
+fn flag(edit r: Reader, w: u32[]) -> bool: return r.next(w) != 0
+fn may(edit r: Reader, w: u32[]) -> u32:
+	if r.flag(w): return r.next(w)
+	return NONE
+fn all(edit r: Reader, w: u32[], edit to: u32[+]):
+	let n = r.next(w)
+	to.add_all(w[r.at..+n])
+	r.at += n
+fn text(edit r: Reader, w: u32[], texts: u8[], edit names: Map[u8[+], bool]) -> Name:
+	let from = r.next(w)
+	return names.entry(texts[from..+r.next(w)])
+
+fn fact(edit r: Reader, w: u32[], edit f: Func) -> Fact:
+	match r.next(w):
+		0:
+			let how = BINS[r.next(w)]
+			f.args.add(plain(r.next(w)))
+			return Fact.Cmp(how:, sure: r.flag(w))
+		1: return Fact.Truthy
+		2: return Fact.Falsy
+		3: return Fact.Nullish
+		4: return Fact.NotNullish
+		5: return Fact.TypeIs(r.next(w))
+		6: return Fact.TypeNot(r.next(w))
+		7:
+			f.args.add(plain(r.next(w)))
+			return Fact.InstIs
+		8:
+			f.args.add(plain(r.next(w)))
+			return Fact.InstNot
+		_: assert false
+fn part(edit r: Reader, w: u32[], edit args: Arg[+], naming: bool, how: How): // of an object: its name if that is a value, and what it is
+	args.add(Arg(v: r.next(w), with: NONE, how: How.Naming if naming else How.Key))
+	args.add(Arg(v: r.next(w), with: NONE, how:))
+fn lit(edit r: Reader, w: u32[], edit args: Arg[+]):    // first what all parts are, and then the values
+	var parts = Reader(at: r.at + 1)
+	let n = r.next(w)
+	for _ in 0..<n:
+		r.at += 1
+		if r.flag(w): r.at += 1
+		r.at += 1
+	r.at += 1
+	for _ in 0..<n:
+		let how = PARTS[parts.next(w)]
+		let name = parts.may(w)
+		let naming = parts.flag(w)
+		if name == NONE and how != How.Spread: r.part(w, edit args, naming, how)
+		else: args.add(Arg(v: r.next(w), with: name, how:))
+fn operation(edit r: Reader, w: u32[], texts: u8[], edit names: Map[u8[+], bool], edit f: Func) -> Op:
+	var kind = r.next(w)
+	if kind == 48: kind = EXT + r.next(w)
+	var n: u32[3]
+	var many = 0
+	var what = Fact.Truthy
+	var heir = false
+	for c in FORMS[kind]:
+		match c:
+			'n':
+				n[many] = r.next(w)
+				many += 1
+			'v': f.args.add(plain(r.next(w)))
+			'l':
+				for _ in 0..<r.next(w): f.args.add(plain(r.next(w)))
+			's':
+				for _ in 0..<r.next(w): f.args.add(Arg(v: r.next(w), with: NONE, how: How.Spread if r.flag(w) else How.Plain))
+			'b':
+				heir = r.flag(w)
+				if heir: f.args.add(plain(r.next(w)))
+			'f': what = r.fact(w, edit f)
+			'p':
+				for _ in 0..<r.next(w): f.args.add(Arg(with: r.next(w), v: r.next(w), how: How.Plain))
+			'o':
+				for _ in 0..<r.next(w):
+					match r.next(w):
+						0: f.args.add(Arg(with: r.next(w), v: r.next(w), how: How.Plain))
+						1:
+							let key = r.next(w)
+							f.args.add(Arg(v: key, with: NONE, how: How.Naming if r.flag(w) else How.Key))
+							f.args.add(plain(r.next(w)))
+						_: f.args.add(Arg(v: r.next(w), with: NONE, how: How.Spread))
+			'i': r.lit(w, edit f.args)
+			'g':
+				var spread: u32[+]
+				r.all(w, edit spread)
+				r.at += 1
+				for s in spread: f.args.add(Arg(v: r.next(w), with: NONE, how: How.Spread if s != 0 else How.Plain))
+			't': n[0] = r.text(w, texts, edit names)
+			_: break
+	return made(kind, n, what, heir)
+fn made(kind: u32, n: u32[3], what: Fact, heir: bool) -> Op:
+	let a = n[0]
+	let b = n[1]
+	match kind:
+		0: return Op.Undef(hole: false)
+		1: return Op.Null
+		2: return Op.Bool(a != 0)
+		3: return Op.Num(of_bits(u64(b) << 32 | a))
+		4: return Op.Str(a)
+		5: return Op.Param(a)
+		6: return Op.Rest(a)
+		7: return Op.This
+		8: return Op.Callee
+		9: return Op.Cap(a)
+		10: return Op.Active
+		11: return Op.Home
+		12: return Op.Newt
+		13: return Op.Native(a)
+		14: return Op.Fun(a)
+		15: return Op.Class(class: a, heir:)
+		16: return Op.SuperCall(class: a, own: b != 0, all: n[2] != 0)
+		17: return Op.SuperFixed(class: a, name: b) if n[2] != 0 else Op.Super(class: a, name: b)
+		18: return Op.Phi
+		19: return Op.Is(what)
+		20: return Op.Bin(BINS[a])
+		21: return Op.Un(UNS[a])
+		22: return Op.Cat
+		23: return Op.GGet(a)
+		24: return Op.GSet(g: a, unset: SURE)
+		25: return Op.NewCell
+		26: return Op.CGet(SURE)
+		27: return Op.CSet(SURE)
+		28: return Op.Def(a)
+		29: return Op.Get(a)
+		30: return Op.Set(a)
+		31: return Op.Del(a)
+		32: return Op.GetI
+		33: return Op.SetI
+		34: return Op.Obj
+		35: return Op.Arr
+		36: return Op.Regex(text: a, flags: b)
+		37: return Op.Call
+		38: return Op.New
+		39: return Op.Check(NONE)
+		40: return Op.Take(a)
+		41: return Op.IterOpen
+		42: return Op.IterStep
+		43: return Op.IterMore
+		44: return Op.IterAt
+		45: return Op.IterNext
+		46: return Op.IterClose(a != 0)
+		47: return Op.Early(a)
+		49: return Op.Unsup(a)
+		50: return Op.Try
+		51: return Op.Caught
+		52: return Op.Args
+		53: return Op.Argc
+		54: return Op.ArgAt
+		55: return Op.BigInt(a)
+		56: return Op.Template(a)
+		57: return Op.TypeofGlobal(a)
+		58: return Op.SetGlobal(a)
+		59: return Op.Const
+		60: return Op.Key
+		61: return Op.DefAt
+		62: return Op.DelAt
+		63: return Op.Lit
+		64: return Op.Holey
+		65: return Op.Omit
+		66: return Op.SuperGet(class: a, fixed: b != 0)
+		67: return Op.SuperSet(class: a, fixed: b != 0)
+		68: return Op.HasPrivate(a)
+		69: return Op.ForIn
+		70: return Op.Still
+		71: return Op.Pairs
+		72: return Op.CopyIn
+		73: return Op.ArgCut(a != 0)
+		74: return Op.Settled(a)
+		75: return Op.Gen(a)
+		76: return Op.Yield(a != 0)
+		77: return Op.Resumed
+		78: return Op.Await
+		79: return Op.AsyncIter
+		80: return Op.IterRec
+		81: return Op.IterCall(a)
+		82: return Op.Missing
+		83: return Op.IterRes
+		84: return Op.StepOver
+		85: return Op.Step(a)
+		86: return Op.Steps(a)
+		87: return Op.SetThis
+		88: return Op.Brand(a)
+		89: return Op.IsFn(a)
+		_: assert false
+
+fn block(edit r: Reader, w: u32[]) -> Block:
+	var b = Block(term: Term.None, exc: NONE)
+	r.all(w, edit b.ins)
+	match r.next(w):
+		0: pass
+		1: b.term = Term.Jump(r.next(w))
+		2: b.term = Term.Br(on: r.next(w), yes: r.next(w), no: r.next(w))
+		3: b.term = Term.Ret(r.next(w))
+		4: b.term = Term.Throw(r.next(w))
+		_: assert false
+	r.all(w, edit b.preds)
+	b.exc = r.may(w)
+	return b
+fn function(edit r: Reader, w: u32[], texts: u8[], edit names: Map[u8[+], bool]) -> Func or Refused:
+	var f = Func()
+	f.class = NONE
+	f.name = r.text(w, texts, edit names)
+	for _ in 0..<r.next(w):
+		let from = f.args.len
+		let op = r.operation(w, texts, edit names, edit f)
+		f.vals.add(Val(op:, pos: r.next(w), from:, many: f.args.len - from))
+	for _ in 0..<r.next(w): f.blocks.add(r.block(w))
+	r.all(w, edit f.order)
+	f.caps = r.next(w)
+	f.params = r.next(w)
+	f.js = r.next(w)
+	f.length = r.next(w)
+	f.sort = r.next(w)
+	f.listed = r.flag(w)
+	f.passed = r.may(w)
+	// What stands in tables beside the operations there is a part of them here. Also retain sought names left over from checks.
+	for _ in 0..<r.next(w):
+		edit op = f.vals[r.next(w)].op
+		let unset = r.next(w)
+		match op:
+			GSet(g, was): op = Op.GSet(g:, unset:)
+			CGet(was): op = Op.CGet(unset)
+			CSet(was): op = Op.CSet(unset)
+			_: return Refused.MisplacedCheck
+	for _ in 0..<r.next(w):
+		let v = r.next(w)
+		edit op = f.vals[v].op
+		let sought = r.next(w)
+		if op == Op.Check(NONE): op = Op.Check(sought)
+		else: f.former.add(Row[Name](of: v, x: sought))
+	for _ in 0..<r.next(w):
+		edit op = f.vals[r.next(w)].op
+		if op != Op.Undef(hole: false): return Refused.MisplacedHole
+		op = Op.Undef(hole: true)
+	r.all(w, edit f.kept)
+	r.all(w, edit f.aside)
+	return f
+
+fn read_program(bytes: u8[]) -> Program or Refused:
+	if bytes.len < 12: return Refused.NotOne
+	read head = bytes[0..<12] as u32[3]
+	if head[0] != MARK or u64(bytes.len) != 12 + u64(head[1]) * 4 + head[2]: return Refused.NotOne
+	read w = bytes[12..+head[1] * 4] as u32[]
+	read texts = bytes[12 + head[1] * 4..<bytes.len]
+	var r: Reader
+	var p: Program
+	let named = r.next(w)
+	for i in 0..<named:
+		let n = r.text(w, texts, edit p.names)
+		assert n == i
+	for _ in 0..<r.next(w): p.funcs.add(try r.function(w, texts, edit p.names))
+	for _ in 0..<r.next(w):
+		var c = Class()
+		c.ctor = r.next(w)
+		for _ in 0..<r.next(w):
+			c.methods.add(Method(key: r.next(w), at: r.may(w), f: r.next(w), kind: MKINDS[r.next(w)], fixed: r.flag(w), caps: r.next(w)))
+		c.simple = r.flag(w)
+		c.brand = r.flag(w)
+		c.private = r.flag(w)
+		p.classes.add(take(edit c))
+	for _ in 0..<r.next(w):
+		edit f = p.funcs[r.next(w)]
+		f.class = r.next(w)
+	for _ in 0..<r.next(w): p.globals.add(Global(name: r.text(w, texts, edit p.names), owner: NONE, lexical: false, within: false))
+	assert r.next(w) == p.globals.len
+	for edit g in p.globals: g.lexical = r.flag(w)
+	assert r.next(w) == p.globals.len
+	for edit g in p.globals: g.within = r.flag(w)
+	assert r.next(w) == p.globals.len
+	for edit g in p.globals: g.owner = r.may(w)
+	r.all(w, edit p.once)
+	for _ in 0..<r.next(w):
+		var t: Cooked[+]
+		for _ in 0..<r.next(w): t.add(Cooked(text: r.may(w), raw: r.next(w)))
+		p.templates.add(take(edit t))
+	r.all(w, edit p.lines)
+	r.all(w, edit p.enums)
+	for _ in 0..<r.next(w): p.policy.add(u8(r.next(w)))
+	if r.at < w.len: r.all(w, edit p.starts)
+	p.extra_names = p.names.entries.len - named
+	assert r.at == w.len
+	return p

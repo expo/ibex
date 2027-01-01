@@ -1,0 +1,32 @@
+// Drops every operation that nobody needs and that does nothing. A small pass, as an example of what one looks like.
+use ir
+use sound
+
+fn drop(edit f: Func):
+	let needed = needed(f, every)
+	for b in f.order:
+		var left: V[+]
+		for v in f.blocks[b].ins:
+			if needed[v]: left.add(v)
+		f.blocks[b].ins = take(edit left)
+
+law what_is_left_is_needed(edit f: Func):
+	var gone = table(f.vals.len, true)
+	var used = table(f.vals.len, false)
+	let was = copy(f)
+	f.drop()
+	sound(f)                                        // so what an operation uses is still there
+	for b in f.order:
+		for v in f.blocks[b].ins:
+			gone[v] = false
+			for a in f.args[f.vals[v].from..+f.vals[v].many]: used[a.v] = used[a.v] or a.v != v
+		let x = asked(f.blocks[b].term)
+		if x != NONE: used[x] = true
+	for b in f.order:
+		var left: V[+]
+		for v in was.blocks[b].ins:
+			if gone[v]: assert not acts(was, v)
+			else:
+				assert acts(f, v) or used[v]
+				left.add(v)
+		assert left == f.blocks[b].ins          // in the order in which it was

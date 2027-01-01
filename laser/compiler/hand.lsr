@@ -1,0 +1,528 @@
+// Where compiled code hands over to the interpreter: it puts the values that are still needed into the registers that they have there, and says where to go on.
+use turning
+use single
+use settle
+use again
+use chain
+use map
+use sort
+use text
+use ir
+use names
+use number
+use value
+use sets
+use notes
+use found
+use an
+use asked
+use calls
+use fresh
+use flow
+use plan
+use code
+use bits
+use laid
+use em
+use conv
+use fields
+use going
+use live
+use plans
+use fits
+use body
+use calling
+use say_body
+
+
+
+// ---- the bytecode, and what else hand-overs refer to
+
+fn is_live(s: Em, f: F) -> bool:                        // is there a compiled copy of this function?
+	for c in s.an.copies_of[f]:
+		if s.ran[c]: return true
+	return false
+fn hand_start(edit s: Em, p: Program):
+	s.hand.fits.set("127, 6, 0, 0, 0, 0, 0", true)
+	s.hand.mades.add(copy("0"))
+	s.hand.proxies = s.an.names.texts.has("Proxy")
+	s.hand.looks_of = NONE
+	s.hand.other = NONE
+	s.hand.aims = table(p.funcs.len, false)
+	s.hand.ups = table(s.an.copies.len, false)
+	s.hand.slips = table(s.an.copies.len, false)
+	s.hand.caps = table(p.funcs.len, 0)
+	s.hand.held = find_held(p)
+	s.hand.firsts = find_firsts(p, edit s)
+	s.hand.grown = table(p.globals.len, false)
+	for f, i in p.funcs:
+		if s.flows[i].joins.len > 0: s.hand.joins = true
+		for b in f.order:
+			for v in f.blocks[b].ins:
+				let GSet(g, unset) = f.vals[v].op else: continue
+				if s.flows[i].of[v].join != NONE: s.hand.grown[g] = true
+	s.find_makers(p)
+	edit c = s.hand.code
+	c.keeps = true
+	for f, i in p.funcs:
+		s.hand.code.kinds.cut(0)
+		for v in 0..<f.vals.len:
+			let k = s.head_made(p, i, v)
+			s.hand.code.kinds.add(k)
+		// The interpreter can only take over from compiled code between operations that both of them have.
+		let alone = not s.is_live(i)
+		s.hand.code.fuse = alone
+		s.hand.code.joins = alone
+		if alone: s.hand.code.function(p, i, s.flows[i], plan_of(f, s.flows[i]))
+		else: s.hand.code.function(p, i, s.flows[i], no_plan(f))
+	s.hand.code.kinds.cut(0)
+	s.hand.code.fuse = false
+	s.hand.code.joins = false
+fn find_held(p: Program) -> Name[+]:                    // the variables of a program that are set once, to a property of something
+	var held = table(p.globals.len, NONE)
+	var twice = table(p.globals.len, false)
+	for f in p.funcs:
+		for x, v in f.vals:
+			let GSet(g, unset) = x.op else: continue
+			let Get(name) = f.vals[behind(f, f.arg(v, 0))].op else: continue
+			twice[g] = held[g] != NONE
+			held[g] = name
+	for is, g in twice:
+		if is: held[g] = NONE
+	return held
+fn behind(f: Func, given: V) -> V:                      // the value itself, behind the looks whether it is undefined or null
+	var v = given
+	while true:
+		match f.vals[v].op:
+			Check(sought): v = f.arg(v, 0)
+			_: return v
+	return v
+fn behind_all(f: Func, given: V) -> V:                  // and behind what only says more about it
+	var v = given
+	while true:
+		match f.vals[v].op:
+			Check, Is: v = f.arg(v, 0)
+			_: return v
+	return v
+fn sets_global(f: Func, v: V) -> u32:                   // which one, or NONE
+	let GSet(g, unset) = f.vals[v].op else: return NONE
+	return g
+// Where the main program sets a global that is not sure to be set already. And all globals in the order in which it first sets them, without those that can be read before that.
+// What it sets only sometimes comes last, or everything after that would wait for it.
+fn find_firsts(p: Program, edit s: Em) -> bool[+]:
+	read f = p.funcs[0]
+	var is = table(f.vals.len, false)
+	var outs: Bits[+]                               // by block: what is set for sure at its end
+	var known = table(f.blocks.len, false)
+	for _ in f.blocks: outs.add(Bits())
+	var more = true
+	while more:
+		more = false
+		for b in f.order:
+			var had = b == 0
+			var set = Bits()
+			for q in f.blocks[b].preds:
+				if not known[q]: continue
+				if had: set.keep_common(outs[q])
+				else: set.join(outs[q])
+				had = true
+			for v in f.blocks[b].ins:
+				let g = sets_global(f, v)
+				if g == NONE: continue
+				is[v] = not set.has(g)
+				set.set(g)
+			if known[b] and set.count() == outs[b].count(): continue // from the second time on it can only be less
+			known[b] = true
+			outs[b] = take(edit set)
+			more = true
+	var late: u32[+]
+	s.hand.ranked = table(p.globals.len, false)
+	for b in f.order:
+		for v in f.blocks[b].ins:
+			let g = sets_global(f, v)
+			if g == NONE or s.an.globals[g].unset or s.hand.ranked[g]: continue
+			s.hand.ranked[g] = true
+			var always = true
+			for e in f.order:
+				match f.blocks[e].term:
+					Ret: always = always and outs[e].has(g)
+					_: pass
+			if always: s.hand.order.add(g)
+			else: late.add(g)
+	s.hand.order.add_all(late)
+	return is
+
+// ---- which kinds the analysis gave to what a place in the program makes
+
+fn find_makers(edit s: Em, p: Program):
+	s.hand.makes = table(s.an.sites.len, false)
+	for b in s.an.objs:
+		if bit(b.kind.sort) & (LITS | ARRS | MAPS | SETS | ITS | SYMS | CELLS) != 0: s.hand.makes[s.an.site(b.kind.n, b.kind.v & ~PAIR)] = true
+	for x in s.an.notes.alike.entries: s.hand.makes[x.key] = true
+	for f, i in p.funcs:
+		for x, v in f.vals:
+			match x.op:
+				Obj, Regex: s.hand.makes[s.an.site(i, v)] = true
+				Arr, Call:
+					if s.an.joins: s.hand.makes[s.an.site(i, v)] = true
+				_: pass
+fn head_of(s: Em, k: Kind) -> u32:                      // of the objects of this kind, or 0
+	let o = s.an.find(k)
+	return 0 if o == NONE or s.an.objs[o].wild else o + KIND0
+fn head_made(edit s: Em, p: Program, f: F, v: V) -> u32:
+	if v & PAIR == 0 and not s.hand.makes[s.an.site(f, v)]: return 0
+	let had = s.hand.made.get_or(MadeAt(f:, v:), NONE)
+	if had != NONE: return had
+	var arr = s.head_of(made(Sort.Arr, f, v))
+	if arr == 0: arr = s.like_others(p, f, v)
+	var lit = s.head_of(made(Sort.Lit, f, v))
+	if lit == 0: lit = s.same_names(p, f, v)
+	var l: u32[+] = [arr, s.head_of(made(Sort.Arr, f, v | PAIR)), lit, s.head_of(made(Sort.Map, f, v)), s.head_of(made(Sort.Set, f, v)), 0, 0, 0, s.head_of(made(Sort.Sym, f, v)), s.head_of(made(Sort.Cell, f, v))]
+	for what in 0..<3: l[5 + what] = s.head_of(Kind(sort: Sort.It, n: f, v:, a: what, b: 0))
+	let re = s.made_regex(p, f, v & ~PAIR)
+	var i = 0
+	for h in l: i = i | h
+	if i | re != 0:
+		var from = none()
+		for c in s.an.copies_of[f]:
+			let k = s.an.copies[c].calls.find(v) else: continue
+			for j in 0..<s.an.copies[c].calls.entries[k].value.natives.len:
+				let this = s.an.copies[c].calls.entries[k].value.natives[j].this
+				from = s.an.join(from, this)
+		let fit = s.fit_shut(from)
+		var t: u8[+]
+		add_c(edit t, s.texts, [n(l[0]), n(l[1]), n(l[2]), n(l[3]), n(l[4]), n(l[5]), n(l[6]), n(l[7]), n(l[8]), n(l[9]), n(fit), n(re)], "$, $, $, $, $, {$, $, $}, $, $, $, $")
+		i = s.hand.mades.len
+		s.hand.mades.add(take(edit t))
+	s.hand.made.set(MadeAt(f:, v:), i)
+	return i
+fn made_regex(edit s: Em, p: Program, f: F, v: V) -> u32:
+	let Regex(text, flags) = p.funcs[f].vals[v].op else: return 0
+	if s.an.sites[s.an.site(f, v)] & ONCE == 0: return 0
+	let o = s.an.find(Kind(sort: Sort.Re, n: f, v:, a: text, b: flags))
+	return 0 if o == NONE or s.an.objs[o].wild else s.obj_const(o)
+// For an object literal that the analysis did not get to: the kind of one with the same names. If what is in it is of other types than there, the interpreter sees that when it
+// makes the object.
+fn same_names(s: Em, p: Program, f: F, v: V) -> u32:
+	read x = p.funcs[f].vals[v & ~PAIR]
+	if v & PAIR != 0 or x.op != Op.Obj: return 0
+	var l: Name[+]
+	for a in p.funcs[f].args[x.from..+x.many]:
+		if a.with == NONE or a.how == How.Key or a.how == How.Naming: return 0
+		include(edit l, a.with)
+	if l.len == 0: return 0
+	let i = s.an.named.find(l[0]) else: return 0
+	var best = NONE
+	for o in s.an.named.entries[i].value:
+		read b = s.an.objs[o]
+		if b.kind.sort != Sort.Lit or b.general or b.wild or b.bare or not s.an.soft(o): continue
+		var good = true
+		for name in l: good = good and b.props.has(name)
+		for e in b.props.entries: good = good and (e.value.absent or is_in(l, e.key))
+		if not good: continue
+		if best != NONE:
+			let many = s.an.objs[best].props.entries.len
+			if b.props.entries.len > many or b.props.entries.len == many and o > best: continue
+		best = o
+	return 0 if best == NONE else best + KIND0
+fn like_others(edit s: Em, p: Program, f: F, v: V) -> u32: // the same for an array in a program where most arrays are of one kind: that one
+	if not s.an.joins or v & PAIR != 0: return 0
+	match p.funcs[f].vals[v].op:
+		Arr, Call: pass
+		_: return 0
+	if s.hand.other != NONE: return s.hand.other
+	var best = NONE
+	for b, o in s.an.objs:
+		if b.kind.sort != Sort.Arr or b.kind.v & PAIR != 0 or not b.general or b.wild or not s.an.soft(o) or not s.an.notes.stands(s.an.site(b.kind.n, b.kind.v)): continue
+		if best == NONE or s.an.many(b.elem) >= s.an.many(s.an.objs[best].elem): best = o
+	s.hand.other = 0 if best == NONE else best + KIND0
+	return s.hand.other
+
+// ---- a value as the interpreter has it
+
+fn loses(s: Em, v: V) -> bool: return s.reps[v] == Rep.I and s.in_use(v).num.nz or s.signless[v] // can the C variable for a value have lost the sign of a zero?
+fn put_aside(edit s: Em, p: Program, v: V) -> Text:
+	if s.late.has(v):
+		let sum = s.cat_of([v])
+		return s.conv(sum, Rep.V)
+	let x = s.taken.get(v) else: s.raw_ex(v)
+	let e = s.conv(x, Rep.V)
+	var lent = NONE                                 // which half of its entries, if it is a Map or Set in place of an iterator
+	if x.is.objs != 0:
+		let o = s.an.at(x.is, 0)
+		if s.is_borrowed(o): lent = s.an.kind(o).a
+	if s.has_place(p, x, v): return s.e([e, s.t("-1") if lent == NONE else n(lent), n(v), n(v)], "opened($, $, ep$, ip$)")
+	if p.funcs[s.f].vals[v].op == Op.Key: return s.e([e], "key_of($)")
+	let y = s.e([e, n(v)], "peeked($, jl$)") if s.peeks(v) and x.rep != Rep.Z and x.is.may(STR) else e
+	return s.e([y, n(lent)], "opened($, $, 0, 0)") if lent != NONE else y
+fn has_place(edit s: Em, p: Program, x: Ex, v: V) -> bool: // is it a Map or Set that a loop is in the middle of, with the place in variables of its own?
+	if p.funcs[s.f].vals[v].op != Op.IterOpen or not s.begun.has(v): return false
+	return s.goes_over(p, v) if s.is_asked(v) else s.some_map(x.is)
+fn some_map(s: Em, a: Value) -> bool:
+	for i in 0..<s.an.many(a):
+		if over_map(s.goes(s.an.at(a, i) + KIND0)): return true
+	return false
+fn peeks(s: Em, v: V) -> bool:                          // is it read from a cell or a global to have something added there?
+	read x = s.flows[s.f].of[v]
+	return x.join != NONE and s.flows[s.f].joins[x.join].old == v
+fn put_off(edit s: Em, p: Program, v: V) -> Text:       // the same for the interpreter to go on with
+	let e = s.put_aside(p, v)
+	let size = s.size_lent(v)
+	return e if size == 0 else s.e([e, n(size)], "rest_own($, $)")
+fn size_lent(s: Em, v: V) -> u32:                       // how large its elements are if it is the list for `...rest` and can be one that is always there, see `lent`. Else 0
+	let a = s.an.copies[s.c].rest
+	if v != s.handed_rest or takes_rest(s.an.copies[s.c]) or a.bits != 0 or s.an.many(a) != 1: return 0
+	let o = s.an.at(a, 0)
+	return size_of(s.laid.elems[o].mem) if s.an.objs[o].has_elems() else 0
+// Text that mentions no variable of the operation at hand, so that another place can share the part that puts it aside.
+fn is_own(t: u8[]) -> bool:
+	var i = 0
+	while i < t.len:
+		if not is_letter(t[i]):
+			i += 1
+			continue
+		let from = i
+		while i < t.len and is_letter(t[i]): i += 1
+		read w = t[from..<i]
+		if w.len > 1 and w[1] >= '0' and w[1] <= '9':
+			match w[0]:
+				't', 'h', 'i', 'd', 'k', 'm': return false
+				_: pass
+		if starts_with(w, "ix") or fine(index_of(w, "result")): return false
+	return true
+fn is_letter(c: u8) -> bool: return c >= 'a' and c <= 'z' or c >= 'A' and c <= 'Z' or c >= '0' and c <= '9' or c == '_' or c == '.'
+fn save(edit s: Em, e: Text) -> Save:
+	var t: u8[+]
+	put_text(edit t, s.texts, e)
+	let own = is_own(t)
+	return Save(e:, id: s.tails.texts.entry(t), own:)
+fn save_of(edit s: Em, p: Program, v: V) -> Save:       // of a value. What that is only changes with what is known about it for now
+	var plain = not s.taken.has(v)
+	for t in s.over: plain = plain and t.v != v
+	if s.late.entries.len > 0 and (s.over.len > 0 or s.taken.entries.len > 0) and s.late.has(v): plain = false
+	if plain and s.tails.saves[v].id != NONE: return s.tails.saves[v]
+	let x = s.save(s.put_off(p, v))
+	if plain: s.tails.saves[v] = x
+	return x
+
+// ---- handing over
+
+// Puts the values that are needed from here on aside and goes to where the function hands over. `after`: the current operation is done and gave this. If that is empty it is still to be done.
+fn hand_over(edit s: Em, after: Text, p: Program):
+	let v = s.cur
+	let reg = s.flows[s.f].reg(v)
+	var regs: u16[+]
+	var saves: Save[+]
+	if after == Text.None:
+		let l = s.live.before[v]
+		s.choose_regs(l, edit regs)
+		s.save_all(p, regs, edit saves)
+		return s.hand(p, s.hand.code.places[s.f].from[v], regs, saves)
+	let l = s.live.after[v]
+	s.choose_regs(l, edit regs)
+	s.save_all(p, regs, edit saves)
+	if s.live.used[v]:
+		saves.add(s.save(after))
+		regs.add(reg)
+		let is = s.fit(s.in_use(v))
+		s.w([n(s.f), n(v), after, n(is)], "TOOK($, $, $, $)")
+	s.hand(p, s.hand.code.places[s.f].to[v], regs, saves)
+fn choose_regs(edit s: Em, l: Some, edit regs: u16[+]):      // for each register one of these values. One that has lost the sign of a zero is only good where nothing else is left
+	for i in l.from..<l.to:
+		let x = s.live.items[i]
+		let r = s.flows[s.f].reg(x)
+		let y = s.tails.at[r]
+		if y == NONE: regs.add(r)
+		else if s.loses(x) or not s.loses(y): continue
+		s.tails.at[r] = x
+	sort(edit regs)
+fn save_all(edit s: Em, p: Program, regs: u16[], edit saves: Save[+]):
+	for r in regs:
+		saves.add(s.save_of(p, s.tails.at[r]))
+		s.tails.at[r] = NONE
+// The same after an exception in a block of a `try`. The interpreter finds out by itself where that is caught, so that it needs what the block that does it needs.
+fn hand_caught(edit s: Em, p: Program, b, to: B):
+	var regs: u16[+]
+	var saves: Save[+]
+	for x in s.needed_caught(p, b, to, false):
+		saves.add(s.save_of(p, x))
+		regs.add(s.flows[s.f].reg(x))
+	s.hand(p, s.hand.code.places[s.f].blocks[b] + 2, regs, saves)
+fn needed_caught(s: Em, p: Program, b, to: B, sorted: bool) -> V[+]: // each in a register of its own
+	read f = p.funcs[s.f]
+	var all, l: V[+]
+	for v in s.live.items[s.live.start[to].from..<s.live.start[to].to]:
+		if not is_phi(f, v) or not has(f.blocks[to].ins, v): include(edit all, v)
+		else:
+			let x = from_block(f, v, b)
+			if x != NONE: include(edit all, x)
+	var through: V[+]
+	for v in all:
+		// What only says more about a value in this block can come after what has thrown.
+		let x = all_through(f, b, v)
+		if sorted: include(edit through, x)
+		else: through.add(x)
+	var regs: u16[+]
+	for x in through:
+		let r = s.flows[s.f].reg(x)
+		if is_among(regs, r): continue
+		regs.add(r)
+		l.add(x)
+	return l
+fn is_among(l: u16[], x: u16) -> bool:
+	for y in l:
+		if y == x: return true
+	return false
+fn hand(edit s: Em, p: Program, pc: u32, regs: u16[], saves: Save[]):
+	// Whoever lets a generator go on takes everything from it, and has seen to it that nothing gets lost. The same for the interpreter if it was in a loop.
+	let turns = s.looping or stops(p.funcs[s.f])
+	let gives = s.an.copies[s.c].gives
+	let ret = 0 if turns else s.fit(gives)
+	s.w([n(s.hand.sites.len)], "X.site = $;")
+	s.put_all(saves)
+	let from = s.hand.regs.len
+	s.hand.regs.add_all(regs)
+	s.hand.sites.add(HandAt(f: s.f, pc:, from:, to: s.hand.regs.len, ret:, many: s.flows[s.f].regs, nogc: s.c != 0 and not turns and not s.gc.reaches[s.c]))
+	s.handed = true
+	s.leaves = true
+// The values that go on being needed for long are the same ones in many places that follow each other. They come last, so that those places can share that part.
+fn put_all(edit s: Em, saves: Save[]):
+	var most = 0
+	while most < saves.len and saves[most].own: most += 1
+	var chains: u32[+]                              // by fours: the saves up to there
+	for k in 0..<most / 4:
+		read x = saves[4 * k..+4]
+		chains.add(s.tails.chains.entry(Chain(before: chains[k - 1] if k > 0 else NONE, a: x[0].id, b: x[1].id, c: x[2].id, d: x[3].id)))
+	s.tails.labels.add_many(s.tails.chains.entries.len - s.tails.labels.len, Label(many: 0, at: 0))
+	var i = saves.len
+	while i > 0:
+		if i <= most and i % 4 == 0:
+			let c = chains[i / 4 - 1]
+			if s.is_label(s.tails.labels[c]): return s.w([n(s.tails.labels[c].many)], "goto y$;")
+			s.tails.many += 1
+			s.tails.labels[c] = Label(many: s.tails.many, at: s.out.len)
+			s.w([n(s.tails.many)], "y$:;")
+		i -= 1
+		s.w([n(i), saves[i].e], "SAVE[$] = $;")
+	s.line("goto hand;")
+fn is_label(s: Em, x: Label) -> bool:                   // what had it can have been given up since
+	if x.many == 0 or x.at >= s.out.len: return false
+	var t: u8[+]
+	add_c(edit t, [], [n(x.many)], "y$:;\n")
+	return starts_with(s.out[x.at..<s.out.len], t)
+fn hand_new(edit s: Em, p: Program, ret: u32) -> u32:   // a place for the current operation, for something that the interpreter does and that can run for long
+	s.hand.sites.add(HandAt(f: s.f, pc: s.hand.code.places[s.f].from[s.cur], from: 0, to: 0, ret:, many: s.flows[s.f].regs, nogc: false))
+	return s.hand.sites.len - 1
+
+// ---- the C code of a function
+
+fn callable(f: Func) -> bool:                           // can the interpreter call a compiled copy of it?
+	if f.sort & (NEWT | GEN) != 0: return false
+	for x in f.vals:
+		if x.op == Op.Args: return false
+	return true
+// Each place that hands over lists the values that are needed there. That is too much if a literal has thousands of calls in it, and then the interpreter does the whole function.
+fn write_copy(edit s: Em, p: Program, c: C):
+	let from = s.hand.sites.len
+	let gos = s.hand.gos.len
+	if not s.body(p, c, Which.All):
+		s.hand.gos.cut(gos)
+		s.forget_regs(from)
+		s.body(p, c, Which.Brief)
+	if s.say.on: s.say_copy(p, c, SayPart.Goes if begin_of(p.funcs[s.an.copies[c].f]).b != NONE else SayPart.Whole, from, 0, gos)
+	read f = p.funcs[s.an.copies[c].f]
+	if callable(f) and stops(f):
+		let sites = s.hand.sites.len
+		let text = s.text.len
+		s.body(p, c, Which.Begins)
+		if s.say.on: s.say_copy(p, c, SayPart.Begins, sites, text, s.hand.gos.len)
+	s.again(p, c)
+	s.done.add_all(s.helpers)
+	s.helpers.cut(0)
+	s.done.add_all(s.text)
+	s.text.cut(0)
+fn forget_regs(edit s: Em, from: u32):
+	for edit x in s.hand.sites[from..<s.hand.sites.len]: x.to = x.from
+
+// ---- the copy that takes over
+
+// What a function looks into can have another form than its copy is made for, and mostly has it from the start. The interpreter would then do nearly all of it, each time that it is
+// called. The general copy does that instead. If the interpreter is needed often, or one of these mostly has another form, both copies are timed by turns for a while, and then the
+// faster one does the calls.
+fn swerve(edit s: Em, p: Program, c: C) -> Text:
+	let g = stand_in(p, s.an, c)
+	read f = p.funcs[s.f]
+	if g == NONE or stops(f) or takes_rest(s.an.copies[c]) or takes_rest(s.an.copies[g]): return Text.None
+	let own = s.taken_by(c)
+	let its = s.taken_by(g)
+	var tests: Text[+]
+	for i in s.looked_into(p, c):
+		read a = own[i]
+		if a.is.objs == 0 or s.an.all_are(a.is, FUNCS) or not s.may_change(a.is): continue
+		tests.add(s.is_one(a, a.is.without(UNSET)))
+	if tests.len == 0 and not s.handed: return Text.None
+	add_c(edit s.protos, s.texts, [n(c)], "static struct Slip sp$;\n")
+	s.hand.slips[c] = true
+	var test = s.e([n(c)], "!sp$.bad")
+	if tests.len > 0: test = s.e([test, s.listed(tests, " && ")], "$ && $")
+	let rest = s.an.copies[c].rest
+	let its_rest = s.an.copies[g].rest
+	var same, args: Text[+]
+	if s.laid.env[s.f]:
+		same.add(s.t("env"))
+		args.add(s.t("env"))
+	for x in own:
+		if x.rep != Rep.Z: same.add(x.e)
+	for x, i in own:
+		if its[i].rep != Rep.Z: args.add(s.conv(x, its[i].rep))
+	if s.rep(rest) != Rep.Z: same.add(s.t("rest"))
+	if s.rep(its_rest) != Rep.Z: args.add(s.conv(Ex(e: s.t("rest"), rep: s.rep(rest), is: rest), s.rep(its_rest)))
+	if s.counts[s.f]:
+		same.add(s.t("argc"))
+		args.add(s.t("argc"))
+	s.leaves = true
+	let ret = s.an.copies[c].gives
+	let its_ret = s.an.copies[g].gives
+	let r = s.rep(ret)
+	let fit = s.fit(ret)
+	let call = s.e([n(g), s.listed(args, ", ")], "so$($)")
+	let got = s.swerve_gets(its_ret, call)
+	let zero = s.t("return;" if r == Rep.Z else "return 0;")
+	let back = s.t("return;") if r == Rep.Z else s.e([s.conv(Ex(e: s.t("r_"), rep: Rep.V, is: ret), r)], "return $;")
+	let look = s.t("X.broken") if fit == 0 else s.e([n(fit)], "X.broken || !fits(r_, $)")
+	let all = s.listed(same, ", ")
+	let again = s.e([n(c), all, n(c)], "so$($); slip_done(&sp$); return;") if r == Rep.Z else s.e([s.ctype(r), n(c), all, n(c)], "$ y_ = so$($); slip_done(&sp$); return y_;")
+	let more = n(u32(not s.gc.reaches[c]))
+	return s.e([test, n(c), again, more, got, more, n(c), zero, look, zero, back], "  if (UNLIKELY(!($))) { u32 w_ = slip_turn(&sp$); if (w_ == 2) { $ } if (w_) { X.nogc += $; $ X.nogc -= $; if (w_ == 3) slip_done(&sp$); if (X.unwind) { if (X.unwind != 3) $ r_ = X.result; X.unwind = 0; } if (UNLIKELY($)) { X.result = r_; X.unwind = 3; $ } $ } }\n")
+fn swerve_gets(edit s: Em, ret: Value, call: Text) -> Text: // what the other copy gives, in r_
+	let r = s.rep(ret)
+	if r == Rep.Z: return s.e([call, s.always(ret)], "$; u64 r_ = $;")
+	return s.e([s.ctype(r), call, s.conv(Ex(e: s.t("q_"), rep: r, is: ret), Rep.V)], "$ q_ = $; u64 r_ = $;")
+fn taken_by(edit s: Em, c: C) -> Ex[+]:                    // the values that a copy takes: `self`, and then its parameters
+	var l: Ex[+]
+	let this = s.an.copies[c].this
+	l.add(Ex(e: s.t("self"), rep: s.rep(this), is: this))
+	for a, i in copy(s.an.copies[c].params): l.add(Ex(e: s.e([n(i)], "p$"), rep: s.rep(a), is: a))
+	return l
+fn looked_into(s: Em, p: Program, c: C) -> u32[+]:      // which of those it looks into, by number
+	read f = p.funcs[s.an.copies[c].f]
+	var l: u32[+]
+	for b in f.order:
+		if s.an.went[s.an.copies[c].blocks + b] & EXEC == 0: continue
+		for v in f.blocks[b].ins:
+			for x in looked(p, s.an, c, v):
+				match f.vals[behind(f, x)].op:
+					This: include(edit l, 0)
+					Param(i): include(edit l, i + 1)
+					_: pass
+	return l
+fn always(edit s: Em, a: Value) -> Text:                // a value that is always the same, as a constant in C
+	if a.is_none(): return s.t("TAGR")
+	match a.constant():
+		Fine(x): return s.as_long(as_bits(x))
+		Failed: return s.const_as(a, Rep.V)
+fn as_bits(x: f64) -> u64: return 32760 <<% 48 if is_nan(x) else bits(x) // a number as a value
+fn as_long(edit s: Em, x: u64) -> Text:
+	let from = s.texts.len
+	s.texts.add_number(x)
+	return Text.Piece(from:, to: s.texts.len)

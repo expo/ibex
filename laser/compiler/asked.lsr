@@ -1,0 +1,169 @@
+// What the writer asks the analysis for, now that this is done.
+use map
+use sort
+use ir
+use number
+use value
+use sets
+use names
+use notes
+use found
+use an
+use look
+use classes
+use calls
+use general as g
+use props
+
+fn note_at(n: Notes, at: Site) -> u32: return n.seen[at] if n.some else NONE // of a value, or NONE
+fn times_at(n: Notes, at: Site) -> u32:                 // how often the training run got there
+	let i = n.note_at(at)
+	return n.list[i].times if i != NONE else 0
+fn stays_in(n: Notes, at: Site) -> bool:                // whether `a[i] = x` never put anything behind the end of an array, in a place that ran often
+	let i = n.note_at(at)
+	return i != NONE and not n.list[i].more and n.list[i].times >= 100
+fn begun(s: An, f: Func, i: F) -> u32:                  // how often a function began in the training run, or NONE if nothing there says so
+	var most = NONE
+	for v in f.blocks[0].ins:
+		let at = s.notes.note_at(s.site(i, v))
+		if at != NONE: most = s.notes.list[at].times if most == NONE else max(most, s.notes.list[at].times)
+	return most
+fn is_entered(s: An) -> bool: return s.frozen > 0 or s.seeds.len > 0 // the interpreter can call compiled copies
+
+fn given(edit s: An, p: Program, c: C) -> Value:        // what a call of this copy gives, or of one that is tried before it
+	var a = s.copies[c].gives
+	for x in others_of(p, s, c):
+		let its = s.copies[x].gives
+		a = s.join(a, its)
+	return a
+fn loose(a: Value, s: An) -> f64:
+	var many: f64 = 2 * f64(s.many(a))
+	for i in 0..<8:
+		if a.bits >> i & 1 != 0: many += 1
+	if a.may(NUM): many += 0.2 if a.num.is_whole() else 1.5
+	return many
+fn expects(s: An, c: C) -> f64:                         // how much there is that a copy takes: less for one that is made for something certain
+	var sum: f64 = 0
+	for a in s.copies[c].params: sum += loose(a, s)
+	return sum + loose(s.copies[c].this, s)
+record Closer:
+	c: C
+	general: bool
+	expects: f64
+fn is_closer(a, b: Closer) -> bool: return b.general if a.general != b.general else a.expects < b.expects
+fn closer_ones(p: Program, s: An, live: bool[]) -> C[+][+]: // for general copies, by copy: which others of the same function a call tries first
+	var all: C[+][+]
+	for c in 0..<s.copies.len:
+		all.add([])
+		if not live[c]: continue
+		var l: Closer[+]
+		for x in others_of(p, s, c):
+			if live[x]: l.add(Closer(c: x, general: s.copies[x].general, expects: s.expects(x)))
+		sort_with(edit l, is_closer)
+		for x in l[0..<min(4, l.len)]: all[c].add(x.c)
+	return all
+fn stand_in(p: Program, s: An, c: C) -> C:              // the general copy of the same function, which can do what a copy for certain objects cannot, or NONE
+	read k = s.copies[c]
+	if c == 0 or s.frozen == 0 or k.general and k.key.len > 1 and k.key[1] == Way.A: return NONE
+	var g = NONE
+	let o = s.one(k.this)
+	if not k.general and k.this.bits == 0 and o != NONE: g = s.copy_for(k.f, [Way.G, Way.F(o)])
+	if g == NONE: g = s.copy_for(k.f, [Way.G, Way.A])
+	if g == NONE: return NONE
+	read k2 = s.copies[g]
+	return g if k2.general and g_caught(s, k.f) and g_whole(p, s, g) and k2.params.len == k.params.len and k2.rest.is_none() == k.rest.is_none() else NONE
+
+fn may_have(s: An, a: Value, o: O) -> bool: return s.is_any(a) or s.holds(a, o)
+fn can_hold(p: Program, s: An, q, o: O, n: Name) -> bool: // can object q have o in a property: in this one, or in any one if that is NONE?
+	read b = s.objs[q]
+	if s.unseen(q) or b.wild: return true
+	if n != NONE and not b.general:
+		let i = s.prop(q, n)
+		let own = i != NONE and s.may_have(b.props.entries[i].value.is, o)
+		if b.kind.sort == Sort.Lit: return own
+		if b.kind.sort == Sort.Inst and not s.is_old(b.kind.n):
+			let m = in_class(p, s, b.kind.n, n, false)
+			return own or has_held(p, s, b.kind.n, n) or m.f != NONE and m.kind != MKind.Method
+	if s.may_have(b.elem, o) or b.kind.sort == Sort.Inst or b.kind.sort == Sort.Class: return true
+	for x in b.props.entries:
+		if s.may_have(x.value.is, o): return true
+	return false
+fn descriptions(p: Program, s: An) -> Map[O, Name]:     // of the symbols that are always there, if they have one
+	var all: Map[O, Name]
+	for b, o in s.objs:
+		if b.kind.sort != Sort.Sym: continue
+		read f = p.funcs[b.kind.n]
+		if f.vals[b.kind.v].op != Op.Call or f.vals[b.kind.v].many < 3 or not fixed_symbol(p, s, o): continue
+		match f.vals[f.arg(b.kind.v, 2)].op:
+			Str(n): all.set(o, n)
+			_: pass
+	return all
+fn undeclared(p: Program) -> Name[+]:                   // the global variables that the program asks for and does not declare. Sorted
+	var is = table(p.names.entries.len, false)
+	for f in p.funcs:
+		for x in f.vals:
+			match x.op:
+				Native(name): is[name] = true
+				TypeofGlobal(name): is[name] = true
+				_: pass
+	var l: Name[+]
+	for yes, name in is:
+		if yes: l.add(name)
+	return l
+fn can_go(s: An, f: Func, c: C, b, to: B) -> bool:      // can this copy get from one block to the other?
+	let l = after(f.blocks[b])
+	for t, i in l.to[0..<l.many]:
+		if t == to and s.went[s.copies[c].blocks + b] & LEFT << i != 0: return true
+	return false
+fn times_of(s: An, f: Func, i: F, v: V) -> u32:         // how often the training run got to an operation or to what it uses
+	var most = s.notes.times_at(s.site(i, v))
+	for a in f.args[f.vals[v].from..+f.vals[v].many]: most = max(most, s.notes.times_at(s.site(i, a.v)))
+	return most
+fn binary_at(s: An, f: Func, i: F, v: V) -> u32:        // the kind of binary data that a value always was: a number in KINDS, or 12 for a DataView. NONE if it is not known
+	var todo: V[+] = [v]
+	var seen: V[+]
+	var kind = NONE
+	while todo.len > 0:
+		let x = todo.pop()
+		if has(seen, x): continue
+		seen.add(x)
+		let at = s.notes.note_at(s.site(i, x))
+		if at != NONE and s.notes.list[at].objs.len > 0:
+			read note = s.notes.list[at]
+			let o = note.objs[0]
+			if note.objs.len > 1 or note.more or o.tag != 'T' or o.a >= 9 and o.a != 12 or kind != NONE and kind != o.a: return NONE
+			kind = o.a
+			continue
+		match f.vals[x].op:
+			Check, Is: todo.add(f.arg(x, 0))
+			Phi:
+				for a in f.args[f.vals[x].from..+f.vals[x].many]: todo.add(a.v)
+			_: return NONE
+	return kind
+fn only_read(s: An, f: Func, c: C, v: V) -> bool:       // is nothing done with an array but to ask for its length and its elements, at places that are numbers, or to go over it? Others can then have the same one
+	let vals = s.copies[c].at
+	var all: V[+] = [v]
+	var i = 0
+	while i < all.len:
+		let x = all[i]
+		i += 1
+		for b in f.order:
+			match f.blocks[b].term:
+				Ret, Throw:
+					if asked(f.blocks[b].term) == x: return false
+				_: pass
+			for w in f.blocks[b].ins:
+				if has(all, w): continue
+				for a, k in f.args[f.vals[w].from..+f.vals[w].many]:
+					if a.v != x: continue
+					match f.vals[w].op:
+						Is, Check, Phi, IterOpen: all.add(w)
+						Get(name):
+							if not s.name_is(name, "length"): return false
+						GetI:
+							if k != 0 or not s.vals[vals + f.arg(w, 1)].is_num(): return false
+						IterStep, IterMore, IterAt, IterNext:
+							if k != 0: return false
+						IterClose: pass
+						_: return false
+	return true

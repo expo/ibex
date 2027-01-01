@@ -1,0 +1,610 @@
+// What code that the training run did not get to would do, as far as it is clear which objects get there. It can put something into objects that the training run has
+// seen: a property that they do not have so far, or one that always was the same. Without a place for that each of these objects would lose its form as soon as such
+// code runs. This only decides what gets a place, so nothing has to be complete.
+use map
+use sort
+use ir
+use number
+use value
+use sets
+use names
+use found
+use look
+use notes
+use an
+use classes
+use calls
+use general
+
+const PLACES = 8                                        // so many properties that only such code sets have a place in an object. One that has more anyway can have as many again
+const MOST = 12                                         // of so many objects something can be one for that to say anything about it
+const TURNS = 10                                        // how often to go over the program for that
+const SORTS: u8[] = [NULLISH, BOOL, NUM, STR]
+const LOTS = 0xffffffff                                 // in place of a set: there are more
+
+record Drift:                                           // which objects get to values in functions with code that never ran
+	at: u32[+]                                      // by function: where its values are in `vals`, or NONE if it has no such code
+	vals: Set[+]
+	this, gives: Set[+]                             // by function
+	params: Set[+][+]
+record Hopes:                                           // what functions give back that never ran, as far as they say so themselves
+	some, known: bool[+]                            // by function: is there anything to say about it, and is it known?
+	is: Value[+]
+
+fn is_unrun(s: An, f: F, v: V) -> bool: return not s.notes.ran[f] or s.never(f, v)
+fn few(s: An, l: Set) -> Set: return LOTS if l != 0 and s.sets.many(l) > MOST else l
+fn reach(edit s: An, edit to: Set, more: Set) -> bool:    // more of them get there. Is that news?
+	if more == 0 or to == LOTS: return false
+	let was = to
+	if more == LOTS: to = LOTS
+	else:
+		let all = s.sets.union(to, more)
+		to = s.few(all)
+	return to != was
+fn real(edit s: An, a: Value) -> Set: return s.picked(a, ~(ANYS | ODDS)).objs
+fn drift(p: Program, edit s: An, live: bool[]) -> Drift:
+	var d: Drift
+	d.this.add_many(p.funcs.len, 0)
+	d.gives.add_many(p.funcs.len, 0)
+	for f, i in p.funcs:
+		d.params.add(table(f.params, 0))
+		var some = false
+		for b in f.blocks:
+			for v in b.ins: some = some or s.is_unrun(i, v)
+		d.at.add(d.vals.len if some else NONE)
+		if some: d.vals.add_many(f.vals.len, 0)
+	for c in 0..<s.copies.len:
+		if not live[c] or s.copies[c].general: continue
+		let f = s.copies[c].f
+		let given = s.copies[c].gives
+		let gives = s.real(given)
+		s.reach(edit d.gives[f], s.few(gives))
+		if d.at[f] == NONE: continue
+		for v in 0..<p.funcs[f].vals.len:
+			let had = s.vals[s.copies[c].at + v]
+			let is = s.real(had)
+			s.reach(edit d.vals[d.at[f] + v], s.few(is))
+	for class, i in p.classes:
+		var fs = methods_of(p, s, i)
+		var l: O[+]
+		for o in s.of_class:
+			if s.is_a(o, i): include(edit l, o)
+		let all = LOTS if l.len > MOST else s.these(l).objs
+		for f in fs:
+			if d.at[f] != NONE: s.reach(edit d.this[f], all)
+	for _ in 0..<TURNS:
+		var more = false
+		for f, i in p.funcs:
+			if d.at[i] == NONE: continue
+			for b in f.order:
+				for v in f.blocks[b].ins:
+					if not s.is_unrun(i, v): continue
+					let new = drifts(p, edit s, edit d, i, v, edit more)
+					if s.reach(edit d.vals[d.at[i] + v], new): more = true
+				match f.blocks[b].term:
+					Ret(x):
+						if s.reach(edit d.gives[i], d.vals[d.at[i] + x]): more = true
+					_: pass
+		if not more: break
+	return d
+fn methods_of(p: Program, s: An, class: u32) -> F[+]:   // also those that are put on its prototype
+	var l: F[+]
+	for m in p.classes[class].methods:
+		if not m.fixed: l.add(m.f)
+	if not s.is_old(class): return l
+	for h in s.old[s.old_at[class]].held:
+		match h.is:
+			Fun(f): l.add(f)
+			_: pass
+	return l
+fn at_val(d: Drift, f: F, v: V) -> Set: return d.vals[d.at[f] + v]
+fn objs_at(s: An, d: Drift, f: F, v: V) -> O[+]:        // none if there are too many
+	let l = d.at_val(f, v)
+	return s.sets.list(0 if l == LOTS else l)
+// What one operation gives in there. What it passes on to a function goes there.
+fn drifts(p: Program, edit s: An, edit d: Drift, f: F, v: V, edit more: bool) -> Set:
+	read fun = p.funcs[f]
+	read x = fun.vals[v]
+	var r = 0
+	match x.op:
+		This: return d.this[f]
+		Param(i): return d.params[f][i] if i < d.params[f].len else 0
+		Check, Is: return d.at_val(f, fun.arg(v, 0))
+		Phi:
+			for a in fun.args[x.from..+x.many]: s.reach(edit r, d.at_val(f, a.v))
+		GGet(g):
+			let is = s.globals[g].is
+			let l = s.real(is)
+			s.reach(edit r, l)
+		Get(n):
+			for o in s.objs_at(d, f, fun.arg(v, 0)):
+				let i = s.prop(o, n)
+				if i == NONE: continue
+				let is = s.prop_is(o, i).is
+				let l = s.real(is)
+				s.reach(edit r, l)
+		GetI:
+			for o in s.objs_at(d, f, fun.arg(v, 0)):
+				if bit(s.sort_of(o)) & (ARRS | LITS) == 0: continue
+				let is = s.objs[o].elem
+				let l = s.real(is)
+				s.reach(edit r, l)
+		Call:
+			for g in targets(p, s, d, f, fun.arg(v, 0)):
+				let this = led(p, edit s, d, f, v, g)
+				hand_on(p, edit s, edit d, f, v, 2, g, this, edit more)
+				s.reach(edit r, d.gives[g])
+		New:
+			for o in s.objs_at(d, f, fun.arg(v, 0)):
+				if s.sort_of(o) != Sort.Class: continue
+				let k = s.find(made(Sort.Inst, s.kind(o).n, 0))
+				if k == NONE: continue
+				s.reach(edit r, s.single[k])
+				hand_on(p, edit s, edit d, f, v, 1, p.classes[s.kind(o).n].ctor, s.single[k], edit more)
+		_: pass
+	return r
+fn hand_on(p: Program, edit s: An, edit d: Drift, f: F, v: V, skip: u32, g: F, this: Set, edit more: bool): // a call at v in f passes on its arguments
+	if d.at[g] == NONE or g == f: return
+	if s.reach(edit d.this[g], this): more = true
+	read x = p.funcs[f].vals[v]
+	for a, i in p.funcs[f].args[x.from + skip..+x.many - skip]:
+		if a.how == How.Spread or i >= d.params[g].len: return
+		if s.reach(edit d.params[g][i], d.at_val(f, a.v)): more = true
+// Which of the objects that a method is called on lead to this function by its name. An object of another class has a method of its own, and what this one sets is
+// not for it.
+fn led(p: Program, edit s: An, d: Drift, f: F, v: V, g: F) -> Set:
+	read fun = p.funcs[f]
+	let all = s.objs_at(d, f, fun.arg(v, 1))
+	let from = fun.first_value(fun.arg(v, 0))
+	var name = NONE
+	match fun.vals[from].op:
+		Get(n):
+			if fun.first_value(fun.arg(from, 0)) == fun.first_value(fun.arg(v, 1)): name = n
+		_: pass
+	if name == NONE: return s.sets.set_of(all)
+	var l: O[+]
+	for o in all:
+		let m = method_at(p, s, o, name)
+		if m == NONE or m == g or s.prop(o, name) != NONE: l.add(o)
+	return s.sets.set_of(l)
+fn method_at(p: Program, s: An, o: O, n: Name) -> F:    // that an instance or a class has from the program, or NONE
+	let k = s.kind(o)
+	if k.sort != Sort.Inst and k.sort != Sort.Class: return NONE
+	let m = in_class(p, s, k.n, n, k.sort == Sort.Class)
+	return m.f if m.kind == MKind.Method else NONE
+fn targets(p: Program, s: An, d: Drift, f: F, c: V) -> F[+]: // the functions of the program that are called there
+	read fun = p.funcs[f]
+	var to: F[+]
+	for o in s.objs_at(d, f, c):
+		if s.sort_of(o) == Sort.Func: include(edit to, s.kind(o).n)
+	let from = fun.first_value(c)
+	match fun.vals[from].op:
+		Get(n):
+			for o in s.objs_at(d, f, fun.arg(from, 0)):
+				let m = method_at(p, s, o, n)
+				if m != NONE: include(edit to, m)
+		_: pass
+	return to
+
+// ---- what values in such code are
+
+// What one can be, as far as the code itself says so. at: where the values of a copy are that got there, or NONE.
+fn cold_value(p: Program, edit s: An, f: F, at: Place, y: V, any: Value, deep: u32) -> Value:
+	read fun = p.funcs[f]
+	read x = fun.vals[y]
+	// What an operation in there gives is only known from what its own parts gave in the training run.
+	if at != NONE and not s.never(f, y) and not s.vals[at + y].is_none(): return s.vals[at + y]
+	match x.op:
+		Undef: return prim(UNDEF)
+		Null: return prim(NULL)
+		Bool, Num, Str: return written(x.op)
+		Check, Is: return cold_value(p, edit s, f, at, fun.arg(y, 0), any, deep)
+		Obj, Arr, New, Regex, Fun: return objects(any.objs)
+		Cat: return prim(STR)
+		Un(how):
+			if how == Un.Typeof or how == Un.Str: return prim(STR)
+			if how == Un.Not: return prim(BOOL)
+			return any if s.bigs else num(any_number())
+		Bin(how):
+			match how:
+				Lt, Le, Gt, Ge, Eq, Ne, SEq, SNe, In, InstOf: return prim(BOOL)
+				Add:
+					if deep >= 4: return any
+					let a = cold_value(p, edit s, f, at, fun.arg(y, 0), any, deep + 1)
+					let b = cold_value(p, edit s, f, at, fun.arg(y, 1), any, deep + 1)
+					if a.only(STR) or b.only(STR): return prim(STR)
+					return num(any_number()) if a.is_num() or b.is_num() else any
+				_: return any if s.bigs else num(any_number())
+		Phi:
+			if deep >= 4: return any
+			var r = none()
+			for a in fun.args[x.from..+x.many]:
+				if a.v == y: continue
+				let b = cold_value(p, edit s, f, at, a.v, any, deep + 1)
+				r = s.join(r, b)
+			return r
+		_: return any
+// What a value surely is, or that the code there does not say. An object that has no kind yet is just some object.
+fn says(p: Program, edit s: An, d: Drift, h: Hopes, f: F, y: V, any: Value, deep: u32) -> Value or Missing:
+	if d.at[f] == NONE or deep > 6: return Missing.NotThere
+	read fun = p.funcs[f]
+	read x = fun.vals[y]
+	var r = none()
+	match x.op:
+		Check:
+			let a = try says(p, edit s, d, h, f, fun.arg(y, 0), any, deep + 1)
+			return a.without(NULLISH)
+		Is: return try says(p, edit s, d, h, f, fun.arg(y, 0), any, deep + 1)
+		Phi:
+			for a in fun.args[x.from..+x.many]:
+				if a.v == y: continue
+				let b = try says(p, edit s, d, h, f, a.v, any, deep + 1)
+				r = s.join(r, b)
+			return r
+		Call:
+			let to = targets(p, s, d, f, fun.arg(y, 0))
+			if to.len == 0: return Missing.NotThere
+			for g in to:
+				if not h.known[g]: return Missing.NotThere
+				r = s.join(r, h.is[g])
+			return r
+		New:
+			let l = d.at_val(f, fun.arg(y, 0))
+			if l == 0 or l == LOTS or s.sets.many(l) != 1: return Missing.NotThere
+			let k = s.kind(s.sets.at(l, 0))
+			if k.sort != Sort.Class: return Missing.NotThere
+			let o = s.find(made(Sort.Inst, k.n, 0))
+			return objects(s.single[o] if o != NONE else any.objs)
+		This:
+			let l = d.at_val(f, y)
+			if l == 0 or l == LOTS: return Missing.NotThere
+			return objects(l)
+		GGet(g):
+			let a = s.globals[g].is.without(UNSET)
+			if s.is_any(a): return Missing.NotThere
+			return a
+		Get(n):
+			for o in s.objs_at(d, f, fun.arg(y, 0)):
+				let i = s.prop(o, n)
+				if i == NONE: return Missing.NotThere
+				let its = s.prop_is(o, i)
+				if s.is_any(its.is): return Missing.NotThere
+				r = s.join(r, its.is.with(UNDEF) if its.absent else its.is)
+			if r.is_none(): return Missing.NotThere
+			return r
+		_:
+			let a = cold_value(p, edit s, f, NONE, y, any, 0)
+			if a.bits == any.bits: return Missing.NotThere
+			return a
+fn hopes(p: Program, edit s: An, d: Drift, live: bool[], any: Value) -> Hopes: // it starts with nothing and can only become more, or nobody knows
+	var h: Hopes
+	h.some.add_many(p.funcs.len, false)
+	h.known.add_many(p.funcs.len, false)
+	h.is.add_many(p.funcs.len, none())
+	for c in 0..<s.copies.len:
+		let f = s.copies[c].f
+		if not live[c] or s.copies[c].general or not s.notes.ran[f]: continue
+		let gives = s.copies[c].gives
+		h.known[f] = (h.known[f] or not h.some[f]) and not s.is_any(gives)
+		h.some[f] = true
+		h.is[f] = s.join(h.is[f], gives)
+	for f in 0..<p.funcs.len:                       // one that has run but never came back says nothing
+		if h.is[f].is_none(): h.known[f] = false
+		if d.at[f] != NONE and not s.notes.ran[f]: h.known[f] = p.funcs[f].sort & (GEN | ASYNC | CLASS | DERIVED) == 0
+	var more = true
+	var turn = 0
+	while more:
+		more = false
+		for f, i in p.funcs:
+			if d.at[i] == NONE or s.notes.ran[i] or not h.known[i]: continue
+			let old = h.is[i]
+			var new = old
+			for b in f.order:
+				match f.blocks[b].term:
+					Ret(x):
+						if not h.known[i]: continue
+						match says(p, edit s, d, h, i, x, any, 0):
+							Fine(a): new = s.join(new, a)
+							Failed: h.known[i] = false
+					_: pass
+			if h.known[i] and new == old: continue
+			more = true
+			h.known[i] = h.known[i] and turn < TURNS // what still changes by then is not worth anything
+			h.is[i] = new
+		turn += 1
+	return h
+
+// ---- what such code hands to functions, if it says what that is, and what those hand on
+
+record Handed:
+	of: Value[+][+]                                 // by function and argument. Nothing if nobody says anything
+	some: bool[+]                                   // by function
+fn hands(edit s: An, edit h: Handed, f: F, i: u32, a: Value):
+	while h.of[f].len <= i: h.of[f].add(none())
+	h.of[f][i] = s.join(h.of[f][i], a)
+	h.some[f] = true
+fn handed(h: Handed, f: F, i: u32) -> Value: return h.of[f][i] if i < h.of[f].len else none()
+record Hand:                                            // one argument on its way
+	f: F
+	i: u32
+	is: Value
+fn all_handed(p: Program, edit s: An, d: Drift, h: Hopes, live: bool[], any: Value) -> Handed:
+	var r: Handed
+	r.some.add_many(p.funcs.len, false)
+	for _ in p.funcs: r.of.add([])
+	for f, i in p.funcs:
+		if d.at[i] == NONE: continue
+		for x, v in f.vals:
+			if x.op != Op.Call or not s.is_unrun(i, v): continue
+			let to = targets(p, s, d, i, f.arg(v, 0))
+			if to.len == 0: continue
+			for a, j in f.args[x.from + 2..+x.many - 2]:
+				if a.how == How.Spread: break
+				let w = says(p, edit s, d, h, i, a.v, any, 0) else: continue
+				for g in to: hands(edit s, edit r, g, j, w)
+	for _ in 0..<4:
+		var next: Hand[+]
+		for c in 0..<live.len:
+			if live[c] and not s.copies[c].general and r.some[s.copies[c].f]: hand_over_next(p, s, r, c, edit next)
+		if next.len == 0: break
+		for x in next: hands(edit s, edit r, x.f, x.i, x.is)
+	return r
+fn hand_over_next(p: Program, s: An, r: Handed, c: C, edit next: Hand[+]):
+	read f = p.funcs[s.copies[c].f]
+	for x, v in f.vals:
+		if x.op != Op.Call: continue
+		let to = s.vals[s.copies[c].at + f.arg(v, 0)]
+		for a, j in f.args[x.from + 2..+x.many - 2]:
+			if a.how == How.Spread: break
+			let w = r.handed(s.copies[c].f, f.param_of(a.v))
+			if w.is_none(): continue
+			for i in 0..<s.many(to):
+				let g = s.kind(s.at(to, i))
+				if g.sort == Sort.Func and not s.has_room(r.handed(g.n, j), w): next.add(Hand(f: g.n, i: j, is: w))
+fn param_of(f: Func, v: V) -> u32:                      // which one it is, or NONE
+	match f.vals[f.first_value(v)].op:
+		Param(i): return i
+		_: return NONE
+fn has_room(s: An, had, new: Value) -> bool:            // for this as well, but for the size of numbers?
+	if new.bits & ~had.bits != 0: return false
+	for i in 0..<s.many(new):
+		if not s.holds(had, s.at(new, i)): return false
+	return true
+fn is_fixed(a: Value) -> bool:                          // is it one and the same value, or that there is nothing?
+	if a.objs != 0: return false
+	return a.is_num() and a.num.lo == a.num.hi or a.bits == STR and a.text != NONE or a.only(NULLISH) or a.bits == TRUE or a.bits == FALSE
+
+// ---- places for all of that
+
+record Wants:
+	all: Map[PropOf, Value]
+	any: Value
+fn want(edit s: An, edit w: Wants, at: PropOf, a: Value):
+	let i = w.all.entry(at)
+	w.all.entries[i].value = s.join(w.all.entries[i].value, a)
+fn can_get(s: An, o: O, n: Name) -> bool:               // an object with a form, which can have a property of this name like any other?
+	return bit(s.sort_of(o)) & (LITS | INSTS) != 0 and not s.objs[o].general and not s.objs[o].wild and not paired(s.objs[o], n)
+fn prop_or_none(s: An, o: O, n: Name) -> Value:         // what a property is, or nothing if there isn't one
+	let i = s.prop(o, n)
+	return s.prop_is(o, i).is if i != NONE else none()
+fn want_new(p: Program, edit s: An, edit w: Wants, f: F, at: Place, objs: O[], n: Name, y: V): // y is put there. at: as for `cold_value`
+	if s.name_is(n, "__proto__") or s.name_is(n, "prototype") or s.name_is(n, "constructor") or s.names.index[n] != NONE: return
+	for o in objs:
+		if not s.can_get(o, n) or s.sort_of(o) == Sort.Inst and in_class(p, s, s.kind(o).n, n, false).f != NONE: continue
+		let had = s.prop_or_none(o, n)
+		if not is_fixed(had) and not had.is_none(): continue
+		var a = cold_value(p, edit s, f, at, y, w.any, 0)
+		if s.is_any(a) and had.is_num() and p.funcs[f].vals[y].op == Op.Bin(Bin.Add): a = num(any_number()) // what is added to a number is most likely one
+		want(edit s, edit w, PropOf(obj: o, name: n), a)
+fn want_other(edit s: An, edit w: Wants, objs: O[], n: Name, a: Value): // something else than a property has ever had, where the code says clearly that it is
+	for o in objs:
+		if not s.can_get(o, n): continue
+		let had = s.prop_or_none(o, n)
+		if not is_fixed(had) and not had.is_none() and not s.is_any(had) and not s.has_room(had, a): want(edit s, edit w, PropOf(obj: o, name: n), a)
+fn name_set(op: Op) -> Name:                            // the property that this sets, or NONE
+	match op:
+		Set(n): return n
+		Def(n): return n
+		_: return NONE
+fn foresee(p: Program, edit s: An) -> bool:             // is there anything new?
+	if not s.notes.some or s.foreseen: return false
+	s.foreseen = true
+	let live = live(p, s)
+	let any = s.any()
+	var w = Wants(all: Map[PropOf, Value](), any:)
+	for c in 0..<live.len:
+		if live[c] and not s.copies[c].general: want_unrun(p, edit s, edit w, c)
+	let d = drift(p, edit s, live)
+	let h = hopes(p, edit s, d, live, any)
+	let given = all_handed(p, edit s, d, h, live, any)
+	for f, i in p.funcs:                            // code that never ran, as far as it is clear which objects get there
+		if d.at[i] == NONE: continue
+		for x, v in f.vals:
+			let n = name_set(x.op)
+			if n == NONE or not s.is_unrun(i, v): continue
+			let objs = s.objs_at(d, i, f.arg(v, 0))
+			want_new(p, edit s, edit w, i, NONE, objs, n, f.arg(v, 1))
+	var more = widen_params(p, edit s, d, h, live, any)
+	for f, i in p.funcs:
+		if d.at[i] == NONE: continue
+		for x, v in f.vals:
+			let n = name_set(x.op)
+			if n == NONE or not s.is_unrun(i, v): continue
+			let objs = s.objs_at(d, i, f.arg(v, 0))
+			if objs.len == 0: continue
+			let a = says(p, edit s, d, h, i, f.arg(v, 1), any, 0) else: continue
+			want_other(edit s, edit w, objs, n, a)
+	for c in 0..<live.len:
+		if not live[c] or s.copies[c].general or not given.some[s.copies[c].f]: continue
+		read f = p.funcs[s.copies[c].f]
+		for x, v in f.vals:
+			let n = name_set(x.op)
+			if n == NONE: continue
+			let a = given.handed(s.copies[c].f, f.param_of(f.arg(v, 1)))
+			if a.is_none(): continue
+			let objs = s.sets.list(s.vals[s.copies[c].at + f.arg(v, 0)].objs)
+			want_other(edit s, edit w, objs, n, a)
+	pass_on(p, edit s, edit w, live)
+	if make_room(edit s, edit w): more = true
+	for o in 0..<s.objs.len:                        // a dictionary with values of several sorts, as for options, will have any other one day
+		if not s.objs[o].is_dict() or s.is_any(s.objs[o].elem): continue
+		let all = s.all_in(o)
+		var sorts = 0 if all.objs == 0 else 1
+		for x in SORTS:
+			if all.may(x): sorts += 1
+		if sorts < 3: continue
+		s.add_elem(o, any)
+		more = true
+	for f in 0..<p.funcs.len:
+		if h.known[f] and not h.is[f].is_none() and not s.is_any(h.is[f]) and not s.notes.ran[f]: s.hoped.set(f, h.is[f])
+	for c in 0..<live.len:                          // calls of functions that never ran
+		if not live[c] or s.copies[c].general: continue
+		var l: C[+]
+		l.add_called(s, c)
+		var some = false
+		for x in l: some = some or s.hoped.has(s.copies[x].f)
+		if not some: continue
+		s.queue(c)
+		more = true
+	return more
+fn want_unrun(p: Program, edit s: An, edit w: Wants, c: C): // what the parts of a copy that never ran put into objects
+	let i = s.copies[c].f
+	let at = s.copies[c].at
+	read f = p.funcs[i]
+	for x, v in f.vals:
+		let n = name_set(x.op)
+		if n == NONE or not s.never(i, v): continue
+		var o = f.arg(v, 0)
+		while s.vals[at + o].is_none() and (f.is_check(o) or f.is_fact(o)): o = f.arg(o, 0)
+		let objs = s.sets.list(s.vals[at + o].objs)
+		want_new(p, edit s, edit w, i, at, objs, n, f.arg(v, 1))
+fn pass_on(p: Program, edit s: An, edit w: Wants, live: bool[]): // some of that is passed on right away by code that did run, from one property to another
+	while true:
+		var next: Entry[PropOf, Value][+]
+		for c in 0..<live.len:
+			if not live[c] or s.copies[c].general: continue
+			let at = s.copies[c].at
+			read f = p.funcs[s.copies[c].f]
+			for x, v in f.vals:
+				let n = name_set(x.op)
+				if n == NONE: continue
+				let y = f.first_value(f.arg(v, 1))
+				var name = NONE
+				match f.vals[y].op:
+					Get(m): name = m
+					_: continue
+				let from = s.vals[at + f.arg(y, 0)]
+				var a = none()
+				for i in 0..<s.many(from):
+					let b = w.all.get(PropOf(obj: s.at(from, i), name:)) else: continue
+					a = s.join(a, b)
+				if a.is_none(): continue
+				let to = s.vals[at + f.arg(v, 0)]
+				for i in 0..<s.many(to):
+					let o = s.at(to, i)
+					let key = PropOf(obj: o, name: n)
+					if w.all.has(key) or not is_fixed(s.prop_or_none(o, n)) or bit(s.sort_of(o)) & (LITS | INSTS) == 0 or s.objs[o].general or s.objs[o].wild: continue
+					next.add(Entry(key:, value: a))
+		if next.len == 0: return
+		for e in next: want(edit s, edit w, e.key, e.value)
+fn want_before(a, b: Entry[PropOf, Value]) -> bool: return a.key.obj < b.key.obj or a.key.obj == b.key.obj and a.key.name < b.key.name
+fn make_room(edit s: An, edit w: Wants) -> bool:
+	sort_with(edit w.all.entries, want_before)
+	var news = table(s.objs.len, 0)                 // names that an object does not have so far
+	for e in w.all.entries:
+		if s.prop(e.key.obj, e.key.name) == NONE: news[e.key.obj] += 1
+	var more = false
+	for e in w.all.entries:
+		let o = e.key.obj
+		let i = s.prop(o, e.key.name)
+		if e.value.is_none() or i == NONE and news[o] > max(PLACES, s.objs[o].props.entries.len): continue
+		let old = s.prop_is(o, i) if i != NONE else Prop(is: none(), absent: true)
+		s.add_prop(o, e.key.name, e.value, old.absent)
+		let now = s.prop(o, e.key.name)
+		more = more or now != i or now != NONE and s.prop_is(o, now) != old
+	return more
+record Taken:                                           // what calls that never ran hand to a function as one of its arguments
+	some, known: bool                               // is there such a call, and do all of them say what that is?
+	is: Value
+fn all_given(p: Program, edit s: An, d: Drift, h: Hopes, any: Value) -> Taken[+][+]: // by function and parameter
+	var l: Taken[+][+]
+	for f in p.funcs: l.add(table(f.params, Taken(some: false, known: true, is: none())))
+	for f, i in p.funcs:
+		if d.at[i] == NONE: continue
+		for x, v in f.vals:
+			if x.op != Op.Call or not s.is_unrun(i, v): continue
+			for g in targets(p, s, d, i, f.arg(v, 0)):
+				for a, j in f.args[x.from + 2..+x.many - 2]:
+					if a.how == How.Spread or j >= l[g].len: break
+					l[g][j].some = true
+					match says(p, edit s, d, h, i, a.v, any, 0):
+						Fine(b): l[g][j].is = s.join(l[g][j].is, b)
+						Failed: l[g][j].known = false
+	return l
+// A parameter that always got one and the same value, while calls that never ran hand it others.
+fn widen_params(p: Program, edit s: An, d: Drift, h: Hopes, live: bool[], any: Value) -> bool:
+	let given = all_given(p, edit s, d, h, any)
+	var more = false
+	for c in 0..<live.len:
+		let f = s.copies[c].f
+		if not live[c] or s.copies[c].general or not s.notes.ran[f]: continue
+		for i in 0..<min(s.copies[c].params.len, given[f].len):
+			let a = s.copies[c].params[i]
+			if not given[f][i].some or not is_fixed(a) or a.only(NULLISH): continue
+			// What the code says, if it says that it is something of the same sort, and any of that sort if it does not.
+			let sort: u8 = NUM if a.is_num() else STR if a.bits == STR else BOOL
+			var w = given[f][i].is
+			if not given[f][i].known:
+				w = prim(sort)
+				if sort == NUM: w = num(int32() if a.num.int and abs(a.num.lo) <= HIGH32 else any_number())
+			else if w.bits & ~sort != 0 or w.objs != 0: continue
+			let new = s.join(a, w)
+			if new == a: continue
+			s.copies[c].params[i] = new.without(STR).with(STR) if sort == STR else new
+			s.queue(c)
+			more = true
+	return more
+
+// ---- objects that turn up only with the general copies
+
+const SEVERAL = 0xfffffffe
+fn setters(p: Program, names: u32) -> F[+]:             // by name: the function that sets a property of this name, NONE or SEVERAL
+	var l = table(names, NONE)
+	for f, i in p.funcs:
+		for x in f.vals:
+			match x.op:
+				Set(n): l[n] = i if l[n] == NONE or l[n] == i else SEVERAL
+				_: pass
+	return l
+// Nothing in the training run made any of these. The methods of their classes get copies for them, as those of all others have. And what is known about their properties
+// is what they start with, but a zero there is a number that counts something, an empty text gets longer, and in place of `null` there will be an object.
+fn new_kinds(p: Program, edit s: An) -> bool:
+	if s.frozen == 0 or not s.notes.some: return false
+	let copies = s.copies.len
+	let many = s.objs.len
+	if many > max(s.met, s.frozen):
+		s.met = many
+		general_methods(p, edit s)
+	var more = s.copies.len > copies
+	let any = s.any()
+	if s.setters.len == 0: s.setters = setters(p, s.names.marks.len)
+	for o in s.frozen..<many:
+		let k = s.kind(o)
+		var own = NONE                          // what the one that makes it puts there is known
+		if k.sort == Sort.Inst and s.notes.makers[p.classes[k.n].ctor]: own = p.classes[k.n].ctor
+		else if k.sort != Sort.Lit or not s.never(k.n, k.v): continue
+		if s.objs[o].general or s.objs[o].wild: continue
+		for e in copy(s.objs[o].props.entries):
+			let n = e.key
+			if paired(s.objs[o], n) or n >= s.setters.len or s.setters[n] == NONE or s.setters[n] == own: continue
+			let new = s.grown_up(e.value.is, any)
+			if new == e.value.is: continue
+			s.add_prop(o, n, new, e.value.absent)
+			more = more or s.prop_or_none(o, n) != e.value.is // one that holds something unknown stays as it is. To count that as new would go on for ever
+	return more
+fn grown_up(edit s: An, a, any: Value) -> Value:
+	if a.is_none() or a.only(NULLISH): return any
+	var r = a
+	if a.may(NUM): r = s.join(r, num(any_number()))
+	if a.may(STR): r = r.without(STR).with(STR)
+	return r.with(BOOL) if a.may(BOOL) else r

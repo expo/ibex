@@ -1,0 +1,354 @@
+// Values in other forms, and the operators, in Laser S.
+use sets
+use map
+use text
+use ir
+use number
+use value
+use found
+use an
+use classes
+use hand
+use chain
+use fields
+use laid
+use em
+use plans
+use conv
+use say
+use say_hand
+
+fn say_const(edit s: Em, a: Value, to: Rep) -> Text:    // a value that is known
+	if a.is_none(): return s.says(false) if to == Rep.B else n(0)
+	if a.bits == UNSET: return s.t("HOLE") if to == Rep.V else s.says(false) if to == Rep.B else n(0)
+	let at = s.lies_at(a)
+	match to:
+		Z: return Text.None
+		B: return s.says(a.bits == TRUE)
+		R:
+			if at != NONE: return n(at)
+		V:
+			if at == 0: return s.t("UNDEFV")
+			if at == 1: return s.t("NULLV")
+			if at != NONE: return s.e([n(at)], "(TAGR | $)")
+			if a.only(BOOL): return s.t("(TAGB | 1)" if a.bits == TRUE else "(TAGB | 0)")
+		N:
+			if at == 0: return s.t("of_bits(UNDEFV)")
+		_: pass
+	let c = a.constant() else:
+		s.refuse("a constant that has no such form")
+		return Text.None
+	match to:
+		I: return s.say_int(c)
+		V: return s.say_bits(as_bits(c))
+		_: return s.say_num(c)
+fn say_conv(edit s: Em, x: Ex, to: Rep) -> Text or Not: // whether it fits is up to the caller to know
+	if to == Rep.Z: return Text.None
+	if x.rep == Rep.Z: return s.say_const(x.is, to)
+	if x.rep == to: return x.e
+	let e = x.e
+	let nan = x.is.num.nan
+	match to:
+		I:
+			match x.rep:
+				D, N: return s.e([e], "whole($)")
+				V: return s.e([e], "whole(of_bits($))")
+				_: pass
+		D:
+			match x.rep:
+				I: return s.e([e], "rounded($)")
+				N: return e
+				V: return s.e([s.anyway(e)], "of_bits($)")
+				_: pass
+		N:
+			match x.rep:
+				I: return s.e([e], "rounded($)")
+				D: return s.e([e], "canon($)") if nan else e
+				V: return s.e([e], "of_bits($)")
+				_: pass
+		B:
+			if x.rep == Rep.V: return s.e([e], "yes($)")
+		R:
+			if x.rep == Rep.V: return s.e([e], "ref($)")
+			return s.no("operation on an object with something else")
+		V:
+			match x.rep:
+				I: return s.e([e], "raw(rounded($))")
+				D: return s.e([e], "raw(canon($))" if nan else "raw($)")
+				N: return s.e([e], "raw($)")
+				B: return s.e([e], "(TAGB | u64($))")
+				R: return s.e([e], "(TAGR | $)")
+				_: pass
+		_: pass
+	return s.no("a value that can't get into the form it is wanted in")
+
+// ---- as a number, a text, or true or false
+
+fn say_num_of(edit s: Em, given: Ex) -> Ex or Not: // ToNumber, as an integer or a double
+	let x = try s.say_prims(given)
+	let n = x.is.to_num()
+	match n.one():
+		Fine(c): return known(num(just(c)))
+		Failed: pass
+	match x.rep:
+		I, D: return x
+		N: return dbl(x.e, n)
+		B: return int(s.e([x.e], "i64(u8($))"), n)
+		R:
+			if not x.is.may(STR): return dbl(s.e([x.e], "(0.0 if $ == 1 else nan)"), n)
+		_: pass
+	let e = try s.say_conv(x, Rep.V)
+	return dbl(s.e([e], "rt_num(m, $)"), n)
+fn say_d(edit s: Em, x: Ex) -> Text or Not:
+	let n = try s.say_num_of(x)
+	return s.say_conv(n, Rep.D)
+fn say_int32(edit s: Em, x: Ex) -> Text or Not: // ToInt32, as an i32
+	let n = try s.say_num_of(x)
+	match n.is.constant():
+		Fine(c): return s.say_int(f64(low32(trunc(c))) if abs(c) < inf else 0)
+		Failed: pass
+	if n.rep != Rep.I: return s.e([n.e], "js_i32($)")
+	// What was made longer a moment ago only has to lose that again.
+	match n.e:
+		Piece(from, to):
+			if starts_with(s.texts[from..<to], "i64(") and is_closed(s.texts[from + 3..<to]): return Text.Piece(from + 4, to - 1)
+		_: pass
+	return s.e([n.e], "cut($)")
+fn say_truthy(edit s: Em, x: Ex) -> Text or Not:
+	if x.is.only(STR) and x.is.text != NONE: return s.says(not s.an.name_is(x.is.text, ""))
+	if not x.is.can_be_true(): return s.says(false)
+	if not s.an.could_be_false(x.is): return s.says(true)
+	// A big integer can be zero.
+	if s.an.bigs and (x.rep == Rep.R or x.rep == Rep.V) and s.an.is_any(x.is): return s.e([try s.say_conv(x, Rep.V)], "rt_truthy(m, $)")
+	match x.rep:
+		I: return s.e([x.e], "($ != 0)")
+		D, N: return s.e([x.e], "true_d($)" if x.is.num.nan or x.is.may(UNDEF) else "($ != 0)")
+		B: return x.e
+		R: return s.e([x.e], "true_r(m.h, $)" if x.is.may(STR) else "($ > 1)")
+		_: return s.e([try s.say_conv(x, Rep.V)], "rt_true(m, $)")
+fn say_prims(edit s: Em, x: Ex) -> Ex or Not: // the value once it is sure not to be an object, which would need toString or valueOf
+	if x.is.objs == 0: return x
+	if x.is.bits == 0:
+		s.say_leave()
+		return undef()
+	let e = try s.say_conv(x, Rep.V)
+	let at = s.say_if(s.e([e], "is_obj(m.h, $)"))
+	s.say_leave()
+	s.say_end(at)
+	return Ex(e: x.e, rep: x.rep, is: x.is.no_objs())
+fn say_text(edit s: Em, given: Ex) -> Ex or Not:
+	let x = try s.say_prims(given)
+	if x.is.only(STR): return x
+	var e = Text.None
+	match x.rep:
+		I: e = s.e([x.e], "rt_num_str(edit m, rounded($))")
+		D: e = s.e([x.e], "rt_num_str(edit m, $)")
+		B: e = s.e([x.e], "rt_bool_str(edit m, $)")
+		_:
+			if x.rep == Rep.Z and not x.is.may(NUM): return known(string(s.name_of_plain(x.is)))
+			e = s.e([try s.say_conv(x, Rep.V)], "rt_str(edit m, $)")
+	// What the program sees in what order does not change, but only one of them can have the memory at a time.
+	return s.say_hold(str(e))
+fn say_cat(edit s: Em, parts: Ex[]) -> Ex or Not:
+	var l: Text[+]
+	for x in parts:
+		let t = try s.say_text(x)
+		l.add(try s.say_conv(t, Rep.R))
+	return s.say_hold(str(s.e([s.listed(l, ", ")], "rt_cat(edit m, [$])")))
+fn say_cat_of(edit s: Em, l: V[]) -> Ex or Not: // text out of all the pieces of some values
+	return s.say_cat(s.all_pieces(l))
+
+// ---- operators
+
+record Written: minus: bool, n: u64
+fn number_in(t: u8[]) -> Written or Unwritten:             // a whole number that is written out, with its type or without
+	read y = t[4..<t.len - 1] if (starts_with(t, "u32(") or starts_with(t, "i64(")) and t[t.len - 1] == ')' else t
+	read z = y[1..<y.len - 1] if starts_with(y, "(-") and y[y.len - 1] == ')' else y
+	let minus = starts_with(z, "-")
+	read x = z[1..<z.len] if minus else z
+	if x.len == 0: return Unwritten.Failed
+	for c in x:
+		if c < '0' or c > '9': return Unwritten.Failed
+	let n = to_u64(x) else: return Unwritten.Failed
+	return Written(minus: minus and n != 0, n:)
+sum Unwritten: Failed
+fn is_huge(s: Em, i: Text) -> bool:                     // a constant that no array is as long as. Laser S knows that and refuses to compare the two
+	var t: u8[+]
+	put_text(edit t, s.texts, i)
+	let x = number_in(t) else: return false
+	return x.n >= 0xffffffff                       // a list of 4294967295 elements has no element 4294967295
+fn say_equal(edit s: Em, a, b: Text) -> Text:           // two numbers. Laser S refuses a question whose answer stands there, so two constants are compared here
+	var p, q: u8[+]
+	put_text(edit p, s.texts, a)
+	put_text(edit q, s.texts, b)
+	match number_in(p):
+		Fine(x):
+			match number_in(q):
+				Fine(y): return s.says(x.n == y.n and x.minus == y.minus)
+				Failed: pass
+		Failed: pass
+	return s.e([a, b], "($ == $)")
+fn known_order(s: Em, a, b: Text) -> i32:               // two constants: is the first one smaller (-1) or larger (1)? 0 if they are the same, or if one of them is no constant
+	var p, q: u8[+]
+	put_text(edit p, s.texts, a)
+	put_text(edit q, s.texts, b)
+	let x = number_in(p) else: return 0
+	let y = number_in(q) else: return 0
+	if x.minus != y.minus: return -1 if x.minus else 1
+	if x.n == y.n: return 0
+	return -1 if (x.n < y.n) != x.minus else 1
+fn are_the_same(s: Em, a, b: Text) -> bool:             // do both say the same? Laser S refuses to compare something with itself, if it can't be NaN
+	var p, q: u8[+]
+	put_text(edit p, s.texts, a)
+	put_text(edit q, s.texts, b)
+	if p == q: return true
+	let x = number_in(p) else: return false         // `i64(0)` and `0`
+	let y = number_in(q) else: return false
+	return x.n == y.n and x.minus == y.minus
+fn say_equal_all(edit s: Em, a, b: Text) -> Text: return s.says(true) if s.are_the_same(a, b) else s.say_equal(a, b)
+record Sides: a, b: Text
+fn say_two(edit s: Em, a, b: Ex, r: Rep) -> Sides or Not:
+	var p = try s.say_conv(a, r)
+	let q = try s.say_conv(b, r)
+	// Something has to say which numbers these are.
+	if a.rep == Rep.Z and b.rep == Rep.Z and r != Rep.D: p = s.e([s.type_name(r), p], "$($)")
+	return Sides(a: p, b: q)
+fn say_both(edit s: Em, a, b: Ex, r: Rep, t: u8[]) -> Text or Not:
+	let x = try s.say_two(a, b, r)
+	return s.e([x.a, x.b], t)
+fn say_is_that(edit s: Em, x: Ex, bits: u8) -> Text:    // is x undefined, null, true or false, whichever is asked for?
+	if x.rep == Rep.Z: return s.says(x.is.bits == bits and x.is.objs == 0)
+	if x.is.bits & bits == 0: return s.says(false)
+	let k = s.t("UNDEFV" if bits == UNDEF else "NULLV" if bits == NULL else "(TAGB | 1)" if bits == TRUE else "TAGB")
+	match x.rep:
+		N: return s.e([x.e, k], "(raw($) == $)")
+		R: return s.e([x.e], "($ == 1)" if bits == NULL else "($ == 0)")
+		V: return s.e([x.e, k], "($ == $)")
+		B: return x.e if bits == TRUE else s.not_so(x.e)
+		_: return s.says(false)
+fn say_is_text(edit s: Em, x, y: Ex) -> Text or Not:    // is x the text y, which is known?
+	let c = try s.say_conv(y, Rep.R)
+	if x.is.may(NUM | BOOL) or x.rep == Rep.V: return s.e([try s.say_conv(x, Rep.V), c], "val_is(m, $, $)")
+	return s.e([try s.say_conv(x, Rep.R), c], "text_is(m, $, $)")
+fn say_same(edit s: Em, a, b: Ex) -> Text or Not:       // strict equality
+	if b.is_single(): return s.say_is_that(a, b.is.bits)
+	if a.is_single(): return s.say_is_that(b, a.is.bits)
+	if a.is.only(NUM | UNDEF) and b.is.only(NUM | UNDEF):
+		if a.is_integer() and b.is_integer():
+			let x = try s.say_two(a, b, Rep.I)
+			return s.say_equal_all(x.a, x.b)
+		let x = try s.say_two(a, b, Rep.D)
+		if a.is.may(UNDEF) and b.is.may(UNDEF): return s.e([x.a, x.b, x.a, x.b], "($ == $ or raw($) == UNDEFV and raw($) == UNDEFV)")
+		return s.say_equal(x.a, x.b)
+	if is_known_text(b, a): return s.say_is_text(a, b)
+	if is_known_text(a, b): return s.say_is_text(b, a)
+	// Big integers, which only the interpreter makes, are the same if they are the same number.
+	let bigs = s.an.is_any(a.is) and s.an.is_any(b.is)
+	if not a.is.may(NUM | BOOL) and not b.is.may(NUM | BOOL):
+		let texts = a.is.may(STR) and b.is.may(STR)
+		if bigs: return s.say_both(a, b, Rep.R, "rt_any_eq(m, $, $)" if texts else "rt_obj_eq(m, $, $)")
+		if texts: return s.say_both(a, b, Rep.R, "str_eq(m, $, $)" if a.is.only(STR) and b.is.only(STR) else "rt_ref_eq(m, $, $)")
+		let x = try s.say_two(a, b, Rep.R)
+		return s.say_equal_all(x.a, x.b)
+	if a.rep == Rep.B and b.rep == Rep.B: return s.say_equal_all(a.e, b.e)
+	return s.say_both(a, b, Rep.V, "rt_val_eq(m, $, $)" if bigs else "rt_eq(m, $, $)")
+fn say_is_nothing(edit s: Em, x: Ex) -> Text:           // undefined or null
+	if x.is.only(NULLISH): return s.says(true)
+	if not x.is.may(NULLISH): return s.says(false)
+	match x.rep:
+		N: return s.e([x.e], "(raw($) == UNDEFV)")
+		R: return s.e([x.e], "($ <= 1)")
+		_: return s.e([x.e], "($ | 1 == NULLV)")
+fn say_loose(edit s: Em, a, b: Ex) -> Text or Not:
+	if b.is.only(NULLISH): return s.say_is_nothing(a)
+	if a.is.only(NULLISH): return s.say_is_nothing(b)
+	if is_strict(a.is, b.is): return s.say_same(a, b)
+	return s.say_both(a, b, Rep.V, "rt_loose(m, $, $)")
+fn say_binary(edit s: Em, p: Program, how: Bin, a, b: Ex, out: Value) -> Ex or Not:
+	match how:
+		SEq: return bool_of(try s.say_same(a, b))
+		SNe:
+			let e = try s.say_same(a, b)
+			return bool_of(s.not_so(e))
+		Eq: return bool_of(try s.say_loose(a, b))
+		Ne:
+			let e = try s.say_loose(a, b)
+			return bool_of(s.not_so(e))
+		InstOf: return s.say_instance(a, b)
+		In: return s.no("in")
+		_: pass
+	let x = try s.say_prims(a)
+	let y = try s.say_prims(b)
+	match how:
+		Add, Sub, Mul, Div, Mod, Pow: return s.say_arithmetic(p, how, x, y, out)
+		Lt, Le, Gt, Ge: return s.say_less(how, x, y)
+		_: pass
+	let i = try s.say_int32(x)
+	let j = try s.say_int32(y)
+	match how:
+		Shl: return int(s.e([i, j], "shl($, $)"), out.num)
+		Shr: return int(s.e([i, j], "shr($, $)"), out.num)
+		Ushr: return int(s.e([i, j], "ushr($, $)"), out.num)
+		_: return int(s.e([i, s.sign_of(how), j], "i64(i32($) $ $)" if x.rep == Rep.Z else "i64($ $ $)"), out.num)
+fn say_arithmetic(edit s: Em, prog: Program, how: Bin, a, b: Ex, out: Value) -> Ex or Not:
+	if how == Bin.Add and (a.is.may(STR) or b.is.may(STR) or a.is.objs != 0 or b.is.objs != 0):
+		if a.is.only(STR) or b.is.only(STR): return s.say_cat([a, b])
+		return s.say_hold(Ex(e: try s.say_both(a, b, Rep.V, "rt_add(edit m, $, $)"), rep: Rep.V, is: out))
+	let p = try s.say_num_of(a)
+	let q = try s.say_num_of(b)
+	if s.is_exact(how, p, q, out):
+		let x = try s.say_two(p, q, Rep.I)
+		let sum = s.e([x.a, s.sign_of(how), x.b], "$ $ $" if how == Bin.Mod else "$ $% $")
+		if not is_too_far(how, p.is.num, q.is.num): return int(s.e([sum], "($)"), no_minus_zero(out.num))
+		let t = s.tmp()
+		s.say_def(t, Rep.I, sum)
+		let at = s.say_rare(s.e([t, s.whole(START)], "far($, $)"))
+		let e = s.e([t], "raw(rounded($))")
+		try s.say_hand_over(e, prog)
+		s.say_end(at)
+		return int(t, no_minus_zero(out.num))
+	let two = q.is.is_constant(2)
+	let x = try s.say_conv(p, Rep.D)
+	let y = try s.say_conv(q, Rep.D)
+	if how == Bin.Mod: return dbl(s.e([x, y], "rt_mod($, $)"), out.num)
+	if how == Bin.Pow: return dbl(s.e([x, x], "($ * $)") if two else s.e([x, y], "rt_pow($, $)"), out.num)
+	return dbl(s.e([x, s.sign_of(how), y], "($ $ $)"), out.num)
+fn say_less(edit s: Em, how: Bin, a, b: Ex) -> Ex or Not:
+	if not a.is.may(STR) and not b.is.may(STR) and a.is.objs == 0 and b.is.objs == 0:
+		let p = try s.say_num_of(a)
+		let q = try s.say_num_of(b)
+		let ints = p.is_integer() and q.is_integer()
+		let x = try s.say_two(p, q, Rep.I if ints else Rep.D)
+		if ints and s.are_the_same(x.a, x.b): return bool_of(s.says(how == Bin.Le or how == Bin.Ge))
+		let known = s.known_order(x.a, x.b)
+		if known != 0: return bool_of(s.says(how == Bin.Lt or how == Bin.Le if known < 0 else how == Bin.Gt or how == Bin.Ge))
+		return bool_of(s.e([x.a, s.sign_of(how), x.b], "($ $ $)"))
+	if a.is.only(STR) and b.is.only(STR):
+		let x = try s.say_two(a, b, Rep.R)
+		return bool_of(s.e([x.a, x.b, s.sign_of(how)], "(rt_str_cmp(m, $, $) $ 0)"))
+	let x = try s.say_two(a, b, Rep.V)
+	match how:
+		Lt: return bool_of(s.e([x.a, x.b], "(rt_less(m, $, $) == 1)"))
+		Gt: return bool_of(s.e([x.b, x.a], "(rt_less(m, $, $) == 1)"))
+		Le: return bool_of(s.e([x.b, x.a], "(rt_less(m, $, $) == 0)"))
+		_: return bool_of(s.e([x.a, x.b], "(rt_less(m, $, $) == 0)"))
+fn say_kinds(edit s: Em, r: Text, l: u32[]) -> Text:    // has r one of these headers?
+	if l.len == 0: return s.says(false)
+	var tests: Text[+]
+	for h in l: tests.add(s.e([r, n(h)], "hdr(m.h, $) == $"))
+	return s.e([s.listed(tests, " or ")], "($)")
+fn say_instance(edit s: Em, a, b: Ex) -> Ex or Not:     // of the class b?
+	if s.an.many(b.is) == 0 or s.an.sort_of(s.an.at(b.is, 0)) != Sort.Class: return s.no("instanceof")
+	let class = s.an.kind(s.an.at(b.is, 0)).n
+	var yes: u32[+]
+	for h in s.heads(a.is):
+		if is_a(s.an, h - KIND0, class): yes.add(h)
+	if yes.len == 0 or a.rep == Rep.Z: return bool_of(s.says(false))
+	let r = try s.say_conv(a, Rep.R)
+	var guard = Text.None
+	if a.is.bits & ~NULLISH != 0: guard = s.e([try s.say_conv(a, Rep.V)], "refers($)")
+	else if a.is.bits != 0: guard = s.e([r], "$ > 1")
+	let all = yes.len == s.an.many(a.is) and not a.is.may(STR)
+	let tests = s.says(true) if all else s.say_kinds(r, yes)
+	if guard == Text.None: return bool_of(tests)
+	return bool_of(s.e([guard], "($)") if all else s.e([guard, tests], "($ and $)"))

@@ -1,0 +1,199 @@
+// What the analysis overlooks if there was no training run to tell it. Bundlers put things into objects in ways that it cannot follow, and then a program seems to read nothing where there is
+// something. What comes behind would count as never reached, and be left to the interpreter.
+use map
+use ir
+use value
+use sets
+use names
+use found
+use look
+use notes
+use an
+
+// ---- `__export(target, { a: () => A })`, as bundlers write it: each function in there becomes a getter of something else. Whoever reads `.a` of something unknown gets what the function
+// gives and never the function
+
+fn result(f: Func) -> V:                                // what a function gives that does nothing else, like `() => x`, or NONE
+	if f.params != 0 or f.order.len != 1: return NONE
+	let Ret(x) = f.blocks[0].term else: return NONE
+	return x
+fn passed(f: Func, given: V) -> bool:                   // is it an argument as it came, also if it goes round in a loop?
+	var had: V[+]
+	var todo: V[+] = [given]
+	var which = NONE
+	while todo.len > 0:
+		let v = todo.pop()
+		if has(had, v): continue
+		had.add(v)
+		match f.vals[v].op:
+			Check, Is: todo.add(f.arg(v, 0))
+			Phi:
+				for a in f.args[f.vals[v].from..+f.vals[v].many]: todo.add(a.v)
+			Param(i):
+				if which != NONE and which != i: return false
+				which = i
+			_: return false
+	return which != NONE
+fn makes_getters(p: Program, f: Func) -> bool:          // out of what it finds in an argument: `{ get: all[name] }`
+	for x in f.vals:
+		match x.op:
+			Obj:
+				for a in f.args[x.from..+x.many]:
+					if a.how != How.Plain or a.with == NONE or p.names.entries[a.with].key != "get": continue
+					let y = first_value(f, a.v)
+					match f.vals[y].op:
+						GetI:
+							if passed(f, f.arg(y, 0)): return true
+						_: pass
+			_: pass
+	return false
+fn is_export(p: Program, f: Func, v: V, method: bool) -> bool: // does an object literal have nothing but functions, each under a name? For a method, which can be any: functions that only give something
+	match f.vals[v].op:
+		Obj: pass
+		_: return false
+	read l = f.args[f.vals[v].from..+f.vals[v].many]
+	for a in l:
+		if a.how != How.Plain or a.with == NONE: return false
+		match f.vals[a.v].op:
+			Fun(g):
+				if method and result(p.funcs[g]) == NONE: return false
+			_: return false
+	return l.len > 0
+fn tables_of(p: Program, first: Site[]) -> Map[Site, bool]:
+	var all: Map[Site, bool]
+	var makes: bool[+]
+	var some = false
+	for f in p.funcs:
+		makes.add(makes_getters(p, f))
+		some = some or makes[makes.len - 1]
+	if not some: return all
+	var held = table(p.globals.len, NONE)           // by global: the function that is all that it ever gets, or NONE
+	var set = table(p.globals.len, false)
+	for f in p.funcs:
+		for x, v in f.vals:
+			match x.op:
+				GSet(g, unset):
+					var fun = NONE
+					match f.vals[f.arg(v, 0)].op:
+						Fun(k): fun = k
+						_: pass
+					held[g] = fun if not set[g] or held[g] == fun else NONE
+					set[g] = true
+				_: pass
+	for f, i in p.funcs:
+		for x in f.vals:
+			match x.op:
+				Call:
+					var method = false
+					match f.vals[first_value(f, f.args[x.from].v)].op:
+						GGet(g):
+							if held[g] == NONE or not makes[held[g]]: continue
+						Get: method = true
+						_: continue
+					for a in f.args[x.from + 2..<x.from + x.many]:
+						if a.how != How.Spread and is_export(p, f, a.v, method): all.set(first[i] + a.v, true)
+				_: pass
+	return all
+fn is_table(s: An, o: O) -> bool:
+	let k = s.kind(o)
+	return k.sort == Sort.Lit and k.v & PAIR == 0 and s.tables.has(s.site(k.n, k.v))
+// What a property of something unknown holds if a bundler has put it there: what the function gives that stands for it in such a table. Or nothing
+fn behind_name(p: Program, edit s: An, n: Name) -> Value:
+	var r = none()
+	if s.tables.entries.len == 0: return r
+	s.of_name.note(n, s.cur)
+	let i = s.named.find(n) else: NONE
+	if i == NONE: return r
+	let l = copy(s.named.entries[i].value)
+	for o in l:
+		let at = s.prop(o, n)
+		if at == NONE or not s.is_table(o): continue
+		let is = s.prop_is(o, at).is
+		for j in 0..<s.many(is):
+			let g = s.at(is, j)
+			if s.sort_of(g) != Sort.Func: continue
+			read f = p.funcs[s.kind(g).n]
+			let x = result(f)
+			if x == NONE: continue
+			match f.vals[x].op:
+				GGet(k):
+					s.of_global.note(k, s.cur)
+					let y = s.globals[k].is.without(UNSET)
+					r = s.join(r, y)
+				_: pass
+	return r
+
+// ---- what runs does not fail
+
+record There: c: C, v: V
+fn is_gone(a: Value) -> bool: return a.only(UNDEF | NULL)
+// Where a program could only fail, because something is missing in all cases that the analysis knows, it has overlooked how that gets there. So each property that it was read from can
+// hold anything. Is there a new one?
+fn surprised(p: Program, edit s: An, live: bool[]) -> bool:
+	var todo: There[+]
+	for is, c in live:
+		if is: failing(p.funcs[s.copies[c].f], s, c, edit todo)
+	if todo.len == 0: return false
+	var puts: There[+][+]                                  // by global: where something is put there
+	for _ in p.globals: puts.add([])
+	var calls: There[+][+]                                 // by copy: what calls it
+	for _ in s.copies: calls.add([])
+	for is, c in live:
+		if not is: continue
+		read f = p.funcs[s.copies[c].f]
+		for b in f.order:
+			if s.went[s.copies[c].blocks + b] & EXEC == 0: continue
+			for v in f.blocks[b].ins:
+				match f.vals[v].op:
+					GSet(g, unset): puts[g].add(There(c:, v: f.arg(v, 0)))
+					_: pass
+				if s.vals[s.copies[c].at + v].is_none(): break
+		for e in s.copies[c].calls.entries:
+			if e.value.shift or e.value.apply or e.value.each: continue
+			for t in e.value.targets:
+				calls[t.copy].add(There(c:, v: e.key))
+				if t.fast != NONE: calls[t.fast].add(There(c:, v: e.key))
+	var had = table(s.vals.len, false)
+	var new: C[+]
+	while todo.len > 0:
+		let x = todo.pop()
+		let at = s.copies[x.c].at + x.v
+		if had[at] or not is_gone(s.vals[at]): continue
+		had[at] = true
+		read f = p.funcs[s.copies[x.c].f]
+		match f.vals[x.v].op:
+			Is, Check: todo.add(There(c: x.c, v: f.arg(x.v, 0)))
+			Phi:
+				for a in f.args[f.vals[x.v].from..+f.vals[x.v].many]: todo.add(There(c: x.c, v: a.v))
+			GGet(g): todo.add_all(puts[g])
+			Param(i):
+				for y in calls[x.c]:
+					let a = argument(p.funcs[s.copies[y.c].f], y.v, i)
+					if a != NONE: todo.add(There(c: y.c, v: a))
+			Get, GetI:
+				if s.flags[at] & UNBELIEVED != 0: continue
+				s.flags[at] |= UNBELIEVED
+				include(edit new, x.c)
+			_: pass
+	for c in new: s.queue(c)
+	return new.len > 0
+fn failing(f: Func, s: An, c: C, edit l: There[+]):        // what this copy takes apart or calls although it is missing
+	let at = s.copies[c].at
+	for b in f.order:
+		if s.went[s.copies[c].blocks + b] & EXEC == 0: continue
+		for v in f.blocks[b].ins:
+			if not s.vals[at + v].is_none(): continue
+			match f.vals[v].op:
+				Check, Call:
+					let x = f.arg(v, 0)
+					if is_gone(s.vals[at + x]): l.add(There(c:, v: x))
+				_: pass
+			break
+fn argument(f: Func, v: V, i: u32) -> V:                // of a call, or NONE
+	read x = f.vals[v]
+	match x.op:
+		Call: pass
+		_: return NONE
+	for a in f.args[x.from + 2..<x.from + x.many]:
+		if a.how == How.Spread: return NONE
+	return f.arg(v, i + 2) if i + 2 < x.many else NONE

@@ -1,0 +1,15 @@
+1 1 true undefined undefined undefined true
+5 5 5 true undefined function 3
+another
+a,await,f,f2,later
+undefined undefined
+2 true
+3 3 3,3,3
+3 2
+499500 499506 499506
+ReferenceError
+TypeError
+1
+2
+1 2 3
+7 3

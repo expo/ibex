@@ -1,0 +1,38 @@
+use ir
+use handed
+use write
+use enums
+use small
+use laws                                                // soundness and round trips for the passes
+
+fn middle(edit p: Program, flags: u32):
+	if flags & 1 == 0: fold(edit p)
+	inner(edit p)
+	if flags & 2 != 0: small(edit p)
+
+pub fn stage(input, name: u8[], flags, again: u32, edit out, edit why: u8[+]) -> bool:
+	var p: Program
+	match read_program(input):
+		Fine(program): p = take(edit program)
+		Failed(reason):
+			match reason:
+				MisplacedCheck: why = copy("unset-variable check outside GSet, CGet or CSet")
+				MisplacedHole: why = copy("uninitialized variable marked on a value other than Undef")
+				_: why = copy("expected a handed SSA program")
+			return false
+	if again == 1:
+		if flags & 4 == 0: middle(edit p, flags)
+		out = write_program(p)
+	else:
+		// The rig subtracts an identical batch prepared with flag 4. Neither path writes a file.
+		var batch: Program[+]
+		for _ in 1..<again: batch.add(copy(p))
+		batch.add(take(edit p))
+		if flags & 4 == 0:
+			for edit m in batch: middle(edit m, flags)
+	return true
+
+// ---- for stage.c, which can't look into a list
+pub fn length(list: u8[+]) -> u32: return list.len
+pub fn copy_out(list: u8[+], edit to: u8[]):
+	for x, i in list: to[i] = x

@@ -1,0 +1,28 @@
+// Patterns take one value at a time, in the order in which the program can see it, and iterators are always closed.
+const log = [];
+const say = (...a) => log.push(a.join(" "));
+const flush = t => { console.log(t + ":", log.join(", ")); log.length = 0; };
+const it = (n, extra = {}) => ({ [Symbol.iterator]() { let i = 0; return { next() { say("next"); return { done: i >= n, get value() { say("value"); return i++; } }; }, return(v) { say("return"); return {}; }, ...extra }; } });
+const place = name => { say("place " + name); return { set v(x) { say("set " + name + "=" + x); } }; };
+{ const [a, , b] = it(5); say(a, b); } flush("two of five");
+{ const [a, b, ...rest] = it(4); say(a, b, "[" + rest + "]"); } flush("rest");
+{ const [a, b] = it(1); say(a, b); } flush("too short");
+{ let a, b; [place("x").v, place("y").v] = it(9); } flush("places");
+{ try { const [a = (() => { throw new Error("stop"); })()] = [undefined]; } catch (e) { say(e.message); } } flush("default that throws");
+{ try { const [a, b = (() => { throw new Error("stop"); })()] = it(1); } catch (e) { say(e.message); } } flush("closed before the end");
+{ try { const [{ x }] = { [Symbol.iterator]() { return { next() { return { done: false, value: null }; }, return() { say("closed"); throw new Error("hidden"); } }; } }; } catch (e) { say(e.constructor.name); } } flush("error of the pattern wins");
+{ const o = { get a() { say("get a"); return undefined; }, get b() { say("get b"); return 2; }, c: 3, d: 4 }; const { a = (say("default"), 1), ["b"]: q, ...rest } = o; say(a, q, JSON.stringify(rest)); } flush("objects");
+{ const key = n => ({ toString() { say("key " + n); return n; } }); const { [key("p")]: p, [key("q")]: q, ...rest } = { p: 1, q: 2, r: 3 }; say(p, q, JSON.stringify(rest)); } flush("computed keys");
+{ let a = 1, b = 2, c = 3; [a, b, c] = [c, a, b]; say(a, b, c); const l = [1, 2, 3]; [l[0], l[2]] = [l[2], l[0]]; say(l); } flush("swaps");
+{ const f = ([a, b] = [1, 2], { c = a + b, d: { e } = { e: c } } = {}) => [a, b, c, e].join(); say(f()); say(f([5, 6])); say(f(undefined, { d: { e: 9 } })); } flush("parameters");
+{ const g = (x, y = x, z = x + y) => x + y + z; say(g(1), g(1, 2), g(1, 2, 3)); } flush("defaults see what is before them");
+{ try { ((a = b, b = 1) => a)(); } catch (e) { say(e.name, e.message); } } flush("too early");
+for (const [k, { v: [first = "none"] }] of Object.entries({ a: { v: [1] }, b: { v: [] } })) say(k, first); flush("loop");
+for (const x of it(5)) { if (x === 2) break; } flush("break closes");
+(() => { for (const x of it(5)) { if (x === 1) return; } })(); flush("return closes");
+try { for (const x of it(5)) throw new Error("mine"); } catch (e) { say(e.message); } flush("throw closes");
+out: for (const x of [1, 2]) for (const y of it(3)) { if (y === 1) continue out; } flush("continue outwards closes");
+try { for (const x of it(2, { return() { say("return"); return 5; } })) break; } catch (e) { say(e.name); } flush("return has to give an object");
+for (let i = 0, fs = []; ; i++) { fs.push(() => i); if (i === 3) { say(fs.map(f => f()).join("")); break; } } flush("each turn has its own variable");
+{ const o = { a: { b: 1 } }; let n; ({ a: { b: n, z: o.z = 7 } } = o); say(n, o.z); ({ length: n } = "four"); say(n); } flush("assignments");
+try { const { x } = null; } catch (e) { say(e.name); } try { const [x] = {}; } catch (e) { say(e.name); } try { let { ...q } = undefined; } catch (e) { say(e.name); } flush("nothing to take apart");

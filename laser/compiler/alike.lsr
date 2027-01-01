@@ -1,0 +1,88 @@
+// Places that make arrays or objects which turn up together. In a program with far too many of those nothing is won by telling them apart, so they get one kind, and
+// one of the places stands for all.
+use map
+use sort
+use ir
+use number
+use value
+use found
+use look
+use notes
+
+fn top(to: Map[Site, Site], x: Site) -> Site:           // the one that stands for it
+	var y = x
+	while true:
+		let i = to.find(y) else: return y
+		y = to.entries[i].value
+fn join_places(edit to: Map[Site, Site], l: Site[]) -> bool: // makes them stand for each other, always the first one for the others. Is that news?
+	var more = false
+	for z in l:
+		let x = top(to, z)
+		let y = top(to, l[0])
+		if x == y: continue
+		to.set(max(x, y), min(x, y))
+		more = true
+	return more
+fn arrays_in(n: Notes, i: u32, p: Program, first: Site[], marks: u8[]) -> Site[+]:
+	var l: Site[+]
+	for x in n.list[i].objs:
+		if x.tag != 'A' or p.funcs[x.a].vals[x.b].op == Op.IterAt or marks[first[x.a] + x.b] & STRANGE != 0: continue
+		l.add(first[x.a] + x.b)
+	return l
+fn join_arrays(edit n: Notes, p: Program, first: Site[], marks: u8[]):
+	var to: Map[Site, Site]
+	for i in n.seen:
+		if i != NONE and n.list[i].objs.len > 8: join_many(edit to, n.arrays_in(i, p, first, marks))
+	for e in n.elems.entries: join_many(edit to, n.arrays_in(e.value, p, first, marks))
+	for e in n.keys.entries: join_many(edit to, n.arrays_in(e.value, p, first, marks))
+	n.stand(first, to)
+fn join_many(edit to: Map[Site, Site], l: Site[]):
+	if l.len > 8: join_places(edit to, l)
+fn stand(edit n: Notes, first: Site[], to: Map[Site, Site]): // from here on they have one kind
+	n.alike = Map[Site, Site]()
+	n.tops = Map[Site, bool]()
+	for e in to.entries:
+		let x = top(to, e.key)
+		n.alike.set(e.key, x)
+		n.tops.set(x, true)
+	for i in n.seen:
+		if i != NONE: n.use_top(first, i)
+	for e in n.elems.entries: n.use_top(first, e.value)
+	for e in n.keys.entries: n.use_top(first, e.value)
+	for e in n.alike.entries:                       // what is in one of them can be in all
+		let i = n.elems.get(e.key) else: continue
+		n.elems.remove_unordered(e.key)
+		let j = n.elems.get(e.value) else: NONE
+		if j == NONE:
+			n.elems.set(e.value, i)
+			sort_made(edit n.list[i].objs)
+			continue
+		let x = copy(n.list[i])
+		edit y = n.list[j]
+		y.objs.add_all(x.objs)
+		sort_made(edit y.objs)
+		y.is.bits |= x.is.bits
+		y.is.num = either(y.is.num, x.is.num)
+		y.more = y.more or x.more
+		y.times += x.times
+fn use_top(edit n: Notes, first: Site[], i: u32):
+	var some = false
+	for edit x in n.list[i].objs:
+		if x.tag != 'A': continue
+		let to = n.alike.get(first[x.a] + x.b) else: continue
+		let at = place_in(first, to)
+		x.a = at.f
+		x.b = at.v
+		some = true
+	if some: sort_made(edit n.list[i].objs)
+fn made_before(a, b: Made) -> bool:
+	if a.tag != b.tag: return a.tag < b.tag
+	return a.a < b.a if a.a != b.a else a.b < b.b
+fn sort_made(edit l: Made[+]):                          // each once
+	sort_with(edit l, made_before)
+	var many = 0
+	for i in 0..<l.len:
+		if many > 0 and l[i] == l[many - 1]: continue
+		l[many] = l[i]
+		many += 1
+	l.cut(many)

@@ -1,0 +1,756 @@
+// Calls of built-in functions. What is not written here is left to the interpreter.
+use say_conv
+use say_over
+use say_fields
+use say_calls
+use say
+use both
+use calls
+use props
+use map
+use bits
+use text
+use ir
+use names
+use number
+use value
+use sets
+use found
+use an
+use laid
+use em
+use plans
+use conv
+use fields
+use fits
+use going
+use calling
+use hand
+use gc
+use quick
+use json
+use backs
+use arrays
+use texts
+
+fn nth(args: Ex[], i: u32) -> Ex: return args[i] if i < args.len else undef()
+fn fallback(edit s: Em, what: u8[]) -> Ex:
+	var t = copy("not written yet: ")
+	t.add_all(what)
+	s.fail(t)
+	return undef()
+fn alive(edit s: Em, a: Value, r: Text):                // leaves if it is a typed array whose memory is gone. It has no elements, but whatever does something with it throws, and the interpreter knows what
+	if s.say.speaks:
+		match s.say_alive(Ex(e: r, rep: Rep.R, is: a)):
+			Fine: pass
+			Failed: s.say.stuck = true
+		return
+	if not s.an.some_is(a, TAS): return
+	s.w([Text.None if s.an.all_are(a, TAS) else s.e([r], "WHAT($) == K_TA && "), r], "if (UNLIKELY($!TA($)->data))")
+	s.leave_for("a typed array whose memory is gone")
+fn plain_name(edit s: Em, k: Ex) -> Ex:                 // the name of a property once it is sure to be no symbol or object
+	if s.say.speaks:
+		let said = s.say_plain_name(k) else: s.no_ex()
+		return said
+	if k.is.objs == 0: return k
+	s.w([s.conv(k, Rep.V)], "if (UNLIKELY(is_obj($)))")
+	s.leave_for("symbol or object as the name of a property")
+	let is = k.is.no_objs()
+	let r = s.rep(is)
+	return Ex(e: s.conv(k, r), rep: r, is:)
+fn type_error(edit s: Em, what: u8[]):
+	s.leaves = true
+	s.w([n(s.line), s.t(what)], "{ type_error($, \"TypeError: $\"); goto out; }")
+fn first_of(s: Em, a: Value) -> O: return s.an.at(a, 0)
+fn is_len_only(edit s: Em, x: Ex) -> bool: return s.an.only_length(x.is) != NONE
+
+// What is done with kinds of objects that `keys` tells apart, with a test of the header if there are several:
+//	var g = s.groups(this, out, keys)
+//	while s.next_group(edit g): s.end_group(edit g, … g.this …)
+//	return g.is
+record Groups:
+	r: Text
+	out: Value
+	objs: O[+]
+	keys: u32[+]
+	at: u32
+	alone: bool
+	rep: Rep
+	t: Text
+	this: Ex                                        // the objects of this group
+	is: Ex                                          // what came out in the end
+fn groups(edit s: Em, this: Ex, out: Value, keys: u32[]) -> Groups:
+	var g = Groups(r: Text.None, out:, at: 0, alone: true, rep: Rep.Z, t: Text.None, this:, is: undef())
+	for k in keys: g.alone = g.alone and k == keys[0]
+	if keys.len > 0 and g.alone: return g
+	g.alone = false
+	g.keys.add_all(keys)
+	g.objs = s.an.sets.list(this.is.objs)
+	g.r = s.conv(this, Rep.R)
+	g.rep = s.rep(out)
+	g.t = s.tmp()
+	if s.say.speaks:
+		s.say.out.add(Say.Match(s.e([g.r], "hdr(m.h, $)")))
+		return g
+	if g.rep != Rep.Z: s.w([s.ctype(g.rep), g.t], "$ $ = 0;")
+	s.w([g.r], "switch (HDR($)) {")
+	return g
+fn next_group(edit s: Em, edit g: Groups) -> bool:
+	if g.alone:
+		g.at += 1
+		return g.at == 1
+	while g.at < g.objs.len and has(g.keys[0..<g.at], g.keys[g.at]): g.at += 1
+	if g.at == g.objs.len:
+		if s.say.speaks: s.done()
+		else: s.line("default: __builtin_unreachable(); }")
+		g.is = known(g.out) if g.rep == Rep.Z else Ex(e: g.t, rep: g.rep, is: g.out)
+		return false
+	var l: O[+]
+	for o, i in g.objs:
+		if g.keys[i] != g.keys[g.at]: continue
+		l.add(o)
+		if not s.say.speaks: s.w([n(o + KIND0)], "case $:")
+	if s.say.speaks:
+		var last = true
+		for k in g.keys: last = last and has(g.keys[0..<g.at + 1], k)
+		var heads: Text[+]
+		for o in l: heads.add(n(o + KIND0))
+		s.say.out.add(Say.Arm(s.t("_") if last else s.listed(heads, ", ")))
+	else: s.line("{")
+	g.this = Ex(e: g.r, rep: Rep.R, is: s.an.these(l))
+	g.at += 1
+	return true
+fn end_group(edit s: Em, edit g: Groups, x: Ex):
+	if g.alone:
+		g.is = x
+		return
+	if g.rep != Rep.Z: s.set_to(g.t, g.rep, s.conv(x, g.rep))
+	s.does_end("break; }")
+
+fn after_dot(name: u8[]) -> u8[+]:                      // `get` of `Map.prototype.get`
+	var from = 0
+	for c, i in name:
+		if c == '.': from = i + 1
+	return copy(name[from..<name.len])
+fn binary_kind(name: u8[]) -> u32:                      // which kind of binary data `new Int8Array` or `Int8Array.from` makes, or NONE
+	for i in 0..<KINDS.len:
+		let k = trimmed(KINDS[i])
+		if starts_with(name, "new ") and name[4..<name.len] == k: return i
+		if ends_with(name, ".from") and name[0..<name.len - 5] == k: return i
+	return NONE
+fn trimmed(t: u8[]) -> u8[+]:                           // without the zeros at its end
+	var many = t.len
+	while many > 0 and t[many - 1] == 0: many -= 1
+	return copy(t[0..<many])
+fn native(edit s: Em, name: u8[], v: V, this: Ex, args, spread: Ex[], b: Built, out: Value, p: Program) -> Ex:
+	if s.say.speaks and (starts_with(name, "Math.") and spread.len == 0 and name != "Math.random" and name != "Math.hypot" or name == "String.prototype.charCodeAt"):
+		let said = s.say_native(p, name, this, args, out) else: s.no_ex()
+		return said
+	if starts_with(name, "Math."): return s.math(p, name[5..<name.len], args, spread, out)
+	if starts_with(name, "String.prototype."): return s.on_text(p, name[17..<name.len], this, args, out)
+	let binary = binary_kind(name)
+	if binary != NONE: return s.new_typed(p, binary, args, b, out)
+	let of_array = starts_with(name, "Array.prototype.")
+	let of_binary = starts_with(name, "TypedArray.prototype.")
+	if not of_array and not of_binary and not starts_with(name, "Map.prototype.") and not starts_with(name, "Set.prototype.") and name != "Iterator.prototype.next": return s.one_native(p, name, v, this, args, b, out)
+	let method = after_dot(name)
+	var keys: u32[+]
+	for o in s.an.sets.list(this.is.objs):
+		if of_binary: keys.add(o)
+		else if of_array: keys.add(u32(s.laid.elems[o].mem))
+		else:
+			// Only pairs depend on which Map they come from.
+			match s.goes(o + KIND0):
+				It(what): keys.add(10 + u32(what) * (o + 1))
+				_: keys.add(o + 1 if method == "entries" or method == "next" else 0)
+	var g = s.groups(this, out, keys)
+	while s.next_group(edit g):
+		let to = g.this
+		let x = s.typed(p, method, to, args, b, out) if of_binary else s.array(p, method, to, args, spread, b, out) if of_array else s.collection(p, method, v, to, args, b, out)
+		s.end_group(edit g, x)
+	return g.is
+fn one_native(edit s: Em, p: Program, name: u8[], v: V, this: Ex, args: Ex[], b: Built, out: Value) -> Ex:
+	let x = nth(args, 0)
+	if starts_with(name, "console.") and is_word("log error warn info debug", name[8..<name.len]): return s.console(p, name == "console.error" or name == "console.warn", args)
+	if starts_with(name, "Object.") or starts_with(name, "Reflect."): return s.of_object(p, name, v, this, args, out)
+	if starts_with(name, "Number.") or is_word("Number Boolean String isNaN isFinite String.fromCharCode Boolean.prototype.toString", name): return s.of_number(name, this, args)
+	if name == "Date.now" or name == "performance.now":
+		// The interpreter says that it is not allowed.
+		s.leave_if([], "if (!may(MAY_CLOCK))", "rt_no_clock(m)", "no clock")
+		if s.say.speaks: return s.hold(dbl(s.t("rt_now(m, true)" if name == "Date.now" else "rt_now(m, false)"), out.num))
+		return dbl(s.t("now_ms()" if name == "Date.now" else "perf_now()"), out.num)
+	if name == "JSON.stringify": return s.stringify(x, out)
+	if name == "JSON.parse": return s.parse(p, args, out)
+	if name == "Array.isArray":
+		if out.bits == TRUE or out.bits == FALSE: return known(out)
+		let e = s.conv(x, Rep.V)
+		var l: Text[+]
+		for i in 0..<s.an.many(x.is):
+			let o = s.an.at(x.is, i)
+			if s.an.sort_of(o) == Sort.Arr: l.add(s.two([e, n(o + KIND0)], "HDR((u32)$) == $", "hdr(m.h, ref($)) == $"))
+		if s.say.speaks: return bool_of(s.e([e, s.listed(l, " or ")], "(refers($) and ($))") if l.len > 0 else s.says(false))
+		return bool_of(s.e([e, e, e, s.listed(l, " || ")], "($ >= TAGR && $ < TAGB && (u32)$ > 1 && ($))"))
+	if name == "Array.from": return s.array_from(p, args, b, out)
+	if name == "Symbol" or name == "Symbol.for":
+		let o = s.first_of(out)
+		if fixed_symbol(p, s.an, o): return Ex(e: s.two([n(s.obj_const(o))], "$u", "$"), rep: Rep.R, is: out)
+	if name == "Symbol":
+		let t = s.tmp()
+		var text = n(0)
+		if not x.is.only(UNDEF): text = s.conv(s.hold(s.as_text(x)), Rep.R)
+		if s.say.speaks:
+			s.say_def(t, Rep.R, s.e([n(s.first_of(out) + KIND0)], "alloc(edit m, $, 8)"))
+			s.say_line([t, text], "put32(edit m.h, $, 4, $)")
+		else: s.w([t, n(s.first_of(out) + KIND0), t, text], "u32 $ = alloc($, 8); LEN($) = $;")
+		return Ex(e: t, rep: Rep.R, is: out)
+	if name == "new Map" or name == "new Set": return s.new_map(p, name == "new Set", x, out)
+	if name == "new Array" or name == "Array": return s.new_array(args, out)
+	if name == "new Error" or name == "Error":
+		let o = s.first_of(out)
+		let message = s.an.names.name("message")
+		let r = s.make(o)
+		s.does([r, n(s.line)], "LEN($) = $;", "put32(edit m.h, $, 4, $)")
+		let f = s.laid.field(s.an, o, message) else: return s.fallback("an error without a message")
+		let e = s.conv(s.as_text(args[0]), rep_in(f.mem))
+		if s.say.speaks: s.say_put(f.mem, r, f.off, e)
+		else if f.mem != Mem.Z: s.w([s.field_at(r, f), e], "$ = $;")
+		return Ex(e: r, rep: Rep.R, is: out)
+	return s.fallback(name)
+fn console(edit s: Em, p: Program, errors: bool, args: Ex[]) -> Ex:
+	s.leave_if([], "if (UNLIKELY(grouped()) || !may(MAY_PRINT))", "rt_no_print(m)", "console.log() inside console.group(), or not allowed")
+	if args.len > 1 and args[0].is.may(STR):
+		if args[0].is.text != NONE:
+			if has_byte(s.an.names.texts.entries[args[0].is.text].key, '%'): return s.fallback("console.log() with a format")
+		else:
+			let e = s.conv(args[0], Rep.V)
+			if s.say.speaks: s.leave_if([e], "", "rt_has_format(m, $)", "")
+			else: s.leave_if([e, e], "if (is_text($) && has_format((u32)$))", "", "console.log() with a format")
+	let to = s.t("stderr" if errors else "stdout")
+	if errors and not s.say.speaks: s.line("fflush(stdout);")
+	// All of it is turned into text before any of it is printed, because that can leave.
+	var l: Text[+]
+	for x in args:
+		let r = s.conv(s.hold(s.as_text(x)), Rep.R)
+		if x.is.may(NUM) and x.is.num.nz: l.add(s.two([s.conv(x, Rep.V), r], "($ == 1ull << 63 ? str_new(\"-0\", 2) : $)", "rt_minus_zero(edit m, $, $)"))
+		else: l.add(r)
+	if s.say.speaks:
+		for edit r in l: r = s.say_held(Rep.R, r)
+		s.say_line([s.says(errors), s.listed(l, ", ")], "rt_log(edit m, $, [$])")
+		return undef()
+	for r, i in l:
+		if i > 0: s.w([to], "fputc(' ', $);")
+		s.w([to, r], "print_str($, $);")
+	s.w([to], "fputc('\\n', $);")
+	return undef()
+fn has_byte(t: u8[], x: u8) -> bool:
+	for c in t:
+		if c == x: return true
+	return false
+fn stringify(edit s: Em, x: Ex, out: Value) -> Ex:
+	if out.only(UNDEF): return undef()
+	let b = s.tmp()
+	let t = s.tmp()
+	let y = s.tmp()
+	s.json_fns(x.is)
+	let e = s.conv(x, Rep.V)
+	let none = s.not_in_json(y, x.is)
+	if s.say.speaks:
+		s.say_def(y, Rep.V, e)
+		s.say_def(t, Rep.R, n(0))
+		if none != Text.None: s.say.out.add(Say.If(s.not_so(s.e([none], "($)"))))
+		s.say_def(t, Rep.R, s.e([y], "json_text(edit m, $)"))
+		s.leave_if([t], "", "($ == 0)", "")
+		if none == Text.None: return str(t)
+		s.done()
+		return Ex(e: s.e([t, t], "(TAGR | $ if $ != 0 else UNDEFV)"), rep: Rep.V, is: out)
+	s.w([b, y, e, t], "Sb $ = {0}; u64 $ = $; u32 $ = 0;")
+	if none != Text.None: s.w([none], "if (!($))")
+	s.w([b, y, b, b, t, b], "{ json(&$, $); if (UNLIKELY($.deep)) sb_free(&$); else $ = sb_str(&$); }")
+	s.w([b], "if (UNLIKELY($.deep))")
+	s.leave_for("JSON of something that is in itself")
+	return str(t) if none == Text.None else Ex(e: s.e([t, t], "($ ? TAGR | (u64)$ : UNDEFV)"), rep: Rep.V, is: out)
+fn parse(edit s: Em, p: Program, args: Ex[], out: Value) -> Ex:
+	var dict, list = NONE
+	for i in 0..<s.an.many(out):
+		let o = s.an.at(out, i)
+		if dict == NONE and s.an.objs[o].is_dict(): dict = o
+		if list == NONE and s.an.objs[o].is_array(): list = o
+	if s.laid.elems[list].mem != Mem.V: return s.fallback("JSON.parse into an array of this kind")
+	let t = s.tmp()
+	let e = s.conv(args[0], Rep.R)
+	if s.say.speaks:
+		s.say_def(t, Rep.V, s.e([n(s.line), e, n(list + KIND0), n(dict + KIND0)], "rt_json_parse(edit m, $, $, $, $)"))
+		let over = s.say_rare(s.t("(unwound(m.h) != 0)"))
+		s.comes_out(p)
+		s.say_end(over)
+		s.leave_if([t], "", "($ == HOLE)", "")
+		return Ex(e: t, rep: Rep.V, is: out)
+	s.w([t, n(s.line), e, n(list + KIND0), n(dict + KIND0)], "u64 $ = json_parse($, $, $, $); if (UNLIKELY(X.unwind)) { if (X.unwind != 1) goto out; X.unwind = 0; X.what = NULL;")
+	s.leave_for("text that is not JSON")
+	s.line("}")
+	s.leaves = true
+	return Ex(e: t, rep: Rep.V, is: out)
+fn of_number(edit s: Em, name: u8[], this: Ex, args: Ex[]) -> Ex:
+	let x = nth(args, 0)
+	if name == "Number": return known(num(just(0))) if args.len == 0 else s.num_of(x)
+	if name == "Boolean": return bool_of(s.truthy_of(x))
+	if name == "String": return known(string(s.an.names.name(""))) if args.len == 0 and s.say.speaks else str(s.t("EMPTY")) if args.len == 0 else s.as_text(x)
+	if name == "Boolean.prototype.toString": return s.as_text(this)
+	if name == "String.fromCharCode": return s.hold(str(s.e([s.int32_of(x)], "rt_chr(edit m, plain($) & 65535)"))) if s.say.speaks else str(s.e([s.int32_of(x)], "chr((u16)$)"))
+	if name == "Number.prototype.toString" or name == "Number.prototype.toFixed":
+		let radix = name == "Number.prototype.toString"
+		let d = s.d(this)
+		let r = (s.say_num(10 if radix else 0) if s.say.speaks else s.t("10" if radix else "0")) if args.len == 0 or radix and x.is.only(UNDEF) else s.d(x)
+		let t = s.tmp()
+		if s.say.speaks:
+			s.say_def(t, Rep.I, s.e([r], "sat($)"))
+			s.leave_if([t, t], "", "($ < 2 or $ > 36)" if radix else "($ < 0 or $ > 100)", "")
+			return s.hold(str(s.e([d, t], "rt_radix(edit m, $, $)" if radix else "rt_fixed(edit m, $, $)")))
+		s.w([t, r, t, t], "i64 $ = sat($); if (UNLIKELY($ < 2 || $ > 36))" if radix else "i64 $ = sat($); if (UNLIKELY($ < 0 || $ > 100))")
+		s.leave_for("strange radix" if radix else "strange number of digits")
+		return str(s.e([d, t], "radix_str($, $)" if radix else "fixed_str($, $)"))
+	if name == "isNaN" or name == "Number.isNaN":
+		if name != "isNaN" and not x.is.is_num(): return s.fallback(name)
+		let d = s.d(x)
+		return bool_of(s.two([d, d], "($ != $)", "($ != $)"))
+	if name == "isFinite" or name == "Number.isFinite" or name == "Number.isInteger":
+		if not x.is.is_num() and name != "isFinite": return s.fallback(name)
+		let d = s.d(x)
+		if s.say.speaks: return bool_of(s.e([d], "is_whole($)" if name == "Number.isInteger" else "is_finite($)"))
+		return bool_of(s.e([d, d, d], "(isfinite($) && trunc($) == $)") if name == "Number.isInteger" else s.e([d], "(bool)isfinite($)"))
+	return s.fallback(name)
+
+// ---- objects
+
+fn heads_of(edit s: Em, a: Value) -> u32[+]:
+	var l = s.an.sets.list(a.objs)
+	for edit o in l: o += KIND0
+	return l
+fn dicts_alike(s: Em, l: u32[]) -> u32[+]:              // the headers of some kinds, with 0 for each dictionary
+	var keys: u32[+]
+	for h in l: keys.add(0 if s.an.objs[h - KIND0].is_dict() else h)
+	return keys
+fn of_object(edit s: Em, p: Program, name: u8[], v: V, this: Ex, args: Ex[], out: Value) -> Ex:
+	let x = nth(args, 0)
+	if name == "Object.is":
+		// Only numbers make a difference to `===`: NaN is NaN, and 0 is not -0.
+		let y = nth(args, 1)
+		if is_same_as_equal(x) and is_same_as_equal(y): return bool_of(s.same(x, y))
+		let a = s.conv(x, Rep.V)
+		return bool_of(s.e([a, s.conv(y, Rep.V)], "rt_is_same(m, $, $)" if s.say.speaks else "is_same($, $)"))
+	if name == "Object.keys" or name == "Object.values" or name == "Object.entries": return s.list_props(p, name, v, x, out)
+	if name == "Object.assign": return s.assign(args)
+	if name == "Object.create":
+		let o = s.first_of(out)
+		if not s.an.objs[o].general: return Ex(e: s.make(o), rep: Rep.R, is: out)
+		let t = s.tmp()
+		s.set_up(t, Rep.R, s.two([n(o + KIND0)], "dict_new($, 4)", "rt_dict(edit m, $, 4)"))
+		return Ex(e: t, rep: Rep.R, is: out)
+	if name == "Reflect.deleteProperty":
+		let good = s.an.picked(x.is, LITS)
+		let r = s.conv(s.only_these(x, 0, good, "delete on this kind of object"), Rep.R)
+		if s.say.speaks: s.say_line([r, s.key_text(nth(args, 1))], "rt_drop(edit m, $, $)")
+		else: s.w([r, r, s.key_text(nth(args, 1))], "map_drop($, map_find_str($, $));")
+		return known(out)
+	if name == "Object.hasOwn": return s.has_own_prop(x, nth(args, 1), out)
+	if name == "Object.prototype.hasOwnProperty": return s.has_own_prop(this, x, out)
+	return s.fallback(name)
+fn is_same_as_equal(x: Ex) -> bool: return not x.is.may(NUM) or x.is.num.int and not x.is.num.nan and not x.is.num.nz
+fn list_props(edit s: Em, p: Program, name: u8[], v: V, given: Ex, out: Value) -> Ex:
+	let o = s.first_of(out)
+	let x = s.hold(given)
+	let r = s.tmp()
+	let mem = s.laid.elems[o].mem
+	let e = s.conv(x, Rep.R)
+	if x.is.may(NULLISH):
+		// The lower half of a number says nothing
+		if x.rep == Rep.V and x.is.bits & ~NULLISH != 0: s.throw_if(p, [x.e], "if (($ | 1) == NULLV)", "($ | 1 == TAGR | 1)", "Cannot convert undefined or null to object")
+		else: s.throw_if(p, [e], "if ($ < 2)", "($ < 2)", "Cannot convert undefined or null to object")
+	let there = Ex(e: x.e, rep: x.rep, is: x.is.without(NULLISH))
+	// Most often all of the names are at hand already.
+	let short = name == "Object.keys" and mem == Mem.R and not s.an.objs[o].wild
+	if short:
+		let any = s.conv(there, Rep.V)
+		let t = s.tmp()
+		let tab = s.tab(p, v)
+		if s.say.speaks:
+			s.say_def(r, Rep.R, s.e([any, n(o + KIND0)], "rt_keys(edit m, $, $)"))
+			s.say.out.add(Say.If(s.e([r], "($ == 0)")))
+			s.say_def(r, Rep.R, s.e([n(o + KIND0)], "rt_arr(edit m, $, 0, 4, 4)"))
+		else: s.w([t, r, any, n(o + KIND0), n(u32(tab != Text.None)), t, s.t("NOTAB") if tab == Text.None else tab, r, t, r, n(o + KIND0)], "u64 $; u32 $; if (LIKELY(keys_at($, $, $, &$, &$))) $ = (u32)$; else { $ = arr_new($, 0, 4, 4);")
+	else: s.set_up(r, Rep.R, s.two([n(o + KIND0), n(size_of(mem))], "arr_new($, 0, 4, $)", "rt_arr(edit m, $, 0, 4, $)"))
+	let good = s.listable(there.is)
+	let all = s.only_these(there, 0, good, "listing the properties of this kind of object")
+	var g = s.listing(all)
+	while s.next_listed(edit g):
+		var y = g.key if name == "Object.keys" else g.x
+		if name == "Object.entries":
+			// No value has been seen in any of these objects.
+			let pair = s.an.find(made(Sort.Arr, s.f, v | PAIR))
+			if pair == NONE:
+				s.leave_for("pairs of something that was not expected to be there")
+				continue
+			let both = [g.key, g.x]
+			y = s.row_of(pair, both)
+		s.push(r, mem, y)
+	if short: s.done()
+	return Ex(e: r, rep: Rep.R, is: out)
+// Runs a piece of C for each property of an object that the program can list, `key` and `x`:
+//	var g = s.listing(x)
+//	while s.next_listed(edit g): …
+record Listing:
+	r: Text
+	dicts, others: O[+]
+	at: u32                                         // 0: before the dictionaries, 1: in those, 2: in the others
+	open: bool                                      // inside of a test whether a property is there
+	parts: Parts[+]                                 // of the others
+	i: Text                                         // where in a dictionary
+	key, x: Ex
+fn listing(edit s: Em, x: Ex) -> Listing:
+	var g = Listing(r: s.conv(x, Rep.R), at: 0, open: false, i: Text.None, key: undef(), x: undef())
+	for o in s.an.sets.list(x.is.objs):
+		if s.an.objs[o].is_dict(): g.dicts.add(o)
+		else: g.others.add(o)
+	return g
+fn next_listed(edit s: Em, edit g: Listing) -> bool:
+	if g.at == 0 and g.dicts.len > 0:
+		g.at = 1
+		let i = s.tmp()
+		var is = none()
+		var tests: Text[+]
+		for o in g.dicts:
+			let its = s.an.objs[o].elem
+			is = s.an.join(is, its)
+			tests.add(s.two([g.r, n(o + KIND0)], "HDR($) == $", "hdr(m.h, $) == $"))
+		if g.others.len > 0: s.if_so([s.listed(tests, " or " if s.say.speaks else " || ")], "if ($) {", "($)")
+		if s.say.speaks:
+			g.i = i
+			let key = s.tmp()
+			s.say_def(i, Rep.I, s.e([g.r], "map_next(m, $, 0)"))
+			s.say.out.add(Say.While(s.e([i, g.r], "$ < atu(m.h, $, 4)")))
+			s.say_def(key, Rep.V, s.e([g.r, i], "key_at(m.h, $, $)"))
+			s.say.out.add(Say.If(s.e([key], "(hdr(m.h, ref($)) < 2)")))
+			g.key = str(s.e([key], "ref($)"))
+			g.x = Ex(e: s.e([g.r, i], "val_at(m.h, $, $)"), rep: Rep.V, is:)
+			return true
+		s.w([i, g.r, i, g.r, i, g.r, i, g.r, i], "for (i64 $ = map_next($, 0); $ < LEN($); $ = map_next($, $ + 1)) { if (UNLIKELY(HDR((u32)ENT($)[$].key) >= 2)) continue;")
+		g.key = str(s.e([g.r, i], "(u32)ENT($)[$].key"))
+		g.x = Ex(e: s.e([g.r, i], "ENT($)[$].val"), rep: Rep.V, is:)
+		return true
+	if g.at == 1:
+		if s.say.speaks:
+			s.done()
+			s.say_def(g.i, Rep.I, s.e([g.r, g.i], "map_next(m, $, $ +% 1)"))
+		s.done()
+	if g.at == 1 and g.others.len > 0: s.or_else()
+	if g.at < 2:
+		g.at = 2
+		if g.others.len == 0: return false
+		for o in g.others:
+			if not s.an.objs[o].ordered() and not s.an.objs[o].ranked(): s.fail("listing properties that come and go")
+		let some = Ex(e: g.r, rep: Rep.R, is: s.an.these(g.others))
+		g.parts.add(s.parts_of(some))
+	if g.parts.len == 0: return false
+	while true:
+		if g.open: s.done()
+		g.open = false
+		if not s.next_part(edit g.parts[0]): break
+		let name = g.parts[0].name
+		if s.an.names.marked(name, SECRET) or starts_with(s.an.names.texts.entries[name].key, SYMBOL): continue
+		let x = g.parts[0].x
+		if g.parts[0].absent:
+			s.if_so([s.conv(x, Rep.V)], "if ($ != UNDEFV) {", "($ != UNDEFV)")
+			g.open = true
+		g.key = known(string(name))
+		g.x = x
+		return true
+	if g.dicts.len > 0: s.done()
+	return false
+fn assign(edit s: Em, args: Ex[]) -> Ex:
+	let first = nth(args, 0)
+	let good = s.an.picked(first.is, LITS)
+	let t = s.hold(s.only_these(first, 0, good, "Object.assign to something other than a plain object"))
+	let r = s.conv(t, Rep.R)
+	for given, i in args:
+		if i == 0: continue
+		let x = s.hold(given)
+		let l = s.heads_of(t.is)
+		let keys = s.dicts_alike(l)
+		let g = s.cases(r, l, keys)
+		for h, j in l:
+			if not s.case(g, j): continue
+			if keys[j] == 0: s.copy_into(r, x)
+			else if x.is.objs != 0:
+				let some = s.listable(x.is)
+				let from = s.only_these(x, NULLISH, some, "Object.assign from this kind of object")
+				var parts = s.parts_of(from)
+				while s.next_part(edit parts):
+					let y = parts.x
+					let e = s.conv(y, Rep.V)
+					if parts.absent: s.if_so([e], "if ($ != UNDEFV) {", "($ != UNDEFV)")
+					s.store(r, h - KIND0, parts.name, Ex(e: y.e, rep: y.rep, is: y.is.without(UNDEF)) if parts.absent else y)
+					if parts.absent: s.done()
+			s.case_end(g)
+		s.cases_end(g)
+	return t
+fn has_own_prop(edit s: Em, x, name: Ex, out: Value) -> Ex:
+	let good = s.listable(x.is)
+	let o = s.only_these(x, 0, good, "hasOwnProperty on this kind of object")
+	if out.bits != BOOL: return known(out)
+	let r = s.conv(o, Rep.R)
+	let k = s.key_text(name)
+	let t = s.tmp()
+	s.set_up(t, Rep.B, s.t("false"))
+	let l = s.heads_of(o.is)
+	let keys = s.dicts_alike(l)
+	let g = s.cases(r, l, keys)
+	for h, i in l:
+		if not s.case(g, i): continue
+		if keys[i] == 0: s.set_to(t, Rep.B, s.two([r, k], "map_find_str($, $) >= 0", "(rt_find_name(m, $, $) >= 0)"))
+		else:
+			var tests: Text[+]
+			for test in s.own_tests(h - KIND0, r, k): tests.add(test)
+			if tests.len > 0: s.set_to(t, Rep.B, s.e([s.listed(tests, " or ")], "($)") if s.say.speaks else s.listed(tests, " || "))
+		s.case_end(g)
+	s.cases_end(g)
+	return bool_of(t)
+fn own_tests(edit s: Em, o: O, r, k: Text) -> Text[+]:  // for each property of a record: is it k, and there?
+	var some = false
+	var l: Name[+]
+	for e in s.an.objs[o].props.entries:
+		if s.an.names.marked(e.key, SECRET) or starts_with(s.an.names.texts.entries[e.key].key, SYMBOL): continue
+		l.add(e.key)
+		some = some or e.value.absent
+	if some: s.record_fn(o)
+	var tests: Text[+]
+	for name in l:
+		let i = s.an.prop(o, name)
+		let c = n(s.str_const(name))
+		let f = s.laid.fields[s.laid.at[o] + i]
+		if f.rank > 0: tests.add(s.two([k, c, r, n(f.rank)], "str_eq($, $u) && H[$ + $]", "(str_eq(m, $, $) and atb(m.h, $, $))"))
+		else if s.an.prop_is(o, i).absent: tests.add(s.two([k, c, n(o), r, k], "str_eq($, $u) && rec$($, $) != UNDEFV", "(str_eq(m, $, $) and rec$(m, $, $) != UNDEFV)"))
+		else: tests.add(s.two([k, c], "str_eq($, $u)", "str_eq(m, $, $)"))
+	return tests
+
+// ---- Map and Set
+
+record KeyAt: at, key: Text                             // where a key is in a Map, and the key as it is kept there
+fn find_key(edit s: Em, m: Text, given: Ex) -> KeyAt:
+	let k = s.hold(given)
+	if k.is.only(STR):
+		let r = s.conv(k, Rep.R)
+		return KeyAt(at: s.two([m, r], "map_find_str($, $)", "rt_find_name(m, $, $)"), key: s.two([r], "(TAGR | (u64)$)", "(TAGR | $)"))
+	let t = s.tmp()
+	let whole = not k.is.num.nan and not k.is.num.nz
+	if k.is.is_num(): s.set_up(t, Rep.V, s.two([s.conv(k, Rep.D)], "bits($)" if whole else "key_num($)", "raw($)" if whole else "key_num($)"))
+	else: s.set_up(t, Rep.V, s.e([s.conv(k, Rep.V)], "key_v($)" if k.is.may(NUM) else "$"))
+	let any = k.is.may(STR) or s.an.is_any(k.is)
+	return KeyAt(at: s.two([m, t], "map_find_v($, $)" if any else "map_find($, $)", "rt_find_any(m, $, $)" if any else "rt_find(m, $, $)"), key: t)
+fn collection(edit s: Em, p: Program, name: u8[], v: V, this: Ex, args: Ex[], b: Built, out: Value) -> Ex:
+	let r = s.conv(this, Rep.R)
+	let first = nth(args, 0)
+	// What these hold. The call may be to others that hold more.
+	var key = none()
+	var elem = none()
+	for o in s.an.sets.list(this.is.objs):
+		let its = s.an.objs[o].key
+		let there = its if s.an.sort_of(o) == Sort.Set else s.an.objs[o].elem
+		key = s.an.join(key, its)
+		elem = s.an.join(elem, there)
+	if name == "get":
+		let at = s.find_key(r, first)
+		let i = s.tmp()
+		s.set_up(i, Rep.I, at.at)
+		if s.say.speaks: return Ex(e: s.e([r, i, i], "(val_at(m.h, $, $) if $ >= 0 else UNDEFV)"), rep: Rep.V, is: elem.with(UNDEF))
+		return Ex(e: s.e([i, r, i], "($ < 0 ? UNDEFV : ENT($)[$].val)"), rep: Rep.V, is: elem.with(UNDEF))
+	if name == "has": return bool_of(s.e([s.find_key(r, first).at], "($ >= 0)"))
+	if name == "delete":
+		let at = s.find_key(r, first)
+		let t = s.tmp()
+		s.set_up(t, Rep.B, s.two([r, at.at], "map_drop($, $)", "rt_map_drop(edit m, $, $)"))
+		return bool_of(t)
+	if name == "set" or name == "add":
+		let at = s.find_key(r, first)
+		let x = at.key if name == "add" else s.conv(nth(args, 1), Rep.V)
+		s.does([r, at.at, at.key, x], "map_put($, $, $, $);", "rt_map_put(edit m, $, $, $, $)")
+		return Ex(e: r, rep: Rep.R, is: out)
+	if name == "clear":
+		s.does([r], "map_clear($);", "rt_map_clear(edit m, $)")
+		return undef()
+	if name == "forEach": return s.each_entry(p, r, this, args, b, key, elem)
+	if name == "keys" or name == "values" or name == "entries":
+		var o = NONE
+		for i in 0..<s.an.many(out):
+			let k = s.an.kind(s.an.at(out, i))
+			if o == NONE and k.sort == Sort.It and k.v == v: o = s.an.at(out, i)
+		let is = s.an.of(o)
+		if s.is_borrowed(o): return Ex(e: r, rep: Rep.R, is:)
+		let t = s.tmp()
+		if s.say.speaks:
+			let there = s.say_held(Rep.R, s.e([r], "map_over(edit m, $)"))
+			s.say_def(t, Rep.R, s.e([n(o + KIND0)], "alloc(edit m, $, 16)"))
+			s.say_line([t, r], "put32(edit m.h, $, 4, $)")
+			s.say_line([t, there], "put32(edit m.h, $, 12, $)")
+		else: s.w([t, n(o + KIND0), t, r, t, r], "u32 $ = alloc($, 16); IT($)->map = $; IT($)->data = map_over($);")
+		return Ex(e: t, rep: Rep.R, is:)
+	if name == "next": return s.next_entry(r, s.first_of(this.is) + KIND0, elem, out)
+	return s.fallback(name)
+fn each_entry(edit s: Em, p: Program, r: Text, this: Ex, args: Ex[], b: Built, key, elem: Value) -> Ex:
+	if key.is_none(): return undef()
+	let i = s.tmp()
+	let ep = s.tmp()
+	let kept = s.kept_slot()
+	if s.say.speaks:
+		s.say_def(ep, Rep.R, s.e([r], "map_over(edit m, $)"))
+		s.say_def(i, Rep.I, s.e([r], "map_next(m, $, 0)"))
+		s.say.out.add(Say.While(s.e([i, r], "$ < atu(m.h, $, 4)")))
+	else: s.w([ep, r, i, r, i, r, i, r, i], "u32 $ = map_over($); for (i64 $ = map_next($, 0); $ < LEN($); $ = map_next($, $ + 1)) {")
+	s.keep_store(kept, r, ep)
+	let x = s.hold(Ex(e: s.two([r, i], "ENT($)[$].val", "val_at(m.h, $, $)"), rep: Rep.V, is: elem))
+	let k = s.hold(Ex(e: s.two([r, i], "ENT($)[$].key", "key_at(m.h, $, $)"), rep: Rep.V, is: key))
+	let t = nth(args, 1)
+	let m = s.conv(this, Rep.V)
+	let f = s.conv(nth(args, 0), Rep.V)
+	let on = s.conv(t, Rep.V)
+	let rest = s.two([m, f, on, m, ep, i], "each_in($, $, $, opened($, 2, $, $ + 1))", "rt_each_in(edit m, $, $, $, rt_opened(edit m, $, 2, $, $ +% 1))")
+	s.back(p, b, nth(args, 0), t, [x, k, this], rest)
+	if s.say.speaks:
+		let moved = s.say_rare(s.e([r, ep], "(entries($, m.h) != $)"))
+		s.say_def(i, Rep.I, s.e([r, ep, i], "rt_map_moved(edit m, $, $, $ +% 1) -% 1"))
+		s.say_def(ep, Rep.R, s.e([r], "entries($, m.h)"))
+		s.say_end(moved)
+		s.say_def(i, Rep.I, s.e([r, i], "map_next(m, $, $ +% 1)"))
+		s.done()
+	else: s.w([r, ep, i, r, ep, i, ep, r], "if (UNLIKELY(MAP($)->data != $)) { $ = map_moved($, $, $ + 1) - 1; $ = MAP($)->data; } }")
+	return undef()
+fn next_entry(edit s: Em, r: Text, h: u32, elem, out: Value) -> Ex:
+	let It(what) = s.goes(h) else: return s.fallback("next() here")
+	let o = s.first_of(out)
+	let m = s.tmp()
+	let i = s.tmp()
+	let t = s.make(o)
+	let value = s.an.names.name("value")
+	let done = s.an.names.name("done")
+	if s.say.speaks:
+		s.say_def(m, Rep.R, s.e([r], "at32(m.h, $, 4)"))
+		let moved = s.say_rare(s.e([m, r], "(entries($, m.h) != at32(m.h, $, 12))"))
+		s.say_line([r], "rt_it_moved(edit m, $)")
+		s.say_end(moved)
+		s.say_def(i, Rep.I, s.e([m, r], "map_next(m, $, atu(m.h, $, 8))"))
+		s.say.out.add(Say.If(s.e([i, m], "($ < atu(m.h, $, 4))")))
+		s.say_line([r, i], "puti(edit m.h, $, 8, $ +% 1)")
+	else:
+		s.w([m, r, m, r, r], "u32 $ = IT($)->map; if (UNLIKELY(MAP($)->data != IT($)->data)) it_moved($);")
+		s.w([i, m, r, i, m, r, i], "i64 $ = map_next($, IT($)->pos); if ($ < LEN($)) { IT($)->pos = (u32)$ + 1;")
+	if not elem.is_none():
+		let x = s.entry_at(m, i, what, elem)
+		s.store(t, o, value, x)
+		s.store(t, o, done, known(prim(FALSE)))
+	// At its end an iterator has nothing more to give, whatever the map gets later.
+	if s.say.speaks:
+		s.say_else()
+		s.say_line([r], "put32(edit m.h, $, 8, 0xffffffff)")
+	else: s.w([r], "} else { IT($)->pos = 0xFFFFFFFFu;")
+	s.store(t, o, value, undef())
+	s.store(t, o, done, known(prim(TRUE)))
+	s.done()
+	return Ex(e: t, rep: Rep.R, is: out)
+fn all_elems(s: Em, a: Value) -> bool:                  // is it nothing but arrays?
+	for i in 0..<s.an.many(a):
+		if s.goes(s.an.at(a, i) + KIND0) != Goes.Elems: return false
+	return a.bits == 0
+fn new_map(edit s: Em, p: Program, is_set: bool, x: Ex, out: Value) -> Ex:
+	let o = s.first_of(out)
+	let t = s.tmp()
+	let good = s.an.picked(x.is, ITERABLE)
+	let from = s.hold(s.only_these(x, STR | NULLISH, good, "Map or Set made from something that is not iterable"))
+	let r = s.conv(from, Rep.R)
+	let sized = from.is.objs != 0 and s.all_elems(from.is)
+	s.set_up(t, Rep.R, s.two([n(o + KIND0), s.two([r], "map_cap(LEN($))", "rt_map_cap(m, len(m.h, $))") if sized else n(4)], "map_new($, $)", "rt_map(edit m, $, $)"))
+	if from.is.only(NULLISH): return Ex(e: t, rep: Rep.R, is: out)
+	if from.is.bits != 0: s.if_so([r], "if ($ > 1) {", "($ > 1)")
+	var g = s.going(p, Ex(e: from.e, rep: from.rep, is: from.is.without(NULLISH)), 0)
+	while s.next_elem(edit g):
+		var k, y = g.e
+		if not is_set:
+			let pair = g.e
+			k = s.hold(s.prop_of(p, pair, "0"))
+			y = s.hold(s.prop_of(p, pair, "1"))
+		let at = s.find_key(t, k)
+		s.does([t, at.at, at.key, s.conv(y, Rep.V)], "map_put($, $, $, $);", "rt_map_put(edit m, $, $, $, $)")
+	if from.is.bits != 0: s.done()
+	return Ex(e: t, rep: Rep.R, is: out)
+
+// ---- Math
+
+fn math(edit s: Em, p: Program, name: u8[], args, spread: Ex[], out: Value) -> Ex:
+	if out.is_num() and fine(out.num.one()): return known(out)
+	var l: Ex[+]
+	for x in args: l.add(s.num_of(x))
+	let nan_only = known(num(just(nan)))
+	let x = l[0] if l.len > 0 else nan_only
+	let whole = x.is_integer()
+	if name == "abs":
+		if whole and x.rep == Rep.I: return int(s.e([x.e], "llabs($)"), out.num)
+		return dbl(s.e([s.conv(x, Rep.D)], "fabs($)"), out.num)
+	if is_word("floor ceil trunc round", name):
+		if whole: return x
+		return dbl(s.e([s.t("js_round" if name == "round" else name), s.conv(x, Rep.D)], "$($)"), out.num)
+	if name == "max" or name == "min": return s.most(name, l, spread, out)
+	if name == "imul":
+		let a = s.int32_of(x)
+		let b = s.int32_of(l[1]) if l.len > 1 else n(0)
+		return int(s.e([a, b], "(i64)(i32)((u32)$ * (u32)$)"), int32())
+	if name == "clz32": return int(s.e([s.int32_of(x)], "(i64)__clz((u32)$)"), out.num)
+	if name == "pow" or name == "atan2":
+		let y = l[1] if l.len > 1 else nan_only
+		if name == "pow": return s.binary_of(p, Bin.Pow, x, y, out)
+		let a = s.conv(x, Rep.D)
+		return dbl(s.e([a, s.conv(y, Rep.D)], "atan2($, $)"), out.num)
+	if name == "hypot":
+		if l.len == 0: return known(num(just(0)))
+		var all: Text[+]
+		for y in l: all.add(s.conv(y, Rep.D))
+		if s.say.speaks: return s.hold(dbl(s.e([s.listed(all, ", ")], "rt_hypot(m, [$])"), out.num))
+		return dbl(s.e([n(l.len), s.listed(all, ", ")], "js_hypot($, (f64[]){ $ })"), out.num)
+	if name == "random":
+		s.leave_if([], "if (!may(MAY_RANDOM))", "rt_no_random(m)", "no random numbers")
+		if s.say.speaks: return s.hold(dbl(s.t("rt_random(edit m)"), out.num))
+		return dbl(s.t("math_rand()"), out.num)
+	let d = s.conv(x, Rep.D)
+	if name == "sign":
+		if out.num.int and not out.num.nan and not out.num.nz: return int(s.e([d, d], "(i64)(($ > 0) - ($ < 0))"), out.num)
+		return dbl(s.e([d], "js_sign($)"), out.num)
+	if name == "fround": return dbl(s.e([d], "(f64)(f32)($)"), out.num)
+	return dbl(s.e([s.t(name), d], "$($)"), out.num)
+fn most(edit s: Em, name: u8[], l, spread: Ex[], out: Value) -> Ex: // Math.max and Math.min
+	let sign = s.t(">" if name == "max" else "<")
+	var whole = spread.len == 0
+	for x in l: whole = whole and x.is_integer()
+	let rep = Rep.I if whole else Rep.D
+	var best = known(num(just(-inf if name == "max" else inf)))
+	for given, i in l:
+		let x = s.hold(given)
+		if i == 0:
+			best = x
+			continue
+		let a = s.conv(best, rep)
+		let b = s.conv(x, rep)
+		let nan = best.is.num.nan or x.is.num.nan
+		let nz = best.is.num.nz or x.is.num.nz
+		let e = s.e([a, sign, b, a, b], "($ $ $ ? $ : $)") if whole or not nan and not nz else s.e([s.t(name), a, b], "js_$($, $)")
+		best = s.hold(Ex(e:, rep:, is: num(Num(lo: out.num.lo, hi: out.num.hi, int: whole, nan:, nz:))))
+	if spread.len == 0: return best
+	let t = s.tmp()
+	let i = s.tmp()
+	let a = s.conv(spread[0], Rep.R)
+	let start = s.conv(best, Rep.D) if l.len > 0 else s.say_num(-inf if name == "max" else inf) if s.say.speaks else s.as_double(-inf if name == "max" else inf)
+	s.alive(spread[0].is, a)
+	if s.say.speaks:
+		s.say_def(t, Rep.D, start)
+		s.say.out.add(Say.For(i, s.e([a], "0..<atu(m.h, $, 4)")))
+	else: s.w([t, start, i, a, i, i], "f64 $ = $; for (i64 $ = 0, n = LEN($); $ < n; $++) {")
+	var g = s.source(spread[0], a, i)
+	while s.next_source(edit g): s.set_to(t, Rep.D, s.two([s.t(name), t, s.d(g.x)], "js_$($, $)", "rt_$($, $)"))
+	s.done()
+	return dbl(t, out.num)

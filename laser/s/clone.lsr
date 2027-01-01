@@ -1,0 +1,325 @@
+// structuredClone: a copy of a value with everything in it. Circles stay circles, and what is there twice is there twice in the copy.
+use cage
+use heap
+use dict
+use props
+use loop
+use names
+use runtime
+use objects
+use show
+use typed
+
+// What has been copied, and what it became: a table by hash with at most half of it in use. `from` has references and not places: an object
+// of a compiled program can move when it changes, but everybody goes on calling it by its first reference.
+record Copies:
+	plain from, plain to: u32[+]                        // no numbers, but `held` has all of them, as `note_copy` puts them in there
+	plain n: u32
+	ran: bool                                           // something of the program, so what was copied before that can have changed
+	held: u32                                           // a list with all of both, which `clone` holds. A getter can let go of what has been copied already
+fn place_in(c: Copies, r: u32) -> u32:                  // where it stands, or would
+	needs c.from.len > 0
+	gives result < c.from.len
+	let mask = c.from.len - 1
+	var i = r *% 0x9e3779b1 >> 7 & mask
+	while c.from[i] != 0 and c.from[i] != r: i = i + 1 & mask
+	return i
+fn note_copy(edit m: Cage, edit c: Copies, r, copied: u32):
+	if c.n * 2 >= c.from.len:
+		let from = copy(c.from)
+		let to = copy(c.to)
+		let size = max(from.len * 2, 64)
+		c.from.cut(0)
+		c.from.add_many(size, 0)
+		c.to.cut(0)
+		c.to.add_many(size, 0)
+		for x, i in from:
+			if x == 0: continue
+			let at = place_in(c, x)
+			c.from[at] = x
+			c.to[at] = to[i]
+	let at = place_in(c, r)
+	c.from[at] = r
+	c.to[at] = copied
+	c.n += 1
+	push(edit m, c.held, text_at(r))
+	push(edit m, c.held, text_at(copied))
+fn buffer_there(edit m: Cage, r: u32) -> u32:           // of a typed array or a DataView, 0 if nobody has asked for one yet
+	let b = high_of(m.h, r, 1)
+	return b if b == 0 or m.kinds[low(m.h, r, 0) & 0xfffff].mine == 0 else s_buf_of(edit m, r)
+extern fn ask_hand_over(edit m: Cage, from, to: u32)    // what a buffer has by now goes into its copy, and it loses its memory
+fn refuse(edit m: Cage, x: u64) -> Thrown: return fail_at(edit m, "DataCloneError: ", x, " could not be cloned.")
+
+// `x` needs nobody to hold it: it is in the table before anything of the program runs.
+fn cloned(edit m: Cage, edit c: Copies, x: u64) -> u64 or Thrown:
+	let r = body(edit m, x)
+	if is_symbol(m, x): return refuse(edit m, x)
+	if r == 0: return x
+	let name = ref(x)
+	if c.n > 0:
+		let at = place_in(c, name)
+		if c.from[at] == name: return text_at(c.to[at])
+	try deeper(edit m)
+	try turn(edit m)
+	var k = Look()
+	look(edit m, r, edit k)
+	let h = low(m.h, r, 0)
+	var t: u32 = 0
+	match k.what:                                       // `held by c`: from `note_copy` on, and nothing collects before that
+		K_ARR, K_ROW:
+			t = new_list(edit m, min(k.count, 0x10000)) held by c
+			note_copy(edit m, edit c, name, t)
+			try elements_to(edit m, edit c, x held by c, k.count, t)
+		K_MAP, K_SET:
+			if h == G_WMAP or h == G_WSET: return refuse(edit m, x)
+			let pairs = k.what == K_MAP
+			t = new_map(edit m, G_MAP if pairs else G_SET, 4) held by c
+			note_copy(edit m, edit c, name, t)
+			let was = m.held()
+			var two = false
+			var n: u32
+			let l = gather(edit m, r, NONE, edit two, edit n)      // all that is there now, whatever getters do to it
+			m.hold(text_at(l))
+			for i in 0..<n:
+				let key = try cloned(edit m, edit c, word(m.h, high_of(m.h, l, 1), i * 2 if pairs else i) held by l) held by l          // or by c, if it is a copy
+				let val = try cloned(edit m, edit c, word(m.h, high_of(m.h, l, 1), i * 2 + 1)) if pairs else key
+				map_put(edit m, t, key, val)
+			m.drop(was)
+		K_RE:
+			t = written_regexp(edit m, low(m.h, r, 1), high_of(m.h, r, 1))      // struct Re in vm.h
+			note_copy(edit m, edit c, name, t)
+		K_BUF, K_VIEW, K_TA:
+			if low(m.h, r, 1) == 0: return fail(edit m, "DataCloneError: An ArrayBuffer is detached and could not be cloned.")
+			if k.what == K_BUF: t = s_buf_copy(edit m, r)
+			else if k.what == K_TA and buffer_there(edit m, r) == 0:
+				// Its memory is its own, and so is that of the copy. But a getter can ask for the buffer later, and that has to be the same one.
+				t = s_view_copy(edit m, r, 0)
+				if threw(m): return Thrown.Thrown
+				let its = s_buf_of(edit m, r)
+				let new = s_buf_of(edit m, t)
+				note_copy(edit m, edit c, its, new)
+			else:
+				let buffer = try cloned_buffer(edit m, edit c, buffer_there(edit m, r))
+				t = s_view_copy(edit m, body(edit m, x), buffer)
+			if threw(m): return Thrown.Thrown
+			note_copy(edit m, edit c, name, t)
+		_:
+			if k.error != 0: return try error_copy(edit m, edit c, x)
+			if h == G_DATE: t = with_cell(edit m, G_DATE, built(m.h, I_DATE), word(m.h, low(m.h, r, 3), 1))
+			else if h == G_BOX:
+				if is_symbol(m, unboxed(m, r)): return fail(edit m, "DataCloneError: [object Symbol] could not be cloned.")
+				t = ref(try object(edit m, unboxed(m, r)))
+			else if h != G_OBJ and (h < KIND0 or k.what != K_REC and k.what != K_DICT) and text_coder(edit m, x, r) == 0: return refuse(edit m, x)
+			else: return text_at(try properties_of(edit m, edit c, x held by c, r held by c)) held by c
+			note_copy(edit m, edit c, name, t)
+	return text_at(t) held by c
+fn cloned_buffer(edit m: Cage, edit c: Copies, b: u32) -> u32 or Thrown:
+	quiet                                               // a buffer has nothing of the program in it that could run
+	return ref(try cloned(edit m, edit c, text_at(b)))
+fn value_of(edit m: Cage, edit c: Copies, p: Own, self: u64) -> u64 or Thrown:
+	if p.flags & F_ACC == 0: return p.val
+	if p.get == 0: return UNDEFINED
+	c.ran = true
+	return try call(edit m, text_at(p.get), self, [])
+fn plain_entry(m: Cage, e: Ent) -> bool: return e.key & FLAGS == 0 and e.key >> 48 == 0xfffa and is_text(m, e.key) and not hides(m, e.key) and (not thing(e.val) or is_text(m, e.val))
+fn properties_of(edit m: Cage, edit c: Copies, x: u64, r: u32) -> u32 or Thrown:       // a new object with them
+	// Most objects have only names and values, and nothing of the program runs for them: then the entries are read where they lie.
+	var t = new_object(edit m, 4) held by c             // from `note_copy` on, and nothing collects before that
+	var from: u32 = 0
+	if low(m.h, r, 0) == G_OBJ:
+		let n = high_of(m.h, r, 0)
+		while from < n:
+			let e = entry_at(m, r, from)
+			if not plain_entry(m, e): break
+			add_new(edit m, t, e.key, e.val)
+			from += 1
+		// The others with all rules. A name that is a number comes before all of these, and its getter can still change them.
+		for i in from..<n:
+			let key = entry_at(m, r, i).key
+			if key >> 48 == 0xfffd and from > 0:
+				t = new_object(edit m, 4) held by c
+				from = 0
+				break
+		note_copy(edit m, edit c, ref(x), t)
+		if from == n: return t
+	else:
+		from = fields_to(edit m, r, t)
+		note_copy(edit m, edit c, ref(x), t)
+	let was = m.held()
+	let l = try keys_shown(edit m, x, KEYS_STR | KEYS_SHOWN)
+	m.hold(text_at(l))
+	for i in from..<count_of(m, l):
+		let key = try key_in(edit m, l, i)
+		var p = Own()
+		if not try own_at(edit m, x, key, edit p): continue
+		let y = try cloned(edit m, edit c, try value_of(edit m, edit c, p, x))
+		add_new(edit m, t, key, y)
+	m.drop(was)
+	return t
+// The same for an object with a layout of the program, in whose order the names are: its first fields, up to one that isn't as simple. Gives how many names that were.
+fn fields_to(edit m: Cage, r, t: u32) -> plain u32:
+	let k = m.kinds[head(m, r)]
+	var done: u32 = 0
+	if k.what != K_REC or k.mine == 0 or k.sub != 0: return 0
+	for i in 0..<k.n:
+		let s = slot_at(m, k.slots +% i)
+		let y = slot_value(m.h, r, s)
+		if low(m.h, s.name, 0) > 1 or hides(m, text_at(s.name)) or is_pair(m.h, s, y) or thing(y) and not is_text(m, y): break
+		if not has_slot(m.h, r, s, y): continue
+		add_new(edit m, t, text_at(s.name), y)
+		done += 1
+	return done
+// A list without a gap or anything else that is special is gone through as it is by then, and what it has beside its elements comes last,
+// also what a getter has added. For any other list the names are taken first, and only those that are shown.
+fn elements_to(edit m: Cage, edit c: Copies, x: u64, n, t: u32) or Thrown:
+	var plain i: u32 = 0
+	var gaps = false
+	while i < n:                                        // as long as nothing of the program can run, there is no difference
+		let y = element_in(edit m, body(edit m, x), i)
+		if y == HOLE:
+			var p = Own()
+			gaps = true
+			if try own_at(edit m, x, index(i), edit p):
+				if p.flags & F_ACC != 0 or thing(p.val) and not is_text(m, p.val): break
+				if p.flags & F_HID == 0: try element_to(edit m, t, i, p.val)
+				i += 1
+			else: i = next_there(edit m, x, i, n)
+			continue
+		if thing(y) and not is_text(m, y): break
+		try element_to(edit m, t, i, y)
+		i += 1
+	let was = m.held()
+	if i < n:
+		for j in i..<n:
+			if gaps: break
+			gaps = element_in(edit m, body(edit m, x), j) == HOLE
+		if gaps:
+			let all = try keys_shown(edit m, x, KEYS_STR | KEYS_SHOWN)
+			m.hold(text_at(all))
+			for j in 0..<count_of(m, all):
+				let key = try key_in(edit m, all, j)
+				let of_list = key >> 48 == 0xfffd
+				if of_list and ref(key) < i: continue
+				if not of_list: try longer(edit m, t, n)
+				try copy_one(edit m, edit c, x, key, t)
+			try longer(edit m, t, n)
+			m.drop(was)
+			return
+		while i < n:
+			let y = element_in(edit m, body(edit m, x), i)
+			if y == HOLE: try copy_one(edit m, edit c, x, index(i), t)
+			else: try element_to(edit m, t, i, try cloned(edit m, edit c, y))
+			i += 1
+	try longer(edit m, t, n)
+	var k = Look()
+	look(edit m, body(edit m, x), edit k)
+	if k.extra == 0: return
+	let l = names_beside(edit m, k.extra, false, false)
+	m.hold(text_at(l))
+	for j in 0..<count_of(m, l):
+		let key = word(m.h, high_of(m.h, l, 1), j) held by l
+		if not is_symbol(m, key): try copy_one(edit m, edit c, x, key, t)
+	m.drop(was)
+fn element_to(edit m: Cage, t, i: u32, y: u64) or Thrown:        // in the copy, which nobody has seen yet
+	if i == count_of(m, t): push(edit m, t, y)
+	else:
+		no_room(edit m, t, i)
+		let _ = try create(edit m, text_at(t), index(i), y)
+fn longer(edit m: Cage, t, n: u32) or Thrown:
+	if count_of(m, t) >= n: return
+	no_room(edit m, t, n)
+	try put(edit m, text_at(t), text_at(T_length), number_value(f64(n)))
+// If the next element may be too far away for a list, then what it has room for must not look like elements.
+fn no_room(edit m: Cage, t, i: u32):
+	if low(m.h, t, 0) != G_ARR or i <= low(m.h, t, 1): return
+	while count_of(m, t) < low(m.h, t, 1): push(edit m, t, HOLE)
+fn copy_one(edit m: Cage, edit c: Copies, x, key: u64, t: u32) or Thrown:        // a property, if it is still there
+	var p = Own()
+	if not try own_at(edit m, x, key, edit p): return
+	let y = try cloned(edit m, edit c, try value_of(edit m, edit c, p, x))
+	if key >> 48 == 0xfffd: try element_to(edit m, t, ref(key), y)
+	else: let _ = try create(edit m, text_at(t), key, y)
+// An error becomes one of the classes that every program has, by its name, with its message, its stack and its cause. Message and cause are
+// what they are before anybody has asked for the name, and a getter there doesn't count.
+fn error_copy(edit m: Cage, edit c: Copies, x: u64) -> u64 or Thrown:
+	let was = m.held()
+	m.hold(x)
+	var said = Own()
+	let speaks = try own_at(edit m, x, text_at(T_message), edit said) and said.flags & F_ACC == 0
+	m.hold(said.val)                                    // also if it has none: then it is 0 or undefined
+	var due = Own()
+	let caused = try own_at(edit m, x, text_at(T_cause), edit due) and due.flags & F_ACC == 0
+	m.hold(due.val)
+	c.ran = true
+	let name = try to_text(edit m, try get(edit m, x, text_at(T_name)))
+	let class = I_EVALERROR if is_key(m, name, "EvalError") else I_RANGEERROR if is_key(m, name, "RangeError") else I_REFERENCEERROR if is_key(m, name, "ReferenceError") else I_SYNTAXERROR if is_key(m, name, "SyntaxError") else I_TYPEERROR if is_key(m, name, "TypeError") else I_URIERROR if is_key(m, name, "URIError") else I_ERROR
+	let message = text_at(try to_text(edit m, said.val)) if speaks else UNDEFINED
+	m.hold(message)
+	let stack = try get(edit m, x, text_at(T_stack))
+	let t = new_error(edit m, built(m.h, class), message) held by c
+	note_copy(edit m, edit c, ref(x), t)
+	let slot = low(m.h, t, 3)                           // a cell with the line where it was made, or its stack: see `s_error_stack` in errors.lsr
+	edit w = m.h.b[slot +% 8..+8] as u64
+	w = stack if is_text(m, stack) else UNDEFINED
+	if caused:
+		let cause = try cloned(edit m, edit c, due.val)
+		put_own(edit m, t, text_at(T_cause) | u64(F_HID) << 32, cause)
+	m.drop(was)
+	return text_at(t)
+
+// What `transfer` gives, as references of buffers. Their copies are there before anything else, so whoever has one of them gets the same copy.
+fn take_given(edit m: Cage, edit c: Copies, all: u64, edit given: u32[+]) or Thrown:
+	read not_many = "TypeError: Failed to execute 'structuredClone': transfer in Options cannot be converted to sequence."
+	if body(edit m, all) == 0: return fail(edit m, not_many)
+	let f = try get(edit m, all, symbol(m, SY_ITERATOR))
+	if not callable(m, f): return fail(edit m, not_many)
+	let t = try call(edit m, f, all, [])
+	if body(edit m, t) == 0: return fail(edit m, not_many)
+	m.hold(t)
+	let next_one = try get(edit m, t, text_at(T_next))
+	if not callable(m, next_one): return fail(edit m, not_many)
+	m.hold(next_one)
+	let some = new_list(edit m, 4)                      // nothing is copied before all of them are known
+	m.hold(text_at(some))
+	while true:
+		try turn(edit m)
+		let step = try call(edit m, next_one, t, [])
+		if body(edit m, step) == 0: return fail(edit m, not_many)
+		let done = try get(edit m, step, text_at(T_done))
+		if counts(m, done): break
+		let b = try get(edit m, step, text_at(T_value))
+		if body(edit m, b) == 0: return fail_at(edit m, "TypeError: Failed to execute 'structuredClone': transfer in Options[", number_value(f64(count_of(m, some))), "] is not an object.")
+		push(edit m, some, b)
+	for i in 0..<count_of(m, some):
+		let b = word(m.h, high_of(m.h, some, 1), i)
+		let r = body(edit m, b)
+		if m.kinds[low(m.h, r, 0) & 0xfffff].what != K_BUF: return fail(edit m, "DataCloneError: Found invalid value in transferList.")
+		if low(m.h, r, 1) == 0: return fail(edit m, "DataCloneError: Cannot transfer object of unsupported type.")
+		if c.n > 0 and c.from[place_in(c, ref(b))] == ref(b): return fail(edit m, "DataCloneError: Transfer list contains duplicate ArrayBuffer")
+		let new = s_buf_copy(edit m, r)
+		if threw(m): return Thrown.Thrown
+		note_copy(edit m, edit c, ref(b), new)
+		given.add(ref(b) held by c)
+fn clone(edit m: Cage, x, how: u64) -> u64 or Thrown:
+	var c = Copies()
+	c.held = new_list(edit m, 16)
+	m.hold(text_at(c.held))
+	var given: u32[+]                                   // buffers that change hands. They lose their memory at the end
+	if not nothing(how):
+		if body(edit m, how) == 0: return fail(edit m, "TypeError: Failed to execute 'structuredClone': Options cannot be converted to a dictionary")
+		let all = try get(edit m, how, named(edit m, "transfer"))
+		if all != UNDEFINED: try take_given(edit m, edit c, all, edit given)
+	c.ran = false
+	let y = try cloned(edit m, edit c, x)
+	for b in given:
+		if c.ran:
+			let to = c.to[place_in(c, b)]
+			ask_hand_over(edit m, b, to)                // a getter can have written into it
+		else: ask_detach(edit m, b)
+		if threw(m): return Thrown.Thrown
+	return y
+pub fn s_g_clone(edit m: Cage, self: u64, at, n: u32, made: u64) -> u64 or Thrown:
+	if n == 0:
+		return fail(edit m, "TypeError: The \"value\" argument must be specified")
+	let y = try clone(edit m, arg(m, at, n, 0), arg(m, at, n, 1))
+	return y

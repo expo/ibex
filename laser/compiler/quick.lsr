@@ -1,0 +1,674 @@
+// What compiled code tries before it asks the interpreter: something that nobody can notice. It puts the result into `t` and says whether that worked. In C that is written in many
+// ways, and in Laser S as a call of `try_…` in with.lsr.
+use ops
+use classes
+use body
+use map
+use text
+use ir
+use names
+use number
+use value
+use sets
+use notes
+use found
+use an
+use look
+use flow
+use code
+use image
+use laid
+use em
+use conv
+use fields
+use going
+use plans
+use fits
+use hand
+use asked
+use single
+use viewing
+use say_hand
+
+// c: the C of it, with a `$` for each part and an `@` for t. What only C needs is nothing in Laser S, where the parts are arguments of `try_name`
+fn attempt(edit s: Em, parts: Text[], t: Text, name, c: u8[]) -> Text:
+	var l: Text[+]
+	if s.say.speaks:
+		l.add(s.t("edit m"))
+		for x in parts:
+			if x != Text.None: l.add(x)
+		l.add(s.e([t], "edit $"))
+		return s.e([s.t(name), s.listed(l, ", ")], "try_$($)")
+	var out = copy(c)
+	var i = 0
+	for edit x in out:
+		if x == '$':
+			l.add(parts[i])
+			i += 1
+		if x == '@':
+			l.add(t)
+			x = '$'
+	return s.e(l, out)
+fn how_long(edit s: Em, k: u32) -> Text: return Text.None if s.say.speaks else n(k) // how long a list is, which Laser S knows by itself
+fn array_of(edit s: Em, l: Text[]) -> Text: return s.e([s.listed(l, ", ")], "[$]" if s.say.speaks else "(u64[]){ $ }")
+fn tight_array(edit s: Em, l: Text[]) -> Text: return s.e([s.listed(l, ", ")], "[$]" if s.say.speaks else "(u64[]){$}")
+fn put_aside_in(edit s: Em, p: Program, v: V) -> Text:  // a value as the interpreter has it, in the language that is written now
+	if not s.say.speaks: return s.put_aside(p, v)
+	let e = s.say_aside(p, v) else:
+		s.say.stuck = true
+		return Text.None
+	return e
+fn name_in(op: Op) -> Name:                             // the property that an operation is about, or NONE
+	match op:
+		Get(name): return name
+		Set(name): return name
+		Def(name): return name
+		Del(name): return name
+		_: return NONE
+fn is_plain_name(s: Em, name: Name) -> bool: return not s.an.names.marked(name, PRIVATES | SYMBOLIC)
+fn spot(edit s: Em, v: V) -> Text:                      // a place in binary data, or nothing
+	let x = s.raw_ex(v)
+	match x.rep:
+		I, O, U: return s.e([x.e], "(i64)($)")
+		D, N: return s.e([x.e], "idx($)")
+		V: return s.e([x.e, x.e], "(isnum($) ? idx(dbl($)) : -1)")
+		_: return Text.None
+fn whole_place(edit s: Em, v: V) -> Text:               // a place that is known to be a whole number, or nothing
+	let x = s.raw_ex(v)
+	match x.rep:
+		I, O, U: return s.e([x.e], "i64($)" if s.say.speaks else "(i64)($)")
+		_: return Text.None
+fn aside(edit s: Em, p: Program, v: V, i: u32) -> Text: return s.put_aside_in(p, p.funcs[s.f].arg(v, i)) // the ith thing that an operation uses
+fn asides(edit s: Em, p: Program, v: V, from: u32) -> Text[+]: // and all from there on
+	var l: Text[+]
+	for a in p.funcs[s.f].args[p.funcs[s.f].vals[v].from + from..<p.funcs[s.f].vals[v].from + p.funcs[s.f].vals[v].many]: l.add(s.put_aside_in(p, a.v))
+	return l
+fn as_expected(edit s: Em, t: Text, v: V, out: Value) -> Text: // does the result fit what comes later?
+	let ret = s.fit(out)
+	return s.fits(t, v, ret)
+// What to do before anything else, where a training run has noted which kind of binary data it is, or where the analysis knows something. Nothing if there is nothing.
+fn at_once(edit s: Em, p: Program, v: V, t: Text, out: Value) -> Text:
+	let noted = s.noted_binary(p, v, t, out)
+	if noted != Text.None: return noted
+	let call = s.known_call(p, v, t, out)
+	return call if call != Text.None else s.known_place(p, v, t, out)
+
+// ---- a property or an element of something that can have any form. Most often it has one of the forms that the analysis knows there, and most of those have it in the same place
+
+record Placed:                                          // the forms that have it in one place, and everything that can be there
+	mem: Mem
+	field: Field                                    // unless it is an element
+	absent: bool
+	objs: O[+]
+	is: Value
+fn known_place(edit s: Em, p: Program, v: V, t: Text, out: Value) -> Text:
+	read f = p.funcs[s.f]
+	if not s.an.notes.has_note(s.an.site(s.f, v)): return Text.None
+	match f.vals[v].op:
+		CGet: return s.known_cell(p, v, t, out)
+		Get(name):
+			if s.an.names.marked(name, BRAND): return Text.None
+			return s.known_field(p, v, name, t, out)
+		GetI: return s.known_field(p, v, NONE, t, out)
+		_: return Text.None
+fn known_cell(edit s: Em, p: Program, v: V, t: Text, out: Value) -> Text:
+	let x = s.raw_ex(p.funcs[s.f].arg(v, 0))
+	if s.an.many(x.is) == 0 or x.rep != Rep.R or x.is.bits != 0 or not s.an.all_are(x.is, CELLS) or s.kinds(x.is).len != 1: return Text.None
+	let holds = s.laid.elems[s.an.at(x.is, 0)]
+	if holds.mem != Mem.R and holds.mem != Mem.V: return Text.None
+	let from = s.e([s.mem_name(holds.mem), x.e], "((struct C$ *)(H + $ + 8))->v")
+	let load = s.conv(Ex(e: from, rep: rep_in(holds.mem), is: holds.is), Rep.V)
+	let is = s.is_one(x, x.is)
+	let fits = s.e([s.as_expected(t, v, out)], " && $") if s.live.used[v] else Text.None
+	return s.e([is, t, load, t, fits], "($ && ($ = $, $ != HOLE)$)")
+fn known_field(edit s: Em, p: Program, v: V, name: Name, t: Text, out: Value) -> Text: // name: or NONE for an element
+	read f = p.funcs[s.f]
+	let o = f.arg(v, 0)
+	if s.late.has(o) or s.taken.has(o): return Text.None
+	let x = s.raw_ex(o)
+	if x.rep != Rep.R and x.rep != Rep.V: return Text.None
+	var groups: Placed[+]
+	for i in 0..<s.an.many(x.is):
+		var one = s.where_in(p, s.an.at(x.is, i), name, out)
+		if one.mem != Mem.R and one.mem != Mem.V: continue
+		var had = false
+		for edit g in groups:
+			if had or g.mem != one.mem or g.absent != one.absent or g.field != one.field: continue
+			had = true
+			g.objs.add_all(one.objs)
+			g.is = s.an.join(g.is, one.is)
+		if not had: groups.add(take(edit one))
+	if groups.len == 0: return Text.None
+	var best = 0
+	for g, i in groups:
+		if g.objs.len >= groups[best].objs.len: best = i
+	read g = groups[best]
+	var open = false
+	if name != NONE and not s.an.is_any(out):
+		for q in g.objs: open = open or s.is_open_in(q, name)
+	let r = x.e if x.rep == Rep.R else s.e([x.e], "(u32)$")
+	let is = s.is_one(x, s.an.these(g.objs))
+	var there, from = Text.None
+	if name != NONE:
+		from = s.field_at(r, g.field)
+		if g.field.rank != 0: there = s.e([r, n(g.field.rank)], " && H[$ + $]")
+	else:
+		let i = s.spot(f.arg(v, 1))
+		if i == Text.None: return Text.None
+		from = s.e([s.tag(g.mem), r], "get_$(ARR($)->data, i_)")
+		there = s.e([i, r], " && (i_ = $, (u64)i_ < LEN($))")
+	let load = s.conv(Ex(e: from, rep: rep_in(g.mem), is: g.is), Rep.V)
+	let missing = s.e([t], " && $ != UNDEFV") if g.absent else Text.None
+	// What it can be there according to the analysis needs no other look.
+	let fits = s.e([s.as_expected(t, v, out)], " && $") if s.live.used[v] and (open or s.an.join(out, g.is) != out) else Text.None
+	return s.e([is, there, t, load, missing, fits], "({ i64 i_; $$ && ($ = $, 1)$$; })" if name == NONE else "($$ && ($ = $, 1)$$)")
+fn where_in(s: Em, p: Program, o: O, name: Name, out: Value) -> Placed: // where an object of this kind has it. `Mem.Z` if that is not a place that can be asked at once
+	read b = s.an.objs[o]
+	var no = Placed(mem: Mem.Z, field: Field(off: 0, mem: Mem.Z, class: 0, rank: 0), absent: false, is: none())
+	// Where an object put a getter on itself there is a pair, which is for the interpreter to look into.
+	if b.wild or name != NONE and b.paired(name): return no
+	if name == NONE:
+		if b.kind.sort != Sort.Arr or not b.general or s.laid.elems[o].is.may(UNSET): return no
+		no.mem = s.laid.elems[o].mem
+		no.is = s.laid.elems[o].is
+		no.objs.add(o)
+		return no
+	if b.kind.sort != Sort.Lit and b.kind.sort != Sort.Inst and b.kind.sort != Sort.Err: return no
+	// A method that the analysis has never seen anyone get has no function object to ask for. And only what an object has itself has a place, and not if a prototype can answer
+	// instead of an empty one.
+	let i = s.an.prop(o, name)
+	if i == NONE or s.laid.at[o] == NONE: return no
+	let x = s.an.prop_is(o, i)
+	if x.absent and b.kind.sort == Sort.Inst and comes_later(p, s.an, b.kind.n, name, false): return no
+	let Field(field, absent) = s.src(p, o + KIND0, name, out) else: return no
+	return Placed(mem: field.mem, field:, absent:, objs: [o], is: x.is)
+
+// ---- built-in functions
+
+fn by_name(edit s: Em, p: Program, v: V, g, this: Text, l: Text[], t: Text) -> Text: // the name of the method says which one this probably calls
+	read f = p.funcs[s.f]
+	let h = behind(f, f.arg(v, 0))
+	var name = NONE
+	match f.vals[h].op:
+		Get(x): name = x
+		GGet(x):
+			// The Node modules keep the function for the async context in a constant of this name. Code looks if it is that.
+			if l.len < 2 and starts_with(p.names.entries[p.globals[x].name].key, "__sysContext"):
+				return s.attempt([g], t, "context", "k_context($, &@)") if l.len == 0 else s.attempt([g, l[0]], t, "context_to", "k_context_to($, $, &@)")
+			// The same for a variable that such a function is put into, once: `const isFrozen = Object.isFrozen`.
+			name = s.hand.held[x]
+		_: pass
+	if name == NONE: return Text.None
+	let at = s.next_site()
+	let called = s.an.names.text_of(name)
+	if l.len == 0: return s.attempt([g, this], t, "pop", "k_pop($, $, &@)") if called == "pop" else Text.None
+	if l.len == 2:
+		if called == "set": return s.attempt([g, this, l[0], l[1]], t, "map_set", "k_set($, $, $, $, &@)")
+		if called == "replace": return s.attempt([g, this, l[0], l[1], at], t, "replace", "k_replace($, $, $, $, $, &@)")
+		return Text.None
+	if l.len != 1: return Text.None
+	let x = l[0]
+	if called == "freeze": return s.attempt([g, x, at], t, "freeze", "k_freeze($, $, $, &@)")
+	if called == "isNaN": return s.attempt([g, x], t, "is_nan", "k_isnan($, $, &@)")
+	if called == "push": return s.attempt([g, this, x], t, "push", "k_push($, $, $, &@)")
+	if called == "at": return s.attempt([g, this, x], t, "array_at", "k_at($, $, $, &@)")
+	if called == "charAt": return s.attempt([g, this, x], t, "char_at", "k_charat($, $, $, &@)")
+	if called == "charCodeAt": return s.attempt([g, this, x], t, "code_at", "k_codeat($, $, $, &@)")
+	if called == "get": return s.attempt([g, this, x], t, "map_get", "k_get($, $, $, &@)")
+	if called == "has": return s.attempt([g, this, x], t, "map_has", "k_has($, $, $, &@)")
+	if called == "add": return s.attempt([g, this, x], t, "set_add", "k_add($, $, $, &@)")
+	if called == "getPrototypeOf": return s.attempt([g, x], t, "prototype", "k_protoof($, $, &@)")
+	if called == "isFrozen": return s.attempt([g, x], t, "is_frozen", "k_isfrozen($, $, &@)")
+	if called == "isPrototypeOf": return s.attempt([g, this, x], t, "is_prototype", "k_isproto($, $, $, &@)")
+	if called == "isView": return s.attempt([g, x], t, "is_view", "k_isview($, $, &@)")
+	if called == "keys":
+		let made = n(s.head_made(p, s.f, v))
+		let tab = s.tab(p, v)
+		return s.attempt([g, x, made], t, "keys", "k_keys($, $, $, 0, &@)") if tab == Text.None else s.attempt([g, x, made, tab], t, "keys_tab", "k_keys_tab($, $, $, &@, &$)")
+	if called == "exec": return s.attempt([g, this, x, at], t, "exec", "k_exec($, $, $, $, &@)") if s.live.used[v] else s.attempt([g, this, x, at], t, "exec_quiet", "k_exec0($, $, $, $, &@)")
+	if called == "test": return s.attempt([g, this, x, at], t, "test", "k_test($, $, $, $, &@)")
+	return Text.None
+
+record Calls:                                           // a built-in function that a call probably gets to, and what has to be looked at for that
+	name: u8[+]
+	looks: Looks[+]
+record Looks: v: V, name: u8[+]                         // is it this function?
+const OWN = "Object.prototype.hasOwnProperty"
+fn native_name(s: Em, v: V) -> u8[+]:                   // the built-in function that this is for sure, or nothing
+	let a = s.raw_ex(v).is
+	if a.bits != 0 or s.an.many(a) != 1 or not s.an.all_are(a, NATIVES): return []
+	return s.an.names.text_of(s.an.kind(s.an.at(a, 0)).n)
+fn find_known(s: Em, p: Program, v: V, either: bool) -> Calls: // where the analysis does not know the function, its name says what it probably is, and compiled code looks whether it is that
+	read f = p.funcs[s.f]
+	let g = f.arg(v, 0)
+	let many = f.vals[v].many - 2
+	let sure = s.native_name(g)
+	if sure.len > 0: return Calls(name: copy(sure))
+	let h = behind(f, g)
+	var name: u8[+]
+	match f.vals[h].op:
+		Get(x):
+			if many == 1:
+				if s.an.name_is(x, "isArray"): name = copy("Array.isArray")
+				else if s.an.name_is(x, "isSafeInteger"): name = copy("Number.isSafeInteger")
+			else if many == 2 and either:
+				if s.an.name_is(x, "is"): name = copy("Object.is")
+				else if s.an.name_is(x, "call"): name = copy("Function.prototype.call")
+		// A variable that held something built in when the program was watched, such as React's `objectIs`.
+		Cap, CGet, GGet, Param:
+			if (many == 1 or many == 2) and either and s.an.notes.was_built_in(s.an.site(s.f, h)): name = copy("Object.is" if many == 2 else "Array.isArray")
+		_: pass
+	if name.len == 0: return Calls()
+	return Calls(name: copy(name), looks: [Looks(v: g, name: take(edit name))])
+fn known_call(edit s: Em, p: Program, v: V, t: Text, out: Value) -> Text: // calls of a few built-in functions, for values of any kind
+	read f = p.funcs[s.f]
+	if f.vals[v].op != Op.Call or not all_plain(f, v): return Text.None
+	let many = f.vals[v].many - 2
+	let either = out.may(TRUE) and out.may(FALSE)
+	var k = s.find_known(p, v, either)
+	if k.name.len == 0: return Text.None
+	let this = f.arg(v, 1)
+	let calls = k.name == "Function.prototype.call" and many == 2 and either
+	if calls:
+		var asks = false
+		match f.vals[behind(f, this)].op:
+			Get(x): asks = s.an.name_is(x, "propertyIsEnumerable")
+			_: pass
+		if asks:
+			var tests: Text[+]
+			for x in k.looks: tests.add(s.e([s.put_aside(p, x.v)], "$ == REF(IP(I_FCALL))"))
+			tests.add(s.e([s.put_aside(p, this)], "$ == REF(IP(I_FSHOWN))"))
+			let o = s.aside(p, v, 2)
+			return s.e([s.listed(tests, " && "), o, s.aside(p, v, 3), t], "($ && q_shown($, $, &$))")
+	let to = s.native_name(this)
+	let of = s.raw_ex(this).is
+	if calls and to.len == 0 and s.an.is_any(of): k.looks.add(Looks(v: this, name: copy(OWN)))
+	var is_own = to == OWN
+	var tests: Text[+]
+	for x in k.looks:
+		is_own = is_own or x.name == OWN
+		let at = s.put_aside(p, x.v)
+		// Before there are any built-in objects their places hold nothing, which is what undefined looks like.
+		if x.name == "Object.is": tests.add(s.e([at], "W.begun && $ == REF(IP(I_FIS)) && "))
+		else if x.name == "Array.isArray": tests.add(s.e([at], "W.begun && $ == REF(IP(I_FISARRAY)) && "))
+		else if x.name == "Number.isSafeInteger": tests.add(s.e([at], "$ == REF(IP(I_FISSAFE)) && "))
+		else if x.name == "Function.prototype.call": tests.add(s.e([at], "$ == REF(IP(I_FCALL)) && "))
+		else: tests.add(s.e([at], "$ == REF(IP(I_FHASOWN)) && "))
+	let test = s.listed(tests, "")
+	if many == 2:
+		if not either or k.name != "Object.is" and not (calls and is_own): return Text.None
+		let a = s.aside(p, v, 2)
+		let b = s.aside(p, v, 3)
+		return s.e([test, a, b, t], "($q_own($, $, &$))") if calls else s.e([test, t, a, b], "($($ = VBOOL(is_same($, $)), 1))")
+	if many != 1: return Text.None
+	if k.name == "Array.isArray":
+		let x = s.aside(p, v, 2)
+		// Where only one answer was reckoned with, the other one is for the general copy.
+		let fits = Text.None if either or not s.live.used[v] else s.e([s.as_expected(t, v, out)], " && $")
+		return s.e([test, x, t, fits], "($arr_known($, &$)$)")
+	if k.name == "String": return s.e([test, s.aside(p, v, 2), t], "($txt_known($, &$))") if out.may(STR) and out.text == NONE else Text.None
+	if k.name == "Number.isSafeInteger": return s.e([test, s.aside(p, v, 2), t], "($int_known($, &$))") if either else Text.None
+	if k.name == "Object":                               // what is an object already stays what it is
+		let x = s.aside(p, v, 2)
+		let fits = s.as_expected(t, v, out)
+		return s.e([t, x, t, fits], "($ = $, is_object($) && $)")
+	return Text.None
+
+// ---- binary data
+
+const DATA: u8[7][9] = ["Int8\0\0\0", "Uint8\0\0", "\0\0\0\0\0\0\0", "Int16\0\0", "Uint16\0", "Int32\0\0", "Uint32\0", "Float32", "Float64"]
+const VIEW = 12                                         // a DataView, among the kinds of binary data
+record ViewMethod: kind: u32, set: bool                 // `getInt8` and so on. kind: in KINDS, or NONE if it is none of these
+fn view_method(name: u8[]) -> ViewMethod:
+	let no = ViewMethod(kind: NONE, set: false)
+	if name.len < 7 or not starts_with(name, "get") and not starts_with(name, "set"): return no
+	for x, i in DATA:
+		var len = 7
+		while len > 0 and x[len - 1] == 0: len -= 1
+		if len > 0 and name[3..<name.len] == x[0..<len]: return ViewMethod(kind: i, set: name[0] == 's')
+	return no
+fn ta_header(edit s: Em, kind: u32) -> Text:            // of the objects for this kind of binary data
+	if kind > 8: return s.t("G_VIEW")
+	let o = s.an.find(made(Sort.Ta, kind, 0))
+	return s.e([n(kind)], "G_TA0 + $") if o == NONE or s.an.objs[o].wild else n(o + KIND0)
+record Stored: is, e: Text                              // whether a value is a number, and that as a whole number and as any number. Nothing if that cannot be told
+fn stored(edit s: Em, v: V, kind: u32) -> Stored:
+	let y = s.raw_ex(v)
+	match y.rep:
+		I:
+			if kind < 7 or not s.loses(v): return Stored(is: n(1), e: s.e([y.e], "true, (i64)($), 0"))
+		D: return Stored(is: n(1), e: s.e([y.e], "false, 0, $"))
+		V: return Stored(is: s.e([y.e], "isnum($)"), e: s.e([y.e], "false, 0, dbl($)"))
+		_: pass
+	return Stored(is: Text.None, e: Text.None)
+fn takes_numbers(edit s: Em, v: V, out: Value, x: Num) -> bool: // is a number of this kind something that the analysis reckons with, or does nobody look at it?
+	return not s.live.used[v] or out.may(NUM) and s.an.join(out, num(x)).num == out.num
+fn noted_binary(edit s: Em, p: Program, v: V, t: Text, out: Value) -> Text:
+	read f = p.funcs[s.f]
+	match f.vals[v].op:
+		GetI:
+			let b = binary_at(s.an, f, s.f, f.arg(v, 0))
+			if b >= 9: return Text.None
+			let all = s.takes_numbers(v, out, elem_of(b))
+			if not all and not out.may(NUM): return Text.None
+			let i = s.spot(f.arg(v, 1))
+			if i == Text.None: return Text.None
+			let o = s.aside(p, v, 0)
+			let more = Text.None if all else s.e([s.as_expected(t, v, out)], " && $")
+			return s.e([o, n(b), s.ta_header(b), i, t, more], "(b_at($, $, $, $, &$)$)")
+		SetI:
+			let b = binary_at(s.an, f, s.f, f.arg(v, 0))
+			if b >= 9 or b == 2: return Text.None
+			let x = s.stored(f.arg(v, 2), b)
+			let i = s.spot(f.arg(v, 1))
+			if x.e == Text.None or i == Text.None: return Text.None
+			let o = s.aside(p, v, 0)
+			return s.e([x.is, o, n(b), s.ta_header(b), i, x.e, t], "($ && b_put($, $, $, $, $, &$))")
+		Get(name):
+			let b = binary_at(s.an, f, s.f, f.arg(v, 0))
+			if b == NONE: return Text.None
+			if s.an.name_is(name, "byteLength") and s.takes_numbers(v, out, lengths()):
+				let o = s.aside(p, v, 0)
+				return s.e([o, n(b), s.ta_header(b), t, o, t], "(b_bytes($, $, $, &$) || q_bytes($, &$))")
+			let m = view_method(s.an.names.texts.entries[name].key)
+			if b != VIEW or m.kind == NONE or s.live.used[v] and not s.an.is_any(out): return Text.None
+			return s.e([s.aside(p, v, 0), n(m.kind * 2 + u32(m.set)), t], "b_method($, $, &$)")
+		Call: return s.noted_view(p, v, t, out)
+		_: return Text.None
+fn noted_view(edit s: Em, p: Program, v: V, t: Text, out: Value) -> Text: // `view.getInt8(i)` and so on
+	read f = p.funcs[s.f]
+	let h = behind(f, f.arg(v, 0))
+	let Get(name) = f.vals[h].op else: return Text.None
+	let m = view_method(s.an.names.texts.entries[name].key)
+	let many = f.vals[v].many - 2
+	if m.kind == NONE or not all_plain(f, v) or binary_at(s.an, f, s.f, f.arg(h, 0)) != VIEW or many <= u32(m.set): return Text.None
+	// The order of the bytes, which has to be known here.
+	var swap = true
+	if many > 1 + u32(m.set):
+		let a = s.raw_ex(f.arg(v, 3 + u32(m.set))).is
+		if a.only(TRUE): swap = false
+		else if not a.only(FALSE | UNDEF): return Text.None
+	let i = s.spot(f.arg(v, 2))
+	if i == Text.None: return Text.None
+	let g = s.aside(p, v, 0)
+	let this = s.aside(p, v, 1)
+	if m.set:
+		if s.live.used[v] and not out.may(UNDEF): return Text.None
+		let x = s.stored(f.arg(v, 3), m.kind)
+		if x.e == Text.None: return Text.None
+		return s.e([x.is, g, this, n(m.kind), i, s.yes(swap), x.e, t], "($ && b_set($, $, $, $, $, $, &$))")
+	if s.takes_numbers(v, out, elem_of(m.kind)): return s.e([g, this, n(m.kind), i, s.yes(swap), t], "b_get($, $, $, $, $, &$)")
+	if not out.may(NUM): return Text.None
+	let more = s.as_expected(t, v, out)
+	return s.e([g, this, n(m.kind), i, s.yes(swap), t, more], "(b_get($, $, $, $, $, &$) && $)")
+
+// ---- where the names in a list are in the object that they come from, if the list is only read
+
+fn tab(edit s: Em, p: Program, v: V) -> Text:           // the variable for that, or nothing
+	if s.say.speaks or not only_read(s.an, p.funcs[s.f], s.c, v): return Text.None
+	if not s.tabs.has(v):
+		s.tabs.set(v)
+		add_c(edit s.decl, s.texts, [n(v)], "  const struct Tab *tab$ = NULL;\n")
+	return s.e([n(v)], "tab$")
+record Nth: tab, i: Text                                // that variable, and which of the names it is
+fn nth_name(edit s: Em, p: Program, k: V) -> Nth:       // for a name that comes out of such a list. Or nothing
+	read f = p.funcs[s.f]
+	let no = Nth(tab: Text.None, i: Text.None)
+	let r = first_value(f, k)
+	if s.say.speaks: return no
+	match f.vals[r].op:
+		GetI, IterAt: pass
+		_: return no
+	// It has to be the same list whichever way the program got here.
+	var todo: V[+] = [f.arg(r, 0)]
+	var had: V[+]
+	var from = NONE
+	while todo.len > 0:
+		let v = todo.pop()
+		if has(had, v): continue
+		had.add(v)
+		match f.vals[v].op:
+			Is, Check, IterOpen: todo.add(f.arg(v, 0))
+			Phi:
+				for a in f.args[f.vals[v].from..+f.vals[v].many]: todo.add(a.v)
+			_:
+				if from != NONE or not s.tabs.has(v): return no
+				from = v
+	if from == NONE: return no
+	let i = s.spot(f.arg(r, 1))
+	return no if i == Text.None else Nth(tab: s.e([n(from)], "tab$"), i:)
+
+// ---- everything else
+
+sum Got: No, Read, Length, ReadAt, Put, PutAt           // what can be left to do if the quick way does not work: to call a getter or a trap of a proxy, right here
+record Quicker:
+	e: Text                                         // what is tried, or nothing
+	got: Got
+const LONG = 4000                                       // the C compiler takes forever over functions of that length, which are hardly ever what a program spends its time in
+fn quickly(edit s: Em, p: Program, v: V, t: Text) -> Quicker:
+	read f = p.funcs[s.f]
+	var q = Quicker(e: Text.None, got: Got.No)
+	// But what a program does at its top is one of them, with the modules in front of it, and can have a busy loop.
+	if f.vals.len > LONG and times_of(s.an, f, s.f, v) < 1000: return q
+	match f.vals[v].op:
+		Get(name):
+			q.e = s.quick_get(p, v, name, t)
+			if s.an.name_is(name, "length"): q.got = Got.Length
+			else if s.is_plain_name(name) and not s.is_built_in(f.arg(v, 0)): q.got = Got.Read
+		GetI:
+			let nth = s.nth_name(p, f.arg(v, 1))
+			let o = s.aside(p, v, 0)
+			q.got = Got.ReadAt
+			let at = s.whole_place(f.arg(v, 1)) if nth.tab == Text.None else Text.None
+			if at != Text.None:
+				q.e = s.attempt([o, at], t, "read_nth", "(@ = g_nth($, $)) != HOLE")
+				return q
+			let k = s.aside(p, v, 1)
+			q.e = s.attempt([o, k], t, "read_at", "(@ = g_read_at($, $)) != HOLE") if nth.tab == Text.None else s.attempt([o, k, nth.tab, nth.i], t, "nth_read_at", "(@ = nth_g_read_at($, $, $, $)) != HOLE")
+		Set(name):
+			let o = s.aside(p, v, 0)
+			let x = s.aside(p, v, 1)
+			if s.an.names.marked(name, SECRET): q.e = s.attempt([o, n(s.str_const(name)), n(s.hand.code.caches), x], t, "own_set", "(@ = UNDEFV, q_own_set($, $, $, $))")
+			else if s.is_plain_name(name):
+				q.e = s.attempt([o, n(s.str_const(name)), n(s.hand.code.caches), x], t, "set", "(@ = UNDEFV, q_set($, $, $, $))")
+				q.got = Got.Put
+		SetI:
+			let l = s.asides(p, v, 0)
+			q.e = s.attempt([l[0], l[1], l[2]], t, "set_at", "(@ = UNDEFV, q_seti($, $, $))")
+			q.got = Got.PutAt
+		_: q.e = s.quick_other(p, v, t)
+	return q
+fn is_built_in(s: Em, v: V) -> bool:                    // is it a built-in function or object, and nothing else?
+	let a = s.raw_ex(v).is
+	return a.bits == 0 and s.an.many(a) == 1 and s.an.all_are(a, NATIVES)
+fn quick_get(edit s: Em, p: Program, v: V, name: Name, t: Text) -> Text:
+	if s.an.names.marked(name, SYMBOLIC): return Text.None
+	let o = s.aside(p, v, 0)
+	if s.an.name_is(name, "length"): return s.attempt([o], t, "len", "l_len($, &@)")
+	let at = n(s.str_const(name))
+	// The operation that the interpreter would do has just got this cache, and they share it.
+	let cache = n(s.hand.code.caches)
+	if s.an.names.marked(name, SECRET): return s.attempt([o, at, cache], t, "own_get", "q_own_get($, $, $, &@)")
+	if s.an.names.marked(name, BRAND): return s.attempt([o, at, n(s.hand.code.image.brand_of(p, name))], t, "private", "q_private($, $, $, &@)")
+	return s.attempt([o, at, cache], t, "read_native", "(@ = n_read($, $, $)) != HOLE") if s.is_built_in(p.funcs[s.f].arg(v, 0)) else s.attempt([o, at, cache], t, "read", "(@ = g_read($, $, $)) != HOLE")
+fn quick_other(edit s: Em, p: Program, v: V, t: Text) -> Text:
+	read f = p.funcs[s.f]
+	read x = f.vals[v]
+	match x.op:
+		HasPrivate(name):
+			let o = s.aside(p, v, 0)
+			let at = s.hand.code.image.brand_of(p, name) if s.an.names.marked(name, BRAND) else s.str_const(name)
+			return s.attempt([o, n(at)], t, "has_private", "q_hasp($, $, &@)")
+		DelAt:
+			let o = s.aside(p, v, 0)
+			return s.attempt([o, s.aside(p, v, 1)], t, "delete_at", "(@ = VBOOL(1), q_deli($, $))")
+		CGet: return s.attempt([s.aside(p, v, 0)], t, "cell", "q_cget($, &@)")
+		CSet:
+			let o = s.aside(p, v, 0)
+			return s.attempt([o, s.aside(p, v, 1)], t, "set_cell", "(@ = UNDEFV, q_cset($, $))")
+		GSet(g, unset): return s.attempt([n(g), s.aside(p, v, 0)], t, "set_global", "(@ = UNDEFV, q_gset($, $))")
+		GGet(g): return s.attempt([n(g)], t, "global", "q_gget($, &@)")
+		Native(name): return s.attempt([n(s.str_const(name))], t, "native", "q_global($, &@)") if s.is_plain_name(name) else Text.None
+		Fun(g):
+			if x.many == 0 or x.many > 64: return Text.None
+			let l = s.asides(p, v, 0)
+			return s.attempt([n(g), s.array_of(l)], t, "fun", "(W.begun && (@ = q_fun($, $), 1))")
+		Call:
+			if x.many != 3 or f.args[x.from + 2].how != How.Spread or s.native_name(f.arg(v, 0)) != "String.fromCharCode": return Text.None
+			return s.attempt([s.aside(p, v, 2)], t, "codes", "q_codes($, &@)")
+		Arr:
+			if x.many == 0: return s.attempt([], t, "empty_list", "(W.begun && (@ = REF(list_new(0)), 1))") if s.an.marks[s.an.site(s.f, v)] & STRANGE != 0 else Text.None
+			if x.many == 1 and f.args[x.from].how == How.Spread:
+				let a = s.aside(p, v, 0)
+				return s.attempt([a, n(s.head_made(p, s.f, v))], t, "spread_list", "q_arr_spread($, $, &@)")
+			if x.many > 32: return Text.None
+			let l = s.asides(p, v, 0)
+			var parts: Text[+]
+			var some = false                        // is there one that is gone over?
+			for a, i in f.args[x.from..+x.many]:
+				some = some or a.how == How.Spread
+				parts.add(s.e([l[i], n(1 if a.how == How.Spread else 0)], "$, $"))
+			if some: return s.attempt([n(s.head_made(p, s.f, v)), s.how_long(l.len), s.array_of(parts)], t, "parts", "q_parts($, $, $, &@)")
+			return s.attempt([n(s.head_made(p, s.f, v)), s.how_long(l.len), s.array_of(l)], t, "list", "q_list($, $, $, &@)")
+		Obj: return s.quick_literal(p, v, t)
+		Key: return s.attempt([s.aside(p, v, 0)], t, "key", "(@ = $, is_text_v(@))")
+		Un(how): return s.quick_unary(p, v, how, t)
+		Bin(how): return s.quick_binary(p, v, how, t)
+		Cat:
+			let l = s.asides(p, v, 0)
+			return s.attempt([s.how_long(l.len), s.array_of(l)], t, "cat", "q_cat($, $, &@)")
+		Regex(text, flags):
+			let a = n(s.str_const(text))
+			let b = n(s.str_const(flags))
+			return s.attempt([a, b, n(s.head_made(p, s.f, v))], t, "regex", "q_regex($, $, $, &@)")
+		BigInt(digits): return s.attempt([n(s.hand.code.image.big(s.an.names.text_of(digits)))], t, "big", "(@ = REF($u), 1)")
+		ArgAt:
+			let l = s.asides(p, v, 0)
+			let many = l.len - 2
+			return s.attempt([l[0], s.how_long(many), s.e([s.values(l[1..+many])], "(u64[]){ $ }") if not s.say.speaks else s.array_of(l[1..+many]), l[many + 1]], t, "arg_at", "q_argat($, $, $, $, &@)")
+		Omit:
+			let l = s.asides(p, v, 0)
+			let names = s.t("NULL") if l.len == 1 and not s.say.speaks else s.tight_array(l[1..<l.len])
+			return s.attempt([l[0], n(s.head_made(p, s.f, v)), s.how_long(l.len - 1), names], t, "omit", "q_omit($, $, $, $, &@)")
+		ArgCut(from):
+			let l = s.asides(p, v, 0)
+			return s.attempt([l[0], l[1], l[2], l[3], s.yes(from), s.how_long(l.len - 5), s.tight_array(l[4..<l.len]), n(s.head_made(p, s.f, v))], t, "cut", "q_cut($, $, $, $, $, $, $, $, &@)")
+		Settled:
+			let l = s.asides(p, v, 0)
+			return s.attempt([l[2], l[0], l[1]], t, "settled", "(@ = $, k_settled($, $, @))")
+		CopyIn:
+			let l = s.asides(p, v, 0)
+			let names = s.t("NULL") if l.len == 2 and not s.say.speaks else s.tight_array(l[2..<l.len])
+			return s.attempt([l[0], l[1], s.how_long(l.len - 2), names], t, "copy_in", "(@ = VBOOL(copy_in($, $, $, $)), 1)")
+		Pairs: return s.attempt([s.aside(p, v, 0)], t, "pairs", "q_pairs($, &@)")
+		_: return s.quick_step(p, v, t)
+fn quick_step(edit s: Em, p: Program, v: V, t: Text) -> Text: // going over something
+	match p.funcs[s.f].vals[v].op:
+		IterOpen:
+			let x = s.aside(p, v, 0)
+			let over = s.goes_over(p, v)
+			return s.attempt([x], t, "over", "q_over($, &@)") if over else s.attempt([x], t, "open", "q_open($, &@)")
+		Take(most):
+			let x = s.aside(p, v, 0)
+			return s.attempt([x, s.e([n(most)], "$" if s.say.speaks else "$u")], t, "take", "q_take($, $, &@)")
+		ForIn:
+			let x = s.aside(p, v, 0)
+			let made = n(s.head_made(p, s.f, v))
+			let tab = s.tab(p, v)
+			return s.attempt([x, made, Text.None if s.say.speaks else s.t("NOTAB") if tab == Text.None else tab], t, "names", "q_forin_tab($, $, &@, &$)")
+		Still:
+			let x = s.aside(p, v, 0)
+			return s.attempt([x, s.aside(p, v, 1)], t, "still", "still_at($, $, &@)")
+		IterMore:
+			let x = s.aside(p, v, 0)
+			return s.attempt([x, s.aside(p, v, 1)], t, "more", "l_more($, $, &@)")
+		IterNext:
+			let x = s.aside(p, v, 0)
+			let i = s.aside(p, v, 1)
+			let out = s.in_use(v)
+			let ret = s.fit(out) if s.live.used[v] else 0
+			return s.attempt([x, i, s.top(out, ret), n(ret)], t, "next", "l_next($, $, $, $, &@)")
+		IterAt:
+			let x = s.aside(p, v, 0)
+			let i = s.aside(p, v, 1)
+			return s.attempt([x, i, n(s.head_made(p, s.f, v))], t, "at", "l_at($, $, $, &@)")
+		_: return Text.None
+fn quick_literal(edit s: Em, p: Program, v: V, t: Text) -> Text:
+	read f = p.funcs[s.f]
+	read l = f.args[f.vals[v].from..+f.vals[v].many]
+	if l.len == 0: return Text.None
+	var many: u32 = 0
+	var key = NONE                                  // a name that is only known when it runs
+	var some = false                                // is there one?
+	for a in l:
+		if a.how == How.Key:
+			key = a.v
+			some = true
+			continue
+		if a.how == How.Spread or key != NONE and a.how == How.Plain:
+			many += 1
+			key = NONE
+			continue
+		if key != NONE or a.with == NONE or not s.is_plain_name(a.with) or s.an.name_is(a.with, "__proto__"): return Text.None
+		many += 1
+	if many > 32: return Text.None
+	var all: Text[+]
+	for a in l:
+		if a.how == How.Key:
+			key = a.v
+			continue
+		let name = s.t("HOLE") if a.how == How.Spread else s.put_aside_in(p, key) if key != NONE else s.e([n(s.str_const(a.with))], "(TAGR | $)" if s.say.speaks else "REF($u)")
+		key = NONE
+		all.add(s.e([name, s.put_aside_in(p, a.v)], "$, $"))
+	if some: return s.attempt([n(s.head_made(p, s.f, v)), s.how_long(many), s.array_of(all)], t, "literal_at", "q_lit_at($, $, $, &@)")
+	return s.attempt([n(s.head_made(p, s.f, v)), s.how_long(l.len), s.array_of(all)], t, "literal", "q_lit($, $, $, &@)")
+fn quick_unary(edit s: Em, p: Program, v: V, how: Un, t: Text) -> Text:
+	let x = s.aside(p, v, 0)
+	match how:
+		Typeof:
+			let none = s.name_at("undefined")
+			let object = s.name_at("object")
+			let boolean = s.name_at("boolean")
+			let number = s.name_at("number")
+			let text = s.name_at("string")
+			if s.say.speaks: return s.attempt([x, number, boolean, none, object, text], t, "typeof", "")
+			return s.attempt([x, number, x, boolean, x, none, x, object, x, text, x], t, "typeof", "(@ = isnum($) ? REF($u) : $ >= TAGB ? REF($u) : (u32)$ == 0 ? REF($u) : (u32)$ == 1 ? REF($u) : HDR((u32)$) < 2 ? REF($u) : type_fast($), 1)")
+		Not: return s.attempt([x], t, "not", "(@ = VBOOL(!truthy($)), 1)")
+		Neg: return s.attempt([x], t, "neg", "q_un(Q_NEG, $, &@)")
+		Plus: return s.attempt([x], t, "plus", "q_un(Q_PLUS, $, &@)")
+		BitNot: return s.attempt([x], t, "bitnot", "q_un(Q_BITNOT, $, &@)")
+		Numeric: return s.attempt([x], t, "numeric", "q_un(Q_NUMERIC, $, &@)")
+		Str: return s.attempt([x], t, "textof", "q_un(Q_TEXTOF, $, &@)")
+fn name_at(edit s: Em, x: u8[]) -> Text: return n(s.str_const(s.an.names.name(x))) // where the text x is
+fn quick_binary(edit s: Em, p: Program, v: V, how: Bin, t: Text) -> Text:
+	if how == Bin.Add:
+		let g = s.grown_text(p, v)
+		if g.own != Text.None:
+			let old = s.raw_ex(p.funcs[s.f].arg(v, 0))
+			let a = s.conv(old, Rep.V)
+			return s.attempt([a, g.len, s.aside(p, v, 1), g.own], t, "join", "q_join($, $, $, $, &@)")
+	let x = s.aside(p, v, 0)
+	let y = s.aside(p, v, 1)
+	match how:
+		SEq: return s.attempt([x, y], t, "same", "(@ = VBOOL(strict($, $)), 1)")
+		SNe: return s.attempt([x, y], t, "not_same", "(@ = VBOOL(!strict($, $)), 1)")
+		Eq: return s.attempt([x, y], t, "eq", "q_eq($, $, 0, &@)")
+		Ne: return s.attempt([x, y], t, "ne", "q_eq($, $, 1, &@)")
+		Add: return s.attempt([x, y, n(u32(s.flows[s.f].of[v].grows))], t, "add", "q_add($, $, $, &@)")
+		InstOf: return s.attempt([x, y], t, "inst", "q_inst($, $, &@)")
+		In: return s.attempt([x, y], t, "has", "q_has($, $, &@)")
+		Sub: return s.attempt([x, y], t, "sub", "q_bin(Q_SUB, $, $, &@)")
+		Mul: return s.attempt([x, y], t, "mul", "q_bin(Q_MUL, $, $, &@)")
+		Div: return s.attempt([x, y], t, "div", "q_bin(Q_DIV, $, $, &@)")
+		Mod: return s.attempt([x, y], t, "mod", "q_bin(Q_MOD, $, $, &@)")
+		Pow: return s.attempt([x, y], t, "pow", "q_bin(Q_POW, $, $, &@)")
+		And: return s.attempt([x, y], t, "and", "q_bin(Q_AND, $, $, &@)")
+		Or: return s.attempt([x, y], t, "or", "q_bin(Q_OR, $, $, &@)")
+		Xor: return s.attempt([x, y], t, "xor", "q_bin(Q_XOR, $, $, &@)")
+		Shl: return s.attempt([x, y], t, "shl", "q_bin(Q_SHL, $, $, &@)")
+		Shr: return s.attempt([x, y], t, "shr", "q_bin(Q_SHR, $, $, &@)")
+		Ushr: return s.attempt([x, y], t, "ushr", "q_bin(Q_USHR, $, $, &@)")
+		Lt: return s.attempt([x, y], t, "lt", "q_bin(Q_LT, $, $, &@)")
+		Le: return s.attempt([x, y], t, "le", "q_bin(Q_LE, $, $, &@)")
+		Gt: return s.attempt([x, y], t, "gt", "q_bin(Q_GT, $, $, &@)")
+		Ge: return s.attempt([x, y], t, "ge", "q_bin(Q_GE, $, $, &@)")

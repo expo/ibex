@@ -1,0 +1,140 @@
+// What is in the heap when a program starts: single characters, the texts that the interpreter itself refers to, and those of the program.
+// There is only one of each.
+use ir
+use lists
+use map
+use text
+
+const CHARS = 16
+const EMPTY = CHARS + 256 * 16
+const BIG = 29                                          // the header of a big integer, `G_BIG` in vm/hand.h
+const STATE = 4160 + 512 + 1536                         // so far goes the room for the state of the runtime: X_AT, X_ROOM and W_ROOM in rt.h
+const LONE = 0x10fffe                                   // this character says that the next one is half of a surrogate pair, counted from U+E000. Twice it is itself
+
+record Image:
+	bytes: u8[+]
+	texts, bigs: Map[u8[+], u32]                    // where each is
+	wide: Map[u16[+], u32]                          // the same for those with characters that can be written in two ways, by what is in them
+	list: u32[+]                                    // all texts that have more than one character, in the order in which they came
+	names: u32[+]                                   // by name: where its text is, or 0 if it isn't there yet
+
+fn image_for(p: Program) -> Image:
+	var m = Image()
+	m.names.add_many(p.names.entries.len, 0)
+	// `undefined` and `null` lead here. No kind of object has this number, so a place that knows one never takes them for it.
+	m.bytes.add_many(8, 0xfe)
+	m.bytes.add_many(8, 0)
+	for c in 0..<256: m.words([0, 1, c, 0])
+	m.words([0, 0])
+	m.bytes.add_many(STATE - m.bytes.len, 0)
+	for w in split(WORDS, " "): m.text(WORDS[w.from..<w.to])
+	return m
+fn words(edit m: Image, w: u32[]): m.bytes.add_all(w as u8[])
+fn align(edit m: Image): m.bytes.add_many((8 - m.bytes.len % 8) % 8, 0)
+
+fn next_char(s: u8[], edit at: u32) -> u32:             // of a text in UTF-8, which is right
+	let c = u32(s[at])
+	let more = 0 if c < 0x80 else 1 if c < 0xe0 else 2 if c < 0xf0 else 3
+	var x = c if more == 0 else c & 0x3f >> more
+	for b in s[at + 1..+more]: x = x << 6 | b & 0x3f
+	at += 1 + more
+	return x
+fn units(s: u8[]) -> u16[+]:
+	var u: u16[+]
+	var at = 0
+	while at < s.len:
+		var c = s.next_char(edit at)
+		if c == LONE and at < s.len:
+			var behind = at
+			let half = s.next_char(edit behind)
+			if half == LONE or half >= 0xe000 and half < 0xe800: at = behind
+			if half >= 0xe000 and half < 0xe800: c = half - 0xe000 + 0xd800
+		if c < 0x10000: u.add(u16(c))
+		else:
+			u.add(u16(0xd800 + ((c - 0x10000) >> 10)))
+			u.add(u16(0xdc00 + (c & 0x3ff)))
+	return u
+fn text(edit m: Image, s: u8[]) -> u32:
+	let known = m.texts.get(s) else: 0
+	if known != 0: return known
+	let u = units(s)
+	if u.len == 0: return EMPTY
+	if u.len == 1 and u[0] < 256: return CHARS + u32(u[0]) * 16
+	let at = m.bytes.len
+	var wide = false
+	for x in u: wide = wide or x > 255
+	if wide:
+		// Compiled code relies on two texts that are here from the start being different.
+		let same = m.wide.get(u) else: 0
+		if same != 0:
+			m.texts.set(s, same)
+			return same
+		m.wide.set(u, at)
+	m.words([u32(wide), u.len])
+	if wide: m.bytes.add_all(u[0..<u.len] as u8[])
+	else:
+		for x in u: m.bytes.add(u8(x))
+	m.align()
+	m.texts.set(s, at)
+	m.list.add(at)
+	return at
+fn name(edit m: Image, p: Program, n: Name) -> u32:
+	if n == NO_THIS: return NO_THIS
+	if m.names[n] == 0: m.names[n] = m.text(p.names.entries[n].key)
+	return m.names[n]
+fn brand(edit m: Image, class: u32) -> u32:             // what marks the objects that have the private methods of a class
+	var s: u8[+] = [PRIVATE]
+	s.add_number(class)
+	s.add(':')
+	return m.text(s)
+fn brand_of(edit m: Image, p: Program, n: Name) -> u32: // the same for the name of such a method, or 0 if it is none
+	read name = p.names.entries[n].key
+	if own_mark(p.classes, name) != BRANDED: return 0
+	var s: u8[+] = [PRIVATE]
+	for c in name[1..<name.len]:
+		if c == ':': break
+		s.add(c)
+	s.add(':')
+	return m.text(s)
+fn big(edit m: Image, digits: u8[]) -> u32:             // there is only one of each number, so that compiled code can compare them as long as the program has made none (`X.bigs`)
+	let known = m.bigs.get(digits) else: 0
+	if known != 0: return known
+	var l: u32[+]
+	for d in digits:
+		var carry = u64(d - '0')
+		for edit x in l:
+			let y = u64(x) * 10 + carry
+			x = u32(y & 0xffffffff)
+			carry = y >> 32
+		if carry > 0: l.add(u32(carry))
+	let at = m.bytes.len
+	m.words([BIG, l.len, 0, 0])
+	m.words(l)
+	m.align()
+	m.bigs.set(digits, at)
+	return at
+fn cell(edit m: Image, header, n: u32) -> u32:          // an object that is always there and has only a header and a number
+	let at = m.bytes.len
+	m.words([header, n])
+	return at
+fn array(edit m: Image, header, n: u32, data: u8[]) -> u32: // an array that is always there
+	m.align()
+	let at = m.bytes.len
+	m.words([header, n, n, at + 16])
+	m.bytes.add_all(data)
+	m.align()
+	return at
+
+fn header() -> u8[+]:                                   // words.h, for the C of the runtime: where each word is, and what the interpreter can do
+	var m = image_for(Program())
+	var out: u8[+]
+	for w in split(WORDS, " "):
+		read word = WORDS[w.from..<w.to]
+		let at = m.text(word)
+		out.said("#define T_", "xiterator" if word == "@@iterator" else "xtag" if word == "@@toStringTag" else word, " ") // as words.txt has them
+		out.add_number(at)
+		out.add_all("u\n")
+	out.add_all("#define OPS(X)")
+	for o in split(OPS, " "): out.said(" X(", OPS[o.from..<o.to], ")")
+	out.add('\n')
+	return out

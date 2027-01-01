@@ -1,0 +1,41 @@
+// The bytecode stage: from the program between JavaScript and C, as src/handed.rs writes it, to what the interpreter runs.
+use ir
+use handed
+use image
+use flow
+use grow
+use plan
+use code
+use sections
+use map
+use text
+
+pub fn bytecode(handed: u8[], trains: bool, again: u32, edit out, edit watch: u8[+]) -> bool:
+	let p = read_program(handed) else: return false
+	for _ in 0..<again: translate(p, trains, true, edit out, edit watch) else: return false
+	return true
+fn translate(p: Program, trains, hot: bool, edit out, edit watch: u8[+]) or Refused:
+	var c = Code()
+	c.image = image_for(p)
+	c.known = known(p)
+	c.trains = trains
+	c.fuse = not trains
+	c.hot = hot and not trains
+	c.joins = true
+	for f, id in p.funcs:
+		var s = try flow_of(f)
+		look(f, edit s, c.known)
+		if trains: c.function(p, id, s, no_plan(f))
+		else: c.function(p, id, s, plan_of(f, s))
+	out.cut(0)
+	c.write(p, More(), edit out)
+	watch.cut(0)
+	watch.add_number(c.notes)
+	if c.notes > 0: watch.add('\n')
+	watch.add_all(c.watch[0..<c.watch.len - min(1, c.watch.len)])
+
+
+// ---- for compiler/main.c, which can't look into a list
+pub fn length(list: u8[+]) -> u32: return list.len
+pub fn copy_out(list: u8[+], edit to: u8[]):
+	for x, i in list: to[i] = x

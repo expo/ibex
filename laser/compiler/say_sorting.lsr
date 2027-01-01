@@ -1,0 +1,145 @@
+// `sort` in Laser S. The elements are sorted in a list beside the array, because the program can look at the array while it compares them.
+use map
+use bits
+use ir
+use number
+use value
+use found
+use an
+use laid
+use em
+use plans
+use conv
+use fields
+use fits
+use calling
+use gc
+use live
+use builtins
+use backs
+use both
+use say
+use say_conv
+use say_hand
+use say_fits
+use say_fields
+use say_body
+
+fn say_greater(edit s: Em, p: Program, b: Built, args: Ex[], rep: Rep, is: Value) -> Text or Not: // writes a function that says whether its first argument sorts after its second, and gives the one that sorts with it. `ctx` is what the callback belongs to
+	s.say.sorts += 1
+	let name = s.e([n(s.say.sorts)], "sort$")
+	let x = Ex(e: s.t("a"), rep:, is:)
+	let y = Ex(e: s.t("b"), rep:, is:)
+	var before = take(edit s.say.out)
+	let part = s.say.part
+	let slots = s.slots
+	s.say.part = SayPart.Compares
+	s.slots = 0
+	let e = s.is_after(p, b, args, x, y)
+	s.say_return(e)
+	var lines = take(edit s.say.out)
+	s.say.out = take(edit before)
+	s.say.part = part
+	if s.slots > 0: s.no_text()
+	s.slots = slots
+	if s.say.stuck: return Not.InS
+	let from = s.say.lines.len
+	for l in lines: s.keep_line(l)
+	let more = Spoken(c: s.c, solid: s.solid, from:, to: s.say.lines.len, slots: 0, part: SayPart.Compares, n: s.say.sorts, rep:, again: s.sorts_again(b), cells: 0)
+	s.say.done.add(more)
+	return name
+fn sorts_again(s: Em, b: Built) -> bool:
+	for t in b.calls:
+		if s.gc.sorts[t.copy] or t.fast != NONE and s.gc.sorts[t.fast]: return true
+	return false
+fn is_after(edit s: Em, p: Program, b: Built, args: Ex[], x, y: Ex) -> Text:
+	if args.len == 0:
+		if x.is.only(STR):
+			let a = s.conv(x, Rep.R)
+			return s.e([a, s.conv(y, Rep.R)], "(rt_str_cmp(m, $, $) > 0)")
+		if x.rep == Rep.I: return s.t("(a > b)")
+		return s.t("(a > b or a != a and b == b or a == 0 and b == 0 and raw(b) != 0 and raw(a) == 0)")
+	let f = Ex(e: s.t("ctx"), rep: Rep.Z if args[0].rep == Rep.Z else Rep.R, is: args[0].is)
+	let v = s.conv(f, Rep.V)
+	let a = s.conv(x, Rep.V)
+	let at = s.say_rare(s.t("rt_trouble(m, true)" if s.solid else "rt_trouble(m, false)"))
+	s.say_return(s.e([v, a, s.conv(y, Rep.V)], "(unwound(m.h) == 0 and rt_compare(edit m, $, $, $) > 0)"))
+	s.say_end(at)
+	let ret = s.gives_back(b)
+	let got = s.call(p, b.calls, [f], undef(), [x, y], [], ret)
+	let d = s.num_of(got)
+	if d.is_integer(): return s.e([s.conv(d, Rep.I)], "($ > 0)")
+	return s.e([s.conv(d, Rep.D)], "($ > 0)")
+fn say_sort(edit s: Em, p: Program, h: u32, given: Text, is: Value, args: Ex[], b: Built): // the array `given`, which has the header h and no gaps
+	let r = s.say_held(Rep.R, given)
+	let o = h - KIND0
+	let kind = s.an.kind(o)
+	let binary = kind.sort == Sort.Ta
+	let many = s.say_held(Rep.I, s.e([r], "atu(m.h, $, 4)"))
+	let i = s.tmp()
+	let l = s.tmp()
+	let x = s.say_elem(h, r, i, is)
+	let gone = not binary and is.may(UNDEF)
+	let size = n(SIZES[kind.n] if binary else size_of(s.laid.elems[o].mem))
+	let sort = s.say_greater(p, b, args, x.rep, is.without(UNDEF)) else: s.no_text()
+	if s.say.stuck: return
+	s.say_line([l, s.type_name(x.rep)], "var $: $[+]")
+	s.say.out.add(Say.For(i, s.e([many], "0..<$")))
+	if gone: s.say.out.add(Say.If(s.not_so(s.same(x, undef()))))
+	s.say_line([l, x.e], "$.add($)")
+	if gone: s.done()
+	s.done()
+	// The collector does not see that list. If the comparison can collect, there is another one that keeps the elements.
+	let polls = s.may_collect(b)
+	if polls and not binary:
+		let q = s.say_held(Rep.R, s.e([n(h), r, many, size], "rt_cut_out(edit m, $, $, 0, $, $)"))
+		s.keep_meanwhile(b, Ex(e: q, rep: Rep.R, is: none()))
+	s.say_long(s.e([l], "i64($.len) * 32"))
+	if not polls: s.say_line([], "rt_no_gc(edit m, 1)")
+	let ctx = s.conv(args[0], Rep.R) if args.len > 0 and args[0].rep != Rep.Z else n(0)
+	s.say_line([sort, l, ctx], "$(edit m, edit $, $)")
+	if not polls: s.say_line([], "rt_no_gc(edit m, -1)")
+	let ends = s.say_if(s.t("(unwound(m.h) == 0)"))
+	if binary:
+		s.say_back_to(h, r, l, i, x.rep)
+		s.say_end(ends)
+		return s.say_after_sort(p, b, r)
+	let there = s.say_if(s.e([r, n(h), r, many], "guess(hdr(m.h, $) == $ and atu(m.h, $, 4) >= $)"))
+	s.say_back_to(h, r, l, i, x.rep)
+	if gone:
+		let mem = s.laid.elems[o].mem
+		let none = s.say_const(prim(UNDEF), rep_in(mem))
+		s.say_fill(mem, r, s.e([l], "i64($.len)"), many, none)
+	s.say_else()
+	let q = s.say_held(Rep.R, s.e([n(h), many, many, size], "rt_arr(edit m, $, cut32($), cut32($), $)"))
+	s.say_back_to(h, q, l, i, x.rep)
+	s.say_line([r, q, l, many], "rt_sorted_back(edit m, $, $, i64($.len), $)")
+	s.say_end(there)
+	s.say_end(ends)
+	s.say_after_sort(p, b, r)
+fn say_after_sort(edit s: Em, p: Program, b: Built, r: Text): // the comparison can have ended in another way
+	if b.calls.len == 0: return
+	let after = s.say_rare(s.t("rt_trouble(m, true)" if s.solid else "rt_trouble(m, false)"))
+	let over = s.say_if(s.t("(unwound(m.h) != 0)"))
+	s.comes_out(p)
+	s.say_end(over)
+	match s.say_hand_over(s.e([r], "(TAGR | $)"), p):
+		Fine: pass
+		Failed: s.say.stuck = true
+	s.say_end(after)
+fn say_back_to(edit s: Em, h: u32, r, l, i: Text, rep: Rep): // the elements of the list, into the array
+	let o = h - KIND0
+	let kind = s.an.kind(o)
+	s.say.out.add(Say.For(i, s.e([l], "0..<i64($.len)")))
+	if kind.sort == Sort.Ta:                        // which can have lost its memory
+		let at = s.say_rare(s.e([i, r], "($ >= atu(m.h, $, 4))"))
+		s.say_line([], "break")
+		s.say_end(at)
+	let e = s.e([l, i], "$[cut32($)]")
+	if kind.sort != Sort.Ta: s.put_elem(s.laid.elems[o].mem, r, i, e)
+	else:
+		let x = Ex(e: s.say_held(rep, e), rep:, is: num(elem_of(kind.n)))
+		match s.say_ta_put(kind.n, s.say_place(h, r, i), x):
+			Fine: pass
+			Failed: s.say.stuck = true
+	s.done()

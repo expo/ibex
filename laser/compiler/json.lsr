@@ -1,0 +1,199 @@
+// The function in C that writes any value as JSON, for the kinds of objects that a program does that with.
+use both
+use map
+use bits
+use sort
+use text
+use ir
+use names
+use value
+use sets
+use found
+use an
+use builtin
+use laid
+use em
+use plans
+use conv
+use fields
+use fits
+
+fn not_in_json(edit s: Em, x: Text, a: Value) -> Text:  // whether JSON leaves out the value x, which is an a. Nothing if it never does
+	var l, all: Text[+]
+	for i in 0..<s.an.many(a):
+		let o = s.an.at(a, i)
+		let type = s.an.typeof_obj(o)
+		if type == Typed.Function or type == Typed.Symbol: l.add(s.two([x, n(o + KIND0)], "HDR((u32)$) == $", "hdr(m.h, ref($)) == $"))
+	if a.may(UNDEF): all.add(s.e([x], "$ == UNDEFV"))
+	if l.len > 0: all.add(s.two([x, s.listed(l, " or " if s.say.speaks else " || ")], "(is_obj($) && ($))", "(refers($) and ($))"))
+	return Text.None if all.len == 0 else s.listed(all, " or " if s.say.speaks else " || ")
+fn json_fns(edit s: Em, a: Value):                      // makes sure that json() can write everything that can be reached from a value
+	if s.say.speaks: return                         // that is known already
+	if not s.has_json and not s.say.on: s.protos.add_all("static void json(Sb *s, u64 v);\n")
+	s.has_json = true
+	var todo = s.an.sets.list(a.objs)
+	while todo.len > 0:
+		let o = todo.pop()
+		if s.json_done.has(o): continue
+		read b = s.an.objs[o]
+		if (b.kind.sort == Sort.Inst or b.kind.sort == Sort.Lit) and not b.is_dict() and not b.ordered() and not b.ranked(): return s.fail("JSON of an object with properties that come and go")
+		s.json_done.set(o)
+		if b.is_array() or b.kind.sort == Sort.Cell: todo.add_all(s.an.sets.list(s.laid.elems[o].is.objs))
+		if b.is_dict(): todo.add_all(s.an.sets.list(b.elem.objs))
+		for i in 0..<b.props.entries.len: todo.add_all(s.an.sets.list(s.an.prop_is(o, i).is.objs))
+fn json_all(edit s: Em):                                // the function itself, once everything it has to know is known
+	if not s.has_json: return
+	s.out.cut(0)
+	s.line("static void json(Sb *s, u64 v) {\nif (isnum(v)) { sb_num(s, dbl(v)); return; }\nu32 r = (u32)v;\nif (v >= TAGB) { if (r) sb_put(s, \"true\", 4); else sb_put(s, \"false\", 5); return; }\nif (r < 2) { sb_put(s, \"null\", 4); return; }\nif (HDR(r) < 2) { sb_utf8(s, r, true); return; }\nif (UNLIKELY(s->deep >= DEEP_END - 1)) { s->deep = DEEP_END; return; }\ns->deep++;\nswitch (HDR(r)) {")
+	var o = s.json_done.next(0)
+	while o != NONE:
+		s.w([n(o + KIND0)], "case $: {")
+		s.json_of(o)
+		o = s.json_done.next(o + 1)
+	s.line("}\nif (s->deep < DEEP_END) s->deep--;\n}")
+fn json_of(edit s: Em, o: O):
+	if s.an.objs[o].is_dict():
+		let skip = s.not_in_json(s.t("x"), s.an.objs[o].elem.with(UNDEF))
+		s.w([skip], "bool any = false; sb_put(s, \"{\", 1); for (u32 i = 0; i < LEN(r); i++) { u64 k = ENT(r)[i].key, x = ENT(r)[i].val; if (k == HOLE || HDR((u32)k) >= 2 || $) continue;")
+		return s.line("if (any) sb_put(s, \",\", 1); any = true; sb_utf8(s, (u32)k, true); sb_put(s, \":\", 1); json(s, x); } sb_put(s, \"}\", 1); break; }")
+	if s.an.objs[o].is_row():
+		s.line("sb_put(s, \"[\", 1);")
+		for i in 0..<s.an.objs[o].props.entries.len:
+			let name = s.an.names.number_name(i)
+			let f = s.field_there(o, name) else: continue
+			let is = s.an.prop_is(o, s.an.prop(o, name)).is
+			let e = s.json_field(f, prim(UNDEF) if is.is_none() and f.mem == Mem.Z else is)
+			if i > 0: s.line("sb_put(s, \",\", 1);")
+			s.w([e], "json(s, $);")
+		return s.line("sb_put(s, \"]\", 1); break; }")
+	match s.an.sort_of(o):
+		Map, Set: s.line("sb_put(s, \"{}\", 2); break; }")
+		Arr, Ta:
+			s.line("sb_put(s, \"[\", 1); for (i64 i = 0; i < (i64)LEN(r); i++) { if (i) sb_put(s, \",\", 1);")
+			let is = s.laid.elems[o].is
+			let x = s.elem(o + KIND0, s.t("r"), s.t("i"), is)
+			if x.rep == Rep.Z and is.is_none(): s.line("}")
+			else: s.w([s.conv(x, Rep.V)], "json(s, $); }")
+			s.line("sb_put(s, \"]\", 1); break; }")
+		Inst, Lit, Err: s.json_record(o)
+		_: s.line("sb_put(s, \"null\", 4); break; }")
+fn json_field(edit s: Em, f: Field, is: Value) -> Text:
+	let x = known(is) if f.mem == Mem.Z else Ex(e: s.field_at(s.t("r"), f), rep: rep_in(f.mem), is:)
+	return s.conv(x, Rep.V)
+fn json_record(edit s: Em, o: O):
+	let ranked = s.an.objs[o].ranked()
+	let many = s.an.objs[o].props.entries.len
+	s.line("bool any = false; sb_put(s, \"{\", 1);")
+	if ranked: s.w([n(many)], "u8 o[$]; for (u32 i = 0, n = in_order(r, o); i < n; i++) switch (o[i]) {")
+	// With one property that comes and goes, and that one last, the order is still sure.
+	for j in 0..<many:
+		let name = s.an.objs[o].props.entries[j].key
+		let x = s.an.prop_is(o, j)
+		let skip = s.not_in_json(s.t("x"), s.an.any() if s.is_open_in(o, name) else x.is.with(UNDEF))
+		let text = s.an.names.text_of(name)
+		if s.an.names.marked(name, SECRET) or starts_with(text, SYMBOL) or s.an.sort_of(o) == Sort.Err and text == "message": continue
+		let f = s.laid.fields[s.laid.at[o] + j]
+		let e = s.json_field(f, x.is.with(UNDEF) if x.absent else x.is)
+		// What Rust and C would write in another way than JSON is left to the runtime.
+		var plain = true
+		for c in text: plain = plain and c >= 32 and c < 127
+		let key = s.json_key(text) if plain else s.e([n(s.str_const(name))], "sb_utf8(s, $, true); sb_put(s, \":\", 1);")
+		if ranked: s.w([n(j)], "case $:")
+		s.w([e, skip, key], "{ u64 x = $; if (!($)) { if (any) sb_put(s, \",\", 1); any = true; $ json(s, x); } }")
+		if ranked: s.line("break;")
+	if ranked: s.line("}")
+	s.line("sb_put(s, \"}\", 1); break; }")
+fn json_key(edit s: Em, text: u8[]) -> Text:            // a name as JSON has it, and that as C has it
+	var t: u8[+] = ['"']
+	for c in text:
+		if c == '"' or c == '\\': t.add('\\')
+		t.add(c)
+	t.add_all("\":")
+	let from = s.texts.len
+	for c in t:
+		if c == '"' or c == '\\': s.texts.add('\\')
+		s.texts.add(c)
+	return s.e([Text.Piece(from:, to: s.texts.len), n(t.len)], "sb_put(s, \"$\", $);")
+
+// ---- the same in Laser S. Here the runtime puts a comma where one is needed
+
+fn say_json(edit s: Em):
+	if not s.has_json: return
+	var bodies: Map[u8[+], u8[+]]                   // many kinds are written in the same way
+	s.say.speaks = true
+	var o = s.json_done.next(0)
+	while o != NONE:
+		var body: u8[+]
+		s.say_json_of(edit body, o)
+		var kinds: u8[+]
+		let old = bodies.find(body) else: NONE
+		if old != NONE: kinds = copy(bodies.entries[old].value)
+		if kinds.len > 0: kinds.add_all(", ")
+		kinds.add_number(o + KIND0)
+		bodies.set(body, kinds)
+		o = s.json_done.next(o + 1)
+	s.say.speaks = false
+	edit out = s.say.helpers
+	out.add_all("// A value as JSON.\nfn json(edit m: Cage, v: u64):\n\tif number(v): return rt_js_num(edit m, of_bits(v))\n\tif v >= TAGB: return rt_js_put(edit m, \"true\" if yes(v) else \"false\")\n\tlet r = ref(v)\n")
+	out.add_all("\tif r < 2: return rt_js_put(edit m, \"null\")\n\tif hdr(m.h, r) < 2: return rt_js_text(edit m, r)\n\tif not rt_js_in(edit m): return\n\tmatch hdr(m.h, r):\n")
+	for x in bodies.entries:
+		out.said("\t\t", x.value, ":\n")
+		out.add_all(x.key)
+	out.add_all("\t\t_: pass\n\trt_js_out(edit m)\nfn json_text(edit m: Cage, v: u64) -> u32:                 // 0 if it is in itself\n\tjson(edit m, v)\n\treturn rt_js_done(edit m)\n")
+fn say_json_of(edit s: Em, edit to: u8[+], o: O):
+	if s.an.objs[o].is_dict():
+		let skip = s.not_in_json(s.t("x"), s.an.objs[o].elem.with(UNDEF))
+		return add_c(edit to, s.texts, [skip], "\t\t\trt_js_put(edit m, \"{\")\n\t\t\tfor i in 0..<i64(len(m.h, r)):\n\t\t\t\tlet k = key_at(m.h, r, i)\n\t\t\t\tlet x = val_at(m.h, r, i)\n\t\t\t\tif k == HOLE or hdr(m.h, ref(k)) >= 2 or $: continue\n\t\t\t\trt_js_name(edit m, ref(k))\n\t\t\t\tjson(edit m, x)\n\t\t\trt_js_put(edit m, \"}\")\n")
+	if s.an.objs[o].is_row():
+		to.add_all("\t\t\trt_js_put(edit m, \"[\")\n")
+		for i in 0..<s.an.objs[o].props.entries.len:
+			let name = s.an.names.number_name(i)
+			let f = s.field_there(o, name) else: continue
+			let is = s.an.prop_is(o, s.an.prop(o, name)).is
+			let e = s.json_field(f, prim(UNDEF) if is.is_none() and f.mem == Mem.Z else is)
+			add_c(edit to, s.texts, [e], "\t\t\trt_js_next(edit m)\n\t\t\tjson(edit m, $)\n")
+		return to.add_all("\t\t\trt_js_put(edit m, \"]\")\n")
+	match s.an.sort_of(o):
+		Map, Set: to.add_all("\t\t\trt_js_put(edit m, \"{}\")\n")
+		Arr, Ta:
+			let is = s.laid.elems[o].is
+			let x = s.elem(o + KIND0, s.t("r"), s.t("i"), is)
+			if x.rep == Rep.Z and is.is_none(): return to.add_all("\t\t\trt_js_put(edit m, \"[]\")\n")
+			let e = s.conv(x, Rep.V)
+			add_c(edit to, s.texts, [e], "\t\t\trt_js_put(edit m, \"[\")\n\t\t\tfor i in 0..<i64(len(m.h, r)):\n\t\t\t\trt_js_next(edit m)\n\t\t\t\tjson(edit m, $)\n\t\t\trt_js_put(edit m, \"]\")\n")
+		Inst, Lit, Err: s.say_json_record(edit to, o)
+		_: to.add_all("\t\t\trt_js_put(edit m, \"null\")\n")
+fn say_json_record(edit s: Em, edit to: u8[+], o: O):
+	let ranked = s.an.objs[o].ranked()
+	let many = s.an.objs[o].props.entries.len
+	to.add_all("\t\t\trt_js_put(edit m, \"{\")\n")
+	if ranked: add_c(edit to, [], [n(many), n(many)], "\t\t\tfor i in 0..<rt_js_ordered(edit m, r, $):\n\t\t\t\tmatch rt_js_nth(m, $, i):\n")
+	read deep = "\t\t\t\t\t\t" if ranked else "\t\t\t"
+	for j in 0..<many:
+		let name = s.an.objs[o].props.entries[j].key
+		let x = s.an.prop_is(o, j)
+		let text = s.an.names.text_of(name)
+		if s.an.names.marked(name, SECRET) or starts_with(text, SYMBOL) or s.an.sort_of(o) == Sort.Err and text == "message": continue
+		let f = s.laid.fields[s.laid.at[o] + j]
+		let is = x.is.with(UNDEF) if x.absent else x.is
+		let e = s.json_field(f, is)
+		let skip = s.not_in_json(s.e([n(j)], "x$"), s.an.any() if s.is_open_in(o, name) else is if f.mem == Mem.Z or rep_in(f.mem) == Rep.B or rep_in(f.mem) == Rep.I else is.with(UNDEF))
+		// A value that has no place in the object is known.
+		if f.mem == Mem.Z and skip != Text.None: continue
+		if ranked: add_c(edit to, [], [n(j)], "\t\t\t\t\t$:\n")
+		var plain = true
+		for c in text: plain = plain and c >= 32 and c < 127
+		let key = s.said_key(text) if plain else s.e([n(s.str_const(name))], "rt_js_name(edit m, $)")
+		let tabs = s.t(deep)
+		if skip == Text.None: add_c(edit to, s.texts, [tabs, key, tabs, e], "$$\n$json(edit m, $)\n")
+		else: add_c(edit to, s.texts, [tabs, n(j), e, tabs, skip, tabs, key, tabs, n(j)], "$let x$: u64 = $\n$if not ($):\n$\t$\n$\tjson(edit m, x$)\n")
+	if ranked: add_c(edit to, [], [n(many)], "\t\t\t\t\t_: pass\n\t\t\trt_js_drop(edit m, $)\n")
+	to.add_all("\t\t\trt_js_put(edit m, \"}\")\n")
+fn said_key(edit s: Em, text: u8[]) -> Text:
+	var t: u8[+]
+	for c in text:                                  // twice: for JSON, and for the text
+		if c == '"' or c == '\\': t.add_all("\\\\\\")
+		t.add(c)
+	let from = s.texts.len
+	s.texts.add_all(t)
+	return s.e([Text.Piece(from:, to: s.texts.len)], "rt_js_key(edit m, \"\\\"$\\\":\")")

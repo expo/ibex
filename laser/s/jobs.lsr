@@ -1,0 +1,184 @@
+// What is to be done later: the queues of jobs and ticks, timers and immediates, and promises that were rejected while nobody waited for them.
+//
+// Each queue is a block in the heap that nobody else knows: `trace_jobs` marks it and all that is in it. All entries begin with a `Job`, so one
+// loop is enough for that. Nothing here runs anything of the program or collects.
+use cage
+use heap
+use loop
+use names
+use world as realm
+
+// How a job goes on, with the value `x` and with `to`. A reaction keeps this number until its promise is settled, and in the bits above the lowest
+// four its place among the elements of Promise.all.
+const PROMISE = 0                                       // a promise gets the value, or what `f` makes of it
+const OTHER = 1                                         // the same for one of another class: `to` is a list of it and its two functions
+const ASYNC_FN = 2                                      // an async function goes on
+const STREAM = 3                                        // an async generator goes on
+const RETURN_END = 4                                    // an async generator has waited for what it returns
+const HERE = 5                                          // the end of an `await` at the top of the program: `to` is a promise that it looks at
+const WRAP = 6                                          // what an iterator gave goes into an object. `to`: a list of the promise for it, and the iterator that hears of a failure
+const WRAP_LAST = 7                                     // the same for the last one
+const ELEMENT = 8                                       // one of what Promise.all, allSettled, any or race got
+const THEN = 9                                          // a promise takes over what `x` becomes, whose `then` is `f`
+const CALL = 10                                         // a function of the program, with the list `x` as its arguments
+const TICK = 11                                         // a timer of the Node modules, which has only a number, and that is `x`
+
+record Queue: block, from, to, cap: u32                 // its entries lie from `from` to `to`
+record Job:
+	f, x, to, ctx: u64                                  // ctx: the async context, which everything takes along from where it was asked for
+	kind, ok: u32                                       // ok: 0 if x was thrown
+record Timer:
+	job: Job                                            // `to`: the object that the program has for it, if it has one
+	at, ms: f64                                         // when, and how long that was from the start
+	again, idle: u32                                    // idle: it doesn't keep the program running
+record Known: hdr, epoch: u32
+record Later:                                           // struct Later in vm.h
+	context, hook, timer: u64
+	jobs, ticks, lonely, soon, clock: Queue
+	timeouts, immediates: u32                           // the prototypes of the objects for timers
+	batch: u32                                          // how many of `soon` are to run before anything else
+	epoch, first_then, species, plain_in: u32           // see `known` in promises.lsr
+	usual, plain: u8
+	part, over: u8                                      // where the loop is, and whether it has waited or something came from outside: see `next_event`
+	seen: Known[32]
+	ids: u64                                            // the last number of a timer
+	now: f64                                            // when the timers got their turn. What is due later than that is for the next one
+	looked, given: u32                                  // the network had its turn before the next batch, and how much has come from outside in this turn
+const STATE: u32 = realm_LATER
+const JOBS: u32 = STATE + 24
+const TICKS: u32 = STATE + 40
+const LONELY: u32 = STATE + 56
+const SOON: u32 = STATE + 72
+const CLOCK: u32 = STATE + 88
+const JOB = 40
+const TIMER = 64
+
+inline fn context(m: Cage) -> u64: return word(m.h, STATE, 0)
+inline fn set_context(edit m: Cage, x: u64): set(edit m.h, STATE, x)
+
+// ---- queues
+
+// How many entries there is room for next: four times as many, since the old block is lost until the next collection, and it mustn't happen often. But twice as many
+// once that is a matter of memory. The heap has 4 GB, and an entry at least 40 bytes, so `cap` is never more than 107 million.
+fn grown(cap: u32) -> u32: return cap * 4 + 64 if cap < 1 << 20 else cap * 2
+law grows(cap: u32):
+	let n = cap % 107374182
+	let more = grown(n)
+	assert more > n and more >= n * 2 and (more <= n * 2 or more <= 4194368)
+// Room for one more: where the first ones have gone, or in a larger block.
+fn more(edit m: Cage, q, size: u32):
+	ships
+	let was = m.h.b[q..+16] as Queue
+	let n = was.to -% was.from
+	var now = Queue(block: was.block, from: 0, to: n, cap: was.cap)
+	if was.from <= was.cap / 2:
+		now.cap = grown(was.cap)
+		now.block = room(edit m, u64(now.cap) * size)
+	let from = was.block +% was.from *% size
+	for i in 0..<(n *% size +% 63) / 64:                // there is room for more than n in either case
+		let some = overread(m.h.b[from +% i *% 64..+64] as u64[8])
+		edit to = m.h.b[now.block +% i *% 64..+64] as u64[8]
+		to = some
+	edit to = m.h.b[q..+16] as Queue
+	to = now
+inline fn slot(edit m: Cage, q, size: u32) -> u32:      // the place for a new entry at the end
+	read had = m.h.b[q..+16] as Queue
+	if guess(had.to == had.cap): more(edit m, q, size)
+	edit w = m.h.b[q..+16] as Queue
+	w.to +%= 1
+	return w.block +% (w.to -% 1) *% size
+inline fn add(edit m: Cage, q: u32, j: Job):
+	let at = slot(edit m, q, JOB)
+	edit to = m.h.b[at..+40] as Job
+	to = j
+inline fn first(edit m: Cage, q, size: u32) -> u32:     // where the first entry is, which is taken out. It stays there until something is added
+	edit w = m.h.b[q..+16] as Queue
+	let at = w.block +% w.from *% size
+	w.from +%= 1
+	if w.from == w.to:
+		w.from = 0
+		w.to = 0
+	return at
+inline fn first_of(m: Cage, q: u32) -> u32: return low(m.h, q, 0) +% high_of(m.h, q, 0) *% JOB
+inline fn has_any(m: Cage, q: u32) -> bool: return low(m.h, q, 1) != high_of(m.h, q, 0)
+
+// ---- timers and immediates. Those of the clock lie in the order in which they are due, so the next one is always the first
+
+inline fn timer(m: Cage, q, i: u32) -> Timer: return m.h.b[low(m.h, q, 0) +% i *% TIMER..+64] as Timer
+inline fn set_timer(edit m: Cage, q, i: u32, t: Timer):
+	edit to = m.h.b[low(m.h, q, 0) +% i *% TIMER..+64] as Timer
+	to = t
+// Of two that wait equally long the one that was asked for first is first, also if it is an interval that began before the other one.
+fn put_timer(edit m: Cage, q: u32, t: Timer):
+	let _ = slot(edit m, q, TIMER)
+	read w = m.h.b[q..+16] as Queue
+	let from = w.from
+	var i = w.to -% 1
+	var new = t
+	while i > from:
+		let before = timer(m, q, i -% 1)
+		if before.at <= new.at or before.ms == new.ms:
+			new.at = max(new.at, before.at)
+			break
+		set_timer(edit m, q, i, before)
+		i -%= 1
+	set_timer(edit m, q, i, new)
+fn wait_of(ms: f64) -> f64: return trunc(ms) if ms >= 1 and ms <= 2147483647 else 1       // what Node makes of the time that a program asks for
+law waits_as_node(ms: f64):
+	let w = wait_of(ms)
+	assert w >= 1 and w <= 2147483647 and w == trunc(w) and wait_of(w) == w
+	if ms >= 1 and ms < 2147483648: assert w == trunc(ms) or ms > 2147483647
+	assert wait_of(nan) == 1 and wait_of(inf) == 1 and wait_of(-5) == 1 and wait_of(2.9) == 2
+inline fn next_id(edit m: Cage) -> u64:                  // for a timer. With a million of them in a second, 2^53 last for 285 years
+	edit l = m.h.b[STATE..+416] as Later
+	l.ids += 1
+	return l.ids
+fn new_timer(edit m: Cage, job: Job, ms, now: f64, again, idle: bool):        // ms below 0: an immediate
+	if ms < 0: put_timer(edit m, SOON, Timer(job:, at: 0, ms: 0, again: 0, idle: u32(idle)))
+	else: put_timer(edit m, CLOCK, Timer(job:, at: now + ms, ms:, again: u32(again), idle: u32(idle)))
+fn find_timer(m: Cage, q: u32, who: u64) -> u32:        // its place in there, or NONE. The newest ones first. who: its object, or the number of one of the Node modules
+	read w = m.h.b[q..+16] as Queue
+	var i = w.to
+	while i > w.from:
+		i -%= 1
+		let j = timer(m, q, i).job
+		if j.to == who or j.x == who: return i
+	return NONE
+fn remove_timer(edit m: Cage, q, at: u32):
+	let w = m.h.b[q..+16] as Queue
+	var i = at
+	while i +% 1 < w.to:
+		set_timer(edit m, q, i, timer(m, q, i +% 1))
+		i +%= 1
+	edit l = m.h.b[STATE..+416] as Later
+	if q == SOON and at -% w.from < l.batch: l.batch -%= 1
+	edit now = m.h.b[q..+16] as Queue
+	now.to -%= 1
+fn end_timer(edit m: Cage, q: u32, who: u64) -> bool:   // whether it still waited in there
+	let i = find_timer(m, q, who)
+	if i == NONE: return false
+	remove_timer(edit m, q, i)
+	return true
+fn set_idle(edit m: Cage, q: u32, who: u64, idle: bool):
+	let i = find_timer(m, q, who)
+	if i == NONE: return
+	var t = timer(m, q, i)
+	t.idle = u32(idle)
+	set_timer(edit m, q, i, t)
+fn waits(m: Cage, q: u32) -> bool:                      // whether one of them keeps the program running
+	read w = m.h.b[q..+16] as Queue
+	for i in w.from..<w.to:
+		if timer(m, q, i).idle == 0: return true
+	return false
+
+// ---- the collector
+
+fn trace_jobs(edit m: Cage):
+	read l = m.h.b[STATE..+416] as Later
+	for x in [l.context, l.hook, l.timer, TAGR | l.first_then, TAGR | l.species, TAGR | l.timeouts, TAGR | l.immediates]: mark_value(edit m.gc, x)
+	for q in [JOBS, TICKS, LONELY, SOON, CLOCK]:
+		let size = JOB if q < SOON else TIMER
+		edit w = m.h.b[q..+16] as Queue
+		if w.from == w.to: w = Queue()                  // the block of an empty one goes, or a queue that was long once would keep it
+		use_lines(edit m.gc, w.block, u64(w.cap) * size)
+		for i in w.from..<w.to: mark_all(edit m.gc, m.h.b[w.block +% i *% size..+32] as u64[4])

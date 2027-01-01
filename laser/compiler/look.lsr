@@ -1,0 +1,431 @@
+// What one look at the program says about each function, before anything is known about its values.
+use map
+use text
+use ir
+use found
+use number
+use value
+use sets
+
+// In `marks`, for each value of the program
+const OBSERVED = 1                                      // the program asks whether it is undefined
+const EASED = 2                                         // a comparison or the name of a property takes it just as well if there is nothing
+const INDEX = 4                                         // it ends up as an index
+const GAP = 8                                           // an element that was often missing in a trial run
+const NEVER = 16                                        // the training run did not get to it
+const STRANGE = 32                                      // objects made there end up with getters or fixed properties. Only the interpreter has a form for those
+const TOOK = 64                                         // in a trial run it gave something that compiled code could not take. What that was is noted
+const FEW = 40                                          // a function with fewer values is small, and gets a copy for each kind of object and each known text
+
+record About:
+	rest: V                                         // its `...rest`, or NONE
+	args, argc, this, caps, yields: bool            // it uses `arguments` in a way that needs the object, how many there are, `this`, what is around it
+	small: bool
+	arrows: F[+]                                    // the arrow functions that it makes
+	supers: u32[+]                                  // the classes whose `super` it uses, and it calls the constructor of a parent for a function around it, or
+	aside: bool                                     // asks for a computed property of `super`
+	hands_on: bool                                  // it calls that with all arguments that it got
+	calls_parent: V[+]                              // where it calls the constructor of the parent
+	regexes: V[+]
+	class: u32                                      // the class whose constructor it is, or NONE. If there are several, the last one,
+	first_class: u32                                // and the first one
+	once: bool                                      // it runs at most once
+	marked: bool                                    // whether its values have their marks, and what follows is known
+	index: bool[+]                                  // which parameters end up as an index
+
+fn about(f: Func) -> About:
+	var a = About()
+	a.rest = NONE
+	a.class = NONE
+	a.first_class = NONE
+	a.small = f.vals.len < FEW
+	for x, v in f.vals:
+		match x.op:
+			Rest:
+				if a.rest == NONE: a.rest = v
+			Args: a.args = true
+			Argc: a.argc = true
+			This: a.this = true
+			Cap: a.caps = true
+			Regex: a.regexes.add(v)
+			Fun(g): a.arrows.add(g)
+			Super(c, name): a.supers.add(c)
+			SuperFixed(c, name): a.supers.add(c)
+			SuperCall(c, own, all):
+				a.supers.add(c)
+				a.calls_parent.add(v)
+				if not own: a.aside = true
+				if all: a.hands_on = true
+			SuperGet(c, fixed):
+				a.supers.add(c)
+				a.aside = true
+			SuperSet(c, fixed):
+				a.supers.add(c)
+				a.aside = true
+			_: pass
+	return a
+
+fn is_nullish(f: Func, v: V) -> bool:
+	match f.vals[v].op:
+		Undef, Null: return true
+		_: return false
+fn is_check(f: Func, v: V) -> bool:
+	match f.vals[v].op:
+		Check: return true
+		_: return false
+fn is_fact(f: Func, v: V) -> bool:
+	match f.vals[v].op:
+		Is: return true
+		_: return false
+fn is_builtin(p: Program, f: Func, v: V) -> bool:       // a function that is built in, most likely
+	match f.vals[v].op:
+		Native: return true
+		Get:
+			var o = f.arg(v, 0)
+			if f.vals[o].op == Op.Check(NONE): o = f.arg(o, 0)
+			else:
+				match f.vals[o].op:
+					Check: o = f.arg(o, 0)
+					_: pass
+			match f.vals[o].op:
+				Native(n): return p.names.entries[n].key != "Math"
+				_: return false
+		_: return false
+fn mark(edit m: u8[], v: V, what: u8, edit more: bool):
+	if m[v] & what == what: return
+	m[v] |= what
+	more = true
+fn marks_of(p: Program, f: Func) -> u8[+]:
+	var m = table(f.vals.len, u8(0))
+	// What nobody uses may well be missing. Values that only pass another on say nothing about that one.
+	for x, v in f.vals:
+		match x.op:
+			Phi, Is, Check: pass
+			_: m[v] = OBSERVED
+	for x in f.vals:
+		for a in f.args[x.from..+x.many]: m[a.v] = 0
+	for b in f.blocks:
+		match b.term:
+			Br(on, yes, no): m[on] = OBSERVED
+			Ret(x): m[x] = 0
+			Throw(x): m[x] = 0
+			_: pass
+	// Whether something is missing also matters when it is turned into text.
+	for x, v in f.vals:
+		read a = f.args[x.from..+x.many]
+		match x.op:
+			Bin(how):
+				if how != Bin.SEq and how != Bin.SNe and how != Bin.Eq and how != Bin.Ne: continue
+				if f.is_nullish(a[1].v): m[a[0].v] |= OBSERVED
+				if f.is_nullish(a[0].v): m[a[1].v] |= OBSERVED
+				m[a[0].v] |= EASED
+				m[a[1].v] |= EASED
+			Un(how):
+				if how == Un.Not or how == Un.Typeof or how == Un.Str: m[a[0].v] |= OBSERVED
+			Cat:
+				for y in a: m[y.v] |= OBSERVED
+			Call:
+				if is_builtin(p, f, a[0].v):
+					for y in a[2..<a.len]: m[y.v] |= OBSERVED
+			GetI: m[a[1].v] |= INDEX | EASED
+			SetI: m[a[1].v] |= INDEX
+			_: pass
+	var more = true
+	while more:
+		more = false
+		for x, v in f.vals:
+			let is = m[v]
+			if is == 0: continue
+			match x.op:
+				Phi:
+					for a in f.args[x.from..+x.many]: mark(edit m, a.v, is, edit more)
+				Is: mark(edit m, f.arg(v, 0), is & (OBSERVED | INDEX), edit more)
+				Un(how):
+					if how == Un.Plus or how == Un.Numeric: mark(edit m, f.arg(v, 0), is & INDEX, edit more)
+				Bin(how):
+					if how == Bin.Add or how == Bin.Sub:
+						mark(edit m, f.arg(v, 0), is & INDEX, edit more)
+						mark(edit m, f.arg(v, 1), is & INDEX, edit more)
+				_: pass
+	return m
+
+fn indexes(f: Func, marks: u8[]) -> bool[+]:            // which parameters end up as an index
+	var l = table(f.params, false)
+	for x, v in f.vals:
+		match x.op:
+			Param(i): l[i] = l[i] or marks[v] & INDEX != 0
+			_: pass
+	return l
+
+fn takes(f: Func, v: V, x: V) -> bool:                  // does it use x?
+	read y = f.vals[v]
+	for a in f.args[y.from..+y.many]:
+		if a.v == x: return true
+	return false
+fn askable(op: Op) -> bool:                             // can the interpreter do it on its own, with nothing but the values that it names?
+	match op:
+		Undef, Null, Bool, Num, Str, Regex, Param, Rest, This, Callee, Cap, Args, Argc, Active, Home, Newt, Phi, Is, Check, IsFn, GGet, Early, Const, SetThis,
+			Brand, SuperCall, Missing, IterRes, Try, Caught, Gen, Resumed, Unsup: return false
+		_: return true
+
+// ---- constructors
+
+fn news(f: Func) -> bool[+]:                            // which values in a constructor are the new object
+	var is = table(f.vals.len, false)
+	for _ in 0..<2:
+		for b in f.order:
+			for v in f.blocks[b].ins:
+				read x = f.vals[v]
+				match x.op:
+					This: is[v] = true
+					SuperCall(c, own, all): is[v] = own
+					Check, Is: is[v] = is[f.arg(v, 0)]
+					Phi:
+						var all = x.many > 0
+						for a in f.args[x.from..+x.many]: all = all and is[a.v]
+						is[v] = all
+					_: is[v] = false
+	return is
+fn uses_any(f: Func, v: V, is: bool[]) -> bool:
+	read x = f.vals[v]
+	for a in f.args[x.from..+x.many]:
+		if is[a.v]: return true
+	return false
+fn is_call(f: Func, v: V, needs_this: bool) -> bool:    // of the constructor of the parent. needs_this: by the constructor itself, with `this`
+	match f.vals[v].op:
+		SuperCall(c, own, all): return not needs_this or own and f.vals[f.arg(v, 0)].op == Op.This
+		_: return false
+fn asks_early(f: Func, l: V[]) -> bool:                 // for `this`, before that is made
+	for v in l:
+		match f.vals[v].op:
+			Early(n):
+				if n == NO_THIS: return true
+			_: pass
+	return false
+// Whether a constructor of a class with a parent is sure to call `super` once before it needs `this`. Compiled code makes the object before that.
+fn calls_super(f: Func) -> bool:
+	var at = NONE                                   // the block and the place in it
+	var i = 0
+	var many = 0
+	var asks = false
+	for b in f.order:
+		asks = asks or f.asks_early(f.blocks[b].ins)
+		for v, j in f.blocks[b].ins:
+			if not f.is_call(v, false): continue
+			if not f.is_call(v, true): return false
+			if many == 0:
+				at = b
+				i = j
+			many += 1
+	if many == 0: return false
+	if many > 1: return not asks
+	var w = walk_in(f)                              // what can run before it
+	w.begin()
+	w.visit(0)
+	while w.todo.len > 0:
+		let b = w.todo.pop()
+		read k = f.blocks[b]
+		if f.asks_early(k.ins[0..<i if b == at else k.ins.len]): return false
+		if b == at: continue
+		match k.term:
+			Ret: return false
+			Jump(to): w.visit(to)
+			Br(on, yes, no):
+				w.visit(yes)
+				w.visit(no)
+			_: pass
+	w.begin()                                       // nor may it run again
+	w.todo.add(at)
+	while w.todo.len > 0:
+		match f.blocks[w.todo.pop()].term:
+			Jump(to): w.visit(to)
+			Br(on, yes, no):
+				w.visit(yes)
+				w.visit(no)
+			_: pass
+		if w.seen[at] == w.turn: return false
+	return true
+
+record Open:                                            // at the end of a block
+	defs: V[+]                                      // the declarations that nothing has overwritten yet on some way there, the first one first
+	out: bool                                       // something else may have the object by then
+	known: bool
+fn def_name(f: Func, v: V) -> Name:
+	match f.vals[v].op:
+		Def(n): return n
+		_: return NONE
+fn no_more(f: Func, edit defs: V[+], n: Name):          // of the declarations of this name
+	var many = 0
+	for i in 0..<defs.len:
+		let v = defs[i]
+		if f.def_name(v) == n: continue
+		defs[many] = v
+		many += 1
+	defs.cut(many)
+// Where a class declares a field without a value, and its constructor sets that before anything can have seen it. So it never is undefined.
+// `own`: the names of getters and setters.
+fn never_seen(f: Func, own: bool[]) -> V[+]:
+	let is_this = f.news()
+	var open: Open[+]
+	for _ in f.blocks: open.add(Open())
+	var found, seen: bool[+]
+	found.add_many(f.vals.len, false)
+	seen.add_many(f.vals.len, false)
+	var more = true
+	while more:
+		more = false
+		for b in f.order:
+			read block = f.blocks[b]
+			var now: V[+]
+			var out = false
+			for q in block.preds:
+				now = merged(now, open[q].defs)
+				out = out or open[q].out
+			if block.exc != NONE:
+				for x, v in f.vals: seen[v] = seen[v] or f.def_name(v) != NONE
+			for v in block.ins:
+				var set = NONE
+				match f.vals[v].op:
+					This, Check, Is, Phi, Early, Undef, Null, Bool, Num, Str, Param: continue
+					Def(n):
+						if is_this[f.arg(v, 0)] and not is_this[f.arg(v, 1)]:
+							f.no_more(edit now, n)
+							match f.vals[f.arg(v, 1)].op:
+								Undef:
+									found[v] = true
+									now = merged(now, [v])
+								_: pass
+							continue
+					Set(n):
+						if is_this[f.arg(v, 0)] and not is_this[f.arg(v, 1)] and not own[n]:
+							f.no_more(edit now, n)
+							continue
+					Get(n):
+						if is_this[f.arg(v, 0)] and not own[n]:
+							for d in now: seen[d] = seen[d] or f.def_name(d) == n
+							continue
+					SuperCall: out = true
+					_: pass
+				out = out or f.uses_any(v, is_this)
+				if out:
+					for d in now: seen[d] = true
+			match block.term:
+				Ret:
+					for d in now: seen[d] = true
+				_: pass
+			edit o = open[b]
+			if o.known and o.out == out and o.defs == now: continue
+			o = Open(defs: take(edit now), out:, known: true)
+			more = true
+	var l: V[+]
+	for v in 0..<f.vals.len:
+		if found[v] and not seen[v]: l.add(v)
+	return l
+
+fn turns(f: Func) -> bool[+]:                           // the blocks that can come again within one call
+	var at = table(f.blocks.len, NONE)
+	for b, i in f.order: at[b] = i
+	var all = table(f.blocks.len, false)
+	var w = walk_in(f)
+	for b in f.order:
+		let next = after(f.blocks[b])
+		for t in next.to[0..<next.many]:
+			if at[t] > at[b]: continue
+			w.begin()
+			w.seen[t] = w.turn
+			all[t] = true
+			w.visit(b)
+			while w.todo.len > 0:
+				let x = w.todo.pop()
+				all[x] = true
+				for q in f.blocks[x].preds: w.visit(q)
+	return all
+
+// ---- all of the program
+
+record At:
+	f: F
+	v: V
+fn abouts(p: Program) -> About[+]:
+	var l: About[+]
+	for f in p.funcs: l.add(about(f))
+	for c, i in p.classes:
+		l[c.ctor].class = i
+		if l[c.ctor].first_class == NONE: l[c.ctor].first_class = i
+	l[0].once = true
+	for f in p.once: l[f].once = true
+	return l
+fn class_places(p: Program) -> At[+][+]:                // for each class, where it is made in what runs at most once
+	var l: At[+][+]
+	for _ in p.classes: l.add([])
+	var once: F[+] = [0]
+	once.add_all(p.once)
+	for f in once:
+		for x, v in p.funcs[f].vals:
+			match x.op:
+				Class(c, heir): l[c].add(At(f:, v:))
+				_: pass
+	return l
+
+fn firsts(p: Program) -> Site[+]:                       // where the values of each function begin, and where the last ones end
+	var l: Site[+]
+	var n = 0
+	for f in p.funcs:
+		l.add(n)
+		n += f.vals.len
+	l.add(n)
+	return l
+fn place_in(first: Site[], at: Site) -> At:             // which function, and which of its values
+	var from = 0                                    // the last function that begins there or before
+	var to = first.len - 1
+	while from + 1 < to:
+		let middle = (from + to) / 2
+		if first[middle] <= at: from = middle
+		else: to = middle
+	return At(f: from, v: at - first[from])
+fn sites_of(p: Program, first: Site[]) -> u8[+]:        // HIDES and ONCE
+	var s = table(first[p.funcs.len], u8(0))
+	var own = table(p.names.entries.len, false)
+	for c in p.classes:
+		for m in c.methods: own[m.key] = own[m.key] or m.kind != MKind.Method
+	for c in p.classes:
+		for v in p.funcs[c.ctor].never_seen(own): s[first[c.ctor] + v] |= HIDES
+	var once: F[+] = [0]                            // what the main program, and other functions that run at most once, make outside of their loops
+	once.add_all(p.once)
+	for i in once:
+		read f = p.funcs[i]
+		let again = f.turns()
+		for b in f.order:
+			if again[b]: continue
+			for v in f.blocks[b].ins: s[first[i] + v] |= ONCE
+	return s
+fn literals(p: Program) -> Value[+]:                    // globals that only one place in the program sets, and to something that is written there
+	var l = table(p.globals.len, none())
+	var sets = table(p.globals.len, 0)
+	for f in p.funcs:
+		for x, v in f.vals:
+			match x.op:
+				GSet(g, unset):
+					sets[g] += 1
+					l[g] = written(f.vals[f.arg(v, 0)].op)
+				_: pass
+	for n, g in sets:
+		if n != 1: l[g] = none()
+	return l
+fn written(op: Op) -> Value:                            // a text, a number, true or false
+	match op:
+		Str(n): return string(n)
+		Num(x): return num(just(x))
+		Bool(b): return boolean(sure(b))
+		_: return none()
+fn has_big(p: Program) -> bool:                         // can it have big integers?
+	for f in p.funcs:
+		for x in f.vals:
+			match x.op:
+				BigInt: return true
+				_: pass
+	for i in 0..<p.names.entries.len - p.extra_names:
+		read t = p.names.entries[i].key
+		if holds_text(t, "BigInt") or holds_text(t, "BigUint") or t == "bigint": return true
+	return false
+fn holds_text(t, what: u8[]) -> bool: return fine(index_of(t, what))

@@ -1,0 +1,333 @@
+// Objects assigned to a global just once. Find the literal or the function that fills it,
+// disqualify any object that can escape, then substitute the known properties.
+use ir
+use map
+use sort
+use text
+use alpha
+
+record Fixed:
+	own: Map[Name, Op]
+	others: Name[+]                                 // names without a constant
+	home: F
+	done: V                                         // from here on the object is in the global
+	phi, call: V                                    // allowed uses in home, NONE for a literal
+
+fn alphabetic(s: u8[]) -> bool:
+	if s.len == 0: return false
+	let c = s[0]
+	if c < 128: return c == '_' or c == '$' or c >= 'A' and c <= 'Z' or c >= 'a' and c <= 'z'
+	let n = char_size(s)
+	assert n > 1
+	var x = u32(c) & (127 >> n)
+	for b in s[1..<n]: x = (x << 6) | (b & 63)
+	return search(ALPHA, x + 1) % 2 == 1
+fn property(s: u8[]) -> bool:                           // exclude numbers and what every object already has
+	return alphabetic(s) and s != "constructor" and s != "toString" and s != "toLocaleString" and s != "valueOf" and
+		s != "hasOwnProperty" and s != "isPrototypeOf" and s != "propertyIsEnumerable" and s != "__proto__" and
+		s != "__defineGetter__" and s != "__defineSetter__" and s != "__lookupGetter__" and s != "__lookupSetter__" and
+		s != "NaN" and s != "Infinity"
+
+fn parameter(f: Func, x: V) -> bool: return f.vals[f.first_value(x)].op == Op.Param(0)
+fn integer(op: Op) -> i32 or Missing:
+	let Num(x) = op else: return Missing.NotThere
+	let n = i32(x) else: return Missing.NotThere
+	return n
+fn evaluate(how: Bin, a, b: Op) -> Op or Missing:
+	let x = try integer(a)
+	let y = try integer(b)
+	match how:
+		Or: return Op.Num(f64(x | y))
+		And: return Op.Num(f64(x & y))
+		Xor: return Op.Num(f64(x ^ y))
+		Shl: return Op.Num(f64(x <<% u32(y & 31)))
+		_: return Missing.NotThere
+
+// The one-parameter function that TypeScript emits for an enum. A numeric reverse mapping
+// needs known operands too, but only the named properties go into own.
+fn members(p: Program, f: Func, edit own: Map[Name, Op]) -> bool or Missing:
+	if f.params != 1 or f.order.len != 1 or not ordinary(f, false): return Missing.NotThere
+	read b = f.blocks[f.order[0]]
+	var known = table(f.vals.len, Op.This)          // a non-constant until we have seen its definition
+	for v in b.ins:
+		let op = f.vals[v].op
+		if constant(op):
+			known[v] = op
+			continue
+		if op == Op.Param(0): continue
+		if f.vals[v].many == 0: return Missing.NotThere
+		let x = f.arg(v, 0)
+		let a = known[f.first_value(x)]
+		var name = NONE
+		match op:
+			Un(how):
+				if how != Un.Neg: return Missing.NotThere
+				let Num(n) = a else: return Missing.NotThere
+				known[v] = Op.Num(-n)
+				continue
+			Bin(how):
+				known[v] = try evaluate(how, a, known[f.first_value(f.arg(v, 1))])
+				continue
+			Check, Get, Set, SetI:
+				if not parameter(f, x): return Missing.NotThere
+			_: return Missing.NotThere
+		match op:
+			Check: continue
+			Get(n):
+				known[v] = try own.get(n)
+				continue
+			Set(n): name = n
+			SetI:
+				match known[f.first_value(f.arg(v, 1))]:
+					Str(n): name = n
+					Num: pass
+					_: return Missing.NotThere
+			_: assert false
+		let value = known[f.first_value(f.arg(v, f.vals[v].many - 1))]
+		if not constant(value): return Missing.NotThere
+		if name == NONE: continue
+		if not property(p.names.entries[name].key) or own.has(name): return Missing.NotThere
+		own.set(name, value)
+	let Ret(r) = b.term else: return Missing.NotThere
+	if parameter(f, r): return true
+	match known[f.first_value(r)]:
+		Undef: return false
+		_: return Missing.NotThere
+
+fn only(u: Users, v, a, b: V) -> bool:
+	if u.out[v]: return false
+	read r = u.by
+	for x in r.items[r.from[v]..<r.from[v + 1]]:
+		if x != a and x != b: return false
+	return true
+
+// Two forms of the same initializer: fill(G || (G = {})) and G = fill(G || {}).
+fn filled(p: Program, funs: u32[], f: Func, u: Users, g: u32, set, x: V, edit d: Fixed) -> bool:
+	read r = u.by
+	var call = x
+	var phi = NONE
+	if f.vals[x].op == Op.Obj:
+		for v in r.items[r.from[x]..<r.from[x + 1]]:
+			if v != set:
+				phi = v
+				break
+		if phi == NONE or r.many(phi) == 0: return false
+		call = r.items[r.from[phi]]
+	read c = f.vals[call]
+	if c.op != Op.Call or c.many != 3 or not all_plain(f, call): return false
+	let fun = f.arg(call, 0)
+	let Fun(h) = f.vals[fun].op else: return false
+	let a = f.arg(call, 2)
+	if f.vals[fun].many != 0 or funs[h] != 1 or not u.only(fun, call, NONE) or not u.only(a, call, NONE): return false
+	match f.vals[f.arg(call, 1)].op:
+		Undef: pass
+		_: return false
+	if not is_phi(f, a) or f.vals[a].many != 2: return false
+	var made = f.arg(a, 0)
+	var had = f.arg(a, 1)
+	if f.vals[made].op != Op.Obj or f.vals[made].many != 0:
+		made = had
+		had = f.arg(a, 0)
+	if f.vals[made].op != Op.Obj or f.vals[made].many != 0 or f.vals[f.first_value(had)].op != Op.GGet(g): return false
+	let back = members(p, p.funcs[h], edit d.own) else: return false
+	d.phi = a
+	d.call = call
+	if x == call: return back and u.only(made, a, NONE) and u.only(x, set, NONE)
+	d.done = call
+	return made == x and a == phi and u.only(x, set, phi) and u.only(call, NONE, NONE)
+
+fn literal(p: Program, f: Func, x: Val, edit own: Map[Name, Op], edit others: Name[+]) -> bool:
+	// Check even the non-constant properties for duplicates before dropping them.
+	for a in f.args[x.from..+x.many]:
+		if a.with == NONE or not property(p.names.entries[a.with].key) or own.has(a.with): return false
+		let op = f.vals[f.first_value(a.v)].op
+		own.set(a.with, Op.Undef(false) if op == Op.Undef(true) else op)
+	var i = own.entries.len
+	while i > 0:
+		i -= 1
+		if not constant(own.entries[i].value):
+			let key = own.entries[i].key
+			own.remove_unordered(key)
+			others.add(key)
+	return own.entries.len != 0
+
+fn named(d: Fixed, n: Name) -> bool:
+	for other in d.others:
+		if other == n: return true
+	return d.own.has(n)
+
+// If the object has no such name, a getter of the program on Object.prototype can get it as `this` and change it.
+// The same goes for a name that is only worked out, where that is not looked for.
+fn read_only(f: Func, u: Users, v: V, d: Fixed, home: bool) -> bool:
+	read r = u.by
+	var todo: V[+] = [v]
+	while todo.len > 0:
+		let a = todo.pop()
+		if u.out[a]: return false
+		for w in r.items[r.from[a]..<r.from[a + 1]]:
+			if home and (w == d.call or w == d.phi): continue
+			match f.vals[w].op:
+				Check: todo.add(w)
+				Is:
+					if f.vals[w].many != 1: return false
+					todo.add(w)
+				ForIn: pass
+				Get(n):
+					if not named(d, n): return false
+				Un(how):
+					if how != Un.Not and how != Un.Typeof: return false
+				Still:
+					read x = f.vals[w]
+					var count = 0
+					for arg in f.args[x.from..+x.many]:
+						if arg.v == a: count += 1
+					if count != 1: return false
+				GetI:
+					if f.arg(w, 1) == a: return false
+				Bin(how):
+					if how != Bin.In or f.arg(w, 0) == a: return false
+				_: return false
+	return true
+
+fn discover(p: Program) -> Fixed[+]:
+	var sets = table(p.globals.len, 0)
+	var funs = table(p.funcs.len, 0)
+	for f in p.funcs:
+		for x in f.vals:
+			match x.op:
+				GSet(g, unset): sets[g] += 1
+				Fun(h): funs[h] += 1
+				_: pass
+	var all: Fixed[+]
+	for g in p.globals: all.add(Fixed())
+	for f, id in p.funcs:
+		var u: Users
+		for y, set in f.vals:
+			let GSet(g, unset) = y.op else: continue
+			if sets[g] != 1: continue
+			let x = f.arg(set, 0)
+			read val = f.vals[x]
+			match val.op:
+				Obj, Call: pass
+				_: continue
+			if u.out.len == 0: u = users(f)
+			var d = Fixed(own: Map[Name, Op](), home: id, done: set, phi: NONE, call: NONE)
+			if val.op == Op.Obj and val.many > 0:
+				if not u.only(x, set, NONE) or not literal(p, f, val, edit d.own, edit d.others): continue
+			else if not filled(p, funs, f, u, g, set, x, edit d): continue
+			all[g] = take(edit d)
+	for f, id in p.funcs:
+		var u: Users
+		for x, v in f.vals:
+			let GGet(g) = x.op else: continue
+			edit d = all[g]
+			if d.own.entries.len == 0: continue
+			if u.out.len == 0: u = users(f)
+			if not read_only(f, u, v, d, d.home == id): clear(edit d)
+	return all
+
+fn global_of(f: Func, v: V) -> u32:
+	let GGet(g) = f.vals[f.first_value(v)].op else: return NONE
+	return g
+fn proof(f: Func, v: V, done: u32[]) -> u32:
+	match f.vals[v].op:
+		Check: return global_of(f, f.arg(v, 0))
+		Is(fact):
+			if fact == Fact.Truthy: return global_of(f, f.arg(v, 0))
+			return NONE
+		_: return done[v]
+
+// A read is certain if no path from entry gets there without establishing the global.
+// Group the events by global so each walk only visits blocks, never all the instructions again.
+record Event: b: B, read_at: V                          // NONE establishes it
+fn certain(f: Func, id: F, all: Fixed[]) -> bool[+]:
+	var done = table(f.vals.len, NONE)
+	for d, g in all:
+		if d.own.entries.len != 0 and d.home == id: done[d.done] = g
+	var events: Map[u32, Event[+]]
+	for b in f.order:
+		for v in f.blocks[b].ins:
+			var g = NONE
+			var read_at = NONE
+			match f.vals[v].op:
+				GGet(i):
+					g = i
+					read_at = v
+				_: g = proof(f, v, done)
+			if g == NONE or all[g].own.entries.len == 0: continue
+			let j = events.entry(g)
+			events.entries[j].value.add(Event(b:, read_at:))
+	var sure = table(f.vals.len, false)
+	var stop = table(f.blocks.len, NONE)
+	var walk = walk_in(f)
+	for e in events.entries:
+		for x in e.value:
+			if x.read_at == NONE: stop[x.b] = e.key
+			else: sure[x.read_at] = stop[x.b] == e.key
+		walk.begin()
+		walk.visit(f.order[0])
+		while walk.todo.len > 0:
+			let b = walk.todo.pop()
+			let next = after(f.blocks[b])
+			for t in next.to[0..<next.many]:
+				if stop[b] != e.key or t == f.blocks[b].exc: walk.visit(t)
+		for x in e.value:
+			if x.read_at != NONE and walk.seen[x.b] != walk.turn: sure[x.read_at] = true
+	return sure
+
+fn substitute(edit f: Func, id: F, all: Fixed[]):
+	let sure = certain(f, id, all)
+	for v in 0..<f.vals.len:
+		let Get(n) = f.vals[v].op else: continue
+		let o = f.arg(v, 0)
+		let g = global_of(f, o)
+		if g == NONE: continue
+		let k = all[g].own.get(n) else: continue
+		f.put(v, k, [])
+		if f.vals[o].op == Op.Check(NONE): f.vals[o].op = Op.Check(n)
+	// Count uses after substitution. Checks go first, then the global reads they used.
+	var left = table(f.vals.len, 0)
+	for x in f.vals:
+		for a in f.args[x.from..+x.many]: left[a.v] += 1
+	for b in f.blocks:
+		match b.term:
+			Ret(v): left[v] += 1
+			Throw(v): left[v] += 1
+			_: pass
+	if f.passed != NONE: left[f.passed] += 1
+	for v in 0..<f.vals.len:
+		let Check(n) = f.vals[v].op else: continue
+		let x = f.arg(v, 0)
+		if left[v] != 0 or not sure[x]: continue
+		left[x] -= 1
+		if n != NONE: f.former.add(Row[Name](of: v, x: n))
+		f.put(v, Op.Undef(false), [])
+	for b in f.blocks:
+		let Br(x, y, n) = b.term else: continue
+		left[x] += 1
+	for yes, v in sure:
+		if yes and left[v] == 0: f.put(v, Op.Undef(false), [])
+
+fn fold(edit p: Program):
+	let all = discover(p)
+	p.enums.cut(0)
+	var any = false
+	for d in all:
+		if d.own.entries.len == 0: continue
+		any = true
+		if d.call != NONE:
+			for e in d.own.entries: p.enums.add(e.key)
+	if not any: return
+	sort(edit p.enums)
+	var count = 0
+	for i in 0..<p.enums.len:
+		if i > 0 and p.enums[i] == p.enums[i - 1]: continue
+		p.enums[count] = p.enums[i]
+		count += 1
+	p.enums.cut(count)
+	for edit f, id in p.funcs:
+		for x in f.vals:
+			let GGet(g) = x.op else: continue
+			if all[g].own.entries.len > 0:
+				substitute(edit f, id, all)
+				break

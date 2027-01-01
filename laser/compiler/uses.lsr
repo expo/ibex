@@ -1,0 +1,538 @@
+// Finds what each name in a program means, and what the translation has to know about a variable before it comes to it: does something set it again, do
+// inner functions use it, can it be used before it has its value? It fills in what `Variable` and `Scope` have for it, in one walk in the order of the source.
+use ir
+use linked
+use scopes
+use tree
+use words
+
+record Inside:                                          // a function around the current place
+	scope: S
+	from: u32
+	hoisted: bool                                   // it is there from the start of the block
+	_: u8[3]
+record Holds: y: Y, name: Atom, what: N                 // what is in a variable, or if `y` is NONE in a property of that name: a function or a call
+record Maker:                                           // a function at the top of the program that does nothing but make another one, or a method of an object there
+	y: Y
+	name: Atom                                      // of the method, or NONE
+	f: N
+	from: u32                                       // where in the source it is there from
+	copies: u32                                     // how often the translation has put a copy of it into the program
+record Helper: y: Y, f: N
+record Uses:
+	s: Scopes
+	around: Inside[+]
+	loops: u32                                      // how many are around the current place in its function
+	start: N                                        // what the innermost one begins with, if it is `for (start; …)`, or NONE
+	holds: Holds[+]
+	sought: bool[+]                                 // for each atom if `new` is used on a property of that name, or its `prototype` is asked for
+	cleared: u32                                    // how often something was taken apart, and any property could be where it went
+	todo: N[+]
+	old_calls: u32[+]                               // where calls start that make a function that the program uses as a class
+	makers: Maker[+]
+	no_helpers: Y[+]                                // what only looks like one of these
+	helpers: Helper[+]                              // the functions of a bundler that put CommonJS modules into the program
+	file: u32                                       // the one that it is in, if there are several
+	plain: Plain[+]                                 // where the program says a.b, and `a` is all that another file exports
+	whole: u32[+]                                   // the files of which the program needs such an `a` for something else
+
+fn is_top(s: Scopes, x: S) -> bool: return x == 0 or s.scopes[x].once or s.scopes[x].single // there is only ever one of each variable in it
+fn is_const(s: Scopes, y: Y) -> bool: return s.vars[y].kind == Kind.Const
+fn changes(s: Scopes, y: Y) -> bool: return s.vars[y].written and not is_const(s, y)
+fn is_fixed(s: Scopes, y: Y) -> bool: return not changes(s, y) and not s.vars[y].again
+fn name_at(t: Tree, n: N) -> Atom:
+	let Name(name) = t.what(n) else: return NONE
+	return name
+fn meant(s: Scopes, t: Tree, n: N) -> Y: return s.of[n] if name_at(t, n) != NONE else NONE // the variable, if that is all of the expression
+
+fn enter(edit u: Uses, n: N) -> S:                      // a scope, but only what is given there. Gives the one around it
+	let was = u.s.now
+	u.s.now = u.s.of[n]
+	let x = u.s.scopes[u.s.now]
+	if x.given != NONE: show(edit u.s, x.first, x.given)
+	return was
+fn enter_rest(edit u: Uses):
+	let x = u.s.scopes[u.s.now]
+	show(edit u.s, x.first if x.given == NONE else u.s.vars[x.given].next, NONE)
+fn names_in(t: Tree, n: N, edit to: N[+]):              // all the names that a pattern declares
+	match t.nodes[n].what:
+		Bound: to.add(n)
+		Default(target, _): names_in(t, target, edit to)
+		ArrayPattern(items, rest):
+			for k in t.kids[items.at..+items.many]: names_in(t, k, edit to)
+			if rest != NONE: names_in(t, rest, edit to)
+		ObjectPattern(parts, rest):
+			for k in t.kids[parts.at..+parts.many]:
+				let Prop(_, _, _, _, _, value) = t.what(k) else: continue
+				names_in(t, value, edit to)
+			if rest != NONE: names_in(t, rest, edit to)
+		_: pass
+fn used(edit u: Uses, y: Y, at: u32):                   // in the current function
+	let scope = u.s.vars[y].scope
+	// What the program declares at its top is global. What a block there declares belongs to that block
+	if is_top(u.s, scope): return
+	let depth = u.s.scopes[u.s.scopes[scope].home].depth
+	let ends = u.s.vars[y].ends
+	if depth + 1 < u.around.len:
+		let f = u.around[depth + 1]
+		// A function that is there from the start comes after the parameters of the one around it all the same
+		let from = 0 if f.hoisted and u.s.vars[y].given == NONE else f.from
+		if ends != NONE and f.from < ends: too_early(edit u, y)
+		u.s.vars[y].first = min(u.s.vars[y].first, from)
+	else if u.s.scopes[scope].switch or ends == NONE or at < ends:
+		u.s.vars[y].early = true
+		if ends != NONE: too_early(edit u, y)
+fn too_early(edit u: Uses, y: Y):
+	let given = u.s.vars[y].given
+	if given == PARAMETER: u.s.vars[y].late = true
+	else if given != NONE: u.s.scopes[given].head = true
+fn needs_cell(s: Scopes, y: Y) -> bool:
+	read v = s.vars[y]
+	if v.first == NONE: return false
+	// A parameter is there before anything else. A function may be used by one that is there before it
+	return changes(s, y) or v.repeats or v.function or s.scopes[v.scope].switch or v.ends != NONE and v.ends > v.first
+
+fn seek_class(edit u: Uses, t: Tree, n: N):             // the program uses this as a class
+	match t.nodes[n].what:
+		Member(_, name, _): u.sought[name] = true
+		_:
+			let y = meant(u.s, t, n)
+			if y != NONE: u.s.vars[y].asked = true
+fn runs_once(u: Uses) -> bool:
+	let f = u.around[u.around.len - 1].scope
+	return u.loops == 0 and (f == 0 or u.s.scopes[f].once)
+fn hold(edit u: Uses, t: Tree, y: Y, name: Atom, value: N):
+	if not runs_once(u): return
+	let what = bare(t, value)
+	match t.nodes[what].what:
+		Function(f):
+			let x = t.functions[f]
+			if x.sort == Sort.Expression and not x.waits and not x.gives: u.holds.add(Holds(y:, name:, what:))
+		Call: u.holds.add(Holds(y:, name:, what:))
+		_: pass
+fn changed(edit u: Uses, t: Tree, n: N):                // a property of this is set or deleted
+	match t.nodes[n].what:
+		Member(of, _, _):
+			let y = meant(u.s, t, of)
+			if y != NONE: u.s.vars[y].sets = true
+		Index(of, _, _):
+			let y = meant(u.s, t, of)
+			if y != NONE: u.s.vars[y].sets = true
+		_: pass
+
+fn set(edit u: Uses, t: Tree, n: N):                    // the left side of an assignment
+	match t.nodes[n].what:
+		Name:
+			use(edit u, t, n)
+			let y = u.s.of[n]
+			if y != NONE:
+				u.s.vars[y].written = true
+				if u.s.files.len > 0: not_from_here(edit u, t, n, y)
+		Paren(of): set(edit u, t, of)
+		Typed(of): set(edit u, t, of)
+		NotNull(of): set(edit u, t, of)
+		Default(target, value):
+			set(edit u, t, target)
+			use(edit u, t, value)
+		ArrayPattern(items, rest):
+			for k in t.kids[items.at..+items.many]: set(edit u, t, k)
+			if rest != NONE: set(edit u, t, rest)
+		ObjectPattern(parts, rest):
+			for k in t.kids[parts.at..+parts.many]:
+				let Prop(_, computed, _, _, key, value) = t.what(k) else: continue
+				if computed: use(edit u, t, key)
+				set(edit u, t, value)
+			if rest != NONE: set(edit u, t, rest)
+		_: use(edit u, t, n)
+fn is_pattern(t: Tree, n: N) -> bool:
+	match t.nodes[n].what:
+		ArrayPattern, ObjectPattern: return true
+		_: return false
+fn change(edit u: Uses, t: Tree, left, right: N):       // x += y and the like
+	set(edit u, t, left)
+	changed(edit u, t, bare(t, left))
+	use(edit u, t, right)
+
+fn import_at(u: Uses, name: Atom) -> u32:               // which of the imports of this file `name` is here, or NONE
+	let y = u.s.visible[name]
+	for x, i in u.s.files[u.file].takes:
+		if x.name == name: return i if x.real != NONE and y == x.real or y != NONE and u.s.vars[y].kind == Kind.Import or y == NONE and x.at == NONE else NONE
+	return NONE
+fn space_at(u: Uses, t: Tree, n: N) -> u32:             // is that all that a file exports? Then which
+	if u.s.files.len == 0: return NONE
+	let name = name_at(t, n)
+	if name == NONE: return NONE
+	let i = import_at(u, name)
+	return u.s.files[u.file].takes[i].space if i != NONE else NONE
+fn imported(edit u: Uses, t: Tree, n: N, name: Atom):   // a name that is used for what it is
+	let i = import_at(u, name)
+	if i == NONE: return
+	let x = u.s.files[u.file].takes[i]
+	if x.real != NONE: return
+	if x.space == NONE: not_exported(edit u.s, t, u.file, Take(name: x.name, file: x.file, of: x.of, at: t.nodes[n].from, real: NONE, space: NONE))
+	else if not has(u.whole, x.space): u.whole.add(x.space)
+fn not_from_here(edit u: Uses, t: Tree, n: N, y: Y):    // only the file that declares a variable can set it
+	read f = u.s.files[u.file]
+	if u.s.vars[y].scope != 0 or y >= f.low and y < f.high and u.s.vars[y].kind != Kind.Import: return
+	var name = name_at(t, n)
+	for x in f.more:                                // the program has written a.b
+		if x.name == name: name = x.of
+	wrong_name(edit u.s, t, t.nodes[n].from, name, "`", "` is imported, so it can't be set here")
+fn use_files(edit u: Uses, t: Tree, source: u8[]):
+	if u.s.files.len == 0:
+		find_modules(edit u, t, source, t.body)
+		use_all(edit u, t, t.body)
+		return
+	for k in 0..<u.s.files.len:
+		u.file = k
+		show_all(edit u.s, k)
+		let body = u.s.files[k].body
+		find_modules(edit u, t, source, body)
+		use_all(edit u, t, body)
+		var f = take(edit u.s.files[k])
+		hide_all(edit u.s, f)
+		u.s.files[k] = take(edit f)
+fn use_all(edit u: Uses, t: Tree, l: List):
+	for k in t.kids[l.at..+l.many]: use(edit u, t, k)
+fn use(edit u: Uses, t: Tree, n: N):                    // all names in there
+	match t.nodes[n].what:
+		Name(name):
+			let y = u.s.visible[name]
+			u.s.of[n] = y
+			if y == NONE: return
+			if u.s.files.len > 0: imported(edit u, t, n, name)
+			u.s.vars[y].uses += 1
+			used(edit u, y, t.nodes[n].from)
+		Bound, Str, Num, Bool, Null, This, Key: pass
+		Member(of, name, optional):
+			let file = space_at(u, t, of)
+			if file != NONE and not optional:
+				u.plain.add(Plain(n:, within: u.file, file:, name:))
+				return
+			use(edit u, t, of)
+			if name == word(Tok.Prototype): seek_class(edit u, t, of)
+			let y = meant(u.s, t, of)
+			if y == NONE: return
+			if u.s.vars[y].reads == 0: u.s.vars[y].since = u.cleared
+			u.s.vars[y].reads += 1
+		New(callee, args):
+			use(edit u, t, callee)
+			seek_class(edit u, t, callee)
+			let y = meant(u.s, t, callee)
+			if y != NONE: u.s.vars[y].news += 1
+			use_all(edit u, t, args)
+		Delete(of):
+			use(edit u, t, of)
+			match t.nodes[of].what:
+				Member: changed(edit u, t, of)
+				_: pass
+		Assign(left, right):
+			set(edit u, t, left)
+			use(edit u, t, right)
+			let to = bare(t, left)
+			if is_pattern(t, to):
+				u.cleared += 1
+				return
+			changed(edit u, t, to)
+			match t.nodes[to].what:
+				Member(_, name, _): hold(edit u, t, NONE, name, right)
+				Name:
+					if u.s.of[to] != NONE: hold(edit u, t, u.s.of[to], NONE, right)
+				_: pass
+		Change(_, left, right): change(edit u, t, left, right)
+		ChangeIf(_, left, right): change(edit u, t, left, right)
+		Update(_, _, of):
+			set(edit u, t, of)
+			changed(edit u, t, bare(t, of))
+		Function(f): use_function(edit u, t, n, f)
+		Class(c): use_class(edit u, t, n, c)
+		Declarator(target, value):
+			ends(edit u, t, target, t.nodes[n].to, NONE)
+			// What stands in the head of `for (var a = 1; …)` runs once, before the loop
+			let once = n_in(t, n, u.start)
+			if value != NONE and u.loops > (1 if once else 0): repeats(edit u, t, target)
+			if value != NONE and is_simple(t, target): hold(edit u, t, u.s.of[target], NONE, value)
+			if not is_simple(t, target): use(edit u, t, target)
+			if value != NONE: use(edit u, t, value)
+		For: use_loop(edit u, t, n)
+		ForIn(left, right, body): over(edit u, t, n, left, right, body)
+		ForOf(left, right, body, _): over(edit u, t, n, left, right, body)
+		While: use_loop(edit u, t, n)
+		DoWhile: use_loop(edit u, t, n)
+		Block: use_scope(edit u, t, n)
+		Static: use_scope(edit u, t, n)
+		Switch(on, cases):
+			use(edit u, t, on)
+			let was = enter(edit u, n)
+			enter_rest(edit u)
+			use_all(edit u, t, cases)
+			close(edit u.s, was)
+		Catch(target, body):
+			let was = enter(edit u, n)
+			if target != NONE: use(edit u, t, target)
+			enter_rest(edit u)
+			use_parts(edit u, t, body)
+			close(edit u.s, was)
+		ExportNames(names, from):
+			if from != NONE: return
+			for k in t.kids[names.at..+names.many]:
+				let Alias(name, _) = t.what(k) else: continue
+				let y = u.s.visible[name]
+				if y != NONE: u.s.vars[y].uses += 1
+		_: use_parts(edit u, t, n)
+fn use_parts(edit u: Uses, t: Tree, n: N):
+	let from = u.todo.len
+	parts(t, n, edit u.todo)
+	for i in from..<u.todo.len: use(edit u, t, u.todo[i])
+	u.todo.cut(from)
+fn use_scope(edit u: Uses, t: Tree, n: N):
+	let was = enter(edit u, n)
+	enter_rest(edit u)
+	use_parts(edit u, t, n)
+	close(edit u.s, was)
+fn use_loop(edit u: Uses, t: Tree, n: N):
+	let was = u.start
+	u.start = NONE
+	match t.nodes[n].what:
+		For(start, _, _, _): u.start = start
+		_: pass
+	u.loops += 1
+	if u.s.of[n] != NONE: use_scope(edit u, t, n)
+	else: use_parts(edit u, t, n)
+	u.loops -= 1
+	u.start = was
+fn n_in(t: Tree, n, of: N) -> bool: return of != NONE and t.nodes[of].from <= t.nodes[n].from and t.nodes[n].to <= t.nodes[of].to
+fn repeats(edit u: Uses, t: Tree, target: N):           // a declaration in a loop sets these. Only a `var` is the same variable in the next turn
+	let from = u.todo.len
+	names_in(t, target, edit u.todo)
+	for i in from..<u.todo.len:
+		edit v = u.s.vars[u.s.of[u.todo[i]]]
+		if not is_lexical(v.kind): v.repeats = true
+	u.todo.cut(from)
+fn over(edit u: Uses, t: Tree, n, left, right, body: N): // a loop over something
+	let was = enter(edit u, n)
+	let start = u.start
+	u.start = NONE
+	enter_rest(edit u)
+	u.loops += 1
+	match t.nodes[left].what:
+		Var(how, vars):
+			let target = t.kids[vars.at]
+			match t.nodes[target].what:
+				Declarator(name, _):
+					if how == Decl.Var: repeats(edit u, t, name)
+					// The variables are there while it is worked out what the loop goes over, but not set
+					if how != Decl.Var: ends(edit u, t, name, t.nodes[right].to, u.s.now)
+				_: pass
+			use(edit u, t, target)
+		_: set(edit u, t, left)
+	use(edit u, t, right)
+	use(edit u, t, body)
+	match t.nodes[left].what:
+		Var: pass
+		_: u.cleared += 1
+	u.loops -= 1
+	u.start = start
+	close(edit u.s, was)
+fn ends(edit u: Uses, t: Tree, target: N, at, given: u32): // the declaration of all names in a pattern
+	let from = u.todo.len
+	names_in(t, target, edit u.todo)
+	for i in from..<u.todo.len:
+		edit v = u.s.vars[u.s.of[u.todo[i]]]
+		v.ends = at if v.ends == NONE else max(v.ends, at)
+		if given != NONE: v.given = given
+	u.todo.cut(from)
+fn into(edit u: Uses, scope: S, from: u32, hoisted: bool) -> u32: // code that runs as part of another function. Gives how many loops were around it
+	let loops = u.loops
+	u.around.add(Inside(scope:, from:, hoisted:))
+	u.loops = 0
+	return loops
+fn out(edit u: Uses, loops: u32):
+	u.around.pop()
+	u.loops = loops
+fn use_function(edit u: Uses, t: Tree, n: N, f: u32):
+	let x = t.functions[f]
+	if x.bodiless: return
+	let declared = x.sort == Sort.Declaration
+	if declared and x.name != NONE and runs_once(u): u.holds.add(Holds(y: u.s.of[x.name], name: NONE, what: n))
+	let loops = into(edit u, u.s.of[n], t.nodes[n].from, declared)
+	let was = enter(edit u, n)
+	u.s.scopes[u.s.now].depth = u.around.len - 1
+	var plain = x.rest == NONE or is_simple(t, x.rest)
+	for k in t.kids[x.params.at..+x.params.many]: plain = plain and is_simple(t, k)
+	if not plain:
+		for k in t.kids[x.params.at..+x.params.many]: ends(edit u, t, k, t.nodes[k].to, PARAMETER)
+		if x.rest != NONE: ends(edit u, t, x.rest, t.nodes[x.rest].to, PARAMETER)
+		use_all(edit u, t, x.params)
+		if x.rest != NONE: use(edit u, t, x.rest)
+	enter_rest(edit u)
+	if not plain: twins(edit u.s)
+	if x.value != NONE: use(edit u, t, x.value)
+	use_all(edit u, t, x.body)
+	close(edit u.s, was)
+	out(edit u, loops)
+fn twins(edit s: Scopes):                               // of the parameters that functions among them use, as nothing else has been looked at yet
+	let last = s.scopes[s.now].given
+	if s.again.len == 0 or last == NONE: return
+	var y = s.scopes[s.now].first
+	while true:
+		if s.vars[y].again and s.vars[y].first != NONE:
+			let own = add(edit s, s.vars[y].name, s.now, Kind.Var, NONE)
+			s.vars[own].again = true
+			s.vars[own].function = s.vars[y].function
+			s.vars[y].function = false
+			for n in s.again:
+				if s.of[n] == y: s.of[n] = own
+			s.twins.add(Twin(scope: s.now, given: y, own:))
+		if y == last: return
+		y = s.vars[y].next
+fn use_class(edit u: Uses, t: Tree, n: N, c: u32):
+	let x = t.classes[c]
+	let was = enter(edit u, n)
+	enter_rest(edit u)
+	// Methods and fields may be captured before the class has its name
+	if x.name != NONE: ends(edit u, t, x.name, t.nodes[n].to, NONE)
+	if runs_once(u): u.s.scopes[u.s.now].single = true
+	if x.parent != NONE: use(edit u, t, x.parent)
+	for k in t.kids[x.parts.at..+x.parts.many]:
+		match t.nodes[k].what:
+			Field(fixed, computed, key, value):
+				if computed: use(edit u, t, key)
+				if value == NONE: continue
+				if fixed: use(edit u, t, value)
+				else:
+					let loops = into(edit u, u.s.now, t.nodes[n].from, false)
+					use(edit u, t, value)
+					out(edit u, loops)
+			_: use(edit u, t, k)
+	close(edit u.s, was)
+
+// ---- functions that make functions
+
+const COMMON = "(cb,mod)=>()=>(mod||cb((mod={exports:{}}).exports,mod),mod.exports)" // how bundlers put a CommonJS module into a program
+const ESM = "(fn,res)=>()=>(fn&&(res=fn(fn=0)),res)"    // the same for a module of the other sort, which gives nothing back
+const NEW_ESM = "(fn,res,err)=>()=>{if(fn)try{res=fn(fn=0);}catch(e){err=[e];}if(err)throwerr[0];returnres;}"
+fn reads(text: u8[], is: u8[]) -> bool:                 // is this the text, apart from spaces?
+	var i = 0
+	for c in text:
+		if c == ' ' or c >= 9 and c <= 13: continue
+		if i == is.len or c != is[i]: return false
+		i += 1
+	return i == is.len
+fn module_of(t: Tree, call: N) -> N:                    // the only argument, if that is a plain function
+	let Call(_, args, _) = t.what(call) else: return NONE
+	if args.many != 1: return NONE
+	let Function(f) = t.what(t.item(args, 0)) else: return NONE
+	let x = t.functions[f]
+	return t.kids[args.at] if x.name == NONE and not x.waits and not x.gives else NONE
+fn helper(all: Helper[], y: Y) -> N:                    // its function, or NONE if it is none
+	for h in all:
+		if h.y == y: return h.f
+	return NONE
+fn is_made(t: Tree, n: N) -> bool:                      // is it a function without anything else?
+	match t.nodes[bare(t, n)].what:
+		Function: return true
+		_: return false
+fn gives_function(t: Tree, body: List) -> bool:         // does this end with `return function …`?
+	if body.many == 0: return false
+	let Return(of) = t.what(t.item(body, body.many - 1)) else: return false
+	return of != NONE and is_made(t, of)
+fn is_small(t: Tree, n: N) -> bool: return t.nodes[n].to - t.nodes[n].from <= 400
+fn is_maker(t: Tree, n: N, f: u32) -> bool:
+	let x = t.functions[f]
+	return not x.waits and not x.gives and is_small(t, n) and (is_made(t, x.value) if x.value != NONE else gives_function(t, x.body))
+fn find_modules(edit u: Uses, t: Tree, source: u8[], body: List):   // those helpers, and the functions that they get at the top of the program, which run at most once
+	for s in t.kids[body.at..+body.many]:
+		let Var(_, vars) = t.what(s) else: continue
+		for d in t.kids[vars.at..+vars.many]:
+			let Declarator(target, value) = t.what(d) else: continue
+			if value != NONE and is_simple(t, target): find_module(edit u, t, source, u.s.of[target], value)
+fn find_module(edit u: Uses, t: Tree, source: u8[], y: Y, value: N):
+	match t.nodes[value].what:
+		Function(f):
+			if t.functions[f].sort != Sort.Arrow or t.nodes[value].to - t.nodes[value].from >= 400 or not is_fixed(u.s, y) or has(u.no_helpers, y): return
+			read text = source[t.nodes[value].from..<t.nodes[value].to]
+			if reads(text, COMMON) or reads(text, ESM) or reads(text, NEW_ESM): u.helpers.add(Helper(y:, f: value))
+		Call(callee, _, _):
+			let name = name_at(t, callee)
+			let of = module_of(t, value)
+			if name != NONE and of != NONE and helper(u.helpers, u.s.visible[name]) != NONE: u.s.scopes[u.s.of[of]].once = true
+		_: pass
+fn find_makers(edit u: Uses, t: Tree):
+	for s in t.kids[t.body.at..+t.body.many]:
+		match t.nodes[s].what:
+			Function(f):
+				let name = t.functions[f].name
+				if name != NONE and not t.functions[f].bodiless and is_maker(t, s, f): makes(edit u, u.s.of[name], NONE, s, 0)
+			Var(_, vars):
+				for d in t.kids[vars.at..+vars.many]:
+					let Declarator(target, value) = t.what(d) else: continue
+					if value != NONE and is_simple(t, target): find_maker(edit u, t, u.s.of[target], value, t.nodes[s].to)
+			_: pass
+fn makes(edit u: Uses, y: Y, name: Atom, f: N, from: u32):
+	if name == NONE:
+		if not is_fixed(u.s, y): return
+		u.s.vars[y].maker = u.makers.len
+	u.makers.add(Maker(y:, name:, f:, from:, copies: 0))
+fn find_maker(edit u: Uses, t: Tree, y: Y, value: N, from: u32):
+	match t.nodes[value].what:
+		Function(f):
+			if t.functions[f].name == NONE and is_maker(t, value, f): makes(edit u, y, NONE, value, from)
+		Object(parts):
+			for p in t.kids[parts.at..+parts.many]:
+				let Prop(access, computed, _, method, key, of) = t.what(p) else: continue
+				if computed or method or access != Access.Plain: continue
+				let Function(f) = t.what(of) else: continue
+				read x = t.functions[f]
+				if x.sort != Sort.Expression or x.name != NONE or x.body.many != 1 or not is_maker(t, of, f): continue
+				let Function(g) = t.what(bare(t, returned(t, x.body))) else: continue
+				if t.functions[g].sort == Sort.Arrow: continue
+				let Key(name) = t.what(key) else: continue
+				makes(edit u, y, name, of, from)
+		_: pass
+fn returned(t: Tree, body: List) -> N:
+	match t.nodes[t.kids[body.at + body.many - 1]].what:
+		Return(of): return of
+		_: return NONE
+
+fn start_again(edit u: Uses):                           // what looked like a helper isn't one, because something sets it. So nothing is known about what runs only once
+	for h in u.helpers:
+		if u.s.vars[h.y].written: u.no_helpers.add(h.y)
+	for edit v in u.s.vars:
+		let was = v
+		v = unused(was.name, was.scope, NONE, was.kind)
+		v.next = was.next
+		v.function = was.function
+		v.again = was.again
+	for edit x in u.s.scopes:
+		x.once = false
+		x.single = false
+		x.head = false
+	u.helpers.cut(0)
+	u.around.cut(0)
+	u.sought.cut(0)
+	u.holds.cut(0)
+	u.cleared = 0
+	u.plain.cut(0)
+	u.whole.cut(0)
+fn uses_of(edit scopes: Scopes, t: Tree, source: u8[]) -> Uses:
+	var u = Uses(s: take(edit scopes), loops: 0, start: NONE, cleared: 0, file: 0)
+	while true:
+		u.around.add(Inside(scope: 0, from: 0, hoisted: false))
+		u.sought.add_many(t.atoms.all.len, false)
+		u.s.now = 0
+		for y in 0..<u.s.vars.len:                      // others can set these too
+			if is_shared(u.s, y): u.s.vars[y].written = true
+		use_files(edit u, t, source)
+		var again = false
+		for h in u.helpers: again = again or u.s.vars[h.y].written
+		if not again: break
+		start_again(edit u)
+	for h in u.holds:
+		if not (u.s.vars[h.y].asked if h.y != NONE else u.sought[h.name]): continue
+		match t.nodes[h.what].what:
+			Function: u.s.scopes[u.s.of[h.what]].old = true
+			_: u.old_calls.add(t.nodes[h.what].from)
+	for y in 0..<u.s.vars.len: u.s.vars[y].cell = needs_cell(u.s, y)
+	find_makers(edit u, t)
+	return u

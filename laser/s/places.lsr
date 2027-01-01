@@ -1,0 +1,212 @@
+// What is known about properties without running anything of the program: what an object has, what the prototypes above it give, and what all places
+// together remember of that. It serves the interpreter (`rarely` in objects.lsr) and compiled code (asks.lsr) alike.
+//
+// Everything here gives a value, or one of three that no program has:
+//   HOLE    it can't be said: there is a getter, a proxy, or the `stack` of an error that has no text yet
+//   NOBODY  nothing has it, so it reads as undefined
+//   SHUT    the same, and it can't be put there either: a typed array on the way decides about all names that are numbers
+// What is remembered holds as long as `epoch` stays, and that changes when an object that something inherits from does (is_inherited), and with each collection.
+use cage
+use heap
+use dict
+use props
+use forms
+use layouts
+use loop
+use maps
+use objects
+use elements
+use runtime
+use names
+use world as realm
+use iter as i
+use kept
+use rows
+
+const NOBODY: u64 = HOLE | 1
+const SHUT: u64 = HOLE | 2
+inline fn read_as(x: u64) -> u64: return x if x <= HOLE else UNDEFINED
+inline fn nobody(x: u64) -> bool: return x > HOLE
+const FAR_UP = 40                                       // as many prototypes are looked at. A proxy can close them to a circle
+
+// ---- One after the other
+
+// What an object has itself.
+fn own_value(edit m: Cage, r: u32, key: u64) -> u64:
+	var p: Own
+	match find_own(edit m, r, key, edit p):
+		None: return SHUT if what_at(m, r) == K_TA and numbered(m, key) else NOBODY
+		One: return p.val if p.flags & F_ACC == 0 else HOLE
+		Later: return HOLE
+fn seek(edit m: Cage, r: u32, key: u64) -> u64:         // and what the prototypes have, if it doesn't
+	var q = led_if(edit m, r)
+	for _ in 0..<FAR_UP:
+		if q == 0: return NOBODY
+		if what_at(m, q) == K_PROXY: return HOLE
+		let x = own_value(edit m, q, key)
+		if x != NOBODY: return x
+		q = above_of(edit m, led_if(edit m, q))
+	return HOLE if q != 0 else NOBODY
+inline fn getter_from(edit m: Cage, p: u32, key: u64) -> u32: return pair_from(edit m, p, key).get
+fn pair_from(edit m: Cage, p: u32, key: u64) -> Own:    // the getter and the setter that something without this property gets from p on, or 0 for both
+	var q = led_if(edit m, p)
+	for _ in 0..<FAR_UP:
+		if q == 0 or what_at(m, q) == K_PROXY: return Own()
+		var own: Own
+		match find_own(edit m, q, key, edit own):
+			One: return own if own.flags & F_ACC != 0 else Own()
+			Later: return Own()
+			None: pass
+		q = above_of(edit m, led_if(edit m, q))
+	return Own()
+
+inline fn each_has(key: u64) -> bool: return key == LENGTH or key == NAME or key == PROTOTYPE      // what functions have for themselves, and lists their `length`
+// Whether `epoch` tells of every change to what p and those above it have under this name. If it can, it does from now on.
+fn watched(edit m: Cage, p: u32, key: u64) -> bool:
+	var q = led_if(edit m, p) if p != 0 else 0
+	for i in 0..<FAR_UP + 1:
+		if q == 0: break
+		if i == FAR_UP: return false
+		let h = head(m, q)
+		let k = m.kinds[h]
+		if h != G_OBJ and h != G_BOX:
+			if each_has(key): return false
+			if k.mine != 0:                             // a class of the program: with anything new it gets another form, and the epoch changes. But its static properties lie outside
+				if k.what != K_CLASS or spot(edit m, h, key).at != NONE: return false
+			else if k.what != K_ARR and k.what != K_NATIVE and k.what != K_FUNC: return false
+		q = above_of(edit m, q)
+	q = led_if(edit m, p) if p != 0 else 0
+	while q != 0:
+		if not is_mine(m, q): is_inherited(edit m, q)
+		q = above_of(edit m, led_if(edit m, q))
+	return true
+
+// ---- What an object without the property gets from its prototype p: the same for all of them
+
+inline fn from_above(edit m: Cage, p: u32, key: u64) -> u64:
+	if p == 0: return NOBODY
+	read a = m.kept.places.above[above_at(p, key)]
+	if a.proto == p and a.key == key and a.epoch == epoch(m.h): return a.val held by m
+	return from_above_far(edit m, p, key)
+inline fn above_there(m: Cage, p: u32, key: u64) -> u64:    // the same as a value, if it is remembered, or HOLE
+	read a = m.kept.places.above[above_at(p, key)]
+	return read_as(a.val) if p != 0 and a.proto == p and a.key == key and a.epoch == epoch(m.h) else HOLE
+inline fn above_at(p: u32, key: u64) -> u32: return (p +% u32(key & LOW) *% 31) *% 0x9e3779b1 >> 23      // what is built in lies apart by powers of two
+fn from_above_far(edit m: Cage, p: u32, key: u64) -> u64:
+	ships
+	let x = seek(edit m, p, key)
+	if is_index(key) or x == HOLE or not watched(edit m, p, key): return x
+	let now = epoch(m.h)
+	m.kept.places.above[above_at(p, key)] = Above(proto: p, epoch: now, key: key, val: x held by m)
+	return x
+inline fn above_other(edit m: Cage, r: u32, key: u64) -> u64:
+	read k = m.kinds[head(m, r)]
+	if k.mine != 0 and k.id == 0 and k.form != FORMED and (k.what == K_DICT or k.what == K_REC): return from_above(edit m, built(m.h, I_OBJECT), key)       // most objects of a program
+	return from_above(edit m, above_of(edit m, led_if(edit m, r)), key)
+
+// ---- What all places together remember, by the header of an object: which place it has for the property, or what is above it. `Shared` in loop.lsr.
+// With `absent` 2 it is a getter that is above it. That holds as long as `off` is the epoch, and `epoch` is one that never comes, as others only look there.
+// With `absent` 3 nothing has it, and with neither of them and no `slot` it is a value.
+const GETS: u8 = 2
+const LACKS: u8 = 3
+const RULED: u64 = HOLE | 4                             // what `g_get` says for a getter that is remembered: nobody needs to look any further
+
+inline fn is_line(m: Cage, at, plain h, name: u32) -> bool: return m.h.b[at..+8] as u64 == u64(h) | u64(name) << 32      // whether that is about these two
+inline fn shared_at(plain h, name: u32) -> u32: return MEGA +% (((name >> 3) +% h *% 181) & 8191) *% 32
+// Whether an object has nothing of its own beside what its kind has. h: of a kind that has a line in the table
+inline fn bare(m: Cage, r, plain h: u32) -> bool:
+	let at = EXTRAS_AT[h & 63]
+	return h >= 64 or at == 0 or low(m.h, r +% at, 0) == 0
+// What stands in the object, which has this header. HOLE: it lacks it.
+inline fn usual_place(m: Cage, r: u32, e: Shared) -> u64:
+	let x = word(m.h, r +% e.off, 0) if e.mem == M_V else text_at(low(m.h, r +% e.off, 0)) if e.mem == M_R else in_other_place(m, r, e)
+	return x if (m.h.b[r +% e.rank] != 0 if e.rank != 0 else e.absent == 0 or x != UNDEFINED) else HOLE
+inline fn in_other_place(m: Cage, r: u32, e: Shared) -> u64:
+	return stored(m.h, r +% e.off, e.mem, 0) if e.mem != M_Z else slot_at(m, e.slot).known
+// Whether there can be a line for such an object. Dictionaries of a compiled program all differ, and iterators keep names of their own where nobody sees it.
+inline fn can_be_shared(m: Cage, r, plain h: u32) -> bool:
+	let what = m.kinds[h].what
+	return what != K_DICT and what != K_IT and what != K_AIT and bare(m, r, h)
+// What it gives, or HOLE if nobody knows.
+inline fn known(m: Cage, r, plain h, name: u32) -> u64:
+	read e = m.h.b[shared_at(h, name)..+32] as Shared
+	if e.hdr != h or e.name != name: return HOLE
+	if e.slot != NONE:
+		let x = usual_place(m, r, e) held by r
+		if x != HOLE: return x
+	return e.val if e.epoch == epoch(m.h) and bare(m, r, h) else HOLE
+// The same without asking C for anything, so that nothing has to be saved: HOLE also for what doesn't lie in the object.
+inline fn known_there(m: Cage, r, plain h, name: u32) -> u64:
+	let at = shared_at(h, name)
+	if not is_line(m, at, h, name): return HOLE
+	read e = m.h.b[at..+32] as Shared
+	if e.slot != NONE:
+		if e.mem == M_Z: return HOLE
+		let x = word(m.h, r +% e.off, 0) if e.mem == M_V else text_at(low(m.h, r +% e.off, 0)) if e.mem == M_R else stored(m.h, r +% e.off, e.mem, 0)
+		if m.h.b[r +% e.rank] != 0 if e.rank != 0 else e.absent == 0 or x != UNDEFINED: return x
+	return e.val if e.epoch == epoch(m.h) and bare(m, r, h) else HOLE
+// Finds out what there is to know about a name for all objects like r. Not for each: some can have names of their own.
+fn remember(edit m: Cage, r, name: u32):
+	ships
+	let h = head(m, r)
+	let k = m.kinds[h]
+	let key = text_at(name)
+	if digit_first(m, name): return
+	if key == LENGTH and (h < 2 or is_list(k.what)): return
+	var s = Slot()
+	var at = NONE
+	var p: u32 = 0
+	if h < 2: p = led_if(edit m, built(m.h, I_STRING))
+	else:
+		var ok = h == G_ARR or k.mine != 0 and (is_list(k.what) or k.what == K_MAP or k.what == K_SET or k.what == K_FUNC and not each_has(key))
+		if h -% G_MAP <= G_WSET - G_MAP or h -% G_BUF <= G_TA11 - G_BUF or h == G_RE and name != T_lastIndex: ok = bare(m, r, h)
+		if k.mine != 0 and (k.what == K_REC and k.id != P_ERR or k.what == K_ICE and m.kinds[was_kind(m, head(m, r)) & 0xfffff].what == K_REC):
+			let place = spot(edit m, h, key)
+			at = place.at
+			s = place.slot
+			ok = s.absent & 4 == 0
+		if k.mine != 0 and k.what == K_CLASS: ok = spot(edit m, h, key).at == NONE and own_value(edit m, r, key) == NOBODY
+		if k.what == K_TA or k.what == K_VIEW or k.what == K_BUF: ok = ok or k.mine != 0        // these have no room for anything of their own
+		if k.what == K_SYM: ok = true                   // it has nothing of its own
+		if not ok or k.what == K_TA and numbered(m, key): return
+		p = above_of(edit m, r)
+	var e = Shared(hdr: h, name:, slot: at, epoch: 0, val: UNDEFINED, off: s.off, rank: s.rank, mem: s.mem, absent: s.absent)
+	if at != NONE and s.mem == M_Z and s.absent == 0: e.val = s.known       // it lies nowhere, as it is the same in all of them. Nothing above counts then
+	else if watched(edit m, p, key):
+		let x = from_above(edit m, p, key)
+		if x != HOLE:
+			e.val = read_as(x)
+			e.epoch = epoch(m.h)
+			if at == NONE and nobody(x): e.absent = LACKS
+		else if at == NONE:
+			let g = getter_from(edit m, p, key)
+			if g != 0:
+				e.val = text_at(g)
+				e.absent = GETS
+				e.off = epoch(m.h)
+				e.epoch = NONE
+	m.h.b[shared_at(h, name)..+32] as Shared = e
+inline fn digit_first(m: Cage, s: u32) -> bool: return low(m.h, s, 0) == 0 and high_of(m.h, s, 0) != 0 and m.h.b[chars_at(m.h, s)] -% '0' < 10
+
+// What an object of any kind gives under a key, itself or from above.
+fn finds(edit m: Cage, r: u32, key: u64) -> u64:
+	let h = head(m, r)
+	if dictionary(h):
+		let x = own_value(edit m, r, key)
+		return x if x != NOBODY else from_above(edit m, proto_word(m.h, r) & 0xfffffff8, key)
+	if not is_index(key) and can_be_shared(m, r, h):
+		var x = known(m, r, h, at_of(key))
+		if x != HOLE: return x
+		remember(edit m, r, at_of(key))
+		x = known(m, r, h, at_of(key))
+		if x != HOLE: return x
+	let x = own_value(edit m, r, key)
+	return x if x != NOBODY else above_other(edit m, r, key)
+
+// ---- For C
+
+pub fn s_remember(edit m: Cage, r, name: u32): remember(edit m, r, name)
+pub fn s_seek(edit m: Cage, r: u32, key: u64) -> u64: return seek(edit m, r, key)
+pub fn s_named(edit m: Cage, x: u64, name: u32) -> u64: // a property with a name that the library knows
+	let r = ref(x) if thing(x) and what_at(m, ref(x)) == K_ICE else body(edit m, x)
+	return read_as(finds(edit m, r, text_at(name))) if r != 0 and started(m) else HOLE

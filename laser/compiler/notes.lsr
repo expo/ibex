@@ -1,0 +1,79 @@
+// What a training run has noted about the values of a program, used where nothing else is known. Compiled code checks each value that it takes from here, so
+// that notes that don't hold only cost time.
+use map
+use ir
+use number
+use value
+use sets
+use found
+
+record Made:                                            // an object by the place that made it. tag: F a function, C a class, I an instance (b), O an object literal, A an array,
+	tag: u8                                         // M a Map, S a Set (function a, value b), T binary data (a), X something of the interpreter's
+	a, b: u32
+record Note:
+	is: Value                                       // without the objects
+	objs: Made[+]
+	more: bool                                      // there were more of them
+	times: u32
+record NotedProp:                                       // of the objects of a class, or of those that a place makes
+	class: u32                                      // or the function
+	v: V                                            // or 0
+	name: u8[+]
+record NotedCap:                                        // what a function takes along from around it
+	f: F
+	i: u32
+record Later:                                           // what the program puts on the prototype of a class after that is made
+	names: Map[u8[+], bool]                         // is it ever more than a value that can be set?
+	symbols: u32                                    // 1: there are symbols among them, 2: and those can be more than a value
+record OldNote:
+	class, parent: u32
+	names: u8[+][+]
+	held: HeldAs[+]                                 // without their names
+record Miss:                                            // a value that did not fit where a trial run put it
+	what: u8                                        // where: 'g' a global, 'p' a property, 'k' a key, or an element
+	global: u32                                     // or NONE
+	of: Kind                                        // the object, if `known`
+	known: bool
+	name: u8[+]
+	is: Value                                       // without the objects
+	odd: bool                                       // it could be an object without a name
+	objs: Kind[+]
+	done: bool
+record Notes:
+	some: bool                                      // there are any
+	ran: bool[+]                                    // by function
+	inner: bool[+]                                  // never ran because the function around it did not get to the place that makes it
+	makers: bool[+]                                 // constructors that never ran. What they say about their objects is all there is to know, so exact copies go all the way
+	list: Note[+]                                   // all notes about values. What follows has their numbers
+	seen: u32[+]                                    // by Site: what a value was, or NONE
+	elems, keys: Map[Site, u32]                     // what was in arrays, Maps and Sets, by the place that makes them, and their keys
+	names: Map[Site, u8[+][+]]                      // the texts that a value was, if they were few, or the properties that an object literal got from others
+	fields, places: Map[NotedProp, u32]             // sorted
+	caps: Map[NotedCap, u32]                        // sorted
+	old: OldNote[+]                                 // sorted by class
+	hung: bool[+]                                   // classes whose prototype the program changes later on. Compiled code has no form for those
+	added_to: Map[u32, Later]
+	pairs: Map[u32, u8[+][+]]                       // classes whose objects got a getter or setter of their own, and its names, sorted
+	globals: Map[u8[+], bool]                       // names that the program put on the global object
+	added: Map[u8[+], bool]                         // and on built-in objects, where there was nothing of that name
+	alike: Map[Site, Site]                          // places that make arrays or objects which turn up together, all with the one that stands for them. They have one kind
+	tops: Map[Site, bool]                           // and those that stand for others
+	misses: Miss[+]                                 // from a trial run of compiled code
+	cuts_much: bool                                 // more than a tenth of all memory that the program took was for pieces of long texts
+fn stands(n: Notes, at: Site) -> bool: return n.tops.has(at)
+fn pairs_of(n: Notes, class: u32) -> u8[+][+]:
+	let i = n.pairs.find(class) else: return []
+	return copy(n.pairs.entries[i].value)
+fn copied_names(n: Notes, at: Site) -> u8[+][+]:        // the properties that an object literal had, including those from other objects
+	let i = n.names.find(at) else: return []
+	return copy(n.names.entries[i].value)
+fn seen_at(n: Notes, at: Site) -> u32: return n.seen[at] if n.some else NONE
+fn is_foreign(o: Made) -> bool: return o.tag == 'X' or o.tag == 'T' and o.a > 8 // which also has kinds of binary data that others don't
+fn was_built_in(n: Notes, at: Site) -> bool:            // was a value something that only the interpreter makes, such as a built-in function?
+	if n.seen_at(at) == NONE: return false
+	for o in n.list[n.seen[at]].objs:
+		if is_foreign(o): return true
+	return false
+fn says_nothing(n: Notes, i: u32) -> bool: return i == NONE or n.list[i].more or n.list[i].is.is_none() and n.list[i].objs.len == 0
+fn has_note(n: Notes, at: Site) -> bool: return not n.says_nothing(n.seen_at(at))
+fn has_run(n: Notes, f: F) -> bool: return n.ran[f]

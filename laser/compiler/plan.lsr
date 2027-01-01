@@ -1,0 +1,168 @@
+// Which operations become one instruction together. A training run wants to see what each of them gives, so it has none of this.
+use ir
+use flow
+
+record Fate:                                            // what becomes of an operation
+	gone: bool                                      // nothing: the instruction that needs it does it
+	right: bool                                     // arithmetic with something written in the program on the right, or a call without a `this`
+	step: bool                                      // `x++`, with the x before it was made a number
+sum Against: Nothing, Register, Written, Kind, Global(g: u32)
+record Jump:                                            // the end of a block, if it is a comparison that nobody else needs: `x how y`
+	how: Bin
+	against: Against                                // Nothing: it is none. Written: y stands in the program. Kind: the same, and it is `typeof x` that is compared. Global: y is what it holds
+	x, y: V
+record Plan:
+	of: Fate[+]                                     // by value
+	jumps: Jump[+]                                  // by block
+
+fn no_plan(f: Func) -> Plan:
+	return Plan(of: table(f.vals.len, Fate()), jumps: table(f.blocks.len, Jump(how: Bin.Eq, against: Against.Nothing, x: 0, y: 0)))
+fn is_fact(f: Func, v: V) -> bool:
+	let Is(fact) = f.vals[v].op else: return false
+	return true
+fn written(f: Func, s: Flow, v: V) -> bool:             // does it stand in the program?
+	match f.vals[s.root(v)].op:
+		Undef(hole): return not hole
+		Null, Bool, Str: return true
+		Num(x): return not is_nan(x)
+		_: return false
+fn is_text(f: Func, s: Flow, v: V) -> bool:
+	let Str(name) = f.vals[s.root(v)].op else: return false
+	return true
+fn is_global(a: Against) -> bool:
+	let Global(g) = a else: return false
+	return true
+fn swapped(how: Bin) -> Bin:
+	match how:
+		Lt: return Bin.Gt
+		Le: return Bin.Ge
+		Gt: return Bin.Lt
+		Ge: return Bin.Le
+		_: return how
+
+fn plan_of(f: Func, s: Flow) -> Plan:
+	var p = no_plan(f)
+	var l: V[+]                                     // what is done in a block
+	for b in f.order:
+		l.cut(0)
+		for v in f.blocks[b].ins:
+			if s.of[v].needed and not is_phi(f, v) and not is_fact(f, v): l.add(v)
+		match f.blocks[b].term:
+			Br(on, yes, no):
+				if l.len > 0 and l[l.len - 1] == on: p.plan_jump(f, s, b, l)
+			_: pass
+		for v, i in l: p.plan_one(f, s, v, l[i - 1] if i > 0 else NONE)
+	p.leave_out(f, s)
+	return p
+fn right_before(f: Func, s: Flow, l: V[], v: V) -> u32: // where v is in l, if all between it and the last one is only written there, or NONE
+	var i = l.len - 1
+	while i > 0:
+		i -= 1
+		if l[i] == v: return i
+		if not written(f, s, l[i]): return NONE
+	return NONE
+fn global_at(f: Func, s: Flow, l: V[], v: V) -> Against: // what a global holds needs no register if nothing happens between reading and comparing it
+	let GGet(g) = f.vals[v].op else: return Against.Nothing
+	if s.users.many(v) != 1 or right_before(f, s, l, v) == NONE: return Against.Nothing
+	return Against.Global(g)
+fn plan_jump(edit p: Plan, f: Func, s: Flow, b: B, l: V[]):
+	let last = l[l.len - 1]
+	match f.vals[last].op:
+		Bin(was):
+			if s.users.many(last) != 1: return
+			let turned = written(f, s, f.arg(last, 0))
+			var how = swapped(was) if turned else was
+			let a = f.arg(last, 1 if turned else 0)
+			let c = f.arg(last, 0 if turned else 1)
+			let exact = how == Bin.SEq or how == Bin.SNe
+			if exact and not written(f, s, a) and not written(f, s, c):
+				let right = global_at(f, s, l, c)
+				let left = global_at(f, s, l, a) if right == Against.Nothing else Against.Nothing
+				if right != Against.Nothing or left != Against.Nothing:
+					let swap = right == Against.Nothing
+					p.jumps[b] = Jump(how:, against: left if swap else right, x: c if swap else a, y: a if swap else c)
+					p.of[last].gone = true
+					p.of[p.jumps[b].y].gone = true
+					return
+			if written(f, s, a): return
+			let kind = f.vals[a].op == Op.Un(Un.Typeof) and is_text(f, s, c)
+			if kind and how == Bin.Eq: how = Bin.SEq        // both are texts
+			if kind and how == Bin.Ne: how = Bin.SNe
+			match how:
+				Lt, Le, Gt, Ge, SEq, SNe: pass
+				Eq, Ne:
+					match f.vals[s.root(c)].op:
+						Undef(hole):
+							if hole: return
+						Null: pass
+						_: return
+				_: return
+			p.jumps[b] = Jump(how:, against: Against.Written if written(f, s, c) else Against.Register, x: a, y: c)
+			p.of[last].gone = true
+			// `typeof x`, if nothing in between can put something else into the register of x.
+			if not kind or how != Bin.SEq and how != Bin.SNe or s.users.many(a) != 1: return
+			let at = right_before(f, s, l, a)
+			if at == NONE: return
+			let x = f.arg(a, 0)
+			for v in l[at + 1..<l.len - 1]:
+				if s.of[v].reg == s.reg(x): return
+			p.jumps[b] = Jump(how:, against: Against.Kind, x:, y: c)
+			p.of[a].gone = true
+		IsFn(g):
+			p.of[last].gone = true
+			let x = f.arg(last, 0)
+			let GGet(from) = f.vals[x].op else: return
+			if s.users.many(x) != 1: return
+			for v, i in l:
+				if v != x: continue
+				for w in l[i + 1..<l.len]:
+					match f.vals[w].op:
+						GSet, CGet, CSet: pass
+						_:
+							if throws(f, w): return
+				p.of[x].gone = true
+		_: pass
+fn plan_one(edit p: Plan, f: Func, s: Flow, v, before: V):
+	match f.vals[v].op:
+		Bin(how):
+			if s.of[v].grows or s.of[v].join != NONE: return
+			let x = f.arg(v, 0)
+			if step(f, v) != 0:
+				if before == x and s.users.many(x) == 1:
+					p.of[v].step = true
+					p.of[x].gone = true
+				return
+			let y = f.arg(v, 1)
+			if not written(f, s, y): return
+			match how:
+				Add: p.of[v].right = true
+				Sub, Mul, Div, Mod, And, Or, Xor, Shl, Shr, Ushr:
+					let Num(n) = f.vals[s.root(y)].op else: return
+					p.of[v].right = true
+				_: pass
+		Call:
+			if f.vals[s.root(f.arg(v, 1))].op != Op.Undef(hole: false) or not all_plain(f, v) or applies(f, v): return
+			p.of[v].right = true
+		_: pass
+fn applies(f: Func, v: V) -> bool:                      // is it a call of `apply` with nothing but the list for `arguments`?
+	if not f.listed or f.vals[v].many != 4: return false
+	let Rest(from) = f.vals[f.arg(v, 3)].op else: return false
+	return true
+fn leave_out(edit p: Plan, f: Func, s: Flow):           // what is written in the program needs no register if whoever uses it can take it so
+	for h, v in s.of:
+		if not h.needed or h.root != v or not written(f, s, v): continue
+		var gone = true
+		for u in s.users.items[s.users.from[v]..<s.users.from[v + 1]]:
+			gone = p.takes_written(f, s, u, v)
+			if not gone: break
+		if gone: p.of[v].gone = true
+fn takes_written(p: Plan, f: Func, s: Flow, u: User, v: V) -> bool:
+	let end = f.blocks[u.b].term
+	if u.by == NONE: return end == Term.Ret(asked(end))
+	read j = p.jumps[u.b]
+	if j.against != Against.Nothing and u.by == asked(end): return s.root(j.x) != v and (j.against != Against.Register or s.root(j.y) != v)
+	if not p.of[u.by].right: return false
+	read x = f.vals[u.by]
+	for a, i in f.args[x.from..+x.many]:
+		if i != 1 and s.root(a.v) == v: return false
+	return true

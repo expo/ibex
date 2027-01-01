@@ -1,0 +1,190 @@
+// Where a function in Laser S hands over to the interpreter: which values go where is as in hand.lsr, but a call of the runtime does it, and what that gives is what the function gives.
+use map
+use text
+use ir
+use names
+use value
+use found
+use an
+use asked
+use laid
+use code
+use live
+use em
+use plans
+use conv
+use chain
+use fits
+use single
+use going
+use body
+use ops
+use hand
+use fields
+use calling
+use say
+use say_conv
+
+fn say_aside(edit s: Em, p: Program, v: V) -> Text or Not: // a value as the interpreter has it
+	if s.late.has(v):
+		let sum = try s.say_cat_of([v])
+		return s.say_conv(sum, Rep.V)
+	let x = s.taken.get(v) else: s.raw_ex(v)
+	let e = try s.say_conv(x, Rep.V)
+	var lent = NONE                                 // which half of its entries, if it is a Map or Set in place of an iterator
+	if x.is.objs != 0:
+		let o = s.an.at(x.is, 0)
+		if s.is_borrowed(o): lent = s.an.kind(o).a
+	if s.has_place(p, x, v):
+		let at = s.say.loops.get_or(v, LoopAt(ep: n(0), ip: n(0)))
+		return s.e([e, s.t("-1") if lent == NONE else n(lent), at.ep, at.ip], "rt_opened(edit m, $, $, $, $)")
+	if lent != NONE: return s.e([e, n(lent)], "rt_opened(edit m, $, $, 0, 0)")
+	if p.funcs[s.f].vals[v].op == Op.Key: return s.e([e], "rt_key(m, $)")
+	if s.peeks(v) and x.rep != Rep.Z and x.is.may(STR): return s.e([e, s.say.lens.get_or(v, n(0))], "rt_peeked(edit m, $, $)")
+	return e
+fn say_off(edit s: Em, p: Program, v: V) -> Text or Not:   // the same for the interpreter to go on with. A list that is always there and never changes becomes one of its own
+	let e = try s.say_aside(p, v)
+	let size = s.size_lent(v)
+	return e if size == 0 else s.e([e, n(size)], "rt_rest_own(edit m, $, $)")
+// In a function with very many values each place would name hundreds of them, and all places together most of the program. There what is kept for long also lies in a list, `aside`, in
+// the order in which it is made, and a place says from where to where. A function that stops loses the list: it only counts within a block and up to the next stop.
+fn plan_aside(edit s: Em, p: Program):
+	s.say.lasts.cut(0)
+	s.say.cells.cut(0)
+	s.say.fresh = 0
+	var all: u32 = 0
+	for x in s.live.after: all += x.to - x.from
+	if all < (200 if s.stress else 20000): return
+	s.say.lasts = table(p.funcs[s.f].vals.len, 0)
+	for x in s.live.after:
+		for v in s.live.items[x.from..<x.to]: s.say.lasts[v] += 1
+fn say_lay_aside(edit s: Em, p: Program, v: V) or Not:
+	if s.say.lasts.len == 0 or s.say.lasts[v] < 16 or s.peeks(v) or s.size_lent(v) != 0: return
+	match p.funcs[s.f].vals[v].op:
+		Key, IterOpen: return
+		_: pass
+	let is = s.in_use(v)
+	for i in 0..<s.an.many(is):
+		if s.is_borrowed(s.an.at(is, i)): return
+	let e = try s.say_aside(p, v)
+	s.say_line([n(s.say.cells.len), e], "aside[$] = $")
+	s.say.cells.add(v)
+fn say_stretches(edit s: Em, edit l: V[+], edit regs: u16[+]): // hands over what lies in `aside` side by side, and takes it off this list
+	if s.say.cells.len == 0: return
+	var at = table(s.reps.len, NONE)
+	for v, i in l: at[v] = i
+	var there: u16[+]
+	var from = s.say.fresh
+	while from < s.say.cells.len:
+		var to = from
+		while to < s.say.cells.len and at[s.say.cells[to]] != NONE: to += 1
+		if to - from >= 4:
+			s.say_line([n(there.len), n(from), n(to)], "rt_aside(edit m, $, aside[$..<$])")
+			for v in s.say.cells[from..<to]:
+				there.add(regs[at[v]])
+				at[v] = NONE
+		from = to + 1
+	var rest: V[+]
+	for v, i in l:
+		if at[v] == NONE: continue
+		rest.add(v)
+		there.add(regs[i])
+	l = take(edit rest)
+	regs = take(edit there)
+// The rest of the function is up to the interpreter. `after`: the current operation is done and gave this. If that is empty it is still to be done.
+fn say_hand_over(edit s: Em, after: Text, p: Program) or Not:
+	if s.say.part == SayPart.Compares: return s.say_return(s.t("(rt_compared(edit m) > 0)"))
+	let v = s.cur
+	let done = after != Text.None
+	var regs: u16[+]
+	s.choose_regs(s.live.after[v] if done else s.live.before[v], edit regs)
+	var chosen: V[+]
+	for r in regs:
+		chosen.add(s.tails.at[r])
+		s.tails.at[r] = NONE
+	s.say_stretches(edit chosen, edit regs)
+	var saves: Text[+]
+	for x in chosen: saves.add(try s.say_off(p, x))
+	if done and s.live.used[v]:
+		saves.add(after)
+		regs.add(s.flows[s.f].reg(v))
+	try s.say_left(s.hand.code.places[s.f].to[v] if done else s.hand.code.places[s.f].from[v], regs, saves)
+fn say_caught(edit s: Em, p: Program, b, to: B) or Not: // after an exception in a block of a `try`
+	var regs: u16[+]
+	var chosen = s.needed_caught(p, b, to, true)
+	for x in chosen: regs.add(s.flows[s.f].reg(x))
+	s.say_stretches(edit chosen, edit regs)
+	var saves: Text[+]
+	for x in chosen: saves.add(try s.say_off(p, x))
+	try s.say_left(s.hand.code.places[s.f].blocks[b] + 2, regs, saves)
+fn say_left(edit s: Em, pc: u32, regs: u16[], saves: Text[]) or Not:
+	let gives = s.an.copies[s.c].gives
+	let ret = s.fit(gives)
+	let site = n(s.hand.sites.len)
+	let from = s.hand.regs.len
+	s.hand.regs.add_all(regs)
+	s.hand.sites.add(HandAt(f: s.f, pc:, from:, to: s.hand.regs.len, ret:, many: s.flows[s.f].regs, nogc: s.c != 0 and not s.looping and not s.gc.reaches[s.c]))
+	s.leaves = true
+	// A list with nothing in it can't be written. One 0 stands for it, unless all lies in `aside`.
+	var all = s.t("[0]" if regs.len == 0 else "aside[0..<0]")
+	if saves.len > 0:
+		let l = s.listed(saves, ", ")
+		all = s.e([l], "[$]")
+	let how = s.t("rt_ended" if s.say.ends else "rt_left")
+	if s.say.part == SayPart.Goes: return s.say_return(s.e([how, site, all], "$_in(edit m, gs, $, $)"))
+	if s.looping: return s.say_return(s.e([how, site, all], "$_back(edit m, $, $)"))
+	let call = s.e([how, site, all], "$_firm(edit m, $, $)" if s.solid else "$(edit m, $, $)")
+	let r = s.rep(gives)
+	if r == Rep.Z:
+		s.say_line([call], "$")
+		s.say_return(Text.None)
+	else: s.say_return(try s.say_conv(Ex(e: call, rep: Rep.V, is: gives), r))
+// The interpreter does the current operation from its start, and goes on. What hands over to it is the same wherever that happens, so it is only noted here, and written when the
+// operation is done.
+fn say_leave(edit s: Em):
+	s.say.left = true
+	s.say.out.add(Say.Leave)
+fn say_leaves(edit s: Em, p: Program, from: u32) or Not: // writes it, for an operation whose lines begin at `from`
+	var some = false
+	for x in s.say.out[from..<s.say.out.len]:
+		match x:
+			Leave: some = true
+			_: pass
+	if not some: return
+	let lines = copy(s.say.out[from..<s.say.out.len])
+	s.say.out.cut(from)
+	try s.say_hand_over(Text.None, p)
+	let over = copy(s.say.out[from..<s.say.out.len])
+	s.say.out.cut(from)
+	for x in lines:
+		match x:
+			Leave: s.say.out.add_all(over)
+			_: s.say.out.add(x)
+fn say_gone(edit s: Em, p: Program) or Not:             // something was thrown, or the program ends
+	s.leaves = true
+	let to = p.funcs[s.f].blocks[s.say.b].exc
+	if to != NONE and s.say.part != SayPart.Compares:
+		let at = s.say_if(s.t("(unwound(m.h) == 1)"))
+		try s.say_caught(p, s.say.b, to)
+		s.say_end(at)
+	s.say_nothing()
+
+// ---- errors
+
+fn say_no_props(edit s: Em, p: Program, v: V, x: Ex) or Not: // the one for undefined or null in v, which depends on what comes next
+	let a = s.asked_next(p, v)
+	let k = s.ex(a.key) if a.key != NONE else known(string(a.name))
+	if a.name == NONE and a.key == NONE or not k.is.only(STR) and not k.is.is_num():
+		s.say_leave()
+		return
+	let e = try s.say_conv(x, Rep.V)
+	let key = try s.say_conv(k, Rep.V)
+	s.say_line([n(s.line), e, key, n(u32(a.set))], "rt_no_prop(edit m, $, $, $, $)")
+	try s.say_gone(p)
+fn say_no_call(edit s: Em, p: Program, callee: Ex[]) or Not: // the one for something that is no function
+	if callee.len == 0:
+		s.say_leave()
+		return
+	let e = try s.say_conv(callee[0], Rep.V)
+	s.say_line([n(s.line), e], "rt_no_call(edit m, $, $)")
+	try s.say_gone(p)

@@ -1,0 +1,298 @@
+// Sorting a list that nobody else sees.
+//
+// With a function of the program, what counts is how often it is asked. So runs that are in order already are found, short ones are filled up by
+// halving, and what is merged next is chosen as in powersort: the number of questions stays close to the least there can be, and a list that is in
+// order, or in reverse, takes one for each element. In between nothing is ever missing: each element is in the list or in the second one, and both are held.
+// Texts, and numbers as texts, are sorted by eight bytes at a time and ask nobody. Nothing of the program runs then.
+use cage
+use heap
+use props
+use loop
+use big
+use digits
+use runtime
+use sort
+use rows
+use names
+
+const LEAST = 32                                        // a run has at least about so many elements, from 32 to 63
+record Order:
+	f: u64                                              // the function, or HOLE for big integers
+	plain at: u32                                       // where its arguments go: on the stack of what is held
+	g: Caller
+record Stretch: plain from, plain n, plain power: u32
+
+// Whether y, which is behind x now, has to come before it. This runs the program. V8 asks in this order, too: a function that gives only true and false leaves
+// all as it was there.
+inline fn after(edit m: Cage, edit o: Order, x, y: u64) -> bool or Thrown:
+	if o.f == HOLE: return s_big_cmp(m, ref(x), ref(y)) > 0
+	edit a = m.h.b[o.at..+16] as u64[2]
+	a = [y, x]
+	let z = try call_again(edit m, edit o.g, o.f, 2, o.at)
+	return (try number_of(edit m, z)) < 0
+
+// How much of from..<to is in order. If it is the other way round, it is turned.
+fn run_from(edit m: Cage, edit o: Order, l: u32, plain from, plain to: u32) -> plain u32 or Thrown:
+	let data = high_of(m.h, l, 1) held by l
+	var i = from + 1
+	if i == to: return i
+	let down = try after(edit m, edit o, word(m.h, data, from), word(m.h, data, i))
+	while true:
+		i += 1
+		if i == to or (try after(edit m, edit o, word(m.h, data, i - 1), word(m.h, data, i))) != down: break
+	if down: reversed(edit m.h, u64(data) + u64(from) * 8, 3, i - from)
+	return i
+// from..<middle is in order. Puts each of the others at its place.
+fn put_in(edit m: Cage, edit o: Order, l: u32, plain from, plain middle, plain to: u32) or Thrown:
+	let data = high_of(m.h, l, 1) held by l
+	for plain i in middle..<to:
+		let x = word(m.h, data, i) held by l
+		var plain a = from
+		var plain b = i
+		while a < b:
+			let c = (a + b) / 2
+			if try after(edit m, edit o, word(m.h, data, c), x): b = c
+			else: a = c + 1
+		let last = word(m.h, data, i)                   // x again: once the others move up, no list holds it
+		let at = u64(data) + u64(a) * 8
+		m.h.b[at + 8..+u64(i - a) * 8] = m.h.b[at..+u64(i - a) * 8]
+		m.h.b[at..+8] as u64 = last
+// Merges two runs, one behind the other. t: room for the first of them.
+fn merged(edit m: Cage, edit o: Order, l, t: u32, a, b: Stretch) or Thrown:
+	let data = high_of(m.h, l, 1) held by l
+	let more = high_of(m.h, t, 1) held by t
+	if not try after(edit m, edit o, word(m.h, data, b.from - 1), word(m.h, data, b.from)): return
+	m.h.b[u64(more)..+u64(a.n) * 8] = m.h.b[u64(data) + u64(a.from) * 8..+u64(a.n) * 8]
+	var plain i: u32 = 0
+	var plain j = b.from
+	var plain k = a.from
+	let end = b.from + b.n
+	while i < a.n and j < end:
+		let x = word(m.h, more, i) held by t
+		let y = word(m.h, data, j) held by l
+		let second = try after(edit m, edit o, x, y)
+		set(edit m.h, data +% k *% 8, y if second else x)     // k is at most j
+		i +%= u32(not second)
+		j +%= u32(second)
+		k +%= 1
+	m.h.b[u64(data) + u64(k) * 8..+u64(a.n - i) * 8] = m.h.b[u64(more) + u64(i) * 8..+u64(a.n - i) * 8]
+// On which level of an even tree over all n elements the border between two runs lies.
+fn power(from, n1, n2, n: u32) -> u32:
+	var a = u64(from) * 2 + n1
+	var b = a + n1 + n2
+	var level = 0
+	while level < 40:
+		level += 1
+		if a >= n:
+			a -= n
+			b -= n
+		else if b >= n: break
+		a *%= 2                                         // both stay below 2 * n
+		b *%= 2
+	return level
+fn by_asking(edit m: Cage, edit o: Order, l: u32, plain n: u32) or Thrown:     // l: held
+	if n < 2: return
+	var least = n
+	var odd: u32 = 0
+	while least >= LEAST * 2:
+		odd |= least & 1
+		least >>= 1
+	least += odd
+	var runs: Stretch[48]
+	var top: u32 = 0
+	let t = new_list(edit m, n if n > least else 0)     // empty for the collector as long as nothing is merged
+	with m.hold(text_at(t)):
+		if n > least:
+			let data = high_of(m.h, t, 1) held by t
+			m.h.b[u64(data)..+u64(n) * 8] = m.h.b[u64(high_of(m.h, l, 1))..+u64(n) * 8]
+			m.h.b[u64(t) + 4..+4] as u32 = n
+		var plain i: u32 = 0
+		while i < n:
+			var plain j = try run_from(edit m, edit o, l, i, n)
+			if j < n and j - i < least:
+				let to = min(n, i + least)
+				try put_in(edit m, edit o, l, i, j, to)
+				j = to
+			var new = Stretch(from: i, n: j - i, power: 0)
+			if top > 0:
+				new.power = power(runs[top - 1].from, runs[top - 1].n, new.n, n)
+				while top > 1 and runs[top - 1].power > new.power:
+					try last_two(edit m, edit o, l, t, edit runs, top)
+					top -= 1
+			runs[top] = new
+			top += 1
+			i = j
+		while top > 1:
+			try last_two(edit m, edit o, l, t, edit runs, top)
+			top -= 1
+inline fn last_two(edit m: Cage, edit o: Order, l, t: u32, edit runs: Stretch[48], top: u32) or Thrown:
+	try merged(edit m, edit o, l, t, runs[top - 2], runs[top - 1])
+	runs[top - 2].n += runs[top - 1].n
+
+// ---- as texts
+
+record Key: rank: u64, plain i, plain n: u32            // the next eight bytes of text number i, which has n characters
+record Part: from, to, at: u32
+const ROOM = 32                                         // for the digits of a number. The longest take 25, as in -0.0000012345678901234567
+record Texts:                                           // what is sorted: texts, whose places lie as values from `data` on, or numbers, whose digits stand in `digits`, ROOM bytes for each
+	data: u32
+	wide: bool
+	digits: u8[+]
+fn key_of_(k: Key) -> u64: return k.rank
+fn lower(a, b: Key) -> bool: return a.rank < b.rank
+fn shorter(a, b: Key) -> bool: return a.n < b.n
+
+inline fn cut_off(x: u64, bytes: u32) -> u64:           // only the first of eight bytes, and zeros for the others
+	return x if bytes >= 8 else x & (u64(1) <<% (bytes * 8)) -% 1
+fn prefix(heap: Heap, s: Texts, k: Key, at: u32) -> u64:   // as a number that is larger if the text comes later: from character `at` on, 0 for what is behind its end
+	if s.digits.len > 0: return reverse_bytes(s.digits[k.i * ROOM + at..+8] as u64) if at < ROOM else 0
+	if at >= k.n: return 0
+	let t = low(heap, s.data, k.i)
+	let p = u64(chars_at(heap, t))
+	if low(heap, t, 0) == 0:
+		let x = cut_off(overread(heap.b[p + at..+8] as u64), k.n - at)
+		if not s.wide: return reverse_bytes(x)
+		return (x & 0xff) << 48 | (x & 0xff00) << 24 | (x & 0xff0000) | (x >> 24 & 0xff)
+	let x = cut_off(overread(heap.b[p + u64(at) * 2..+8] as u64), min(k.n - at, 4) * 2)
+	return x <<% 48 | (x & 0xffff0000) << 16 | (x >> 16 & 0xffff0000) | x >> 48
+// The keys in the order of their texts. What is equal stays as it was.
+fn in_order(heap: Heap, s: Texts, edit keys: Key[]):
+	let step = 4 if s.wide else 8
+	var todo: Part[+]
+	todo.add(Part(from: 0, to: keys.len, at: 0))
+	var next = 0
+	while next < todo.len:
+		let p = todo[next]
+		next += 1
+		edit part = keys[p.from..<p.to]
+		var at = p.at
+		while true:                                     // what all of them begin with is passed over
+			var all = true
+			var over = false
+			for edit k in part:
+				k.rank = prefix(heap, s, k, at)
+				all = all and k.rank == part[0].rank
+				over = over or k.n > at + step
+			if not all or not over: break
+			at += step
+		if part.len <= 24: sort_with(edit part, lower)
+		else: by_digits(edit part, key_of_)
+		var i: u32 = 0
+		while i + 1 < part.len:
+			var j = i + 1
+			var over = part[i].n > at + step
+			var same = true
+			while j < part.len and part[j].rank == part[i].rank:
+				over = over or part[j].n > at + step
+				same = same and part[j].n == part[i].n
+				j += 1
+			if j - i > 1:
+				if over: todo.add(Part(from: p.from + i, to: p.from + j, at: at + step))
+				else if not same: sort_with(edit part[i..<j], shorter)      // only zeros can be missing at the end
+			i = j
+law numbers_as_their_digits(h: Heap, xs: u64[]):            // every second one is among the longest that there are
+	if xs.len > 60: return
+	var s = Texts()
+	var keys: Key[+]
+	for x, i in xs:
+		let was = s.digits.len
+		s.digits.add_many(ROOM, 0)
+		var d: u8[64] = unset
+		let n = s_num_text(-rounded(x % 100000000000000000) / 1e23 if i & 1 == 1 else f64(x & 0xffff), edit d)
+		assert n <= ROOM
+		s.digits[was..+n] = d[0..<n]
+		keys.add(Key(rank: 0, i:, n:))
+	in_order(h, s, edit keys)
+	for i in 1..<keys.len:
+		let a = keys[i - 1].i * ROOM
+		let b = keys[i].i * ROOM
+		assert s.digits[a..+ROOM] < s.digits[b..+ROOM] or s.digits[a..+ROOM] == s.digits[b..+ROOM] and keys[i - 1].i < keys[i].i
+
+law texts_unit_by_unit(edit h: Heap, xs: u16[]):          // each number is a text of up to seven units, some of them zeros and some wide, and each has a row of the same before it
+	if xs.len > 40: return
+	var s = Texts(data: 4096, wide: false)
+	var keys: Key[+]
+	for x, i in xs:
+		let n = u32(x & 7) + 14
+		let wide = x & 8 != 0
+		let t = 8192 + i * 64
+		h.b[t..+8] as u32[2] = [u32(wide), n]
+		h.b[4096 + i * 8..+8] as u64 = t
+		for j in 0..<n:
+			let c = 'a' if j < 14 else [0, 'b', 0x162 if wide else 'c', 'd'][x >> (j - 10) & 3]
+			if wide: h.b[t + 8 + j * 2..+2] as u16 = u16(c)
+			else: h.b[t + 8 + j] = u8(c)
+		s.wide = s.wide or wide
+		keys.add(Key(rank: 0, i:, n:))
+	in_order(h, s, edit keys)
+	for i in 1..<keys.len:
+		let a = keys[i - 1]
+		let b = keys[i]
+		var j: u32 = 0
+		while j < a.n and j < b.n and unit(h, 8192 + a.i * 64, j) == unit(h, 8192 + b.i * 64, j): j += 1
+		if j < a.n and j < b.n: assert unit(h, 8192 + a.i * 64, j) < unit(h, 8192 + b.i * 64, j)
+		else: assert a.n < b.n or a.n == b.n and a.i < b.i
+
+fn as_texts(edit m: Cage, l: u32, plain n: u32) or Thrown:     // l: held
+	let data = high_of(m.h, l, 1) held by l
+	var texts = true
+	var numbers = true
+	for i in 0..<n:
+		let x = word(m.h, data, i)
+		texts = texts and is_text(m, x)
+		numbers = numbers and number(x)
+	var s = Texts(data:, wide: false)
+	var keys: Key[+]
+	keys.room(n)
+	if numbers:
+		s.digits.add_many(u32(u64(n) * ROOM), 0) else: return fail(edit m, "RangeError: Array buffer allocation failed")
+		for i in 0..<n:
+			var d: u8[64] = unset
+			let k = s_num_text(of_bits(word(m.h, data, i)), edit d)
+			assert k <= ROOM
+			s.digits[i * ROOM..+k] = d[0..<k]
+			keys.add(Key(rank: 0, i:, n: k))
+		return arranged(edit m, s, edit keys, data)
+	let t = l if texts else new_list(edit m, n)
+	with m.hold(text_at(t)):
+		if not texts:
+			for i in 0..<n:
+				let x = try to_text(edit m, word(m.h, data, i))
+				push(edit m, t, text_at(x))
+			s.data = high_of(m.h, t, 1) held by t
+		for i in 0..<n:
+			let x = low(m.h, s.data, i)
+			s.wide = s.wide or low(m.h, x, 0) != 0
+			keys.add(Key(rank: 0, i:, n: count_of(m, x)))
+		arranged(edit m, s, edit keys, data)
+fn arranged(edit m: Cage, s: Texts, edit keys: Key[], data: u32):
+	in_order(m.h, s, edit keys)
+	var out: u64[+]
+	out.room(keys.len)
+	for k in keys: out.add(word(m.h, data, k.i))
+	m.h.b[u64(data)..+u64(out.len) * 8] as u64[] = out
+
+// ---- as numbers
+
+inline fn ranked(x: u64) -> u64: return ~x if x >> 63 != 0 else x | u64(1) << 63        // -0 is before 0, and NaN behind all
+inline fn unranked(x: u64) -> u64: return x ^ u64(1) << 63 if x >> 63 != 0 else ~x
+law ranks_and_back(x, y: f64):
+	if is_nan(x) or is_nan(y): return
+	assert unranked(ranked(bits(x))) == bits(x)
+	if x < y: assert ranked(bits(x)) < ranked(bits(y))
+fn as_numbers(edit m: Cage, l: u32, n: u32):
+	edit xs = m.h.b[u64(high_of(m.h, l, 1))..+u64(n) * 8] as u64[]
+	for edit x in xs: x = ranked(x)
+	sort(edit xs)
+	for edit x in xs: x = unranked(x)
+
+// Sorts a list of the general form that nobody else has. f: a function, UNDEFINED for the order as texts, and HOLE for the one as numbers or big integers.
+fn sorted(edit m: Cage, l: u32, f: u64) or Thrown:      // f is held, and l too
+	let plain n = count_of(m, l)
+	if n < 2: return
+	took(edit m, u64(n) * 64)                           // for each about as much as for some turns of a loop
+	if f == UNDEFINED: return try as_texts(edit m, l, n)
+	if f == HOLE and number(word(m.h, high_of(m.h, l, 1), 0)): return as_numbers(edit m, l, n)
+	var o = Order(f:, at: at_of(m.held()), g: Caller())
+	with m.hold(UNDEFINED), m.hold(UNDEFINED):
+		try by_asking(edit m, edit o, l, n)

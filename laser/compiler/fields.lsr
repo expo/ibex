@@ -1,0 +1,699 @@
+// Properties and elements: where they come from, and what reads and writes them.
+use say_conv
+use say_fields
+use say
+use both
+use builtins
+use asked
+use fits
+use hand
+use viewing
+use calling
+use body
+use work
+use plans
+use map
+use text
+use ir
+use names
+use number
+use value
+use sets
+use found
+use an
+use classes
+use builtin
+use props
+use calls
+use laid
+use em
+use conv
+
+// Kinds of objects, by their headers. The same C does for those that are alike:
+//	let g = s.cases(r, heads, keys)
+//	for h, i in heads:
+//		if not s.case(g, i): continue
+//		…
+//		s.case_end(g)
+//	s.cases_end(g)
+record Cases:
+	heads: u32[+]
+	like: u32[+]                                    // by place in `heads`: the first one that is alike
+	many: u32                                       // with a single one of those nothing has to be asked
+fn cases(edit s: Em, r: Text, heads: u32[], keys: K[]) -> Cases:
+	if s.say.speaks: return s.say_cases(r, heads, keys)
+	var g = grouped(heads, keys)
+	if g.many > 1: s.w([r], "switch (HDR($)) {")
+	return g
+fn grouped(heads: u32[], keys: K[]) -> Cases:           // those that are alike, for both writers
+	var g = Cases(many: 0)
+	for h, i in heads:
+		g.heads.add(h)
+		var at = i
+		for j in 0..<i:
+			if g.like[j] == j and keys[j] == keys[i]:
+				at = j
+				break
+		g.like.add(at)
+		if at == i: g.many += 1
+	return g
+fn case(edit s: Em, g: Cases, i: u32) -> bool:          // is this the first one of its sort?
+	if s.say.speaks: return s.say_case(g, i)
+	if g.like[i] != i: return false
+	if g.many == 1: return true
+	for h, j in g.heads:
+		if g.like[j] != i: continue
+		if h == 0: s.line("case 1:")
+		s.w([n(h)], "case $:")
+	s.line("{")
+	return true
+fn case_end(edit s: Em, g: Cases):
+	if s.say.speaks: return s.say_case_end(g)
+	if g.many > 1: s.line("break; }")
+fn cases_end(edit s: Em, g: Cases):
+	if s.say.speaks: return s.say_cases_end(g)
+	if g.many > 1: s.line("default: __builtin_unreachable(); }")
+fn heads(s: Em, a: Value) -> u32[+]:                    // of the objects that a value can be
+	var l: u32[+]
+	for i in 0..<s.an.many(a): l.add(s.an.at(a, i) + KIND0)
+	return l
+fn kinds(s: Em, a: Value) -> u32[+]:                    // and 0 for a text
+	var l = s.heads(a)
+	if a.may(STR): l.add(0)
+	return l
+fn of_head(s: Em, h: u32) -> Value: return prim(STR) if h == 0 else s.an.of(h - KIND0) // what it is if it has this header
+
+// ---- where a property comes from, for one kind of object
+
+sum Src:
+	Field(f: Field, absent: bool),
+	Over(f: Field, is: Value),                      // the same, but if it is missing there this is on the prototype
+	Proto(class: u32), Len, Size,
+	Dict(o: O),                                     // o: what every object has under this name, or NONE
+	Known(is: Value), Static(class: u32, name: Name),
+	Acc(to: Target)
+fn builtin(s: An, t: u8[]) -> O:                        // or NONE
+	let n = s.names.texts.find(t) else: return NONE
+	return s.find(made(Sort.Native, n, 0))
+fn method_of(s: An, type: u8[], n: Name) -> Value:      // a built-in method, or undefined if there is none by this name
+	read t = s.names.texts.entries[n].key
+	let o = builtin(s, on_type("Object" if s.names.marked(n, INHERITED) and not has_own(type, t) else type, t))
+	return s.of(o) if o != NONE else prim(UNDEF)
+fn own_value(p: Prop) -> Value: return p.is.with(UNDEF) if p.absent else p.is
+fn known_prop(is: Value) -> Ex: return known(prim(UNDEF) if is.is_none() else is)
+fn src(s: Em, p: Program, h: u32, n: Name, out: Value) -> Src:
+	if h == 0: return Src.Len if s.an.name_is(n, "length") else Src.Known(method_of(s.an, "String", n))
+	let o = h - KIND0
+	read b = s.an.objs[o]
+	let inherited = prim(UNDEF) if b.bare or not s.an.names.marked(n, INHERITED) else method_of(s.an, "Object", n)
+	let length = s.an.name_is(n, "length")
+	if b.is_dict(): return Src.Dict(NONE if inherited.objs == 0 else s.an.at(inherited, 0))
+	if b.is_row() and length: return Src.Known(num(just(f64(b.props.entries.len))))
+	let k = b.kind
+	let at = s.an.prop(o, n)
+	if k.sort == Sort.Class and at != NONE: return Src.Static(k.n, n)
+	// What an instance does not have itself can be on the prototype of the function that made it.
+	var on = none()
+	if k.sort == Sort.Inst:
+		let x = held(p, s.an, k.n, n)
+		if x.number != NONE:
+			match x.is:
+				Fun(f):
+					let f_at = s.an.find(made(Sort.Func, f, 0))
+					if f_at != NONE: on = s.an.of(f_at)
+				Val(is): on = is
+				Acc, Other: pass
+	if at != NONE:
+		let f = s.laid.fields[s.laid.at[o] + at]
+		let absent = b.props.entries[at].value.absent
+		return Src.Over(f, on) if absent and not on.is_none() else Src.Field(f, absent)
+	if not on.is_none(): return Src.Known(on)
+	match k.sort:
+		Class:
+			if s.an.name_is(n, "prototype"): return Src.Proto(k.n)
+			return s.in_classes(p, k, n, inherited)
+		Inst: return s.in_classes(p, k, n, inherited)
+		Arr: return Src.Len if length else Src.Known(method_of(s.an, "Array", n))
+		Ta:
+			if length: return Src.Len
+			return Src.Known(out if s.an.name_is(n, "BYTES_PER_ELEMENT") else method_of(s.an, "TypedArray", n))
+		Lit, Err: return Src.Known(inherited)
+		Sym: return Src.Known(prim(UNDEF))
+		Map, Set:
+			if s.an.name_is(n, "size"): return Src.Size
+			return Src.Known(method_of(s.an, "Map" if k.sort == Sort.Map else "Set", n))
+		It: return Src.Known(method_of(s.an, "Iterator", n))
+		Re: return Src.Known(method_of(s.an, "RegExp", n))
+		Func: return Src.Known(method_of(s.an, "Function", n))
+		Native:
+			let is = s.an.of_native.get(PropOf(obj: o, name: n)) else: none()
+			return Src.Known(out if is.is_none() else is)
+		Cell, Any, Odd: return Src.Known(out)
+fn in_classes(s: Em, p: Program, k: Kind, n: Name, inherited: Value) -> Src:
+	let fixed = k.sort == Sort.Class
+	let m = in_class(p, s.an, k.n, n, fixed)
+	if m.f == NONE: return Src.Known(method_of(s.an, "Function", n) if fixed else inherited) // a class is a function as well
+	if m.kind != MKind.Method: return Src.Known(prim(UNDEF))
+	return Src.Known(s.an.of(s.an.find(made(Sort.Func, m.f, 0))))
+record Slot:                                            // a variable of the program that has a name in C
+	name: Text
+	mem: Mem
+	is: Value
+fn stat(edit s: Em, c: u32, n: Name) -> Slot:           // the static property n of class c
+	let o = class_obj(s.an, c)
+	let is = own_value(s.an.prop_is(o, s.an.prop(o, n)))
+	let mem = s.mem(is)
+	s.statics.set(StaticAt(class: c, n:), Holds(mem:, is:))
+	return Slot(name: s.e([n(c), n(n)], "s$_$"), mem:, is:)
+
+// ---- fields
+
+fn field_at(edit s: Em, r: Text, f: Field) -> Text:
+	if s.say.speaks: return s.say_load(f.mem, r, f.off)
+	return s.e([n(f.class), r, n(f.off)], "((struct P$ *)(H + $ + $))->v")
+fn here(s: Em) -> Place: return s.an.copies[s.c].at + s.cur
+fn in_use(s: Em, v: V) -> Value: return s.an.vals[s.an.copies[s.c].at + v]
+fn by_of(s: Em, k: u32, o: O) -> Target or Missing:     // the function that an accessor is, for this kind of object. k: of the call in the copy, or NONE
+	if k == NONE: return Missing.NotThere
+	for b in s.an.copies[s.c].calls.entries[k].value.by:
+		if b.obj == o: return b.to
+	return Missing.NotThere
+fn get_of(edit s: Em, p: Program, v: V, a: Ex, n: Name, k: u32, out: Value):
+	let place = s.an.copies[s.c].at + v
+	let lates = s.an.lates.find(place) else: NONE
+	if lates != NONE:
+		for i in copy(s.an.lates.entries[lates].value):
+			s.w([n(i)], "if (UNLIKELY(!ISHELD[$]))")
+			s.leave_for("property that is not on the prototype yet")
+	let direct = s.an.direct.get_or(place, NONE)
+	if direct != NONE:
+		s.w([n(direct)], "if (UNLIKELY(!LIVE[$]))")
+		s.leave_for("prototype that nothing was made with yet")
+		if s.reps[v] != Rep.Z: s.leave_for("property that is not one known value")
+		return
+	let known_by = k == NONE or s.an.copies[s.c].calls.entries[k].value.by.len == 0
+	var open = false
+	for i in 0..<s.an.many(a.is):
+		let o = s.an.at(a.is, i)
+		open = open or s.is_open_in(o, n)
+		let Field(f, absent) = s.src(p, o + KIND0, n, out) else: continue
+		if not absent: continue
+		let kind = s.an.kind(o)
+		if s.an.names.marked(n, INHERITED) or kind.sort == Sort.Inst and in_class(p, s.an, kind.n, n, false).f != NONE:
+			s.fail("property that hides a method some of the time")
+			return
+	// One known value needs no look at the object, unless only a training run says so.
+	if s.reps[v] == Rep.Z and known_by and not s.an.trusts.has(place) and (s.solid or not open): return
+	let plain = a.is.may(NUM | BOOL)
+	if plain:
+		// Rust forgets here that numbers and booleans have `hasOwnProperty` and the like as well (NOTES.md, 6), so this differs.
+		let x = known(method_of(s.an, "Number", n))
+		let y = known(method_of(s.an, "Boolean", n))
+		if a.is.only(NUM): return s.set_val(v, x, p)
+		if a.is.only(BOOL): return s.set_val(v, y, p)
+		let e = s.conv(a, Rep.V)
+		s.w([e], "if (isnum($)) {")
+		if a.is.may(NUM): s.set_val(v, x, p)
+		s.w([e], "} else if ($ >= TAGB) {")
+		if a.is.may(BOOL): s.set_val(v, y, p)
+		s.line("} else {")
+	let r = s.conv(a, Rep.R)
+	let l = s.kinds(a.is)
+	var from: Src[+]
+	for h in l:
+		let to = s.by_of(k, h -% KIND0) else:
+			from.add(s.src(p, h, n, out))
+			continue
+		from.add(Src.Acc(to))
+	let g = s.cases(r, l, from)
+	for h, i in l:
+		if not s.case(g, i): continue
+		s.get_from(p, v, r, h, n, from[i], out)
+		s.case_end(g)
+	s.cases_end(g)
+	if plain: s.line("}")
+fn get_from(edit s: Em, p: Program, v: V, r: Text, h: u32, n: Name, from: Src, out: Value): // property n of r, which has header h
+	let o = h -% KIND0
+	match from:
+		Acc(to):
+			let x = s.call(p, [to], [], Ex(e: r, rep: Rep.R, is: s.an.of(o)), [], [], out)
+			s.set_val(v, x, p)
+		Field(f, absent):
+			if f.mem == Mem.Z: return s.set_val(v, known_prop(s.an.prop_is(o, s.an.prop(o, n)).is), p)
+			let e = s.field_at(r, f)
+			let x = s.read_open(p, e, rep_in(f.mem), out, true) if s.is_open_in(o, n) else Ex(e:, rep: rep_in(f.mem), is: out)
+			s.set_val(v, x, p)
+		Over(f, is): s.get_over(p, v, r, o, n, f, is)
+		Proto(c): s.set_val(v, Ex(e: s.e([n(c)], "old_proto($)" if s.an.is_old(c) else "its_proto($)"), rep: Rep.V, is: out), p)
+		Len: s.set_val(v, int(s.e([s.len_of(r)], "(i64)$"), lengths()), p)
+		Size: s.set_val(v, int(s.e([r], "(i64)MAP($)->live"), lengths()), p)
+		Dict(all):
+			let t = s.tmp()
+			let key = s.str_const(n)
+			s.w([t, t, r, n(key), t], "static u32 at$; u64 $ = dict_at($, $u, &at$);")
+			if all != NONE:
+				let c = s.obj_const(all)
+				s.w([t, r, n(key), t, t, n(c)], "if ($ == UNDEFV && dict_look($, $u, &at$) < 0) $ = TAGR | $;") // it can have the name itself, with the value undefined
+			s.set_val(v, Ex(e: t, rep: Rep.V, is: out), p)
+		Known(is):
+			// Several things at once are not known: the interpreter looks which it is.
+			if s.rep(is) != Rep.Z: s.leave_for("property that is not one known value")
+			else: s.set_val(v, known(is), p)
+		Static(c, name):
+			let x = s.stat(c, name)
+			s.set_val(v, Ex(e: x.name, rep: rep_in(x.mem), is: x.is), p)
+fn get_over(edit s: Em, p: Program, v: V, r: Text, o: O, n: Name, f: Field, is: Value): // if it isn't there, it is what the prototype has
+	let t = s.tmp()
+	let rep = rep_in(f.mem)
+	if rep == Rep.Z: return s.set_val(v, known(is), p)
+	s.w([s.ctype(rep), t, s.field_at(r, f)], "$ $ = $;")
+	match rep:
+		R: s.w([t], "if (!$) {")
+		N: s.w([t], "if (bits($) == UNDEFV) {")
+		O, U: s.w([t], "if ($ == NO_INT) {")
+		_: s.w([t], "if ($ == UNDEFV) {")
+	s.set_val(v, known(is), p)
+	s.line("} else {")
+	let own = s.an.prop_is(o, s.an.prop(o, n)).is
+	let x = s.read_open(p, t, rep, own, false) if s.is_open_in(o, n) else Ex(e: t, rep:, is: own)
+	s.set_val(v, x, p)
+	s.line("}")
+fn set_prop(edit s: Em, p: Program, a: Ex, n: Name, x: Ex, k: u32):
+	if never_object(a.is): return s.leave_for("property set on something that is never an object")
+	s.only_object(a)
+	let r = s.conv(a, Rep.R)
+	let l = s.heads(a.is)
+	var to: Src[+]
+	for h in l:
+		let by = s.by_of(k, h - KIND0) else:
+			let from = s.src(p, h, n, none())
+			match from:
+				Over(f, is): to.add(Src.Field(f, true))
+				_: to.add(from)
+			continue
+		to.add(Src.Acc(by))
+	let g = s.cases(r, l, to)
+	for h, i in l:
+		if not s.case(g, i): continue
+		s.set_in(p, r, h - KIND0, n, to[i], x)
+		s.case_end(g)
+	s.cases_end(g)
+fn set_in(edit s: Em, p: Program, r: Text, o: O, n: Name, to: Src, x: Ex):
+	match to:
+		Acc(f): s.call(p, [f], [], Ex(e: r, rep: Rep.R, is: s.an.of(o)), [x], [], prim(UNDEF))
+		Field(f, absent): s.store_at(r, s.ranked_field(p, o, f, absent), x)
+		Static(c, name):
+			let g = s.stat(c, name)
+			if g.mem != Mem.Z: s.w([g.name, s.conv(x, rep_in(g.mem))], "$ = $;")
+		Dict:
+			let t = s.tmp()
+			let key = s.str_const(n)
+			let e = s.conv(x, Rep.V)
+			s.w([t, r, n(key), e, t], "static u32 at$; dict_to($, $u, $, &at$);")
+		Len:
+			let h = s.laid.elems[o]
+			s.w([s.d(x)], "{ i64 n = idx($); if (n < 0 || n > 0xFFFFFFFFll) ")
+			s.leave_for("strange array length")
+			s.w([r], "if (n > LEN($))")
+			if h.is.may(UNSET): s.w([s.tag(h.mem), r], "gap_$($, n);")
+			else: s.leave_for("array made longer by its length")
+			s.w([r], "LEN($) = (u32)n; }")
+		Known, Size, Over, Proto: pass
+fn ranked_field(s: Em, p: Program, o: O, f: Field, absent: bool) -> Field: // without its rank if the object has the property already. Only in a constructor can it still be missing
+	let kind = s.an.kind(o)
+	let is_set = match_set(p.funcs[s.f].vals[s.cur].op)
+	let there = not absent and is_set and (kind.sort == Sort.Lit or kind.sort == Sort.Inst and not s.an.is_old(kind.n)) and not s.ctors[s.f]
+	return Field(off: f.off, mem: f.mem, class: f.class, rank: 0) if there else f
+fn match_set(op: Op) -> bool:
+	match op:
+		Set: return true
+		_: return false
+fn field_there(edit s: Em, o: O, n: Name) -> Field or Missing: // where it has to be there
+	let f = s.laid.field(s.an, o, n) else:
+		s.refuse("a property that has no place")
+		return Missing.NotThere
+	return f
+fn store(edit s: Em, r: Text, o: O, n: Name, x: Ex):
+	let f = s.field_there(o, n) else: return
+	s.store_at(r, f, x)
+fn store_at(edit s: Em, r: Text, f: Field, x: Ex):
+	if s.say.speaks:
+		match s.say_store(r, f, x):
+			Fine: pass
+			Failed: s.say.stuck = true
+		return
+	if f.mem != Mem.Z and not s.is_hidden():
+		let e = s.conv(x, rep_in(f.mem))
+		s.w([s.field_at(r, f), e], "$ = $;")
+	s.note_rank(r, f)
+fn is_hidden(s: Em) -> bool: return s.an.sites[s.an.site(s.f, s.cur)] & HIDES != 0 // nothing ever sees what the current operation puts there
+fn note_rank(edit s: Em, r: Text, f: Field):                 // the object has this property from now on, if it did not have it already
+	if s.say.speaks: return s.say_rank(r, f)
+	if f.rank > 0: s.w([r, n(f.rank)], "rank_put($, $);")
+fn make(edit s: Em, o: O) -> Text:                      // space for an object, with the properties that it may not get set to undefined
+	if s.say.speaks: return s.say_make(o)
+	let t = s.tmp()
+	s.w([t, n(o + KIND0), n(s.laid.sizes[o])], "u32 $ = alloc($, $);")
+	for i in 0..<s.an.objs[o].props.entries.len:
+		let f = s.laid.fields[s.laid.at[o] + i]
+		// This is zero already, but clang can work out more if it sees it.
+		if f.rank > 0: s.w([t, t, n(f.rank)], "LEN($) = 0; RANK($, $) = 0;")
+		if s.an.prop_is(o, i).absent and (f.mem == Mem.N or f.mem == Mem.V or f.mem == Mem.U): s.w([s.field_at(t, f), s.const_as(prim(UNDEF), rep_in(f.mem))], "$ = $;")
+	return t
+
+// ---- what an operation works on
+
+fn never_object(a: Value) -> bool: return a.objs == 0 and not a.is_none() and (a.is_num() or a.bits & ~(NULLISH | UNSET) != 0) // a number, a text or a boolean. The interpreter knows what happens to properties of those
+fn only_object(edit s: Em, a: Ex):
+	if a.is.bits & ~NULLISH == 0 or a.rep != Rep.V and not a.is.may(STR): return
+	s.w([s.conv(a, Rep.V)], "if (!is_obj($))")
+	s.leave_for("property set on something that is not an object")
+
+fn listable(edit s: Em, a: Value) -> Value:             // the objects whose properties compiled code can list
+	var l: O[+]
+	for i in 0..<s.an.many(a):
+		if s.an.can_list(s.an.at(a, i)): l.add(s.an.at(a, i))
+	return s.an.these(l)
+fn only_these(edit s: Em, x: Ex, bits: u8, good: Value, what: u8[]) -> Ex: // the value once it is sure to be one of these objects or one of these other things
+	if s.say.speaks:
+		let said = s.say_only_these(x, bits, good) else: s.no_ex()
+		return said
+	let is = x.is.without(~bits).with_objs(good.objs)
+	if is == x.is: return x
+	if x.rep == Rep.Z or is.is_none():
+		s.leave_for(what)
+		return known(none())
+	let e = s.conv(x, Rep.V)
+	var l: Text[+]
+	for h in s.heads(is): l.add(s.e([e, n(h)], "HDR((u32)$) == $"))
+	if bits & STR != 0 and x.is.may(STR): l.add(s.e([e], "HDR((u32)$) < 2"))
+	let null = s.e([e], "($ | 1) == NULLV || ") if bits & NULLISH != 0 and x.is.may(NULLISH) else Text.None
+	s.w([null, e, e, e, s.t("0") if l.len == 0 else s.listed(l, " || ")], "if (UNLIKELY(!($$ >= TAGR && $ < TAGB && (u32)$ > 1 && ($))))")
+	s.leave_for(what)
+	let r = s.rep(is)
+	return Ex(e: s.conv(x, r), rep: r, is:)
+
+// ---- elements
+
+record ElemKey:                                         // how compiled code reads an element. sort 0: of a text, 1: of typed array n, 2: of an array that holds n, 3: nothing is stored there, and n is the header
+	sort: u8
+	n: u32
+sum At:                                                 // how an element is found, for one kind of object
+	Elem(key: ElemKey),
+	Row(f: Field, stored: bool, is: Value),         // at a known place of a row. Not stored: it is always the same
+	Dict,
+	Rec(o: O)                                       // by going through the names of a record
+fn elem_key(s: Em, h: u32) -> ElemKey:
+	if h == 0: return ElemKey(sort: 0, n: 0)
+	let o = h - KIND0
+	if s.an.sort_of(o) == Sort.Ta: return ElemKey(sort: 1, n: s.an.kind(o).n)
+	assert s.an.objs[o].has_elems()
+	let m = s.laid.elems[o].mem
+	return ElemKey(sort: 3, n: h) if m == Mem.Z else ElemKey(sort: 2, n: u32(m))
+fn elem_at(s: Em, h: u32, k: Ex) -> At:
+	if h == 0: return At.Elem(s.elem_key(h))
+	let o = h - KIND0
+	read b = s.an.objs[o]
+	if b.is_dict(): return At.Dict
+	if b.kind.sort == Sort.Lit: return At.Rec(o)
+	if not b.is_row(): return At.Elem(s.elem_key(h))
+	let nowhere = Field(off: 0, mem: Mem.Z, class: 0, rank: 0)
+	let c = k.is.constant() else: return At.Row(nowhere, false, prim(UNDEF))
+	var t: u8[+]
+	t.add_place(c)
+	let n = s.an.names.texts.find(t) else: return At.Row(nowhere, false, prim(UNDEF))
+	let i = s.an.prop(o, n)
+	if i == NONE: return At.Row(nowhere, false, prim(UNDEF))
+	return At.Row(s.laid.fields[s.laid.at[o] + i], true, b.props.entries[i].value.is)
+fn add_place(edit to: u8[+], x: f64):                   // `{}` of a number, which for places in a row has no exponent
+	if is_nan(x): to.add_all("NaN")
+	else if abs(x) == inf: to.add_all("inf" if x > 0 else "-inf")
+	else: to.add_number(x)
+fn index_of_elem(edit s: Em, k: Ex) -> Text:            // as a C integer, -1 or worse if there can be no such element
+	if s.say.speaks:
+		let said = s.say_index(k) else: s.no_text()
+		return said
+	let n = s.num_of(k)
+	return s.conv(n, Rep.I) if n.is_integer() else s.e([s.conv(n, Rep.D)], "idx($)")
+fn elem(edit s: Em, h: u32, r, i: Text, out: Value) -> Ex: // what reading element i gives, for one kind of array
+	if s.say.speaks: return s.say_elem(h, r, i, out)
+	if h == 0: return str(s.e([r, i], "chr(unit($, $))"))
+	let o = h - KIND0
+	let k = s.an.kind(o)
+	if k.sort == Sort.Ta:
+		let n = elem_of(k.n)
+		let e = s.ta_get(r, k.n, i)
+		return int(s.e([e], "(i64)$"), n) if n.int else dbl(e, n)
+	let l = s.laid.elems[o]
+	let some = out.seen().with(UNDEF)
+	if l.mem == Mem.H: return Ex(e: s.e([r, i], "there_h(get_h(ARR($)->data, $))"), rep: Rep.V, is: some)
+	if l.mem == Mem.G: return Ex(e: s.e([r, i], "there_g(get_g(ARR($)->data, $))"), rep: Rep.R, is: some)
+	if l.is.may(UNSET): return Ex(e: s.e([r, i], "there(get_v(ARR($)->data, $))"), rep: Rep.V, is: some)
+	if l.mem == Mem.Z: return known(prim(UNDEF) if l.is.is_none() and out.may(UNDEF) else l.is)
+	let rep = rep_in(l.mem)
+	return Ex(e: s.e([s.tag(l.mem), r, i], "(i64)get_$(ARR($)->data, $)" if rep == Rep.I else "get_$(ARR($)->data, $)"), rep:, is: out)
+fn ta_store(edit s: Em, k: u32, x: Ex) -> Text:         // a value as typed array k holds it
+	match k:
+		2: return s.e([s.d(x)], "clamp8($)")
+		6: return s.e([s.int32_of(x)], "(u32)$")
+		7: return s.e([s.d(x)], "(f32)($)")
+		8: return s.d(x)
+		_: return s.int32_of(x)
+fn line_at(p: Program, pos: u32) -> u32: return line_in_file(p, pos)
+// What to do when an element is read that is not there. Where only a number is wanted that is NaN, but only if the analysis has reckoned with NaN, because it may have
+// decided what comes after without it.
+fn is_nan_as_good(s: Em, v: V, out: Value) -> bool: return s.reps[v] == Rep.D and s.num_only[v] and out.num.nan
+fn missing_elem(edit s: Em, p: Program, v: V, out: Value):
+	let r = s.reps[v]
+	if out.may(UNDEF):
+		if r != Rep.Z: s.set_val(v, undef(), p)
+	else if s.is_nan_as_good(v, out): s.w([Text.Var(v)], "$ = NAN;")
+	else:
+		let f = s.an.copies[s.c].f
+		s.w([n(line_at(p, p.funcs[f].vals[v].pos)), n(f), n(v)], "{ NO_ELEM($, $, $)")
+		s.leave_for("element that is not there")
+		s.line("}")
+fn key_text(edit s: Em, k: Ex) -> Text:                 // a key as text, for a dictionary or a record
+	if s.say.speaks:
+		let said = s.say_key_text(k) else: s.no_text()
+		return said
+	let x = s.as_text(k)
+	let e = s.conv(x, Rep.R)
+	let t = s.tmp()
+	s.w([t, e], "u32 $ = $;")
+	return t
+fn get_index(edit s: Em, p: Program, v: V, a, given: Ex, out: Value):
+	let k = s.plain_name(given)
+	let plain = a.is.may(NUM | BOOL)
+	if plain:
+		let e = s.conv(a, Rep.V)
+		s.w([e, e], "if (isnum($) || $ >= TAGB) {")
+		s.set_val(v, undef(), p)
+		if a.is.only(NUM | BOOL):
+			s.line("}")
+			return
+		s.line("} else {")
+	let r = s.conv(a, Rep.R)
+	let l = s.kinds(a.is)
+	var at: At[+]
+	var elems = true
+	var named = false
+	for h in l:
+		at.add(s.elem_at(h, k))
+		match at[at.len - 1]:
+			Elem: pass
+			Row: elems = false
+			Dict, Rec:
+				elems = false
+				named = true
+	if elems: s.get_elem(p, v, r, l, k, out)
+	else:
+		let text = s.key_text(k) if named else Text.None
+		let g = s.cases(r, l, at)
+		for h, i in l:
+			if not s.case(g, i): continue
+			s.get_at(p, v, r, h, at[i], k, text, out)
+			s.case_end(g)
+		s.cases_end(g)
+	if plain: s.line("}")
+fn get_elem(edit s: Em, p: Program, v: V, r: Text, l: u32[], k: Ex, out: Value): // of arrays and texts
+	let e = s.index_of_elem(k)
+	let i = s.e([n(v)], "ix$")
+	s.w([i, e], "i64 $ = $;")
+	s.w([i, s.len_of(r)], "if (LIKELY((u64)$ < $)) {")
+	let o = out if out.only(UNDEF) else out.without(UNDEF)
+	var keys: ElemKey[+]
+	for h in l: keys.add(s.elem_key(h))
+	let g = s.cases(r, l, keys)
+	for h, j in l:
+		if not s.case(g, j): continue
+		if s.is_whole_or_gap(v, h):
+			let t = s.tmp()
+			s.w([t, r, i, t], "i32 $ = get_h(ARR($)->data, $); if (UNLIKELY($ == NO_INT)) {")
+			s.hand_over(s.t("UNDEFV"), p)
+			s.line("}")
+			s.leaves = true
+			s.put_val(v, int(s.e([t], "(i64)$"), s.in_use(v).num))
+		else:
+			let x = s.elem(h, r, i, o)
+			// An array that never gets anything has no elements to read.
+			if x.rep == Rep.Z and x.is.only(UNDEF) and not out.may(UNDEF): s.leave_for("element of an array that never gets any")
+			else: s.set_val(v, x, p)
+		s.case_end(g)
+	s.cases_end(g)
+	s.line("} else {")
+	s.missing_elem(p, v, out)
+	s.line("}")
+fn is_whole_or_gap(s: Em, v: V, h: u32) -> bool:        // is it an integer that comes out of an array of such as can have gaps?
+	let is = s.in_use(v)
+	return h >= KIND0 and s.laid.elems[h - KIND0].mem == Mem.H and is.is_num() and is.num.int and v == s.cur
+fn get_at(edit s: Em, p: Program, v: V, r: Text, h: u32, at: At, k: Ex, text: Text, out: Value):
+	match at:
+		Dict:
+			let x = Ex(e: s.e([r, text], "dict_get($, $)"), rep: Rep.V, is: out)
+			s.odd_name(h, text)
+			s.set_val(v, x, p)
+		Rec(o):
+			s.record_fn(o)
+			s.odd_name(h, text)
+			let e = s.e([n(o), r, text], "rec$($, $)")
+			var open = false
+			for i in 0..<s.an.objs[o].props.entries.len: open = open or s.is_open_in(o, s.an.objs[o].props.entries[i].key)
+			let x = s.read_open(p, e, Rep.V, out, true) if open else Ex(e:, rep: Rep.V, is: out)
+			s.set_val(v, x, p)
+		Row(f, stored, is):
+			let x = Ex(e: s.field_at(r, f), rep: rep_in(f.mem), is: out) if f.mem != Mem.Z else known(is)
+			s.set_val(v, x, p)
+		Elem: s.get_index(p, v, Ex(e: r, rep: Rep.R, is: s.of_head(h)), k, out)
+fn odd_name(edit s: Em, h: u32, text: Text):            // leaves if a computed name is one that every object answers to
+	if s.an.objs[h - KIND0].bare: return
+	s.w([text], "if (UNLIKELY(inherited($)))")
+	s.leave_for("computed name that every object has")
+fn sym_name(edit s: Em, p: Program, a, k: Ex) -> Name:  // the property that a symbol stands for, or NONE. The variable that it comes from may not be set yet
+	let n = symbol_name(p, edit s.an, a.is, k.is)
+	if n != NONE and k.is.bits != 0:
+		let e = s.conv(k, Rep.V)
+		let c = s.obj_const(s.an.at(k.is, 0))
+		s.w([e, n(c)], "if (UNLIKELY($ != (TAGR | $u)))")
+		s.leave_for("symbol that is not there yet")
+	return n
+fn record_fn(edit s: Em, o: O):                         // the function that finds a property of a record by a name that is not known before
+	if s.say.speaks:
+		match s.say_record_fn(o):
+			Fine: pass
+			Failed: s.say.stuck = true
+		return
+	if s.say.on:                                    // it is written at the end, if it is needed at all
+		if not has(s.say.recs, o): s.say.recs.add(o)
+		return
+	if s.rec_done.has(o): return
+	s.rec_done.set(o)
+	s.write_record_fn(o)
+fn write_record_fn(edit s: Em, o: O):
+	var body, slow: u8[+]
+	for i in 0..<s.an.objs[o].props.entries.len:
+		let n = s.an.objs[o].props.entries[i].key
+		if starts_with(s.an.names.texts.entries[n].key, SYMBOL): continue
+		let is = own_value(s.an.prop_is(o, i))
+		let f = s.laid.fields[s.laid.at[o] + i]
+		let x = known_prop(is) if f.mem == Mem.Z else Ex(e: s.field_at(s.t("r"), f), rep: rep_in(f.mem), is:)
+		let e = s.conv(x, Rep.V)
+		let c = n(s.str_const(n))
+		add_c(edit body, s.texts, [c, e], "case $: return $;\n")
+		add_c(edit slow, s.texts, [c, e], "if (str_eq(k, $u)) return $;\n")
+	if s.say.on: s.protos([n(o)], "static u64 rec$(u32 r, u32 k);\n")
+	add_c(edit s.helpers, s.texts, [n(o)], "static u64 rec$(u32 r, u32 k) {\nswitch (k) {\n")
+	s.helpers.add_all(body)
+	s.helpers.add_all("}\n")
+	s.helpers.add_all(slow)
+	s.helpers.add_all("return UNDEFV;\n}\n")
+fn set_index(edit s: Em, p: Program, a, given, x: Ex):
+	if never_object(a.is): return s.leave_for("element set on something that is never an object")
+	s.only_object(a)
+	let k = s.plain_name(given)
+	let r = s.conv(a, Rep.R)
+	let l = s.heads(a.is)
+	var at: At[+]
+	var elems, named = false
+	for h in l:
+		at.add(s.elem_at(h, k))
+		match at[at.len - 1]:
+			Elem: elems = true
+			Dict: named = true
+			Row, Rec: pass
+	let text = s.key_text(k) if named else Text.None
+	let t = s.tmp()
+	if elems: s.w([t, s.index_of_elem(k)], "i64 $ = $;")
+	let g = s.cases(r, l, at)
+	for h, i in l:
+		if not s.case(g, i): continue
+		match at[i]:
+			Dict:
+				let e = s.conv(x, Rep.V)
+				s.w([text], "if (UNLIKELY(is_proto($)))")
+				s.leave_for("__proto__ as a name that is only known at run time")
+				s.w([r, text, e], "dict_set($, $, $);")
+			Row(f, stored, is):
+				assert stored
+				if f.mem != Mem.Z:
+					let e = s.conv(x, rep_in(f.mem))
+					s.w([s.field_at(r, f), e], "$ = $;")
+			Elem(key): s.set_elem(r, h, key, t, x)
+			Rec:
+				s.refuse("an element of a record that is set")
+		s.case_end(g)
+	s.cases_end(g)
+fn set_elem(edit s: Em, r: Text, h: u32, key: ElemKey, i: Text, x: Ex): // element i of an array
+	if key.sort == 1:
+		let e = s.ta_store(key.n, x)
+		s.w([i, s.len_of(r), s.t("set_near_ta" if s.near(r) else "set_ta"), n(key.n), s.data_of(r), i, e], "if (LIKELY((u64)$ < $)) $$($, $, $);")
+		return
+	let l = s.laid.elems[h - KIND0]
+	let e = s.to_elem(l.mem, x)
+	if l.mem == Mem.Z:
+		s.w([i, r, r, i, r], "if ((u64)$ == LEN($)) LEN($)++; else if ((u64)$ > LEN($))")
+		return s.leave_for("write past the end")
+	let tag = s.tag(l.mem)
+	s.w([i, r, tag, r, i, e], "if (LIKELY((u64)$ < LEN($))) set_$(ARR($)->data, $, $); else {")
+	if not s.an.copies[s.c].general and s.an.notes.stays_in(s.an.site(s.an.copies[s.c].f, s.cur)):
+		s.line("{")
+		s.leave_for("write past the end")
+		return s.line("} }")
+	if l.is.may(UNSET): s.w([i, r, i, r, tag, r, i], "if ($ > LEN($) && $ < LEN($) + 1000000ll) gap_$($, $);")
+	s.w([i, r], "if ($ != LEN($))")
+	s.leave_for("write past the end")
+	s.w([tag, r, e], "push_$($, $); }")
+fn to_elem(edit s: Em, m: Mem, x: Ex) -> Text:          // a value as an array holds it
+	if s.say.speaks:
+		let said = s.say_to_elem(m, x) else: s.no_text()
+		return said
+	let e = s.conv(x, rep_in(m))
+	if m != Mem.H or x.is.num.lo > LOW32: return e
+	let t = s.tmp()
+	s.w([t, e, t], "i64 $ = $; if (UNLIKELY($ == NO_INT))")
+	s.leave_for("the one integer that stands for a gap")
+	return t
+fn push(edit s: Em, r: Text, m: Mem, x: Ex):
+	if s.say.speaks:
+		match s.say_push(r, m, x):
+			Fine: pass
+			Failed: s.say.stuck = true
+		return
+	let e = s.to_elem(m, x)
+	if m == Mem.Z: s.w([r], "LEN($)++;")
+	else: s.w([s.tag(m), r, e], "push_$($, $);")
+fn row_of(edit s: Em, o: O, l: Ex[]) -> Ex:             // a small array made by a built-in function
+	if s.say.speaks:
+		let said = s.say_row_of(o, l) else: s.no_ex()
+		return said
+	if s.an.objs[o].general:
+		let m = s.laid.elems[o].mem
+		let t = s.tmp()
+		s.w([t, n(o + KIND0), n(l.len), n(size_of(m))], "u32 $ = arr_new($, 0, $, $);")
+		for x in l: s.push(t, m, x)
+		return Ex(e: t, rep: Rep.R, is: s.an.of(o))
+	let t = s.make(o)
+	for x, i in l:
+		let name = s.an.names.number_name(i)
+		s.store(t, o, name, x)
+	return Ex(e: t, rep: Rep.R, is: s.an.of(o))

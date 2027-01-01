@@ -1,0 +1,91 @@
+// `...rest` that a function only hands on with `apply`: `(f, x, ...l) => f.apply(x, l)`. Nobody else ever sees that array, so that a call whose arguments are all known gives it one
+// that is always there. Where the interpreter goes on with the function it gets a copy, as nothing is known about what it does.
+use hand
+use look
+use map
+use ir
+use names
+use number
+use value
+use found
+use an
+use calls
+use settle
+use image
+use laid
+use em
+use conv
+use live
+use plans
+
+fn find_handed_on(s: Em, p: Program, c: C) -> V:        // the value of `...rest`, if this copy of the function only hands it on, or NONE
+	read k = s.an.copies[c]
+	read f = p.funcs[k.f]
+	let v = s.an.about[k.f].rest
+	if v == NONE: return NONE
+	for b in f.blocks:
+		if asked(b.term) == v: return NONE
+		for u in b.ins:
+			read a = f.args[f.vals[u].from..+f.vals[u].many]
+			var uses = false
+			for x in a: uses = uses or x.v == v
+			if not uses: continue
+			if f.vals[u].op != Op.Call or a.len != 4 or a[0].v == v or a[1].v == v or a[2].v == v or a[2].how != How.Plain or a[3].how != How.Plain: return NONE
+			let g = s.an.vals[k.at + a[0].v]
+			let o = s.an.one(g) if g.bits == 0 else NONE
+			if o == NONE or s.an.sort_of(o) != Sort.Native or not s.an.name_is(s.an.kind(o).n, "Function.prototype.apply"): return NONE
+	return v
+fn lent(edit s: Em, p: Program, c: C, header: u32, m: Mem, l: Ex[]) -> u32: // where an array of this kind with these elements is that is always there, or NONE
+	if s.find_handed_on(p, c) == NONE: return NONE
+	var data: u8[+]
+	for x in l:
+		if x.is.objs != 0: return NONE
+		match m:
+			Z: pass
+			R:
+				if x.is.bits != STR or x.is.text == NONE: return NONE
+				data.add_all([s.str_const(x.is.text)] as u8[])
+			I32:
+				let k = fixed(x.is)
+				if is_nan(k) or k != trunc(k) or k < LOW32 or k > HIGH32: return NONE
+				data.add_all([i32(k)] as u8[])
+			D, V:
+				let k = fixed(x.is)
+				if is_nan(k): return NONE
+				data.add_all([k] as u8[])
+			_: return NONE
+	return s.hand.code.image.array(header, l.len, data)
+fn fixed(a: Value) -> f64:                              // the number that it always is, or NaN
+	if a.bits != NUM: return nan
+	let c = a.num.one() else: return nan
+	return c
+fn extras(edit s: Em) -> Ex[+]:                         // what this copy got one by one in place of `...rest`
+	var l: Ex[+]
+	if not takes_rest(s.an.copies[s.c]): return l
+	let all = s.taken_by(s.c)
+	for x in all[1 + s.params..<all.len]: l.add(x)
+	return l
+fn list_of_extras(edit s: Em) -> Text:                  // the list for it
+	var l: Text[+]
+	for x in s.extras(): l.add(s.conv(x, Rep.V))
+	let k = s.kind_of_rest(s.an.copies[s.c].rest)
+	return s.e([n(l.len), s.t("0") if l.len == 0 else s.listed(l, ", "), n(k)], "((u32)rest_of($, (u64[]){$}, 0, $))")
+fn kind_of_rest(s: Em, a: Value) -> u32:                // the kind of the array for `...rest`, if there is only one and arrays of it can be made from values of any kind
+	let o = s.an.one(a)
+	return o + KIND0 if o != NONE and s.an.sort_of(o) == Sort.Arr and not s.an.objs[o].wild else 0
+fn sets_list(edit s: Em, p: Program):                   // whether all that is done with the list can be done without it
+	s.listed = NONE
+	read f = p.funcs[s.f]
+	let v = f.passed
+	if v == NONE or not takes_rest(s.an.copies[s.c]): return
+	for x, u in f.vals:
+		let from = 2 if x.op == Op.Call else 1
+		if x.op != Op.Call and x.op != Op.New or x.many <= from: continue
+		var uses = false
+		for a in f.args[x.from + from..<x.from + x.many]: uses = uses or a.v == v
+		if not uses or f.args[x.from + x.many - 1].how == How.Spread: continue
+		let k = s.an.copies[s.c].calls.find(u) else: continue
+		if not s.an.copies[s.c].calls.entries[k].value.each: return
+	let e = s.list_of_extras()
+	s.listed = v
+	s.list = Ex(e:, rep: Rep.R, is: s.an.copies[s.c].rest)

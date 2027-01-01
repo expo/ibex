@@ -1,0 +1,269 @@
+// How much a program gets, and what it may use. C has what comes from outside: the environment, the clock that runs out, signals, and `STOP` and `MAY`, which a signal can change
+// at any time. How those are read is said here, and all that is worked out from them.
+//
+// Fuel comes in portions. When one is used up there is time to look whether something else has run out. There are two of them: `fuel`, and `turns` for compiled loops that create
+// something. These have to find out that it is time to collect, and find it out by having none left. Before, there was one for all. Then a long loop inside such a loop took the next
+// portion each time, the one that creates hardly ever ran out just at its own end, and nothing was ever collected. So `PORTION` and `TURNS` say how long nobody looks, and compiled code
+// counts on that.
+use cage
+use heap
+use props
+use loop
+use names
+use objects
+use defining
+use methods
+use errors
+use names_of
+use roots
+use forms
+use runtime
+
+extern fn stopping() -> u32: quiet                      // why the program has to stop, OVER_TIME or OVER_STOP, or 0
+extern fn powers_now() -> u32: quiet                    // what it may use: a bit for each of `POWERS`. It can get less at any time
+extern fn powers_taken() -> u32: quiet                  // and what it was granted at first and has no more
+extern fn end_program(edit m: Cage): quiet              // no `catch` sees this end, and it says why: `leave` in rt.h
+
+const PORTION: i64 = 262144
+const TURNS: i64 = 4096
+const OVER_FUEL: u32 = 1                                // what ran out: `over` in Run
+const OVER_TIME: u32 = 2
+const OVER_STOP: u32 = 3
+const ENDLESS: u64 = 0x4000000000000000                 // more fuel than any program can use, and what is added to it still fits
+
+// ---- fuel
+
+// The next portion, when less than nothing is left of the last one. Gives how much there is after this turn, or -1.
+fn portion(edit x: Run, stop: u32, left, most: i64) -> i64:
+	x.spare += left + 1                                 // what was used at once can be more than there was
+	if stop != 0: x.over = stop
+	else if x.spare <= 0: x.over = OVER_FUEL
+	else:
+		let n = min(x.spare, most)
+		x.spare -= n
+		return n - 1
+	return -1
+// At the end each takes what the other still has. This one isn't supposed to change `turns` before that, as compiled code can have it in a register. So a program may get a few turns more
+// than it was given, and never more than TURNS.
+fn next_fuel(edit x: Run, stop: u32) -> bool:
+	if x.spare + x.fuel + 1 <= 0 and x.turns > 0:
+		x.spare += x.turns
+		x.turns = 0
+	x.fuel = portion(edit x, stop, x.fuel, PORTION)
+	return x.fuel >= 0
+fn next_turns(edit x: Run, stop: u32, left: i64) -> i64:
+	if x.fuel < 0:                                      // a long step took more than there was: `took` in heap.lsr
+		x.spare += x.fuel
+		x.fuel = 0
+	if x.spare + left + 1 <= 0 and x.fuel > 0:
+		x.spare += x.fuel
+		x.fuel = 0
+	let n = portion(edit x, stop, left, 1 if x.gc != 0 else TURNS)
+	if n < 0:
+		x.spare += x.fuel + 1
+		x.fuel = -1
+	return n
+fn fuel_ahead(edit x: Run, stop: u32, k: i64) -> i64:
+	if x.fuel < 0:
+		x.spare += x.fuel
+		x.fuel = 0
+	if stop != 0 or x.spare <= 0: return x.fuel
+	let n = min(max(PORTION, k), x.spare)
+	x.spare -= n
+	x.fuel += n
+	return min(k, x.fuel)
+
+pub fn s_refuel(edit m: Cage) -> bool:                  // whether there is more
+	edit x = m.h.b[RUN..+248] as Run
+	return next_fuel(edit x, stopping())
+pub fn s_more_turns(edit m: Cage, left: i64) -> i64:
+	edit x = m.h.b[RUN..+248] as Run
+	return next_turns(edit x, stopping(), left)
+// For many turns at once: how many of k there is fuel for.
+pub fn s_fuel_for(edit m: Cage, k: i64) -> i64:
+	edit x = m.h.b[RUN..+248] as Run
+	return fuel_ahead(edit x, stopping(), k)
+// Whether there is some for k turns that are sure to come. Not for so many that nobody would look at the clock for long.
+pub fn s_spare_for(edit m: Cage, k: i64) -> bool:
+	if k > 1 << 24: return false
+	edit x = m.h.b[RUN..+248] as Run
+	return fuel_ahead(edit x, stopping(), k) >= k and x.fuel > k
+pub fn s_give_back(edit m: Cage):                       // whatever is more than one portion
+	edit x = m.h.b[RUN..+248] as Run
+	x.spare += x.fuel - PORTION
+	x.fuel = PORTION
+// For steps of the library that take longer the more there is to do: false if the program has to stop.
+inline fn enough(edit m: Cage, much: u64) -> bool:
+	edit x = m.h.b[RUN..+248] as Run
+	x.fuel -%= much as i64
+	return x.fuel >= 0 or enough_far(edit m)
+fn enough_far(edit m: Cage) -> bool:
+	ships
+	if s_refuel(edit m): return true
+	end_program(edit m)
+	return false
+pub fn s_enough(edit m: Cage, much: u64) -> bool: return enough(edit m, much)
+// For where a program waits and uses no fuel.
+pub fn s_stopped(edit m: Cage) -> bool:
+	let why = stopping()
+	if why == 0: return false
+	(m.h.b[RUN..+248] as Run).over = why
+	end_program(edit m)
+	return true
+// Fuel lasts for many turns, and a turn can call something that takes long and uses none. But each turn and each call looks whether a collection is due. So whoever wants the program to
+// stop asks for one, and it ends with no fuel left.
+fn no_fuel_if_stopped(edit m: Cage):
+	if stopping() == 0: return
+	edit x = m.h.b[RUN..+248] as Run
+	if x.fuel >= 0:
+		x.spare += x.fuel + 1
+		x.fuel = -1
+
+// Whatever takes how much of it: nothing is lost, and nobody gets more than there was. steps: how much is used, and who asks.
+law no_turn_is_lost(steps: u16[], given: u32, busy: bool):
+	var x = Run()
+	let all = i64(given) + 1
+	x.fuel = min(all, PORTION)
+	x.spare = all - x.fuel
+	x.gc = u32(busy)
+	var used: i64 = 0
+	for s in steps:
+		let k = i64(s >> 2) * 16
+		if s & 3 == 0:                                  // many at once
+			let some = min(k, fuel_ahead(edit x, 0, k) if k > x.fuel else x.fuel)
+			assert some == k or x.spare <= 0
+			x.fuel -= some
+			used += some
+		else if s & 3 == 1:                             // a turn that creates something
+			x.turns -= 1
+			if x.turns < 0: x.turns = next_turns(edit x, 0, x.turns)
+			if x.turns < 0: break
+			used += 1
+			assert x.fuel >= 0                          // whatever a long step took is paid for
+		else if s & 3 == 2:                             // a long step of the library
+			x.fuel -= k
+			used += k
+			if x.fuel < 0: look_soon(edit x)
+			assert x.fuel >= 0 or x.turns == 0
+		else:                                           // one that took k more
+			x.fuel -= k + 1
+			if x.fuel < 0 and not next_fuel(edit x, 0): break
+			used += k + 1
+		assert (x.fuel >= 0 or s & 3 == 2) and x.turns >= 0
+		assert x.spare >= 0 or x.fuel <= 0 and x.turns == 0 // a long step can take more than there was, and then nobody gets any more
+		assert used + x.fuel + x.turns + x.spare == all
+	if x.over != 0: assert x.over == OVER_FUEL and x.fuel < 0 and x.spare <= 0 or x.turns < 0
+law whoever_stops_it_does(steps: u16[], stop: bool, left: i32):     // no portion after that, whatever is there
+	var x = Run()
+	x.spare = 1 << 40
+	x.fuel = i64(left)
+	x.turns = i64(steps.len)
+	let why = OVER_STOP if stop else OVER_TIME
+	if left < 0: assert not next_fuel(edit x, why) and x.over == why
+	x.fuel = i64(left)
+	assert next_turns(edit x, why, -1) == -1 and x.fuel == -1 and x.over == why
+
+// ---- what the environment says
+
+// The number that stands in a text, as strtoull reads it, and never more than `most`: what the environment says can only take away. A text without one is 0.
+pub fn s_at_most(text: u8[], most: u64) -> u64:
+	gives result <= most
+	var i: u32 = 0
+	while i < text.len and (text[i] == ' ' or text[i] -% 9 < 5): i += 1
+	let less = i < text.len and text[i] == '-'
+	if i < text.len and (less or text[i] == '+'): i += 1
+	var n: u64 = 0
+	while i < text.len and text[i] -% '0' < 10:
+		let d = u64(text[i] -% '0')
+		if n > (most - min(most, d)) / 10: return most
+		n = n * 10 + d
+		i += 1
+	return most if n >= most or less and n > 0 else n    // less than nothing is no limit
+law never_more_than_it_had(text: u8[], most: u64): assert s_at_most(text, most) <= most
+law as_it_stands_there(n: u64, most: u64):
+	var d: u8[20]
+	var i: u32 = 20
+	var x = n
+	while i == 20 or x > 0 and i > 0:
+		i -= 1
+		d[i] = '0' + u8(x % 10)
+		x /= 10
+	assert s_at_most(d[i..<20], most) == min(n, most)
+
+const POWERS: u8[8][8] = ["print\0\0\0", "clock\0\0\0", "random\0\0", "timers\0\0", "os\0\0\0\0\0\0", "env\0\0\0\0\0", "files\0\0\0", "net\0\0\0\0\0"]
+fn length_of_power(i: u32) -> u32:
+	needs i < 8
+	gives result <= 8
+	var n: u32 = 0
+	while n < 8 and POWERS[i][n] != 0: n += 1
+	return n
+// Which of them a list names, with commas between. What is none of them says nothing.
+pub fn s_powers_in(list: u8[]) -> u32:
+	var all: u32 = 0
+	for i in 0..<8:
+		if s_in_list(list, POWERS[i][0..<length_of_power(i)]): all |= 1 << i
+	return all
+pub fn s_in_list(list: u8[], name: u8[]) -> bool:       // whether it is there as a whole, between two commas
+	var from: u32 = 0
+	while from < list.len:
+		var to = from
+		while to < list.len and list[to] != ',': to += 1
+		if list[from..<to] == name: return true
+		from = to + 1
+	return false
+law all_that_are_named(which: u8):
+	var list: u8[+]
+	for i in 0..<8:
+		if which >> i & 1 == 0: continue
+		if list.len > 0: list.add(',')
+		list.add_all(POWERS[i][0..<length_of_power(i)])
+	assert s_powers_in(list) == which
+
+// What the program gets, before it runs. mb: how much memory. Gives the fuel that it has.
+pub fn s_limits(edit m: Cage, mb, fuel: u64, locked: bool) -> i64:
+	edit x = m.h.b[RUN..+248] as Run
+	x.lock = u32(locked)
+	x.cap = u64(CACHES_AT) if mb >= CACHES_AT >> 20 else max(mb, 2) << 20
+	x.limit = min(x.limit, x.cap / 4)
+	x.vs_end = HEAP + VALUES + min(x.cap / 32, u64(VALUES_BYTES) / 8 - 65536) * 8
+	let given = min(fuel, ENDLESS) as i64
+	x.fuel = min(given, PORTION)
+	x.spare = given - x.fuel
+	return given
+
+// ---- rights
+
+inline fn may_use(m: Cage, what: u32) -> bool: return powers_now() & what != 0
+// The error for something that is not granted. A program can make one that looks the same, but not one with this mark: where other objects have the length of the text that lies there.
+const DENIED: u32 = 0xca9
+pub fn s_denied(edit m: Cage, what: u32) -> u64:
+	let wrong = denied(edit m, what)
+	return UNDEFINED
+fn denied(edit m: Cage, what: u32) -> Thrown:
+	ships
+	quiet                                               // the error is a new one, so to close it asks the program for nothing
+	let i = trailing(what)
+	let gone = powers_taken() & what != 0
+	var name: u8[8] = POWERS[i & 7]
+	let n = length_of_power(i & 7)
+	var t: Message
+	put_part(edit t, "capability revoked: " if gone else "capability denied: ")
+	put_part(edit t, name[0..<n])
+	let e = s_error_new(edit m, I_TYPEERROR, t.text[0..<t.n])
+	with m.hold(e):
+		let o = at_of(e)
+		s_d_put(edit m, o, text_at(word_for(edit m, "code")), text_at(word_for(edit m, "CAP_DENIED")))
+		s_d_put(edit m, o, text_at(word_for(edit m, "reason")), text_at(word_for(edit m, "revoked" if gone else "not-granted")))
+		t.n = 0
+		put_part(edit t, "exact:")
+		put_part(edit t, name[0..<n])
+		s_d_put(edit m, o, text_at(word_for(edit m, "cap")), text_at(word_for(edit m, t.text[0..<t.n])))
+		let fixed = make_fixed(edit m, e, true) else: return Thrown.Thrown
+		let cell = low(m.h, o, 3)
+		if cell != 0: m.h.b[u64(cell) + 4..+4] as u32 = DENIED
+		return thrown_value(edit m, e)
+pub fn s_was_denied(edit m: Cage, x: u64) -> bool:
+	let r = body(edit m, x)
+	if r == 0 or header(m.h, r) != G_ERROR: return false
+	let cell = low(m.h, r, 3)
+	return cell != 0 and high_of(m.h, cell, 0) == DENIED

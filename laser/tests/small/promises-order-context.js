@@ -1,0 +1,13 @@
+// What an async context goes along with, and `await` at the top of the program. `sys.context` is what AsyncLocalStorage is made of here.
+const sys = globalThis.__sys ?? (() => { const s = new (process.getBuiltinModule("async_hooks").AsyncLocalStorage)(); return { context: (...a) => (a.length ? s.enterWith(a[0]) : s.getStore()) }; })();
+const S = { getStore: () => sys.context(), enterWith: (x) => sys.context(x), run(x, f) { const was = sys.context(); sys.context(x); try { return f(); } finally { sys.context(was); } } };
+const log = []; const L = (k) => log.push(k + "=" + (typeof S.getStore() === "object" ? JSON.stringify(S.getStore()) : S.getStore()));
+const junk = () => { const l = []; for (let i = 0; i < 50; i++) l.push({ i }); return l; };
+let go; const late = new Promise((yes) => { go = yes; });
+for (const k of ["a", "b"]) S.run({ k }, () => {
+  late.then(() => { junk(); L("then"); }); late.finally(() => { junk(); L("finally"); }); late.then(undefined, () => 0).then(() => L("second")); Promise.all([late, 1]).then(() => L("all")); (async () => { L("in"); await late; junk(); L("after"); await 1; L("after 2"); })(); (async () => { for await (const x of (async function* () { L("gen"); yield 1; await late; L("gen 2"); yield 2; })()) L("each"); })();
+  setTimeout(() => { junk(); L("timeout"); Promise.resolve().then(() => L("timeout then")); }, 0); queueMicrotask(() => L("job")); process.nextTick(() => L("tick")); ({ then(a) { L("then of its own"); a(1); } }); (async () => { await { then(a) { L("thenable"); a(1); } }; L("after thenable"); })();
+});
+S.run({ only: 1 }, () => { const p = new Promise((yes) => setTimeout(yes, 0)); p.then(() => L("only")); const q = new Promise((yes) => setTimeout(yes, 0)); q.then(undefined, undefined).then(() => L("nothing given")); (async () => { await p; L("list now"); })(); });
+L("top"); go(1); await late; L("top after"); await new Promise((yes) => S.run({ five: 5 }, () => setTimeout(() => { L("in timer"); yes(); }, 1))); L("top at the end");
+S.enterWith({ e: 1 }); L("entered"); await 0; junk(); L("still"); await S.run({ inner: 1 }, async () => { L("inner"); await 0; junk(); L("inner after"); }); L("outer"); try { await Promise.reject(new Error("x")); } catch (e) { L(e.message); } await { then(a) { junk(); setTimeout(() => { junk(); a(); }, 0); } }; const p = Promise.resolve(1); Object.defineProperty(p, "constructor", { get() { S.enterWith({ got: 1 }); junk(); return Promise; } }); await p; L("a getter went elsewhere"); await (async () => { await p; S.enterWith({ got: 2 }); await 0; })(); L("back"); S.enterWith({ e: 2 }); L("end"); setImmediate(() => { junk(); L("immediate"); console.log(log.join("\n")); });

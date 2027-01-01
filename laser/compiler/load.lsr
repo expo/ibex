@@ -1,0 +1,450 @@
+// Reads the notes of a training run (TYPES), and those of a trial run of the code that was compiled with them (LOST).
+use map
+use sort
+use text
+use ir
+use number
+use value
+use names
+use found
+use look
+use notes
+use builtin
+use same
+use alike
+
+fn real(t: u8[], x: Part) -> f64:
+	read w = t[x.from..<x.to]
+	if w == "inf": return inf
+	if w == "-inf": return -inf
+	let y = to_f64(w) else: nan
+	return y
+fn is_text(t: u8[], x: Part, what: u8[]) -> bool: return t[x.from..<x.to] == what
+fn part_number(t: u8[], x: Part, n: u32) -> u32: return t.number_or(t.piece(x, n, ':'), 0)
+fn symbol_now(t: u8[], x: Part, m: Same) -> u8[+]:      // `@12:34`, a symbol by the place that makes it, as it is now, or nothing if that isn't there any more
+	let a = m.now(t.number_or(t.piece(Part(from: x.from + 1, to: x.to), 0, ':'), 0), t.part_number(x, 1))
+	var r: u8[+]
+	if a.f == NONE: return r
+	r.add('@')
+	r.add_number(a.f)
+	r.add(':')
+	r.add_number(a.v)
+	return r
+
+// ---- a value
+
+fn made_now(p: Program, n: Notes, m: Same, t: u8[], x: Part) -> Made: // `O:12:34`. tag: 0 if that place isn't there any more
+	let tag = t[x.from]
+	let a = t.part_number(x, 1)
+	let b = t.part_number(x, 2)
+	let gone = Made(tag: 0, a: 0, b: 0)
+	match tag:
+		'F':
+			let f = m.func_now(b)
+			if f == NONE: return gone
+			let c = p.funcs[f].class
+			return Made(tag: 'C', a:, b: c) if n.old_note(c) != NONE else Made(tag:, a:, b: f)
+		'C', 'I':
+			let c = m.class_now(b)
+			if c == NONE: return gone
+			let plain = p.funcs[p.classes[c].ctor].sort & CLASS == 0 and n.old_note(c) == NONE
+			return Made(tag: 'X', a: 0, b: 0) if tag == 'I' and plain else Made(tag:, a:, b: c)
+		'T': return Made(tag:, a:, b:)
+		_:
+			let at = m.now(a, b)            // for an X: where it was first seen
+			if at.f != NONE: return Made(tag:, a: at.f, b: at.v)
+			return Made(tag:, a: 0, b: 0) if tag == 'X' else gone
+fn old_note(n: Notes, c: u32) -> u32:                   // its number, or NONE
+	if c == NONE: return NONE
+	for k, i in n.old:
+		if k.class == c: return i
+	return NONE
+fn note(edit w: Words, p: Program, n: Notes, m: Same, t: u8[]) -> Note: // the kinds as bits, whether fractions, NaN and -0 were among the numbers, whether there was more, both ends, how often, and the objects
+	let bits = u8(w.count(t) & 255)
+	let fractions = w.count(t) == 1
+	let nan = w.count(t) == 1
+	let nz = w.count(t) == 1
+	let more = w.count(t) == 1
+	let first = w.word(t)
+	let last = w.word(t)
+	let lo = t.real(first)
+	var hi = t.real(last)
+	var r = Note(is: prim(bits | BOOL if bits & BOOL != 0 else bits), more:, times: w.count(t))
+	// The next run has other numbers of the same sort. One that came close to the end of 32 bits goes on beyond it.
+	if lo >= 0 and hi > 1073741824 and hi <= HIGH32 and not fractions: hi = FAR
+	if bits & NUM != 0:
+		let whole = not nan and not nz
+		if fractions: r.is.num = any_number()
+		else if whole and lo >= 0 and hi <= HIGH32: r.is.num = lengths()
+		else if whole and lo >= LOW32 and hi <= HIGH32: r.is.num = int32()
+		else: r.is.num = number(-FAR, FAR, true, nan, nz)
+	while w.more():
+		let x = w.word(t)
+		let o = made_now(p, n, m, t, x)
+		if o.tag == 0:                          // something from a place that is not there any more can be anything
+			r.objs = []
+			r.more = true
+			return r
+		r.objs.add(o)
+	return r
+
+// ---- the lines
+
+fn held_now(t: u8[], x: Part, m: Same) -> HeldAs:       // `name:F:12:1`: what is on a prototype, and whether it only came after the first object
+	let is = t.piece(x, 2, ':')
+	var n: u64 = 0
+	for c in t[is.from..<is.to]: n = n <<% 4 | (u64(c -% '0') if c <= '9' else u64(c -% 'a' +% 10))
+	var h = HeldAs(name: 0, is: Held.Other, late: t.is_text(t.piece(x, 3, ':'), "1"))
+	let what = t.piece(x, 1, ':')
+	if t.is_text(what, "F") and m.func_now(u32(n)) != NONE: h.is = Held.Fun(m.func_now(u32(n)))
+	if t.is_text(what, "N"): h.is = Held.Val(num(just(of_bits(n))))
+	if t.is_text(what, "B"): h.is = Held.Val(prim(TRUE if n == 1 else FALSE))
+	if t.is_text(what, "U"): h.is = Held.Val(prim(NULL if n == 1 else UNDEF))
+	if t.is_text(what, "A"): h.is = Held.Acc
+	return h
+fn add_old(edit n: Notes, p: Program, m: Same, t: u8[], edit w: Words): // `proto CLASS PARENT …`
+	let was = w.count(t)
+	let up = w.word(t)
+	let c = m.class_now(was)
+	var k = OldNote(class: c, parent: NONE)
+	if t[up.from] != '-':
+		k.parent = m.class_now(t.number_or(up, 0))
+		if k.parent == NONE: return
+	if c == NONE or p.funcs[p.classes[c].ctor].class != c: return
+	while w.more():
+		let x = w.word(t)
+		let name = t.piece(x, 0, ':')
+		k.names.add([])
+		k.names[k.names.len - 1].add_all(t[name.from..<name.to])
+		k.held.add(held_now(t, x, m))
+	let i = n.old_note(c)
+	if i != NONE: n.old[i] = take(edit k)
+	else: n.old.add(take(edit k))
+fn class_before(a, b: OldNote) -> bool: return a.class < b.class
+fn sort_old(edit n: Notes):
+	var more = true                                 // one whose parent is none is none either
+	while more:
+		more = false
+		for i in 0..<n.old.len:
+			if n.old[i].parent == NONE or n.old_note(n.old[i].parent) != NONE: continue
+			n.old.remove(i)
+			more = true
+			break
+	sort_with(edit n.old, class_before)
+fn add_hung(edit n: Notes, m: Same, t: u8[], edit w: Words): // `hung CLASS`, or `hung CLASS SYMBOLS NAME …`
+	let c = m.class_now(w.count(t))
+	if c == NONE: return
+	if not w.more():
+		n.hung[c] = true
+		return
+	let some = w.word(t)
+	var l = Later(names: Map[u8[+], bool](), symbols: t.number_or(some, 3))
+	while w.more():
+		var x = w.word(t)
+		let acts = x.to > x.from and t[x.to - 1] == '!'
+		while x.to > x.from and t[x.to - 1] == '!': x.to -= 1
+		if not t.is_symbol(x):
+			l.names.set(t[x.from..<x.to], acts)
+			continue
+		let name = t.symbol_now(x, m)
+		if name.len > 0: l.names.set(name, acts)
+		else: l.symbols |= 3 if acts else 1
+	let i = n.added_to.entry(c)
+	n.added_to.entries[i].value = take(edit l)
+fn text_before(a, b: u8[+]) -> bool: return a < b
+fn add_pair(edit n: Notes, m: Same, t: u8[], edit w: Words): // `pair CLASS NAME`
+	let c = m.class_now(w.count(t))
+	let x = w.word(t)
+	if c == NONE: return
+	let i = n.pairs.entry(c)
+	edit l = n.pairs.entries[i].value
+	for y in l:
+		if y == t[x.from..<x.to]: return
+	l.add([])
+	l[l.len - 1].add_all(t[x.from..<x.to])
+	sort_with(edit l, text_before)
+fn prop_before(a, b: Entry[NotedProp, u32]) -> bool:
+	if a.key.class != b.key.class: return a.key.class < b.key.class
+	return a.key.v < b.key.v if a.key.v != b.key.v else a.key.name < b.key.name
+fn cap_before(a, b: Entry[NotedCap, u32]) -> bool: return a.key.f < b.key.f or a.key.f == b.key.f and a.key.i < b.key.i
+sum Bad: NotNotes
+
+fn add_note(edit n: Notes, p: Program, m: Same, t: u8[], edit w: Words) -> u32:
+	n.list.add(w.note(p, n, m, t))
+	return n.list.len - 1
+fn load_types(p: Program, first: Site[], edit marks: u8[], t: u8[], joins: bool) -> Notes or Bad:
+	var n = Notes()
+	n.hung.add_many(p.classes.len, false)
+	n.ran.add_many(p.funcs.len, false)
+	n.inner.add_many(p.funcs.len, false)
+	n.seen.add_many(marks.len, NONE)
+	var w = line_at(t, 0)
+	let begins = w.word(t)
+	if not t.is_text(begins, "functions"): return Bad.NotNotes
+	let many = w.count(t)
+	let m = find_same(p, t, w.end + 1, many)
+	var next = w.end + 1
+	for _ in 0..<many: next = line_at(t, next).end + 1
+	var proto = true                                // those lines come first
+	while next < t.len:
+		w = line_at(t, next)
+		next = w.end + 1
+		let from = w.at
+		let what = w.word(t)
+		if t.is_text(what, "proto"):
+			if proto: add_old(edit n, p, m, t, edit w)
+			continue
+		if proto: n.sort_old()
+		proto = false
+		if t[from] >= '0' and t[from] <= '9':
+			w.at = from
+			add_seen(edit n, p, m, first, t, edit w)
+		else: add_line(edit n, p, m, first, edit marks, t, what, edit w)
+	if proto: n.sort_old()
+	for x in n.ran: n.some = n.some or x
+	sort_with(edit n.fields.entries, prop_before)
+	sort_with(edit n.places.entries, prop_before)
+	sort_with(edit n.caps.entries, cap_before)
+	guess(edit n, p, first, edit marks)
+	if joins: n.join_arrays(p, first, marks)
+	find_inner(edit n, p, first, marks)
+	return n
+fn add_seen(edit n: Notes, p: Program, m: Same, first: Site[], t: u8[], edit w: Words):
+	let f = w.count(t)
+	let at = m.now(f, w.count(t))
+	if at.f == NONE: return
+	n.ran[at.f] = true
+	n.seen[first[at.f] + at.v] = add_note(edit n, p, m, t, edit w)
+fn add_line(edit n: Notes, p: Program, m: Same, first: Site[], edit marks: u8[], t: u8[], what: Part, edit w: Words):
+	if t.is_text(what, "hung"): return add_hung(edit n, m, t, edit w)
+	if t.is_text(what, "pair"): return add_pair(edit n, m, t, edit w)
+	if t.is_text(what, "field"): return add_field(edit n, p, m, t, edit w)
+	if t.is_text(what, "added") or t.is_text(what, "global"):
+		let x = w.word(t)
+		read name = t[x.from..<x.to]
+		if t.is_text(what, "global"): n.globals.set(name, true)
+		else if is_new(name): n.added.set(name, true)
+		return
+	if t.is_text(what, "pattern"): return           // for other stages
+	if t.is_text(what, "long"):
+		let cut = w.large(t)
+		let all = w.large(t)
+		n.cuts_much = cut *% 10 > all
+		return
+	let a = w.count(t)
+	let b = w.count(t)
+	if t.is_text(what, "cap"):
+		let f = m.func_now(a)
+		w.count(t)
+		w.count(t)
+		if f != NONE: n.caps.set(NotedCap(f:, i: b), add_note(edit n, p, m, t, edit w))
+		return
+	let at = m.now(a, b)
+	if at.f == NONE: return
+	let site = first[at.f] + at.v
+	if t.is_text(what, "odd"): marks[site] |= STRANGE
+	else if t.is_text(what, "cold"): marks[site] |= NEVER
+	else if t.is_text(what, "elem"): n.elems.set(site, add_note(edit n, p, m, t, edit w))
+	else if t.is_text(what, "key"): n.keys.set(site, add_note(edit n, p, m, t, edit w))
+	else if t.is_text(what, "names"):
+		var l: u8[+][+]
+		while w.more():
+			let x = w.word(t)
+			l.add([])
+			l[l.len - 1].add_all(t[x.from..<x.to])
+		let i = n.names.entry(site)
+		n.names.entries[i].value = take(edit l)
+	else if t.is_text(what, "place"):
+		let x = w.word(t)
+		w.count(t)
+		w.count(t)
+		if t.is_text(x, "__proto__"): return    // this gave an object another prototype, and no property
+		var k = NotedProp(class: at.f, v: at.v)
+		k.name.add_all(t[x.from..<x.to])
+		let i = add_note(edit n, p, m, t, edit w)
+		n.places.set(k, i)
+fn add_field(edit n: Notes, p: Program, m: Same, t: u8[], edit w: Words): // `field CLASS NAME 0 0 …`
+	let c = m.class_now(w.count(t))
+	let x = w.word(t)
+	if c == NONE or t.is_text(x, "__proto__"): return
+	var k = NotedProp(class: c, v: 0)
+	if t.is_symbol(x):
+		k.name = t.symbol_now(x, m)
+		if k.name.len == 0: return
+	else: k.name.add_all(t[x.from..<x.to])
+	w.count(t)
+	w.count(t)
+	let i = add_note(edit n, p, m, t, edit w)
+	n.fields.set(k, i)
+
+// ---- what follows from all of them
+
+fn name_got(f: Func, v: V) -> Name:                     // by a read of a property
+	match f.vals[v].op:
+		Get(n): return n
+		_: return NONE
+fn guess(edit n: Notes, p: Program, first: Site[], edit marks: u8[]): // properties that were not read in one place are taken to be what they were wherever else one of that name was read
+	var by = table(p.names.entries.len, NONE)
+	var all: Note[+]
+	for i in 0..<p.funcs.len:
+		for v in 0..<p.funcs[i].vals.len:
+			let at = n.seen[first[i] + v]
+			let name = name_got(p.funcs[i], v)
+			if at == NONE or name == NONE: continue
+			if by[name] == NONE:
+				by[name] = all.len
+				all.add(Note(is: none(), more: false, times: 0))
+			edit y = all[by[name]]
+			read x = n.list[at]
+			y.is.bits |= x.is.bits
+			y.is.num = either(y.is.num, x.is.num)
+			y.more = y.more or x.more
+			for o in x.objs:
+				if y.objs.len <= 8 and not has_made(y.objs, o): y.objs.add(o)
+	for edit y in all:
+		for o in y.objs: y.more = y.more or is_foreign(o)
+	for i in 0..<p.funcs.len:
+		if not n.ran[i]: continue
+		for v in 0..<p.funcs[i].vals.len:
+			let site = first[i] + v
+			let name = name_got(p.funcs[i], v)
+			if marks[site] & NEVER == 0 or name == NONE or by[name] == NONE: continue
+			read y = all[by[name]]
+			if y.more or y.objs.len > 8: continue
+			marks[site] &= ~NEVER
+			n.seen[site] = n.list.len
+			n.list.add(Note(is: y.is, objs: copy(y.objs), more: false, times: 0))
+			sort_made(edit n.list[n.list.len - 1].objs)
+fn find_inner(edit n: Notes, p: Program, first: Site[], marks: u8[]):
+	var more = true
+	while more:
+		more = false
+		for f, i in p.funcs:
+			if not n.ran[i] and not n.inner[i]: continue
+			for x, v in f.vals:
+				match x.op:
+					Fun(g):
+						if marks[first[i] + v] & NEVER == 0 or n.ran[g] or n.inner[g]: continue
+						n.inner[g] = true
+						more = true
+					_: pass
+
+// ---- a trial run
+
+fn kind_named(t: u8[], x: Part) -> Kind or Bad:         // `Lit(12,34)`
+	var end = x.from
+	while end < x.to and t[end] != '(': end += 1
+	var n: u32[4]
+	var many = 0
+	var at = end
+	while at < x.to and many < 4:
+		at += 1
+		let from = at
+		while at < x.to and t[at] != ',' and t[at] != ')': at += 1
+		n[many] = t.number_or(Part(from:, to: at), NONE)
+		if n[many] == NONE: continue
+		many += 1
+	read what = t[x.from..<end]
+	if what == "Err": return made(Sort.Err, 0, 0)
+	if many == 1:
+		if what == "Func": return made(Sort.Func, n[0], 0)
+		if what == "Class": return made(Sort.Class, n[0], 0)
+		if what == "Inst": return made(Sort.Inst, n[0], 0)
+		if what == "Ta": return made(Sort.Ta, n[0], 0)
+	if many == 2:
+		if what == "Lit": return made(Sort.Lit, n[0], n[1])
+		if what == "Arr": return made(Sort.Arr, n[0], n[1])
+		if what == "Cell": return made(Sort.Cell, n[0], n[1])
+		if what == "Map": return made(Sort.Map, n[0], n[1])
+		if what == "Set": return made(Sort.Set, n[0], n[1])
+		if what == "Sym": return made(Sort.Sym, n[0], n[1])
+	if many == 3 and what == "It":
+		var k = made(Sort.It, n[1], n[2])
+		k.a = n[0]
+		return k
+	return Bad.NotNotes
+fn as_made(k: Kind) -> Made:                            // how a note says that
+	match k.sort:
+		Func: return Made(tag: 'F', a: 0, b: k.n)
+		Class: return Made(tag: 'C', a: 0, b: k.n)
+		Inst: return Made(tag: 'I', a: 0, b: k.n)
+		Lit: return Made(tag: 'O', a: k.n, b: k.v)
+		Arr:
+			if k.v & PAIR == 0: return Made(tag: 'A', a: k.n, b: k.v)
+		Map: return Made(tag: 'M', a: k.n, b: k.v)
+		Set: return Made(tag: 'S', a: k.n, b: k.v)
+		Ta: return Made(tag: 'T', a: k.n, b: 0)
+		_: pass
+	return Made(tag: 'X', a: 0, b: 0)               // of no kind that the program has
+fn load_lost(edit n: Notes, first: Site[], edit marks: u8[], t: u8[]):
+	var next = 0
+	while next < t.len:
+		var w = line_at(t, next)
+		next = w.end + 1
+		let what = w.word(t)
+		if t.is_text(what, "gap"):              // an element that was not there often enough for it to pay to reckon with that
+			let times = w.count(t)
+			let f = w.count(t)
+			let v = w.count(t)
+			if f + 1 >= first.len or v >= first[f + 1] - first[f]: continue
+			let at = n.seen_at(first[f] + v)
+			let all = n.list[at].times if at != NONE else 0
+			if times >= 100 and u64(times) * 1000 > all: marks[first[f] + v] |= GAP
+		if t.is_text(what, "wide"): add_miss(edit n, first, edit marks, t, edit w)
+// `wide TIMES WHAT OF BITS LO HI FLAGS ODD KINDS NAME`, where `-` stands for nothing: a value that an object, a cell or a global was given although the analysis did
+// not expect it there. One such value makes an object lose its form, and all that uses the object later is slow, so there has to be room for it from the start.
+fn add_miss(edit n: Notes, first: Site[], edit marks: u8[], t: u8[], edit w: Words):
+	let times = w.count(t)
+	let what = w.word(t)
+	let of = w.word(t)
+	let bits = u8(w.count(t) & 255)
+	let first_num = w.word(t)
+	let last_num = w.word(t)
+	let whole = w.count(t) == 0
+	let odd = w.count(t) == 1
+	let kinds = w.word(t)
+	if not w.more(): return
+	let name = w.word(t)
+	if w.more(): return
+	var m = Miss(what: t[what.from], global: NONE, of: made(Sort.Odd, 0, 0), known: false, is: prim(bits), odd:, done: false)
+	m.name.add_all(t[name.from..<name.to])
+	if bits & NUM != 0:
+		let small = whole and t.real(first_num) >= LOW32 and t.real(last_num) <= HIGH32
+		m.is.num = int32() if small else any_number()
+	var from = kinds.from
+	while from < kinds.to:
+		var to = from
+		while to < kinds.to and t[to] != ';': to += 1
+		if not t.is_text(Part(from:, to:), "-"):
+			let k = t.kind_named(Part(from:, to:)) else: made(Sort.Odd, 0, 0)
+			m.objs.add(k)
+		from = to + 1
+	if m.what == 't': return take_back(edit n, first, edit marks, t, of, m, times)
+	if m.what == 'g': m.global = t.number_or(of, NONE)
+	else:
+		match t.kind_named(of):
+			Fine(k):
+				m.of = k
+				m.known = true
+			Failed: pass
+	n.misses.add(take(edit m))
+// What an operation gave in the trial run that compiled code could not go on with is added to what the training run has noted for it, so that the next build counts
+// on that, if it happened to more than a few.
+fn take_back(edit n: Notes, first: Site[], edit marks: u8[], t: u8[], of: Part, m: Miss, times: u32):
+	let f = t.number_or(t.piece(of, 0, ':'), NONE)
+	let v = t.number_or(t.piece(of, 1, ':'), NONE)
+	if f >= first.len - 1 or v >= first[f + 1] - first[f]: return
+	let at = n.seen_at(first[f] + v)
+	if at == NONE or u64(times) * 64 < n.list[at].times: return
+	edit x = n.list[at]
+	x.is.bits |= m.is.bits
+	x.is.num = either(x.is.num, m.is.num)
+	for k in m.objs:
+		if not has_made(x.objs, as_made(k)): x.objs.add(as_made(k))
+	let nameless = Made(tag: 'X', a: 0, b: 0)
+	if m.odd and not has_made(x.objs, nameless): x.objs.add(nameless)
+	marks[first[f] + v] |= TOOK
+fn has_made(l: Made[], x: Made) -> bool:
+	for y in l:
+		if x == y: return true
+	return false

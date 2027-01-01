@@ -1,0 +1,9 @@
+class A { constructor(private ...a: number[]) {} } console.log(new A(1));
+class A extends Object { constructor(readonly a = 1) { if (a) super(); } } console.log(new A());
+enum E { A = "x".length, B } console.log(E.B);
+enum E { A = "x", B } console.log(E.B);
+namespace N { export let a = 1; a = 2; } console.log(N.a);
+class A { m(private a: number) {} } console.log(new A());
+function f(public a: number) {} f(1);
+const f = (readonly a: number) => a; console.log(f(1));
+import a = Math.abs; console.log(a(-1));

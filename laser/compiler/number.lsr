@@ -1,0 +1,247 @@
+// The numbers that a value can be: a range, and what arithmetic makes of two of them.
+use ir
+
+const FAR: f64 = 9007199254740992.0                     // integers up to here are exact
+const START: f64 = 4503599627370496.0                   // integers that come from anything but counting have to be smaller, so that counting on from them stays exact
+const LOW32: f64 = -2147483648.0
+const HIGH32: f64 = 2147483647.0
+
+record Num:                                             // the numbers from `lo` to `hi`, if lo <= hi
+	lo, hi: f64
+	int: bool                                       // only integers, no further out than FAR
+	nan, nz: bool                                   // these are possible too: NaN, and -0
+sum Several: NotOne
+
+fn number(lo, hi: f64, int, nan, nz: bool) -> Num: return Num(lo:, hi:, int:, nan:, nz:)
+fn no_number() -> Num: return number(inf, -inf, true, false, false)
+fn any_number() -> Num: return number(-inf, inf, false, true, true)
+fn ints(lo, hi: f64) -> Num: return number(lo + 0.0, hi + 0.0, true, false, false)
+fn int32() -> Num: return ints(LOW32, HIGH32)
+fn lengths() -> Num: return ints(0, HIGH32)
+fn is_int(x: f64) -> bool: return x - trunc(x) == 0
+fn is_minus_zero(x: f64) -> bool: return x == 0 and bits(x) != 0
+fn just(x: f64) -> Num:                                 // only this one
+	var n = no_number()
+	n.nan = is_nan(x)
+	if n.nan: return n
+	return number(x + 0.0, x + 0.0, is_int(x) and abs(x) <= START, false, is_minus_zero(x))
+fn is_empty(n: Num) -> bool: return n.lo > n.hi and not n.nan
+fn one(n: Num) -> f64 or Several:                       // the only one it can be
+	if n.lo == n.hi and not n.nan and not n.nz: return n.lo + 0.0   // an end can be -0 although `nz` says that it is none of the numbers
+	if n.nan and n.lo > n.hi: return nan
+	return Several.NotOne
+fn spans(n: Num, x: f64) -> bool: return n.lo <= x and x <= n.hi and (not n.int or is_int(x))
+fn is_whole(n: Num) -> bool: return n.int and not n.nan and not n.nz // an integer and nothing else
+fn either(a, b: Num) -> Num: return number(min_number(a.lo, b.lo), max_number(a.hi, b.hi), a.int and b.int, a.nan or b.nan, a.nz or b.nz)
+fn is_endless(x: f64) -> bool: return abs(x) == inf
+
+// ---- what arithmetic gives
+
+fn fixed(n: Num) -> Num:
+	var r = n
+	if is_nan(r.lo):
+		r.lo = -inf
+		r.nan = true
+	if is_nan(r.hi):
+		r.hi = inf
+		r.nan = true
+	if r.int and (r.lo < -START or r.hi > START): r.int = false
+	return r
+fn is_small(n: Num) -> bool: return n.lo >= -1024 and n.hi <= 1024
+// Integers that step by a small constant stay integers: a run would need more than 2^42 steps to get from START to FAR, and fuel
+// stops it long before. The difference of two integers is no further out than they are.
+fn counted(n, a, b: Num) -> Num:
+	let apart = a.lo >= 0 and b.hi <= 0 or a.hi <= 0 and b.lo >= 0
+	if a.int and b.int and (is_small(a) or is_small(b) or apart): return number(max_number(n.lo, -FAR), min_number(n.hi, FAR), true, n.nan, n.nz)
+	return fixed(n)
+fn ends_at(n: Num, x: f64) -> bool: return n.lo == x or n.hi == x
+fn plus(a, b: Num) -> Num:
+	let x = a.one() else: return plus_many(a, b)
+	let y = b.one() else: return plus_many(a, b)
+	return just(x + y)
+fn plus_many(a, b: Num) -> Num:
+	let nan = a.nan or b.nan or ends_at(a, inf) and ends_at(b, -inf) or ends_at(a, -inf) and ends_at(b, inf)
+	return number(a.lo + b.lo, a.hi + b.hi, a.int and b.int, nan, a.nz and b.nz).counted(a, b)
+// The sum of integers that could get too far out to be exact, as when a program adds up lengths. It is taken to stay an integer, and
+// compiled code looks whether it does.
+fn kept(a, b, sum: Num) -> Num:
+	if a.lo <= a.hi and b.lo <= b.hi and a.int and b.int and not a.nan and not b.nan and not sum.int and not sum.nan:
+		return number(max_number(sum.lo, -START), min_number(sum.hi, START), true, sum.nan, sum.nz)
+	return sum
+fn minus(a: Num) -> Num:
+	let x = a.one() else: return number(-a.hi, -a.lo, a.int, a.nan, a.spans(0))
+	return just(-x)
+fn less(a, b: Num) -> Num:                              // a - b
+	let x = a.one() else: return less_many(a, b)
+	let y = b.one() else: return less_many(a, b)
+	return just(x - y)
+fn less_many(a, b: Num) -> Num:
+	var p = a
+	var q = minus(b)
+	p.nz = false
+	q.nz = false
+	var r = plus(p, q)
+	r.nz = a.nz and b.spans(0)
+	return r
+fn low(c: f64[4]) -> f64: return min_number(min_number(min_number(min_number(inf, c[0]), c[1]), c[2]), c[3])
+fn high(c: f64[4]) -> f64: return max_number(max_number(max_number(max_number(-inf, c[0]), c[1]), c[2]), c[3])
+fn times(a, b: Num) -> Num:
+	let x = a.one() else: return times_many(a, b)
+	let y = b.one() else: return times_many(a, b)
+	return just(x * y)
+fn times_many(a, b: Num) -> Num:
+	var c: f64[4] = [a.lo * b.lo, a.lo * b.hi, a.hi * b.lo, a.hi * b.hi]
+	var nan = a.nan or b.nan or a.spans(0) and (is_endless(b.lo) or is_endless(b.hi)) or b.spans(0) and (is_endless(a.lo) or is_endless(a.hi))
+	for edit x in c:
+		nan = nan or is_nan(x)
+		if is_nan(x): x = 0
+	let int = a.int and b.int
+	// A zero with a negative number, or two tiny numbers of different signs, give -0.
+	let signs = a.lo < 0 and b.hi >= 0 or b.lo < 0 and a.hi >= 0
+	let zeros = a.spans(0) and b.lo < 0 or b.spans(0) and a.lo < 0
+	let nz = (zeros if int else signs) or a.nz or b.nz
+	return number(min_number(low(c), 0) if nan else low(c), max_number(high(c), 0) if nan else high(c), int, nan, nz).fixed()
+fn over(a, b: Num) -> Num:                              // a / b
+	let x = a.one() else: return over_many(a, b)
+	let y = b.one() else: return over_many(a, b)
+	return just(x / y)
+fn over_many(a, b: Num) -> Num:
+	if b.lo > 0 and not b.nz and is_finite(a.lo) and is_finite(a.hi):
+		let c: f64[4] = [a.lo / b.lo, a.lo / b.hi, a.hi / b.lo, a.hi / b.hi]
+		return number(low(c), high(c), false, a.nan or b.nan, a.nz or a.lo < 0)
+	var r = any_number()
+	if a.lo >= 0 and b.lo >= 0 and not a.nz and not b.nz: r.lo = 0
+	return r
+fn rest(a, b: Num) -> Num:                              // a % b
+	let x = a.one() else: return rest_many(a, b)
+	let y = b.one() else: return rest_many(a, b)
+	return just(x % y)
+fn rest_many(a, b: Num) -> Num:
+	let int = a.int and b.int
+	let m = max_number(abs(b.lo), abs(b.hi)) - (1.0 if int else 0.0)
+	let lo = max_number(-m, a.lo) if a.lo < 0 else 0.0
+	let hi = min_number(m, a.hi) if a.hi > 0 else 0.0
+	return number(lo, hi, int, a.nan or b.nan or b.spans(0) or b.nz or is_endless(a.lo) or is_endless(a.hi), a.lo < 0 or a.nz)
+fn power(x, y: Num) -> Num:
+	let a = x.one() else: return power_many(x, y)
+	let b = y.one() else: return power_many(x, y)
+	if b == 1: return just(a)
+	if b == 2: return just(a * a)
+	if a == 2 and is_int(b): return just(power_of_two(b))
+	return power_many(x, y)
+fn power_many(x, y: Num) -> Num:
+	var r = any_number()
+	if y.one() == 2.0:
+		r = times(x, x)
+		r.lo = max_number(r.lo, 0)
+		r.nz = false
+	else if x.lo >= 0 and not x.nz:
+		r.lo = 0
+		r.nz = false
+	return r
+fn power_of_two(n: f64) -> f64:                         // for an integer
+	if n > 1023: return inf
+	if n < -1074: return 0
+	if n < -1022: return of_bits(u64(1) << u32(n + 1074))
+	return of_bits(u64(n + 1023) << 52)
+fn to_int32(n: Num) -> Num:                             // what a bit operation makes of it
+	var r = n
+	r.nz = false
+	return r if n.int and not n.nan and n.lo >= LOW32 and n.hi <= HIGH32 else int32()
+fn down(x: f64) -> f64: return floor(x)
+fn up(x: f64) -> f64: return ceil(x)
+fn cut(x: f64) -> f64: return trunc(x)
+fn half_up(x: f64) -> f64: return floor(x) + 1 if x - floor(x) >= 0.5 else floor(x) // as Math.round does it
+fn rounded_by(n: Num, f: fn(f64) -> f64) -> Num:        // to an integer, up, down or towards zero
+	if n.int: return n
+	return number(f(n.lo) + 0.0, f(n.hi) + 0.0, true, n.nan, n.nz or f(-0.4) == 0 and n.lo < 0 and n.hi > -1).fixed()
+const UP: f64[7] = [0, 1, 255, 65535, 2147483647, 4294967295, 9007199254740992]
+const DOWN: f64[4] = [0, -1, -2147483648, -9007199254740992]
+fn stretched(n, old: Num) -> Num:                         // after a value has changed often, jump to the next round bound, so that the analysis ends
+	var r = n
+	if n.hi > old.hi:
+		r.hi = inf if not n.int else FAR
+		if n.int:
+			for t in UP:
+				if t < n.hi: continue
+				r.hi = t
+				break
+	if n.lo < old.lo:
+		r.lo = -FAR if n.int else 0.0 if n.lo >= 0 else -inf
+		if n.int:
+			for t in DOWN:
+				if t > n.lo: continue
+				r.lo = t
+				break
+	return r
+
+sum Sure: Yes, No, Maybe
+fn sure(is: bool) -> Sure: return Sure.Yes if is else Sure.No
+fn flipped(s: Sure) -> Sure:
+	match s:
+		Yes: return Sure.No
+		No: return Sure.Yes
+		Maybe: return Sure.Maybe
+fn compared(a: Num, how: Bin, b: Num) -> Sure:          // is it certain to hold, or certain not to?
+	let real = not a.nan and not b.nan
+	match how:
+		Lt: return Sure.Yes if real and a.hi < b.lo else Sure.No if a.lo >= b.hi else Sure.Maybe
+		Le: return Sure.Yes if real and a.hi <= b.lo else Sure.No if a.lo > b.hi else Sure.Maybe
+		Gt: return compared(b, Bin.Lt, a)
+		Ge: return compared(b, Bin.Le, a)
+		SEq, Eq:
+			if a.lo > b.hi or b.lo > a.hi: return Sure.No
+			return Sure.Yes if real and a.lo == a.hi and b.lo == b.hi and a.lo == b.lo else Sure.Maybe
+		SNe, Ne: return flipped(compared(a, Bin.SEq, b))
+		_: return Sure.Maybe
+
+// ---- laws. `holds` is what all of this means
+
+fn holds(n: Num, x: f64) -> bool: return n.nan if is_nan(x) else n.nz and n.spans(0) if is_minus_zero(x) else n.spans(x)
+fn tidy(edit n: Num):                                   // what a law is given is what the analysis has: a range, or nothing
+	n = fixed(n)
+	if n.lo > n.hi: n = number(inf, -inf, true, n.nan, n.nz)
+	if n.int and n.lo <= n.hi:
+		n.lo = ceil(n.lo) + 0.0
+		n.hi = floor(n.hi) + 0.0
+		if n.lo > n.hi: n = no_number()
+law join_holds_what_either_holds(a, b: Num, x: f64):
+	if a.holds(x) or b.holds(x): assert either(a, b).holds(x)
+law sums_are_held(a, b: Num, x, y: f64):
+	if not a.holds(x) or not b.holds(y): return
+	assert plus(a, b).holds(x + y)
+	assert less(a, b).holds(x - y)
+law products_are_held(a, b: Num, x, y: f64):
+	if not a.holds(x) or not b.holds(y): return
+	assert times(a, b).holds(x * y)
+law quotients_are_held(a, b: Num, x, y: f64):
+	if not a.holds(x) or not b.holds(y): return
+	assert over(a, b).holds(x / y)
+law rests_are_held(a, b: Num, x, y: f64):
+	if not a.holds(x) or not b.holds(y): return
+	assert rest(a, b).holds(x % y)
+law negatives_and_squares_are_held(a: Num, x: f64):
+	if not a.holds(x): return
+	assert minus(a).holds(-x)
+	assert power(a, just(2)).holds(x * x)
+law rounding_is_held(a: Num, x: f64):
+	if not a.holds(x): return
+	assert a.rounded_by(down).holds(floor(x))
+	assert a.rounded_by(up).holds(ceil(x))
+	assert a.rounded_by(half_up).holds(half_up(x) if x != 0 and x - x == 0 else x)
+law widening_holds_more_and_ends(old: Num, more: Num[]):
+	var n = old
+	var many = 0
+	for m in more:
+		let next = either(n, m)
+		if next == n: continue
+		let wide = stretched(next, n)
+		assert either(wide, next) == wide
+		if wide.lo != n.lo or wide.hi != n.hi: many += 1
+		n = wide
+	assert many <= 16
+law comparing_agrees(a, b: Num, x, y: f64):
+	if not a.holds(x) or not b.holds(y): return
+	if compared(a, Bin.Lt, b) != Sure.Maybe: assert compared(a, Bin.Lt, b) == sure(x < y)
+	if compared(a, Bin.Le, b) != Sure.Maybe: assert compared(a, Bin.Le, b) == sure(x <= y)
+	if compared(a, Bin.SEq, b) != Sure.Maybe: assert compared(a, Bin.SEq, b) == sure(x == y)

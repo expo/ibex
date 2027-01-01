@@ -1,0 +1,170 @@
+// What the analysis has found, for the stages behind it. `report.lsr` goes through all of it.
+use map
+use ir
+use number
+use value
+use sets
+use names
+
+type C = u32                                            // the number of a copy of a function
+type Place = u32                                        // of a value in a copy: `copies[c].at + v`
+type Site = u32                                         // of a value in the program: `first[f] + v`
+type Why = u32                                          // of a message, in `says`. 0 is none
+
+// What an object is. All that one place in the program makes are one.
+sum Sort:
+	Native, Func, Class,                            // n: the name, the function, the class
+	Inst,                                           // n: the class
+	Lit, Arr,                                       // an object literal and an array. From here on, if nothing else is said, n and v are the function and the place that makes it
+	Ta,                                             // a typed array. n: which one of KINDS
+	Cell, Err,                                      // a variable that functions share. An error
+	Map, Set, It,                                   // It: an iterator over one of these. a: its keys, its values or both
+	Sym, Re,                                        // a symbol, a regular expression. a, b: its text and flags
+	Any,                                            // any object at all, for what nobody can foresee. Only the interpreter looks into those
+	Odd                                             // one that only the interpreter makes and looks into
+record Kind:
+	sort: Sort
+	n: u32
+	v: V
+	a, b: Name
+fn made(sort: Sort, n: u32, v: V) -> Kind: return Kind(sort:, n:, v:, a: 0, b: 0)
+fn bit(sort: Sort) -> u32: return 1 << u32(sort)        // for sets of objects, which know what sorts they have
+const NATIVES = 1 << 0
+const FUNCS = 1 << 1
+const CLASSES = 1 << 2
+const INSTS = 1 << 3
+const LITS = 1 << 4
+const ARRS = 1 << 5
+const TAS = 1 << 6
+const CELLS = 1 << 7
+const ERRS = 1 << 8
+const MAPS = 1 << 9
+const SETS = 1 << 10
+const ITS = 1 << 11
+const SYMS = 1 << 12
+const RES = 1 << 13
+const ANYS = 1 << 14
+const ODDS = 1 << 15
+const PAIR = 0x80000000                                 // in `v` of an array: the second one made at that place, such as each pair of `map.entries()`
+
+// What the kinds of typed arrays hold
+const KINDS: u8[20][9] = ["Int8Array", "Uint8Array", "Uint8ClampedArray", "Int16Array", "Uint16Array", "Int32Array", "Uint32Array", "Float32Array", "Float64Array"]
+const SIZES: u8[] = [1, 1, 1, 2, 2, 4, 4, 4, 8]
+fn elem_of(kind: u32) -> Num:
+	match kind:
+		0: return ints(-128, 127)
+		1, 2: return ints(0, 255)
+		3: return ints(-32768, 32767)
+		4: return ints(0, 65535)
+		5: return int32()
+		6: return ints(0, 4294967295)
+		_: return any_number()
+
+record Prop:
+	is: Value
+	absent: bool                                    // it can be missing
+record Obj:
+	kind: Kind
+	props: Map[Name, Prop]                          // in the order in which they came
+	elem: Value                                     // what an array, a cell, a Map or a dictionary holds, or what an iterator gives
+	key: Value                                      // the keys of a Map or Set
+	caps: Value[+]                                  // what a function captures
+	pairs: Name[+]                                  // properties of an instance that can have a getter or setter of their own. Compiled code asks for those
+	parent: O                                       // of a class, or NONE
+	// An object literal starts as a record with fixed names and an array literal as a row of values of different types, which are both kept in `props`.
+	// The first use that needs more makes it a dictionary or an array: `general`.
+	general: bool
+	mixed: bool                                     // the order of the properties is not always the same
+	bare: bool                                      // made without a prototype
+	raw: bool                                       // instances that `Object.create` makes of the prototype of a class. No constructor has given those anything
+	wild: bool                                      // the program does something with it that compiled code has no form for. What is known about it is only good for guessing
+
+// What a copy of a function is for: one of these for each argument, and one for `this`.
+sum Way:
+	U, I, D, N, B,                                  // undefined, an integer, a number, a number or undefined, true or false
+	F(o: O), T(text: Name),                         // this object, this text
+	O, A,                                           // objects, anything
+	G,                                              // the general copy, which takes anything
+	Each                                            // the last one of a copy that gets what `...rest` would hold as arguments of its own
+record Target:
+	obj: O
+	copy: C
+	fast: C                                         // the one for when a number turns out to be an integer, or NONE
+record Built:                                           // a built-in function that a call can reach
+	name: Name
+	this, out: Value
+	calls: Target[+]                                // callbacks
+	bad: Why                                        // it is not supported here, but the call has other targets, so only getting to it is a problem
+record By:
+	obj: O
+	to: Target
+record Call:
+	targets: Target[+]
+	natives: Built[+]
+	by: By[+]                                       // for accessors: which function each kind of object uses
+	shift, apply, each: bool                        // it is `f.call(…)` or `f.apply(…)`, and the second one with what is in the list as arguments
+record Copy:
+	f: F
+	key: Way[+]
+	this, rest, gives: Value
+	params: Value[+]                                // with Way.Each more than the function has
+	general: bool                                   // it takes anything. It came after everything else was known, and changes nothing about that
+	at: Place                                       // where its values begin in `vals`
+	blocks: u32                                     // and its blocks in `went`
+	calls: Map[V, Call]
+
+record Took:                                            // compiled code does an operation if this value is one of these, and the interpreter if not
+	v: V
+	is: Value
+record Said:
+	error, ask: Why                                 // what compiled code cannot do, so it hands over there. What the interpreter does for it, which goes on with the result
+record GlobalIs:
+	is: Value
+	unset: bool                                     // something may read it before it is set
+	soft: bool                                      // it can take on another form at any time
+	early: bool                                     // a function can set it before the main program does
+
+sum Held: Fun(f: F), Val(is: Value), Acc, Other         // on a prototype: a function of the program, a value that is always the same, a getter or setter, something else
+record HeldAs:
+	name: Name
+	is: Held
+	late: bool                                      // it only came after the first object was there
+record Old:                                             // a function that the program uses as a class
+	class: u32
+	parent: u32                                     // or NONE
+	first: u32                                      // the number of the first thing it holds, over all of these classes
+	held: HeldAs[+]
+record PropOf:
+	obj: O
+	name: Name
+
+const EXEC = 1                                          // in `went`: the program can get to this block
+const LEFT = 2                                          // and from there to the first, second and third block of `after`: LEFT << i
+const HIDES = 1                                         // in `sites`: a field is declared without a value, and nothing ever sees that
+const ONCE = 2                                          // what this makes is made only once
+
+record Found:
+	names: Names                                    // those of the program, and then new ones
+	sets: Sets
+	says: Map[u8[+], bool]
+	objs: Obj[+]
+	globals: GlobalIs[+]
+	copies: Copy[+]                                 // the first one is the main program
+	vals: Value[+]                                  // by Place
+	said: Said[+]                                   // by Place
+	went: u8[+]                                     // by `copies[c].blocks + b`
+	fast: Map[Place, Took[+]]
+	trusts: Map[Place, Value]                       // loads that can give more than the training run has seen, with all that they can. Compiled code looks at what comes
+	lates: Map[Place, u32[+]]                       // what an operation takes from a prototype that need not be there from the start
+	direct: Map[Place, u32]                         // reads of a method from the prototype itself, with the class
+	first: Site[+]                                  // by function
+	sites: u8[+]                                    // HIDES, ONCE
+	of_native: Map[PropOf, Value]                   // what a property of a built-in object or function is
+	given: Map[F, Name]                             // functions that get their names from a literal with computed ones
+	dynamic: Map[Name, bool]                        // names of global variables that the program sets as properties
+	shared: Map[Name, Kind]                         // symbols that the program asks for by a name
+	old: Old[+]                                     // sorted by class
+	failed: bool                                    // the result cannot be relied on
+	softs: bool                                     // objects can take on another form while compiled code goes on, so it has to look each time
+	bigs: bool                                      // the program can have big integers
+	joins: bool                                     // arrays that turn up together get one kind

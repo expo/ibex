@@ -1,0 +1,1109 @@
+// Promises and all that waits for them: their functions, async functions and async generators from one step to the next, and the loop that gives
+// everything its turn. The queues and timers are in jobs.lsr.
+//
+// A promise remembers its only reaction in place, if that has no more than one thing beside its target: a function or an async context. A list comes with
+// the second one. An `await` makes no functions, and neither does Promise.all as long as promises are as they were from the start: `usual`.
+// Both ways have to give the same in the same number of turns, so each `add` here stands for a job of the standard.
+//
+// Who holds what (RULE.md):
+// 1. `go` holds what its job is for, `s_async` its function and `s_await_here` its promise. An async function that runs or waits leads to its promise.
+// 2. The functions of runtime.lsr hold what they are handed while something of the program runs, `call` the arguments too, and `gen_run` what it hands on.
+//    A function of ours that is handed over leads to what it carries. `resolve` holds its promise. So most of what is new needs nothing more.
+// 3. `capability`, `then_with` and `resolved_by` leave on the stack what their callers still need. Those are built-in functions, which may do so, and `many`, which lets go in each turn.
+use cage
+use limits
+use heap
+use dict
+use props
+use loop
+use names
+use runtime
+use objects
+use iter as i
+use world as realm
+use jobs
+use resume
+held self, at                                           // of a built-in function that a program calls. What else C holds is said in each function
+
+extern fn jobs_def(which: u32) -> plain u64: quiet       // one of the functions of C below: an address
+extern fn jobs_outside(edit m: Cage, what: u32) -> bool         // files and the network: see below. FILES_GIVE and NET_GIVE call the program
+extern fn jobs_rest(edit m: Cage, ms: f64, busy: bool) -> bool          // waits so long, or for what is outside. false: the program was stopped
+extern fn jobs_uncaught(edit m: Cage)                  // what was thrown ends the program: it says so, and nobody can catch that any more
+extern fn jobs_stuck()                                  // an `await` at the top of the program that nothing can end any more
+const YES = 0                                           // which function: these settle a promise
+const NO = 1
+const TAKE_BOTH = 2                                     // gets the two functions of a promise of another class
+const AFTER_YES = 3                                     // what `finally` hands to a `then` of the program
+const AFTER_NO = 4
+const HAND_ON = 5
+const THROW_ON = 6
+const ONE_YES = 7                                       // for one of the elements of Promise.all and the like
+const ONE_NO = 8
+const FILES_BUSY = 0
+const FILES_GIVE = 1
+const NET_BUSY = 2
+const NET_GIVE = 3
+const NET_LOOK = 4
+
+record Promise:                                         // struct PState in vm.h. It lies right behind the object
+	hdr: u32
+	state, called: u16                                  // called: one of the two functions for it was
+	list, handled: u32                                  // handled: 1 if somebody waits, in the next two bits what `list` is, and from the ninth on one more than the kind of the only reaction
+	value: u64                                          // or the target of that reaction
+const OPEN = 0
+const KEPT = 1
+const BROKEN = 2
+const IS_YES = 1                                        // `list` is the function for a value, or the one for a failure. Else it is the context, or 0
+const IS_NO = 2
+record Reaction: yes, no, to, ctx, kind: u64            // in a list, one behind the other
+record Native: hdr, props: u32, def, x: u64, fast, by: u32      // struct Nat in vm.h
+record Sleeper:                                         // struct GState in hand.h, without its registers
+	hdr, nregs, fn_, pc, state, kind, obj, queue, at, over: u32
+const WAITS = 0                                         // GEN_WAITING and so on
+const RUNS = 1
+const IS_OVER = 2
+const RETURNS = 16                                      // an async generator that waits for what it returns
+const STARTED_BIT = 256
+const IS_ASYNC = 32
+const NEXT = 0
+const THROW = 1
+const RETURN = 2
+record Cap: p, yes, no: u64                             // a promise and what settles it. yes: HOLE for an ordinary one, which needs no functions for that
+record Many:                                            // what all elements of Promise.all and the like share, as a list
+	hdr, len, cap, data: u32
+	p, yes, no, values: u64
+	left, plain what: u64
+const ALL = 0
+const SETTLED = 1
+const FIRST_KEPT = 2
+const RACE = 3
+record One:                                             // for an element whose promise is none like all others, as a list
+	hdr, len, cap, data: u32
+	all, place, done: u64
+
+inline fn at_promise(m: Cage, r: u32) -> Promise: return m.h.b[u64(r) + 32..+24] as Promise
+inline fn is_open(m: Cage, r: u32) -> bool:
+	read p = m.h.b[u64(r) + 32..+24] as Promise
+	return p.state == OPEN
+inline fn catch_it(edit m: Cage) -> u64 or Thrown:      // what was thrown, unless nobody may catch that: the end of the program, of its time or its fuel
+	read run = m.h.b[RUN..+248] as Run
+	if run.unwind != 1: return Thrown.Thrown
+	return caught(edit m)
+inline fn or_undefined(m: Cage, x: u64) -> u64: return x if callable(m, x) else UNDEFINED
+fn native(edit m: Cage, which: u32, x: u64) -> u64:     // a new function of ours that carries x with it
+	let r = room(edit m, 32)
+	edit f = m.h.b[r..+32] as Native
+	f = Native(hdr: G_NATIVE, props: 0, def: jobs_def(which), x:, fast: 0, by: 0)
+	return text_at(r)
+inline fn carried(m: Cage) -> u64: return word(m.h, high_of(m.h, WORLD, 4), 2)      // the x of the one that is being called
+inline fn a_list(edit m: Cage, xs: u64[3]) -> u32:      // one that only we see, with its three elements right behind its head
+	let l = room(edit m, 40)
+	edit o = m.h.b[l..+16] as Obj
+	o = Obj(hdr: G_ARR, n: 3, a: 3, b: l +% 16)
+	edit to = m.h.b[l +% 16..+24] as u64[3]
+	to = xs
+	return l
+inline fn own_word(m: Cage, l, k: u32) -> u64: return word(m.h, l +% 16, k) held by l       // only an empty place of such a list is ever filled
+
+// ---- whether promises are as they were from the start
+
+fn look_again(edit m: Cage):                            // some prototype has changed
+	quiet                                               // own_at runs something only for a proxy, and these three are built in
+	ships
+	for k in [I_PROMISE, I_CPROMISE, I_OBJECT]: watch(edit m, built(m.h, k))
+	let proto = body(edit m, text_at(built(m.h, I_PROMISE)))                 // the collector always marks what is built in
+	let maker = body(edit m, text_at(built(m.h, I_CPROMISE)))
+	let plain = not has_then(edit m, body(edit m, text_at(built(m.h, I_OBJECT))))
+	var p = Own()
+	let as_made = own_at(edit m, text_at(maker), symbol_key(m, SY_SPECIES), edit p) else: false
+	let ctor = own_data(edit m, proto, T_constructor)
+	let then = own_data(edit m, proto, T_then)
+	edit l = m.h.b[STATE..+416] as Later
+	l.epoch = epoch(m.h)
+	l.plain = u8(plain)
+	l.usual = u8(as_made and p.flags & F_ACC != 0 and p.get == l.species and ctor == text_at(built(m.h, I_CPROMISE)) and then == text_at(l.first_then))
+fn has_then(edit m: Cage, r: u32) -> bool:              // itself. It is no proxy, so nothing of the program runs
+	quiet
+	var p = Own()
+	let has = own_at(edit m, text_at(r), text_at(T_then), edit p) else: true
+	return has
+inline fn known(edit m: Cage):
+	read l = m.h.b[STATE..+416] as Later
+	if guess(l.epoch != epoch(m.h)): look_again(edit m)
+inline fn first_then(m: Cage) -> u64:                   // what `then` of a promise was at the start
+	read l = m.h.b[STATE..+416] as Later
+	return text_at(l.first_then)
+inline fn as_usual(edit m: Cage) -> bool:
+	known(edit m)
+	read l = m.h.b[STATE..+416] as Later
+	return l.usual != 0
+inline fn is_promise(m: Cage, r: u32) -> bool: return r != 0 and low(m.h, r, 0) == G_PROMISE
+// A promise without anything of its own, if all of them are as usual.
+inline fn is_usual(edit m: Cage, r: u32) -> bool:
+	return is_promise(m, r) and high_of(m.h, r, 0) == 0 and high_of(m.h, r, 2) & 0xfffffff8 == built(m.h, I_PROMISE) and as_usual(edit m)
+// Whether an object is sure to have no `then`, not even one that would have to be asked for. For all but dictionaries this is remembered by their header.
+fn no_then(edit m: Cage, r: u32) -> bool:
+	let h = low(m.h, r, 0)
+	if h == G_OBJ and high_of(m.h, r, 2) & 0xfffffff8 == built(m.h, I_OBJECT):
+		known(edit m)
+		read l = m.h.b[STATE..+416] as Later
+		return l.plain != 0 and prop_find(m, r, text_at(T_then)) < 0
+	read k = m.kinds[h & 0xfffff]
+	// Lists and binary data have nothing by that name as long as they have no properties beside their elements.
+	let bare = k.what == K_ROW or k.what == K_ARR and k.form != 2 or k.what == K_TA and (k.mine != 0 or low(m.h, r, 2) == 0)
+	if not bare and (k.mine == 0 or k.what != K_REC): return false
+	let place = STATE +% 136 +% (h & 31) *% 8
+	if word(m.h, place, 0) == u64(epoch(m.h)) << 32 | u64(h): return true
+	return no_then_at_all(edit m, r, place)
+fn no_then_at_all(edit m: Cage, r, place: u32) -> bool:
+	ships
+	let k = layout(m, low(m.h, r, 0))
+	if k.what == K_REC:
+		for j in 0..<k.n:
+			if slot_at(m, k.slots +% j).name == T_then: return false
+	var p = above_of(edit m, r)
+	for _ in 0..<40:
+		if p == 0:
+			let now = u64(epoch(m.h)) << 32
+			set(edit m.h, place, now | low(m.h, r, 0))
+			return true
+		if m.kinds[low(m.h, p, 0) & 0xfffff].what == K_PROXY or has_then(edit m, p): return false
+		let next = above_of(edit m, p)                // first, since `watch` can move p to another place, and C looks for no parent there
+		watch(edit m, p)
+		p = next
+	return false
+
+// ---- promises
+
+inline fn promise_with(edit m: Cage, proto: u32, state: u16, x: u64) -> u32:
+	let r = room(edit m, 56)
+	edit o = m.h.b[r..+32] as Dict
+	o = Dict(hdr: G_PROMISE, len: 0, cap: 0, data: Entries(at: r +% 32), live: 0, proto:, slot: r +% 32, inner: 0)
+	edit p = m.h.b[u64(r) + 32..+24] as Promise
+	p = Promise(hdr: G_PSTATE, state:, called: 0, list: 0, handled: 0, value: x)
+	return r
+inline fn new_promise(edit m: Cage) -> u32: return promise_with(edit m, built(m.h, I_PROMISE), OPEN, UNDEFINED)
+inline fn new_kept(edit m: Cage, x: u64) -> u32: return promise_with(edit m, built(m.h, I_PROMISE), KEPT, x)
+
+// Says what is to happen when a promise is settled. yes, no: functions, or undefined to hand on what it is settled with.
+fn when(edit m: Cage, r: u32, yes, no, to: u64, kind: u32):
+	edit p = m.h.b[u64(r) + 32..+24] as Promise
+	let ctx = context(m)
+	if p.state != OPEN:
+		p.handled |= 1
+		return add(edit m, JOBS, Job(f: yes if p.state == KEPT else no, x: p.value, to:, ctx:, kind:, ok: u32(p.state == KEPT)))
+	if p.handled < 2 and p.list == 0 and u32(yes != UNDEFINED) + u32(no != UNDEFINED) + u32(ctx != UNDEFINED) <= 1:
+		p.list = ref(yes | no | ctx)
+		p.handled = 1 | (u32(yes != UNDEFINED) | u32(no != UNDEFINED) << 1) << 1 | (kind +% 1) <<% 8
+		p.value = to
+		return
+	let l = i_list(edit m, 10) if p.handled > 1 or p.list == 0 else p.list
+	if p.handled > 1:
+		let one = only(p.handled, p.list, p.value)
+		p.value = UNDEFINED
+		react_in(edit m, l, one)
+	p.handled = 1
+	p.list = l
+	react_in(edit m, l, Reaction(yes:, no:, to:, ctx:, kind:))
+inline fn only(handled, list: u32, to: u64) -> Reaction:        // the reaction that is kept in place
+	let what = handled >> 1 & 3
+	let it = text_at(list)
+	return Reaction(yes: it if what == IS_YES else UNDEFINED, no: it if what == IS_NO else UNDEFINED, to:, ctx: it if what == 0 else UNDEFINED, kind: u64((handled >> 8) -% 1))
+fn react_in(edit m: Cage, l: u32, x: Reaction):
+	for y in [x.yes, x.no, x.to, x.ctx, x.kind]: i_add(edit m, l, y)
+inline fn react(edit m: Cage, w: Reaction, ok: bool, x: u64):
+	add(edit m, JOBS, Job(f: w.yes if ok else w.no, x:, to: w.to, ctx: w.ctx, kind: u32(w.kind & LOW), ok: u32(ok)))
+
+inline fn settle(edit m: Cage, r: u32, ok: bool, x: u64):
+	edit p = m.h.b[u64(r) + 32..+24] as Promise
+	if p.state != OPEN: return
+	let how = p.handled
+	let list = p.list
+	let to = p.value
+	p.state = KEPT if ok else BROKEN
+	p.value = x
+	if how == 0 and ok: return
+	p.list = 0
+	p.handled = how & 1
+	if guess(how > 1): return react(edit m, only(how, list, to), ok, x)
+	if list != 0: react_all(edit m, list, ok, x)
+	else if how == 0: alone(edit m, r)
+// It was rejected, and nobody waits for it yet. Those before it that somebody waits for by now can go, or all of them would stay until the queue is empty.
+fn alone(edit m: Cage, r: u32):
+	ships
+	while has_any(m, LONELY) and waited_for(m, first_of(m, LONELY)): let _ = first(edit m, LONELY, JOB)
+	add(edit m, LONELY, Job(f: TAGR, x: TAGR, to: text_at(r), ctx: TAGR, kind: 0, ok: 0))
+inline fn waited_for(m: Cage, at: u32) -> bool: return at_promise(m, ref(word(m.h, at, 2))).handled != 0
+fn react_all(edit m: Cage, l: u32, ok: bool, x: u64):
+	ships
+	var at = high_of(m.h, l, 1)
+	let end = at +% count_of(m, l) *% 8
+	while at != end:
+		let one = m.h.b[at..+40] as Reaction
+		react(edit m, one, ok, x)
+		at +%= 40
+// What a promise's resolve function does. `r` and `x` needn't be held.
+inline fn resolve(edit m: Cage, r: u32, x: u64):
+	if thing(x) and low(m.h, at_of(x), 0) >= 2: return resolve_with(edit m, r, x)
+	settle(edit m, r, true, x)
+fn resolve_with(edit m: Cage, r: u32, x: u64):
+	ships
+	if not is_open(m, r): return
+	let o = body(edit m, x)
+	if o == r:
+		let text = new_text(edit m, "Chaining cycle detected for promise #<Promise>")
+		let e = new_error(edit m, built(m.h, I_TYPEERROR), text_at(text))
+		return settle(edit m, r, false, text_at(e))
+	if is_usual(edit m, o): return add(edit m, JOBS, Job(f: first_then(m), x:, to: text_at(r), ctx: context(m), kind: THEN, ok: 1))
+	if o == 0 or no_then(edit m, o): return settle(edit m, r, true, x)
+	with m.hold(text_at(r)):
+		let f = field(edit m, x, T_then) else:
+			let e = catch_it(edit m) else: return
+			return settle(edit m, r, false, e)
+		if callable(m, f): add(edit m, JOBS, Job(f:, x:, to: text_at(r), ctx: context(m), kind: THEN, ok: 1))
+		else: settle(edit m, r, true, x)
+inline fn give(edit m: Cage, r: u32, ok: bool, x: u64):
+	if ok: resolve(edit m, r, x)
+	else: settle(edit m, r, false, x)
+fn give_once(edit m: Cage, r: u32, ok: bool, x: u64):   // for a promise whose functions somebody has: only the first call of one counts
+	edit p = m.h.b[u64(r) + 32..+24] as Promise
+	if p.called != 0: return
+	p.called = 1
+	give(edit m, r, ok, x)
+// The two functions carry the promise itself, which remembers that one was called. Whoever takes over what another object becomes gets a new pair for
+// that, as the first one has had its call. Then it is a list with the promise, and with whether one of these was called.
+fn functions_of(edit m: Cage, x: u64) -> Cap:
+	let yes = native(edit m, YES, x)
+	return Cap(p: x, yes:, no: native(edit m, NO, x))
+pub fn s_settler(edit m: Cage, x: u64, ok: bool) -> u64:
+	let of = ref(carried(m))
+	if low(m.h, of, 0) == G_PROMISE: give_once(edit m, of, ok, x)
+	else if own_word(m, of, 1) == UNDEFINED:
+		set(edit m.h, of +% 24, NULL)
+		give(edit m, ref(own_word(m, of, 0)), ok, x)
+	return UNDEFINED
+fn promise_of(edit m: Cage, x: u64) -> u32 or Thrown:   // a value as an ordinary promise: PromiseResolve(%Promise%, x)
+	let r = body(edit m, x) held by x
+	if is_promise(m, r) and (is_usual(edit m, r) or try field(edit m, x, T_constructor) == text_at(built(m.h, I_CPROMISE))): return r
+	let p = new_promise(edit m)
+	resolve(edit m, p, x)
+	if threw(m): return Thrown.Thrown
+	return p
+
+// ---- promises of other classes
+
+pub fn s_take(edit m: Cage, yes, no: u64) -> u64 or Thrown:
+	let l = ref(carried(m))
+	if own_word(m, l, 1) != UNDEFINED or own_word(m, l, 2) != UNDEFINED:
+		return fail(edit m, "TypeError: Promise executor has already been invoked with non-undefined arguments")
+	set(edit m.h, l +% 24, yes)
+	set(edit m.h, l +% 32, no)
+	return UNDEFINED
+fn capability(edit m: Cage, c: u64) -> Cap or Thrown:   // NewPromiseCapability. All of it stays held
+	if c == text_at(built(m.h, I_CPROMISE)):
+		let p = text_at(new_promise(edit m))
+		m.hold(p)
+		return Cap(p:, yes: HOLE, no: HOLE)
+	if not is_constructor(edit m, c): return fail_at(edit m, "TypeError: ", c, " is not a constructor")
+	let l = a_list(edit m, [UNDEFINED, UNDEFINED, UNDEFINED])
+	m.hold(text_at(l))
+	let p = try construct(edit m, c, [native(edit m, TAKE_BOTH, text_at(l))])
+	set(edit m.h, l +% 16, p)
+	let yes = own_word(m, l, 1)
+	let no = own_word(m, l, 2)
+	if not callable(m, yes) or not callable(m, no): return fail(edit m, "TypeError: Promise resolve or reject function is not callable")
+	return Cap(p:, yes:, no:)
+fn give_cap(edit m: Cage, c: Cap, ok: bool, x: u64) or Thrown:
+	if c.yes == HOLE: give_once(edit m, ref(c.p), ok, x)
+	else: let _ = try call(edit m, c.yes if ok else c.no, UNDEFINED, [x])
+	if threw(m): return Thrown.Thrown
+fn refused(edit m: Cage, c: Cap) -> u64 or Thrown:      // what was thrown becomes a promise that is rejected
+	let e = try catch_it(edit m)
+	try give_cap(edit m, c, false, e)
+	return c.p
+fn then_with(edit m: Cage, x, yes, no: u64) -> u64 or Thrown:   // x.then(yes, no). no: HOLE for x.then(yes)
+	m.hold_two(yes, no)
+	let f = try field(edit m, x, T_then)
+	if not callable(m, f): return fail_at(edit m, "TypeError: ", f, " is not a function")
+	return call(edit m, f, x, [yes]) if no == HOLE else call(edit m, f, x, [yes, no])
+
+// ---- Promise.prototype
+
+fn then_of(edit m: Cage, r: u32, yes, no: u64) -> u64 or Thrown:
+	let y = or_undefined(m, yes)
+	let z = or_undefined(m, no)
+	if is_usual(edit m, r):
+		let p = text_at(new_promise(edit m))
+		when(edit m, r, y, z, p, PROMISE)
+		return p
+	let c = try species(edit m, text_at(r), I_CPROMISE)
+	let cap = try capability(edit m, c)
+	if cap.yes == HOLE: when(edit m, r, y, z, cap.p, PROMISE)
+	else:
+		let l = a_list(edit m, [cap.p, cap.yes, cap.no])
+		when(edit m, r, y, z, text_at(l), OTHER)
+	return cap.p
+pub fn s_then(edit m: Cage, self, yes, no: u64) -> u64 or Thrown:
+	held yes, no
+	let r = body(edit m, self) held by self
+	if not is_promise(m, r):
+		return fail_at(edit m, "TypeError: Method Promise.prototype.then called on incompatible receiver ", self, "")
+	let p = then_of(edit m, r, yes, no) else: UNDEFINED
+	return p
+pub fn s_catch(edit m: Cage, self, no: u64) -> u64:
+	let p = then_with(edit m, self, UNDEFINED, no) else: UNDEFINED
+	return p
+pub fn s_finally(edit m: Cage, self, f: u64) -> u64:
+	held f
+	let p = finally_of(edit m, self, f) else: UNDEFINED
+	return p
+fn finally_of(edit m: Cage, self, f: u64) -> u64 or Thrown:
+	if not is_object(edit m, self): return fail(edit m, "TypeError: Promise.prototype.finally called on non-object")
+	let c = try species(edit m, self, I_CPROMISE)
+	if not callable(m, f): return then_with(edit m, self, f, f)
+	let l = a_list(edit m, [f, c, UNDEFINED])
+	let yes = native(edit m, AFTER_YES, text_at(l))
+	let no = native(edit m, AFTER_NO, text_at(l))
+	return then_with(edit m, self, yes, no)
+// Calls the function that `finally` got, waits for what it gives, and then goes on with what was there before.
+pub fn s_after(edit m: Cage, x: u64, ok: bool) -> u64:
+	held x
+	let p = after(edit m, x, ok) else: UNDEFINED
+	return p
+fn after(edit m: Cage, x: u64, ok: bool) -> u64 or Thrown:
+	let l = ref(carried(m))
+	with m.hold(text_at(l)):
+		let y = try call(edit m, own_word(m, l, 0), UNDEFINED, [])
+		let p = try resolved_by(edit m, own_word(m, l, 1), y)
+		return then_with(edit m, p, native(edit m, HAND_ON if ok else THROW_ON, x), HOLE)
+pub fn s_carried(m: Cage) -> u64: return carried(m)
+pub fn s_throw_carried(edit m: Cage) -> u64 or Thrown:
+	return throw(edit m, carried(m))
+
+// ---- Promise
+
+pub fn s_promise(edit m: Cage, f: u64) -> u64:          // new Promise(f)
+	held f
+	let p = made_with(edit m, f) else: UNDEFINED
+	return p
+fn made_with(edit m: Cage, f: u64) -> u64 or Thrown:
+	let newt = new_target(m)
+	if newt == UNDEFINED: return fail(edit m, "TypeError: Promise constructor cannot be invoked without 'new'")
+	if not callable(m, f): return fail_at(edit m, "TypeError: Promise resolver ", f, " is not a function")
+	// What `new Promise` itself has as its prototype never changes.
+	let proto = built(m.h, I_PROMISE) if newt == text_at(built(m.h, I_CPROMISE)) else try prototype_for(edit m, newt, I_PROMISE)
+	let r = promise_with(edit m, proto, OPEN, UNDEFINED)
+	let to = functions_of(edit m, text_at(r))
+	let yes = to.yes
+	let p = r held by yes                                   // which carries it, and `call` holds that
+	if fine(call(edit m, f, UNDEFINED, [yes, to.no])): return text_at(p)
+	let e = try catch_it(edit m)
+	give_once(edit m, p, false, e)
+	return text_at(p)
+fn resolved_by(edit m: Cage, c, x: u64) -> u64 or Thrown:       // PromiseResolve(c, x)
+	if c == text_at(built(m.h, I_CPROMISE)): return text_at(try promise_of(edit m, x))
+	let o = body(edit m, x)
+	if is_promise(m, o) and try field(edit m, x, T_constructor) == c: return x
+	m.hold(x)
+	let cap = try capability(edit m, c) held by m      // on the stack, where `capability` leaves it: rule 3
+	try give_cap(edit m, cap, true, x)
+	return cap.p
+pub fn s_resolve(edit m: Cage, self, x: u64) -> u64 or Thrown:
+	// Promise itself, with what has no `then` or is a promise like all others: the same as the long way.
+	if guess(self == text_at(built(m.h, I_CPROMISE))):
+		let r = body(edit m, x)
+		if is_usual(edit m, r): return x
+		if r == 0 or no_then(edit m, r): return text_at(new_kept(edit m, x))
+	else if not is_object(edit m, self):
+		return fail(edit m, "TypeError: PromiseResolve called on non-object")
+	let p = resolved_by(edit m, self, x) else: UNDEFINED
+	return p
+// Whether to wait for `Promise.resolve(x)` is to wait for x.
+pub fn s_k_settled(edit m: Cage, f, self, x: u64) -> bool:
+	if m.h.b[realm_WAYS + i_STARTED] == 0 or self != text_at(built(m.h, I_CPROMISE)) or f != text_at(built(m.h, I_FPRESOLVE)) or not as_usual(edit m): return false
+	let r = body(edit m, x)
+	return r == 0 or is_usual(edit m, r) or no_then(edit m, r)
+pub fn s_reject(edit m: Cage, self, x: u64) -> u64 or Thrown:
+	held x
+	let cap = capability_for(edit m, self, "TypeError: PromiseReject called on non-object") held by m else: return Thrown.Thrown      // on the stack, where `capability` leaves it: rule 3
+	try give_cap(edit m, cap, false, x)
+	return cap.p
+fn capability_for(edit m: Cage, self: u64, what: u8[]) -> Cap or Thrown:
+	if not is_object(edit m, self): return fail(edit m, what)
+	return capability(edit m, self)
+pub fn s_with_resolvers(edit m: Cage, self: u64) -> u64 or Thrown:
+	var cap = try capability_for(edit m, self, "TypeError: Promise.withResolvers called on non-object")
+	if cap.yes == HOLE: cap = functions_of(edit m, cap.p)
+	let o = new_object(edit m, 3)
+	add_new(edit m, o, text_at(T_promise), cap.p)
+	add_new(edit m, o, text_at(T_resolve), cap.yes)
+	add_new(edit m, o, text_at(T_reject), cap.no)
+	return text_at(o)
+pub fn s_try(edit m: Cage, self: u64, at, plain n: u32) -> u64 or Thrown:
+	held self
+	if not is_object(edit m, self): return fail(edit m, "TypeError: Promise.try called on non-object")
+	let y = call_at(edit m, arg(m, at, n, 0), UNDEFINED, at +% 8, max(n, 1) - 1) else:
+		let e = try catch_it(edit m)
+		m.hold(e)
+		let cap = try capability(edit m, self) held by m      // on the stack, where `capability` leaves it: rule 3
+		try give_cap(edit m, cap, false, e)
+		return cap.p
+	let p = try resolved_by(edit m, self, y)        // a promise of this kind stays as it is, which is newer than what Node has
+	return p
+
+// ---- all, allSettled, any and race
+
+pub fn s_many(edit m: Cage, self, list: u64, what: u32) -> u64 or Thrown:
+	held list
+	read wrong = "TypeError: Promise.all called on non-object" if what == ALL else "TypeError: Promise.allSettled called on non-object" if what == SETTLED else "TypeError: Promise.any called on non-object" if what == FIRST_KEPT else "TypeError: Promise.race called on non-object"
+	let cap = capability_for(edit m, self, wrong) held by m else: return Thrown.Thrown      // on the stack, where `capability` leaves it: rule 3
+	let p = many(edit m, self, list, what, cap) else:
+		let q = refused(edit m, cap) else: UNDEFINED
+		return q
+	return p
+fn many(edit m: Cage, self, list: u64, what: u32, cap: Cap) -> u64 or Thrown:
+	let resolver = try field(edit m, self, T_resolve)
+	if not callable(m, resolver): return fail(edit m, "TypeError: Promise resolve or reject function is not callable")
+	m.hold(resolver)
+	let all = room(edit m, 64)
+	m.hold(text_at(all))
+	let values = i_list(edit m, 4)
+	edit w = m.h.b[all..+64] as Many
+	w = Many(hdr: G_ARR, len: 6, cap: 6, data: all +% 16, p: cap.p, yes: cap.yes, no: cap.no, values: text_at(values), left: 1, what:)
+	let quick = resolver == text_at(built(m.h, I_FPRESOLVE)) and cap.yes == HOLE
+	let t = i_opened(edit m, list, true) else: return Thrown.Thrown
+	m.hold(t)
+	var plain at: u32 = 0
+	var place: u32 = 0
+	while true:
+		let x = i_follow(edit m, t, edit at) else: return Thrown.Thrown
+		if x == HOLE: break
+		let was = m.held()
+		each_one(edit m, all, place, self, resolver, x, quick) else: return ended_by(edit m, t, at)
+		m.drop(was)
+		place += 1
+	if what != RACE: try one_less(edit m, all)
+	return cap.p
+fn ended_by(edit m: Cage, t: u64, at: u32) -> Thrown:          // what goes over something hears that this failed
+	let _ = i_fail(edit m, t, at)
+	return Thrown.Thrown
+fn each_one(edit m: Cage, all, place: u32, self, resolver, x: u64, quick: bool) or Thrown:
+	edit w = m.h.b[all..+64] as Many
+	let what = w.what
+	if what != RACE: i_add(edit m, ref(w.values), UNDEFINED)
+	// Promises like all others, and what is none, need no functions to come back to this.
+	if quick and place < 1 << 18 and as_usual(edit m):
+		let r = body(edit m, x)
+		let kind = ELEMENT | place << 4
+		if is_usual(edit m, r):
+			w.left += 1
+			return when(edit m, r, UNDEFINED, UNDEFINED, text_at(all), kind)
+		if r == 0 or no_then(edit m, r):
+			w.left += 1
+			return add(edit m, JOBS, Job(f: UNDEFINED, x:, to: text_at(all), ctx: context(m), kind:, ok: 1))
+	let p = try call(edit m, resolver, self, [x])
+	if w.yes == HOLE:
+		let to = functions_of(edit m, w.p)
+		w.yes = to.yes
+		w.no = to.no
+	var yes = w.yes
+	var no = w.no
+	if what != RACE:
+		w.left += 1
+		let l = room(edit m, 40)
+		edit one = m.h.b[l..+40] as One
+		one = One(hdr: G_ARR, len: 3, cap: 3, data: l +% 16, all: text_at(all), place:, done: 0)
+		if what != FIRST_KEPT: yes = native(edit m, ONE_YES, text_at(l))
+		if what != ALL: no = native(edit m, ONE_NO, text_at(l))
+	let _ = try then_with(edit m, p, yes, no)
+pub fn s_one(edit m: Cage, x: u64, ok: bool) -> u64 or Thrown:
+	edit one = m.h.b[ref(carried(m))..+40] as One
+	if one.done != 0: return UNDEFINED
+	one.done = 1
+	try one_done(edit m, ref(one.all), u32(one.place), ok, x)
+	return UNDEFINED
+// What one element has become. This is also called for a failure in `all` and for a value in `any`, but only by jobs, for promises like all others: else those go to the promise at once.
+fn one_done(edit m: Cage, all, place: u32, ok: bool, x: u64) or Thrown:
+	let w = m.h.b[all..+64] as Many
+	var y = x
+	match w.what:
+		ALL:
+			if not ok: return give_once(edit m, ref(w.p), false, x)
+		FIRST_KEPT:
+			if ok: return give_once(edit m, ref(w.p), true, x)
+		RACE: return give_once(edit m, ref(w.p), ok, x)
+		_:
+			let o = new_object(edit m, 2)
+			add_new(edit m, o, text_at(T_status), text_at(T_fulfilled if ok else T_rejected))
+			add_new(edit m, o, text_at(T_value if ok else T_reason), x)
+			y = text_at(o)
+	set(edit m.h, high_of(m.h, ref(w.values), 1) +% place *% 8, y)
+	try one_less(edit m, all)
+fn one_less(edit m: Cage, all: u32) or Thrown:
+	edit w = m.h.b[all..+64] as Many
+	w.left -= 1
+	if w.left != 0: return
+	let none = w.what == FIRST_KEPT
+	var x = w.values
+	if none:
+		let text = new_text(edit m, "All promises were rejected")
+		let e = new_error(edit m, built(m.h, I_AGGREGATEERROR), text_at(text))
+		put_own(edit m, e, text_at(T_errors) | u64(F_HID) << 32, w.values)
+		x = text_at(e)
+	if w.yes == HOLE: give_once(edit m, ref(w.p), not none, x)
+	else: let _ = try call(edit m, w.no if none else w.yes, UNDEFINED, [x])
+	if threw(m): return Thrown.Thrown
+
+// ---- async functions: generators that wait for promises
+
+// Waits for x, and goes on then with `to`. Whatever is no promise goes round once all the same.
+fn wait_for(edit m: Cage, x, to: u64, kind: u32) or Thrown:
+	let r = body(edit m, x)
+	if is_usual(edit m, r): return when(edit m, r, UNDEFINED, UNDEFINED, to, kind)
+	if r == 0 or no_then(edit m, r): return add(edit m, JOBS, Job(f: UNDEFINED, x:, to:, ctx: context(m), kind:, ok: 1))
+	with m.hold(to):
+		let p = try promise_of(edit m, x)
+		when(edit m, p, UNDEFINED, UNDEFINED, to, kind)
+inline fn why(edit m: Cage) -> u32:                     // why it stopped: 0 at its end, 1 with a value for whoever asked, 2 to wait
+	edit run = m.h.b[RUN..+248] as Run
+	let y = run.yield
+	run.yield = 0
+	return y
+// Nearly always it stops at something that can be waited for, or ends. What was thrown while that was looked at goes back into it. That has a loop of its own, since what a loop gets ready
+// for its second turn costs each step something: 0.6 % of the instructions of `async-sse-pipeline`.
+fn step(edit m: Cage, s: u32, sent: u64, mode: u32):
+	let e = one_step(edit m, s, sent, mode)
+	if e != HOLE: throw_in(edit m, s, e)
+fn throw_in(edit m: Cage, s: u32, e: u64):
+	ships
+	var x = e
+	while x != HOLE: x = one_step(edit m, s, x, THROW)
+inline fn one_step(edit m: Cage, s: u32, x: u64, how: u32) -> u64:     // HOLE, or what has to be thrown into it next
+	let y = gen_run(edit m, s, x, how)
+	let to = low(m.h, s, 3)
+	if guess(threw(m)):
+		let e = catch_it(edit m) else: return HOLE
+		settle(edit m, to, false, e)
+		gen_done(edit m, s)
+		return HOLE
+	if why(edit m) != 2:
+		resolve(edit m, to, y)
+		gen_done(edit m, s)
+		return HOLE
+	if fine(wait_for(edit m, y, text_at(s), ASYNC_FN)): return HOLE
+	let e = catch_it(edit m) else: return HOLE
+	return e
+// The call of an async function. Its promise is made only when it has got to where it waits, or to its end.
+pub fn s_async(edit m: Cage, s: u32) -> u64 or Thrown:
+	with m.hold(text_at(s)):
+		let x = gen_run(edit m, s, UNDEFINED, NEXT)
+		var p = new_promise(edit m)
+		if not threw(m) and why(edit m) == 2:
+			edit g = m.h.b[s..+40] as Sleeper
+			g.obj = p
+			p = p held by s                                 // until `gen_done`, and nothing collects after that
+			if not fine(wait_for(edit m, x, text_at(s), ASYNC_FN)):
+				let e = try catch_it(edit m)
+				step(edit m, s, e, THROW)
+		else:
+			if threw(m):
+				let e = try catch_it(edit m)
+				settle(edit m, p, false, e)
+			else: resolve(edit m, p, x)
+			gen_done(edit m, s)
+		return UNDEFINED if threw(m) else text_at(p)
+
+// ---- async generators. What is asked of one stands in a list: how, the value, and the promise for the answer
+
+inline fn state_of(m: Cage, s: u32) -> u32: return low(m.h, s, 2)
+inline fn set_state(edit m: Cage, s, x: u32):
+	edit g = m.h.b[s..+40] as Sleeper
+	g.state = x
+inline fn asked_of(m: Cage, s: u32) -> u32: return count_of(m, high_of(m.h, s, 3))
+inline fn give_result(edit m: Cage, p: u32, x: u64, last: bool):       // the object with `value` and `done` is new, so it has no `then` if objects in general have none
+	let y = i_s_result(edit m, x, last, 0)
+	known(edit m)
+	read l = m.h.b[STATE..+416] as Later
+	if l.plain != 0: settle(edit m, p, true, y)
+	else: resolve(edit m, p, y)
+fn answer(edit m: Cage, s: u32, ok: bool, x: u64, last: bool):  // to the first one that has asked
+	let q = high_of(m.h, s, 3)
+	let data = high_of(m.h, q, 1)
+	let p = ref(word(m.h, data, 2))
+	let n = count_of(m, q) -% 3
+	edit l = m.h.b[q..+16] as Obj
+	l.n = n
+	for k in 0..<n: set(edit m.h, data +% k *% 8, word(m.h, data, k +% 3))
+	if ok: give_result(edit m, p, x, last)
+	else: settle(edit m, p, false, x)
+// An answer can lead to a `then` of the program that asks for more. As in Node that goes on at once, so afterwards somebody else may have to see to the rest.
+fn stream(edit m: Cage, s: u32, sent: u64, mode: u32):
+	var x = sent
+	var how = mode
+	while true:
+		let y = gen_run(edit m, s, x, how)
+		if guess(threw(m)):
+			let e = catch_it(edit m) else: return
+			set_state(edit m, s, IS_OVER)               // C has done so, unless there was no stack left to begin
+			answer(edit m, s, false, e, true)
+			return answer_all(edit m, s)
+		let stopped = why(edit m)
+		if stopped == 2:
+			set_state(edit m, s, RUNS)
+			if fine(wait_for(edit m, y, text_at(s), STREAM)): return
+			x = catch_it(edit m) else: return
+			how = THROW
+			continue
+		answer(edit m, s, true, y, stopped == 0)
+		if stopped == 0: return answer_all(edit m, s)
+		if asked_of(m, s) == 0 or state_of(m, s) != WAITS or threw(m): return
+		let data = high_of(m.h, high_of(m.h, s, 3), 1)
+		how = low(m.h, data, 0)
+		x = word(m.h, data, 1)
+fn answer_all(edit m: Cage, s: u32):                    // what is still asked of one that is over
+	while asked_of(m, s) != 0 and state_of(m, s) == IS_OVER and not threw(m):
+		let data = high_of(m.h, high_of(m.h, s, 3), 1)
+		let x = word(m.h, data, 1)
+		match low(m.h, data, 0):
+			RETURN:
+				set_state(edit m, s, RETURNS)
+				if fine(wait_for(edit m, x, text_at(s), RETURN_END)): return
+				let e = catch_it(edit m) else: return
+				set_state(edit m, s, IS_OVER)
+				answer(edit m, s, false, e, true)
+			THROW: answer(edit m, s, false, x, true)
+			_: answer(edit m, s, true, UNDEFINED, true)
+pub fn s_ask(edit m: Cage, self, x: u64, how: u32) -> u64:      // next, return and throw. self and x are held
+	let p = new_promise(edit m)
+	let r = body(edit m, self)
+	if r == 0 or low(m.h, r, 0) != G_GEN or high_of(m.h, low(m.h, r, 3), 2) & IS_ASYNC == 0:
+		let text = new_text(edit m, "next method called on incompatible receiver")
+		let e = new_error(edit m, built(m.h, I_TYPEERROR), text_at(text))
+		settle(edit m, p, false, text_at(e))
+		return text_at(p)
+	let s = low(m.h, r, 3) held by self                 // its state, for as long as there is this generator
+	edit g = m.h.b[s..+40] as Sleeper
+	if g.queue == 0: g.queue = i_list(edit m, 3)
+	let q = g.queue
+	let idle = count_of(m, q) == 0
+	if idle:                                            // room for one it always has
+		edit one = m.h.b[high_of(m.h, q, 1)..+24] as u64[3]
+		one = [u64(how), x, text_at(p)]
+		edit l = m.h.b[q..+16] as Obj
+		l.n = 3
+	else:
+		for y in [u64(how), x, text_at(p)]: i_add(edit m, q, y)
+	if not idle or g.state == RUNS or g.state == RETURNS: return text_at(p)
+	if how != NEXT and g.kind & STARTED_BIT == 0: g.state = IS_OVER
+	with m.hold(text_at(p)):
+		if g.state == IS_OVER: answer_all(edit m, s)
+		else: stream(edit m, s, x, how)
+	return UNDEFINED if threw(m) else text_at(p)
+
+// ---- a plain iterator where an async one is wanted: every value is waited for
+
+pub fn s_plain_step(edit m: Cage, self, x: u64, n, how: u32) -> u64 or Thrown:    // n: whether x was given at all
+	held x
+	let p = new_promise(edit m)
+	let r = body(edit m, self)
+	let t = low(m.h, r, 3) held by self                 // struct ItRec, which is made with the object and stays
+	with m.hold(text_at(p)):
+		if not fine(plain_step(edit m, p, t, x, n, how)):
+			let e = try catch_it(edit m)
+			settle(edit m, p, false, e)
+	return text_at(p)
+fn plain_step(edit m: Cage, p, t: u32, x: u64, n, how: u32) or Thrown:
+	let it = text_at(low(m.h, t, 1))
+	var f = text_at(high_of(m.h, t, 1))
+	if how != NEXT: f = try method(edit m, it, text_at(T_return if how == RETURN else T_throw))
+	if f == UNDEFINED and how == RETURN: return give_result(edit m, p, x, true)
+	if f == UNDEFINED and how == THROW:
+		i_s_it_close(edit m, text_at(t), false)
+		if threw(m): return Thrown.Thrown
+		return fail(edit m, "TypeError: The iterator does not provide a 'throw' method.")
+	let y = try call(edit m, f, it, [x]) if n > 0 else try call(edit m, f, it, [])
+	if not is_object(edit m, y): return fail_at(edit m, "TypeError: Iterator result ", y, " is not an object")
+	let end = try field(edit m, y, T_done)
+	let last = counts(m, end)
+	let z = try field(edit m, y, T_value)
+	let hears = not last and how != RETURN
+	let l = a_list(edit m, [text_at(p), text_at(t) if hears else UNDEFINED, UNDEFINED])
+	wait_for(edit m, z, text_at(l), WRAP_LAST if last else WRAP) else:
+		if hears: return ended_by(edit m, text_at(t), 0)
+		return Thrown.Thrown
+
+// ---- the loop
+
+// One by one, and not as a `Job`: that would be read in pieces of 16 bytes which were written in smaller ones just before, and the processor waits for that.
+fn run(edit m: Cage, at: u32): go(edit m, word(m.h, at, 0), word(m.h, at, 1), word(m.h, at, 2), word(m.h, at, 3), low(m.h, at, 4), high_of(m.h, at, 4) != 0)
+inline fn go(edit m: Cage, f, x, goal, ctx: u64, kind: u32, ok: bool):
+	set_context(edit m, ctx)
+	let to = ref(goal)
+	let how = NEXT if ok else THROW
+	with m.hold(goal):
+		match kind & 15:
+			PROMISE:
+				if f == UNDEFINED: give(edit m, to, ok, x)
+				else: hand_on(edit m, Cap(p: goal, yes: HOLE, no: HOLE), f, x)
+			ASYNC_FN: step(edit m, to, x, how)
+			STREAM: stream(edit m, to, x, how)
+			OTHER:
+				let cap = Cap(p: own_word(m, to, 0), yes: own_word(m, to, 1), no: own_word(m, to, 2))
+				if f == UNDEFINED: let _ = fine(give_cap(edit m, cap, ok, x))
+				else: hand_on(edit m, cap, f, x)
+			RETURN_END:
+				set_state(edit m, to, IS_OVER)
+				answer(edit m, to, ok, x, true)
+				answer_all(edit m, to)
+			HERE: settle(edit m, to, ok, x)
+			WRAP, WRAP_LAST:
+				let p = ref(own_word(m, to, 0))
+				let t = own_word(m, to, 1)
+				if ok: return give_result(edit m, p, x, kind == WRAP_LAST)
+				if t != UNDEFINED:
+					with m.hold(x): i_s_it_close(edit m, t, true)
+				settle(edit m, p, false, x)
+			ELEMENT: let _ = fine(one_done(edit m, to, kind >> 4, ok, x))
+			THEN: take_over(edit m, f, x, goal)
+			CALL:
+				let plain n = count_of(m, ref(x)) if x != UNDEFINED else 0
+				let _ = fine(call_at(edit m, f, goal, high_of(m.h, ref(x), 1), n))      // C copies what is there to the stack before anything runs
+			_: let _ = fine(call(edit m, word(m.h, STATE, 2), UNDEFINED, [x]))
+fn hand_on(edit m: Cage, to: Cap, f, x: u64):           // what the function of a reaction makes of it
+	let y = call(edit m, f, UNDEFINED, [x]) else:
+		let e = catch_it(edit m) else: return
+		let _ = fine(give_cap(edit m, to, false, e))
+		return
+	let _ = fine(give_cap(edit m, to, true, y))
+fn take_over(edit m: Cage, f, x, to: u64):
+	if f == first_then(m) and is_usual(edit m, ref(x)): return when(edit m, ref(x), UNDEFINED, UNDEFINED, to, PROMISE)
+	let l = a_list(edit m, [to, UNDEFINED, UNDEFINED])
+	let its = functions_of(edit m, text_at(l))
+	let yes = its.yes
+	let mine = l held by yes                                // which carries it, and `call` holds that
+	if fine(call(edit m, f, x, [yes, its.no])): return
+	let e = catch_it(edit m) else: return
+	if own_word(m, mine, 1) == UNDEFINED: settle(edit m, ref(to), false, e)
+inline fn run_first(edit m: Cage, q, size: u32):
+	run(edit m, first(edit m, q, size))
+inline fn run_all(edit m: Cage, q, until: u32):         // until: a promise. It ends as soon as that is settled. Or 0
+	while has_any(m, q) and not threw(m) and (until == 0 or is_open(m, until)): run_first(edit m, q, JOB)
+fn hooked(edit m: Cage) -> bool:                        // the Node modules may have something to do when nothing else is left
+	let f = word(m.h, STATE, 1)
+	if not thing(f) or threw(m): return false
+	set_context(edit m, UNDEFINED)                      // nobody has asked for this
+	let y = call(edit m, f, UNDEFINED, []) else: return false
+	return counts(m, y)
+fn lonely(edit m: Cage):                                // a promise that was rejected and that nobody waits for ends the program, like an exception
+	while has_any(m, LONELY) and not threw(m):
+		let j = m.h.b[first(edit m, LONELY, JOB)..+40] as Job
+		let p = at_promise(m, ref(j.to))
+		if p.handled != 0 or may_use(m, MAY_REJECT): continue
+		let wrong = throw(edit m, p.value)                  // the loop ends because of it
+		edit run = m.h.b[RUN..+248] as Run
+		run.line = 0xfffffffe                           // IN_PROMISE in vm.h
+// Everything that is there. As in Node, jobs go on before ticks after the program, which is a job itself, and ticks before jobs after a timer.
+fn run_out(edit m: Cage, until: u32):
+	while not threw(m):
+		run_all(edit m, JOBS, until)
+		if until != 0 and not is_open(m, until): return
+		if has_any(m, TICKS): run_all(edit m, TICKS, 0)
+		else if not has_any(m, JOBS) and not hooked(edit m): break
+	lonely(edit m)
+// As in Node each turn of the loop has three parts. The timers that were due when it began. What other threads and the network have for us, or a wait for that
+// or for the next timer. Then the immediates that are there by now. Only at the start and after the timers it matters if anything keeps the program running:
+// what doesn't, but is due by then, still gets its turn beside the others. An immediate of that kind waits as long as the loop does.
+const START = 0                                         // the loop isn't running
+const TIMERS = 1                                        // it is their turn
+const DUE = 2                                           // the same, and `now` says until when
+const OUTSIDE = 3
+const AT_MOST = 64                                      // so much comes from outside in one turn, or timers would never get theirs in a program that is always given more
+fn keeps(edit m: Cage) -> bool:                         // whether the program has to go on
+	return jobs_outside(edit m, FILES_BUSY) or jobs_outside(edit m, NET_BUSY) or waits(m, SOON) or waits(m, CLOCK)
+inline fn next_due(m: Cage) -> f64: return timer(m, CLOCK, high_of(m.h, CLOCK, 0)).at if has_any(m, CLOCK) else inf
+fn next_event(edit m: Cage) -> bool:                    // one of these. false: nothing will come any more
+	edit l = m.h.b[STATE..+416] as Later
+	while not threw(m):
+		if l.batch != 0:
+			l.batch -= 1
+			run_immediate(edit m)
+			return true
+		match l.part:
+			START:
+				if not keeps(edit m): return false
+				l.part = TIMERS
+			TIMERS:
+				l.now = now_ms() if has_any(m, CLOCK) else 0
+				l.part = DUE
+			DUE:
+				if next_due(m) <= l.now:
+					run_timer(edit m)
+					return true
+				if not keeps(edit m):
+					l.part = START
+					return false
+				l.part = OUTSIDE
+				l.over = 0
+				l.looked = 0
+				l.given = 0
+			_:
+				if l.given < AT_MOST and from_outside(edit m): return true
+				if waits(m, SOON) or l.over != 0:       // the immediates, and then a new turn. Nobody can ask for another one before `batch` is 0 and it begins
+					l.batch = l.soon.to -% l.soon.from
+					l.part = TIMERS
+				else:
+					let net = jobs_outside(edit m, NET_BUSY)
+					let busy = net or jobs_outside(edit m, FILES_BUSY)
+					let left = next_due(m) - now_ms() if has_any(m, CLOCK) else -1
+					if not busy or (has_any(m, CLOCK) and left <= 0): l.over = 1        // or else it waits again if nothing has come: C also comes back after a while without anything
+					if (busy or left > 0) and not jobs_rest(edit m, max(left, 0) if has_any(m, CLOCK) else -1, busy): return false
+	return false
+fn from_outside(edit m: Cage) -> bool:
+	edit l = m.h.b[STATE..+416] as Later
+	var some = jobs_outside(edit m, FILES_BUSY) and jobs_outside(edit m, FILES_GIVE)
+	if not some:
+		let net = jobs_outside(edit m, NET_BUSY)
+		some = jobs_outside(edit m, NET_GIVE)
+		if not some and net and has_any(m, SOON) and l.looked == 0:    // the network gets its turn once before each batch of immediates
+			l.looked = 1
+			some = jobs_outside(edit m, NET_LOOK)
+	if some:
+		l.over = 1
+		l.given += 1
+	return some
+fn run_immediate(edit m: Cage):
+	let at = first(edit m, SOON, TIMER)
+	let b = handle_of(m, word(m.h, at, 2))
+	if b != 0: is_done(edit m, b)
+	run(edit m, at)
+fn run_timer(edit m: Cage):
+	var t = m.h.b[first(edit m, CLOCK, TIMER)..+64] as Timer
+	let b = handle_of(m, t.job.to) held by m
+	let who = t.job.x if b == 0 else t.job.to
+	let start = now_ms()
+	t.at = start + t.ms
+	if t.again != 0: put_timer(edit m, CLOCK, t)         // here its function finds it. Its next turn comes after those that the function asks for
+	go(edit m, t.job.f, t.job.x, t.job.to, t.job.ctx, t.job.kind, true)
+	if threw(m): return
+	let k = find_timer(m, CLOCK, who)
+	if t.again == 0:
+		if b == 0 or k != NONE: return                   // it has started itself again
+		edit h = m.h.b[b..+80] as Handle
+		h.over = 1
+		return
+	if k == NONE: return
+	t = timer(m, CLOCK, k)
+	t.at = start + t.ms
+	remove_timer(edit m, CLOCK, k)
+	put_timer(edit m, CLOCK, t)
+pub fn s_run_jobs(edit m: Cage, events: bool):          // events: also what comes later, until nothing does. That is the end of the program
+	run_out(edit m, 0)
+	while events and not threw(m) and next_event(edit m):
+		run_all(edit m, TICKS, 0)
+		run_out(edit m, 0)
+// An `await` at the top of the program: everything else goes on until it has its value. The job that brings it brings the context, too.
+pub fn s_await_here(edit m: Cage, x: u64) -> u64 or Thrown:
+	let p = new_promise(edit m)
+	edit q = m.h.b[u64(p) + 32..+24] as Promise
+	q.handled = 1
+	with m.hold(text_at(p)):
+		try wait_for(edit m, x, text_at(p), HERE)     // that is thrown here, and the program can catch it
+		run_out(edit m, p)
+		while is_open(m, p) and not threw(m):
+			if not next_event(edit m) and not threw(m): jobs_stuck()
+			run_all(edit m, TICKS, 0)
+			run_out(edit m, p)
+	if threw(m):                                        // but this comes from another job, and a `try` around the `await` has nothing to do with it
+		jobs_uncaught(edit m)
+		return UNDEFINED
+	let end = at_promise(m, p)
+	if end.state == KEPT: return end.value
+	return throw(edit m, end.value)
+
+// ---- timers, and what else a program asks for by itself
+
+inline fn now_ms() -> f64: return rounded(ask_clock()) / 1000000       // nanoseconds are more than 2^53 once the Mac has been up for 104 days
+pub fn s_later(edit m: Cage, f, args: u64, ms: f64, again: bool) -> u64:      // for the Node modules. args: a list or undefined. ms below 0: as soon as everything else had its turn
+	let id = bits(f64(next_id(edit m)))
+	new_timer(edit m, Job(f:, x: id if f == UNDEFINED else args, to: TAGR, ctx: context(m), kind: TICK if f == UNDEFINED else CALL, ok: 1), ms if ms < 0 else wait_of(ms), now_ms(), again, false)
+	return id
+pub fn s_end_later(edit m: Cage, id: u64):
+	for q in [CLOCK, SOON]: let _ = end_timer(edit m, q, id)
+pub fn s_idle_later(edit m: Cage, id: u64, idle: bool):
+	for q in [CLOCK, SOON]: set_idle(edit m, q, id, idle)
+fn needs_function(edit m: Cage, f: u64) or Thrown:
+	if not callable(m, f): return fail_at(edit m, "TypeError: The \"callback\" argument must be of type function. Received ", f, "")
+fn rest(edit m: Cage, at, n, from: u32) -> u64:         // the arguments from number `from` on, as a list, or undefined
+	if n <= from: return UNDEFINED
+	let l = i_list(edit m, n - from)
+	for k in from..<n: i_add(edit m, l, word(m.h, at, k))
+	return text_at(l)
+const EACH_TIME = 1
+const AT_ONCE = 2
+// What a program has in its hands for a timer or an immediate: an object with such a list behind it. In Node the object knows all this, too, and not the queue.
+// So it can say whether it keeps the program running when its turn is long over, and `refresh` can start it again.
+record Handle:
+	hdr, len, cap, data: u32
+	f, args, ctx, ms: u64                               // ms: a number of the program. Below 0: `clearTimeout` has ended it for good
+	id: u64
+	how, keeps: u32                                     // EACH_TIME, AT_ONCE or 0. keeps: the program goes on until its turn
+	known, over: u32                                    // known: KNOWN if a program has asked for its number, and so can clear it by that. over: it has had its turn, or was cleared
+	_: u64
+const HANDLE = 8                                        // how long that list is. No other object has one of this length behind it
+const KNOWN = 1
+const FORGOTTEN = 2                                     // it has got another number since, which Node doesn't write down
+pub fn s_timer(edit m: Cage, at, plain n, plain how: u32) -> u64:
+	let o = timer_for(edit m, at, n, how) else: UNDEFINED
+	return o
+fn timer_for(edit m: Cage, at, n, how: u32) -> u64 or Thrown:
+	try may(edit m, MAY_TIMERS)
+	let f = arg(m, at, n, 0)
+	try needs_function(edit m, f)
+	var ms: f64 = 1
+	if how != AT_ONCE and arg(m, at, n, 1) != UNDEFINED: ms = wait_of(try number_of(edit m, arg(m, at, n, 1)))
+	let args = rest(edit m, at, n, 1 if how == AT_ONCE else 2)
+	let b = room(edit m, 80)
+	edit h = m.h.b[b..+80] as Handle
+	h = Handle(hdr: G_ARR, len: HANDLE, cap: HANDLE, data: b +% 16, f:, args:, ctx: context(m), ms: bits(ms), id: next_id(edit m), how:, keeps: 1, known: 0, over: 0)
+	let o = room(edit m, 32)
+	edit d = m.h.b[o..+32] as Dict
+	d = Dict(hdr: G_OTHER, len: 0, cap: 0, data: Entries(at: o +% 32), live: 0, proto: prototype_of(m, how), slot: b, inner: 0)
+	begin(edit m, text_at(o), b)
+	return text_at(o)
+inline fn prototype_of(m: Cage, how: u32) -> u32:
+	read l = m.h.b[STATE..+416] as Later
+	return l.immediates if how == AT_ONCE else l.timeouts
+fn begin(edit m: Cage, o: u64, b: u32):
+	let h = m.h.b[b..+80] as Handle
+	new_timer(edit m, Job(f: h.f, x: h.args, to: o, ctx: h.ctx, kind: CALL, ok: 1), -1 if h.how == AT_ONCE else of_bits(h.ms), now_ms(), h.how == EACH_TIME, h.keeps == 0)
+inline fn handle_of(m: Cage, o: u64) -> u32:               // the list behind an object, or 0
+	if not thing(o) or low(m.h, at_of(o), 0) != G_OTHER: return 0
+	let b = low(m.h, at_of(o), 3)
+	return b if b != 0 and low(m.h, b, 0) == G_ARR and high_of(m.h, b, 0) == HANDLE else 0
+fn is_done(edit m: Cage, b: u32):                       // an immediate that has its turn, or a timer that is cleared: what it had goes
+	edit h = m.h.b[b..+80] as Handle
+	h.f = UNDEFINED
+	h.args = UNDEFINED
+	h.over = 1
+	if h.how == AT_ONCE: h.keeps = 0
+	else: h.ms = bits(-1)
+// The number that a text stands for, if that is how JavaScript writes it: Node looks for the text among the names of an object. Or 0.
+fn number_in(t: u8[]) -> u64:
+	if t.len == 0 or t.len > 16 or t[0] == '0': return 0
+	var n: u64 = 0
+	for c in t:
+		if c < '0' or c > '9': return 0
+		n = n * 10 + u64(c - '0')
+	return n
+fn written(edit to: u8[20], x: u64) -> u32:             // for the two laws: writes a number, and says where it begins
+	var at: u32 = 20
+	var n = x
+	while n > 0:
+		at -= 1
+		to[at] = '0' + u8(n % 10)
+		n /= 10
+	return at
+law reads_its_number(x: u64):
+	let n = x % 9999999999999999 + 1
+	var to: u8[20]
+	let at = written(edit to, n)
+	assert number_in(to[at..<20]) == n
+law reads_nothing_else(t: u8[]):
+	let n = number_in(t)
+	if n == 0: return
+	var to: u8[20]
+	let at = written(edit to, n)
+	assert to[at..<20] == t
+fn number_of_timer(m: Cage, x: u64) -> u64:             // what stands for one in clearTimeout: a number, or a text of it. Or 0
+	if number(x):
+		let id = of_bits(x)
+		return u64(id) if id >= 1 and id <= 9007199254740992 and id == trunc(id) else 0
+	if not is_text(m, x) or count_of(m, ref(x)) > 16: return 0
+	var t: u8[16]
+	let n = count_of(m, ref(x))
+	for i in 0..<n:
+		let c = text_unit(m, ref(x), i)
+		if c > 255: return 0
+		t[i] = u8(c)
+	return number_in(t[0..<n])
+fn known_as(m: Cage, id: u64) -> u64:                   // the timer with this number, if a program has asked it for that. Or undefined
+	read w = m.h.b[CLOCK..+16] as Queue
+	for i in w.from..<w.to:
+		let o = timer(m, CLOCK, i).job.to
+		let b = handle_of(m, o)
+		if b == 0: continue
+		let h = m.h.b[b..+80] as Handle
+		if h.id == id and h.known == KNOWN: return o
+	return UNDEFINED
+pub fn s_clear_timer(edit m: Cage, x: u64, at_once: bool) -> u64:    // clearTimeout and clearInterval, or clearImmediate. Neither ends what belongs to the other one
+	var o = x
+	if not at_once and not is_object(edit m, x):
+		let id = number_of_timer(m, x)
+		if id == 0: return UNDEFINED
+		o = known_as(m, id)
+	let b = handle_of(m, o)
+	if b == 0 or at_once != (low(m.h, b, 7) == AT_ONCE): return UNDEFINED
+	let _ = end_timer(edit m, SOON if at_once else CLOCK, o)
+	is_done(edit m, b)
+	return UNDEFINED
+const REF = 1                                           // what programs do with timers
+const UNREF = 2
+const HAS_REF = 3
+const REFRESH = 4
+const NUMBER = 5
+pub fn s_with_timer(edit m: Cage, x: u64, what: u32) -> u64:
+	let b = handle_of(m, x)
+	if b == 0: return UNDEFINED if what >= HAS_REF else x
+	edit h = m.h.b[b..+80] as Handle
+	match what:
+		REF, UNREF:
+			if h.how == AT_ONCE and h.over != 0: return x
+			h.keeps = u32(what == REF)
+			set_idle(edit m, SOON if h.how == AT_ONCE else CLOCK, x, what == UNREF)
+		HAS_REF: return TAGB | u64(h.keeps)
+		NUMBER:
+			if h.known == 0: h.known = KNOWN
+			return bits(f64(h.id))
+		_:
+			if of_bits(h.ms) < 0: return x
+			if h.over != 0:
+				h.over = 0
+				h.id = next_id(edit m)
+				h.ctx = context(m)
+				if h.known != 0: h.known = FORGOTTEN
+			else: let _ = end_timer(edit m, CLOCK, x)
+			begin(edit m, x, b)
+	return x
+pub fn s_do_soon(edit m: Cage, at, n: u32, tick: bool) -> u64 or Thrown:  // queueMicrotask and process.nextTick, which hands on what else it got
+	let f = arg(m, at, n, 0)
+	try needs_function(edit m, f)
+	let l = rest(edit m, at, n, 1) if tick else UNDEFINED
+	add(edit m, TICKS if tick else JOBS, Job(f:, x: l, to: TAGR, ctx: context(m), kind: CALL, ok: 1))
+	return UNDEFINED
+
+// ---- for the rest of the runtime. vm.h says what these do
+
+// Whether `Promise` of the program is still ours, with the `resolve` that it had. As long as `epoch` stays what is written down here, it is.
+pub fn s_pr_check(edit m: Cage) -> bool:
+	if m.h.b[realm_WAYS + i_STARTED] == 0 or not as_usual(edit m): return false
+	let c = built(m.h, I_CPROMISE)
+	let g = built(m.h, I_GLOBAL)
+	let name = named(edit m, "Promise")
+	let maker = body(edit m, text_at(c))                // where it is, if the program has a place of its own for it
+	if own_data(edit m, g, at_of(name)) != text_at(c) or own_data(edit m, maker, T_resolve) != text_at(built(m.h, I_FPRESOLVE)): return false
+	watch(edit m, g)
+	watch(edit m, c)
+	edit l = m.h.b[STATE..+416] as Later
+	l.plain_in = epoch(m.h)
+	return true
+pub fn s_begin(edit m: Cage, then, species, timeouts, immediates: u32):       // once everything built in is there
+	edit l = m.h.b[STATE..+416] as Later
+	l.context = UNDEFINED
+	if not thing(l.hook): l.hook = UNDEFINED
+	if not thing(l.timer): l.timer = UNDEFINED
+	l.first_then = then
+	l.species = species
+	l.timeouts = timeouts
+	l.immediates = immediates
+	l.epoch = NONE
+	l.plain_in = NONE

@@ -1,0 +1,516 @@
+// All functions in Laser S as one text, and the C on both sides of it.
+use json
+use regex
+use map
+use bits
+use sort
+use text
+use ir
+use names
+use found
+use an
+use laid
+use em
+use plans
+use conv
+use calling
+use ops
+use hand
+use say
+use say_conv
+use say_ops
+
+// ---- the names in a function
+
+record Ident:                                           // `v12`, `t3` or `to`
+	sort: u8                                        // its first letter, or 'o' for `to`
+	n: u32
+record Named:
+	name: Ident
+	rep: Rep
+	many: u32                                       // how often it gets a value, and where that is first
+	first: u32
+	from, to: u32                                   // the first and the last line that uses it
+	home: u32                                       // the smallest part that has all of that in it
+record Under: owner, up, deep, end: u32                  // lines that stand under another one, which is `owner` and stands in the part `up`. The last of them is in front of `end`
+record Early: at, name: u32, text: u8[+]                // a variable that has to be there from this line on
+record Page:                                            // the function that becomes a text
+	l: Say[+]
+	parts: Under[+]
+	part: u32[+]                                    // by line: which part it is in
+	other, close: u32[+]                            // by line: where the other part of an `If` begins, and where what stands under it ends
+	names: Named[+]
+	by: Map[Ident, u32]
+	vars: Early[+]                                  // in the order of the lines, and for each line of the names
+	next: u32                                       // the next of those
+	unframe: bool                                   // what is kept from the collector has to be given back before each return
+	backs: u32
+record Open: line, part: u32                            // part: NONE for a `match`, which has only arms
+
+fn name_of(t: Text) -> Ident:
+	match t:
+		Var(v): return Ident(sort: 'v', n: v)
+		Tmp(n): return Ident(sort: 't', n:)
+		_: return Ident(sort: 'o', n: 0)
+fn names_in(texts: u8[], t: Text) -> Ident[+]:          // those in an expression
+	var l: Ident[+]
+	let Piece(start, end) = t else:
+		match t:
+			Var(v): l.add(name_of(t))
+			Tmp(v): l.add(name_of(t))
+			_: pass
+		return l
+	read e = texts[start..<end]
+	var i = 0
+	while i < e.len:
+		let from = i
+		while i < e.len and is_in_name(e[i]): i += 1
+		read w = e[from..<i]
+		i += 1
+		if w == "to": l.add(Ident(sort: 'o', n: 0))
+		if w.len < 2 or w[0] != 't' and w[0] != 'v': continue
+		let n = index_in(w[1..<w.len])
+		if n == NONE: continue
+		l.add(Ident(sort: w[0], n:))
+	return l
+fn names_it(texts: u8[], t: Text, name: Ident) -> bool:
+	for x in names_in(texts, t):
+		if x == name: return true
+	return false
+fn calls_nothing(texts: u8[], t: Text) -> bool:
+	let Piece(start, end) = t else: return true
+	for c, i in texts[start..<end]:
+		if c == '(' and i > 0 and is_in_name(texts[start + i - 1]): return false
+	return true
+fn text_in(x: Say) -> Text:
+	match x:
+		Def(name, rep, e): return e
+		Line(e): return e
+		Return(e): return e
+		If(e): return e
+		Match(e): return e
+		While(e): return e
+		For(i, e): return e
+		_: return Text.None
+fn settled(l: Say[], leaves: bool[]) -> Say[+]:         // without what is only for calls that can come back without having ended, where none can
+	var out: Say[+]
+	var open: bool[+]                               // what has begun: does its end stay?
+	var gone = 0                                    // so much of that is left out
+	for x in l:
+		match x:
+			When(a, b):
+				gone += u32(gone > 0 or not (leaves[a] or b != NONE and leaves[b]))
+				open.add(false)
+			If, Match, Arm, Turns, While, For:
+				if gone > 0: gone += 1
+				else: out.add(x)
+				open.add(gone == 0)
+			End:
+				if gone > 0: gone -= 1
+				else if open[open.len - 1]: out.add(x)
+				open.cut(open.len - 1)
+			_:
+				if gone == 0: out.add(x)
+	return out
+record Within: flat: bool                               // in what has begun: does its first arm end with a `return`, so that what was behind `else` stands after it?
+fn flattened(l: Say[]) -> Say[+]:                       // no `else` where nothing comes out of the arm before it. Else a thousand of them would stand a thousand deep
+	var out: Say[+]
+	var open: Within[+]
+	var on = true                                   // does anything get here?
+	for x in l:
+		match x:
+			If, Match, Arm, Turns, While, For, When:
+				open.add(Within())
+				on = true
+				out.add(x)
+			Else:
+				edit it = open[open.len - 1]
+				it.flat = not on
+				out.add(Say.Else if on else Say.End)
+				on = true
+			End:
+				let it = open.pop() else: Within()
+				if it.flat: continue
+				on = true
+				out.add(x)
+			Return:
+				on = false
+				out.add(x)
+			_: out.add(x)
+	return out
+fn without_copies(l: Say[], texts: u8[]) -> Say[+]:     // what is only there to get another name in the next line has that name from the start
+	var many: Map[Ident, u32]
+	for x in l:
+		for name in names_in(texts, text_in(x)): many.set(name, many.get_or(name, 0) + 1)
+		match x:
+			Def(name, rep, e): many.set(name_of(name), many.get_or(name_of(name), 0) + 1)
+			_: pass
+	var out: Say[+]
+	for x in l:
+		out.add(x)
+		let Def(to, rep, e) = x else: continue
+		if out.len < 2: continue
+		let Def(from, first_rep, given) = out[out.len - 2] else: continue
+		let its = name_of(from)
+		if its.sort == 'o' or rep != first_rep or many.get_or(its, 0) != 2 or not is_only(texts, e, its): continue
+		out.cut(out.len - 2)
+		out.add(Say.Def(to, rep, given))
+	return out
+fn is_only(texts: u8[], e: Text, name: Ident) -> bool:  // is this name all there is?
+	let Piece(from, to) = e else: return e != Text.None and name_of(e) == name
+	return texts[from..<to] == spelled(name)
+fn page_of(l: Say[], texts: u8[], unframe: bool) -> Page:
+	var p = Page()
+	p.l = copy(l)
+	p.unframe = unframe
+	p.other = table(l.len, NONE)
+	p.close = table(l.len, NONE)
+	p.parts.add(Under(owner: NONE, up: NONE, deep: 0, end: l.len))
+	var open: Open[+] = [Open(line: NONE, part: 0)]
+	for x, i in l:
+		let top = open[open.len - 1]
+		match x:
+			Else, End:
+				if top.part != NONE: p.parts[top.part].end = i
+				open.cut(open.len - 1)
+			_: pass
+		let part = open[open.len - 1].part
+		p.part.add(part)
+		for name in names_in(texts, text_in(x)):
+			edit k = p.names[p.named(name)]
+			k.from = min(k.from, i)
+			k.to = i
+			p.meet(name, i)
+		match x:
+			Def(name, rep, e):
+				edit k = p.names[p.named(name_of(name))]
+				if k.many == 0:
+					k.rep = rep
+					k.first = i
+				k.many += 1
+				p.meet(name_of(name), i)
+			Match: open.add(Open(line: i, part: NONE))
+			If, Turns, While, For: open.add(p.part_under(i, i))
+			Arm: open.add(p.part_under(i, top.line))
+			Else:
+				p.other[top.line] = i
+				open.add(p.part_under(top.line, top.line))
+			End: p.close[top.line] = i
+			_: pass
+	p.find_vars()
+	return p
+fn part_under(edit p: Page, line, owner: u32) -> Open:  // what comes next stands under this line. owner: the same, or for an arm its `match`
+	let up = p.part[owner]
+	p.parts.add(Under(owner:, up:, deep: p.parts[up].deep + 1, end: NONE))
+	return Open(line:, part: p.parts.len - 1)
+fn named(edit p: Page, name: Ident) -> u32:
+	let i = p.by.entry(name)
+	if i == p.names.len: p.names.add(Named(name:, rep: Rep.Z, many: 0, first: NONE, from: NONE, to: 0, home: NONE))
+	return i
+fn meet(edit p: Page, name: Ident, line: u32):          // the name is in this line
+	edit k = p.names[p.named(name)]
+	var a = p.part[line]
+	if k.home == NONE: k.home = a
+	while a != k.home:
+		if p.parts[a].deep >= p.parts[k.home].deep: a = p.parts[a].up
+		else: k.home = p.parts[k.home].up
+fn is_fixed(p: Page, k: Named) -> bool:                 // it gets its value once, and is only used below that
+	return k.many == 1 and (k.from == NONE or k.from > k.first and k.to < p.parts[p.part[k.first]].end)
+fn find_vars(edit p: Page):
+	var l: Early[+]
+	for k, i in p.names:
+		if k.many == 0 or is_fixed(p, k): continue
+		var at = min(k.from, k.first)
+		while p.part[at] != k.home: at = p.parts[p.part[at]].owner
+		l.add(Early(at:, name: i, text: spelled(k.name)))
+	sort_with(edit l, is_sooner)
+	p.vars = take(edit l)
+fn is_sooner(a, b: Early) -> bool: return a.at < b.at if a.at != b.at else a.text < b.text
+fn spelled(k: Ident) -> u8[+]:
+	if k.sort == 'o': return copy("to")
+	var t: u8[+] = [k.sort]
+	t.add_small(k.n)
+	return t
+
+// ---- and its lines
+
+fn put_line(edit out: u8[+], texts: u8[], deep: u32, with: Text[], t: u8[]):
+	out.add_many(deep, '\t')
+	add_c(edit out, texts, with, t)
+	out.add('\n')
+fn put_def(edit out: u8[+], texts: u8[], deep: u32, how: u8[], name: Text, rep: Rep, e: Text):
+	out.add_many(deep, '\t')
+	out.add_all(how)
+	put_text(edit out, texts, name)
+	out.add_all(": ")
+	out.add_type(rep)
+	out.add_all(" = ")
+	put_text(edit out, texts, e)
+	out.add('\n')
+fn put_list(edit out: u8[+], edit p: Page, texts: u8[], from, to, deep: u32): // the lines from one to another. If there are none, one that does nothing
+	let start = out.len
+	var i = from
+	while i < to:
+		let done = put_vars(edit out, edit p, texts, i, deep)
+		match p.l[i]:
+			Def(name, rep, e):
+				let k = p.by.find(name_of(name)) else: NONE
+				if is_fixed(p, p.names[k]) and p.names[k].from == NONE and calls_nothing(texts, e): pass // nobody needs it
+				else if is_fixed(p, p.names[k]): put_def(edit out, texts, deep, "let ", name, rep, e)
+				else if not done: put_line(edit out, texts, deep, [name, e], "$ = $")
+			Line(e):
+				put_line(edit out, texts, deep, [e], "$")
+				if is_end(texts, e): return
+			Return(e): return put_return(edit out, edit p, texts, e, deep)
+			If(e): put_if(edit out, edit p, texts, i, e, deep)
+			Match(e):
+				put_line(edit out, texts, deep, [bare_in(texts, e)], "match $:")
+				var at = i + 1
+				while at < p.close[i]:
+					let Arm(what) = p.l[at] else: assert false
+					put_line(edit out, texts, deep + 1, [what], "$:")
+					put_list(edit out, edit p, texts, at + 1, p.close[at], deep + 2)
+					at = p.close[at] + 1
+			Turns:
+				put_line(edit out, texts, deep, [], "while true:")
+				put_list(edit out, edit p, texts, i + 1, p.close[i], deep + 1)
+			While(e):
+				put_line(edit out, texts, deep, [bare_in(texts, e)], "while $:")
+				put_list(edit out, edit p, texts, i + 1, p.close[i], deep + 1)
+			For(name, e):
+				put_line(edit out, texts, deep, [name, e], "for $ in $:")
+				put_list(edit out, edit p, texts, i + 1, p.close[i], deep + 1)
+			_: assert false
+		i = (i if p.close[i] == NONE else p.close[i]) + 1
+	if out.len == start: put_line(edit out, texts, deep, [], "pass")
+fn put_vars(edit out: u8[+], edit p: Page, texts: u8[], line, deep: u32) -> bool: // the variables that begin here. Is what the line itself says done with that?
+	var done = false
+	while p.next < p.vars.len and p.vars[p.next].at < line: p.next += 1 // they are only used where nothing ever gets
+	while p.next < p.vars.len and p.vars[p.next].at == line:
+		let k = p.names[p.vars[p.next].name]
+		p.next += 1
+		match p.l[line]:
+			Def(own, rep, e):
+				if name_of(own) == k.name and not names_it(texts, e, k.name):
+					put_def(edit out, texts, deep, "var ", own, rep, e)
+					done = true
+					continue
+			_: pass
+		out.add_many(deep, '\t')
+		out.add_all("var ")
+		out.add_all(spelled(k.name))
+		out.add_all(": ")
+		out.add_type(k.rep)
+		out.add('\n')
+	return done
+fn is_end(texts: u8[], e: Text) -> bool:                // nothing below this would ever run
+	let Piece(from, to) = e else: return false
+	return texts[from..<to] == "break" or texts[from..<to] == "continue"
+fn put_return(edit out: u8[+], edit p: Page, texts: u8[], e: Text, deep: u32):
+	var calls = false
+	match e:
+		Piece(from, to): calls = fine(index_of(texts[from..<to], "("))
+		_: pass
+	if p.unframe and calls:
+		p.backs += 1
+		put_line(edit out, texts, deep, [Text.N(p.backs), e], "let back$ = $")
+		put_line(edit out, texts, deep, [], "unframe(edit m, sp0)")
+		return put_line(edit out, texts, deep, [Text.N(p.backs)], "return back$")
+	if p.unframe: put_line(edit out, texts, deep, [], "unframe(edit m, sp0)")
+	if e == Text.None: put_line(edit out, texts, deep, [], "return")
+	else: put_line(edit out, texts, deep, [e], "return $")
+fn put_if(edit out: u8[+], edit p: Page, texts: u8[], line: u32, e: Text, deep: u32):
+	let end = p.close[line]
+	let other = min(p.other[line], end)
+	let yes = line + 1 < other
+	let no = other + 1 < end
+	if not yes and not no: return
+	var rare = false
+	match e:
+		Piece(from, to): rare = starts_with(texts[from..<to], "guess(")
+		_: pass
+	if not yes and not rare: put_line(edit out, texts, deep, [e], "if not $:" if is_one_word(texts, e) else "if not ($):")
+	else:
+		put_line(edit out, texts, deep, [bare_in(texts, e)], "if $:")
+		put_list(edit out, edit p, texts, line + 1, other, deep + 1)
+		if no: put_line(edit out, texts, deep, [], "else:")
+	if no: put_list(edit out, edit p, texts, other + 1, end, deep + 1)
+fn is_one_word(texts: u8[], e: Text) -> bool:           // or is all of it in parentheses?
+	let Piece(from, to) = e else: return true
+	if is_closed(texts[from..<to]): return true
+	for c in texts[from..<to]:
+		if not is_in_name(c): return false
+	return true
+
+// ---- all of them
+
+record Speech:                                          // what a program is in Laser S, with what C has to say about that
+	text: u8[+]
+	protos, glue: u8[+]                             // in C: what is in the text, and what calls that and is called by it
+fn add_own(edit to: u8[+], s: Em, node: u32):           // what a copy is called in profiles, by node. See `name_copies`
+	to.add_all("js" if node % 2 == 1 else "ks")
+	to.add_all(s.say.names[node / 2])
+fn params_in_s(edit s: Em, l: Taken[]) -> Text:
+	var all: Text[+]
+	for x in l: all.add(s.e([s.t(x.name), s.type_name(x.rep)], ", $: $"))
+	return s.listed(all, "")
+fn params_in_c(edit s: Em, l: Taken[]) -> Text:
+	var all: Text[+]
+	for x in l: all.add(s.e([s.ctype(x.rep), s.t(x.name)], ", $ $"))
+	return s.listed(all, "")
+fn gives_in_s(edit s: Em, r: Rep) -> Text: return Text.None if r == Rep.Z else s.e([s.type_name(r)], " -> $")
+fn speak(edit s: Em, p: Program) -> Speech:
+	var out: Speech
+	var ours, theirs: Bits
+	for x in s.say.done:
+		if x.part == SayPart.Whole or x.part == SayPart.Begins: ours.set(x.c * 2 + u32(x.solid))
+	var body, t: u8[+]
+	for x in copy(s.say.done):
+		s.texts.cut(0)
+		let gives = s.rep(s.an.copies[x.c].gives)
+		var name = s.own_name(x.c * 2 + u32(x.solid))
+		if x.part == SayPart.Goes: name = s.e([name], "go_$")
+		if x.part == SayPart.Again: name = s.e([name], "in_$")
+		let gets = s.taken_as(x.c)
+		let what = s.t(p.names.entries[p.funcs[s.an.copies[x.c].f].name].key)
+		s.no_line_break(what)
+		var head: Text
+		match x.part:
+			Goes: head = s.e([what, name], "// $\npub fn s_$(edit m: Cage, gs: u32, sent: u64, mode, start: u32) -> u64:\n")
+			Again: head = s.e([what, name], "// $, from the head of a loop on\npub fn s_$(edit m: Cage, regs, start: u32) -> u64:\n")
+			Compares:
+				let of = s.type_name(x.rep)
+				let by = s.t("c_" if x.again else "s_")
+				head = s.e([n(x.n), of, by, n(x.n), n(x.n), of], "fn sort$(edit m: Cage, edit l: $[], ctx: u32): sort_js(edit m, edit l, ctx, $gt$)\npub fn s_gt$(edit m: Cage, ctx: u32, a, b: $) -> bool:\n")
+				// Only an `inline fn` can be given a function, and nothing that is inline can get back to itself: only by way of C.
+				if x.again:
+					let known = s.e([n(x.n), of], "extern fn c_gt$(edit m: Cage, ctx: u32, a, b: $) -> bool\n")
+					put_text(edit body, s.texts, known)
+					let c = s.ctype(x.rep)
+					let proto = s.e([n(x.n), c, c], "bool s_gt$(void *m, u32 ctx, $ a, $ b);\n")
+					put_text(edit out.protos, s.texts, proto)
+					let its = s.e([n(x.n), c, c, n(x.n)], "TO_S bool c_gt$(void *m, u32 ctx, $ a, $ b) { return s_gt$(m, ctx, a, b); }\n")
+					put_text(edit out.glue, s.texts, its)
+			_: head = s.e([what, name, s.params_in_s(gets), s.gives_in_s(gives)], "// $\npub fn s_$(edit m: Cage$)$:\n")
+		put_text(edit body, s.texts, head)
+		if x.cells > 0: add_c(edit body, [], [n(x.cells)], "\tvar aside: u64[$]\n")
+		if x.slots > 0: add_c(edit body, [], [n(x.slots)], "\tlet sp0 = roots_end(m.h)\n\tlet fp = frame(edit m, sp0, $)\n")
+		var page = page_of(without_copies(flattened(settled(s.say.lines[x.from..<x.to], s.leaving)), s.say.texts), s.say.texts, x.slots > 0)
+		let end = page.l.len
+		t.cut(0)
+		put_list(edit t, edit page, s.say.texts, 0, end, 1)
+		put_called(edit body, s, t, ours, edit theirs)
+		if x.part == SayPart.Compares: continue
+		if x.part == SayPart.Again:
+			let its = s.e([name], "u64 s_$(void *m, u32 regs, u32 start);\n")
+			put_text(edit out.protos, s.texts, its)
+			let back = s.e([s.t("lp" if x.solid else "sl"), n(x.c), name], "static u64 $$(u64 *S_, u32 at) { return s_$(CAGE, (u32)((u8 *)S_ - H), at); }\n")
+			put_text(edit out.glue, s.texts, back)
+			continue
+		if x.part == SayPart.Goes:
+			let its = s.e([name], "u64 s_$(void *m, u32 gs, u64 sent, u32 mode, u32 at);\n")
+			put_text(edit out.protos, s.texts, its)
+			let go = s.e([n(x.c), name], "static u64 go$(u32 gs, u64 sent, u32 mode, u32 at) { return s_$(CAGE, gs, sent, mode, at); }\n")
+			put_text(edit out.glue, s.texts, go)
+			continue
+		let known = s.e([s.ctype(gives), name, s.params_in_c(gets)], "$ s_$(void *m$);\n")
+		put_text(edit out.protos, s.texts, known)
+		let call = s.e([s.ctype(gives), s.t("fn" if x.solid else "so"), n(x.c), s.params_alone(gets), s.t("" if gives == Rep.Z else "return "), name, s.args_in_c(gets)], "static inline __attribute__((always_inline)) $ $$($) { $s_$(CAGE$); }\n")
+		put_text(edit out.glue, s.texts, call)
+	out.text.add_all("// What a program does, written by the compiler.\nuse cage\nuse with\n")
+	out.text.add_all(s.say.helpers)
+	out.text.add('\n')
+	var i = theirs.next(0)
+	while i != NONE:
+		s.texts.cut(0)
+		let gives = s.rep(s.an.copies[i / 2].gives)
+		let gets = s.taken_as(i / 2)
+		let name = s.own_name(i)
+		let head = s.e([name, s.params_in_s(gets), s.gives_in_s(gives)], "extern fn c_$(edit m: Cage$)$\n")
+		put_text(edit out.text, s.texts, head)
+		let call = s.e([s.ctype(gives), name, s.params_in_c(gets), s.t("" if gives == Rep.Z else "return "), s.t("fn" if i % 2 == 1 else "so"), n(i / 2), s.args_alone(gets)], "TO_S $ c_$(void *m$) { $$$($); }\n")
+		put_text(edit out.glue, s.texts, call)
+		i = theirs.next(i + 1)
+	out.text.add('\n')
+	out.text.add_all(body)
+	return out
+fn own_name(edit s: Em, node: u32) -> Text:
+	var t: u8[+]
+	t.add_own(s, node)
+	return s.t(t)
+fn no_line_break(edit s: Em, t: Text):                  // what comes after one would not be part of a comment any more
+	let Piece(from, to) = t else: return
+	for edit c in s.texts[from..<to]:
+		if c < ' ': c = ' '
+fn args_in_c(edit s: Em, l: Taken[]) -> Text:
+	var all: Text[+]
+	for x in l: all.add(s.e([s.t(x.name)], ", $"))
+	return s.listed(all, "")
+fn params_alone(edit s: Em, l: Taken[]) -> Text:
+	let all = s.params_in_c(l)
+	return s.without_comma(all) if l.len > 0 else s.t("void")
+fn args_alone(edit s: Em, l: Taken[]) -> Text:
+	let all = s.args_in_c(l)
+	return s.without_comma(all)
+fn without_comma(s: Em, t: Text) -> Text:               // of a list, each with a comma in front
+	let Piece(from, to) = t else: return t
+	return Text.Piece(min(from + 2, to), to)
+// Puts in the real names of the functions that are called: `s_` for those that are in Laser S, and `c_` for the others.
+fn put_called(edit out: u8[+], s: Em, t: u8[], ours: Bits, edit theirs: Bits):
+	var i = 0
+	while true:
+		let next = index_of(t[i..<t.len], "@") else: break
+		out.add_all(t[i..+next])
+		i += next + (2 if i + next + 1 < t.len and t[i + next + 1] == 'g' else 3)
+		let from = i
+		while i < t.len and t[i] >= '0' and t[i] <= '9': i += 1
+		let c = index_in(t[from..<i])
+		if t[from - 1] == 'g':
+			// Where a generator goes on.
+			i += 1
+			let by = i
+			while i < t.len and t[i] >= '0' and t[i] <= '9': i += 1
+			out.add_number(s.say.gos.get_or(StaticAt(class: c, n: index_in(t[by..<i])), 0))
+			continue
+		let node = c * 2 + u32(t[from - 2] == 'f')
+		if not ours.has(node): theirs.set(node)
+		out.add_all("s_" if ours.has(node) else "c_")
+		out.add_own(s, node)
+	out.add_all(t[i..<t.len])
+
+// ---- what is still in C
+
+fn report(s: Em, edit to: u8[+]):
+	to.add_number(s.say.done.len)
+	var many: u32 = 0
+	for e in s.say.in_c.entries: many += e.value.functions
+	to.add_all(" functions in Laser S, ")
+	to.add_number(many)
+	to.add_all(" in C\n")
+	add_reasons(edit to, "  ", s.say.in_c)
+fn add_reasons(edit to: u8[+], start: u8[], all: Map[u8[+], Reason]): // by how much of the time of the training run is in them
+	var order: u32[+]
+	var times: u64 = 0
+	for e, i in all.entries:
+		order.add(i)
+		times += e.value.times
+	for i in 1..<order.len:
+		var k = i
+		while k > 0 and is_heavier(all.entries[order[k]].value, all.entries[order[k - 1]].value):
+			let x = order[k]
+			order[k] = order[k - 1]
+			order[k - 1] = x
+			k -= 1
+	for i in order:
+		read e = all.entries[i]
+		let part = u32(u64(e.value.times) * 1000 / max(times, 1))
+		to.add_all(start)
+		to.add_number(part / 10)
+		to.add('.')
+		to.add_number(part % 10)
+		to.add_all(" %, ")
+		to.add_number(e.value.functions)
+		to.add_all(" of them: ")
+		to.add_all(e.key)
+		to.add('\n')
+fn is_heavier(a, b: Reason) -> bool: return a.times > b.times or a.times == b.times and a.functions > b.functions

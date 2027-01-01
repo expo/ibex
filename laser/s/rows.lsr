@@ -1,0 +1,306 @@
+// How the elements of a list lie, and the quick loops over them.
+//
+// An ordinary list has values of 64 bits one behind the other, and HOLE where there is nothing. Those of compiled programs can have numbers of 32
+// bits, places of objects or bytes there. Such a list is a Row, and nearly all of the quick ways work on every kind of row, since most only move
+// bytes. Everything else has `mem` 0 and goes step by step: lists with names of their own, frozen ones, tuples, proxies, and also each list as long as a
+// prototype has elements, because a hole isn't just a hole then.
+// `r` and `n` are right for each list that isn't a tuple, so that an empty one is known as empty also if compiled code has no form for what could be in it.
+// A Row is what a list is NOW. After whatever may run something of the program, ask again.
+use cage
+use heap
+use props
+use loop
+use maps
+use big
+use runtime
+use fits
+
+const GONE: u64 = HOLE | 1                              // `lying`: a typed array has no such place, and nobody else is asked for it
+const NO: u32 = 0x80000000                              // stands for what isn't there among whole numbers
+const SHIFTS: u8[16] = [0, 2, 2, 3, 3, 3, 0, 2, 3, 2, 2, 2, 2, 0, 0, 0]     // how large an element is: M_… in hand.h
+const VALUES: u8 = 8                                    // the general form
+const LONG = 0x10000000                                 // so many elements and more aren't a row: then each piece of one has fewer than 2^31 bytes
+
+record Row:
+	r, data: u32
+	plain n: u32
+	plain mem: u8
+
+inline fn shift(mem: u8) -> u32: return SHIFTS[mem & 15]
+inline fn mem_of(m: Cage, r: u32) -> u8:
+	read k = m.kinds[low(m.h, r, 0) & 0xfffff]
+	return VALUES if k.form == 1 else k.mem if k.what == K_ARR and k.form == 0 else 0
+inline fn as_row(m: Cage, r: u32) -> Row:               // r: what `body` gives
+	let data = high_of(m.h, r, 1) held by r
+	let n = high_of(m.h, r, 0)
+	let mem = mem_of(m, r) if behind(m.h) == 0 and n < LONG else 0
+	return Row(r:, data:, n:, mem:)
+inline fn row_of(edit m: Cage, x: u64) -> Row:
+	if not thing(x): return Row()
+	let r = ref(x)
+	let what = m.kinds[low(m.h, r, 0) & 0xfffff].what   // that of a text is one like any other
+	if what != K_ARR and what < K_LAZY: return Row()
+	let q = led_if(edit m, r) held by x
+	return as_row(m, q) if what == K_ARR or m.kinds[low(m.h, q, 0) & 0xfffff].what == K_ARR else Row()
+inline fn place(w: Row, i: u32) -> u64: return u64(w.data) + (u64(i) << shift(w.mem))
+
+// ---- one element
+
+inline fn lies(heap: Heap, data, i: u32, mem: u8) -> u64:      // as a value, or HOLE
+	let at = u64(data) + (u64(i) << shift(mem))
+	match mem:
+		1, 9, 10, 11:
+			let x = heap.b[at..+4] as i32
+			if mem != 1 and x == -0x80000000: return HOLE if mem == 9 else NULL if mem == 10 else UNDEFINED
+			return bits(f64(x))
+		2: return bits(f64(heap.b[at..+4] as u32))
+		3: return bits(rounded(heap.b[at..+8] as i64))
+		4: return bits(heap.b[at..+8] as f64)
+		5:
+			let x = heap.b[at..+8] as u64
+			return x if x == UNDEFINED else bits(of_bits(x))
+		6: return TAGB | u64(heap.b[at])
+		7, 12:
+			let x = heap.b[at..+4] as u32
+			return HOLE if mem == 12 and x == 2 else text_at(x)
+		_: return heap.b[at..+8] as u64
+inline fn whole_bits(x: u64) -> u64:
+	let y = whole(of_bits(x))
+	read w = y as u64
+	return w
+inline fn cell(mem: u8, x: u64) -> u64:                 // a value that fits as what lies there. The bits above don't count
+	match mem:
+		1, 2, 3, 9, 10, 11: return whole_bits(x) if number(x) else NO
+		7, 12: return 2 if x == HOLE else x & LOW
+		_: return x                                     // of true only the lowest byte counts
+inline fn lay(edit heap: Heap, at: u64, s: u32, c: u64):
+	if s == 3: heap.b[at..+8] as u64 = c
+	else if s == 2: heap.b[at..+4] as u32 = u32(c & LOW)
+	else: heap.b[at] = u8(c & 255)
+inline fn element_of(m: Cage, w: Row, i: u32) -> u64:
+	let r = w.r
+	return lies(m.h, w.data, i, w.mem) held by r
+
+// ---- many
+
+fn full(heap: Heap, w: Row) -> bool:                    // is there something at each place?
+	var none: u32 = 0
+	if w.mem == VALUES:
+		for x in heap.b[u64(w.data)..+u64(w.n) * 8] as u64[]: none |= u32(x == HOLE)
+	else if w.mem == 9 or w.mem == 12:
+		let hole: u32 = NO if w.mem == 9 else 2
+		for x in heap.b[u64(w.data)..+u64(w.n) * 4] as u32[]: none |= u32(x == hole)
+	return none == 0
+
+inline fn widened(edit heap: Heap, to: u64, w: Row, from, n: u32, mem: u8):
+	for i in 0..<n: heap.b[to + u64(i) * 8..+8] as u64 = lies(heap, w.data, from +% i, mem)     // `+%`: a row ends before 2^28
+// Elements from..+n of a row, to the place `to`, where the elements have the same form (mem: that of w), or the general one.
+fn laid(edit heap: Heap, to: u64, mem: u8, w: Row, from, n: u32):
+	if mem == w.mem:
+		let s = shift(mem)
+		heap.b[to..+u64(n) << s] = heap.b[place(w, from)..+u64(n) << s]
+		return
+	match w.mem:
+		1: widened(edit heap, to, w, from, n, 1)
+		4: widened(edit heap, to, w, from, n, 4)
+		7: widened(edit heap, to, w, from, n, 7)
+		9: widened(edit heap, to, w, from, n, 9)
+		12: widened(edit heap, to, w, from, n, 12)
+		_: widened(edit heap, to, w, from, n, w.mem)
+law laid_as_each_by_itself(edit h: Heap, b: u8[], plain form: u8, plain from, n: u32):
+	let mem = form % 12 + 1
+	let s = shift(mem)
+	if b.len > 200 or from > 40 or n > 40 or u64(from + n) << s > b.len: return
+	h.b[4096..+b.len] = b
+	let w = Row(r: 4000, data: 4096, n: from + n, mem:)
+	laid(edit h, 8192, VALUES, w, from, n)
+	for i in 0..<n: assert h.b[8192 + u64(i) * 8..+8] as u64 == lies(h, 4096, from + i, mem)
+	laid(edit h, 9000, mem, w, from, n)
+	for i in 0..<n: assert lies(h, 9000, i, mem) == lies(h, 4096, from + i, mem)
+
+fn filled(edit heap: Heap, w: Row, from, to: u32, c: u64):      // c: a cell
+	match shift(w.mem):
+		3:
+			for edit x in heap.b[place(w, from)..+u64(to - from) * 8] as u64[]: x = c
+		2:
+			let d = u32(c & LOW)
+			for edit x in heap.b[place(w, from)..+u64(to - from) * 4] as u32[]: x = d
+		_:
+			let d = u8(c & 255)
+			for edit x in heap.b[place(w, from)..+(to - from)]: x = d
+
+// The other way round. `to` is where the elements lie already, or somewhere apart from them.
+inline fn swapped(edit xs: T[]):
+	var i: u32 = 0
+	var j = xs.len
+	while j - i >= 16:
+		let a = xs[i..+8] as T[8]
+		let b = xs[j - 8..+8] as T[8]
+		xs[i..+8] as T[8] = [b[7], b[6], b[5], b[4], b[3], b[2], b[1], b[0]]
+		xs[j - 8..+8] as T[8] = [a[7], a[6], a[5], a[4], a[3], a[2], a[1], a[0]]
+		i += 8
+		j -= 8
+	while i + 1 < j:
+		j -= 1
+		let x = xs[i]
+		xs[i] = xs[j]
+		xs[j] = x
+		i += 1
+law turned_round(edit b: u32[], at: u32):
+	if at >= b.len or b.len > 80: return
+	let was = b[at]
+	let n = b.len
+	swapped(edit b)
+	assert b[n - 1 - at] == was
+fn reversed(edit heap: Heap, at: u64, s: u32, n: u32):
+	match s:
+		3: swapped(edit heap.b[at..+u64(n) * 8] as u64[])
+		2: swapped(edit heap.b[at..+u64(n) * 4] as u32[])
+		_: swapped(edit heap.b[at..+n])
+
+// ---- looking for something
+
+inline fn first_of(xs: T[], y: T) -> u32:               // the place of the first one that is equal, or NONE
+	var i: u32 = 0
+	while xs.len - i >= 8:
+		read x = xs[i..+8]
+		if x[0] == y or x[1] == y or x[2] == y or x[3] == y or x[4] == y or x[5] == y or x[6] == y or x[7] == y: break
+		i += 8
+	while i < xs.len:
+		if xs[i] == y: return i
+		i += 1
+	return NONE
+inline fn last_of(xs: T[], y: T) -> u32:
+	var n = xs.len
+	while n >= 8:
+		read x = xs[n - 8..+8]
+		if x[0] == y or x[1] == y or x[2] == y or x[3] == y or x[4] == y or x[5] == y or x[6] == y or x[7] == y: break
+		n -= 8
+	while n > 0:
+		n -= 1
+		if xs[n] == y: return n
+	return NONE
+inline fn found_in(xs: T[], y: T, back: bool) -> u32: return last_of(xs, y) if back else first_of(xs, y)
+law found_as_by_going_along(xs: u8[], y: u8):
+	var first = NONE
+	var last = NONE
+	for x, i in xs:
+		if x == y:
+			if first == NONE: first = i
+			last = i
+	assert first_of(xs, y) == first and last_of(xs, y) == last
+
+fn same_as(m: Cage, x, y: u64) -> bool:                 // x === y
+	let s = same(m.h, 0, x, y)
+	if s != 2: return s == 1
+	return is_same_big(m, x, BigInt(at: at_of(y))) if is_big(m, y) else same_str(m.h, x, Str(at: at_of(y)))
+fn text_in(m: Cage, w: Row, from, n: u32, t: u32, back: bool) -> u32:
+	let s = Str(at: t)
+	let own = sought(m.h, s)
+	for j in 0..<n:
+		let i = n - 1 - j if back else j
+		let x = lies(m.h, w.data, from +% i, w.mem)
+		if x == text_at(t) or is_same_text(m.h, x, s, own): return i
+	return NONE
+fn big_in(m: Cage, w: Row, from, n: u32, t: u32, back: bool) -> u32:
+	for j in 0..<n:
+		let i = n - 1 - j if back else j
+		if is_same_big(m, lies(m.h, w.data, from +% i, w.mem), BigInt(at: t)): return i
+	return NONE
+// Which of the elements from..+n is the first that is === x, or the last one, counted from `from`, or NONE.
+fn sought_in(m: Cage, w: Row, from, n: u32, x: u64, back: bool) -> u32:
+	let at = place(w, from)
+	if number(x):
+		let y = of_bits(x)
+		if w.mem == VALUES or w.mem == 4 or w.mem == 5: return found_in(m.h.b[at..+u64(n) * 8] as f64[], y, back)      // whatever is no number is a NaN here, which is equal to nothing
+		if w.mem == 6 or w.mem == 7 or w.mem == 12 or not (abs(y) <= 9007199254740992.0) or y != trunc(y): return NONE
+		if w.mem == 3: return found_in(m.h.b[at..+u64(n) * 8] as u64[], whole_bits(x), back)
+		if y < (0 if w.mem == 2 else -2147483648 if w.mem == 1 else -2147483647) or y > (4294967295 if w.mem == 2 else 2147483647): return NONE
+		return found_in(m.h.b[at..+u64(n) * 4] as u32[], u32(whole_bits(x) & LOW), back)
+	if is_text(m, x): return text_in(m, w, from, n, at_of(x), back) if w.mem == VALUES or w.mem == 7 or w.mem == 12 else NONE
+	if is_big(m, x): return big_in(m, w, from, n, at_of(x), back) if w.mem == VALUES or w.mem == 7 or w.mem == 12 else NONE
+	match w.mem:
+		5, 8: return found_in(m.h.b[at..+u64(n) * 8] as u64[], x, back)
+		6: return found_in(m.h.b[at..+n], u8(x & 1), back) if boolean(x) else NONE
+		7, 12: return found_in(m.h.b[at..+u64(n) * 4] as u32[], at_of(x), back) if is_obj(x) else NONE
+		10, 11: return found_in(m.h.b[at..+u64(n) * 4] as u32[], NO, back) if x == (NULL if w.mem == 10 else UNDEFINED) else NONE
+		_: return NONE
+
+law sought_as_by_going_along(edit m: Cage, b: u8[], form: u8, plain at: u32, y: i8, back: bool):    // numbers, in each form that they can have
+	let forms: u8[9] = [1, 2, 3, 4, 5, 8, 9, 10, 11]
+	let mem = forms[form % 9]
+	if b.len > 60 or at > b.len: return
+	let w = Row(r: 4000, data: 4096, n: b.len, mem:)
+	for x, i in b: lay(edit m.h, place(w, i), shift(mem), cell(mem, bits(f64(x & 7))))
+	var found = NONE
+	for j in 0..<b.len - at:
+		if element_of(m, w, at + j) == bits(f64(y)) and (back or found == NONE): found = j
+	assert sought_in(m, w, at, b.len - at, bits(f64(y)), back) == found
+law filled_there_and_nowhere_else(edit h: Heap, b: u8[], form: u8, plain from, plain to, plain at: u32, y: u8):
+	let mem = form % 12 + 1
+	let n = b.len >> shift(mem)
+	if n > 60 or from > to or to > n or at >= n: return
+	h.b[4096..+b.len] = b
+	let w = Row(r: 4000, data: 4096, n:, mem:)
+	let was = lies(h, 4096, at, mem)
+	let x = TAGB | u64(y & 1) if mem == 6 else text_at(u32(y) * 8 + 8) if mem == 7 or mem == 12 else bits(f64(y))
+	filled(edit h, w, from, to, cell(mem, x))
+	assert lies(h, 4096, at, mem) == (x if at >= from and at < to else was)
+
+// ---- longer and shorter
+
+// Of n elements from `data` on, `out` go at i, and there is room for `more` afterwards. Gives where the first one lies then.
+// If less is in front of what goes, that moves up, and all else stays: a queue isn't moved for each thing that is taken out. The room in front of a
+// list is found again when it grows or is collected.
+fn closed(edit heap: Heap, data, s, n, i, out, more: u32) -> u32:
+	let from = u64(data)
+	let rest = n - i - out
+	let bytes = u64(out -% more) << s
+	if more < out and n - out + more > 32 and i < rest and bytes & 7 == 0:
+		heap.b[from + bytes..+u64(i) << s] = heap.b[from..+u64(i) << s]
+		return u32(from + bytes)
+	heap.b[from + (u64(i + more) << s)..+u64(rest) << s] = heap.b[from + (u64(i + out) << s)..+u64(rest) << s]
+	return data
+law closed_as_one_by_one(edit h: Heap, b: u8[], plain size, plain i, plain out, plain more, at: u32):
+	let s = size % 4
+	let n = b.len >> s
+	if n > 90 or i > n or out > n - i or more > 90 or at >= n: return
+	h.b[4096..+b.len] = b
+	let was = u64(4096) + (u64(at) << s)
+	let from = closed(edit h, 4096, s, n, i, out, more)
+	if at < i: assert h.b[from + (u64(at) << s)..+u64(1) << s] == b[at << s..+1 << s] as u8[]
+	if at >= i + out: assert h.b[from + (u64(at - out + more) << s)..+u64(1) << s] == b[at << s..+1 << s] as u8[]
+	assert from == 4096 or from >= 4096 and from - 4096 == (out - more) << s and from & 7 == 0
+// The same for a list. Gives the row as it is then: what is in the new places has to be written at once.
+fn gap(edit m: Cage, w: Row, i, out, more: u32) -> Row:
+	let r = w.r
+	let plain n = w.n - out + more
+	if n > low(m.h, r, 1): list_room(edit m, r, n, 1 << shift(w.mem))
+	let was = high_of(m.h, r, 1) held by r
+	let data = closed(edit m.h, was, shift(w.mem), w.n, i, out, more) held by r
+	took(edit m, i if data != was else w.n - i - out)
+	edit l = m.h.b[u64(r)..+16] as u32[4]
+	l[1] = n
+	if data != was: l[2] -= out - more
+	l[3] = data
+	return Row(r:, data:, n:, mem: w.mem)
+
+// ---- new ones
+
+// The header for a new list with elements of this row: that of compiled code, if it expects one of the same form at this place, and otherwise the general one.
+inline fn head_like(m: Cage, w: Row, made: u64) -> plain u32:
+	if w.mem == VALUES: return G_ARR
+	let h = made_there(m, made, MADE_LIST)
+	let g = low(m.h, w.r, 0)
+	if h == g: return h
+	if h == 0: return G_ARR
+	read a = m.kinds[h & 0xfffff]
+	read b = m.kinds[g & 0xfffff]
+	return h if a.what == K_ARR and a.form == 0 and a.mem == b.mem and a.fit == b.fit else G_ARR
+// Its elements have to be written before anything else is asked for.
+inline fn new_row(edit m: Cage, h, n: u32) -> Row: return row_with(edit m, h, n, VALUES if h == G_ARR else m.kinds[h & 0xfffff].mem)
+inline fn row_with(edit m: Cage, h, n: u32, mem: u8) -> Row:      // for whoever knows how its elements lie
+	let size = 16 + up8(u64(n) << shift(mem))
+	let r = room(edit m, size) if size <= 8192 else s_more(edit m, size, false)
+	m.h.b[u64(r)..+16] as u32[4] = [h, n, n, r +% 16]
+	return Row(r:, data: r +% 16, n:, mem:)

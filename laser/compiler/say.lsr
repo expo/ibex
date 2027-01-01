@@ -1,0 +1,152 @@
+// The second writer: a function in Laser S. For each copy it either writes all of it, or says what it can't do yet, and then the copy stays in C as body.lsr wrote it, which always comes
+// first. What is known about the values, and where things lie, is from there. This is what all parts of it write with: `s.say_def(t, Rep.V, s.e([x], "raw($)"))` is a line.
+use map
+use text
+use ir
+use number
+use value
+use an
+use laid
+use em
+use plans
+use conv
+use body
+
+sum Not: InS                                            // this can't be said in Laser S. `s.say.why` is what
+fn no(edit s: Em, why: u8[]) -> Not:
+	s.say.why = copy(why)
+	return Not.InS
+
+// ---- expressions
+
+fn is_the(s: Em, e: Text, what: u8[]) -> bool:          // is this what stands there?
+	match e:
+		Piece(from, to): return s.texts[from..<to] == what
+		_: return false
+fn is_true(s: Em, e: Text) -> bool: return s.is_the(e, "true")
+fn is_false(s: Em, e: Text) -> bool: return s.is_the(e, "false")
+fn says(edit s: Em, is: bool) -> Text: return s.t("true" if is else "false")
+fn not_so(edit s: Em, e: Text) -> Text:
+	if s.is_true(e): return s.says(false)
+	if s.is_false(e): return s.says(true)
+	let Piece(from, to) = e else: return s.e([e], "(not $)")
+	read t = s.texts[from..<to]
+	if is_closed(t) and starts_with(t, "(not ") and is_whole_one(t[5..<t.len - 1]): return Text.Piece(from + 5, to - 1)
+	// Two that are the same or not.
+	let at = index_of(t, " == ") else: return s.e([e], "(not $)")
+	if not is_closed(t) or fine(index_of(t, " and ")) or fine(index_of(t, " or ")) or fine(index_of(t[at + 4..<t.len], "==")): return s.e([e], "(not $)")
+	return s.e([Text.Piece(from:, to: from + at), Text.Piece(from + at + 4, to)], "$ != $")
+fn is_whole_one(t: u8[]) -> bool:                             // a name, a call or something in parentheses, and nothing beside it
+	var deep = 0
+	for c in t:
+		if c == '(' or c == '[': deep += 1
+		if c == ')' or c == ']': deep -= 1
+		if c == ' ' and deep == 0: return false
+	return true
+fn is_in_name(c: u8) -> bool: return c >= 'a' and c <= 'z' or c >= 'A' and c <= 'Z' or c >= '0' and c <= '9' or c == '_'
+fn is_pure(s: Em, e: Text) -> bool:                     // a name or a number, which costs nothing to write twice
+	let Piece(from, to) = e else: return true
+	for c in s.texts[from..<to]:
+		if not is_in_name(c) and c != '.': return false
+	return true
+fn is_closed(t: u8[]) -> bool:                           // does the parenthesis that it starts with end at its end?
+	if t.len == 0 or t[0] != '(': return false
+	var deep = 0
+	for c, i in t:
+		if c == '(': deep += 1
+		if c == ')': deep -= 1
+		if deep == 0: return i + 1 == t.len
+	return false
+fn bare_in(texts: u8[], e: Text) -> Text:               // without the parentheses around all of it
+	let Piece(from, to) = e else: return e
+	return Text.Piece(from + 1, to - 1) if is_closed(texts[from..<to]) else e
+fn mentions(s: Em, e: Text, v: V) -> bool:              // is the variable of v in it?
+	let Piece(from, to) = e else: return e == Text.Var(v)
+	var name: u8[+] = ['v']
+	name.add_small(v)
+	read t = s.texts[from..<to]
+	var at = 0
+	while at < t.len:
+		let next = index_of(t[at..<t.len], name) else: return false
+		let end = at + next + name.len
+		if (at + next == 0 or not is_in_name(t[at + next - 1])) and (end == t.len or not is_in_name(t[end])): return true
+		at = end
+	return false
+fn say_int(edit s: Em, x: f64) -> Text: return s.e([s.long(cast(x))], "($)" if x < 0 else "$")
+fn say_bits(edit s: Em, x: u64) -> Text:
+	let from = s.texts.len
+	s.texts.add_all("0x")
+	s.texts.add_hex(x, 1)
+	return Text.Piece(from:, to: s.texts.len)
+fn say_num(edit s: Em, x: f64) -> Text:                 // a double, to the last bit
+	if is_int(x) and abs(x) < 1e15 and not is_minus_zero(x): return s.e([s.long(cast(x))], "($.0)" if x < 0 else "$.0")
+	return s.e([s.say_bits(bits(x))], "of_bits($)")
+fn add_type(edit to: u8[+], r: Rep):
+	match r:
+		Z: pass
+		I, O, U: to.add_all("i64")
+		D, N: to.add_all("f64")
+		B: to.add_all("bool")
+		R: to.add_all("u32")
+		V: to.add_all("u64")
+fn type_name(edit s: Em, r: Rep) -> Text:
+	let from = s.texts.len
+	s.texts.add_type(r)
+	return Text.Piece(from:, to: s.texts.len)
+
+// ---- lines
+
+fn say_def(edit s: Em, name: Text, r: Rep, e: Text): s.say.out.add(Say.Def(name, r, e))
+fn say_line(edit s: Em, with: Text[], t: u8[]): s.say.out.add(Say.Line(s.e(with, t)))
+fn say_return(edit s: Em, e: Text): s.say.out.add(Say.Return(e))
+fn say_hold(edit s: Em, x: Ex) -> Ex:                   // gives it a name, so that it can be used more than once
+	if x.rep == Rep.Z or s.is_pure(x.e): return x
+	return Ex(e: s.say_held(x.rep, x.e), rep: x.rep, is: x.is)
+fn say_held(edit s: Em, r: Rep, e: Text) -> Text:
+	if s.is_pure(e): return e
+	let t = s.tmp()
+	s.say_def(t, r, e)
+	return t
+// Something that depends on a condition. What is written up to the end belongs to it:
+//	let at = s.say_if(e)
+//	…
+//	s.say_else()
+//	…
+//	s.say_end(at)
+// Where it is known what the condition is, only the part that runs is left in the end.
+fn say_if(edit s: Em, e: Text) -> u32:
+	s.say.out.add(Say.If(e))
+	return s.say.out.len - 1
+fn say_rare(edit s: Em, e: Text) -> u32:                // something that hardly ever has to be done: the jump over it stays a jump
+	if s.is_true(e) or s.is_false(e): return s.say_if(e)
+	let inner = bare_in(s.texts, e)
+	return s.say_if(s.e([inner], "guess($)"))
+fn say_else(edit s: Em): s.say.out.add(Say.Else)
+fn say_end(edit s: Em, at: u32):
+	let If(e) = s.say.out[at] else: return s.say.out.add(Say.End)
+	if not s.is_true(e) and not s.is_false(e): return s.say.out.add(Say.End)
+	let other = else_of(s.say.out, at)
+	let yes = s.is_true(e)
+	var l: Say[+]
+	for x, i in s.say.out[at + 1..<s.say.out.len]:
+		let k = at + 1 + i
+		if k < other and yes or k > other and not yes: l.add(x)
+	s.say.out.cut(at)
+	s.say.out.add_all(l)
+fn else_of(l: Say[], at: u32) -> u32:                   // where the other part of the `If` at that place begins, which has not ended yet
+	var deep = 0
+	for x, i in l[at..<l.len]:
+		match x:
+			If, Match, Arm, Turns, While, For, When: deep += 1
+			Else:
+				if deep == 1: return at + i
+			End: deep -= 1
+			_: pass
+	return l.len
+fn say_nothing(edit s: Em):                             // the end of a copy that gives nothing any more: somebody else knows what it gives, or nobody will ask
+	if s.say.part == SayPart.Compares: return s.say_return(s.says(false))
+	if s.say.part == SayPart.Goes or s.looping: return s.say_return(n(0))
+	match s.rep(s.an.copies[s.c].gives):
+		Z: s.say_return(Text.None)
+		B: s.say_return(s.says(false))
+		_: s.say_return(n(0))

@@ -1,0 +1,277 @@
+// What is expected of a value somewhere, and the test in C for whether that is so.
+use say
+use ops
+use going
+use map
+use ir
+use names
+use number
+use value
+use sets
+use found
+use an
+use settle
+use laid
+use em
+use conv
+use fields
+use bits
+use live
+use plans
+use hand
+
+const FORMS = LITS | INSTS | ARRS | MAPS | SETS | ERRS | TAS // objects that compiled code looks at each time before it looks into them
+const EVERYTHING = UNDEF | NULL | BOOL | STR | NUM
+fn yes(edit s: Em, is: bool) -> Text: return s.t("true" if is else "false")
+
+// ---- the table of what is expected
+
+// The place in it. Copies of functions that check everything look at each object that they look into, and otherwise only pass it on. So once those have taken over, a place for
+// some kinds of objects can have any other object as well: 32 says so. Not if it can be a function, as what is called is not only passed on.
+fn fit(edit s: Em, a: Value) -> u32:
+	let open = s.an.softs and a.objs != 0 and s.an.all_are(a, FORMS) and s.rep(a) != Rep.Z
+	return s.fit_in(a, 32 if open else 0)
+fn fit_shut(edit s: Em, a: Value) -> u32: return s.fit_in(a, 0) // the same for what only the kinds themselves are right for, such as the choice between copies of a function
+fn tame(s: Em, a: Value) -> u32[+]:                     // the headers of the objects that the analysis knows all about
+	var l: u32[+]
+	for i in 0..<s.an.many(a):
+		let o = s.an.at(a, i)
+		if not s.an.objs[o].wild: l.add(o + KIND0)
+	return l
+fn fit_in(edit s: Em, a: Value, open: u32) -> u32:
+	if s.an.is_open(a) and a.bits & EVERYTHING == EVERYTHING and not a.may(UNSET): return 0
+	let key = FitOf(lo: bits(a.num.lo), hi: bits(a.num.hi), objs: a.objs, text: a.text, bits: a.bits, open: open + u32(a.num.int) + 2 * u32(a.num.nan) + 4 * u32(a.num.nz))
+	let had = s.hand.fit_of.get_or(key, NONE)
+	if had != NONE: return had
+	let general = 24 if s.an.is_any(a) else 8 if s.an.has_wild(a) else 0 // 8: any object of a general form, 16: any object at all
+	let text = s.str_const(a.text) if a.text != NONE and a.may(STR) else 0
+	let num = a.num if a.may(NUM) else no_number()
+	let flags = u32(num.int) | u32(num.nan) << 1 | u32(num.nz) << 2 | general | open
+	let l = s.tame(a)
+	var at = s.hand.list_at.get_or(l, NONE)
+	if at == NONE:
+		at = s.hand.lists.len
+		s.hand.lists.add_all(l)
+		s.hand.list_at.set(l, at)
+	let lo = s.as_double(num.lo)
+	let hi = s.as_double(num.hi)
+	var t: u8[+]
+	add_c(edit t, s.texts, [n(u32(a.bits)), n(flags), n(l.len), n(at), n(text), lo, hi], "$, $, $, $, $, $, $")
+	let i = s.hand.fits.entry(t)
+	s.hand.fit_of.set(key, i)
+	return i
+
+// ---- tests
+
+fn far(edit s: Em, x: f64) -> Text: return s.t("INFINITY" if x > 0 else "-INFINITY") if abs(x) == inf else s.point(x)
+fn is_num(edit s: Em, t: Text, x: Num) -> Text:         // whether a value is one of some numbers, as C that need not know all of them
+	if x == any_number(): return s.e([t], "isnum($)")
+	if x.int and (x.lo < -FAR or x.hi > FAR): return s.t("false")
+	return s.e([t, s.far(x.lo), s.far(x.hi), s.yes(x.int), s.yes(x.nz)], "num_in($, $, $, $, $)")
+fn top(edit s: Em, a: Value, ret: u32) -> Text:         // the highest place in an array that a value can stand for, if all those before it can be meant as well
+	if s.say.speaks:
+		if ret == 0 or a.may(NUM) and a.num.lo <= 0 and a.num.hi == inf: return s.t("inf")
+		return s.t("-1.0") if not a.may(NUM) or a.num.lo > 0 or a.num.hi < 0 else s.say_num(a.num.hi)
+	if ret == 0: return s.t("INFINITY")
+	if not a.may(NUM) or a.num.lo > 0 or a.num.hi < 0: return s.t("-1.0")
+	return s.t("INFINITY") if a.num.hi == inf else s.point(a.num.hi)
+fn fitted(edit s: Em, t: Text, ret: u32) -> Text:       // whether something of this kind has already been found to fit
+	let b = s.hand.bits.entry(ret)
+	return s.e([n(b / 64), t, n(b % 64)], "FITTED[$][HDR((u32)$)] >> $ & 1")
+fn is_nullish(edit s: Em, t: Text, a: Value) -> Text:
+	match a.bits & NULLISH:
+		NULLISH: return s.e([t], "$ - UNDEFV <= 1")
+		UNDEF: return s.e([t], "$ == UNDEFV")
+		NULL: return s.e([t], "$ == NULLV")
+		_: return Text.None
+fn is_boolean(edit s: Em, t: Text, a: Value) -> Text:
+	match a.bits & BOOL:
+		BOOL: return s.e([t], "is_bool($)")
+		TRUE: return s.e([t], "$ == VBOOL(true)")
+		FALSE: return s.e([t], "$ == VBOOL(false)")
+		_: return Text.None
+fn plain(edit s: Em, t: Text, a: Value) -> Text[+]:     // the values that are not objects, texts or numbers
+	var l: Text[+]
+	if a.may(NULLISH): l.add(s.is_nullish(t, a))
+	if a.may(BOOL): l.add(s.is_boolean(t, a))
+	return l
+fn fits(edit s: Em, t: Text, v: V, ret: u32) -> Text: return s.fits_as(t, s.in_use(v), ret) // whether t is what the value v is taken to be. ret: what `fit` gave for that
+fn fits_shut(edit s: Em, t: Text, a: Value, ret: u32) -> Text: // the same to choose a copy. What does not fit goes to another one, so nothing has to be asked twice
+	if a.objs != 0 or a.bits & ~(NULLISH | BOOL | NUM) != 0 or a.bits == 0: return s.fits_as(t, a, ret)
+	var l: Text[+]
+	if a.may(NUM): l.add(s.is_num(t, a.num))
+	l.add_all(s.plain(t, a))
+	return s.e([s.listed(l, " || ")], "($)")
+fn fits_as(edit s: Em, t: Text, a: Value, ret: u32) -> Text:
+	var l: Text[+]
+	if ret != 0 and (s.fit(a) == ret or s.fit_shut(a) == ret): l = s.plain(t, a)
+	l.add(s.e([t, n(ret)], "fits($, $)"))
+	let rest = s.listed(l, " || ")
+	let one = s.an.one(a) if a.bits == 0 else NONE
+	if one != NONE and bit(s.an.sort_of(one)) & (NATIVES | RES) != 0: return s.e([n(s.obj_const(one)), t], "stands_for($, $)")
+	if a.may(NUM) and a.objs == 0 and not (a.may(STR) and a.num != any_number()): return s.e([s.is_num(t, a.num), rest], "($ || $)")
+	let kinds = s.tame(a)
+	if kinds.len == 1 or kinds.len == 2:
+		var is: Text[+]
+		for h in kinds: is.add(s.e([t, n(h)], "HDR((u32)$) == $"))
+		return s.e([t, s.listed(is, " || "), rest], "((is_obj($) && ($)) || $)")
+	if a.objs != 0:
+		let seen = s.fitted(t, ret)
+		if a.may(NUM): return s.e([t, seen, s.is_num(t, a.num), rest], "((is_ref($) ? $ : $) || $)")
+		return s.e([t, seen, rest], "((is_ref($) && $) || $)")
+	if a.may(STR) and a.text == NONE: return s.e([t, rest], "(is_text_v($) || $)")
+	if a.bits & BOOL == BOOL: return s.e([t, rest], "(is_bool($) || $)")
+	return s.e([rest], "($)")
+
+// ---- whether a value is one of those that compiled code can look into
+
+fn frozen_at(s: Em, h: u32) -> u32:                     // how far from this header that of the same kind is for objects that are frozen, or 0. Those have all they had in the same place
+	read b = s.an.objs[h - KIND0]
+	match b.kind.sort:
+		Lit, Inst: return 2
+		Arr: return 3 if b.general else 0
+		_: return 0
+fn is_none_or_not(edit s: Em, x: Ex, a: Value) -> Text: // a number or nothing, where only one of them is expected
+	if x.rep != Rep.O and x.rep != Rep.U and x.rep != Rep.N or not x.is.may(NULLISH) or not x.is.may(NUM) or a.may(NUM) == a.may(NULLISH): return n(1)
+	if x.rep == Rep.N: return s.e([x.e], "!(bits($) == UNDEFV)" if a.may(NUM) else "(bits($) == UNDEFV)")
+	return s.e([x.e], "!($ == NO_INT)" if a.may(NUM) else "($ == NO_INT)")
+fn is_one(edit s: Em, x: Ex, a: Value) -> Text:
+	if x.rep == Rep.Z:
+		if x.is.objs == 0: return n(1)
+		let o = s.an.at(x.is, 0)
+		return s.e([n(s.obj_const(o)), n(o + KIND0)], "HDR($u) == $")
+	if x.rep != Rep.R and x.rep != Rep.V: return s.is_none_or_not(x, a)
+	let r = x.e if x.rep == Rep.R else s.e([x.e], "(u32)$")
+	var refs = s.is_regex(r, a)
+	if a.may(STR) and x.is.may(STR): refs.add(s.e([r], "HDR($) < 2"))
+	var its, kinds: u32[+]
+	for h in s.tame(a):
+		if s.an.sort_of(h - KIND0) == Sort.It: its.add(h)
+		else: kinds.add(h)
+	let ice = s.frozen_at(kinds[0]) if s.icy and kinds.len == 1 and its.len == 0 and refs.len == 0 else 0
+	if ice != 0: refs.add(s.e([r, n(kinds[0]), r, n(kinds[0]), n(ice)], "HDR($) == $ || HDR($) == $ + $ * NKINDS"))
+	else if kinds.len < 4:
+		for h in kinds: refs.add(s.e([r, n(h)], "HDR($) == $"))
+	else:
+		let i = s.hand.sets.entry(kinds)
+		refs.add(s.e([n(i / 64), r, n(i % 64)], "(KSETS$[HDR($)] >> $ & 1)"))
+	// What an iterator gives is as expected if what it goes over still has the form that says so.
+	for h in its:
+		if s.is_borrowed(h - KIND0): refs.add(s.e([r, n(KIND0)], "HDR($) - $u < NKINDS"))
+		else: refs.add(s.e([r, n(h), r, n(KIND0)], "(HDR($) == $ && HDR(IT($)->map) - $u < NKINDS)"))
+	var e = s.t("0") if refs.len == 0 else s.e([s.listed(refs, " || ")], "($)")
+	var never = refs.len == 0
+	if x.is.may(NULLISH):
+		never = false
+		e = s.e([r, e], "($ < 2 || $)" if a.may(NULLISH) else "($ > 1 && $)")
+	if x.rep == Rep.R: return e
+	var l: Text[+]
+	if a.may(NUM) and x.is.may(NUM): l.add(s.e([x.e], "isnum($)"))
+	if a.may(BOOL) and x.is.may(BOOL): l.add(s.e([x.e], "$ >= TAGB"))
+	if not never: l.add(s.e([x.e, x.e, e], "($ >= TAGR && $ < TAGB && $)"))
+	return s.t("0") if l.len == 0 else s.e([s.listed(l, " || ")], "($)")
+fn is_regex(edit s: Em, r: Text, a: Value) -> Text[+]:  // a regular expression that was made anew each time is the same as the one that stands for it, unless it got a property
+	var l: Text[+]
+	if a.objs == 0 or not s.an.all_are(a, RES) or s.an.many(a) >= 4: return l
+	for i in 0..<s.an.many(a):
+		let k = s.an.kind(s.an.at(a, i))
+		let text = s.str_const(k.a)
+		let flags = s.str_const(k.b)
+		l.add(s.e([r, n(text), r, n(flags)], "(RE($)->src == $ && RE($)->flags == $)"))
+	return [s.e([r, r, s.listed(l, " || ")], "(HDR($) == G_RE && !RE($)->props && ($))")]
+fn may_change(s: Em, a: Value) -> bool:                 // can one of these objects take on another form while this copy runs?
+	for i in 0..<s.an.many(a):
+		let o = s.an.at(a, i)
+		if s.an.soft(o) and not (s.solid and s.shaky.some and not s.shaky.objs[o]): return true
+	return false
+fn sure_of(s: Em, g: u32) -> bool: return s.solid and s.shaky.some and not s.shaky.globals[g] // the copy that is written now counts on this global to be what it is expected to be
+fn soft_global(edit s: Em, p: Program, g: u32) -> bool:             // something that compiled code cannot use may get into it, so that it asks each time
+	return s.an.globals[g].soft and not s.sure_of(g) and s.global(p, g).mem != Mem.Z
+
+// ---- properties that can have any value
+
+// Once only copies go on that check everything, those look at what they read from a property as well. It has to have a place for that, of 8 bytes, or of 4 if it is a reference.
+fn is_open_in(s: Em, o: O, name: Name) -> bool:
+	read b = s.an.objs[o]
+	if s.say.on or not s.an.softs or b.general or b.kind.sort != Sort.Lit and b.kind.sort != Sort.Inst or b.paired(name): return false
+	let f = s.laid.field(s.an, o, name) else: return false
+	return f.mem == Mem.R or f.mem == Mem.V
+fn read_open(edit s: Em, p: Program, e: Text, rep: Rep, a: Value, narrow: bool) -> Ex: // what such a place gave, as what it should be. If it is something else, the interpreter goes on with that
+	if s.solid or s.an.is_any(a) or not s.live.used[s.cur]: return Ex(e:, rep:, is: a)
+	// Where the training run says more than the analysis, there is only one look for both.
+	let last = s.in_use(s.cur)
+	let is = last if narrow and s.an.join(a, last) == a else a
+	if rep == Rep.R and s.only_looked(p, s.cur): return Ex(e:, rep:, is:)
+	let t = s.tmp()
+	s.w([s.ctype(rep), t, e], "$ $ = $;")
+	let x = Ex(e: t, rep:, is:)
+	let v = s.e([t], "$v")
+	s.w([v, s.e([t], "(TAGR | (u64)$)") if rep == Rep.R else t], "u64 $ = $;")
+	let test = s.is_like(x, v)
+	s.w([test, n(s.line), n(s.f), n(s.cur)], "if (UNLIKELY(!($))) { NOT_AGAIN($, $, $)")
+	s.hand_over(v, p)
+	s.line("}")
+	s.leaves = true
+	return x
+fn is_like(edit s: Em, x: Ex, t: Text) -> Text:         // is it what it should be, as far as that matters to code that looks at each object before it looks into it?
+	let a = x.is
+	let fit = s.fit(a)
+	if a.may(STR) and a.text != NONE or a.may(UNSET): return s.fits_as(t, a, fit)
+	let shut = a.objs != 0 and not s.an.all_are(a, FORMS)
+	var l: Text[+]
+	// What is likely comes first, and is also what the next operation looks for.
+	if a.objs != 0 and not shut: l.add(s.is_one(x, objects(a.objs)))
+	if a.may(NULLISH): l.add(s.e([x.e], "$ < 2") if x.rep == Rep.R and a.bits & NULLISH == NULLISH else s.is_nullish(t, a))
+	if a.may(STR): l.add(s.e([t], "is_text_v($)"))
+	if a.may(NUM): l.add(s.is_num(t, a.num))
+	if a.may(BOOL): l.add(s.is_boolean(t, a))
+	if shut or l.len == 0: l.add(s.fits_as(t, a, fit))
+	else if a.objs != 0: l.add(s.e([t], "is_object($)"))
+	return s.listed(l, " || ")
+fn only_looked(edit s: Em, p: Program, v: V) -> bool:   // does everything that uses a value look at it before, and at nothing else of it than what kind of object it is?
+	let a = s.in_use(v)
+	if a.objs == 0 or a.bits & ~NULLISH != 0: return false
+	for i in 0..<s.an.many(a):
+		if not s.an.soft(s.an.at(a, i)): return false
+	if s.hand.looks_of != s.c:
+		s.hand.looks_of = s.c
+		s.hand.looks = find_looked(p, s.an, s.c)
+	return s.hand.looks[v]
+fn find_looked(p: Program, s: An, c: C) -> bool[+]:
+	read f = p.funcs[s.copies[c].f]
+	var is = table(f.vals.len, true)
+	for b in f.blocks:
+		let x = asked(b.term)
+		if x != NONE: is[x] = false
+	for x, v in f.vals:
+		if is_fact(f, v): continue
+		let good = is_access(x.op)
+		let seen = looked(p, s, c, v)
+		read l = f.args[x.from..+x.many]
+		for a, i in l:
+			var once = good and has(seen, a.v)
+			for other, j in l: once = once and (j == i or other.v != a.v)
+			if not once: is[a.v] = false
+	// The same value goes by another name after some checks.
+	var more = true
+	while more:
+		more = false
+		var v = f.vals.len
+		while v > 0:
+			v -= 1
+			if is[v] or not is_fact(f, v) or not is[f.arg(v, 0)]: continue
+			is[f.arg(v, 0)] = false
+			more = true
+	return is
+fn is_access(op: Op) -> bool:
+	match op:
+		Get, Set, GetI, SetI: return true
+		_: return false
+fn is_fact(f: Func, v: V) -> bool:                      // is it a value that something more is known about?
+	match f.vals[v].op:
+		Is, Check: return true
+		_: return false
+fn shut(edit s: Em, a: Value):                          // for what reads all of an object at once, where nobody could take over
+	if s.solid: return
+	assert not s.hand.slotted
+	for i in 0..<s.an.many(a): s.hand.shut.set(s.an.at(a, i))

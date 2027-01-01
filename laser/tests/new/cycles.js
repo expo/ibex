@@ -1,0 +1,23 @@
+// Data that contains itself, and data that goes very deep.
+const t = (n, f) => { try { console.log(n, f()); } catch (e) { console.log(n, e.name + ': ' + e.message.split('\n')[0]); } };
+const a = [1]; a.push(a, 2);
+const deep = (n) => { let x = []; for (let i = 0; i < n; i++) x = [x]; return x; };
+const deepo = (n) => { let x = {}; for (let i = 0; i < n; i++) x = { x }; return x; };
+t('join self', () => a.join());
+t('string self', () => String(a) + `${a}` + (a + ''));
+t('number self', () => Number(a));
+t('two', () => { const b = [a, 5], c = [b, b]; b.push(c); return c.join(';'); });
+t('flat self', () => a.flat(3).length);
+t('flat inf', () => a.flat(Infinity).length);
+t('json', () => JSON.stringify(a));
+t('jsono', () => { const o = {}; o.o = o; return JSON.stringify(o); });
+t('clone', () => { const o = { a: 1 }; o.o = o; const c = structuredClone(o); return c.o === c && c !== o; });
+t('clonea', () => { const c = structuredClone(a); return c[1] === c && c !== a; });
+t('log', () => { console.log(a); const o = { a: 1 }; o.o = o; console.log(o); console.log([o, [o]]); const m = new Map(); m.set('m', m); console.log(m); return 0; });
+t('deep join', () => deep(1000).join().length);
+t('deep log', () => { console.log(deep(100), deepo(100)); return 1; });
+t('deep join 1e5', () => deep(1e5).join().length);
+t('deep json 1e3', () => JSON.stringify(deepo(1000)).length);
+t('deep json 1e5', () => JSON.stringify(deepo(1e5)).length);
+const shared = { n: 1 }, twice = structuredClone({ a: shared, b: [shared], m: new Map([[shared, shared]]), r: /a+/gi, s: new Set(['x']) });
+console.log(twice, twice.a === twice.b[0], twice.m.get(twice.a) === twice.a, twice.a !== shared, twice.r.test('bAA'), twice.r.lastIndex);

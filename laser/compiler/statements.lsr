@@ -1,0 +1,517 @@
+// The parser for statements, and for import and export.
+use expressions
+use functions
+use ir
+use lexer
+use tree
+use types
+use words
+
+fn end(edit p: Parser):                                 // of a statement: a ; or a place where it can be left out
+	if eat(edit p, Tok.Semi): return
+	if p.now.tok != Tok.RBrace and p.now.tok != Tok.End and not p.now.line: unexpected(edit p)
+fn statements(edit p: Parser):                          // up to a }, onto the stack
+	while p.now.tok != Tok.RBrace and p.now.tok != Tok.End:
+		let n = statement(edit p, true, 0)
+		p.stack.add(n)
+fn directives(edit p: Parser, plain: bool):             // texts like "use strict" at the start of a function or the program, which leave nothing behind
+	while p.now.tok == Tok.Str:
+		let strict = p.now.to - p.now.from == 12 and is_text(p.tree.atoms, p.now.atom, "use strict")
+		let at = p.now.from
+		let n = statement(edit p, true, 0)
+		match p.tree.nodes[n].what:
+			Expr(of):
+				match p.tree.nodes[of].what:
+					Str:
+						if strict and not plain: fail(edit p, at, "\"use strict\" can't stand in a function with parameters that are more than names")
+						continue
+					_: pass
+			_: pass
+		p.stack.add(n)
+		return
+fn block(edit p: Parser) -> N:
+	let from = p.now.from
+	let base = p.stack.len
+	p.inner += 1
+	expect(edit p, Tok.LBrace)
+	statements(edit p)
+	expect(edit p, Tok.RBrace)
+	p.inner -= 1
+	return node(edit p, from, What.Block(list(edit p, base)))
+fn condition(edit p: Parser) -> N:                      // in parentheses
+	expect(edit p, Tok.LParen)
+	let n = inside(edit p)
+	expect(edit p, Tok.RParen)
+	return n
+fn statement(edit p: Parser, item: bool, own: u32) -> N: // item: declarations can stand here too. own: how many labels stand directly before it
+	let from = p.now.from
+	soften(edit p)
+	match p.now.tok:
+		LBrace: return block(edit p)
+		Semi:
+			next(edit p)
+			return node(edit p, from, What.Empty)
+		Var:
+			next(edit p)
+			return variables(edit p, from, Decl.Var)
+		Let, Const:
+			let how = Decl.Let if p.now.tok == Tok.Let else Decl.Const
+			if p.typed and how == Decl.Const and peek(edit p).tok == Tok.Enum: return declared(edit p)
+			forbid(edit p, not item, "A declaration can't stand here alone")
+			next(edit p)
+			return variables(edit p, from, how)
+		Function:
+			forbid(edit p, not item, "A function can't be declared here")
+			return named(edit p, function(edit p, Sort.Declaration, false))
+		Class:
+			forbid(edit p, not item, "A class can't be declared here")
+			return named(edit p, class(edit p, true, p.marks.len))
+		At:
+			forbid(edit p, not item, "A class can't be declared here")
+			let marks = p.marks.len
+			decorators(edit p)
+			if p.now.tok == Tok.Export:
+				let n = exports(edit p, from, marks)
+				forbid(edit p, p.marks.len > marks, "Only classes have decorators")
+				return n
+			return named(edit p, decorated(edit p, true, from, marks))
+		If:
+			next(edit p)
+			let test = condition(edit p)
+			let yes = statement(edit p, false, 0)
+			let no = statement(edit p, false, 0) if eat(edit p, Tok.Else) else NONE
+			return node(edit p, from, What.If(test:, yes:, no:))
+		For, While, Do: return loop(edit p, own)
+		Return:
+			forbid(edit p, not p.at.function, "`return` can only stand in functions")
+			next(edit p)
+			var of = NONE
+			if not ends_here(p): of = inside(edit p)
+			end(edit p)
+			return node(edit p, from, What.Return(of))
+		Throw:
+			next(edit p)
+			forbid(edit p, p.now.line, "What is thrown has to stand in the same line")
+			let of = inside(edit p)
+			end(edit p)
+			return node(edit p, from, What.Throw(of))
+		Break, Continue: return leaves(edit p)
+		Switch: return switch(edit p)
+		Try:
+			next(edit p)
+			let body = block(edit p)
+			var caught, last = NONE
+			let at = p.now.from
+			if eat(edit p, Tok.Catch):
+				var target = NONE
+				if eat(edit p, Tok.LParen):
+					target = pattern(edit p)
+					annotation(edit p)
+					expect(edit p, Tok.RParen)
+				let handler = block(edit p)
+				caught = node(edit p, at, What.Catch(target:, body: handler))
+			if eat(edit p, Tok.Finally): last = block(edit p)
+			if caught == NONE and last == NONE: unexpected(edit p)
+			return node(edit p, from, What.Try(block: body, caught:, last:))
+		Debugger:
+			next(edit p)
+			end(edit p)
+			return node(edit p, from, What.Empty)
+		Import:
+			let then = peek(edit p).tok
+			if then != Tok.LParen and then != Tok.Dot: return import_from(edit p, item)
+		Export:
+			top(edit p, item)
+			return exports(edit p, from, p.marks.len)
+		Async:
+			let then = peek(edit p)
+			if then.tok == Tok.Function and not then.line:
+				forbid(edit p, not item, "A function can't be declared here")
+				next(edit p)
+				let f = named(edit p, function(edit p, Sort.Declaration, true))
+				p.tree.nodes[f].from = from
+				return f
+		Using, Await:
+			if starts_using(edit p, false):
+				forbid(edit p, not item, "A declaration can't stand here alone")
+				return variables(edit p, from, using(edit p))
+		_:
+			if p.typed and is_word(p.now.tok):
+				let n = declared(edit p)
+				forbid(edit p, n != NONE and not item, "A declaration can't stand here alone")
+				if n != NONE: return n
+	let label = is_name(p.now.tok)
+	if p.at.fixed and p.now.tok == Tok.Arguments and peek(edit p).tok == Tok.Colon: // only as a variable it is forbidden there
+		next(edit p)
+		return labeled(edit p, from, word(Tok.Arguments), own)
+	let of = expression(edit p)
+	if label and p.now.tok == Tok.Colon:
+		match p.tree.nodes[of].what:
+			Name(name): return labeled(edit p, from, name, own)
+			_: pass
+	end(edit p)
+	return node(edit p, from, What.Expr(of))
+fn ends_here(p: Parser) -> bool: return p.now.line or p.now.tok == Tok.Semi or p.now.tok == Tok.RBrace or p.now.tok == Tok.End
+fn named(edit p: Parser, n: N) -> N:                    // a function or class that needs a name, as a statement
+	match p.tree.nodes[n].what:
+		Function(f):
+			if p.tree.functions[f].name == NONE: fail(edit p, p.tree.nodes[n].from, "This function needs a name")
+		Class(c):
+			if p.tree.classes[c].name == NONE: fail(edit p, p.tree.nodes[n].from, "This class needs a name")
+		_: pass
+	return n
+fn labeled(edit p: Parser, from: u32, name: Atom, own: u32) -> N:
+	for l in p.labels[p.at.labels..<p.labels.len]:
+		if l.name == name:
+			fail(edit p, from, "There is such a label around it already")
+			break
+	next(edit p)
+	p.labels.add(Label(name:, loop: false))
+	let body = statement(edit p, false, own + 1)
+	p.labels.pop()
+	return node(edit p, from, What.Labeled(label: name, body:))
+fn leaves(edit p: Parser) -> N:                         // break and continue
+	let from = p.now.from
+	let on = p.now.tok == Tok.Continue
+	var label = NONE
+	next(edit p)
+	if ends_here(p):
+		if not p.at.loop and (on or not p.at.switch): fail(edit p, from, "There is no loop around it")
+	else:
+		label = name_here(edit p)
+		var found = false
+		for l in p.labels[p.at.labels..<p.labels.len]: found = found or l.name == label and (l.loop or not on)
+		if not found: fail(edit p, from, "There is no such label around it, or it stands before no loop")
+	end(edit p)
+	if on: return node(edit p, from, What.Continue(label))
+	return node(edit p, from, What.Break(label))
+fn switch(edit p: Parser) -> N:
+	let from = p.now.from
+	next(edit p)
+	let on = condition(edit p)
+	let was = p.at.switch
+	let base = p.stack.len
+	var others = false
+	p.at.switch = true
+	p.inner += 1
+	expect(edit p, Tok.LBrace)
+	while p.now.tok != Tok.RBrace and p.why.len == 0:
+		let at = p.now.from
+		var test = NONE
+		if eat(edit p, Tok.Default):
+			if others: fail(edit p, at, "There is another `default` already")
+			others = true
+		else:
+			expect(edit p, Tok.Case)
+			test = inside(edit p)
+		expect(edit p, Tok.Colon)
+		let first = p.stack.len
+		while p.now.tok != Tok.Case and p.now.tok != Tok.Default and p.now.tok != Tok.RBrace and p.why.len == 0:
+			forbid(edit p, starts_using(edit p, false), "`using` can't stand directly in a `case`")
+			p.stack.add(statement(edit p, true, 0))
+		let body = list(edit p, first)
+		p.stack.add(node(edit p, at, What.Case(test:, body:)))
+	expect(edit p, Tok.RBrace)
+	p.at.switch = was
+	p.inner -= 1
+	return node(edit p, from, What.Switch(on:, cases: list(edit p, base)))
+
+// ---- variables and loops
+
+fn starts_using(edit p: Parser, head: bool) -> bool:    // `using x` and `await using x` in one line. In the head of a loop `using of` goes over what is in `using`
+	let was = here(p)
+	if p.now.tok == Tok.Await:
+		if not p.at.waits: return false
+		next(edit p)
+	var is = p.now.tok == Tok.Using and (was.now.tok == Tok.Using or not p.now.line)
+	if is:
+		next(edit p)
+		is = not p.now.line and is_name(p.now.tok)
+		if is and head and was.now.tok == Tok.Using and p.now.atom == word(Tok.Of):
+			next(edit p)
+			is = p.now.tok == Tok.Assign or p.now.tok == Tok.Semi or p.now.tok == Tok.Colon
+	again(edit p, was)
+	return is
+fn using(edit p: Parser) -> Decl:
+	let waits = eat(edit p, Tok.Await)
+	if waits: p.at.waited = p.now.from
+	next(edit p)
+	return Decl.AwaitUsing if waits else Decl.Using
+fn variables(edit p: Parser, from: u32, how: Decl) -> N:
+	let n = declarators(edit p, from, how, false)
+	end(edit p)
+	p.tree.nodes[n].to = max(p.now.last, from)
+	return n
+fn declarators(edit p: Parser, from: u32, how: Decl, head: bool) -> N: // head: of a loop, which can give them their values
+	let base = p.stack.len
+	while true:
+		let at = p.now.from
+		let target = pattern(edit p)
+		if p.typed and not p.now.line: eat(edit p, Tok.Not)
+		let type = p.now.tok == Tok.Colon
+		annotation(edit p)
+		forbid(edit p, type and head and (p.now.tok == Tok.Of or p.now.tok == Tok.In), "What a loop gives a value can't have a type")
+		var value = NONE
+		if eat(edit p, Tok.Assign): value = assignment(edit p)
+		else if not p.at.ambient and not (head and (p.now.tok == Tok.Of or p.now.tok == Tok.In)):
+			if not is_simple(p.tree, target): fail(edit p, at, "A pattern needs a value")
+			if how != Decl.Var and how != Decl.Let: fail(edit p, at, "A constant needs a value")
+		if how == Decl.Using or how == Decl.AwaitUsing:
+			if not is_simple(p.tree, target): fail(edit p, at, "`using` needs a name")
+		p.stack.add(node(edit p, at, What.Declarator(target:, value:)))
+		if not eat(edit p, Tok.Comma): break
+	return node(edit p, from, What.Var(how:, vars: list(edit p, base)))
+fn turns(edit p: Parser) -> N:                          // the body of a loop
+	let was = p.at.loop
+	p.at.loop = true
+	let n = statement(edit p, false, 0)
+	p.at.loop = was
+	return n
+fn loop(edit p: Parser, own: u32) -> N:
+	let from = p.now.from
+	for i in p.labels.len - own..<p.labels.len: p.labels[i].loop = true
+	if eat(edit p, Tok.While):
+		let test = condition(edit p)
+		let body = turns(edit p)
+		return node(edit p, from, What.While(test:, body:))
+	if eat(edit p, Tok.Do):
+		let body = turns(edit p)
+		expect(edit p, Tok.While)
+		let test = condition(edit p)
+		eat(edit p, Tok.Semi)
+		return node(edit p, from, What.DoWhile(body:, test:))
+	next(edit p)
+	let waits = p.now.tok == Tok.Await
+	if waits:
+		forbid(edit p, not p.at.waits, "`for await` can only stand in asynchronous functions and outside of functions")
+		p.at.waited = p.now.from + 1
+		next(edit p)
+	expect(edit p, Tok.LParen)
+	let at = p.now
+	var first = NONE
+	p.at.in_ = false
+	match p.now.tok:
+		Semi: pass
+		Var, Let, Const:
+			next(edit p)
+			first = declarators(edit p, at.from, Decl.Var if at.tok == Tok.Var else (Decl.Let if at.tok == Tok.Let else Decl.Const), true)
+		_:
+			if starts_using(edit p, true):
+				let how = using(edit p)
+				first = declarators(edit p, at.from, how, true)
+				forbid(edit p, p.now.tok == Tok.In, "`using` can't stand here")
+			else: first = expression(edit p)
+	p.at.in_ = true
+	if first != NONE and (p.now.tok == Tok.Of or p.now.tok == Tok.In): return each(edit p, from, at, first, waits)
+	forbid(edit p, waits, "`for await` needs an `of`")
+	expect(edit p, Tok.Semi)
+	let test = NONE if p.now.tok == Tok.Semi else inside(edit p)
+	expect(edit p, Tok.Semi)
+	let next = NONE if p.now.tok == Tok.RParen else inside(edit p)
+	expect(edit p, Tok.RParen)
+	let body = turns(edit p)
+	return node(edit p, from, What.For(first:, test:, next:, body:))
+fn each(edit p: Parser, from: u32, at: Token, first: N, waits: bool) -> N: // a loop over something, from `of` or `in` on
+	let of = p.now.tok == Tok.Of
+	var left = first
+	match p.tree.nodes[first].what:
+		Var(_, vars):
+			if vars.many != 1: fail(edit p, at.from, "Such a loop has only one variable")
+			match p.tree.nodes[p.tree.kids[vars.at]].what:
+				Declarator(_, value):
+					if value != NONE: fail(edit p, at.from, "The variable of such a loop can't have a value of its own")
+				_: pass
+		_:
+			left = to_pattern(edit p, first, false) if is_open(p, first) else simple(edit p, first)
+			if of and not waits and at.tok == Tok.Async and p.now.last == at.to: fail(edit p, at.from, "`for (async of` can't start a loop")
+	next(edit p)
+	let right = assignment(edit p) if of else inside(edit p)
+	expect(edit p, Tok.RParen)
+	let body = turns(edit p)
+	if of: return node(edit p, from, What.ForOf(left:, right:, body:, waits:))
+	forbid(edit p, waits, "`for await` needs an `of`")
+	return node(edit p, from, What.ForIn(left:, right:, body:))
+
+// ---- modules
+
+fn text_here(edit p: Parser) -> Atom:                   // a string
+	let a = p.now.atom
+	expect(edit p, Tok.Str)
+	return a
+fn module_name(edit p: Parser) -> Atom:                 // the name of something exported, which can be a string. NONE if that has half of a character
+	let a = p.now.atom
+	if p.now.tok == Tok.Str:
+		var t: u8[+]
+		spell(p.tree.atoms, a, edit t)
+		for i in 0..<t.len:
+			if t.len - i > 6 and t[i] == 0xf4 and t[i..+4] == "\xf4\x8f\xbf\xbe" and t[i + 4] == 0xee: fail(edit p, p.now.from, "The name of something exported needs whole characters")
+		next(edit p)
+	else if is_word(p.now.tok): next(edit p)
+	else: unexpected(edit p)
+	return a
+fn attributes(edit p: Parser):                          // with { type: "json" }
+	if not eat(edit p, Tok.With): return
+	var names: Atom[+]
+	expect(edit p, Tok.LBrace)
+	while p.now.tok != Tok.RBrace and p.why.len == 0:
+		forbid(edit p, has(names, p.now.atom) and (is_word(p.now.tok) or p.now.tok == Tok.Str), "There is another one of this name already")
+		names.add(p.now.atom)
+		if p.now.tok == Tok.Str or is_word(p.now.tok): next(edit p)
+		else: unexpected(edit p)
+		expect(edit p, Tok.Colon)
+		text_here(edit p)
+		if p.now.tok != Tok.RBrace: expect(edit p, Tok.Comma)
+	expect(edit p, Tok.RBrace)
+fn top(edit p: Parser, item: bool): forbid(edit p, not item or p.at.function or p.inner > 0, "`import` and `export` can only stand at the top of a program")
+fn import_from(edit p: Parser, item: bool) -> N:
+	let from = p.now.from
+	let base = p.stack.len
+	var given: Atom[+]
+	top(edit p, item)
+	next(edit p)
+	var types = false                               // only types come from there
+	var some = true
+	if p.now.tok == Tok.Str: some = false
+	else if p.now.tok == Tok.Defer and peek(edit p).tok == Tok.Mul: next(edit p)
+	else if p.now.tok == Tok.Source or p.now.tok == Tok.Type and p.typed:
+		let was = here(p)
+		next(edit p)
+		let then = p.now.tok
+		let from_from = then == Tok.From and peek(edit p).tok != Tok.From
+		if from_from or not is_name(then) and (was.now.tok == Tok.Source or then != Tok.LBrace and then != Tok.Mul): again(edit p, was)
+		else: types = was.now.tok == Tok.Type
+	if some:
+		var more = true
+		if is_free(edit p):
+			p.stack.add(binding(edit p))
+			given.add(word(Tok.Default))
+			if p.typed and p.now.tok == Tok.Assign: return import_as(edit p, from, base)
+			more = eat(edit p, Tok.Comma)
+		if more and eat(edit p, Tok.Mul):
+			expect(edit p, Tok.As)
+			p.stack.add(binding(edit p))
+			given.add(NONE)
+		else if more:
+			expect(edit p, Tok.LBrace)
+			while p.now.tok != Tok.RBrace and p.why.len == 0:
+				let type = p.typed and p.now.tok == Tok.Type and only_type(edit p)
+				if type: next(edit p)
+				var name = p.now.atom
+				if (p.now.tok == Tok.Str or is_word(p.now.tok)) and peek(edit p).tok == Tok.As:
+					name = module_name(edit p)
+					next(edit p)
+				let n = binding(edit p)
+				if not type:
+					p.stack.add(n)
+					given.add(name)
+				if p.now.tok != Tok.RBrace: expect(edit p, Tok.Comma)
+			expect(edit p, Tok.RBrace)
+		expect(edit p, Tok.From)
+	let where = text_here(edit p)
+	attributes(edit p)
+	end(edit p)
+	if types:
+		p.stack.cut(base)
+		return untold(edit p, from, NONE)
+	let names = list(edit p, base)
+	let at = p.tree.kids.len
+	p.tree.kids.add_all(given)
+	return node(edit p, from, What.ImportFrom(names:, given: List(at:, many: given.len), from: where))
+fn only_type(edit p: Parser) -> bool:                   // is this `type` a word before the name, and not the name itself? { type a }, but { type as b }, { type }
+	let was = here(p)
+	next(edit p)
+	var is = is_word(p.now.tok) or p.now.tok == Tok.Str
+	if p.now.tok == Tok.As:
+		next(edit p)
+		let twice = eat(edit p, Tok.As)         // `type as as b` is a type, `type as as` is not
+		is = is_word(p.now.tok) == twice
+	again(edit p, was)
+	return is
+fn exports(edit p: Parser, from, marks: u32) -> N:
+	top(edit p, true)
+	next(edit p)
+	let types = p.typed and p.now.tok == Tok.Type and starts_list(peek(edit p).tok)
+	if types: next(edit p)
+	match p.now.tok:
+		Mul:
+			next(edit p)
+			let as = module_name(edit p) if eat(edit p, Tok.As) else NONE
+			expect(edit p, Tok.From)
+			let where = text_here(edit p)
+			attributes(edit p)
+			end(edit p)
+			return untold(edit p, from, NONE) if types else node(edit p, from, What.ExportAll(as:, from: where))
+		LBrace:
+			let base = p.stack.len
+			next(edit p)
+			while p.now.tok != Tok.RBrace and p.why.len == 0:
+				let type = p.typed and p.now.tok == Tok.Type and only_type(edit p)
+				if type: next(edit p)
+				let at = p.now
+				let name = module_name(edit p)
+				let as = module_name(edit p) if eat(edit p, Tok.As) else name
+				// Whether it is a variable of the program shows only behind the list. Then what is none has to have been a type.
+				if at.tok == Tok.Str or not is_name(at.tok): p.covers.add(node(edit p, at.from, What.Alias(name:, as:)))
+				if not type and not types: p.stack.add(node(edit p, at.from, What.Alias(name:, as:)))
+				if p.now.tok != Tok.RBrace: expect(edit p, Tok.Comma)
+			expect(edit p, Tok.RBrace)
+			var where = NONE
+			if eat(edit p, Tok.From):
+				where = text_here(edit p)
+				attributes(edit p)
+				p.covers.cut(0)
+			end(edit p)
+			return untold(edit p, from, NONE) if types else node(edit p, from, What.ExportNames(names: list(edit p, base), from: where))
+		Default:
+			next(edit p)
+			let at = p.now.from
+			if p.now.tok == Tok.At: decorators_here(edit p, marks)
+			let then = peek(edit p)
+			var of = NONE
+			if p.now.tok == Tok.Class or p.marks.len > marks or p.typed and p.now.tok == Tok.Abstract and then.tok == Tok.Class:
+				of = decorated(edit p, true, at, marks)
+			else if p.now.tok == Tok.Function: of = function(edit p, Sort.Declaration, false)
+			else if p.now.tok == Tok.Async and then.tok == Tok.Function and not then.line:
+				next(edit p)
+				of = function(edit p, Sort.Declaration, true)
+				p.tree.nodes[of].from = at
+			else if p.typed and p.now.tok == Tok.Interface: of = declared(edit p)
+			else:
+				of = assignment(edit p)
+				end(edit p)
+			return node(edit p, from, What.ExportDefault(of))
+		At:
+			let at = p.now.from
+			decorators_here(edit p, marks)
+			return node(edit p, from, What.Export(named(edit p, decorated(edit p, true, at, marks))))
+		Assign, As:
+			if p.typed: return export_as(edit p, from)
+		Import:
+			if p.typed: return import_from(edit p, true)
+		_: pass
+	let at = p.now.from
+	let declares = p.typed and p.now.tok == Tok.Declare
+	let of = named(edit p, decorated(edit p, true, at, marks)) if p.now.tok == Tok.Class or p.marks.len > marks else statement(edit p, true, 0)
+	match p.tree.nodes[of].what:
+		Var(how, _):
+			if how == Decl.Using or how == Decl.AwaitUsing: fail(edit p, at, "What `using` declares can't be exported")
+		Function, Class, Untold: pass
+		Empty: forbid(edit p, not declares, "Only a declaration can be exported")
+		_: fail(edit p, at, "Only a declaration can be exported")
+	return node(edit p, from, What.Export(of))
+fn decorators_here(edit p: Parser, marks: u32):         // behind `export`
+	forbid(edit p, p.marks.len > marks, "Decorators stand before `export` or behind it, and not both")
+	decorators(edit p)
+fn starts_list(t: Tok) -> bool: return t == Tok.LBrace or t == Tok.Mul
+
+fn program(edit p: Parser):
+	p.at = Around(waits: not p.script, gives: false, function: false, params: false, in_: true, between: false, between_types: false, loop: false, switch: false, fixed: false, home: false, heir: false, new_target: false,
+		ambient: false, barred: false, labels: 0, waited: 0, gave: 0)
+	if p.text[p.now.to] == '#' and p.text[p.now.to + 1] == '!':
+		while p.now.to < p.end and ends_line(p.text, p.now.to) == 0: p.now.to += 1
+	next(edit p)
+	directives(edit p, true)
+	statements(edit p)
+	if p.now.tok != Tok.End: unexpected(edit p)
+	if p.covers.len > 0: fail(edit p, p.tree.nodes[p.covers[0]].from, "Only a pattern can have something like this")
+	p.tree.body = list(edit p, 0)

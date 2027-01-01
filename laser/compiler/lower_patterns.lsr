@@ -1,0 +1,157 @@
+// What becomes of patterns: in declarations and parameters, where they give variables their first value, and in assignments.
+use ir
+use lower
+use lower_expressions
+use lower_functions
+use names
+use scopes
+use tree
+use uses
+use words
+
+const SKIP = 0x80000000                                 // in a Step: nobody looks at what it gives
+const ALL = 0xffffffff                                  // in a Take: as many as there are
+
+fn is_target_name(t: Tree, n: N) -> bool:
+	match t.nodes[bare(t, n)].what:
+		Name, Bound: return true
+		_: return false
+// What stands in for a part that is missing runs between two steps of an iterator. So there can't be a getter in it.
+fn is_still(l: Lower, n: N, before: List) -> bool:      // before: the parts of the list in front of it, whose names are set by then
+	read t = l.t
+	if not is_quiet(t, n): return false
+	match t.nodes[n].what:
+		Paren(of): return is_still(l, of, before)
+		Name(name): return name == word(Tok.Undefined) or l.s.of[n] != NONE and (not is_unset(l, l.s.of[n]) or is_set_by(l, before, l.s.of[n])) // of another one nobody knows if there is one, and it could have a getter
+		Member: return false
+		Array(items):
+			for i in t.kids[items.at..+items.many]:
+				if not is_still(l, i, before): return false
+			return true
+		Object(parts):
+			for p in t.kids[parts.at..+parts.many]:
+				let Prop(_, _, _, _, _, value) = t.what(p) else: return false
+				if not is_still(l, value, before): return false
+			return true
+		_: return true
+fn is_set_by(l: Lower, parts: List, y: Y) -> bool:      // is one of them this variable? `const [a, b = a] = …`
+	for n in l.t.kids[parts.at..+parts.many]:
+		var to = n
+		match l.t.nodes[n].what:
+			Default(target, _): to = target
+			_: pass
+		if is_target_name(l.t, to) and l.s.of[bare(l.t, to)] == y: return true
+	return false
+// Whether nothing else runs or could notice while a list is taken apart. Then it makes no difference when its parts are fetched. Patterns inside can fail, and
+// the places that are left out are not even looked at. Nor would those behind a name that can't be set, and the iterator hears that nobody wants them.
+fn is_quiet_list(l: Lower, items: List, rest: N) -> bool:
+	if rest != NONE and not is_target_name(l.t, rest): return false
+	for n, i in l.t.kids[items.at..+items.many]:
+		var to = n
+		match l.t.nodes[n].what:
+			Default(target, value):
+				if not is_still(l, value, List(at: items.at, many: i)): return false
+				to = target
+			_: pass
+		if not is_target_name(l.t, to) or is_locked(l, bare(l.t, to)) and (i + 1 < items.many or rest != NONE): return false
+	return true
+fn is_unset(l: Lower, y: Y) -> bool: return is_early(l, y) and not l.s.vars[y].cell // it is used before its declaration. Of one that functions share only the running program knows
+fn is_locked(l: Lower, n: N) -> bool:                   // a name that surely can't be set: nobody declares it, it is a constant, or it is too early
+	if name_at(l.t, n) == NONE: return false
+	let y = l.s.of[n]
+	return y == NONE or l.s.vars[y].kind == Kind.Const or l.s.vars[y].kind == Kind.Own or has(l.inner, y) or is_unset(l, y)
+fn target_name(l: Lower, n: N) -> Atom:                 // what an anonymous function is called that goes there
+	match l.t.nodes[bare(l.t, n)].what:
+		Name(name): return name
+		Bound(name): return name
+		_: return EMPTY
+
+fn or_default(edit l: Lower, v: V, value: N, name: Atom) -> V: // v, unless that is undefined
+	let end = l.block()
+	let none = l.undef()
+	let two = l.branch(l.op(Op.Bin(Bin.SEq), [v, none]))
+	let both = l.temp()
+	l.at(two.yes)
+	l.write(both, l.named_expr(value, name, name))
+	l.jump(end)
+	l.at(two.no)
+	l.write(both, l.op(Op.Is(Fact.Cmp(how: Bin.SNe, sure: true)), [v, none]))
+	l.jump(end)
+	l.into(end)
+	return l.read(both)
+fn assign_to(edit l: Lower, n: N, v: V):                // gives a value to all names and places of a pattern, for the first time or not
+	match l.t.nodes[n].what:
+		Name: l.assign_name(n, v)
+		Bound: l.set_var(l.s.of[n], v)
+		Default(target, value): l.assign_to(target, l.or_default(v, value, target_name(l, target)))
+		ArrayPattern(items, rest):
+			if is_quiet_list(l, items, rest): l.take_all(items, rest, v)
+			else: l.take_steps(items, rest, v)
+		ObjectPattern(parts, rest): l.take_parts(parts, rest, v)
+		_: l.store(l.place(n), v)
+fn elements(edit l: Lower, v: V, many: u32) -> V: return l.op(Op.Take(many), [l.op(Op.Check(NONE), [v])])
+fn element(edit l: Lower, v: V, i: u32) -> V: return l.op(Op.IterAt, [v, l.num(rounded(i))])
+fn take_all(edit l: Lower, items: List, rest: N, v: V): // of [a, b, ...c]
+	let list = l.elements(v, ALL if rest != NONE else items.many)
+	for i in 0..<items.many: l.assign_to(l.t.kids[items.at + i], l.element(list, i))
+	if rest == NONE: return
+	let slice = l.get(list, word(Tok.Slice))
+	l.assign_to(rest, l.op(Op.Call, [slice, list, l.num(rounded(items.many))]))
+fn take_steps(edit l: Lower, items: List, rest: N, v: V): // one by one. What is taken apart hears about it if that ends early
+	let it = l.op(Op.StepOver, [l.op(Op.Check(NONE), [v])])
+	let handler = l.over(it, false)
+	for i in 0..<items.many:
+		let n = l.t.kids[items.at + i]
+		match l.t.nodes[n].what:
+			Gap: l.op(Op.Step(i | SKIP), [it])
+			_:
+				let to = l.target(n)
+				l.assign_placed(n, to, l.op(Op.Step(i), [it]))
+	if rest != NONE:
+		let to = l.target(rest)
+		l.assign_placed(rest, to, l.op(Op.Steps(items.many), [it]))
+	l.end_over(it, false, handler)
+	l.op(Op.IterClose(false), [it])
+fn target(edit l: Lower, n: N) -> Place:                // the place that a value goes to, which is worked out before the value is
+	match l.t.nodes[n].what:
+		Default(to, _): return l.target(to)
+		Paren(of): return l.target(of)
+		Bound, ArrayPattern, ObjectPattern: return Place.Pattern
+		_: return l.place(n)
+fn assign_placed(edit l: Lower, n: N, to: Place, v: V):
+	match to:
+		Pattern: return l.assign_to(n, v)
+		_: pass
+	match l.t.nodes[n].what:
+		Default(target, value): l.store(to, l.or_default(v, value, target_name(l, target)))
+		_: l.store(to, v)
+fn take_parts(edit l: Lower, parts: List, rest: N, v: V): // of {a, b: c, ...d}
+	let of = l.op(Op.Check(NONE), [v])
+	let base = l.stack.len                          // here is what `...d` needs: the object, and the names that it leaves out
+	if rest != NONE: l.push(of, How.Plain, NONE)
+	for i in 0..<parts.many:
+		let Prop(_, computed, short, _, key, value) = l.t.what(l.t.item(parts, i)) else: continue
+		let name = NONE if computed else l.static_key(key)
+		if short and is_free_name(l, value):
+			if rest != NONE: l.push(l.op(Op.Str(name), []), How.Plain, NONE)
+			l.assign_to(value, l.op(Op.Get(name), [of]))
+			continue
+		var k: V = NONE
+		if name == NONE: k = l.key_value(key) if rest == NONE and is_quiet(l.t, key) else l.key(key)
+		else if rest != NONE: k = l.op(Op.Key, [l.op(Op.Str(name), [])])
+		if rest != NONE: l.push(k, How.Plain, NONE)
+		let to = l.target(value)
+		let x = l.part(of, name) if name != NONE else l.op(Op.GetI, [of, k])
+		l.assign_placed(value, to, x)
+	if rest != NONE: l.assign_to(rest, l.op_of(Op.Omit, base))
+fn part(edit l: Lower, of: V, n: Name) -> V:            // elements are found by their number only, so `{0: a}` asks for 0 and not for "0"
+	let s = l.t.atoms.all[l.names[n]]
+	let i = index_in(l.t.atoms.text[s.from..+s.len])
+	if i == NONE: return l.op(Op.Get(n), [of])
+	let at = l.num(f64(i))
+	return l.op(Op.GetI, [of, at])
+fn is_free_name(l: Lower, n: N) -> bool:                // {a} or {a = 1} in an assignment
+	match l.t.nodes[n].what:
+		Name: return true
+		Default(target, _): return is_free_name(l, target)
+		_: return false

@@ -1,0 +1,11 @@
+// shut: a generator behind a helper, which only the helper knew, while it comes to its end
+// Makes much, so that a place that was given back is soon somebody else's.
+const kept = []; const mk = () => { for (let i = 0; i < 30; i++) kept[i] = { i, t: "t" + i, l: [i, { i }] }; return kept.length; };
+const whole = () => { let n = 0; for (const o of kept) { if (o.t !== "t" + o.i || o.l.length !== 2 || o.l[1].i !== o.i) n++; } return n; };   // how many of them somebody has written over
+const g = function* (v) { const c = { v }; try { yield c; yield c; } finally { mk(); mk(); console.log("end", c.v, kept.length); mk(); } };
+const two = v => g(v).map(x => x.v).filter(x => true), one = v => g(v).take(1);      // here, so that no register of the loop below knows the generator
+for (let k = 0; k < 10; k++) { const h = two("a" + k); console.log(h.next().value); h.return(); console.log(h.next().done, whole()); const i = one("b" + k); console.log(i.next().value.v, i.next().done, whole()); }
+// One with many variables lies in lines of its own, so all of it is lost if nobody holds it, and at its end it writes into what is there by then.
+const large = function* (v) { let a0 = v + 0, a1 = v + 1, a2 = v + 2, a3 = v + 3, a4 = v + 4, a5 = v + 5, a6 = v + 6, a7 = v + 7, a8 = v + 8, a9 = v + 9, a10 = v + 10, a11 = v + 11, a12 = v + 12, a13 = v + 13, a14 = v + 14, a15 = v + 15, a16 = v + 16, a17 = v + 17, a18 = v + 18, a19 = v + 19, a20 = v + 20, a21 = v + 21, a22 = v + 22, a23 = v + 23, a24 = v + 24, a25 = v + 25, a26 = v + 26, a27 = v + 27, a28 = v + 28, a29 = v + 29, a30 = v + 30, a31 = v + 31, a32 = v + 32, a33 = v + 33, a34 = v + 34, a35 = v + 35, a36 = v + 36, a37 = v + 37, a38 = v + 38, a39 = v + 39, a40 = v + 40, a41 = v + 41, a42 = v + 42, a43 = v + 43, a44 = v + 44, a45 = v + 45, a46 = v + 46, a47 = v + 47; try { yield v; yield v; } finally { mk(); mk(); console.log("end", [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24, a25, a26, a27, a28, a29, a30, a31, a32, a33, a34, a35, a36, a37, a38, a39, a40, a41, a42, a43, a44, a45, a46, a47].join("").length); mk(); } };
+const three = v => { const h = large(v).map(x => x).filter(x => true); h.next(); return h; };
+for (let k = 0; k < 10; k++) { const h = three("c" + k); h.return(); console.log(h.next().done, whole()); }

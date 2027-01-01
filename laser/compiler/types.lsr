@@ -1,0 +1,446 @@
+// What only TypeScript has. Types are read and forgotten: nothing behind the parser asks for them. Where only what follows says what something is,
+// it is tried: `mark` notes where the parser is, and `back` goes there again.
+use expressions
+use functions
+use ir
+use lexer
+use statements
+use tree
+use typescript
+use words
+
+record Mark:
+	now: Token
+	at: Around
+	nodes, kids, functions, classes, stack, marks, props, covers, labels, inner, why: u32
+fn mark(p: Parser) -> Mark:
+	return Mark(now: p.now, at: p.at, nodes: p.tree.nodes.len, kids: p.tree.kids.len, functions: p.tree.functions.len, classes: p.tree.classes.len,
+		stack: p.stack.len, marks: p.marks.len, props: p.props.len, covers: p.covers.len, labels: p.labels.len, inner: p.inner, why: p.why.len)
+fn back(edit p: Parser, m: Mark):
+	p.now = m.now
+	p.at = m.at
+	p.tree.nodes.cut(m.nodes)
+	p.tree.kids.cut(m.kids)
+	p.tree.functions.cut(m.functions)
+	p.tree.classes.cut(m.classes)
+	p.stack.cut(m.stack)
+	p.marks.cut(m.marks)
+	p.props.cut(m.props)
+	while p.told.len > 0 and p.told[p.told.len - 1] >= m.nodes: p.told.pop()
+	p.covers.cut(min(m.covers, p.covers.len))
+	p.labels.cut(m.labels)
+	p.inner = m.inner
+	p.why.cut(m.why)                                // what was wrong before stays wrong
+
+// ---- types
+
+fn type(edit p: Parser):
+	if p.now.tok == Tok.Abstract and peek(edit p).tok == Tok.New: next(edit p)
+	if eat(edit p, Tok.New) or p.now.tok == Tok.Lt or p.now.tok == Tok.LParen and starts_signature(edit p):
+		signature(edit p, Tok.Arrow)
+		return
+	union(edit p)
+	if p.now.tok != Tok.Extends or p.now.line or p.at.between_types: return
+	next(edit p)
+	p.at.between_types = true
+	type(edit p)
+	p.at.between_types = false
+	expect(edit p, Tok.Quest)
+	type(edit p)
+	expect(edit p, Tok.Colon)
+	type(edit p)
+fn starts_signature(edit p: Parser) -> bool:            // does this ( start the parameters of the type of a function?
+	let m = mark(p)
+	next(edit p)
+	let first = p.now.tok
+	next(edit p)
+	let second = p.now.tok
+	var is = first == Tok.RParen or first == Tok.Dots
+	if is_word(first):
+		is = second == Tok.Colon or second == Tok.Comma or second == Tok.Quest or second == Tok.Assign or second == Tok.RParen and peek(edit p).tok == Tok.Arrow
+	back(edit p, m)
+	if first == Tok.LBrace or first == Tok.LBracket:
+		parameters(edit p)
+		is = p.why.len == 0 and p.now.tok == Tok.Arrow
+		back(edit p, m)
+	return is
+fn signature(edit p: Parser, before: Tok):              // <T>(a: B): C, with what stands before the last part, which can be left out if that is a colon
+	let base = p.stack.len
+	type_parameters(edit p)
+	parameters(edit p)
+	p.stack.cut(base)
+	if p.now.tok == before:
+		next(edit p)
+		result(edit p)
+	else if before == Tok.Arrow: unexpected(edit p)
+fn result(edit p: Parser):                              // what a function gives, also `x is T` and `asserts x is T`
+	let was = p.at.between_types
+	p.at.between_types = false
+	if p.now.tok == Tok.Asserts:
+		let then = peek(edit p)
+		if is_word(then.tok) and then.tok != Tok.Is and not then.line: next(edit p)
+	if is_word(p.now.tok) and peek(edit p).tok == Tok.Is and not peek(edit p).line:
+		next(edit p)
+		next(edit p)
+	type(edit p)
+	p.at.between_types = was
+fn union(edit p: Parser):
+	if p.now.tok == Tok.Or or p.now.tok == Tok.And: next(edit p)
+	while true:
+		operand(edit p)
+		if p.now.tok != Tok.Or and p.now.tok != Tok.And: return
+		next(edit p)
+fn operand(edit p: Parser):
+	match p.now.tok:
+		Keyof, Unique, Readonly:
+			next(edit p)
+			return operand(edit p)
+		Infer:
+			next(edit p)
+			type_name(edit p)
+			if p.now.tok == Tok.Extends:                // a condition for what is inferred, unless this is the `extends` of the whole type
+				let m = mark(p)
+				next(edit p)
+				let was = p.at.between_types
+				p.at.between_types = true
+				type(edit p)
+				p.at.between_types = was
+				if p.now.tok == Tok.Quest and not was: back(edit p, m)
+			return
+		_: pass
+	one_type(edit p)
+	while not p.now.line and p.now.tok == Tok.LBracket:
+		next(edit p)
+		if p.now.tok != Tok.RBracket: free_type(edit p)
+		expect(edit p, Tok.RBracket)
+fn free_type(edit p: Parser):                           // between brackets, where `extends` means a condition again
+	let was = p.at.between_types
+	p.at.between_types = false
+	type(edit p)
+	p.at.between_types = was
+fn one_type(edit p: Parser):
+	match p.now.tok:
+		Str, Num, BigInt: next(edit p)
+		Sub:
+			next(edit p)
+			if p.now.tok != Tok.Num and p.now.tok != Tok.BigInt: unexpected(edit p)
+			next(edit p)
+		Template:
+			while p.why.len == 0:
+				let last = piece(edit p)
+				next(edit p)
+				if last: break
+				free_type(edit p)
+				if p.now.tok != Tok.RBrace: unexpected(edit p)
+		LParen:
+			next(edit p)
+			free_type(edit p)
+			expect(edit p, Tok.RParen)
+		LBracket: tuple(edit p)
+		LBrace: members(edit p)
+		Import:
+			next(edit p)
+			type_of_module(edit p)
+			names_of_type(edit p)
+		Typeof:
+			next(edit p)
+			if eat(edit p, Tok.Import): type_of_module(edit p)
+			else if not eat(edit p, Tok.This): name_here(edit p)
+			names_of_type(edit p)
+		This, Void, Null, True, False: next(edit p)
+		_:
+			name_here(edit p)
+			names_of_type(edit p)
+fn type_of_module(edit p: Parser):                      // ("x") behind `import`, or ("x", { with: { … } })
+	expect(edit p, Tok.LParen)
+	expect(edit p, Tok.Str)
+	if eat(edit p, Tok.Comma) and p.now.tok != Tok.RParen: assignment(edit p)
+	eat(edit p, Tok.Comma)
+	expect(edit p, Tok.RParen)
+fn names_of_type(edit p: Parser):                       // .b.c<T> behind a name
+	while eat(edit p, Tok.Dot):
+		if is_word(p.now.tok) or p.now.tok == Tok.Hash: next(edit p)
+		else: unexpected(edit p)
+	if p.now.line or p.now.tok != Tok.Lt and p.now.tok != Tok.Shl: return
+	let m = mark(p)
+	angles(edit p)
+	if p.why.len > 0: back(edit p, m)               // `x as number < 1` compares
+fn angles(edit p: Parser):                              // <T, U>
+	if p.now.tok == Tok.Shl: is(edit p, Tok.Lt, 1)
+	expect(edit p, Tok.Lt)
+	while p.why.len == 0:
+		free_type(edit p)
+		if not eat(edit p, Tok.Comma): break
+	one_angle(edit p)
+	expect(edit p, Tok.Gt)
+fn tuple(edit p: Parser):
+	next(edit p)
+	while p.now.tok != Tok.RBracket and p.why.len == 0:
+		eat(edit p, Tok.Dots)
+		if is_word(p.now.tok):
+			let m = mark(p)
+			next(edit p)
+			eat(edit p, Tok.Quest)
+			if not eat(edit p, Tok.Colon): back(edit p, m)
+		free_type(edit p)
+		eat(edit p, Tok.Quest)
+		if p.now.tok != Tok.RBracket: expect(edit p, Tok.Comma)
+	expect(edit p, Tok.RBracket)
+fn members(edit p: Parser):                             // of an interface or an object
+	expect(edit p, Tok.LBrace)
+	while p.now.tok != Tok.RBrace and p.why.len == 0:
+		type_member(edit p)
+		if p.now.tok != Tok.Semi and p.now.tok != Tok.Comma and p.now.tok != Tok.RBrace and not p.now.line: unexpected(edit p)
+		if p.now.tok == Tok.Semi or p.now.tok == Tok.Comma: next(edit p)
+	expect(edit p, Tok.RBrace)
+fn type_member(edit p: Parser):
+	if p.now.tok == Tok.LParen or p.now.tok == Tok.Lt: return signature(edit p, Tok.Colon)
+	if p.now.tok == Tok.New and (peek(edit p).tok == Tok.LParen or peek(edit p).tok == Tok.Lt):
+		next(edit p)
+		return signature(edit p, Tok.Colon)
+	if p.now.tok == Tok.Add or p.now.tok == Tok.Sub: next(edit p)
+	var access = false
+	while (p.now.tok == Tok.Readonly or p.now.tok == Tok.Get or p.now.tok == Tok.Set) and starts_key(peek(edit p).tok):
+		access = p.now.tok != Tok.Readonly
+		next(edit p)
+	if p.now.tok == Tok.LBracket:
+		let m = mark(p)
+		next(edit p)
+		next(edit p)
+		let then = p.now.tok
+		if then == Tok.Colon or then == Tok.In:         // [k: string]: T and [K in T as U]: V
+			next(edit p)
+			free_type(edit p)
+			if eat(edit p, Tok.As): free_type(edit p)
+			expect(edit p, Tok.RBracket)
+		else:
+			back(edit p, m)
+			key(edit p)
+	else: key(edit p)
+	if p.now.tok == Tok.Add or p.now.tok == Tok.Sub: next(edit p)
+	eat(edit p, Tok.Quest)
+	forbid(edit p, access and p.now.tok != Tok.LParen, "Behind `get` and `set` comes a method")
+	if p.now.tok == Tok.LParen or p.now.tok == Tok.Lt: return signature(edit p, Tok.Colon)
+	if eat(edit p, Tok.Colon): free_type(edit p)
+fn parents(edit p: Parser):                             // behind `implements`, or behind the `extends` of an interface
+	while true:
+		name_here(edit p)
+		names_of_type(edit p)
+		if not eat(edit p, Tok.Comma): return
+
+// ---- where they stand in a program. All of this does nothing if it isn't written in TypeScript
+
+fn annotation(edit p: Parser):
+	if p.typed and eat(edit p, Tok.Colon): free_type(edit p)
+fn return_type(edit p: Parser):
+	if p.typed and eat(edit p, Tok.Colon): result(edit p)
+fn type_parameters(edit p: Parser):
+	if not p.typed or p.now.tok != Tok.Lt: return
+	next(edit p)
+	if p.now.tok == Tok.Gt: unexpected(edit p)
+	while p.now.tok != Tok.Gt and p.why.len == 0:
+		while p.now.tok == Tok.Const or (p.now.tok == Tok.In or p.now.tok == Tok.Out) and is_word(peek(edit p).tok): next(edit p)
+		type_name(edit p)
+		if eat(edit p, Tok.Extends): free_type(edit p)
+		if eat(edit p, Tok.Assign): free_type(edit p)
+		one_angle(edit p)
+		if p.now.tok != Tok.Gt: expect(edit p, Tok.Comma)
+	expect(edit p, Tok.Gt)
+fn type_arguments(edit p: Parser) -> bool:              // f<T> in an expression. Or is it f < T?
+	let m = mark(p)
+	angles(edit p)
+	var are = p.why.len == 0 and p.text[p.now.last] != '>' and p.text[p.now.last] != '=' // the > stands alone
+	if are:
+		match p.now.tok:
+			LParen, Template: pass
+			Lt, Gt, Add, Sub: are = false
+			_: are = p.now.line or binds(p.now.tok) > 0 or not starts_expression(p.now.tok)
+	if not are: back(edit p, m)
+	return are
+fn starts_expression(t: Tok) -> bool:
+	match t:
+		LBrace, LBracket, LParen, Str, Num, BigInt, Template, Not, Tilde, Inc, Dec, Div, DivAssign, Hash, At: return true
+		_: return is_word(t)
+fn cast(edit p: Parser, n: N) -> N:                     // behind `as` and `satisfies`
+	if not eat(edit p, Tok.Const): type(edit p)
+	return n
+fn assertion(edit p: Parser) -> N:                      // <T>x
+	let from = p.now.from
+	next(edit p)
+	if not eat(edit p, Tok.Const): free_type(edit p)
+	one_angle(edit p)
+	expect(edit p, Tok.Gt)
+	let of = unary(edit p)
+	return node(edit p, from, What.Typed(of))
+fn this_type(edit p: Parser) -> bool:                   // `this: T` among parameters, which is none, and words like `private` before one that is one
+	if p.now.tok == Tok.This:
+		next(edit p)
+		annotation(edit p)
+		if p.now.tok != Tok.RParen: expect(edit p, Tok.Comma)
+		return true
+	while true:
+		match p.now.tok:
+			Public, Private, Protected, Readonly, Override:
+				let then = peek(edit p).tok
+				if not is_name(then) and (not is_word(then) or is_name(p.now.tok)): return false
+				next(edit p)
+			_: return false
+fn index_signature(edit p: Parser) -> bool:             // [k: string]: T in a class
+	let m = mark(p)
+	next(edit p)
+	let named = is_free(edit p)
+	next(edit p)
+	if not named or p.now.tok != Tok.Colon:
+		back(edit p, m)
+		return false
+	next(edit p)
+	free_type(edit p)
+	expect(edit p, Tok.RBracket)
+	expect(edit p, Tok.Colon)
+	free_type(edit p)
+	end(edit p)
+	return true
+fn typed_arrow(edit p: Parser) -> N:                    // (a: T): U => …, or NONE if it is something else
+	let from = p.now.from
+	let waits = p.now.tok == Tok.Async
+	let m = mark(p)
+	if waits: next(edit p)
+	let maybe = not (waits and p.now.line) and (p.now.tok == Tok.LParen or p.now.tok == Tok.Lt) and not has(p.groups, from) and may_be_arrow(edit p)
+	if not maybe:
+		back(edit p, m)
+		return NONE
+	let base = p.stack.len
+	let was = p.at
+	p.at.in_ = true
+	p.at.between = false
+	type_parameters(edit p)
+	let this = peek(edit p).tok == Tok.This
+	let props = p.props.len
+	let rest = parameters(edit p)
+	forbid(edit p, p.props.len > props, "Only a constructor has parameters that are fields")
+	p.at.in_ = was.in_
+	p.at.between = was.between
+	let results = p.now.tok == Tok.Colon
+	return_type(edit p)
+	if p.why.len == 0 and p.now.tok == Tok.Arrow and not p.now.line:
+		forbid(edit p, this, "An arrow function has no `this` of its own")
+		let f = arrow(edit p, from, base, rest, waits)
+		if not results or not p.at.between or p.now.tok == Tok.Colon: return f
+	back(edit p, m)
+	p.groups.add(from)
+	return NONE
+fn may_be_arrow(edit p: Parser) -> bool:                // from the two tokens behind the ( or <
+	let m = mark(p)
+	let open = p.now.tok
+	next(edit p)
+	let first = p.now.tok
+	next(edit p)
+	let second = p.now.tok
+	var may = first == Tok.RParen or first == Tok.Dots or first == Tok.LBrace or first == Tok.LBracket or first == Tok.At
+	if is_word(first): may = second == Tok.Colon or second == Tok.Comma or second == Tok.Quest or second == Tok.Assign or second == Tok.RParen or is_word(second)
+	if open == Tok.Lt: may = is_word(first) and (not p.jsx or second == Tok.Extends or second == Tok.Comma)
+	back(edit p, m)
+	return may
+fn untold(edit p: Parser, from: u32, name: N) -> N:
+	let base = p.stack.len
+	if name != NONE: p.stack.add(name)
+	return node(edit p, from, What.Untold(list(edit p, base)))
+fn declared(edit p: Parser) -> N:                       // a statement that only TypeScript has, or NONE
+	let from = p.now.from
+	let then = peek(edit p)
+	let named = is_word(then.tok) and not then.line
+	match p.now.tok:
+		Interface:
+			if not named: return NONE
+			next(edit p)
+			type_name(edit p)
+			type_parameters(edit p)
+			if eat(edit p, Tok.Extends): parents(edit p)
+			members(edit p)
+			return untold(edit p, from, NONE)
+		Type:
+			if not named or not is_name(then.tok): return NONE
+			next(edit p)
+			type_name(edit p)
+			type_parameters(edit p)
+			expect(edit p, Tok.Assign)
+			type(edit p)
+			end(edit p)
+			return untold(edit p, from, NONE)
+		Enum, Const:
+			eat(edit p, Tok.Const)
+			next(edit p)
+			let name = type_name(edit p)
+			if not p.at.ambient: return enumeration(edit p, from, name)
+			expect(edit p, Tok.LBrace)
+			while p.now.tok != Tok.RBrace and p.why.len == 0:
+				forbid(edit p, p.now.tok == Tok.Num or p.now.tok == Tok.BigInt, "A number can't be a name in an enum")
+				key(edit p)
+				if eat(edit p, Tok.Assign): assignment(edit p)
+				if p.now.tok != Tok.RBrace: expect(edit p, Tok.Comma)
+			expect(edit p, Tok.RBrace)
+			return untold(edit p, from, name)
+		Namespace, Module, Global:
+			if p.now.tok == Tok.Global and then.tok != Tok.LBrace and not p.at.ambient or p.now.tok == Tok.Namespace and not named: return NONE
+			if p.now.tok == Tok.Module and not named and (then.tok != Tok.Str or then.line): return NONE
+			forbid(edit p, p.at.function or p.inner > 0, "This can only stand at the top of a program or a namespace")
+			var name = NONE
+			let global = p.now.tok == Tok.Global
+			forbid(edit p, global and not p.at.ambient, "`global` needs a `declare` before it")
+			if not global: next(edit p)
+			if not p.at.ambient: return namespace(edit p, from)
+			forbid(edit p, p.now.tok == Tok.Str and not p.at.ambient, "Only what is declared can have a name in quotes")
+			if p.now.tok == Tok.Str or p.now.tok == Tok.Global: next(edit p)
+			else: name = binding(edit p)
+			while eat(edit p, Tok.Dot): binding(edit p)
+			let inner = p.inner
+			let base = p.stack.len
+			p.inner = 0
+			if p.at.ambient and p.now.tok != Tok.LBrace and not global: end(edit p)
+			else:
+				expect(edit p, Tok.LBrace)
+				statements(edit p)
+				expect(edit p, Tok.RBrace)
+			p.inner = inner
+			p.stack.cut(base)
+			return untold(edit p, from, name)
+		Declare:
+			if not named: return NONE
+			match then.tok:
+				Var, Let, Const, Function, Class, Enum, Interface, Type, Namespace, Module, Global, Abstract, Async: pass
+				_: return NONE
+			next(edit p)
+			let was = p.at.ambient
+			p.at.ambient = true
+			let n = statement(edit p, true, 0)
+			p.at.ambient = was
+			match p.tree.nodes[n].what:
+				Untold: return untold(edit p, from, NONE)   // somewhere else there is what it declares
+				Var, Function, Class: return node(edit p, from, What.Empty)
+				_: fail(edit p, from, "Only a declaration can stand behind `declare`")
+			return NONE
+		Abstract:
+			if then.tok != Tok.Class or then.line: return NONE
+			next(edit p)
+			let c = named(edit p, class(edit p, true, p.marks.len))
+			p.tree.nodes[c].from = from
+			return c
+		_: return NONE
+fn import_as(edit p: Parser, from, base: u32) -> N:     // import a = require("b"), import a = B.c. The name is on the stack
+	next(edit p)
+	if p.now.tok == Tok.Require and peek(edit p).tok == Tok.LParen:
+		next(edit p)
+		arguments(edit p)
+	else:
+		next(edit p)
+		names_of_type(edit p)
+	end(edit p)
+	return node(edit p, from, What.Untold(list(edit p, base)))
+fn export_as(edit p: Parser, from: u32) -> N:           // export = a, export as namespace a
+	if eat(edit p, Tok.Assign): assignment(edit p)
+	else:
+		next(edit p)
+		expect(edit p, Tok.Namespace)
+		binding(edit p)
+	end(edit p)
+	return untold(edit p, from, NONE)

@@ -1,0 +1,57 @@
+// Where a collection begins beside the stacks and the frames of the program, and what is forgotten at its end. All of this runs while it collects: nothing may be made in here.
+use cage
+use kept
+use heap
+use props
+use loop
+use forms
+use layouts
+use loosen
+use jobs
+use regex
+use resume
+use names_of
+use sums
+use names
+use world as realm
+
+extern fn mark_host(edit m: Cage): quiet                // what the parts for Node hold in variables of C
+const VALUES: u32 = 0xf8000000                           // VS in rt.h: the values of the interpreter, and what is held by `m.hold`
+const VALUES_BYTES: u32 = 0x8000000
+
+fn mark_roots(edit m: Cage):
+	if forming(m): mark_forms(edit m)
+	let run = m.h.b[RUN..+248] as Run
+	mark_all(edit m.gc, m.h.b[VALUES..<ref(run.vsp)] as u64[])
+	mark_value(edit m.gc, run.result)
+	mark_value(edit m.gc, m.h.b[WORLD + 48..+8] as u64) // `new.target` for the call that is about to be made
+	if m.h.b[realm_HAS_BEGUN] == 0: return
+	for r in m.h.b[WORLD + 56..<realm_SYMBOLS + SY_COUNT * 4] as u32[]: mark(edit m.gc, r)      // all that is built in, and the symbols behind that
+	let world = m.kept.realm
+	mark_all(edit m.gc, m.h.b[GLOBALS..+u64(world.n_globals) * 8] as u64[])
+	mark_all(edit m.gc, m.h.b[world.grown..+u64(world.n_globals) * 8] as u64[])
+	mark_all(edit m.gc, m.h.b[world.templates..+u64(world.n_templates) * 8] as u64[])
+	let classes = u64(m.kept.layouts.n_classes)
+	for r in m.h.b[m.kept.layouts.protos..+classes * 4] as u32[]: mark(edit m.gc, r)
+	for r in m.h.b[m.kept.layouts.statics..+classes * 4] as u32[]: mark(edit m.gc, r)
+	mark(edit m.gc, m.kept.objects.protos)
+	mark(edit m.gc, m.kept.objects.it_props)
+	trace_signs(edit m)
+	trace_jobs(edit m)
+	mark_regexps(edit m)
+	mark_host(edit m)
+// Each form has one name more than the one before it. Those from a JSON text belong to nobody else.
+fn mark_forms(edit m: Cage):
+	read t = m.h.b[FORMS_AT..+16] as u32[4]
+	for i in 0..<t[1]:
+		let k = m.kinds[(t[0] + i) & 0xfffff]
+		mark_value(edit m.gc, k.known)
+		if k.n > 0: mark(edit m.gc, nth_slot(m.h, k.slots, k.n - 1).name)
+
+// Something else can be in the place of what was remembered.
+fn forget_unmarked(edit m: Cage):
+	names_swept(edit m)
+	clear(edit m.kept.calls.spent)
+	clear(edit m.kept.sums.room)
+	edit epoch = m.h.b[WORLD + 16..+4] as u32
+	epoch +%= 1

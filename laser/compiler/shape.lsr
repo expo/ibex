@@ -1,0 +1,272 @@
+// From blocks that jump to `while` and `if`, which is what Laser S has.
+//
+// What a block dominates stands inside of it, or behind it if several ways lead there. What comes after a loop stands behind the loop. Then most jumps are the end of an `if`, `break` or
+// `continue`. For any other one the variable `to` gets the number of where to go, and whatever stands in between is skipped if that is set.
+use map
+use sort
+use text
+use ir
+use laid
+use found
+use plans
+use an
+use sets
+
+record Road: from, to: u32, there: B                    // to another block. Its lines come first
+record Stretch:
+	runs: bool
+	from, to: u32                                   // its lines
+	ways: u32                                       // so many lead on from there. If there is none, the lines do not come to their end
+	yes, no: Road                                   // with two of them it is `yes` if `on` is so
+	on: Text
+	last: bool                                      // the end of an arm: what is around it goes on. The arm begins with a block that is no loop
+sum Tangled: TwoWaysIn
+sum At: Follow(b: B), Loop(b: B)
+record Onward: to: B, goes_on: bool                     // `continue`, or `break`
+record Shape:
+	blocks: Stretch[+]
+	lines: Say[+]
+	out: Say[+]
+	head: bool[+]                                   // by block: a loop begins there
+	behind, after: B[+][+]                          // what stands behind a block, and what behind a loop, in the order in which it runs
+	placed: bool[+]
+	stack: At[+]
+	past: B[+][+]                                   // where `to` leads past a block, and where it leads on from the end of a loop
+	onward: Onward[+][+]
+	set: bool[+]
+	any: bool                                       // whether `to` leads to a block, and whether it leads anywhere
+	texts: u8[+]                                    // what the lines are made of
+
+fn next_of(x: Stretch) -> B[+]:
+	if x.ways == 0: return []
+	if x.ways == 1: return [x.yes.there]
+	return [x.yes.there, x.no.there]
+record Visit: b: B, i: u32
+fn order_of(entry: B, blocks: Stretch[]) -> B[+]:         // backwards from the end, so that a block comes before what it leads to, but for loops
+	var order: B[+]
+	var seen = table(blocks.len, false)
+	var stack: Visit[+] = [Visit(b: entry, i: 0)]
+	seen[entry] = true
+	while stack.len > 0:
+		let x = stack[stack.len - 1]
+		let to = next_of(blocks[x.b])
+		if x.i == to.len:
+			order.add(x.b)
+			stack.cut(stack.len - 1)
+			continue
+		stack[stack.len - 1].i += 1
+		if seen[to[x.i]]: continue
+		seen[to[x.i]] = true
+		stack.add(Visit(b: to[x.i], i: 0))
+	var l: B[+]
+	for i in 0..<order.len: l.add(order[order.len - 1 - i])
+	return l
+fn uppers(order: B[], at: u32[], preds: B[+][]) -> B[+]: // which block dominates each one directly
+	var up = table(at.len, NONE)
+	up[order[0]] = order[0]
+	var more = true
+	while more:
+		more = false
+		for b in order[1..<order.len]:
+			var new = NONE
+			for given in preds[b]:
+				if up[given] == NONE: continue
+				var p = given
+				if new == NONE: new = p
+				while p != new:
+					while at[p] > at[new]: p = up[p]
+					while at[new] > at[p]: new = up[new]
+			if up[b] == new: continue
+			up[b] = new
+			more = true
+	return up
+fn is_under(b, top, entry: B, up: B[]) -> bool:
+	var x = b
+	while x != top:
+		if x == entry: return false
+		x = up[x]
+	return true
+record Loop: many: u32, has: bool[+]
+fn shape(entry: B, blocks: Stretch[], lines: Say[], edit texts: u8[+]) -> Say[+] or Tangled:
+	let many = blocks.len
+	let order = order_of(entry, blocks)
+	var at = table(many, NONE)
+	for b, i in order: at[b] = i
+	var preds: B[+][+]
+	for _ in blocks: preds.add([])
+	for b in order:
+		for t in next_of(blocks[b]):
+			if not has(preds[t], b): preds[t].add(b)
+	let up = uppers(order, at, preds)
+	var loops = table(many, Loop())                 // by the block that they begin with
+	for b in order:
+		for t in next_of(blocks[b]):
+			if at[t] > at[b]: continue
+			if not is_under(b, t, entry, up): return Tangled.TwoWaysIn
+			loops[t].join(b, t, preds)
+	var s = Shape(blocks: copy(blocks), lines: copy(lines), placed: table(many, false), set: table(many, false), any: false)
+	for l in loops:
+		s.head.add(l.many > 0)
+		s.behind.add([])
+		s.after.add([])
+		s.past.add([])
+		s.onward.add([])
+	var last = NONE
+	for b in order[1..<order.len]:
+		if blocks[b].last:
+			last = b
+			continue
+		var ways = 0
+		for p in preds[b]: ways += u32(at[p] < at[b])
+		var out = NONE                          // the outermost loop that this comes after
+		for l, h in loops:
+			if l.many > 0 and l.has[up[b]] and not l.has[b] and (out == NONE or l.many >= loops[out].many): out = h
+		let brief = ways == 1 and blocks[b].ways == 0 and is_brief(lines[blocks[b].from..<blocks[b].to])
+		if out != NONE and not brief: s.after[out].add(b)
+		else if ways > 1: s.behind[up[b]].add(b)
+		else: continue
+		s.placed[b] = true
+	if last != NONE:                                // behind all the others, however few ways lead there: nothing of them may run after it
+		s.behind[entry].add(last)
+		s.placed[last] = true
+	s.texts = take(edit texts)
+	s.tree(entry)
+	texts = take(edit s.texts)
+	if s.any: s.begin_with(0)
+	return take(edit s.out)
+fn join(edit l: Loop, b, head: B, preds: B[+][]):       // the blocks on the ways from the head of a loop to one that leads back there
+	if l.many == 0: l.has = table(preds.len, false)
+	l.many += u32(not l.has[head])
+	l.has[head] = true
+	var todo: B[+] = [b]
+	while todo.len > 0:
+		let x = todo[todo.len - 1]
+		todo.cut(todo.len - 1)
+		if l.has[x]: continue
+		l.has[x] = true
+		l.many += 1
+		todo.add_all(preds[x])
+fn is_brief(l: Say[]) -> bool:                          // are these less than five lines, without what is inside of them?
+	var deep, many = 0
+	for x in l:
+		match x:
+			If, Match, Arm, Turns, While, For, When:
+				many += u32(deep == 0)
+				deep += 1
+			End: deep -= 1
+			Else: pass
+			_: many += u32(deep == 0)
+	return many < 5
+fn begin_with(edit s: Shape, at: u32):                  // `to` leads nowhere where this line stands
+	var x = Say.Def(Text.To, Rep.R, Text.N(0))
+	for edit y in s.out[at..<s.out.len]:
+		let was = y
+		y = x
+		x = was
+	s.out.add(x)
+fn tree(edit s: Shape, b: B):                           // a block, with all that it dominates
+	let from = s.out.len
+	if not s.head[b]: s.upto(b)
+	else:
+		let after = take(edit s.after[b])
+		for i in 0..<after.len: s.stack.add(At.Follow(after[after.len - 1 - i]))
+		s.stack.add(At.Loop(b))
+		s.out.add(Say.Turns)
+		s.upto(b)
+		s.out.add(Say.End)
+		s.stack.cut(s.stack.len - 1)
+		var on = take(edit s.onward[b])
+		sort_with(edit on, is_nearer)
+		for x in on:
+			let from_text = s.texts.len
+			s.texts.add_all("to == ")
+			s.texts.add_number(x.to + 1)
+			s.out.add(Say.If(Text.Piece(from: from_text, to: s.texts.len)))
+			if x.goes_on: s.add_line("continue")
+			else: s.add_line("break")
+			s.out.add(Say.End)
+		s.follow(after)
+	if s.set[b]: s.begin_with(from)
+fn is_nearer(a, b: Onward) -> bool: return a.to < b.to
+fn follow(edit s: Shape, l: B[]):
+	for x in l:
+		s.stack.cut(s.stack.len - 1)
+		var past = take(edit s.past[x])
+		if past.len == 0:
+			s.tree(x)
+			continue
+		sort(edit past)
+		let from = s.texts.len
+		for t, i in past:
+			if i > 0: s.texts.add_all(" and ")
+			s.texts.add_all("to != ")
+			s.texts.add_number(t + 1)
+		s.out.add(Say.If(Text.Piece(from:, to: s.texts.len)))
+		s.tree(x)
+		s.out.add(Say.End)
+fn upto(edit s: Shape, b: B):
+	let list = take(edit s.behind[b])
+	for i in 0..<list.len: s.stack.add(At.Follow(list[list.len - 1 - i]))
+	let x = s.blocks[b]
+	s.out.add_all(s.lines[x.from..<x.to])
+	if x.ways == 1: s.lead(x.yes)
+	if x.ways == 2:
+		s.out.add(Say.If(x.on))
+		s.lead(x.yes)
+		s.out.add(Say.Else)
+		s.lead(x.no)
+		s.out.add(Say.End)
+	s.follow(list)
+fn lead(edit s: Shape, x: Road):
+	s.out.add_all(s.lines[x.from..<x.to])
+	s.go(x.there)
+fn go(edit s: Shape, t: B):
+	var back = false
+	for x in s.stack: back = back or x == At.Loop(t)
+	if not back and not s.placed[t]: return s.tree(t)
+	// From the inside out: what comes next by itself is what stands on top.
+	var inner = NONE                                // the loop that this leaves last
+	var passed: B[+]
+	var i = s.stack.len
+	while i > 0:
+		i -= 1
+		match s.stack[i]:
+			Follow(y):
+				if y != t:
+					passed.add(y)
+					continue
+				for x in passed: include(edit s.past[x], t)
+				// Or this was marked on the way out of another loop.
+				if passed.len > 0 or inner != NONE and s.set[t]: s.mark(t)
+				if inner != NONE: s.add_line("break")
+				return
+			Loop(h):
+				if h == t:
+					if inner != NONE:
+						s.mark(t)
+						s.lead_on(inner, t, true)
+						s.add_line("break")
+					else if passed.len > 0 or i + 1 < s.stack.len: s.add_line("continue")
+					return
+				// `break` leaves all of what stands in this loop, so nothing in there has to be skipped.
+				if inner != NONE:
+					s.lead_on(inner, t, false)
+					s.set[t] = true
+					s.any = true
+				inner = h
+				passed.cut(0)
+	assert false
+fn mark(edit s: Shape, t: B):
+	s.set[t] = true
+	s.any = true
+	s.out.add(Say.Def(Text.To, Rep.R, Text.N(t + 1)))
+fn lead_on(edit s: Shape, l, t: B, goes_on: bool):
+	for edit x in s.onward[l]:
+		if x.to == t:
+			x.goes_on = goes_on
+			return
+	s.onward[l].add(Onward(to: t, goes_on:))
+fn add_line(edit s: Shape, what: u8[]):
+	let from = s.texts.len
+	s.texts.add_all(what)
+	s.out.add(Say.Line(Text.Piece(from:, to: s.texts.len)))

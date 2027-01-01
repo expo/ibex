@@ -1,0 +1,1078 @@
+// RegExp: what programs see of regular expressions, and which compiled ones there are. regex_code.lsr compiles them, regex_run.lsr looks for matches.
+//
+// **The quick way.** If nothing about an expression was changed that a program could notice, all of match, replace, split and so on work without
+// calling `exec` or asking for `flags`: `usual`. The other way is what the standard says, step by step.
+//
+// **Who holds what.** Whoever calls one of the functions for programs holds `self` and the arguments. Texts made of them are held here. Where a match is stands in the
+// registers of the compiled expression, and the next search with the same one writes over it. So whatever is needed after something of the
+// program ran is copied before that, and the compiled expression is held on its own, because `compile` can give the object another one.
+use cage
+use kept
+use heap
+use names
+use dict
+use props
+use forms
+use loop
+use runtime
+use build
+use regex_code
+use regex_run
+use objects as ob
+held self                                               // of a built-in function that a program calls. Compiled code holds it, too, or puts off collecting (`nogc` in struct Site)
+
+record Re:                                              // struct Re in vm.h
+	hdr, props, src, flags: u32                         // `flags` is the text as the program gave it
+	last: u64
+	prog, fixed: u32                                    // prog: the compiled one, or 0 before it is needed. fixed: `lastIndex` can't be written
+extern fn rx_native_for(m: Cage, src, flags: u32, edit to: u64[]): quiet // the functions of C for this one, if the compiler made any
+extern fn rx_intact(m: Cage) -> plain u32: quiet               // what is as it was from the start: S_…
+extern fn rx_expand(edit m: Cage, w, s, at, what, n, caps: u32, named: u64) -> u32 // the text `w` with what String.prototype.replace does for each `$`
+const S_EXEC = 1                                        // `exec`, and the getters for flags
+const S_MADE = 2                                        // `constructor`, and RegExp[Symbol.species]
+const S_MATCH = 4                                       // the constructor asks for it, too
+const S_REPLACE = 8
+const S_SEARCH = 16
+const S_SPLIT = 32
+
+inline fn at_re(m: Cage, r: u32) -> Re: return m.h.b[r..+32] as Re
+inline fn flag_bits(m: Cage, p: u32) -> u32: return low(m.h, p, 2)
+inline fn groups_in(m: Cage, p: u32) -> plain u32: return high_of(m.h, p, 2)
+inline fn whole_number(i: u32) -> u64: return bits(f64(i))
+
+// ---- the compiled ones
+
+// They are in `m.kept.regex.store`, see kept.lsr.
+
+fn bits_of(m: Cage, flags: u32) -> u32:                 // NONE if one of them is wrong or there twice
+	var got: u32 = 0
+	for i in 0..<count_of(m, flags):
+		var bit: u32 = 0
+		match text_unit(m, flags, i):
+			'd': bit = F_D
+			'g': bit = F_G
+			'i': bit = F_I
+			'm': bit = F_M
+			's': bit = F_S
+			'u': bit = F_U
+			'v': bit = F_V
+			'y': bit = F_Y
+			_: return NONE
+		if got & bit != 0: return NONE
+		got |= bit
+	return NONE if got & F_U != 0 and got & F_V != 0 else got
+fn hash_text(m: Cage, s: u32) -> u32:
+	let t = u64(chars_at(m.h, s))
+	let n = count_of(m, s) << (low(m.h, s, 0) & 1)
+	var h = n
+	for i in 0..<n / 8: h = crc32c(h, m.h.b[t + u64(i) * 8..+8] as u64)
+	if n & 7 != 0: h = crc32c(h, m.h.b[t + u64(n & ~u32(7))..+8] as u64 <<% (64 - (n & 7) * 8))
+	return h
+fn same_text(m: Cage, s, t: u32) -> bool:
+	if s == t: return true
+	if count_of(m, s) != count_of(m, t) or low(m.h, s, 0) != low(m.h, t, 0): return false
+	return equal(m, u64(chars_at(m.h, s)), u64(chars_at(m.h, t)), count_of(m, s) << (low(m.h, s, 0) & 1))
+fn prog_for(edit m: Cage, src, flags: u32) -> u32 or Thrown:
+	let fixed = src < m.gc.low and flags < m.gc.low
+	let q = (src >> 3 ^ flags >> 1) & 255
+	edit near = m.kept.regex.store
+	if fixed and near.near[q].src == src and near.near[q].flags == flags and near.near[q].used != 0:
+		let k = near.near[q].prog & 4095
+		near.all[k].used = 1
+		return near.all[k].prog
+	let kinds = bits_of(m, flags)
+	if kinds == NONE:
+		var text: Builder
+		text.bytes("Invalid flags supplied to RegExp constructor '")
+		text.append(m, flags)
+		text.bytes("'")
+		return wrong(edit m, text)
+	let h = (hash_text(m, src) ^ kinds *% 0x9e3779b1) & 1023
+	var place = NONE
+	for i in h * 4..<h * 4 + 4:
+		read x = m.kept.regex.store
+		if x.all[i].src != 0 and x.all[i].flags == kinds and same_text(m, x.all[i].src, src): place = i
+	if place == NONE:
+		let p = try made_new(edit m, src, kinds)
+		edit x = m.kept.regex.store
+		place = h * 4
+		for i in 0..<4:                                 // the last one that is free, or that nobody asked for
+			if x.all[h * 4 + i].src == 0 or x.all[place].src != 0 and x.all[h * 4 + i].used < x.all[place].used: place = h * 4 + i
+		let gone = place
+		for edit y in x.near:
+			if y.prog == gone: y.used = 0
+		x.all[place] = Compiled(src:, flags: kinds, prog: p, used: 0) held by x // mark_regexps marks these, or forgets them
+		let plain row = x.rows[h / 64] | u64(1) << h % 64
+		x.rows[h / 64] = row
+	else:
+		edit x = m.kept.regex.store
+		x.all[place].used = 1
+	edit x = m.kept.regex.store
+	if fixed: x.near[q] = Compiled(src:, flags:, prog: place, used: 1) held by m // constants, and numbers
+	return x.all[place].prog
+fn wrong(edit m: Cage, text: Builder) -> Thrown:      // a SyntaxError with this text
+	let t = text.finish(edit m)
+	if built(m.h, I_SYNTAXERROR) == 0: return fail(edit m, "SyntaxError: Invalid regular expression")
+	return throw(edit m, text_at(new_error(edit m, built(m.h, I_SYNTAXERROR), text_at(t))))
+fn maker(m: Cage, src, kinds: u32) -> Maker:
+	var p: Maker
+	for i in 0..<count_of(m, src): p.text.add(u16(text_unit(m, src, i)))
+	p.v = kinds & F_V != 0
+	p.u = p.v or kinds & F_U != 0
+	p.icase = kinds & F_I != 0
+	p.multi = kinds & F_M != 0
+	p.dot = kinds & F_S != 0
+	return p
+fn made_new(edit m: Cage, src, kinds: u32) -> u32 or Thrown:
+	ships
+	var p = maker(m, src, kinds)
+	var native: u64[2]
+	rx_native_for(m, src, kinds, edit native)
+	var wide, bytes: Side
+	var o: u32 = 0
+	if fine(compiled(edit m, edit p, edit wide, edit bytes, native[0] > LOW and native[1] > LOW)):       // up to LOW it is a row for `rx_ran`
+		o = lay(edit m, edit p, kinds, edit wide, edit bytes)
+		if o != 0:
+			if not p.halves: m.h.b[o + 40..+16] as u64[2] = native      // one of them can be missing
+			return o
+		p.why.add_all("Regular expression too large")
+	var text: Builder
+	text.bytes("Invalid regular expression: /")
+	text.append(m, src)
+	text.bytes("/")
+	for f in FLAGS_:
+		if kinds & f.bit != 0: text.byte(f.letter)
+	text.bytes(": ")
+	text.bytes(p.why)
+	return wrong(edit m, text)
+fn mark_regexps(edit m: Cage):                    // at each collection
+	edit x = m.kept.regex.store
+	clear(edit x.near)
+	for edit r, k in x.rows:
+		var had = r
+		r = 0
+		while had != 0:
+			let i = trailing(had)
+			had &= had - 1
+			for edit y in x.all[(k * 64 + i) * 4..+4]:
+				if y.used == 0: y.src = 0
+				else:
+					y.used = 0
+					r |= u64(1) << i
+					mark(edit m.gc, y.src)
+					mark(edit m.gc, y.prog)
+pub fn s_new_regexp(edit m: Cage, src, flags, proto: u32, any: bool) -> u32:      // 0 after a throw
+	let p = re_made(edit m, src, flags, proto, any) else: return 0
+	return p
+// `any`: the text can be anything. Otherwise a constant is an expression of the program, which the compiler has seen, and is compiled when it is used.
+fn re_made(edit m: Cage, src, flags, proto: u32, any: bool) -> u32 or Thrown:
+	let r = room(edit m, 32)
+	m.h.b[r..+32] as Re = Re(hdr: G_RE, props: 0, src:, flags:, last: 0, prog: 0, fixed: 0)
+	if any or src >= m.gc.low or flags >= m.gc.low:
+		let p = try prog_for(edit m, src, flags)
+		set_low(edit m, r + 24, p)
+	if proto != built(m.h, I_REGEXP):
+		let d = ob_extras(edit m, r)
+		edit o = m.h.b[d..+32] as Dict
+		o.proto = proto
+	return r
+inline fn set_low(edit m: Cage, at, x: u32): m.h.b[at..+4] as u32 = x
+inline fn prog_of(edit m: Cage, r: u32) -> u32 or Thrown:
+	let p = low(m.h, r, 3)
+	if p != 0: return p
+	return prog_late(edit m, r)
+fn prog_late(edit m: Cage, r: u32) -> u32 or Thrown:
+	let o = at_re(m, r)
+	let p = try prog_for(edit m, o.src, o.flags)
+	set_low(edit m, r + 24, p)
+	return p
+fn rx_this(edit m: Cage, x: u64) -> u32:                // the object if it is a RegExp, or 0
+	let r = body(edit m, x)
+	if r == 0 or ob_what_at(m, r) != K_RE: return 0
+	return r if not ob_is_mine(m, r) else ask_loosen(edit m, r)
+inline fn this_re(edit m: Cage, x: u64, what: u8[]) -> u32 or Thrown:
+	if thing(x) and low(m.h, at_of(x), 0) == G_RE: return at_of(x)
+	let r = rx_this(edit m, x)
+	if r == 0: return fail_at(edit m, what, x, "")
+	return r
+inline fn all_intact(edit m: Cage) -> u32:
+	edit x = m.kept.regex.store
+	if guess(x.epoch == epoch(m.h)): return x.intact
+	return look_again(edit m)
+fn look_again(edit m: Cage) -> u32:
+	ships
+	let now = rx_intact(m)
+	let plain since = epoch(m.h)
+	edit x = m.kept.regex.store
+	x.epoch = since
+	x.intact = now
+	return now
+// The object if `exec` and the flags are those that are built in, so that nobody notices if they aren't asked. Else 0.
+inline fn usual(edit m: Cage, x: u64) -> u32:
+	if not thing(x): return 0
+	var r = at_of(x)
+	if low(m.h, r, 0) != G_RE:
+		r = body(edit m, x)                             // one that a compiled program has written down leads to where it really is
+		if r == 0 or low(m.h, r, 0) != G_RE: return 0
+	if high_of(m.h, r, 3) != 0 or all_intact(edit m) & S_EXEC == 0: return 0
+	let own = high_of(m.h, r, 0)
+	if own != 0 and (high_of(m.h, own, 2) & 0xfffffff8 != built(m.h, I_REGEXP) or low(m.h, own, 2) != 0): return 0
+	return r
+
+// ---- one match
+
+inline fn part(edit m: Cage, s, a, b: u32) -> u64:      // a piece of a text, as a value
+	let n = b -% a
+	if n == 0: return text_at(EMPTY)
+	let t = u64(chars_at(m.h, s)) + a
+	if guess(low(m.h, s, 0) == 0 and n <= 32):
+		if n == 1: return text_at(CHARS +% u32(m.h.b[t]) *% 16)
+		let p = room(edit m, up8(u64(n) + 8))
+		m.h.b[p..+8] as u64 = u64(n) << 32
+		copy_to(edit m, u64(p) + 8, t, n)
+		return text_at(p)
+	return text_at(part_of(edit m, s, a, b))
+// Copies bytes to where only zeros are. No byte behind them changes, and what is behind the source can be read.
+inline fn copy_to(edit m: Cage, to, from: u64, n: u32):
+	var i: u32 = 0
+	while i +% 8 <= n:
+		m.h.b[to + u64(i)..+8] as u64 = m.h.b[from + u64(i)..+8] as u64
+		i +%= 8
+	if tried():                                         // the last word is written back whole, with what was behind the text
+		for j in i..<n: m.h.b[to + u64(j)] = m.h.b[from + u64(j)]
+	else if i < n: m.h.b[to + u64(i)..+8] as u64 |= overread(m.h.b[from + u64(i)..+8] as u64) & ~u64(0) >> (i +% 8 -% n) *% 8 % 64
+inline fn group(edit m: Cage, p, s, k: u32) -> u64:
+	let a = register(m, p, k *% 2)
+	let b = register(m, p, k *% 2 +% 1)
+	return UNDEFINED if a == NONE or b == NONE else part(edit m, s, a, b)
+fn names_of(edit m: Cage, p, all: u32) -> u64:          // the groups that have names, as an object. all: where the values of all groups are
+	let o = at_head(m, p)
+	if o.names == 0: return UNDEFINED
+	let d = made_dict(edit m, G_OBJ, 0, o.names)
+	for i in 0..<o.names:
+		let name = word(m.h, p, PROG / 8 + i)
+		let x = word(m.h, all, w(m, o.owners, i))
+		if x != UNDEFINED or prop_find(m, d, name) < 0: put_own(edit m, d, name, x)
+	return text_at(d)
+inline fn at_head(m: Cage, p: u32) -> Head: return m.h.b[p..+40] as Head
+fn pair_of(edit m: Cage, p, k: u32) -> u64:
+	if register(m, p, k * 2) == NONE or register(m, p, k * 2 + 1) == NONE: return UNDEFINED
+	return new_pair(edit m, whole_number(register(m, p, k * 2)), whole_number(register(m, p, k * 2 + 1)))
+// An object with room for n properties in a dictionary. proto: where it is, or 0.
+fn made_dict(edit m: Cage, hdr, proto, n: u32) -> u32:
+	var cap: u32 = 4
+	while cap < n: cap *= 2
+	let d = room(edit m, 32 + map_bytes(cap))
+	m.h.b[d..+32] as Dict = Dict(hdr:, len: 0, cap:, data: Entries(at: d + 32), live: 0, proto:, slot: 0, inner: cap)
+	return d
+fn match_of(edit m: Cage, p, s: u32) -> u64:            // what exec() gives
+	let n = groups_in(m, p) + 1
+	let l = room(edit m, 16 + u64(n) * 8 + 96)
+	let d = l + 16 + n * 8
+	for k in 0..<n:
+		let x = group(edit m, p, s, k)
+		set(edit m.h, l + 16 + k * 8, x)
+	let start = whole_number(register(m, p, 0))
+	m.h.b[l..+16] as Obj = Obj(hdr: G_ARRX, n:, a: d, b: l + 16)
+	m.h.b[d..+32] as Dict = Dict(hdr: G_EXTRA, len: 3, cap: 4, data: Entries(at: d + 32), live: 3, proto: built(m.h, I_ARRAY), slot: n, inner: 4)
+	set(edit m.h, d + 32, text_at(T_index))
+	set(edit m.h, d + 40, start)
+	set(edit m.h, d + 48, text_at(T_input))
+	set(edit m.h, d + 56, text_at(s))
+	set(edit m.h, d + 64, text_at(T_groups))
+	set(edit m.h, d + 72, UNDEFINED)
+	if at_head(m, p).names | flag_bits(m, p) & F_D != 0:
+		let names = names_of(edit m, p, l + 16)
+		set(edit m.h, d + 72, names)
+		if flag_bits(m, p) & F_D != 0:
+			let q = places_of(edit m, p)
+			add_new(edit m, d, text_at(T_indices), q)
+	return text_at(l)
+fn places_of(edit m: Cage, p: u32) -> u64:              // with the d flag: where each group is
+	let n = groups_in(m, p) + 1
+	let l = room(edit m, 16 + u64(n) * 8 + 96)
+	let d = l + 16 + n * 8
+	for k in 0..<n:
+		let x = pair_of(edit m, p, k)
+		set(edit m.h, l + 16 + k * 8, x)
+	m.h.b[l..+16] as Obj = Obj(hdr: G_ARRX, n:, a: d, b: l + 16)
+	m.h.b[d..+32] as Dict = Dict(hdr: G_EXTRA, len: 1, cap: 4, data: Entries(at: d + 32), live: 1, proto: built(m.h, I_ARRAY), slot: n, inner: 4)
+	set(edit m.h, d + 32, text_at(T_groups))
+	let names = names_of(edit m, p, l + 16)
+	set(edit m.h, d + 40, names)
+	return text_at(l)
+fn set_last(edit m: Cage, r, to: u32) or Thrown:
+	quiet                                               // `put` only throws here: this is a RegExp itself, and its `lastIndex` can't be written
+	if guess(high_of(m.h, r, 3) == 0): return set(edit m.h, r +% 16, whole_number(to))
+	try put(edit m, text_at(r), text_at(T_lastIndex), whole_number(to))
+// Does what the built-in exec() does but for the result: the compiled expression if there was a match, which stands in its registers, or 0.
+fn once(edit m: Cage, r, s: u32) -> u32 or Thrown:
+	var from: u32 = 0
+	let last = word(m.h, r, 2)
+	if last != 0: from = try far_index(edit m, r, s, last)
+	let p = try prog_of(edit m, r)
+	let flags = flag_bits(m, p)
+	let moves = flags & (F_G | F_Y) != 0
+	if not moves: from = 0
+	else if from > count_of(m, s):
+		try set_last(edit m, r, 0)
+		return 0
+	else if from > 0: from = whole_place(m, s, from, flags)
+	let ok = found(edit m, p, s, from, flags & F_Y != 0)
+	if threw(m): return Thrown.Thrown
+	if moves: try set_last(edit m, r, register(m, p, 1) if ok else 0)
+	return p if ok else 0
+fn far_index(edit m: Cage, r, s: u32, last: u64) -> u32 or Thrown:     // ToLength, as far as it matters: NONE for all that is more than a text can have
+	let was = m.held()
+	m.hold_two(text_at(r), text_at(s))
+	let got = to_whole(edit m, last)
+	m.drop(was)
+	let x = try got
+	return 0 if x <= 0.0 else NONE if x > 4294967294.0 else u32(whole(x))
+fn whole_place(m: Cage, s, i, flags: u32) -> u32:       // never between the two halves of a character
+	if flags & (F_U | F_V) == 0 or i >= count_of(m, s) or text_unit(m, s, i) & 0xfc00 != 0xdc00 or text_unit(m, s, i - 1) & 0xfc00 != 0xd800: return i
+	return i - 1
+fn after(m: Cage, s, i: u32, u: bool) -> u32:           // the next place
+	return i + 2 if u and i + 1 < count_of(m, s) and text_unit(m, s, i) & 0xfc00 == 0xd800 and text_unit(m, s, i + 1) & 0xfc00 == 0xdc00 else i + 1
+fn after_far(edit m: Cage, x: u64, s: u32, u: bool) or Thrown: // the same for `lastIndex` of something of the program, which can be any number. Whoever calls it holds x and s
+	let last = try field(edit m, x, T_lastIndex)
+	let whole = try to_whole(edit m, last)
+	let i = min(max(whole, 0.0), 9007199254740991.0)
+	let to = f64(after(m, s, u32(whole(i)), u)) if i < 536870912.0 else i + 1.0
+	try put(edit m, x, text_at(T_lastIndex), bits(to))
+// RegExpExec: the program's own exec() if there is one.
+fn exec_any(edit m: Cage, x: u64, s: u32) -> u64 or Thrown:
+	var r = usual(edit m, x)
+	if r == 0:
+		let f = try field(edit m, x, T_exec)
+		if callable(m, f) and f != text_at(built(m.h, I_FEXEC)):
+			let y = try call(edit m, f, x, [text_at(s)])
+			if y != NULL and not is_object(edit m, y): return fail(edit m, "TypeError: RegExp exec method returned something other than an Object or null")
+			return y
+		r = try this_re(edit m, x, "TypeError: Method RegExp.prototype.exec called on incompatible receiver ")
+	let p = try once(edit m, r, s)
+	return match_of(edit m, p, s) if p != 0 else NULL
+
+// ---- exec and test. Whatever is `s_…` here is a door: after a throw it doesn't matter what it gives
+
+pub fn s_re_exec(edit m: Cage, self: u64, at, n: u32, made: u64) -> u64 or Thrown:
+	let y = try re_exec(edit m, self, arg(m, at, n, 0))
+	return y
+fn re_exec(edit m: Cage, self, x: u64) -> u64 or Thrown:
+	let r = try this_re(edit m, self, "TypeError: Method RegExp.prototype.exec called on incompatible receiver ") held by self
+	let s = try to_text(edit m, x)
+	let p = try once(edit m, r, s)
+	return match_of(edit m, p, s) if p != 0 else NULL
+pub fn s_re_test(edit m: Cage, self: u64, at, n: u32, made: u64) -> u64 or Thrown:
+	let y = try re_test(edit m, self, arg(m, at, n, 0))
+	return y
+fn re_test(edit m: Cage, self, x: u64) -> u64 or Thrown:
+	if not is_object(edit m, self): return fail_at(edit m, "TypeError: Method RegExp.prototype.test called on incompatible receiver ", self, "")
+	let s = try to_text(edit m, x)
+	m.hold(text_at(s))
+	let r = usual(edit m, self)
+	if r != 0:
+		let p = try once(edit m, r, s)
+		return truth(p != 0)
+	let y = try exec_any(edit m, self, s)
+	return truth(y != NULL)
+// The same for compiled code: false if a program could notice. It holds neither v nor x (`k_exec` in vm.h), so `held` would be wrong here: `far_index` holds both.
+pub fn s_q_test(edit m: Cage, v, x: u64, edit to: u64) -> bool:
+	if not is_text(m, x) or not started(m): return false
+	let r = usual(edit m, v)
+	if r == 0: return false
+	let p = once(edit m, r, at_of(x)) else: return true
+	to = truth(p != 0)
+	return true
+pub fn s_q_exec(edit m: Cage, v, x: u64, edit to: u64) -> bool:
+	if not is_text(m, x) or not started(m): return false
+	let r = usual(edit m, v)
+	if r == 0: return false
+	let p = once(edit m, r, at_of(x)) else: return true
+	to = match_of(edit m, p, at_of(x)) if p != 0 else NULL
+	return true
+
+// ---- match, matchAll and search
+
+inline fn must_be_object(edit m: Cage, x: u64, what: u8[]) or Thrown:
+	if not is_object(edit m, x): return fail_at(edit m, what, x, "")
+fn flags_of(edit m: Cage, x: u64) -> u32 or Thrown:     // as bits, of something of the program. What isn't known doesn't count
+	let f = try field(edit m, x, T_flags)
+	let t = try to_text(edit m, f)
+	var got: u32 = 0
+	for i in 0..<count_of(m, t):
+		match text_unit(m, t, i):
+			'g': got |= F_G
+			'u': got |= F_U
+			'v': got |= F_V
+			'y': got |= F_Y
+			_: pass
+	return got
+pub fn s_re_match(edit m: Cage, self: u64, at, n: u32, made: u64) -> u64 or Thrown:
+	let y = try re_match(edit m, self, arg(m, at, n, 0))
+	return y
+fn re_match(edit m: Cage, self, x: u64) -> u64 or Thrown:
+	try must_be_object(edit m, self, "TypeError: Method RegExp.prototype.@@match called on incompatible receiver ")
+	let s = try to_text(edit m, x)
+	m.hold(text_at(s))
+	let r = usual(edit m, self)
+	if r != 0: return match_quick(edit m, r, s)
+	let flags = try flags_of(edit m, self)
+	if flags & F_G == 0: return exec_any(edit m, self, s)
+	try put(edit m, self, text_at(T_lastIndex), 0)
+	let l = new_list(edit m, 4)
+	m.hold(text_at(l))
+	while true:
+		let y = try exec_any(edit m, self, s)
+		if y == NULL: return text_at(l) if count_of(m, l) > 0 else NULL
+		let z = try get(edit m, y, index(0))
+		let t = try to_text(edit m, z)
+		push(edit m, l, text_at(t))
+		if count_of(m, t) == 0: try after_far(edit m, self, s, flags & (F_U | F_V) != 0)
+fn match_quick(edit m: Cage, r, s: u32) -> u64 or Thrown:
+	let p = try prog_of(edit m, r)
+	let flags = flag_bits(m, p)
+	if flags & F_G == 0:
+		let q = try once(edit m, r, s)
+		return match_of(edit m, q, s) if q != 0 else NULL
+	set(edit m.h, r +% 16, 0)
+	var l: u32 = 0
+	var i: u32 = 0
+	while i <= count_of(m, s) and found(edit m, p, s, i, flags & F_Y != 0):
+		if l == 0: l = new_list(edit m, 8)
+		let a = register(m, p, 0)
+		let b = register(m, p, 1)
+		let x = part(edit m, s, a, b)
+		push(edit m, l, x)
+		i = b if b > a else after(m, s, b, flags & (F_U | F_V) != 0)
+	if threw(m): return Thrown.Thrown
+	return text_at(l) if l != 0 else NULL
+// The iterator of matchAll is an object with a list behind it: the expression, or undefined at the end, the text, and whether it has the flags g, and u or v.
+pub fn s_re_matchall(edit m: Cage, self: u64, at, n: u32, made: u64) -> u64 or Thrown:
+	let y = try re_matchall(edit m, self, arg(m, at, n, 0))
+	return y
+// What such an iterator holds: the expression, the text and how to go on. No other object of kind G_OTHER has a list of that length: a TextDecoder has 4.
+const IT_SLOTS = 3
+fn re_matchall(edit m: Cage, self, x: u64) -> u64 or Thrown:
+	try must_be_object(edit m, self, "TypeError: Method RegExp.prototype.@@matchAll called on incompatible receiver ")
+	let s = try to_text(edit m, x)
+	m.hold(text_at(s))
+	let c = try species(edit m, self, I_CREGEXP)
+	m.hold(c)
+	let given = try field(edit m, self, T_flags)
+	let f = try to_text(edit m, given)
+	m.hold(text_at(f))
+	let q = try construct(edit m, c, [self, text_at(f)])
+	m.hold(q)
+	let last = try field(edit m, self, T_lastIndex)
+	let i = try to_whole(edit m, last)
+	try put(edit m, q, text_at(T_lastIndex), bits(min(max(i, 0.0), 9007199254740991.0)))
+	var g = false
+	var u = false
+	for k in 0..<count_of(m, f):
+		let z = text_unit(m, f, k)
+		g = g or z == 'g'
+		u = u or z == 'u' or z == 'v'
+	let l = new_list(edit m, IT_SLOTS)
+	for z in [q, text_at(s), u64(u32(g) + u32(u) * 2)]: push(edit m, l, z)
+	let o = made_dict(edit m, G_OTHER, built(m.h, I_REGEXPIT), 1)
+	set_low(edit m, o + 24, l)
+	return text_at(o)
+pub fn s_re_next(edit m: Cage, self: u64, at, n: u32, plain made: u64) -> u64 or Thrown:
+	let y = try re_next(edit m, self, made)
+	return y
+fn re_next(edit m: Cage, self, made: u64) -> u64 or Thrown:
+	let o = body(edit m, self)
+	let l = low(m.h, o, 3) if o != 0 and low(m.h, o, 0) == G_OTHER else 0 held by self // nobody writes to this list but this function, and only q
+	if l == 0 or low(m.h, l, 0) != G_ARR or count_of(m, l) != IT_SLOTS: return fail_at(edit m, "TypeError: Method %RegExpStringIterator%.prototype.next called on incompatible receiver ", self, "")
+	let at = high_of(m.h, l, 1) held by l
+	let q = word(m.h, at, 0)
+	if q == UNDEFINED: return iterator_result(edit m, UNDEFINED, true, made)
+	let s = ref(word(m.h, at, 1)) held by l
+	let how = u32(word(m.h, at, 2) & 3)                 // 1: with g. 2: with u or v
+	m.hold(q)                                           // `exec` can call this, too, and the list lets go of it at the end
+	let y = try exec_any(edit m, q, s)
+	if y == NULL:
+		set(edit m.h, at, UNDEFINED)
+		return iterator_result(edit m, UNDEFINED, true, made)
+	m.hold(y)
+	if how & 1 != 0:
+		let z = try get(edit m, y, index(0))
+		let t = try to_text(edit m, z)
+		if count_of(m, t) == 0: try after_far(edit m, q, s, how & 2 != 0)
+	else: set(edit m.h, at, UNDEFINED)
+	return iterator_result(edit m, y, false, made)
+pub fn s_re_search(edit m: Cage, self: u64, at, n: u32, made: u64) -> u64 or Thrown:
+	let y = try re_search(edit m, self, arg(m, at, n, 0))
+	return y
+fn re_search(edit m: Cage, self, x: u64) -> u64 or Thrown:
+	try must_be_object(edit m, self, "TypeError: Method RegExp.prototype.@@search called on incompatible receiver ")
+	let s = try to_text(edit m, x)
+	m.hold(text_at(s))
+	let r = usual(edit m, self)
+	if r != 0: return search_quick(edit m, r, s)
+	let old = try field(edit m, self, T_lastIndex)
+	m.hold(old)
+	if not same_value(m, old, 0): try put(edit m, self, text_at(T_lastIndex), 0)
+	let y = try exec_any(edit m, self, s)
+	m.hold(y)
+	let now = try field(edit m, self, T_lastIndex)
+	if not same_value(m, now, old): try put(edit m, self, text_at(T_lastIndex), old)
+	if y == NULL: return bits(-1.0)
+	return field(edit m, y, T_index)
+fn search_quick(edit m: Cage, r, s: u32) -> u64 or Thrown:
+	let p = try prog_of(edit m, r)
+	let ok = found(edit m, p, s, 0, flag_bits(m, p) & F_Y != 0)
+	if threw(m): return Thrown.Thrown
+	return whole_number(register(m, p, 0)) if ok else bits(-1.0)
+fn same_value(m: Cage, a, b: u64) -> bool:              // SameValue
+	if number(a) and number(b): return a == b or of_bits(a) != of_bits(a) and of_bits(b) != of_bits(b)
+	return a == b or is_text(m, a) and is_text(m, b) and same_text(m, at_of(a), at_of(b)) or is_big(m, a) and is_big(m, b) and same_big(m, at_of(a), at_of(b))
+fn same_big(m: Cage, a, b: u32) -> bool:
+	if high_of(m.h, a, 0) != high_of(m.h, b, 0): return false
+	return equal(m, u64(a) + 8, u64(b) + 8, high_of(m.h, a, 0) * 4 + 8)
+
+// ---- replace
+
+// What comes out is first noted as pieces, and then put together at once. A piece is 8 bytes: two places in the text, in the lower and the upper half. Or two places in the
+// text that comes instead, with INSTEAD. Or, as a value, a text that a function gave.
+const INSTEAD: u64 = 1 << 62
+record Pieces:
+	all: u64[+]
+	plain n: u64                                        // how many characters they have
+inline fn piece(edit o: Pieces, plain from, plain to: u32, of: u64):
+	if to <= from: return
+	o.all.add(u64(to) << 32 | from | of)
+	o.n +%= to -% from
+inline fn text_piece(edit o: Pieces, m: Cage, t: u32):
+	if count_of(m, t) == 0: return
+	o.all.add(text_at(t))
+	o.n +%= count_of(m, t)
+fn put_together(edit m: Cage, s, instead: u32, o: Pieces) -> u32 or Thrown:
+	if o.n == 0: return EMPTY
+	if o.n > 536870888: return fail(edit m, "RangeError: Invalid string length")
+	var wide = low(m.h, s, 0) | (low(m.h, instead, 0) if instead != 0 else 0)
+	for x in o.all: wide |= low(m.h, ref(x), 0) if is_ref(x) else 0
+	let n = u32(o.n)
+	if wide == 0 and n > 1:
+		let t = room(edit m, up8(8 + u64(n)))
+		var to = u64(t) + 8
+		for x in o.all:
+			var from: u64 = 0
+			var k: u32 = 0
+			if is_ref(x):
+				k = count_of(m, ref(x))
+				from = chars_at(m.h, ref(x))
+			else:
+				from = u64(chars_at(m.h, s if x < INSTEAD else instead)) + (x & LOW)
+				k = u32(x >> 32 & 0x3fffffff) -% u32(x & LOW)
+			if k <= 64: copy_to(edit m, to, from, k)
+			else: m.h.b[to..+k] = m.h.b[from..+k]
+			to += k
+		m.h.b[t..+8] as u64 = u64(n) << 32
+		return t
+	var units: u16[+]                                   // they can turn out to be bytes again
+	units.room(n)
+	for x in o.all:
+		let t = ref(x) if is_ref(x) else s if x < INSTEAD else instead
+		let from = 0 if is_ref(x) else u32(x & LOW)
+		let to = count_of(m, t) if is_ref(x) else u32(x >> 32 & 0x3fffffff)
+		if low(m.h, t, 0) == 0:
+			for c in m.h.b[u64(chars_at(m.h, t)) + from..+(to -% from)]: units.add(c)
+		else:
+			read all = m.h.b[u64(chars_at(m.h, t))..+0x200000000] as u16[0x100000000]
+			units.add_all(all[from..<to])
+	return new_text16(edit m, units)
+// What a text with `$` in it stands for: two places in the text itself, or one of these, with the number of a group in `b`.
+record Item: a, plain b: u32
+const I_GROUP: u32 = 0x80000000
+const I_WHOLE: u32 = 0x80000001
+const I_BEFORE: u32 = 0x80000002
+const I_AFTER: u32 = 0x80000003
+fn items_of(m: Cage, t, p: u32) -> Item[+]:
+	var o: Item[+]
+	let n = count_of(m, t)
+	let caps = groups_in(m, p)
+	let head = at_head(m, p)
+	var done: u32 = 0                                   // up to where it is in there
+	var i: u32 = 0
+	while i + 1 < n:
+		if text_unit(m, t, i) != '$':
+			i += 1
+			continue
+		let c = text_unit(m, t, i + 1)
+		var x = Item(a: 0, b: 0)
+		var long: u32 = 2
+		match c:
+			'$': x = Item(a: i, b: i + 1)
+			'&': x.a = I_WHOLE
+			'`': x.a = I_BEFORE
+			'\'': x.a = I_AFTER
+			'0'..+10:
+				let d = text_unit(m, t, i + 2) if i + 2 < n else 0
+				var k = c - '0'
+				if d -% '0' < 10 and k * 10 + d - '0' >= 1 and k * 10 + d - '0' <= caps:
+					k = k * 10 + d - '0'
+					long = 3
+				if k >= 1 and k <= caps: x = Item(a: I_GROUP, b: k)
+			'<':
+				let from = i + 2
+				var end = from
+				while end < n and text_unit(m, t, end) != '>': end += 1
+				if end < n and head.names > 0:
+					if i > done: o.add(Item(a: done, b: i))
+					done = end + 1
+					i = done
+					for k in 0..<head.names:            // only one of those with the same name has a match
+						if is_name(m, ref(word(m.h, p, PROG / 8 + k)), t, from, end): o.add(Item(a: I_GROUP, b: w(m, head.owners, k)))
+					continue
+			_: pass
+		if x.a == 0 and x.b == 0:
+			i += 1
+			continue
+		if i > done: o.add(Item(a: done, b: i))
+		o.add(x)
+		i += long
+		done = i
+	if n > done: o.add(Item(a: done, b: n))
+	return o
+fn is_name(m: Cage, name, t, from, to: u32) -> bool:
+	if count_of(m, name) != to - from: return false
+	for i in 0..<to - from:
+		if text_unit(m, name, i) != text_unit(m, t, from + i): return false
+	return true
+fn has_unit(m: Cage, t, c: u32) -> bool:
+	for i in 0..<count_of(m, t):
+		if text_unit(m, t, i) == c: return true
+	return false
+fn room_for(edit m: Cage, many: u64) or Thrown:         // on the stack of what is held
+	read run = m.h.b[RUN..+248] as Run
+	if many > 0x1000000 or run.vsp + many * 8 > run.vs_end: return fail(edit m, "RangeError: Maximum call stack size exceeded")
+
+pub fn s_re_replace(edit m: Cage, self: u64, at, n: u32, made: u64) -> u64 or Thrown:
+	let y = try re_replace(edit m, self, arg(m, at, n, 0), arg(m, at, n, 1))
+	return y
+fn re_replace(edit m: Cage, self, x, by: u64) -> u64 or Thrown:
+	try must_be_object(edit m, self, "TypeError: Method RegExp.prototype.@@replace called on incompatible receiver ")
+	let s = try to_text(edit m, x)
+	m.hold(text_at(s))
+	var instead: u32 = 0                                // 0: a function says what comes instead
+	if not callable(m, by):
+		instead = try to_text(edit m, by)
+	m.hold(text_at(instead))                            // 0 is no object
+	let r = usual(edit m, self)
+	return replace_quick(edit m, r, s, instead, by) if r != 0 else replace_slowly(edit m, self, s, instead, by)
+fn replace_quick(edit m: Cage, r, s, instead: u32, f: u64) -> u64 or Thrown:
+	var p = try prog_of(edit m, r)
+	let one = flag_bits(m, p) & F_G == 0
+	if one:
+		p = try once(edit m, r, s)
+		if p == 0: return text_at(s)
+	else: set(edit m.h, r +% 16, 0)
+	m.hold(text_at(p))                                  // the function can call `compile`
+	let flags = flag_bits(m, p)
+	var o: Pieces
+	var items: Item[+]
+	let plain = instead != 0 and not has_unit(m, instead, '$')
+	if instead != 0 and not plain: items = items_of(m, instead, p)
+	var again: Caller
+	var texts: u32 = 0                                  // what the function gave: a list, so that it stays
+	if instead == 0: texts = new_list(edit m, 8)
+	m.hold(text_at(texts))                              // 0 is no object
+	let long = count_of(m, s)
+	var i, end: u32
+	var none = true
+	while one or i <= long and found(edit m, p, s, i, flags & F_Y != 0):
+		none = false
+		let a = register(m, p, 0)
+		let b = register(m, p, 1)
+		piece(edit o, end, a, 0)
+		end = b
+		if plain: piece(edit o, 0, count_of(m, instead), INSTEAD)
+		else if instead != 0:
+			for x in items:
+				match x.a:
+					I_GROUP:
+						let from = register(m, p, x.b *% 2)
+						let to = register(m, p, x.b *% 2 +% 1)
+						if from != NONE and to != NONE: piece(edit o, from, to, 0)
+					I_WHOLE: piece(edit o, a, b, 0)
+					I_BEFORE: piece(edit o, 0, a, 0)
+					I_AFTER: piece(edit o, b, long, 0)
+					_: piece(edit o, x.a, x.b, INSTEAD)
+		else:
+			let caps = groups_in(m, p) + 1
+			let was = m.held()
+			try room_for(edit m, caps + 4)
+			for k in 0..<caps:
+				let x = group(edit m, p, s, k)
+				m.hold(x)
+			m.hold_two(whole_number(a), text_at(s))
+			let names = names_of(edit m, p, ref(was))
+			if names != UNDEFINED: m.hold(names)
+			let y = try call_again(edit m, edit again, f, caps + (3 if names != UNDEFINED else 2), ref(was))
+			let t = try to_text(edit m, y)
+			m.drop(was)
+			push(edit m, texts, text_at(t))
+			text_piece(edit o, m, t held by texts)
+		if one: break
+		i = b if b > a else after(m, s, b, flags & (F_U | F_V) != 0)
+	if threw(m): return Thrown.Thrown
+	if none: return text_at(s)
+	piece(edit o, end, long, 0)
+	let t = try put_together(edit m, s, instead, o)
+	return text_at(t)
+fn replace_slowly(edit m: Cage, self: u64, s, instead: u32, f: u64) -> u64 or Thrown:
+	let flags = try flags_of(edit m, self)
+	if flags & F_G != 0: try put(edit m, self, text_at(T_lastIndex), 0)
+	let all = new_list(edit m, 4)
+	let texts = new_list(edit m, 4)
+	m.hold_two(text_at(all), text_at(texts))
+	while true:
+		let y = try exec_any(edit m, self, s)
+		if y == NULL: break
+		push(edit m, all, y)
+		if flags & F_G == 0: break
+		let z = try get(edit m, y, index(0))
+		let t = try to_text(edit m, z)
+		if count_of(m, t) == 0: try after_far(edit m, self, s, flags & (F_U | F_V) != 0)
+	var o: Pieces
+	var end: u32 = 0
+	let long = count_of(m, s)
+	for q in 0..<count_of(m, all):
+		let y = word(m.h, high_of(m.h, all, 1), q) held by all
+		let was = m.held()
+		let many = try length_of(edit m, y)
+		let caps = u64(max(many, 1) - 1)
+		let z = try get(edit m, y, index(0))
+		let t = try to_text(edit m, z)
+		try room_for(edit m, caps + 8)
+		m.hold(text_at(t))
+		let place = try field(edit m, y, T_index)
+		let pos = try to_whole(edit m, place)
+		let at = u32(whole(min(max(pos, 0.0), f64(long))))
+		for k in 1..<u32(caps) + 1:
+			let x = try get(edit m, y, index(k))
+			let c = try to_text(edit m, x) if x != UNDEFINED else 0
+			m.hold(text_at(c) if x != UNDEFINED else x)
+		var names = try field(edit m, y, T_groups)
+		var by: u32 = 0
+		if instead == 0:
+			m.hold_two(whole_number(at), text_at(s))
+			if names != UNDEFINED: m.hold(names)
+			var again: Caller
+			let x = try call_again(edit m, edit again, f, u32(caps) + (4 if names != UNDEFINED else 3), ref(was))
+			by = try to_text(edit m, x)
+		else:
+			if names != UNDEFINED: names = try object(edit m, names)
+			m.hold(names)                               // undefined is no object
+			by = rx_expand(edit m, instead, s, at, t, u32(caps), ref(was) + 8, names)
+			if threw(m): return Thrown.Thrown
+		m.drop(was)
+		if at < end: continue
+		push(edit m, texts, text_at(by))
+		piece(edit o, end, at, 0)
+		text_piece(edit o, m, by held by texts)
+		end = at + count_of(m, t)
+	if end < long: piece(edit o, end, long, 0)
+	let t = try put_together(edit m, s, 0, o)
+	return text_at(t)
+
+// ---- split
+
+pub fn s_re_split(edit m: Cage, self: u64, at, n: u32, plain made: u64) -> u64 or Thrown:
+	let y = try re_split(edit m, self, arg(m, at, n, 0), arg(m, at, n, 1), made)
+	return y
+fn limit_of(edit m: Cage, x: u64) -> u32 or Thrown:     // ToUint32, or as many as there can be
+	if x == UNDEFINED: return NONE
+	let y = try number_of(edit m, x)
+	return js_i32(y) as u32
+inline fn plain_limit(edit m: Cage, x: u64) -> u32 or Thrown: // of a number or undefined
+	quiet
+	return limit_of(edit m, x)
+fn re_split(edit m: Cage, self, x, limit, made: u64) -> u64 or Thrown:
+	try must_be_object(edit m, self, "TypeError: Method RegExp.prototype.@@split called on incompatible receiver ")
+	let s = try to_text(edit m, x)
+	m.hold(text_at(s))
+	let r = usual(edit m, self)
+	if r != 0 and all_intact(edit m) & (S_MADE | S_MATCH) == S_MADE | S_MATCH and (number(limit) or limit == UNDEFINED):
+		let l = try split_quick(edit m, r, s, limit)
+		return as_made(edit m, l, made)
+	let c = try species(edit m, self, I_CREGEXP)
+	m.hold(c)
+	let given = try field(edit m, self, T_flags)
+	var f = try to_text(edit m, given)
+	let u = has_unit(m, f, 'u') or has_unit(m, f, 'v')
+	if not has_unit(m, f, 'y'): f = join(edit m, f, CHARS + 'y' * 16)
+	let q = try construct(edit m, c, [self, text_at(f)])
+	let l = new_list(edit m, 8)
+	m.hold_two(q, text_at(l))
+	let most = try limit_of(edit m, limit)
+	if most == 0: return text_at(l)
+	let plain long = count_of(m, s)
+	if long == 0:
+		let y = try exec_any(edit m, q, s)
+		if y == NULL: push(edit m, l, text_at(s))
+		return text_at(l)
+	var from, i: u32
+	while i < long:
+		try turn(edit m)
+		try put(edit m, q, text_at(T_lastIndex), whole_number(i))
+		let y = try exec_any(edit m, q, s)
+		var end = from
+		let was = m.held()
+		m.hold(y)
+		if y != NULL:
+			let last = try field(edit m, q, T_lastIndex)
+			let e = try to_whole(edit m, last)
+			end = u32(whole(min(max(e, 0.0), f64(long))))
+		if end == from:
+			i = after(m, s, i, u)
+			m.drop(was)
+			continue
+		let cut = part(edit m, s, from, i)
+		push(edit m, l, cut)
+		if count_of(m, l) >= most: return text_at(l)
+		from = end
+		i = end
+		let many = try length_of(edit m, y)
+		var k: i64 = 1
+		while k < many:
+			let z = try get(edit m, y, index(u32(k)))
+			push(edit m, l, z)
+			if count_of(m, l) >= most: return text_at(l)
+			k += 1
+		m.drop(was)
+	let rest = part(edit m, s, from, long)
+	push(edit m, l, rest)
+	return text_at(l)
+// The standard tries each place in turn with the flag y. The next match from there is the same.
+fn split_quick(edit m: Cage, r, s: u32, limit: u64) -> u64 or Thrown:
+	let p = try prog_of(edit m, r)
+	let most = try plain_limit(edit m, limit)
+	let u = flag_bits(m, p) & (F_U | F_V) != 0
+	let caps = groups_in(m, p)
+	let long = count_of(m, s)
+	let l = new_list(edit m, 8)
+	if most == 0: return text_at(l)
+	var from, i: u32
+	while i < long and found(edit m, p, s, i, false):
+		let a = register(m, p, 0)
+		let b = register(m, p, 1)
+		if a >= long: break
+		if b == from:
+			i = after(m, s, i, u)
+			continue
+		let x = part(edit m, s, from, a)
+		push(edit m, l, x)
+		if count_of(m, l) >= most: return text_at(l)
+		for k in 1..<caps + 1:
+			let y = group(edit m, p, s, k)
+			push(edit m, l, y)
+			if count_of(m, l) >= most: return text_at(l)
+		from = b
+		i = b
+	if long == 0 and found(edit m, p, s, 0, true): return text_at(l)
+	if threw(m): return Thrown.Thrown
+	let x = part(edit m, s, from, long)
+	push(edit m, l, x)
+	return text_at(l)
+
+// What a method of a text does with an expression if nobody has changed how that works. False: it has to ask.
+pub fn s_rx_direct(edit m: Cage, v: u64, sym: u32, s, x: u64, edit to: u64) -> bool:
+	if not is_text(m, s): return false
+	let r = usual(edit m, v)
+	let need: u32 = S_REPLACE if sym == SY_REPLACE else S_MATCH if sym == SY_MATCH else S_SPLIT | S_MADE if sym == SY_SPLIT else S_SEARCH if sym == SY_SEARCH else 0
+	if r == 0 or need == 0 or all_intact(edit m) & need != need: return false
+	let was = m.held()
+	m.hold_two(text_at(r), x)
+	let y = directly(edit m, r, sym, at_of(s), x)
+	m.drop(was)
+	to = y else: return true
+	return true
+fn directly(edit m: Cage, r, sym, s: u32, x: u64) -> u64 or Thrown:
+	match sym:
+		SY_MATCH: return match_quick(edit m, r, s)
+		SY_SEARCH: return search_quick(edit m, r, s)
+		SY_SPLIT: return re_split(edit m, text_at(r), text_at(s), x, 0)
+		_: return re_replace(edit m, text_at(r), text_at(s), x)
+
+// ---- the object
+
+// new RegExp(x, f). newt: `new.target`, or the constructor itself without `new`, which `called` says.
+pub fn s_c_regexp(edit m: Cage, x, f, newt: u64, called: bool) -> u64 or Thrown:
+	held f, newt                                        // `new` and all that lead to it hold the arguments and new.target
+	let y = try c_regexp(edit m, x, f, newt, called)
+	return y
+fn c_regexp(edit m: Cage, x, f, newt: u64, called: bool) -> u64 or Thrown:
+	var like = false                                    // IsRegExp
+	if is_object(edit m, x):
+		let key = symbol(m, SY_MATCH)
+		let y = try get(edit m, x, key)
+		like = counts(m, y) if y != UNDEFINED else rx_this(edit m, x) != 0
+	if called and like and f == UNDEFINED:
+		let c = try field(edit m, x, T_constructor)
+		if c == newt: return x
+	var source = x
+	var flags = f
+	let was = rx_this(edit m, x) if thing(x) else 0
+	if was != 0:
+		source = text_at(at_re(m, was).src)
+		if f == UNDEFINED: flags = text_at(at_re(m, was).flags)
+	else if like:
+		source = try field(edit m, x, T_source)
+		m.hold(source)
+		if f == UNDEFINED: flags = try field(edit m, x, T_flags)
+	m.hold_two(source, flags)
+	let proto = try prototype_for(edit m, newt, I_REGEXP)
+	m.hold(text_at(proto))
+	let s = EMPTY if source == UNDEFINED else try to_text(edit m, source)
+	m.hold(text_at(s))
+	let g = EMPTY if flags == UNDEFINED else try to_text(edit m, flags)
+	let r = try re_made(edit m, s, g, proto, true)
+	return text_at(r)
+pub fn s_re_compile(edit m: Cage, self: u64, at, n: u32, made: u64) -> u64 or Thrown:
+	let y = try re_compile(edit m, self, arg(m, at, n, 0), arg(m, at, n, 1))
+	return y
+fn re_compile(edit m: Cage, self, x, f: u64) -> u64 or Thrown:
+	let r = try this_re(edit m, self, "TypeError: Method RegExp.prototype.compile called on incompatible receiver ") held by self
+	var source = x
+	var flags = f
+	let of = rx_this(edit m, x) if thing(x) else 0
+	if of != 0:
+		if f != UNDEFINED: return fail(edit m, "TypeError: Cannot supply flags when constructing one RegExp from another")
+		source = text_at(at_re(m, of).src)
+		flags = text_at(at_re(m, of).flags) held by x
+	let s = EMPTY if source == UNDEFINED else try to_text(edit m, source)
+	m.hold(text_at(s))
+	let g = EMPTY if flags == UNDEFINED else try to_text(edit m, flags)
+	let p = try prog_for(edit m, s, g)
+	edit o = m.h.b[r..+32] as Re
+	o.src = s
+	o.flags = g
+	o.prog = p
+	try set_last(edit m, r, 0)
+	return self
+// The text of an expression as it would stand between slashes.
+fn source_of(edit m: Cage, r: u32) -> u32:
+	let s = at_re(m, r).src
+	let n = count_of(m, s)
+	if n == 0: return new_text(edit m, "(?:)")
+	var o: Builder
+	var class = false
+	var same = true
+	var i: u32 = 0
+	while i < n:
+		let c = text_unit(m, s, i)
+		let d = text_unit(m, s, i + 1) if i + 1 < n else 0
+		i += 1
+		if c == '\\' and i < n:
+			if is_line(d): same = false                 // the end of a line is escaped anyway
+			else:
+				o.byte('\\')
+				o.character(u16(d))
+				i += 1
+			continue
+		class = (class or c == '[') and c != ']'
+		if not is_line(c) and (c != '/' or class):
+			o.character(u16(c))
+			continue
+		same = false
+		match c:
+			'/': o.bytes("\\/")
+			10: o.bytes("\\n")
+			13: o.bytes("\\r")
+			_: hexed(edit o, 'u', c, 4)
+	return s if same else o.finish(edit m)
+fn is_built_in(m: Cage, x: u64) -> bool: return x == text_at(built(m.h, I_REGEXP))
+fn no_getter(edit m: Cage, name: u8[]) -> Thrown:
+	var why: u8[+]
+	why.add_all("TypeError: RegExp.prototype.")
+	why.add_all(name)
+	why.add_all(" getter called on non-RegExp object")
+	return fail(edit m, why)
+pub fn s_re_source(edit m: Cage, self: u64) -> u64 or Thrown:
+	let y = try re_source(edit m, self)
+	return y
+fn re_source(edit m: Cage, self: u64) -> u64 or Thrown:
+	if is_built_in(m, self): return text_at(new_text(edit m, "(?:)"))
+	let r = rx_this(edit m, self)
+	if r == 0: return no_getter(edit m, "source")
+	return text_at(source_of(edit m, r))
+record Flag:
+	letter, bit: u8
+	name: u8[14]
+const FLAGS_: Flag[8] = [Flag(letter: 'd', bit: F_D, name: "hasIndices\0\0\0\0"), Flag(letter: 'g', bit: F_G, name: "global\0\0\0\0\0\0\0\0"), Flag(letter: 'i', bit: F_I, name: "ignoreCase\0\0\0\0"), Flag(letter: 'm', bit: F_M, name: "multiline\0\0\0\0\0"),
+	Flag(letter: 's', bit: F_S, name: "dotAll\0\0\0\0\0\0\0\0"), Flag(letter: 'u', bit: F_U, name: "unicode\0\0\0\0\0\0\0"), Flag(letter: 'v', bit: F_V, name: "unicodeSets\0\0\0"), Flag(letter: 'y', bit: F_Y, name: "sticky\0\0\0\0\0\0\0\0")]
+pub fn s_re_flags(edit m: Cage, self: u64) -> u64 or Thrown:
+	let y = try re_flags(edit m, self)
+	return y
+fn re_flags(edit m: Cage, self: u64) -> u64 or Thrown:
+	try must_be_object(edit m, self, "TypeError: RegExp.prototype.flags getter called on non-object ")
+	let r = usual(edit m, self)
+	let known = bits_of(m, at_re(m, r).flags) if r != 0 else 0
+	var o: Builder
+	for f in FLAGS_:
+		var yes = known & f.bit != 0
+		if r == 0:
+			let name = new_text(edit m, f.name[0..<until(f.name, 0)])
+			let key = atom_of(edit m, name)
+			let x = try get(edit m, self, text_at(key))
+			yes = counts(m, x)
+		if yes: o.byte(f.letter)
+	return text_at(o.finish(edit m))
+// One of the getters for a flag, by its letter.
+pub fn s_re_flag(edit m: Cage, self: u64, letter: u32) -> u64 or Thrown:
+	let y = try re_flag(edit m, self, letter)
+	return y
+fn re_flag(edit m: Cage, self: u64, letter: u32) -> u64 or Thrown:
+	if is_built_in(m, self): return UNDEFINED
+	let r = rx_this(edit m, self)
+	if r != 0: return truth(has_unit(m, at_re(m, r).flags, letter))
+	for f in FLAGS_:
+		if f.letter == letter: return no_getter(edit m, f.name[0..<until(f.name, 0)])
+	return UNDEFINED
+pub fn s_re_string(edit m: Cage, self: u64) -> u64 or Thrown:
+	let y = try re_string(edit m, self)
+	return y
+fn re_string(edit m: Cage, self: u64) -> u64 or Thrown:
+	try must_be_object(edit m, self, "TypeError: Method RegExp.prototype.toString called on incompatible receiver ")
+	let x = try field(edit m, self, T_source)
+	let s = try to_text(edit m, x)
+	m.hold(text_at(s))
+	let y = try field(edit m, self, T_flags)
+	let f = try to_text(edit m, y)
+	var o: Builder
+	o.byte('/')
+	o.append(m, s)
+	o.byte('/')
+	o.append(m, f)
+	return text_at(o.finish(edit m))
+// RegExp.escape
+pub fn s_re_escape(edit m: Cage, x: u64) -> u64 or Thrown:
+	let y = try re_escape(edit m, x)
+	return y
+fn re_escape(edit m: Cage, x: u64) -> u64 or Thrown:
+	if not is_text(m, x): return fail(edit m, "TypeError: input argument must be a string")
+	let s = at_of(x)
+	let n = count_of(m, s)
+	var o: Builder
+	for i in 0..<n:
+		let c = text_unit(m, s, i)
+		let before = text_unit(m, s, i - 1) if i > 0 else 0
+		let next = text_unit(m, s, i + 1) if i + 1 < n else 0
+		let lone = c & 0xfc00 == 0xd800 and next & 0xfc00 != 0xdc00 or c & 0xfc00 == 0xdc00 and before & 0xfc00 != 0xd800
+		if among(c, "^$\\.*+?()[]{}|/"):
+			o.byte('\\')
+			o.byte(u8(c))
+		else if c -% 9 < 5:
+			o.byte('\\')
+			o.byte("tnvfr"[c - 9])
+		else if i == 0 and (digit(c) or letter(c)) or among(c, ",-=<>#&!%:;@~'`\"") or c < 256 and is_js_space(c): hexed(edit o, 'x', c, 2)
+		else if is_js_space(c) or lone: hexed(edit o, 'u', c, 4)
+		else: o.character(u16(c))
+	return text_at(o.finish(edit m))
+fn hexed(edit o: Builder, kind: u8, c, n: u32):       // \x2d or \u2028
+	o.byte('\\')
+	o.byte(kind)
+	for k in 0..<n: o.byte("0123456789abcdef"[c >> (n - 1 - k) * 4 & 15])

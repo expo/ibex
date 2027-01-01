@@ -1,0 +1,635 @@
+// Loops that go along arrays: `while (--n >= 0) { w[j] = (w[j] + a[i++] * x) & 0xfffffff; j++ }`. How often such a loop turns is known before it starts, and so is which elements it gets
+// to. One look at the arrays then says that they are long enough, so that a second copy of the loop goes without asking each time. The loop itself stays as it is, for when something is
+// different, and to go on from where the copy finds a gap.
+use map
+use text
+use bits
+use ir
+use names
+use number
+use value
+use sets
+use found
+use an
+use asked
+use laid
+use em
+use plans
+use conv
+use fields
+use fits
+use going
+use single
+use loops
+use gc
+use body
+use ops
+use grid
+use runs
+
+const FEW = 3                                           // turns that make the look worth it
+const FURTHEST: i64 = 1 << 30
+
+record Round:                                           // a loop that may get a second copy
+	l: Loop
+	home: B[+]                                      // by value: where it is made, or NONE
+	order: B[+]                                     // its blocks
+	ins: V[+]                                       // and what is in them
+	steps: Map[V, i64]                              // its variables that go up or down by the same each time
+fn is_inside(w: Round, v: V) -> bool: return w.home[v] != NONE and w.l.all.has(w.home[v])
+fn fixed_in(f: Func, w: Round, v: V) -> V:              // a variable that each turn gives to the next one as it is, also through branches, is what it was before the loop
+	let r = first_value(f, v)
+	var seen: V[+]
+	var todo: V[+] = [r]
+	var outside = NONE
+	while todo.len > 0:
+		let next = todo.pop()
+		let x = first_value(f, next)
+		if has(seen, x): continue
+		seen.add(x)
+		if not w.is_inside(x):
+			if outside != NONE and outside != x: return r
+			outside = x
+			continue
+		if f.vals[x].op != Op.Phi: return r
+		for a in f.args[f.vals[x].from..+f.vals[x].many]: todo.add(a.v)
+	return r if outside == NONE else outside
+fn is_whole_number(a: Value) -> bool: return a.is_num() and a.num.int and not a.num.nan
+fn range_of(edit s: Em, i: V) -> f64:                   // the highest that an index can be, if it is never negative and not so high that hardly any array is that long. Else NaN
+	let a = s.in_use(i)
+	return a.num.hi if a.is_whole_number() and a.num.lo >= 0 and a.num.hi <= 16777215 and s.reps[i] == Rep.I else nan
+fn whole_of(s: Em, v: V, most: f64) -> i64 or Missing:  // an integer that is always the same, and not too large
+	let k = s.in_use(v).constant() else: return Missing.NotThere
+	if is_nan(k) or k != trunc(k) or abs(k) > most: return Missing.NotThere
+	return i64(k)
+
+record First: e: Text, by: i64                          // an integer as C for the first turn, and how much more it is after each turn
+fn at_first(edit s: Em, f: Func, w: Round, v: V) -> First or Missing:
+	let a = s.in_use(v)
+	let k = a.constant() else: nan
+	if k == trunc(k) and abs(k) < 1e15:
+		let from = s.texts.len
+		add_place(edit s.texts, k)
+		s.texts.add_all("ll")
+		return First(e: Text.Piece(from:, to: s.texts.len), by: 0)
+	if not a.is_whole_number() or s.reps[v] != Rep.I: return Missing.NotThere
+	if not w.is_inside(v): return First(e: Text.Var(v), by: 0)
+	match f.vals[v].op:
+		Phi: return First(e: Text.Var(v), by: try w.steps.get(v))
+		Is, Check: return try s.at_first(f, w, f.arg(v, 0))
+		Un(how):
+			if how != Un.Numeric and how != Un.Plus: return Missing.NotThere
+			return try s.at_first(f, w, f.arg(v, 0))
+		Bin(how):
+			if how != Bin.Add and how != Bin.Sub and how != Bin.Mul: return Missing.NotThere
+			let x = try s.at_first(f, w, f.arg(v, 0))
+			let y = try s.at_first(f, w, f.arg(v, 1))
+			if how == Bin.Add: return First(e: s.e([x.e, y.e], "($ + $)"), by: x.by + y.by)
+			if how == Bin.Sub: return First(e: s.e([x.e, y.e], "($ - $)"), by: x.by - y.by)
+			// Where a turn does not get to it, it can be anything. Or one of them is a constant, as in i * 4 + 3.
+			var by: i64 = 0
+			if x.by != 0 or y.by != 0:
+				if x.by != 0 and y.by != 0: return Missing.NotThere
+				let times = try s.whole_of(f.arg(v, 1 if y.by == 0 else 0), 1024)
+				by = x.by + y.by
+				if times != 0 and abs(by) > 9223372036854775807 / abs(times): return Missing.NotThere
+				by *= times
+			return First(e: s.e([x.e, y.e], "(i64)((u64)$ * (u64)$)"), by:)
+		_: return Missing.NotThere
+fn step_of(s: Em, f: Func, w: Round, v, last: V) -> i64 or Missing: // of a variable, which is `last` after a turn
+	var x = last
+	var by: i64 = 0
+	for _ in 0..<12:
+		if x == v: break
+		match f.vals[x].op:
+			Is, Check: x = f.arg(x, 0)
+			Un(how):
+				if how != Un.Numeric and how != Un.Plus: break
+				x = f.arg(x, 0)
+			Bin(how):
+				if how != Bin.Add and how != Bin.Sub or not w.is_inside(x): break
+				let k = s.small_step(f.arg(x, 1)) else:
+					let k = s.small_step(f.arg(x, 0)) else: break
+					if how == Bin.Sub: break
+					by += k
+					x = f.arg(x, 1)
+					continue
+				by += k if how == Bin.Add else -k
+				x = f.arg(x, 0)
+			_: break
+	if x != v or not s.in_use(v).is_whole_number(): return Missing.NotThere
+	return by
+fn small_step(s: Em, v: V) -> i64 or Missing:
+	let k = try s.whole_of(v, 1e6)
+	return Missing.NotThere if abs(k) == 1000000 else k
+
+// ---- which loops get one
+
+fn find_quicks(edit s: Em, p: Program):
+	read f = p.funcs[s.f]
+	let ways = ways_to(s.an, f, s.c)
+	let all = loops(s.an, f, s.c, ways)
+	if all.len == 0: return
+	let home = homes(f)
+	for l in all:
+		var inner = true
+		for x in all: inner = inner and (x.head == l.head or not l.all.has(x.head))
+		if not inner: continue
+		var q = s.quick_of(p, f, l, home) else: continue
+		s.quicks.add(take(edit q))
+fn quick_of(edit s: Em, p: Program, f: Func, l: Loop, home: B[]) -> Quick or Missing:
+	if l.back.len != 1 or l.many > 32: return Missing.NotThere
+	let last = l.back[0]
+	if last == l.head and l.many > 1 or f.order[0] == l.head: return Missing.NotThere
+	var w = Round(l: copy(l), home: copy(home), steps: Map())
+	for b in f.order:
+		if not l.all.has(b): continue
+		if f.blocks[b].exc != NONE: return Missing.NotThere
+		w.order.add(b)
+		w.ins.add_all(f.blocks[b].ins)
+	if s.has_run_at(p, l.head) or s.has_grid_at(p, l.head): return Missing.NotThere
+	for v in f.blocks[l.head].ins:
+		if not is_phi(f, v): break
+		let next = from_block(f, v, last)
+		if next == NONE: continue
+		let by = s.step_of(f, w, v, next) else: continue
+		w.steps.set(v, by)
+	// How often it turns.
+	let Br(on, yes, no) = f.blocks[l.head].term else: return Missing.NotThere
+	let stay = l.all.has(yes)
+	if stay == l.all.has(no): return Missing.NotThere
+	let test = first_value(f, on)
+	let Bin(how) = f.vals[test].op else: return Missing.NotThere
+	if not w.is_inside(test): return Missing.NotThere
+	var a = f.arg(test, 0)
+	var b = f.arg(test, 1)
+	let up = how == Bin.Lt or how == Bin.Le
+	if not up and how != Bin.Gt and how != Bin.Ge: return Missing.NotThere
+	if up != stay:
+		b = a
+		a = f.arg(test, 1)
+	let equal = (how == Bin.Le or how == Bin.Ge) == stay
+	var q = Quick(head: l.head, from: l.before, all: copy(l.all), sure: Map(), counted: true, back: NONE, up: false, spend: Text.None, test: Text.None, start: 0)
+	for x in w.order:
+		if x == l.head: continue
+		let next = after(f.blocks[x])
+		for t in next.to[0..<next.many]:
+			if not l.all.has(t) and can_go(s.an, f, s.c, x, t): q.counted = false
+	for v in w.ins:
+		if not try s.can_be_sure(p, f, w, edit q, v): return Missing.NotThere
+	if not q.counted:
+		for v in f.blocks[l.head].ins:
+			let by = w.steps.get(v) else: continue
+			if abs(by) != 1: continue
+			let x = s.raw_ex(v)
+			if x.rep != Rep.I or x.e != Text.Var(v): continue
+			q.back = v
+			q.up = by > 0
+			q.counted = true
+			break
+	if not try s.look_first(p, f, w, edit q, a, b, equal): return Missing.NotThere
+	return take(edit q)
+fn can_be_sure(edit s: Em, p: Program, f: Func, w: Round, edit q: Quick, v: V) -> bool or Missing: // whether the copy can have this operation
+	let op = f.vals[v].op
+	let is = s.in_use(v)
+	if (match_read(op)) and not s.has_failed(v) and is.objs != 0:
+		let k = s.row_in(p, f, w, edit q, v, v) else: NONE
+		if k != NONE and q.rows[k].load != Text.None:
+			q.sure.set(v, Surely.Var(k))
+			return true
+	if s.has_failed(v) or s.is_asked(v) or is.is_none(): return false
+	let call = s.an.copies[s.c].calls.find(v) else: NONE
+	match op:
+		Phi, Is, Num, Str, Bool, Undef, Null, Native, GGet, CGet: return true
+		Check:
+			let x = f.arg(v, 0)
+			if not s.in_use(x).may(NULLISH): return true
+			let r = fixed_in(f, w, x)
+			match q.sure.get_or(r, Surely.No):
+				Var:
+					q.sure.set(v, Surely.There(x))
+					return true
+				_: pass
+			if w.home[r] == NONE or w.is_inside(r) or s.reps[r] != Rep.R and s.reps[r] != Rep.V or s.reps[x] != s.reps[r] or s.taken.has(r): return false
+			if not has(q.there, r): q.there.add(r)
+			q.sure.set(v, Surely.There(x))
+			return true
+		Un: return s.in_use(f.arg(v, 0)).objs == 0
+		Bin(how): return how != Bin.In and how != Bin.InstOf and s.in_use(f.arg(v, 0)).objs == 0 and s.in_use(f.arg(v, 1)).objs == 0
+		Call: return call != NONE and s.only_math(call) or s.only_counts(p, v)
+		Get(name):
+			if call != NONE: return false
+			if not s.an.name_is(name, "length"): return true
+			let k = s.row_in(p, f, w, edit q, v, f.arg(v, 0)) else: return true
+			q.sure.set(v, Surely.Len(k))
+			return true
+		GetI:
+			let k = try s.row_in(p, f, w, edit q, v, f.arg(v, 0))
+			if w.home[v] == w.l.head or not is.is_num(): return false
+			if try s.has_gaps(q.rows[k].h): q.rows[k].gaps = true
+			q.rows[k].at.add(f.arg(v, 1))
+			q.sure.set(v, Surely.Get(k:, i: f.arg(v, 1)))
+			return true
+		SetI:
+			let o = f.arg(v, 0)
+			let i = f.arg(v, 1)
+			if w.home[v] == w.l.head or not s.in_use(f.arg(v, 2)).is_num(): return false
+			if fine(s.at_first(f, w, i)) or not is_nan(s.range_of(i)):
+				let k = try s.row_in(p, f, w, edit q, v, o)
+				let gaps = try s.has_gaps(q.rows[k].h)
+				q.rows[k].at.add(i)
+				q.sure.set(v, Surely.Set(k:, i:, x: f.arg(v, 2)))
+				return true
+			let a = s.in_use(o)
+			if a.bits != 0 or a.objs == 0: return false
+			for j in 0..<s.an.many(a):
+				if s.an.objs[s.an.at(a, j)].wild or s.an.sort_of(s.an.at(a, j)) != Sort.Ta: return false
+			return true
+		_: return false
+fn match_read(op: Op) -> bool:
+	match op:
+		GGet, CGet: return true
+		_: return false
+fn look_first(edit s: Em, p: Program, f: Func, w: Round, edit q: Quick, a, b: V, equal: bool) -> bool or Missing: // the test in front of the copy
+	// The end can be the length of an array that stays as long as it is.
+	let from = s.length_in(f, q, a)
+	let to = s.length_in(f, q, b)
+	let first = First(e: from, by: 0) if from != Text.None else try s.at_first(f, w, a)
+	let end = First(e: to, by: 0) if to != Text.None else try s.at_first(f, w, b)
+	let by = first.by - end.by
+	if by <= 0: return Missing.NotThere
+	var turns = s.e([end.e, first.e], "($ - $ + 1)" if equal else "($ - $)")
+	if by != 1: turns = s.e([turns, s.long(by - 1), s.long(by)], "($ + $) / $")
+	var goes = false                                // something has to say that there is an end to it
+	var tests: Text[+]
+	var sets = Text.None
+	for r in q.there:
+		let x = s.raw_ex(r)
+		tests.add(s.e([x.e], "$ > 1" if x.rep == Rep.R else "!nullish($)"))
+	for v in w.ins:
+		let n = s.in_use(v).num
+		if f.vals[v].op != Op.Bin(Bin.Add) and f.vals[v].op != Op.Bin(Bin.Sub) or n.lo > -START and n.hi < START: continue
+		let x = s.at_first(f, w, v) else: continue
+		if abs(x.by) > FURTHEST: return Missing.NotThere
+		tests.add(s.e([x.e], "(u64)($ + 4503599627370496ll) <= 9007199254740992ull"))
+		if x.by != 0: tests.add(s.e([x.e, s.long(x.by)], "(u64)($ + (qn - 1) * $ll + 4503599627370496ll) <= 9007199254740992ull"))
+		q.fits.add(v)
+	for k in 0..<q.rows.len:
+		let r = Ex(e: q.rows[k].e, rep: Rep.R, is: q.rows[k].forms[0]) if q.rows[k].load != Text.None else s.raw_ex(q.rows[k].of)
+		for is in q.rows[k].forms:
+			let t = s.is_one(r, is)
+			if t != Text.N(1): s.add_new(edit tests, t)
+		let ta = s.an.sort_of(q.rows[k].h - KIND0) == Sort.Ta
+		sets = s.e([sets, n(q.head), n(k), r.e, n(q.head), n(k), r.e], "$qd$_$ = TA($)->data; ql$_$ = LEN($); " if ta else "$qd$_$ = ARR($)->data; ql$_$ = LEN($); ")
+		var seen: First[+]
+		for i in q.rows[k].at:
+			let x = s.at_first(f, w, i) else:
+				// It can be anywhere, but not outside of what is known about it, as with `x & 32767`.
+				let most = s.range_of(i)
+				if is_nan(most): return Missing.NotThere
+				let t = s.e([s.whole(most), r.e], "$ull < LEN($)")
+				s.add_new(edit tests, t)
+				goes = true
+				continue
+			if abs(x.by) > FURTHEST: return Missing.NotThere
+			var is_new = true
+			for y in seen: is_new = is_new and (y.by != x.by or not s.is_same_text(x.e, y.e))
+			if not is_new: continue
+			goes = goes or x.by != 0
+			tests.add(s.e([x.e, r.e], "(u64)($) < LEN($)"))
+			if x.by == 1: tests.add(s.e([x.e, r.e], "(u64)($ + qn - 1) < LEN($)"))
+			else if x.by == -1: tests.add(s.e([x.e, r.e], "(u64)($ - qn + 1) < LEN($)"))
+			else if x.by != 0: tests.add(s.e([x.e, s.long(x.by), r.e], "(u64)($ + (qn - 1) * $ll) < LEN($)"))
+			seen.add(x)
+	if not goes: return Missing.NotThere
+	let head = n(q.head)
+	let counted = q.counted
+	let r = first_value(f, a)
+	if not counted and first.by > 0 and end.by == 0 and from == Text.None and w.steps.has(r) and w.home[r] == w.l.head and no_way_out(f, w, q):
+		add_c(edit s.decl, [], [head], "  i64 qs$ = 0;\n")
+		q.spend = s.e([n(r), head], "SPEND(v$ - qs$)") if by == 1 else s.e([n(r), head, s.long(by)], "SPEND((v$ - qs$) / $)")
+		q.counted = true
+	var l: Text[+] = [s.t("qn >= 3 && qn <= 2147483648ll")]
+	l.add_all(tests)
+	// This can change how much fuel there is, so it comes last.
+	if q.counted: l.add(s.t("SPARE(qn)"))
+	if q.back != NONE:
+		sets = s.e([sets, head, n(q.back), s.t("+" if q.up else "-")], "$qe$ = v$ $ qn; ")
+		add_c(edit s.decl, [], [head], "  i64 qe$ = 0;\n")
+	if by == 1 and not equal:
+		let row = s.same_row(f, w, q) else: Text.None
+		sets = s.e([sets, row], "$$")
+	let spend = s.t("SPEND(qn) ") if counted else s.e([head, first.e], "qs$ = $; ") if q.spend != Text.None else Text.None
+	q.test = s.e([turns, s.listed(l, " && "), spend, sets, head], "{ i64 qn = $; if ($) { $$goto F$; } }")
+	var loads: Text[+]
+	for x in q.rows:
+		if x.load != Text.None: loads.add(x.load)
+	if loads.len > 0: q.test = s.e([s.listed(loads, " && "), q.test], "if ($) $")
+	for k in 0..<q.rows.len: add_c(edit s.decl, [], [head, n(k), head, n(k)], "  u32 qd$_$ = 0, ql$_$ = 0;\n")
+	return true
+fn is_same_text(s: Em, a, b: Text) -> bool:
+	match a:
+		Piece(from, to):
+			let Piece(start, end) = b else: return false
+			return s.texts[from..<to] == s.texts[start..<end]
+		_: return a == b
+fn add_new(edit s: Em, edit l: Text[+], t: Text):       // unless it is there already
+	for x in l:
+		if s.is_same_text(x, t): return
+	l.add(t)
+fn no_way_out(f: Func, w: Round, q: Quick) -> bool:     // is there nothing that the copy could be left by but its first block and a jump?
+	for x in q.rows:
+		if x.gaps: return false
+	for b in w.order:
+		match f.blocks[b].term:
+			Ret, Throw: return false
+			_: pass
+	return true
+fn length_in(edit s: Em, f: Func, q: Quick, v: V) -> Text: // the length of one of its arrays, or nothing
+	match q.sure.get_or(first_value(f, v), Surely.No):
+		Len(k): return s.e([q.rows[k].e], "(i64)LEN($)")
+		_: return Text.None
+
+// A loop that does nothing but look how far two rows of whole numbers are the same, as every search for repeats has: before the first turn, the variables go on to where the rows differ, or
+// close to the end. The loop itself does the rest.
+fn same_row(edit s: Em, f: Func, w: Round, q: Quick) -> Text or Missing:
+	if q.back == NONE: return Missing.NotThere
+	var x, y = NONE
+	for b in w.order:
+		for v in f.blocks[b].ins:
+			match f.vals[v].op:
+				Phi:
+					if b != q.head: return Missing.NotThere
+					if w.steps.has(v): continue
+					for a in f.args[f.vals[v].from..+f.vals[v].many]:
+						if q.all.has(a.with) and first_value(f, a.v) != v: return Missing.NotThere
+				SetI, Call: return Missing.NotThere
+				Un(how):
+					if how == Un.Str: return Missing.NotThere
+				GetI:
+					match q.sure.get_or(v, Surely.No):
+						Get: pass
+						_: return Missing.NotThere
+				_: pass
+		let Br(on, yes, no) = f.blocks[b].term else: continue
+		if b == q.head: continue
+		if x != NONE: return Missing.NotThere
+		let test = first_value(f, on)
+		let Bin(how) = f.vals[test].op else: return Missing.NotThere
+		let same = how == Bin.SEq or how == Bin.Eq
+		if not same and how != Bin.SNe and how != Bin.Ne or q.all.has(yes) != same or q.all.has(no) == same: return Missing.NotThere
+		x = first_value(f, f.arg(test, 0))
+		y = first_value(f, f.arg(test, 1))
+	if x == NONE: return Missing.NotThere
+	let a = try s.row_at(f, w, q, x)
+	let b = try s.row_at(f, w, q, y)
+	if a.kind != b.kind: return Missing.NotThere
+	var l = s.e([a.e, b.e, n(a.size), n(a.size)], "i64 qk = same_row($, $, qn * $) / $; ")
+	for v in f.blocks[q.head].ins:
+		if not is_phi(f, v): break
+		let by = w.steps.get(v) else: continue
+		if by == 0 or s.reps[v] == Rep.Z: continue
+		if s.reps[v] != Rep.I: return Missing.NotThere
+		l = s.e([l, n(v), s.long(by)], "$v$ += qk * $ll; ")
+	return l
+record RowAt: kind, size: u32, e: Text
+fn row_at(edit s: Em, f: Func, w: Round, q: Quick, v: V) -> RowAt or Missing:
+	let Get(k, i) = q.sure.get_or(v, Surely.No) else: return Missing.NotThere
+	let kind = s.an.kind(q.rows[k].h - KIND0)
+	if kind.sort != Sort.Ta or kind.n > 6: return Missing.NotThere
+	let size: u32 = 1 if kind.n < 3 else 2 if kind.n < 5 else 4
+	let x = try s.at_first(f, w, i)
+	if x.by != 1: return Missing.NotThere
+	return RowAt(kind: kind.n, size:, e: s.e([n(q.head), n(k), x.e, n(size)], "H + qd$_$ + $ * $"))
+fn has_gaps(s: Em, h: u32) -> bool or Missing:          // whether an array can have places that were never set, if its elements are numbers
+	if s.an.sort_of(h - KIND0) == Sort.Ta: return false
+	let x = s.laid.elems[h - KIND0]
+	if x.is.objs != 0 or x.is.bits & ~(NUM | UNDEF | UNSET) != 0 or not x.is.may(NUM) or x.mem == Mem.Z: return Missing.NotThere
+	if x.mem == Mem.H or x.mem == Mem.V: return true
+	if x.is.may(UNSET | UNDEF): return Missing.NotThere
+	return false
+fn row_in(edit s: Em, p: Program, f: Func, w: Round, edit q: Quick, v, o: V) -> u32 or Missing: // the number of an array that stays the same while the loop turns
+	let r = fixed_in(f, w, o)
+	var a = s.in_use(o)
+	if o == r: a = a.without(NULLISH)
+	let its = s.in_use(r)
+	let e = s.e([n(q.head), n(q.rows.len)], "qv$_$")
+	var load = Text.None
+	if w.is_inside(r): load = try s.steady(p, f, w, r, e)
+	else if w.home[r] == NONE or s.reps[r] != Rep.R or s.taken.has(r): return Missing.NotThere
+	if a.bits != 0 or a.objs == 0 or its.bits & ~NULLISH != 0: return Missing.NotThere
+	if load == Text.None and its.bits != 0 and not has(q.there, r): q.there.add(r)
+	let h = s.an.at(a, 0) + KIND0
+	for i in 0..<s.an.many(a):
+		let x = s.an.at(a, i)
+		read b = s.an.objs[x]
+		if b.wild or s.is_borrowed(x) or b.kind.sort != Sort.Ta and (b.kind.sort != Sort.Arr or not b.general): return Missing.NotThere
+		if elem_key(s, x + KIND0) != elem_key(s, h): return Missing.NotThere
+	var forms: Value[+]
+	// What is in a variable can be something else than was expected.
+	if load != Text.None: forms.add(a)
+	if o != v:
+		for t in s.tests_of(p, s.c, v).tests:
+			if fixed_in(f, w, t.v) != r: return Missing.NotThere
+			forms.add(t.is)
+	// Whoever gets here by another name may have looked at less.
+	if its.objs != a.objs: forms.add(a)
+	var k = 0
+	while k < q.rows.len:
+		read x = q.rows[k]
+		if load != Text.None and x.load != Text.None and same_variable(f, w, x.of, r) or load == Text.None and x.of == r: break
+		k += 1
+	if k == q.rows.len:
+		if load != Text.None: add_c(edit s.decl, s.texts, [e], "  u32 $ = 0;\n")
+		q.rows.add(Rowed(of: r, e: e if load != Text.None else s.raw_ex(r).e, load:, h:, gaps: false))
+	else if elem_key(s, q.rows[k].h) != elem_key(s, h): return Missing.NotThere
+	q.rows[k].forms.add_all(forms)
+	return k
+fn same_variable(f: Func, w: Round, a, b: V) -> bool:   // are two reads in a loop of the same one?
+	match f.vals[a].op:
+		GGet(g): return f.vals[b].op == Op.GGet(g)
+		CGet: return match_read(f.vals[b].op) and f.vals[b].many > 0 and fixed_in(f, w, f.arg(a, 0)) == fixed_in(f, w, f.arg(b, 0))
+		_: return false
+// A variable that a loop reads in each turn. No loop of this sort writes to one, or runs anything that could. This gives C that reads it into `to` and says whether there is an object in it.
+fn steady(edit s: Em, p: Program, f: Func, w: Round, v: V, to: Text) -> Text or Missing:
+	var look, load = Text.None
+	var mem = Mem.Z
+	match f.vals[v].op:
+		GGet(g):
+			let x = s.global(p, g)
+			load = x.name
+			mem = x.mem
+		CGet:
+			let c = fixed_in(f, w, f.arg(v, 0))
+			if w.home[c] == NONE or w.is_inside(c) or s.reps[c] != Rep.R or s.taken.has(c): return Missing.NotThere
+			let x = s.raw_ex(c)
+			if x.is.bits != 0 or x.is.objs == 0 or not s.an.all_are(x.is, CELLS) or s.kinds(x.is).len != 1: return Missing.NotThere
+			mem = s.laid.elems[s.an.at(x.is, 0)].mem
+			load = s.e([s.mem_name(mem), x.e], "((struct C$ *)(H + $ + 8))->v")
+			look = s.e([s.is_one(x, x.is)], "$ && ")
+		_: return Missing.NotThere
+	if mem == Mem.R: return s.e([look, to, load], "($($ = $) > 1)")
+	if mem == Mem.V: return s.e([look, load, to], "($({ u64 t_ = $; $ = (u32)t_; is_obj(t_); }))")
+	return Missing.NotThere
+fn only_math(s: Em, k: u32) -> bool:                    // is it a call of built-in functions that calculate something?
+	read call = s.an.copies[s.c].calls.entries[k].value
+	if call.targets.len > 0 or call.natives.len == 0: return false
+	for x in call.natives:
+		read name = s.an.names.texts.entries[x.name].key
+		if not starts_with(name, "Math.") or name == "Math.random": return false
+	return true
+fn only_counts(s: Em, p: Program, v: V) -> bool:        // does a call only get to functions that calculate something from numbers, without a loop?
+	if s.is_asked(v): return false
+	let k = s.an.copies[s.c].calls.find(v) else: return false
+	read call = s.an.copies[s.c].calls.entries[k].value
+	if call.targets.len == 0 or call.natives.len > 0 or call.shift or call.apply: return false
+	for t in call.targets:
+		if not s.is_formula(p.funcs[s.an.copies[t.copy].f], t.copy): return false
+	return true
+fn is_formula(s: Em, f: Func, c: C) -> bool:
+	var seen = table(f.blocks.len, false)
+	for b in f.order:
+		if not s.runs_block(c, b): continue
+		seen[b] = true
+		if f.blocks[b].exc != NONE: return false
+		match f.blocks[b].term:
+			Throw: return false
+			_: pass
+		let next = after(f.blocks[b])
+		for t in next.to[0..<next.many]:
+			if seen[t]: return false
+		for u in f.blocks[b].ins:
+			let at = s.an.copies[c].at + u
+			if s.an.said[at].error != 0 or s.an.said[at].ask != 0 or s.an.copies[c].calls.has(u): return false
+			match f.vals[u].op:
+				Phi, Param, This, Is, Undef, Null, Bool, Num: pass
+				Un(how):
+					if how == Un.Str or how == Un.Typeof or not is_primitive(s.an.vals[s.an.copies[c].at + f.arg(u, 0)]): return false
+				Bin(how):
+					if how == Bin.In or how == Bin.InstOf: return false
+					if not is_primitive(s.an.vals[s.an.copies[c].at + f.arg(u, 0)]) or not is_primitive(s.an.vals[s.an.copies[c].at + f.arg(u, 1)]): return false
+				_: return false
+	return true
+
+// ---- in the copy
+
+fn is_primitive(a: Value) -> bool: return a.objs == 0 and not a.may(STR)
+fn fits_anyway(s: Em) -> bool: return s.quick != NONE and has(s.quicks[s.quick].fits, s.cur) // is the current sum one that has been looked at?
+fn refund(edit s: Em) -> Text:                          // what a copy has to do when it is left before the first block says so
+	read q = s.quicks[s.quick]
+	if q.back == NONE: return Text.None
+	return s.e([n(q.head), n(q.back)], "REFUND(qe$ - v$) ") if q.up else s.e([n(q.back), n(q.head)], "REFUND(v$ - qe$) ")
+fn leave_quick(edit s: Em):
+	let back = s.refund()
+	if back != Text.None: s.w([back], "$")
+	if s.quicks[s.quick].spend != Text.None: s.w([s.quicks[s.quick].spend], "$")
+fn gap_at(s: Em, v: V) -> bool:                         // can a copy leave right before an operation of the loop itself, which then goes on from there?
+	for q in s.quicks:
+		match q.sure.get_or(v, Surely.No):
+			Get(k, i):
+				if q.rows[k].gaps: return true
+			_: pass
+	return false
+fn sure_op(edit s: Em, p: Program, v: V) -> bool:       // one of these operations, or false if it isn't one
+	let is = s.quicks[s.quick].sure.get_or(v, Surely.No)
+	let out = s.in_use(v)
+	let line = n(s.line)
+	match is:
+		No: return false
+		Var(k): s.set_val(v, Ex(e: s.quicks[s.quick].rows[k].e, rep: Rep.R, is: out), p)
+		There(x):
+			let y = s.raw_ex(x)
+			s.set_val(v, Ex(e: y.e, rep: y.rep, is: out), p)
+		Len(k):
+			s.w([line], "{ // $")
+			s.set_val(v, int(s.e([n(s.quicks[s.quick].head), n(k)], "(i64)ql$_$"), lengths()), p)
+			s.line("}")
+		Get(k, i):
+			s.w([line], "{ // $")
+			let place = s.index_of_elem(s.ex(i))
+			let x = s.sure_elem(v, k, place)
+			s.set_val(v, x if out.is_num() and x.is.is_num() else Ex(e: x.e, rep: x.rep, is: out), p)
+			s.line("}")
+		Set(k, i, x):
+			s.w([line], "{ // $")
+			let at = s.ex(i)
+			let given = s.ex(x)
+			let place = s.index_of_elem(at)
+			let data = s.e([n(s.quicks[s.quick].head), n(k)], "qd$_$")
+			let kind = s.an.kind(s.quicks[s.quick].rows[k].h - KIND0)
+			if kind.sort == Sort.Ta: s.w([n(kind.n), data, place, s.ta_store(kind.n, given)], "set_ta$($, $, $);")
+			else:
+				let mem = s.laid.elems[s.quicks[s.quick].rows[k].h - KIND0].mem
+				let e = s.to_elem(mem, given)
+				s.w([s.tag(mem), data, place, e], "set_$($, $, $);")
+			s.line("}")
+	return true
+fn sure_elem(edit s: Em, v: V, k: u32, i: Text) -> Ex:
+	let back = s.refund()
+	let data = s.e([n(s.quicks[s.quick].head), n(k)], "qd$_$")
+	let gaps = s.quicks[s.quick].rows[k].gaps
+	let o = s.quicks[s.quick].rows[k].h - KIND0
+	let t = s.tmp()
+	let kind = s.an.kind(o)
+	if kind.sort == Sort.Ta:
+		let x = elem_of(kind.n)
+		return int(s.e([n(kind.n), data, i], "(i64)get_ta$($, $)"), x) if x.int else dbl(s.e([n(kind.n), data, i], "get_ta$($, $)"), x)
+	let mem = s.laid.elems[o].mem
+	let is = s.laid.elems[o].is.without(UNSET | UNDEF)
+	if mem == Mem.H:
+		s.w([t, data, i], "i32 $ = get_h($, $);")
+		if gaps: s.w([t, back, n(v)], "if (UNLIKELY($ == NO_INT)) { $goto R$; }")
+		return int(s.e([t], "(i64)$"), is.num)
+	if gaps:
+		s.w([t, data, i, t, back, n(v)], "u64 $ = get_v($, $); if (UNLIKELY(!isnum($))) { $goto R$; }")
+		return Ex(e: t, rep: Rep.V, is:)
+	let rep = rep_in(mem)
+	return Ex(e: s.e([s.tag(mem), data, i], "(i64)get_$($, $)" if rep == Rep.I else "get_$($, $)"), rep:, is:)
+
+fn settle_quicks(edit s: Em):                           // takes out the copies that turned out to need more than what was looked at, and puts the tests for the others in place
+	if s.quicks.len == 0: return
+	let old = take(edit s.out)
+	var good: bool[+]
+	for q, k in s.quicks: good.add(is_closed(old[q.start..<(s.quicks[k + 1].start if k + 1 < s.quicks.len else old.len)]))
+	let first = s.quicks[0].start
+	var from = 0
+	while true:
+		let at = index_of(old[from..<first], "/*Q") else: break
+		s.out.add_all(old[from..<from + at])
+		from += at
+		for q, k in s.quicks:
+			var mark: u8[+]
+			add_c(edit mark, [], [n(q.head)], "/*Q$*/")
+			if not starts_with(old[from..<first], mark): continue
+			from += mark.len
+			if good[k]: put_text(edit s.out, s.texts, q.test)
+			break
+	s.out.add_all(old[from..<first])
+	for q, k in s.quicks:
+		if good[k]: s.out.add_all(old[q.start..<(s.quicks[k + 1].start if k + 1 < s.quicks.len else old.len)])
+	s.quicks.cut(0)
+fn is_closed(t: u8[]) -> bool:                          // does a copy only go to blocks and to operations of the loop?
+	if t.len == 0: return false
+	var from = 0
+	while true:
+		let at = index_of(t[from..<t.len], "goto ") else: break
+		from += at + 5
+		if t[from] != 'F' and t[from] != 'L' and t[from] != 'R' or t[from + 1] < '0' or t[from + 1] > '9': return false
+	return not contains(t, "leave_now")
+fn contains(t, x: u8[]) -> bool: return fine(index_of(t, x))
+
+// ---- what the test in front of a copy has to be enough for. `turns` is what C calls qn
+
+law what_is_inside_at_both_ends_is_inside(first, by: i64, turns, len, turn: u32): // sums wrap in C, as the first one can be anything where a turn does not get to it
+	if turns < 3 or turns > 1 << 31 or turn >= turns or by < -FURTHEST or by > FURTHEST or len > 0x7fffffff: return
+	let last = first +% (i64(turns) - 1) * by
+	if first < 0 or first >= len or last < 0 or last >= len: return
+	let x = first + i64(turn) * by
+	assert x >= 0 and x < len
+law turns_are_counted_right(from, to: i64, by: u32, equal: bool):
+	if from < -(1 << 53) or from > 1 << 53 or to < -(1 << 53) or to > 1 << 53 or by < 1 or by > FURTHEST: return
+	let turns = ((to - from + i64(equal)) + i64(by) - 1) / i64(by)
+	if turns < 3 or turns > 1 << 31: return
+	let last = from + (turns - 1) * i64(by)         // the turn after that is the one that ends it
+	assert last < to or equal and last == to
+	assert last + i64(by) > to or not equal and last + i64(by) == to

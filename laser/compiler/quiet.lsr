@@ -1,0 +1,481 @@
+// What comes when nothing changes any more: the training run has seen more than the analysis has found so far, so objects, variables and functions get some of that,
+// one step at a time, and the analysis goes on.
+use map
+use text
+use sort
+use ir
+use number
+use value
+use sets
+use names
+use found
+use look
+use notes
+use same
+use an
+use classes
+use calls
+use general
+use props
+use builtin
+use noted
+
+fn use_notes(p: Program, edit s: An, live: bool[]) -> bool:           // is there anything new?
+	if fill_all(p, edit s): return true
+	var more = noted_fields(p, edit s)
+	if noted_places(p, edit s): more = true
+	if noted_caps(p, edit s): more = true
+	if more or unseen_props(p, edit s, live) or look_again(p, edit s): return true
+	for f in 1..<p.funcs.len:
+		if s.notes.ran[f] and not s.seeded[f] and seed(p, edit s, f, false): more = true
+	if more or unset_globals(p, edit s, live): return true
+	if s.waits.len > 0:                             // one at a time, as each can lead to what others wait for. What the main program waits for comes first
+		let at = s.waits.remove(0)
+		s.flags[at] |= LATE
+		s.queue(s.copy_at(at))
+		return true
+	for f in 1..<p.funcs.len:
+		if s.notes.ran[f] and not s.seeded[f] and seed(p, edit s, f, true): return true
+	return false
+
+// ---- objects
+
+fn fill_all(p: Program, edit s: An) -> bool:            // built-in functions can put more into what they give than the analysis sees
+	var l: Site[+]
+	for e in s.notes.elems.entries: l.add(e.key)
+	for e in s.notes.keys.entries: l.add(e.key)
+	sort(edit l)
+	var more = false
+	for at, i in l:
+		if i > 0 and l[i - 1] == at: continue
+		for sort in [Sort.Arr, Sort.Map, Sort.Set]:
+			let o = s.find(s.at_site(sort, at))
+			if o == NONE or s.filled[o]: continue
+			let elem = s.objs[o].elem
+			let key = s.objs[o].key
+			let x = place_in(s.first, at)
+			fill_in(p, edit s, o, x.f, x.v, false)
+			more = more or s.objs[o].elem != elem or s.objs[o].key != key
+	return more
+// What the training run put into the properties of the objects of a class. The analysis does not see all of that, as some is put there by what only the interpreter
+// does, and an object with something unexpected loses its form.
+fn noted_fields(p: Program, edit s: An) -> bool:
+	var more = false
+	while s.put.len < s.notes.fields.entries.len: s.put.add(false)
+	for i in 0..<s.put.len:
+		let c = s.notes.fields.entries[i].key.class
+		let o = s.find(made(Sort.Inst, c, 0))
+		if s.put[i] or o == NONE or s.objs[o].wild: continue
+		let t = copy(s.notes.fields.entries[i].key.name)
+		let n = field_name(p, edit s, t)
+		if n == NONE: continue
+		let m = in_class(p, s, c, n, false)
+		if m.f != NONE and m.kind != MKind.Method or comes_later(p, s, c, n, true):
+			s.put[i] = true
+			continue
+		let a = noted_in(p, edit s, s.notes.fields.entries[i].value, n) else: continue
+		s.put[i] = true
+		let j = s.prop(o, n)
+		var its = Prop(is: none(), absent: false)
+		if j != NONE:
+			its = s.prop_is(o, j)
+			if s.covers(its.is, a): continue
+		let sure = s.is_old(c) or definite(p, edit s, c, n)
+		s.add_prop(o, n, a, its.absent if j != NONE else not sure)
+		more = true
+	return more
+fn field_name(p: Program, edit s: An, t: u8[]) -> Name: // or NONE. A symbol goes by the place that makes it: `@12:34`
+	let all = Part(from: 0, to: t.len)
+	if not t.is_symbol(all): return s.names.name(t)
+	let k = s.find(made(Sort.Sym, t.number_or(t.piece(Part(from: 1, to: t.len), 0, ':'), 0), t.number_or(t.piece(all, 1, ':'), 0)))
+	if k == NONE or not fixed_symbol(p, s, k): return NONE
+	var name: u8[+]
+	name.add_all(SYMBOL)
+	name.add_number(k)
+	return s.names.name(name)
+fn noted_places(p: Program, edit s: An) -> bool:        // the same for the objects that a place in the program makes
+	var more = false
+	while s.put_in.len < s.notes.places.entries.len: s.put_in.add(false)
+	for i in 0..<s.put_in.len:
+		if s.put_in[i]: continue
+		let o = s.find(made(Sort.Lit, s.notes.places.entries[i].key.class, s.notes.places.entries[i].key.v))
+		if o == NONE or s.objs[o].wild or s.objs[o].general: continue // one that is used as a dictionary has no places of its own
+		let n = s.names.name(s.notes.places.entries[i].key.name)
+		let a = noted_in(p, edit s, s.notes.places.entries[i].value, n) else: continue
+		s.put_in[i] = true
+		let j = s.prop(o, n)
+		let its = s.prop_is(o, j) if j != NONE else Prop(is: none(), absent: true)
+		if j != NONE and s.covers(its.is, a): continue
+		s.add_prop(o, n, a, its.absent)
+		more = true
+	return more
+fn noted_caps(p: Program, edit s: An) -> bool:          // and for what functions capture
+	var more = false
+	while s.taken.len < s.notes.caps.entries.len: s.taken.add(false)
+	for j in 0..<s.taken.len:
+		let k = s.notes.caps.entries[j].key
+		let note = s.notes.caps.entries[j].value
+		let o = s.find(made(Sort.Func, k.f, 0))
+		if s.taken[j] or o == NONE or s.objs[o].wild or k.i >= s.objs[o].caps.len: continue
+		if s.objs[o].caps[k.i].is_none(): continue
+		var a = none()
+		match named(p, edit s, note, false):
+			Is(b): a = b
+			Later: continue
+			Nothing:
+				if not s.notes.list[note].more: continue
+				a = s.any()
+		s.taken[j] = true
+		let old = s.objs[o].caps[k.i]
+		let new = s.join(old, a)
+		if new == old: continue
+		s.objs[o].caps[k.i] = new
+		s.changed(o)
+		more = true
+	return more
+fn noted_in(p: Program, edit s: An, note: u32, n: Name) -> Value or Missing: // what a note says about a property, as far as that is known
+	match named(p, edit s, note, false):
+		Is(a):
+			// Something without a name, such as a function that is built in, has the place where it came from. But not if something that the training run never got to
+			// can put another thing there: each use would then be handed over, where something unknown goes the general way.
+			let b = a.without(UNSET)
+			return b if n < s.vague_names.len and s.vague_names[n] else s.with_names(note, b)
+		Later: pass
+		Nothing:
+			if s.notes.list[note].more: return s.any()
+	return Missing.NotThere
+fn with_names(edit s: An, note: u32, a: Value) -> Value: // what the analysis knows of the value in that place says more than that it is something unknown
+	if s.sets.sorts[a.objs] & ODDS == 0: return a
+	var l = s.picked(a, ~ODDS).objs
+	for i in 0..<s.notes.list[note].objs.len:
+		let x = s.notes.list[note].objs[i]
+		if x.tag != 'X':
+			if is_foreign(x): return a
+			continue
+		if x.a == 0 and x.b == 0: return a
+		var some = 0
+		for c in s.copies_of[x.a]: some = s.sets.union(some, s.vals[s.copies[c].at + x.b].objs)
+		if some == 0 or s.is_any(objects(some)): return a
+		l = s.sets.union(l, some)
+	return a.with_objs(l)
+
+// Properties that the training run has read, although nothing is known to set them: they come from a computed name, or from what the interpreter does. Objects get a
+// place for them, so that they keep their form then.
+fn unseen_props(p: Program, edit s: An, live: bool[]) -> bool:
+	var more = false
+	for is, c in live:
+		if not is or not s.is_new(c, READS): continue
+		s.go_to(c)
+		read f = p.funcs[s.f]
+		for b in f.order:
+			if s.went[s.copies[c].blocks + b] & EXEC == 0: continue
+			for v in f.blocks[b].ins:
+				match f.vals[v].op:
+					SetI:
+						if not s.names_a_set(f, v): continue
+						s.news[c] |= READS // what it finds depends on more than this copy
+						if named_sets(p, edit s, f, v): more = true
+					Get(n):
+						if not s.misses(f, v): continue
+						s.news[c] |= READS
+						if unseen_prop(p, edit s, f, v, n): more = true
+					_: pass
+	return more
+fn misses(s: An, f: Func, v: V) -> bool:                // can this read find nothing, where the training run had something?
+	let is = s.raw(v)
+	if not is.may(UNDEF) or s.is_any(is) or s.flags[s.here + v] & HIDDEN != 0: return false
+	let of = s.raw(f.arg(v, 0))
+	let note = s.notes.seen[s.site(s.f, v)]
+	if of.objs == 0 or s.is_any(of) or s.notes.says_nothing(note): return false
+	return s.notes.list[note].objs.len > 0 or s.notes.list[note].is.bits & ~is.bits != 0
+fn unseen_prop(p: Program, edit s: An, f: Func, v: V, n: Name) -> bool:
+	let at = s.here + v
+	let o = f.arg(v, 0)
+	let of = s.raw(o)
+	let is = s.raw(v)
+	let own = s.notes.list[s.notes.seen[s.site(s.f, v)]].is // only what the note says by itself, as looking up what it names can change what is known about that
+	if s.all_are(of, FUNCS | CLASSES | NATIVES):
+		if not is.only(UNDEF): return false
+		s.flags[at] |= HIDDEN
+		s.queue(s.cur)
+		return true
+	var all = true                                  // of these objects have it
+	for i in 0..<s.many(of): all = all and s.prop(s.at(of, i), n) != NONE
+	var more = false
+	let kinds = own.bits & ~is.bits & ~UNSET
+	if kinds != 0 and not is.only(UNDEF) and s.all_are(of, INSTS | LITS) and all and s.flags[at] & PLACED == 0:
+		s.flags[at] |= PLACED
+		var a = prim(kinds)
+		if kinds & NUM != 0: a.num = own.num
+		for x in s.sets.list(of.objs):
+			if not had(p, edit s, f, o, x, n): continue
+			s.add_prop(x, n, a, true)
+			more = true
+		return more
+	if not is.only(UNDEF) or not s.all_are(of, INSTS) or all: return false
+	match noted(p, edit s, v, false):
+		Is(a):
+			if a.bits & ~is.bits == 0 and a.objs == 0 or s.is_any(a): return false
+			for x in s.sets.list(of.objs):
+				if s.prop(x, n) != NONE or not had(p, edit s, f, o, x, n): continue
+				s.add_prop(x, n, a, true)
+				more = more or s.prop(x, n) != NONE // a dictionary does not get one
+		_: pass
+	return more
+// Whether an object can get a property that only the notes know, where the program uses it as `o`: it was one of those that the training run had there, and its
+// class has nothing else by that name.
+fn had(p: Program, edit s: An, f: Func, o: V, x: O, n: Name) -> bool:
+	let k = s.kind(x)
+	if k.sort == Sort.Inst and in_class(p, s, k.n, n, false).f != NONE: return false
+	var seen: V[+]
+	var todo: V[+] = [o]
+	while todo.len > 0:                             // a value from several places can be whatever it was in each of those
+		let y = todo.pop()
+		if has(seen, y): continue
+		seen.add(y)
+		match f.vals[y].op:
+			Check, Is: todo.add(f.arg(y, 0))
+			Phi:
+				for a in f.args[f.vals[y].from..+f.vals[y].many]: todo.add(a.v)
+			_:
+				let note = s.notes.seen[s.site(s.f, y)]
+				if note == NONE or s.notes.list[note].more:
+					if s.never(s.f, y): continue
+					return true
+				for z in s.notes.list[note].objs:
+					if is_foreign(z): return true
+				let l = known(p, edit s, note)
+				if is_in(l, x): return true
+	return false
+fn names_a_set(s: An, f: Func, v: V) -> bool:           // does the training run know the names that `o[k] = x` had, where the analysis does not?
+	let key = s.raw(f.arg(v, 1))
+	let x = s.raw(f.arg(v, 2))
+	return key.text == NONE and key.may(STR) and not x.is_none() and not s.is_any(x) and s.some_is(s.raw(f.arg(v, 0)), INSTS) and s.notes.names.has(s.site(s.f, f.arg(v, 1)))
+fn named_sets(p: Program, edit s: An, f: Func, v: V) -> bool: // the same for that on instances
+	let i = s.notes.names.find(s.site(s.f, f.arg(v, 1))) else: return false
+	let of = s.raw(f.arg(v, 0))
+	let x = s.raw(f.arg(v, 2))
+	var more = false
+	for o in s.sets.list(of.objs):
+		if s.sort_of(o) != Sort.Inst: continue
+		for j in 0..<s.notes.names.entries[i].value.len:
+			let n = s.names.name(s.notes.names.entries[i].value[j])
+			// What a class has in another way is not a place to put something.
+			if not had(p, edit s, f, f.arg(v, 0), o, n): continue
+			let k = s.prop(o, n)
+			let old = s.prop_is(o, k) if k != NONE else Prop(is: none(), absent: false)
+			if k != NONE and s.covers(old.is, x): continue
+			s.add_prop(o, n, x, true)
+			let now = s.prop(o, n)          // one that can be anything already does not change
+			more = more or now != k or now != NONE and s.prop_is(o, now) != old
+	return more
+
+// ---- values that wait, and functions that nothing is known to call
+
+fn look_again(p: Program, edit s: An) -> bool:          // at what waits for objects that the training run had
+	var more = false
+	for at in take(edit s.waits):
+		let c = s.copy_at(at)
+		let v = at - s.copies[c].at
+		s.go_to(c)
+		read f = p.funcs[s.f]
+		let given = f.is_param(v) or f.vals[v].op == Op.This // that can have been something known before
+		if not s.raw(v).is_none() and not given and not (s.joins and s.said[at].error != 0): continue
+		if s.flags[at] & HELD != 0:             // only what is given to the function can change that
+			s.waits.add(at)
+			continue
+		match noted_now(p, edit s, v, false):
+			Later: s.waits.add(at)
+			_:
+				s.queue(c)
+				more = true
+	return more
+fn seed(p: Program, edit s: An, f: F, last: bool) -> bool: // a copy of a function for the arguments that it got
+	read fun = p.funcs[f]
+	if fun.sort & NEWT != 0 or s.about[f].args or not s.caught(f): return false
+	let any = s.any()
+	var params = table(fun.params, any)
+	var this = any
+	for x, v in fun.vals:
+		var i = NONE
+		match x.op:
+			Param(n): i = n
+			This: pass
+			_: continue
+		if i != NONE and i >= fun.params: continue
+		match named(p, edit s, s.notes.seen[s.site(f, v)], last):
+			Is(a):
+				if i != NONE: params[i] = a.without(UNSET)
+				else: this = a.without(UNSET)
+			Later: return false
+			Nothing: pass
+	let c = s.about[f].first_class
+	if c != NONE and fun.sort & CLASS != 0:
+		if s.class_is[c] == NONE: return false
+		this = s.value_of(made(Sort.Inst, c, 0))
+	// What is left of the arguments comes in an array of the kind made here if all of it fits, else in a list of the interpreter.
+	var rest = none()
+	if s.about[f].rest != NONE:
+		match named(p, edit s, s.notes.seen[s.site(f, s.about[f].rest)], last):
+			Is(a): rest = a.without(UNSET)
+			Later: return false
+			Nothing: rest = s.odd()
+	s.seeded[f] = true
+	if rest.is_none() and s.has_copy(f, this, params): return false
+	var key: Way[+]                                 // calls of the program make another sort of list for what is left of the arguments, so they have copies of their own
+	for a in params: key.add(s.way_of(a, s.about[f].small))
+	key.add(s.way_of_this(this))
+	if not rest.is_none(): key.add(Way.U)
+	let copy = enter(p, edit s, f, key, this, params, rest)
+	s.seeds.add(copy)
+	return true
+fn has_copy(edit s: An, f: F, this: Value, params: Value[]) -> bool: // for all of that?
+	for i in 0..<s.copies_of[f].len:
+		let c = s.copies_of[f][i]
+		let its = s.copies[c].this
+		var fits = s.covers(its, this)
+		for a, j in params:
+			if j >= s.copies[c].params.len: break
+			let old = s.copies[c].params[j]
+			fits = fits and s.covers(old, a)
+		if fits: return true
+	return false
+fn unset_globals(p: Program, edit s: An, live: bool[]) -> bool:       // those that were set in the training run, but here only by something that the interpreter does, get what they had
+	var more = false
+	for is, c in live:
+		if not is or not s.is_new(c, VARIABLES): continue
+		s.go_to(c)
+		read f = p.funcs[s.f]
+		for b in f.order:
+			if s.went[s.copies[c].blocks + b] & EXEC == 0: continue
+			for v in f.blocks[b].ins:
+				match f.vals[v].op:
+					GGet(g):
+						if not s.raw(v).is_none(): continue
+						s.news[c] |= VARIABLES
+						if unset_global(p, edit s, g, v): more = true
+					_: pass
+	return more
+fn unset_global(p: Program, edit s: An, g: u32, v: V) -> bool:
+	if not s.globals[g].is.without(UNSET).is_none(): return false
+	var a = s.literal[g]
+	if a.is_none() and s.notes.has_note(s.site(s.f, v)):
+		let n = s.always_native[g]
+		if n != NONE:
+			let t = s.names.text_of(n)
+			a = s.built_in(t, v)
+			s.said[s.here + v].error = 0
+		else:
+			match noted(p, edit s, v, false):
+				Is(b): a = b
+				_: pass
+	if a.is_none(): return false
+	let old = s.globals[g].is
+	let new = s.join(old, a)
+	s.globals[g].is = new
+	s.work.add_readers(s.of_global, g)
+	return true
+
+// ---- in a program with far too many kinds: when there can be more than the training run had
+
+fn widen_given(p: Program, edit s: An, live: bool[]) -> bool:         // what else arguments can be, now that everything else is known. This comes before anything is given up
+	if not s.joins: return false
+	if s.then != s.objs.len:
+		s.then = s.objs.len
+		var l: C[+]
+		var left: Map[Site, Waiting]
+		var all = take(edit s.not_all)
+		for edit e in all.entries:
+			let many = turned_up(p, edit s, s.notes.seen[e.key])
+			if many > e.value.many: include_all(edit l, e.value.copies)
+			else:
+				let i = left.entry(e.key)
+				left.entries[i].value = take(edit e.value)
+		s.not_all = take(edit left)
+		for c in l: s.queue(c)
+		if l.len > 0: return true
+	var l: Place[+]
+	for i in 0..<s.trusts.entries.len:
+		let at = s.trusts.entries[i].key
+		if s.flags[at] & (WIDE | FAR_OFF | LOADED) != 0: continue
+		let c = s.copy_at(at)
+		let v = at - s.copies[c].at
+		read f = p.funcs[s.copies[c].f]
+		if not f.is_param(v) and f.vals[v].op != Op.This: s.flags[at] |= LOADED
+		if not live[c] or s.flags[at] & LOADED != 0: continue
+		let is = s.vals[at]
+		let all = s.trusts.entries[i].value
+		var more = 0
+		for j in 0..<s.many(all):
+			if not s.holds(is, s.at(all, j)) and not s.unseen(s.at(all, j)): more += 1
+		if is.is_none() or more > 0 and (is.objs == 0 or more <= max(6, s.many(is))): l.add(at) // nothing at all would mean that nobody calls this
+	return s.widen(l)
+fn widen(edit s: An, l: Place[]) -> bool:
+	for at in l:
+		s.flags[at] |= WIDE
+		s.queue(s.copy_at(at))
+	return l.len > 0
+// A property whose noted kinds never turned up can be all that the analysis has: first where nothing is known at all, as that can be what the others wait for.
+fn widen_far(p: Program, edit s: An, live: bool[]) -> bool:
+	var nothing, some: Place[+]
+	for e in s.trusts.entries:
+		let at = e.key
+		if s.flags[at] & WIDE != 0 or s.flags[at] & FAR_OFF == 0: continue
+		let c = s.copy_at(at)
+		if not live[c]: continue
+		let site = s.site(s.copies[c].f, at - s.copies[c].at)
+		let waits = s.not_all.has(site)
+		if s.vals[at].is_none() or s.vals[at].objs == 0 and waits: nothing.add(at)
+		else if waits:
+			var funs = true
+			for x in s.notes.list[s.notes.seen[site]].objs: funs = funs and x.tag == 'F'
+			if not funs: some.add(at)
+	return s.widen(nothing if nothing.len > 0 else some)
+
+// ---- what a trial run could not put where it belonged
+
+fn widen_missed(p: Program, edit s: An) -> bool:        // makes room for what is known by now. Is there anything new?
+	var more = false
+	for i in 0..<s.notes.misses.len:
+		let m = copy(s.notes.misses[i])
+		let o = s.find(m.of) if m.known else NONE
+		if m.done or m.what != 'g' and o == NONE: continue
+		s.notes.misses[i].done = true
+		var odd = m.odd
+		var l: O[+]
+		for k in m.objs:
+			let x = s.find(k)
+			if x == NONE: odd = true
+			else: include(edit l, x)
+		if odd:
+			let x = s.odd()
+			include(edit l, s.at(x, 0))
+		let a = m.is.with_objs(s.these(l).objs)
+		if m.what == 'g':
+			if m.global == NONE: continue
+			let old = s.globals[m.global].is
+			let new = s.join(old, a)
+			if new == old: continue
+			s.globals[m.global].is = new
+			s.work.add_readers(s.of_global, m.global)
+			more = true
+			continue
+		if m.what == 'k':
+			let old = s.objs[o].key
+			let new = s.join(old, a)
+			if new == old: continue
+			s.objs[o].key = new
+			s.changed(o)
+			more = true
+		else if m.what == 'p' and not s.objs[o].is_dict():
+			let n = s.names.name(m.name)
+			let j = s.prop(o, n)
+			let old = s.prop_is(o, j) if j != NONE else Prop(is: none(), absent: true)
+			s.add_prop(o, n, a, old.absent)
+			let now = s.prop(o, n)
+			more = more or now != j or now != NONE and s.prop_is(o, now) != old
+		else:
+			let old = s.objs[o].elem
+			s.add_elem(o, a)
+			more = more or s.objs[o].elem != old
+	return more

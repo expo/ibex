@@ -1,0 +1,170 @@
+// Which values each place in a function still needs, and the register that each is kept in.
+use ir
+use bits
+
+const END = 0xffffffff                                  // the place behind all operations of a block
+const NOWHERE: u16 = 0xffff                             // no register
+
+record Held:                                            // what becomes of a value
+	root: V                                         // the value that this one only knows more about. They share a register
+	b: B                                            // where it is made
+	at: u32
+	takes: u32                                      // how many of its args the interpreter needs
+	join: u32                                       // the one in `joins` that it belongs to, or NONE
+	reg: u16                                        // that of its root is right, see `reg`
+	needed, used: bool                              // has it to be done, and does anybody need the result?
+	over: bool                                      // for a sum: nobody needs its left side any more
+	grows: bool                                     // for a sum: it can put its right side behind the text on the left
+	shut: bool                                      // a text from elsewhere that such a sum can start with. From here on nothing goes behind it, so the first sum makes one of its own
+// Where a value is used, whatever is known about it besides. A phi uses it at the end of the block that it comes from, and `by` is NONE for what ends a block.
+record User: b: B, at: u32, by: V
+record Join:                                            // `s += x` for a variable in a cell or a global
+	old, x: V                                       // what was read from there, and what comes behind it
+	len: u16                                        // the register for how long it was, because x can change s on its way
+record Flow:
+	of: Held[+]                                     // by value
+	users: Rows[User]                               // by root, in the order of the program
+	start: Rows[V]                                  // by block: the roots that are needed from its start on, without its own phis
+	joins: Join[+]
+	regs: u32
+
+fn root(s: Flow, v: V) -> V: return s.of[v].root
+fn reg(s: Flow, v: V) -> u16: return s.of[s.of[v].root].reg
+
+fn step(f: Func, v: V) -> u16:                          // what `x++` or `x--` adds once x is a number. 0: it is neither
+	let Bin(how) = f.vals[v].op else: return 0
+	if how != Bin.Add and how != Bin.Sub: return 0
+	if f.vals[f.arg(v, 0)].op != Op.Un(Un.Numeric) or f.vals[f.arg(v, 1)].op != Op.Num(1): return 0
+	return 1 if how == Bin.Add else 0xffff
+fn takes(f: Func, v: V) -> u32:                         // how many of its args the interpreter needs: nothing has to be compared again for a fact
+	match f.vals[v].op:
+		Is(fact): return 1
+		Bin(how): return 1 if step(f, v) != 0 else 2
+		_: return f.vals[v].many
+
+fn flow_of(f: Func) -> Flow or Refused:
+	var s = Flow()
+	let needed = needed(f, takes)
+	for is, v in needed: s.of.add(Held(root: first_value(f, v), b: NONE, at: 0, takes: takes(f, v), join: NONE, reg: NOWHERE, needed: is, used: false, over: false, grows: false, shut: false))
+	s.find_users(f)
+	s.find_start(f)
+	try s.find_registers(f)
+	return s
+fn find_users(edit s: Flow, f: Func):
+	var all: Row[User][+]
+	for b in f.order:
+		for v, i in f.blocks[b].ins:
+			s.of[v].b = b
+			s.of[v].at = i
+			if not s.of[v].needed: continue
+			read x = f.vals[v]
+			let phi = is_phi(f, v)
+			for a in f.args[x.from..+s.of[v].takes]:
+				s.of[a.v].used = true
+				match x.op:
+					Is: pass                // whoever needs this fact needs the value later on
+					_: all.add(Row(of: s.root(a.v), x: User(b: a.with if phi else b, at: END if phi else i, by: v)))
+		let x = asked(f.blocks[b].term)
+		if x != NONE:
+			s.of[x].used = true
+			all.add(Row(of: s.root(x), x: User(b:, at: END, by: NONE)))
+	s.users = rows(f.vals.len, all)
+fn find_start(edit s: Flow, f: Func):                   // from each use back to where the value is made
+	var seen = table(f.blocks.len, NONE)
+	var todo: B[+]
+	var all: Row[V][+]
+	for h, v in s.of:
+		for u in s.users.items[s.users.from[v]..<s.users.from[v + 1]]:
+			if u.b != h.b: todo.add(u.b)
+		while todo.len > 0:
+			let b = todo.pop()
+			if b == h.b or seen[b] == v: continue
+			seen[b] = v
+			all.add(Row(of: b, x: v))
+			todo.add_all(f.blocks[b].preds)
+	s.start = rows(f.blocks.len, all)
+fn find_registers(edit s: Flow, f: Func) or Refused:    // block by block, after the ones that dominate it
+	var last = table(f.vals.len, 0)                 // where in the block a root is needed for the last time
+	var busy: Bits
+	for b in f.order:
+		read ins = f.blocks[b].ins
+		for v, i in ins:
+			if s.of[v].needed and not is_phi(f, v):
+				for a in f.args[f.vals[v].from..+s.of[v].takes]: last[s.root(a.v)] = i
+		let next = after(f.blocks[b])
+		for t in next.to[0..<next.many]:
+			for r in s.start.items[s.start.from[t]..<s.start.from[t + 1]]: last[r] = END
+			for p in f.blocks[t].ins:
+				if not is_phi(f, p): break
+				if s.of[p].used: last[s.root(from_block(f, p, b))] = END
+		let x = asked(f.blocks[b].term)
+		if x != NONE: last[s.root(x)] = END
+
+		busy.words.cut(0)
+		for r in s.start.items[s.start.from[b]..<s.start.from[b + 1]]: busy.set(s.of[r].reg)
+		var phis = true
+		for v, i in ins:
+			phis = phis and is_phi(f, v)
+			if not s.of[v].needed: continue
+			if is_phi(f, v):
+				if not phis and s.of[v].used: return Refused.LatePhi
+			else:
+				for a, k in f.args[f.vals[v].from..+s.of[v].takes]:
+					let r = s.root(a.v)
+					if last[r] != i: continue
+					busy.unset(s.of[r].reg)
+					if k == 0: s.of[v].over = true
+			if s.root(v) != v: continue
+			let r = s.choose(f, busy, v)
+			s.of[v].reg = u16(r)
+			s.regs = max(s.regs, r + 1)
+			if s.of[v].used: busy.set(r)
+fn choose(s: Flow, f: Func, busy: Bits, v: V) -> u32:
+	match f.vals[v].op:
+		Param(n):
+			if n < 64 and not busy.has(n): return n // a call puts the arguments into the first registers
+		_: pass
+	// Where a phi wants it, or for a phi, where one of its values is
+	for u in s.users.items[s.users.from[v]..<s.users.from[v + 1]]:
+		if u.at == END and u.by != NONE and s.of[u.by].reg != NOWHERE and not busy.has(s.of[u.by].reg): return s.of[u.by].reg
+	if is_phi(f, v):
+		for a in f.args[f.vals[v].from..+f.vals[v].many]:
+			let r = s.reg(a.v)
+			if r != NOWHERE and not busy.has(r): return r
+	for w, i in busy.words:
+		if ~w != 0: return i * 64 + trailing(~w)
+	return busy.words.len * 64
+// Whether anybody needs the result, exactly. An exception leaves a block with what a value was before a Check in there, so what catches it doesn't need the Check.
+// A function that can stop and go on again keeps both.
+fn is_used(f: Func, s: Flow, v: V) -> bool:
+	read h = s.of[v]
+	let caught = f.blocks[h.b].exc
+	if not h.used or h.root == v or caught == NONE or f.sort & (GEN | ASYNC) != 0: return h.used
+	var walk = walk_in(f)
+	walk.begin()
+	for u in s.users.items[s.users.from[h.root]..<s.users.from[h.root + 1]]:
+		if u.by == NONE:
+			if comes_from(f, s, v, asked(f.blocks[u.b].term), u.b, NONE, edit walk): return true
+			continue
+		read x = f.vals[u.by]
+		for a in f.args[x.from..+x.many]:
+			if s.root(a.v) != h.root or u.at == END and a.with != u.b: continue
+			if comes_from(f, s, v, a.v, u.b, s.of[u.by].b if u.at == END else NONE, edit walk): return true
+	while walk.todo.len > 0:
+		let b = walk.todo.pop()
+		for p in f.blocks[b].preds:
+			if p != h.b: walk.visit(p)
+			else if b != caught: return true
+	return false
+fn comes_from(f: Func, s: Flow, v, used: V, b, next: B, edit walk: Walk) -> bool: // `used` is needed in block b, or on the way from there to `next`. Does that need v in its own block? If elsewhere, the walk has to go on from there
+	var at = b
+	var behind = next
+	var x = used
+	while x != v:
+		if x == s.of[v].root: return false
+		at = s.of[x].b
+		behind = NONE
+		x = f.arg(x, 0)
+	if at == s.of[v].b: return behind == NONE or behind != f.blocks[at].exc
+	walk.visit(at)
+	return false

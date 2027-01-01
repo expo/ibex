@@ -1,0 +1,455 @@
+// Defining and deleting properties, listing them, and objects that are closed, sealed or frozen.
+use cage
+use heap
+use dict
+use props
+use forms
+use loop
+use maps
+use runtime
+use names
+use iter as i
+use objects
+use elements
+use sort
+use values
+use layouts
+use orders
+use loosen
+use classes
+use proxies
+
+record Desc:                                            // what to say about a property. has: what of it is said, HAS_…
+	val, get, set: u64
+	has, flags: u8
+	_: u8[6]
+inline fn said(d: Desc, what: u32) -> bool: return d.has & what != 0
+inline fn plain_value(x: u64) -> Desc: return Desc(val: x, get: 0, set: 0, has: HAS_VAL | HAS_RO | HAS_HID | HAS_FIX, flags: 0)
+inline fn only_value(x: u64) -> Desc: return Desc(val: x, get: 0, set: 0, has: HAS_VAL, flags: 0)
+
+// ---- Defining
+
+// What `length` is set to. It is turned into a number twice, as the standard has it.
+fn as_length(edit m: Cage, x: u64) -> f64 or Thrown:
+	var n = try number_of(edit m, x)
+	let first = u32(i64(js_i32(n)) & 0xffffffff)
+	if is_object(edit m, x): n = try number_of(edit m, x)
+	return n if f64(first) == n else fail(edit m, "RangeError: Invalid array length")
+// The `length` of a list, its elements behind that with it. It stops at the last one that has to stay, and says false then.
+fn set_length(edit m: Cage, r0: u32, d: Desc) -> bool or Thrown:
+	var n: f64 = 0
+	var r = r0
+	if said(d, HAS_VAL):
+		n = try as_length(edit m, d.val)
+		r = led_if(edit m, r0)
+	let len = list_long_as(m, r)
+	let to = u32(n) if said(d, HAS_VAL) else len
+	let ruled = m.kinds[head(m, r)].form == EXTRA and high_of(m.h, low(m.h, r, 1), 3) & X_LENRO != 0
+	if said(d, HAS_FIX) and d.flags & F_FIX == 0 or said(d, HAS_HID) and d.flags & F_HID == 0 or said(d, HAS_GET | HAS_SET): return false
+	let fixes = said(d, HAS_RO) and d.flags & F_RO != 0
+	if ruled: return to == len and (not said(d, HAS_RO) or fixes)
+	var stop = to
+	if to < len and m.kinds[head(m, r)].form == EXTRA: stop = last_fixed(m, r, to)
+	if to != len: r = list_to(edit m, r, stop)
+	if fixes:
+		let e = extras(edit m, r)
+		edit w = m.h.b[e +% 28..+4] as u32
+		w |= X_LENRO
+	return stop == to
+fn last_fixed(m: Cage, r, to: u32) -> u32:              // to, or behind the last element that can't be deleted
+	let e = low(m.h, r, 1)
+	var stop = to
+	for i in 0..<high_of(m.h, e, 0):
+		let key = entry(m.h, e, i).key
+		if is_index(key & ~FLAGS) and key & flag(F_FIX) != 0 and at_of(key) >= stop: stop = at_of(key) + 1
+	if high_of(m.h, e, 3) & X_SEALED == 0: return stop
+	var i = min(high_of(m.h, r, 0), list_cap(m, r))
+	while i > stop and element_here(m, r, i - 1) == HOLE: i -= 1
+	return max(i, stop)
+
+// Whether a property that is there may become what is said about it.
+fn s_agrees(m: Cage, o: Own, d: Desc) -> bool:
+	if o.flags & F_FIX == 0: return true
+	if said(d, HAS_FIX) and d.flags & F_FIX == 0 or said(d, HAS_HID) and (d.flags ^ o.flags) & F_HID != 0: return false
+	if o.flags & F_ACC != 0: return not said(d, HAS_VAL | HAS_RO) and (not said(d, HAS_GET) or function_in(d.get) == o.get) and (not said(d, HAS_SET) or function_in(d.set) == o.set)
+	if said(d, HAS_GET | HAS_SET): return false
+	return o.flags & F_RO == 0 or (not said(d, HAS_RO) or d.flags & F_RO != 0) and (not said(d, HAS_VAL) or s_same_value(m, d.val, o.val))
+inline fn chosen(d: Desc, what, f, else_: u32) -> u32: return d.flags & f if said(d, what) else else_
+
+fn define(edit m: Cage, v, key: u64, d: Desc) -> bool or Thrown:
+	var r = body(edit m, v) held by v
+	let what = what_at(m, r)
+	if what == K_PROXY: return try proxy_define(edit m, r, key, d)
+	if (what == K_ARR or what == K_ROW) and key == LENGTH: return try set_length(edit m, r, d)
+	if guess(key == STACK):
+		let x = UNDEFINED if said(d, HAS_VAL | HAS_GET | HAS_SET) else try stack_now(edit m, r)
+		r = stack_own(edit m, led_if(edit m, r), x) held by v
+	var o: Own
+	let had = find_own(edit m, r, key, edit o) == Found.One
+	r = led_if(edit m, r) held by v
+	let pair = said(d, HAS_GET | HAS_SET)
+	if what == K_TA and numbered(m, key) and (not had or pair or said(d, HAS_FIX) and d.flags & F_FIX != 0 or said(d, HAS_HID) and d.flags & F_HID != 0 or said(d, HAS_RO) and d.flags & F_RO != 0): return false
+	if not had:
+		if not can_add(m, r, key): return false
+		let f = chosen(d, HAS_HID, F_HID, F_HID) | chosen(d, HAS_FIX, F_FIX, F_FIX)
+		if pair:
+			let p = s_pair_new(edit m, d.get if said(d, HAS_GET) else UNDEFINED, d.set if said(d, HAS_SET) else UNDEFINED)
+			return try set_key(edit m, r, key, f | F_ACC, text_at(p))
+		let g = f | chosen(d, HAS_RO, F_RO, F_RO)
+		let x = d.val if said(d, HAS_VAL) else UNDEFINED
+		return try set_key(edit m, r, key, g, x) if g != 0 else try add_key(edit m, r, key, x)
+	if not s_agrees(m, o, d): return false
+	let was_pair = o.flags & F_ACC != 0
+	if o.flags & F_FIX != 0 and (was_pair or o.flags & F_RO != 0): return true      // what agrees there is what is there: so for a character of a String
+	let f = chosen(d, HAS_HID, F_HID, o.flags & F_HID) | chosen(d, HAS_FIX, F_FIX, o.flags & F_FIX)
+	if pair or was_pair and not said(d, HAS_VAL | HAS_RO):
+		let get = d.get if said(d, HAS_GET) else text_at(o.get)
+		let set = d.set if said(d, HAS_SET) else text_at(o.set)
+		let p = s_pair_new(edit m, get, set)                // 0 is undefined as a value, and so there is none then
+		return try set_key(edit m, r, key, f | F_ACC, text_at(p))
+	let g = f | chosen(d, HAS_RO, F_RO, F_RO if was_pair else o.flags & F_RO)
+	let x = d.val if said(d, HAS_VAL) else UNDEFINED if was_pair else o.val
+	if g == o.flags: return not said(d, HAS_VAL) or try overwrite(edit m, r, key, x, o.flags)
+	return try set_key(edit m, r, key, g, x)
+fn not_defined(edit m: Cage, v, key: u64, field: bool) -> Thrown:   // field: what the program wrote is a field of a class, or the like
+	ships
+	var o: Own
+	var r = body(edit m, v)
+	if what_at(m, r) == K_PROXY:
+		if trap_refused(edit m, key): return Thrown.Thrown
+		r = led_if(edit m, behind_all(m, r)) held by v
+	let there = find_own(edit m, r, key, edit o) != Found.None
+	if not there and not field and what_at(m, r) == K_TA and numbered(m, key): return fail(edit m, "TypeError: Invalid typed array index")
+	if there or what_at(m, r) == K_TA and numbered(m, key): return fail_key(edit m, "TypeError: Cannot redefine property: ", key, "")
+	return fail_key(edit m, "TypeError: Cannot define property ", key, ", object is not extensible")
+
+// A property like any other, whatever was there.
+pub fn s_create(edit m: Cage, v, key, x: u64) -> bool:
+	held v, key, x
+	let ok = create_key(edit m, v, key, x) else: return true
+	return ok
+fn create_key(edit m: Cage, v, key, x: u64) -> bool or Thrown:
+	let r = body(edit m, v) held by v
+	if head(m, r) -% G_OBJ < G_ERROR - G_OBJ and proto_word(m.h, r) & 7 == 0 and prop_find(m, r, key) < 0:   // errors and boxes can have something that isn't in there
+		s_d_add(edit m, r, key, x)
+		return true
+	return try define(edit m, v, key, plain_value(x))
+pub fn s_create_or_throw(edit m: Cage, v, key, x: u64):
+	held v, key, x
+	let _ = create_strictly(edit m, v, key, x)
+fn create_strictly(edit m: Cage, v, key, x: u64) or Thrown:
+	if not try create_key(edit m, v, key, x): return not_defined(edit m, v, key, true)
+
+// ---- Deleting
+
+fn delete_key(edit m: Cage, v, key: u64) -> bool or Thrown:     // false: it has to stay
+	var r = body(edit m, v) held by v
+	if what_at(m, r) == K_PROXY: return try proxy_delete(edit m, r, key)
+	if key == STACK: r = stack_own(edit m, r, UNDEFINED) held by v
+	let h = head(m, r)
+	let k = m.kinds[h]
+	var o: Own
+	if k.mine != 0:
+		if k.what == K_REC:
+			let s = spot(edit m, h, key)
+			if s.at == NONE: return true
+			let x = slot_value(m.h, r, s.slot)
+			if is_pair(m.h, s.slot, x) and high_of(m.h, at_of(x), 0) & F_FIX != 0: return false
+			if s.slot.absent != 0:
+				lay_down(edit m.h, u64(r) + u64(s.slot.off), s.slot.mem, UNDEFINED)
+				if s.slot.rank != 0: m.h.b[r +% s.slot.rank] = 0
+				return true
+		if k.what == K_DICT:
+			let _ = take_out(edit m, Table(at: r), own_name(edit m, r, key))
+			return true
+		if find_own(edit m, r, key, edit o) == Found.None: return true
+		r = loosened(edit m, led_if(edit m, r)) held by v
+	if find_own(edit m, r, key, edit o) == Found.None: return true
+	if o.flags & F_FIX != 0: return false
+	r = led_if(edit m, r) held by v
+	let what = what_at(m, r)
+	if is_index(key):
+		if what == K_TA: return false
+		if what == K_ARR and element_here(m, r, at_of(key)) != HOLE:
+			let _ = element_put(edit m, r, at_of(key), HOLE)
+			return true
+	let d = table_of_own(edit m, r)
+	let i = prop_find(m, d, key)
+	if i < 0: return false
+	s_d_drop(edit m, d, u32(i))
+	changed(edit m, d)
+	return true
+
+// ---- Listing
+
+// The keys of an object's own properties as a list: first those that are numbers, in order, then the others as they were added, then symbols.
+// mode: KEYS_STR, KEYS_SYM, and KEYS_SHOWN for only those that show up.
+pub fn s_own_keys(edit m: Cage, v: u64, plain mode: u32) -> u32:
+	held v
+	let r = at_of(v) if is_iced(m, v) and m.kinds[head(m, at_of(v))].row != 3 else body(edit m, v)
+	if r == 0: return keys_of_text(edit m, v, mode)
+	let h = head(m, r)
+	let what = what_at(m, r)
+	if what == K_PROXY:
+		let l = proxy_keys(edit m, r, mode) else: return new_list(edit m, 0)      // whoever asks looks how long it is before they look for what was thrown
+		return l
+	let was = m.kinds[was_kind(m, head(m, r)) & 0xfffff] if what == K_ICE else m.kinds[h]
+	if h == G_OBJ or was.what == K_DICT and was.mine != 0:
+		let l = keys_of_table(edit m, r, mode, was.mine != 0)
+		if l != 0: return l
+	let l = s_list_new(edit m, 8)
+	if was.mine != 0 and was.what == K_REC: keys_of_layout(edit m, r, was, mode, l)
+	else if was.mine != 0 and was.what == K_CLASS:
+		if mode & KEYS_STR != 0: keys_of_class(edit m, was, mode & KEYS_SHOWN != 0, l)
+	else: keys_of_other(edit m, r, was.what, mode, l)
+	return l
+fn push_numbers(edit m: Cage, l: u32, plain n: u32):
+	for i in 0..<n:
+		let t = index_text(edit m, i)
+		push(edit m, l, text_at(t))
+fn keys_of_text(edit m: Cage, v: u64, mode: u32) -> u32:
+	let l = s_list_new(edit m, 8)
+	if not is_text(m, v) or mode & KEYS_STR == 0: return l
+	push_numbers(edit m, l, count_of(m, at_of(v)))
+	if mode & KEYS_SHOWN == 0: push(edit m, l, LENGTH)
+	return l
+// Of a dictionary whose names are none of them numbers, in one go. 0: there is one. named: that of a compiled program, whose names stand there as texts and in order.
+fn keys_of_table(edit m: Cage, r, mode: u32, named: bool) -> u32:
+	let n = high_of(m.h, r, 0)
+	let l = s_list_new(edit m, n)
+	let end = keys_to(edit m, r, at_value(l, 2), mode & (KEYS_STR | KEYS_SYM), flag(F_HID) if mode & KEYS_SHOWN != 0 and not named else 0)
+	if end == 0: return 0
+	m.h.b[l +% 4..+4] as u32 = u32((end - at_value(l, 2)) / 8)
+	return l
+fn keys_to(edit m: Cage, r: u32, first: u64, mode: u32, hidden: u64) -> u64:    // where the last one written ends, or 0. hidden: a flag that keeps out what has it
+	let n = high_of(m.h, r, 0)
+	var to = first
+	var symbols = false
+	for i in 0..<n:
+		let key = entry(m.h, r, i).key
+		if key == HOLE: continue
+		if is_index(key & ~FLAGS): return 0
+		let t = at_of(key)
+		if low(m.h, t, 0) > 1: symbols = true
+		else if key & hidden == 0 and mode & KEYS_STR != 0 and not hides(m, text_at(t)):
+			m.h.b[to..+8] as u64 = text_at(t)
+			to += 8
+	if symbols and mode & KEYS_SYM != 0:
+		for i in 0..<n:
+			let key = entry(m.h, r, i).key
+			if key == HOLE or low(m.h, at_of(key), 0) < 2 or key & hidden != 0: continue
+			m.h.b[to..+8] as u64 = text_at(at_of(key))
+			to += 8
+	return to
+fn drawn_sort(w: u8) -> u8: return 3 if w & 31 == 31 else w & 3 if w & 3 < 3 else 0      // 0 a text, 1 a symbol, 2 a hole, 3 a number
+fn is_listed(w, sort: u8, mode: u32, shown: bool) -> bool: return drawn_sort(w) == sort and not (shown and w >= 128) and mode & (KEYS_SYM if sort == 1 else KEYS_STR) != 0
+law keys_in_their_order(edit m: Cage, what: u8[], mode, plain at: u32, shown: bool):
+	if what.len > 12 or at >= what.len: return
+	m.h.b[4096..+32] as Dict = Dict(hdr: G_OBJ, len: what.len, cap: 16, data: Entries(at: 4128), live: what.len, proto: 0, slot: 0, inner: 0)
+	var before: u32 = 0
+	var texts: u32 = 0
+	var numbers = false
+	let mine = drawn_sort(what[at])
+	for w, i in what:
+		let t = 8192 + i * 16
+		m.h.b[t..+16] as u32[4] = [G_SYM if drawn_sort(w) == 1 else 0, 3, 'a', 0]
+		m.h.b[4128 + i * 16..+16] as Ent = Ent(key: HOLE if drawn_sort(w) == 2 else (index(i) if drawn_sort(w) == 3 else text_at(t)) | (flag(F_HID) if w >= 128 else 0), val: 0)
+		numbers = numbers or drawn_sort(w) == 3
+		if is_listed(w, 0, mode, shown): texts += 1
+		if i < at and is_listed(w, mine, mode, shown): before += 1
+	let end = keys_to(edit m, 4096, 16384, mode, flag(F_HID) if shown else 0)
+	assert (end == 0) == numbers
+	if numbers or mine > 1 or not is_listed(what[at], mine, mode, shown): return
+	let place = 16384 + u64(before + (texts if mine == 1 else 0)) * 8
+	assert place < end and m.h.b[place..+8] as u64 == text_at(8192 + at * 16)
+fn keys_of_layout(edit m: Cage, r: u32, k: Kind, mode, l: u32):
+	let shown = mode & KEYS_SHOWN != 0
+	if k.sub == 2:
+		if mode & KEYS_STR != 0: ask_lacks(edit m, "listing the properties of an object with a lot of them that come and go")
+		return
+	var order: u8[256]
+	let n = order_in(edit m, r, edit order) if k.sub != 0 else k.n
+	if mode & KEYS_STR != 0:
+		if not shown and k.id == P_ERR: push(edit m, l, STACK)  // it comes first
+		for i in 0..<n:
+			let s = slot_at(m, k.slots +% (order[i & 255] if k.sub != 0 else i))
+			if s.name == T_xiterator and k.form != FORMED or low(m.h, s.name, 0) > 1 or hides(m, text_at(s.name)): continue
+			let x = slot_value(m.h, r, s)
+			let there = not (shown and high_of(m.h, at_of(x), 0) & F_HID != 0) if is_pair(m.h, s, x) else has_slot(m.h, r, s, x)
+			if there and not (shown and k.id == P_ERR and s.name == T_message): push(edit m, l, text_at(s.name))
+	if mode & KEYS_SYM != 0:
+		for i in 0..<n:
+			let s = slot_at(m, k.slots +% (order[i & 255] if k.sub != 0 else i))
+			let x = slot_value(m.h, r, s)
+			if low(m.h, s.name, 0) > 1 and (is_pair(m.h, s, x) or has_slot(m.h, r, s, x)): push(edit m, l, text_at(s.name))
+inline fn of_any(key: u64) -> bool: return key == LENGTH or key == NAME or key == PROTOTYPE     // what every class has
+fn keys_of_class(edit m: Cage, k: Kind, shown: bool, l: u32):
+	if not shown:
+		let d = class_home(edit m, k.id)
+		push_sorted(edit m, d, d, 0, false, false, l)
+		push(edit m, l, LENGTH)
+		push(edit m, l, NAME)
+		push(edit m, l, PROTOTYPE)
+		for i in 0..<high_of(m.h, d, 0):
+			let key = entry(m.h, d, i).key & ~FLAGS
+			if key != HOLE and not is_index(key) and low(m.h, at_of(key), 0) < 2 and not hides(m, key) and not of_any(key): push(edit m, l, key)
+	for i in 0..<k.n:
+		let s = slot_at(m, k.slots +% i)
+		let key = text_at(s.name)
+		if ask_static(m, s.off) != UNDEFINED and not hides(m, key) and (shown or not of_any(key)): push(edit m, l, key)
+fn keys_of_other(edit m: Cage, r: u32, what: u8, mode, l: u32):
+	let shown = mode & KEYS_SHOWN != 0
+	let names = mode & KEYS_STR != 0
+	var d = table_of_own(edit m, r)
+	if d == 0 and not shown and (what == K_FUNC or what == K_NATIVE or what == K_BOUND): d = extras(edit m, r)
+	let len = high_of(m.h, d, 0) if d != 0 else 0
+	let s = text_in_box(m, d) if d != 0 else 0
+	let list = what == K_ARR or what == K_ROW
+	if names:
+		var apart = false                                   // numbers in the dictionary, which come between the others
+		for i in 0..<len: apart = apart or is_index(entry(m.h, d, i).key & ~FLAGS) and not (shown and entry(m.h, d, i).key & flag(F_HID) != 0)
+		let n = list_long_as(m, r) if list else high_of(m.h, r, 0) if what == K_TA else count_of(m, s) if s != 0 else 0
+		if apart: push_sorted(edit m, r, d, n, list, shown, l)
+		else if not list: push_numbers(edit m, l, n)
+		else:
+			for i in 0..<list_end(m, r, n):
+				if element_here(m, r, i) == HOLE: continue
+				let t = index_text(edit m, i)
+				push(edit m, l, text_at(t))
+		if not shown and (list or s != 0): push(edit m, l, LENGTH)
+		if not shown and what == K_RE: push(edit m, l, text_at(T_lastIndex))
+	if d == 0: return
+	// What Node puts first in an error. A program that takes it away and puts it back finds it last there.
+	let first = prop_find(m, d, STACK) if names and low(m.h, d, 0) == G_ERROR else -1
+	if first >= 0 and not (shown and entry(m.h, d, u32(first)).key & flag(F_HID) != 0) or first < 0 and names and not shown and stack_apart(m, d): push(edit m, l, STACK)
+	for symbols in 0..<2:
+		if mode & (KEYS_SYM if symbols == 1 else KEYS_STR) == 0: continue
+		for i in 0..<len:
+			let key = entry(m.h, d, i).key
+			if key == HOLE or i64(i) == first or is_index(key & ~FLAGS) or shown and key & flag(F_HID) != 0: continue
+			let t = text_at(at_of(key))
+			if (low(m.h, at_of(t), 0) > 1) == (symbols == 1) and (symbols == 1 or not hides(m, t)): push(edit m, l, t)
+// The numbers of an object that has some in its dictionary, too.
+fn push_sorted(edit m: Cage, r, d, plain n: u32, list, shown: bool, l: u32):
+	var all: u32[+]
+	for i in 0..<list_end(m, r, n) if list else n:
+		if not list or element_here(m, r, i) != HOLE: all.add(i)
+	for i in 0..<high_of(m.h, d, 0):
+		let key = entry(m.h, d, i).key
+		if is_index(key & ~FLAGS) and not (shown and key & flag(F_HID) != 0): all.add(at_of(key))
+	sort(edit all)
+	for i in all:
+		let t = index_text(edit m, i)
+		push(edit m, l, text_at(t))
+
+// ---- Closed, sealed and frozen
+
+pub fn s_prevent(edit m: Cage, v: u64) -> bool:
+	held v
+	let ok = prevent(edit m, v) else: return true
+	return ok
+fn prevent(edit m: Cage, v: u64) -> bool or Thrown:     // no new properties from now on. false: a proxy didn't want that
+	if is_iced(m, v): return true
+	let r = body(edit m, v) held by v
+	if what_at(m, r) == K_PROXY: return try proxy_prevent(edit m, r)
+	let d = extras(edit m, r)
+	if d == 0:
+		ask_lacks(edit m, "Object.preventExtensions on this kind of object")
+		return false
+	edit w = m.h.b[d +% 20..+4] as u32
+	w |= F_NOEXT
+	return true
+inline fn inner(heap: Heap, d: u32) -> u32: return high_of(heap, d, 3)
+fn fix_all(edit m: Cage, d: u32, frozen: bool):         // each property that has a name anyone can see
+	for i in 0..<high_of(m.h, d, 0):
+		edit e = m.h.b[high_of(m.h, d, 1) +% i *% 16..+16] as Ent
+		if e.key == HOLE or hides(m, e.key & ~FLAGS): continue
+		e.key |= flag(F_FIX | F_RO) if frozen and e.key & flag(F_ACC) == 0 else flag(F_FIX)
+// Object.seal and Object.freeze. false: a proxy didn't want that.
+pub fn s_make_fixed(edit m: Cage, v: u64, frozen: bool) -> bool:
+	held v
+	let ok = make_fixed(edit m, v, frozen) else: return true
+	return ok
+fn make_fixed(edit m: Cage, v: u64, frozen: bool) -> bool or Thrown:
+	if is_iced(m, v) or frozen and thing(v) and ice(edit m, at_of(v)): return true
+	let bits_ = X_SEALED | X_FROZEN if frozen else X_SEALED
+	let r0 = body(edit m, v) held by v
+	if head(m, r0) == G_OBJ and inner(m.h, r0) & (X_FROZEN if frozen else X_SEALED) != 0: return true
+	let far = what_at(m, r0) == K_PROXY
+	if not try prevent(edit m, v): return false
+	if far:
+		try fix_through(edit m, v, frozen)
+		return true
+	let r = body(edit m, v) held by v
+	let d = extras(edit m, r) held by v
+	if stack_apart(m, d):
+		let x = try stack_text(edit m, d)
+		let _ = stack_own(edit m, d, x)
+	let what = what_at(m, r)
+	if what == K_RE and frozen: m.h.b[r +% 28..+4] as u32 = 1
+	if what == K_TA and high_of(m.h, r, 0) != 0:        // its elements stay as they are
+		return fail(edit m, "TypeError: Cannot freeze array buffer views with elements") if frozen else fail(edit m, "TypeError: Cannot seal array buffer views with elements")
+	edit w = m.h.b[d +% 28..+4] as u32
+	if what == K_ARR: w |= bits_ | X_LENRO if frozen else bits_
+	else if head(m, r) == G_OBJ: w |= bits_
+	fix_all(edit m, d, frozen)
+	if frozen and proto_word(m.h, d) & (F_PROTO | F_REALM) != 0: has_say(edit m.h)
+	changed(edit m, d)
+	return true
+fn fix_through(edit m: Cage, v: u64, frozen: bool) or Thrown:   // what a proxy stands for, one property after the other
+	let l = s_own_keys(edit m, v, KEYS_STR | KEYS_SYM)
+	if threw(m): return Thrown.Thrown
+	with m.hold(text_at(l)):
+		for i in 0..<count_of(m, l):
+			let key = (try known_key(edit m, word(m.h, high_of(m.h, l, 1), i))) held by l
+			var d = Desc(val: 0, get: 0, set: 0, has: HAS_FIX, flags: F_FIX)
+			if frozen:
+				var o: Own
+				let r = body(edit m, v) held by v
+				if not try look_own(edit m, r, key, edit o): continue
+				if o.flags & F_ACC == 0:
+					d.has = HAS_FIX | HAS_RO
+					d.flags = F_FIX | F_RO
+			if not try define(edit m, v, key, d): return not_defined(edit m, v, key, false)
+// What compiled code has for Object.freeze. false: it isn't so easy.
+pub fn s_q_freeze(edit m: Cage, x: u64) -> bool:
+	held x
+	if ice(edit m, at_of(x)): return true
+	let what = what_at(m, at_of(x))
+	if what == K_SYM or what == K_BIG: return true      // no objects, and compiled code only knows that they aren't texts
+	if what == K_PROXY or what == K_LAZY or ask_near_stack(m): return false
+	let ok = make_fixed(edit m, x, true) else: return true
+	if not ok:
+		let _ = fail(edit m, "TypeError: Cannot freeze")
+	return true
+
+pub fn s_is_fixed(edit m: Cage, v: u64, frozen: bool) -> bool:
+	held v
+	let ok = is_fixed(edit m, v, frozen) else: return true
+	return ok
+fn is_fixed(edit m: Cage, v: u64, frozen: bool) -> bool or Thrown:
+	if is_iced(m, v): return true
+	let r = body(edit m, v) held by v
+	let usual = head(m, r) == G_OBJ
+	if usual and inner(m.h, r) & (X_FROZEN if frozen else X_SEALED) != 0: return true
+	if try extensible(edit m, v): return false
+	// What is all in one place needs no list of names.
+	let want = X_FROZEN | X_LENRO if frozen else X_SEALED
+	let d = r if usual else low(m.h, r, 1) if m.kinds[head(m, r)].form == EXTRA and inner(m.h, low(m.h, r, 1)) & want == want else 0
+	if d != 0:
+		for i in 0..<high_of(m.h, d, 0):
+			let key = entry(m.h, d, i).key
+			if key == HOLE or key & flag(F_FIX) != 0 and (not frozen or key & flag(F_ACC | F_RO) != 0): continue
+			if not hides(m, key & ~FLAGS): return false
+		edit w = m.h.b[d +% 28..+4] as u32
+		if usual: w |= X_SEALED | X_FROZEN if frozen else X_SEALED      // next time nobody has to look
+		return true
+	let l = s_own_keys(edit m, v, KEYS_STR | KEYS_SYM)
+	if threw(m): return Thrown.Thrown
+	with m.hold(text_at(l)):
+		for i in 0..<count_of(m, l):
+			let key = (try known_key(edit m, word(m.h, high_of(m.h, l, 1), i))) held by l
+			var o: Own
+			let now = body(edit m, v) held by v
+			if try look_own(edit m, now, key, edit o) and (o.flags & F_FIX == 0 or frozen and o.flags & (F_ACC | F_RO) == 0): return false
+	return true

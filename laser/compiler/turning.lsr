@@ -1,0 +1,293 @@
+// Generators and asynchronous functions in compiled code. What they do before they become one is up to the interpreter. From there on, one that stops puts its values where the
+// interpreter would have them, so that either of the two can go on with it, and each stop is a chance to get back into compiled code.
+use builtins
+use say_conv
+use say_hand
+use say_fits
+use say_ask
+use say
+use quick
+use both
+use map
+use ir
+use number
+use value
+use found
+use an
+use look
+use flow
+use code
+use laid
+use em
+use conv
+use fields
+use going
+use live
+use plans
+use fits
+use hand
+use gc
+use single
+use body
+
+fn is_step(op: Op) -> bool:                             // is it a step of an iterator, which runs something of the program?
+	match op:
+		AsyncIter, IterRec, IterCall: return true
+		_: return false
+fn is_turn(f: Func, v: V) -> bool:                      // is an operation translated here? Waiting outside of an asynchronous function is something else
+	match f.vals[v].op:
+		AsyncIter, IterRec, IterCall, Resumed, Missing, IterRes: return true
+		Await, Yield: return stops(f)
+		_: return false
+record Begin:                                           // where a function becomes a generator, and the blocks that it can get to from there
+	b: B                                            // NONE if it doesn't
+	v: V
+	within: bool[+]
+fn begin_of(f: Func) -> Begin:
+	if stops(f):
+		for b in f.order:
+			for v in f.blocks[b].ins:
+				match f.vals[v].op:
+					Gen: return Begin(b:, v:, within: reach_from(f, [b]))
+					_: pass
+	return Begin(b: NONE, v: NONE)
+fn reach_from(f: Func, from: B[]) -> bool[+]:           // the blocks that a function can get to from one of these
+	var is = table(f.blocks.len, false)
+	var todo = copy(from)
+	while todo.len > 0:
+		let b = todo.pop()
+		if is[b]: continue
+		is[b] = true
+		let l = after(f.blocks[b])
+		todo.add_all(l.to[0..<l.many])
+	return is
+
+fn comes_back(edit s: Em, p: Program, v: V) -> bool:    // can compiled code take a value back from the interpreter?
+	let a = s.in_use(v)
+	if a.is_none() or a.may(STR) and s.peeks(v): return false
+	for i in 0..<s.an.many(a):
+		if s.is_borrowed(s.an.at(a, i)): return false
+	if p.funcs[s.f].vals[v].op != Op.IterOpen or not s.some_map(a): return true
+	return s.is_asked(v) and not s.goes_over(p, v)
+fn all_come_back(edit s: Em, p: Program, l: Some) -> bool:
+	for i in l.from..<l.to:
+		if not s.comes_back(p, s.live.items[i]): return false
+	return true
+fn goes_back_to(edit s: Em, there: bool) -> Text: return s.two([n(s.c), n(s.cur)], "G$_$", "@g$_$") if there else n(0)
+fn puts_reg(edit s: Em, r: u16, x: Text):               // a value as the interpreter would have it in that register, while the function waits
+	if s.say.speaks: s.say_line([s.say.gs, n(40 + r * 8), x], "put64(edit m.h, $, $, $)")
+	else: s.w([n(r), x], "S_[$] = $;")
+fn stop_with(edit s: Em, p: Program, why: u32, e: Text): // stops at the current operation: with a value to hand out (1), one to wait for (2), or what another generator gave (3)
+	let v = s.cur
+	var regs: u16[+]
+	let l = s.live.after[v]
+	s.choose_regs(l, edit regs)
+	let given = s.say_held(Rep.V, e) if s.say.speaks else e
+	if not s.say.speaks: s.w([e], "{ u64 y_ = $, *S_ = GS(gs)->regs;")
+	for r in regs:
+		let x = s.put_aside_in(p, s.tails.at[r])
+		s.tails.at[r] = NONE
+		s.puts_reg(r, x)
+	let at = s.goes_back_to(s.all_come_back(p, l))
+	if s.say.speaks:
+		s.say_line([n(s.hand.code.places[s.f].to[v]), at, n(why)], "rt_stops(edit m, gs, $, $, $)")
+		return s.say_return(given)
+	s.w([n(s.hand.code.places[s.f].to[v]), at, n(why)], "GS(gs)->pc = $; GS(gs)->at = $; X.yield = $; RETURN y_; }")
+fn begin_waiting(edit s: Em, p: Program):                       // makes what an asynchronous function keeps its values in while it waits, and runs it up to its first stop
+	let v = s.cur
+	let gs = s.say.gs
+	if s.say.speaks: s.say_def(gs, Rep.R, s.e([n(s.f)], "rt_gen_new(edit m, $)"))
+	else: s.w([n(s.f)], "{ u32 gs = gen_new($); u64 *S_ = GS(gs)->regs; (void)S_;")
+	var regs: u16[+]
+	for i in s.live.after[v].from..<s.live.after[v].to:
+		let x = s.live.items[i]
+		let r = s.flows[s.f].reg(x)
+		if is_among(regs, r): continue
+		let e = s.put_aside_in(p, x)
+		s.puts_reg(r, e)
+		regs.add(r)
+	let ret = s.an.copies[s.c].gives
+	var there = false
+	for g in s.hand.gos: there = there or g.c == s.c and g.v == v
+	if s.say.speaks:
+		s.say_line([s.say.gs, n(s.hand.code.places[s.f].to[v]), s.goes_back_to(there)], "rt_waits(edit m, $, $, $)")
+		let r = s.tmp()
+		s.say_def(r, Rep.V, s.e([s.say.gs], "rt_async_call(edit m, $)"))
+		let over = s.say_rare(s.t("(unwound(m.h) != 0)"))
+		s.comes_out(p)
+		s.say_end(over)
+		return s.say_return(s.conv(Ex(e: r, rep: Rep.V, is: ret), s.rep(ret)))
+	let e = s.conv(Ex(e: s.t("r_"), rep: Rep.V, is: ret), s.rep(ret))
+	s.w([n(s.hand.code.places[s.f].to[v]), s.goes_back_to(there), e], "GS(gs)->pc = $; GS(gs)->at = $; u64 r_ = async_call(gs); if (UNLIKELY(X.unwind)) goto out; RETURN $; }")
+	s.leaves = true
+fn take_back(edit s: Em, p: Program, l: Some, shut: bool) -> GoAt: // the values that are needed from here on, out of the registers of the interpreter
+	var g = GoAt(c: s.c, v: s.cur, pc: 0)
+	for i in l.from..<l.to:
+		let x = s.live.items[i]
+		let r = s.flows[s.f].reg(x)
+		let is = s.in_use(x)
+		// Compiled code knows without these what a function belongs to.
+		if not shut or not is_own_function(p.funcs[s.f].vals[x].op):
+			let fit = s.fit_shut(is) if shut else s.fit(is)
+			var had = fit == 0
+			for y, k in g.regs: had = had or y == r and g.fits[k] == fit
+			if not had:
+				g.regs.add(r)
+				g.fits.add(fit)
+		if s.reps[x] == Rep.Z: continue
+		let e = s.conv(Ex(e: s.two([n(r * 8 + (0 if s.looping else 40) if s.say.speaks else r)], "S_[$]", "at64(m.h, regs, $)" if s.looping else "at64(m.h, gs, $)"), rep: Rep.V, is:), s.reps[x])
+		if s.say.speaks: s.say_def(Text.Var(x), s.reps[x], e)
+		else: s.w([n(x), e], "v$ = $;")
+		let k = s.roots[s.flows[s.f].root(x)]
+		if k != NONE: s.keep_in(k, s.raw_ex(x))
+	return g
+fn is_own_function(op: Op) -> bool:
+	match op:
+		Active, Home, Newt: return true
+		_: return false
+fn goes_on(edit s: Em, p: Program):                     // where the function goes on after the current operation
+	let v = s.cur
+	let l = s.live.after[v]
+	s.say.woke = s.say.out.len
+	s.say.fresh = s.say.cells.len
+	s.say.comes = s.all_come_back(p, l)
+	if not s.say.comes and s.say.speaks: return
+	if not s.say.comes: return s.line("__builtin_unreachable();")
+	if not s.say.speaks: s.w([n(v)], "r$: { u64 *S_ = GS(gs)->regs;")
+	var g = s.take_back(p, l, true)
+	if not s.say.speaks: s.line("}")
+	g.pc = s.hand.code.places[s.f].to[v]
+	s.hand.gos.add(take(edit g))
+	s.goes_on.add(v)
+fn turn(edit s: Em, p: Program, out: Value):
+	let v = s.cur
+	read f = p.funcs[s.f]
+	let used = s.live.used[v]
+	let ret = s.fit(out) if used else 0
+	match f.vals[v].op:
+		Await: s.stops_here(p, 2, ret, out)
+		Yield(plain): s.stops_here(p, 3 if plain else 1, ret, out)
+		Resumed: s.set_val(v, bool_of(s.t("(mode == 2)" if s.say.speaks else "(mode == GO_RETURN)")), p)
+		Missing: s.set_val(v, bool_of(s.e([s.put_aside_in(p, f.arg(v, 0))], "($ == HOLE)")), p)
+		IterRes:
+			let x = s.put_aside_in(p, f.arg(v, 0))
+			if s.say.speaks:
+				let bad = s.say_rare(s.e([x], "(not rt_is_object(m, $))"))
+				s.say_line([n(s.hand.code.places[s.f].from[v] << 1 | 1), x], "rt_it_bad(edit m, $, $)")
+				s.comes_out(p)
+				s.say_end(bad)
+			else: s.w([x, n(s.hand.code.places[s.f].from[v] << 1 | 1), x], "if (UNLIKELY(!is_object($))) { X.pc = $; it_bad($); goto out; }")
+			s.leaves = true
+		_:
+			let what = s.step_name(f.vals[v].op)
+			let t = s.tmp()
+			let x = s.put_aside_in(p, f.arg(v, 0))
+			let y = s.put_aside_in(p, f.arg(v, 1)) if f.vals[v].many > 1 else s.t("HOLE")
+			let site = s.hand_new(p, ret)
+			if s.say.speaks:
+				s.say_def(t, Rep.V, s.e([what, x, y, n(site)], "rt_it_op(edit m, $, $, $, $)"))
+				match s.say_came_back(p):
+					Fine: pass
+					Failed: s.say.stuck = true
+				s.leaves = true
+				if used: s.set_val(v, Ex(e: t, rep: Rep.V, is: out), p)
+				return
+			s.w([t, what, x, y, n(site)], "u64 $ = it_op($, $, $, $); if (UNLIKELY(X.unwind)) { if (X.unwind != 3) goto out; X.unwind = 0;")
+			s.hand_over(s.t("X.result"), p)
+			s.line("}")
+			s.leaves = true
+			if used: s.set_val(v, Ex(e: t, rep: Rep.V, is: out), p)
+fn step_name(edit s: Em, op: Op) -> Text:
+	match op:
+		IterRec: return s.t("3" if s.say.speaks else "IT_REC")
+		AsyncIter: return s.t("4" if s.say.speaks else "IT_ASYNC")
+		IterCall(what): return n(what)
+		_: return Text.None
+fn stops_here(edit s: Em, p: Program, why, ret: u32, out: Value):
+	let v = s.cur
+	let x = s.put_aside_in(p, p.funcs[s.f].arg(v, 0))
+	s.stop_with(p, why, x)
+	s.goes_on(p)
+	if s.say.speaks:
+		let thrown = s.say_rare(s.t("(mode == 1)"))
+		s.say_line([n(s.line)], "rt_thrown(edit m, $, sent)")
+		s.comes_out(p)
+		s.say_end(thrown)
+	else: s.w([n(s.line)], "if (UNLIKELY(mode == GO_THROW)) { X.unwind = 1; X.what = NULL; X.exc = sent; X.line = $; goto out; }")
+	s.leaves = true
+	if not s.live.used[v]: return
+	let sent = s.t("sent")
+	if ret != 0 and s.say.speaks:
+		let odd = s.say_rare(s.not_so(s.say_fits(sent, v, ret)))
+		match s.say_hand_over(sent, p):
+			Fine: pass
+			Failed: s.say.stuck = true
+		s.say_end(odd)
+	else if ret != 0:
+		s.w([s.fits(sent, v, ret)], "if (UNLIKELY(!$)) {")
+		s.hand_over(sent, p)
+		s.line("}")
+	s.set_val(v, Ex(e: sent, rep: Rep.V, is: out), p)
+fn go_signature(edit s: Em) -> Text: return s.e([n(s.c)], "static u64 go$(u32 gs, u64 sent, u32 mode, u32 at)")
+fn go_head(edit s: Em) -> Text:                         // the start of the C function: it goes on where the generator has stopped
+	var l: Text[+]
+	for v in s.goes_on: l.add(s.e([n(v), n(v)], "case $: goto r$; "))
+	return s.e([s.listed(l, "")], "  switch (at) { $default: __builtin_unreachable(); }\n")
+
+// ---- an `await Promise.resolve(x)`
+
+record Resolved:                                        // the wait for it, or NONE, and what it is
+	v: V
+	e: Text
+	simple: bool                                    // it is no object
+fn resolved(edit s: Em, p: Program, l: V[]) -> Resolved: // is that what comes next, and does nobody else use what is in between?
+	let no = Resolved(v: NONE, e: Text.None, simple: false)
+	read f = p.funcs[s.f]
+	let Native(name) = f.vals[l[0]].op else: return no
+	if not s.an.name_is(name, "Promise") or l.len < 4: return no
+	let checks = is_check(f, l[1]) and f.arg(l[1], 0) == l[0]
+	var at = 2 if checks else 1
+	let from = l[at - 1]
+	let Get(method) = f.vals[l[at]].op else: return no
+	let get = l[at]
+	if f.arg(get, 0) != from or not s.an.name_is(method, "resolve"): return no
+	at += 1
+	var lit = NONE                                  // something written in the program
+	var e = Text.None
+	if at < l.len:
+		e = s.written(f.vals[l[at]].op)
+		if e != Text.None:
+			lit = l[at]
+			at += 1
+	if at + 1 >= l.len: return no
+	let call = l[at]
+	let wait = l[at + 1]
+	read a = f.args[f.vals[call].from..+f.vals[call].many]
+	if f.vals[call].op != Op.Call or a[0].v != get or a[1].v != from or a.len > 3 or a.len == 3 and a[2].how == How.Spread: return no
+	if f.vals[wait].op != Op.Await or f.arg(wait, 0) != call or not is_turn(f, wait) or s.in_use(wait).is_none(): return no
+	if uses_in(f, l[0]) != (1 if checks else 2) or uses_in(f, get) != 1 or uses_in(f, call) != 1 or checks and uses_in(f, from) != 2: return no
+	if a.len == 2: return Resolved(v: wait, e: s.two([], "UNDEFV", "UNDEFV"), simple: true)
+	if lit != NONE: return Resolved(v: wait, e:, simple: true) if lit == a[2].v else no
+	return Resolved(v: wait, e: s.put_aside_in(p, a[2].v), simple: s.in_use(a[2].v).objs == 0)
+fn uses_in(f: Func, v: V) -> u32:                       // how often something uses it, wherever that is
+	var many = 0
+	for x in f.vals:
+		for a in f.args[x.from..+x.many]: many += u32(a.v == v)
+	for b in f.blocks: many += u32(asked(b.term) == v)
+	return many
+fn written(edit s: Em, op: Op) -> Text:                 // what stands in the program, as a value, or nothing
+	if s.say.speaks:
+		match op:
+			Undef: return s.say_const(prim(UNDEF), Rep.V)
+			Null: return s.say_const(prim(NULL), Rep.V)
+			Bool(is): return s.say_const(prim(TRUE if is else FALSE), Rep.V)
+			Num(x): return s.say_const(num(just(x)), Rep.V)
+			Str(name): return s.say_const(string(name), Rep.V)
+			_: return Text.None
+	match op:
+		Undef(hole): return s.t("UNDEFV")
+		Null: return s.t("NULLV")
+		Bool(is): return s.t("VBOOL(1)" if is else "VBOOL(0)")
+		Num(x): return s.e([s.as_double(x)], "bits($)")
+		Str(name): return s.e([n(s.str_const(name))], "REF($u)")
+		_: return Text.None

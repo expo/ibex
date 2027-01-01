@@ -1,0 +1,188 @@
+// Text that grows. `s += x` can put x behind s without a copy of s if nothing else can see the old text any more. For a variable of the
+// running function that shows here. For one in a cell or a global the interpreter keeps track of it, where s is set.
+use ir
+use flow
+use map
+
+// Methods of texts that give a piece of the text or say something about it, so that nothing holds the text afterwards.
+// If the program changes one of them, no text grows in place from then on (grow_stop in object.c).
+const PIECES: u8[12][12] = ["slice", "substring", "substr", "charAt", "at", "charCodeAt", "codePointAt", "endsWith", "startsWith", "includes", "indexOf", "lastIndexOf"]
+record Known:                                           // the names that this has to know, or NONE
+	length: Name
+	pieces: Name[12]
+fn known(p: Program) -> Known:
+	var k: Known
+	k.length = p.names.find("length") else: NONE
+	for x, i in PIECES:
+		var n = x.len
+		while x[n - 1] == 0: n -= 1
+		let name = p.names.find(x[0..<n]) else: NONE
+		k.pieces[i] = name
+	return k
+
+fn fixed(op: Op) -> bool:
+	match op:
+		Str, Num, Undef, Null, Bool: return true
+		_: return false
+fn far(op: Op) -> bool:                                 // does it come from elsewhere: from a variable, a property or a call?
+	match op:
+		Phi, Cat: return false
+		Bin(how): return how != Bin.Add
+		_: return not fixed(op)
+fn simple(f: Func, s: Flow, v: V) -> bool:              // an argument that calls nothing on its way to a number or a text
+	let r = s.root(v)
+	match f.vals[r].op:
+		Str, Num: return true
+		Bin(how): return how == Bin.Sub
+		Un(how):
+			let Num(x) = f.vals[s.root(f.arg(r, 0))].op else: return false
+			return true
+		Get(name):
+			let Str(text) = f.vals[s.root(f.arg(r, 0))].op else: return false
+			return true
+		_: return false
+fn asks(f: Func, s: Flow, k: Known, c: V) -> V:         // `w.slice` that is only used to call it on w: that w, or NONE
+	let Get(name) = f.vals[c].op else: return NONE
+	var piece = false
+	for n in k.pieces: piece = piece or n == name
+	if not piece: return NONE
+	let w = s.root(f.arg(c, 0))
+	for u in s.users.items[s.users.from[c]..<s.users.from[c + 1]]:
+		if u.by == NONE: return NONE
+		read call = f.vals[u.by]
+		match call.op:
+			Check: continue
+			Call: pass
+			_: return NONE
+		for a, i in f.args[call.from..+call.many]:
+			if i == 1 and s.root(a.v) != w or i != 1 and (s.root(a.v) == c) != (i == 0): return NONE
+	return w
+fn holds(f: Func, s: Flow, k: Known, w: V, u: User) -> bool: // can something hold on to text w once this use of it is over? Nothing here is ever an object
+	if u.by == NONE:
+		let Br(on, yes, no) = f.blocks[u.b].term else: return true
+		return false
+	read x = f.vals[u.by]
+	match x.op:
+		Bin(how): return how == Bin.In or how == Bin.InstOf
+		Un(how): return how == Un.Str
+		Cat, Early, Check: return false
+		Get(name): return name != k.length and asks(f, s, k, u.by) == NONE
+		Call:
+			if asks(f, s, k, s.root(f.arg(u.by, 0))) != w or s.root(f.arg(u.by, 1)) != w: return true
+			for a in f.args[x.from + 2..<x.from + x.many]:
+				if a.how == How.Spread or s.root(a.v) == w or not simple(f, s, a.v): return true
+			return false
+		GetI:
+			let key = s.root(f.arg(u.by, 1))
+			if key == w: return true
+			match f.vals[key].op:
+				Num: return false
+				Bin(how): return how != Bin.Sub
+				_: return true
+		_: return true
+fn leads(f: Func, edit walk: Walk, made: B, from: User, b: B, at: u32) -> bool: // can the program get from there to place `at` of b without making the value anew?
+	if from.b == b and from.at < at: return true
+	if b == made: return false
+	walk.begin()
+	walk.visit(b)
+	while walk.todo.len > 0:
+		for p in f.blocks[walk.todo.pop()].preds:
+			if p == from.b: return true
+			if p != made: walk.visit(p)
+	return false
+fn held(f: Func, s: Flow, k: Known, edit walk: Walk, w: V, b: B, at: u32, by: V) -> bool: // can something else hold w when the program gets there, where `by` uses it?
+	for u in s.users.items[s.users.from[w]..<s.users.from[w + 1]]:
+		if u.by != by and holds(f, s, k, w, u) and leads(f, edit walk, s.of[w].b, u, b, at): return true
+	return false
+fn stays(f: Func, s: Flow, k: Known, edit walk: Walk, own: bool[], p: V) -> bool: // whether nothing but phi p holds what it can be, or it can't grow anyway
+	let b = s.of[p].b
+	for a in f.args[f.vals[p].from..+f.vals[p].many]:
+		let w = s.root(a.v)
+		if fixed(f.vals[w].op) or far(f.vals[w].op): continue
+		if not own[w] or held(f, s, k, edit walk, w, a.with, END, p): return false
+		for r in s.start.items[s.start.from[b]..<s.start.from[b + 1]]:
+			if r == w: return false
+		for q in f.blocks[b].ins:
+			if not is_phi(f, q): break
+			if q != p and s.of[q].used and s.root(from_block(f, q, a.with)) == w: return false
+	return true
+fn starts(f: Func, s: Flow, sums: V[], growing: bool) -> V[+]: // all that the text on the left of these sums can be, or only of those that grow
+	var seen = table(f.vals.len, false)
+	var all: V[+]
+	for v in sums:
+		let w = s.root(f.arg(v, 0))
+		if growing and not s.of[v].grows or seen[w]: continue
+		seen[w] = true
+		all.add(w)
+	var i = 0
+	while i < all.len:
+		let v = all[i]
+		i += 1
+		if not is_phi(f, v): continue
+		for a in f.args[f.vals[v].from..+f.vals[v].many]:
+			let w = s.root(a.v)
+			if seen[w]: continue
+			seen[w] = true
+			all.add(w)
+	return all
+
+fn look(f: Func, edit s: Flow, k: Known):
+	var sums: V[+]
+	for b in f.order:
+		for v in f.blocks[b].ins:
+			if f.vals[v].op == Op.Bin(Bin.Add) and s.of[v].needed and step(f, v) == 0: sums.add(v)
+	if sums.len == 0: return
+	// Values that nothing else holds when they are made, or that cannot grow anyway. A phi is one if all it can be is, and if nothing else keeps that.
+	var walk = walk_in(f)
+	var own = table(f.vals.len, true)
+	let from = starts(f, s, sums, false)
+	var more = true
+	while more:
+		more = false
+		for p in from:
+			if not is_phi(f, p) or not own[p] or stays(f, s, k, edit walk, own, p): continue
+			own[p] = false
+			more = true
+	for v in sums:
+		read h = s.of[v]
+		let x = f.arg(v, 0)
+		let y = f.arg(v, 1)
+		let w = s.root(x)
+		let grows = h.over and own[w] and not far(f.vals[w].op) and not held(f, s, k, edit walk, w, h.b, h.at, v)
+		if is_joined(f, s, x, v) and s.root(y) != x:
+			let set = follows(f, s, v)
+			for part in [x, v, set]: s.of[part].join = s.joins.len
+			s.joins.add(Join(old: x, x: y, len: u16(s.regs)))
+			s.regs += 1
+		s.of[v].grows = grows
+	for v in starts(f, s, sums, true): s.of[v].shut = far(f.vals[v].op)
+fn follows(f: Func, s: Flow, v: V) -> V:                // the next operation in its block, or NONE
+	read ins = f.blocks[s.of[v].b].ins
+	for w in ins[s.of[v].at + 1..<ins.len]:
+		if s.of[w].needed and s.root(w) == w: return w
+	return NONE
+fn only_use(f: Func, s: Flow, v: V) -> bool:
+	var n = 0
+	for u in s.users.items[s.users.from[v]..<s.users.from[v + 1]]:
+		if u.by == NONE: n += 1
+		else:
+			match f.vals[u.by].op:
+				Check: pass
+				_: n += 1
+	return n == 1
+fn is_joined(f: Func, s: Flow, x, v: V) -> bool:        // whether sum v adds to what x has just read, is set right there again, and nobody else needs either
+	let set = follows(f, s, v)
+	if set == NONE or s.root(x) != x or s.of[x].b != s.of[v].b: return false
+	match f.vals[set].op:
+		CSet:
+			let CGet(unset) = f.vals[x].op else: return false
+			let c = s.root(f.arg(x, 0))
+			let d = s.root(f.arg(set, 0))
+			if c != d:
+				let Cap(n) = f.vals[c].op else: return false
+				if f.vals[d].op != Op.Cap(n): return false
+			if f.arg(set, 1) != v: return false
+		GSet(g, unset):
+			if f.vals[x].op != Op.GGet(g) or f.arg(set, 0) != v: return false
+		_: return false
+	return only_use(f, s, x) and only_use(f, s, v)

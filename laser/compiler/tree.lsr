@@ -1,0 +1,200 @@
+// The syntax tree. All nodes are in one list and name each other by their number, and what is a list in a node is a piece of `kids`:
+//	match t.nodes[n].what:
+//		Call(callee, args, optional): for a in t.kids[args.at..+args.many]: …      // a is the number of a node
+// Of types nothing is left, because nothing asks for them. What a name means is not here either, but in scopes.lsr.
+use words
+use ir
+
+type N = u32                                            // the number of a node
+record List: at, many: u32                              // kids[at..+many]
+
+sum Logic: And, Or, Coalesce
+sum Access: Get, Set, Plain
+sum Decl: Var, Let, Const, Using, AwaitUsing
+sum Import: Plain, Source, Defer
+sum What:
+	Gap,                                            // where something is left out in an array
+	// Expressions
+	Name(name: Atom),                               // a variable that is used or set
+	Key(name: Atom), PrivateKey(name: Atom),        // the name of a property that is declared: a, #a. It can also be a Str, a Num or a BigInt
+	Bound(name: Atom),                              // one that is declared here
+	Str(text: Atom), Num(x: f64), BigInt(digits: Atom), Regex(text, flags: Atom), Bool(is: bool), Null, This, Super, NewTarget, ImportMeta,
+	Text(cooked, raw: Atom),                        // a piece of a template: as it is meant, or NONE if that is not valid, and as it is written
+	Template(texts, values: List),
+	Tagged(tag, template: N),
+	Array(items: List), Object(parts: List),
+	Prop(access: Access, computed, short, method: bool, key, value: N), // of an object or a pattern. short: `{a}` or `{a = 1}`, where the value is a Default
+	Spread(of: N, comma: bool),                     // `...x`. comma: there is one behind it, which a pattern can't have
+	Function(f: u32), Class(c: u32),                // in `functions` and `classes`. Also as statements
+	Unary(how: Un, of: N), Void(of: N), Delete(of: N),
+	Update(add, before: bool, of: N),               // ++x, x++, --x, x--
+	Binary(how: Bin, left, right: N),
+	Logical(how: Logic, left, right: N),
+	Assign(left, right: N), Change(how: Bin, left, right: N), ChangeIf(how: Logic, left, right: N), // x = y. x += y. x ??= y
+	Cond(test, yes, no: N),
+	Call(callee: N, args: List, optional: bool), New(callee: N, args: List),
+	Member(of: N, name: Atom, optional: bool), Private(of: N, name: Atom, optional: bool), Index(of, at: N, optional: bool), // a.b, a.#b, a[b]
+	Chain(of: N),                                   // around all that ends early where a `?.` in it finds nothing
+	HasPrivate(name: Atom, right: N),               // #a in b
+	Sequence(parts: List), Paren(of: N), Await(of: N), Yield(of: N, all: bool), // of: NONE if there is nothing
+	Import(how: Import, args: List),
+	Typed(of: N), NotNull(of: N),                   // x as T, <T>x, x satisfies T, x<T>. x!
+	Jsx(parts: List),                               // the expressions in it, among them the names of components
+	// Patterns, in declarations as well as in assignments. There a Bound is a Name, or something else that can be set
+	ArrayPattern(items: List, rest: N), ObjectPattern(parts: List, rest: N), Default(target, value: N),
+	// Statements
+	Expr(of: N), Block(body: List), Empty, Var(how: Decl, vars: List), Declarator(target, value: N),
+	If(test, yes, no: N), For(first, test, next, body: N), ForIn(left, right, body: N), ForOf(left, right, body: N, waits: bool),
+	While(test, body: N), DoWhile(body, test: N), Switch(on: N, cases: List), Case(test: N, body: List), // test: NONE for `default`
+	Return(of: N), Throw(of: N), Break(label: Atom), Continue(label: Atom), Labeled(label: Atom, body: N),
+	Try(block, caught, last: N), Catch(target, body: N),
+	ImportFrom(names, given: List, from: Atom),      // given: for each name the atom that the other file has for it, or NONE for `* as a`
+	Alias(name, as: Atom),                          // of an export: `a as b`
+	Export(of: N), ExportDefault(of: N), ExportNames(names: List, from: Atom), // of: a declaration. from: NONE for variables of the program
+	ExportAll(as, from: Atom),
+	Untold(names: List),                            // a declaration of TypeScript that nothing translates. names: what it declares that is a value
+	// Parts of a class
+	Method(kind: MKind, fixed, computed: bool, key, f: N), Field(fixed, computed: bool, key, value: N), Static(body: List), Accessor(computed: bool, key, value: N)
+record Node:
+	from, to: u32                                   // where in the source
+	what: What
+sum Sort: Declaration, Expression, Arrow, Method
+record FunctionNode:
+	name: N
+	params: List                                    // patterns
+	rest: N                                         // what `...` stands before
+	body: List
+	value: N                                        // of an arrow function without braces
+	sort: Sort
+	waits, gives: bool                              // asynchronous, a generator
+	bodiless: bool                                  // only declared, as TypeScript has it
+	_: u8[4]
+record ClassNode:
+	name, parent: N
+	parts: List
+	ctor: N                                         // the function that is the constructor, or NONE. Its method is among the parts
+	marks, inner: List                              // the decorators of the class, and of what is in it
+	declared: bool                                  // a statement
+	_: u8[3]
+record Tree:
+	nodes: Node[+]
+	kids: u32[+]
+	functions: FunctionNode[+]
+	classes: ClassNode[+]
+	body: List                                      // the program
+	atoms: Atoms
+
+// Puts what a node has in it behind `to`, in the order of the source, for those who go through all of the tree. A name that isn't computed is no node of its own there.
+fn few(edit to: N[+], a, b, c: N):
+	if a != NONE: to.add(a)
+	if b != NONE: to.add(b)
+	if c != NONE: to.add(c)
+fn all(t: Tree, l: List, edit to: N[+]): to.add_all(t.kids[l.at..+l.many])
+fn parts(t: Tree, n: N, edit to: N[+]):
+	match t.nodes[n].what:
+		Template(_, values): all(t, values, edit to)
+		Tagged(tag, template): few(edit to, tag, template, NONE)
+		Array(items): all(t, items, edit to)
+		Object(parts): all(t, parts, edit to)
+		Prop(_, computed, _, _, key, value): few(edit to, key if computed else NONE, value, NONE)
+		Spread(of, _): to.add(of)
+		Function(f):
+			read x = t.functions[f]
+			few(edit to, x.name, NONE, NONE)
+			all(t, x.params, edit to)
+			few(edit to, x.rest, x.value, NONE)
+			all(t, x.body, edit to)
+		Class(c):
+			read x = t.classes[c]
+			all(t, x.marks, edit to)
+			all(t, x.inner, edit to)
+			few(edit to, x.name, x.parent, NONE)
+			all(t, x.parts, edit to)
+		Unary(_, of): to.add(of)
+		Void(of): to.add(of)
+		Delete(of): to.add(of)
+		Update(_, _, of): to.add(of)
+		Binary(_, left, right): few(edit to, left, right, NONE)
+		Logical(_, left, right): few(edit to, left, right, NONE)
+		Assign(left, right): few(edit to, left, right, NONE)
+		Change(_, left, right): few(edit to, left, right, NONE)
+		ChangeIf(_, left, right): few(edit to, left, right, NONE)
+		Cond(test, yes, no): few(edit to, test, yes, no)
+		Call(callee, args, _):
+			to.add(callee)
+			all(t, args, edit to)
+		New(callee, args):
+			to.add(callee)
+			all(t, args, edit to)
+		Member(of, _, _): to.add(of)
+		Private(of, _, _): to.add(of)
+		Index(of, at, _): few(edit to, of, at, NONE)
+		Chain(of): to.add(of)
+		HasPrivate(_, right): to.add(right)
+		Sequence(parts): all(t, parts, edit to)
+		Paren(of): to.add(of)
+		Await(of): to.add(of)
+		Yield(of, _): few(edit to, of, NONE, NONE)
+		Import(_, args): all(t, args, edit to)
+		Typed(of): to.add(of)
+		NotNull(of): to.add(of)
+		Jsx(parts): all(t, parts, edit to)
+		ArrayPattern(items, rest):
+			all(t, items, edit to)
+			few(edit to, rest, NONE, NONE)
+		ObjectPattern(parts, rest):
+			all(t, parts, edit to)
+			few(edit to, rest, NONE, NONE)
+		Default(target, value): few(edit to, target, value, NONE)
+		Expr(of): to.add(of)
+		Block(body): all(t, body, edit to)
+		Var(_, vars): all(t, vars, edit to)
+		Declarator(target, value): few(edit to, target, value, NONE)
+		If(test, yes, no): few(edit to, test, yes, no)
+		For(first, test, next, body):
+			few(edit to, first, test, next)
+			to.add(body)
+		ForIn(left, right, body): few(edit to, left, right, body)
+		ForOf(left, right, body, _): few(edit to, left, right, body)
+		While(test, body): few(edit to, test, body, NONE)
+		DoWhile(body, test): few(edit to, body, test, NONE)
+		Switch(on, cases):
+			to.add(on)
+			all(t, cases, edit to)
+		Case(test, body):
+			few(edit to, test, NONE, NONE)
+			all(t, body, edit to)
+		Return(of): few(edit to, of, NONE, NONE)
+		Throw(of): to.add(of)
+		Labeled(_, body): to.add(body)
+		Try(block, caught, last): few(edit to, block, caught, last)
+		Catch(target, body): few(edit to, target, body, NONE)
+		ImportFrom(names, _, _): all(t, names, edit to)
+		Export(of): to.add(of)
+		ExportDefault(of): to.add(of)
+		Untold(names): all(t, names, edit to)
+		Method(_, _, computed, key, f): few(edit to, key if computed else NONE, f, NONE)
+		Field(_, computed, key, value): few(edit to, key if computed else NONE, value, NONE)
+		Static(body): all(t, body, edit to)
+		Accessor(computed, key, value): few(edit to, key if computed else NONE, value, NONE)
+		_: pass
+// For `let Paren(of) = t.what(n) else: …`. With `t.nodes[n].what` there, the `else` would also be for what is no node at all, and nobody would hear of it
+inline fn what(t: Tree, n: N) -> What: return t.nodes[n].what
+inline fn item(t: Tree, l: List, i: u32) -> N: return t.kids[l.at + i]
+fn bare(t: Tree, n: N) -> N:                           // without the parentheses around it
+	var x = n
+	while true:
+		let Paren(of) = t.what(x) else: return x
+		x = of
+fn untyped(t: Tree, n: N) -> N:                        // and without what TypeScript says about it
+	var x = n
+	while true:
+		match t.nodes[x].what:
+			Paren(of): x = of
+			Typed(of): x = of
+			NotNull(of): x = of
+			_: return x
+fn is_simple(t: Tree, n: N) -> bool:                    // a name that is declared here, and no pattern
+	match t.nodes[n].what:
+		Bound: return true
+		_: return false

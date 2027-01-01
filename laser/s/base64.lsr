@@ -1,0 +1,220 @@
+// Uint8Array.fromBase64, fromHex and what goes with them, as the standard says it. atob and btoa in codes.lsr are older and take more.
+use cage
+use heap
+use dict
+use props
+use loop
+use names
+use runtime
+use typed
+use strings
+use codes
+
+const B64: u8[64] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+const URL64: u8[64] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+const LONGEST_TEXT = 536870888
+sum Ending: Loose, Strict, Stops                        // what may be at the end: a part without its = as well, only whole parts, or a part that is left for later
+record How64: url: bool, last: Ending
+record Decoded:
+	bytes: u8[+]
+	read: u32                                           // so many letters are in there
+	wrong: bool                                         // something behind them isn't right
+
+// ---- the codes, which know nothing of the engine
+
+fn size_64(n: u32, pads: bool) -> u64:
+	return (u64(n) + 2) / 3 * 4 if pads else u64(n) / 3 * 4 + (u64(n % 3) + 1 if n % 3 > 0 else 0)
+fn write_64(edit h: Heap, to, p, n: u32, url, pads: bool): // n bytes from p on become letters
+	let letters = URL64 if url else B64
+	let table = u8x64(letters)
+	var at = to
+	var i: u32 = 0
+	while n - i >= 16:                                  // 12 bytes become 16 letters
+		let v = u8x16(h.b[p +% i..+16]).look(u8x16([2, 1, 0, 255, 5, 4, 3, 255, 8, 7, 6, 255, 11, 10, 9, 255])) as u32x4
+		let six = u32x4(63)
+		let w = v >> 18 & six | (v >> 12 & six) <<% 8 | (v >> 6 & six) <<% 16 | (v & six) <<% 24
+		h.b[at..+16] = table.look(w as u8x16)
+		at +%= 16
+		i += 12
+	while i < n:
+		let some = min(n - i, 3)
+		var v: u32 = 0
+		for j in 0..<3: v = v << 8 | (byte_at(h, p +% i +% j) if j < some else 0)
+		for j in 0..<4:
+			if j <= some: h.b[at +% j] = letters[v >> (18 - 6 * j) & 63]
+			else if pads: h.b[at +% j] = '='
+		at +%= 4 if some == 3 or pads else some + 1
+		i += some
+fn next_64(s: u16[], from: u32) -> u32:                 // behind white space
+	var i = from
+	while i < s.len and is_blank(u32(s[i])): i += 1
+	return i
+fn from_64(s: u16[], how: How64, most: u32) -> Decoded:
+	var d = Decoded()
+	if most == 0: return d
+	d.bytes.room(min(s.len / 4 * 3 + 3, most))
+	var v, many, i: u32
+	while true:
+		i = next_64(s, i)
+		if i == s.len:
+			if many > 0:
+				if how.last == Ending.Stops: return d
+				d.wrong = how.last == Ending.Strict or many == 1
+				if d.wrong: return d
+				last_64(edit d.bytes, v, many)
+			d.read = s.len
+			return d
+		let c = u32(s[i])
+		i += 1
+		if c == '=':
+			d.wrong = many < 2
+			if d.wrong: return d
+			i = next_64(s, i)
+			if many == 2:
+				if i == s.len:
+					d.wrong = how.last != Ending.Stops
+					return d
+				if s[i] == '=': i = next_64(s, i + 1)
+			// What the last letter has too much has to be zero if it goes strictly
+			d.wrong = i < s.len or how.last == Ending.Strict and v & (15 if many == 2 else 3) != 0
+			if d.wrong: return d
+			last_64(edit d.bytes, v, many)
+			d.read = s.len
+			return d
+		let six = (62 if c == '-' else 63 if c == '_' else 64 if c == '+' or c == '/' else six_of(c)) if how.url else six_of(c)
+		d.wrong = six > 63
+		if d.wrong: return d
+		let left = most - d.bytes.len
+		if left == 1 and many == 2 or left == 2 and many == 3: return d
+		v = (v <<% 6 | six) & 0xffffff
+		many += 1
+		if many < 4: continue
+		d.bytes.add_all([u8(v >> 16 & 255), u8(v >> 8 & 255), u8(v & 255)])
+		v = 0
+		many = 0
+		d.read = i
+		if d.bytes.len >= most: return d
+fn last_64(edit to: u8[+], v, many: u32):               // the last one or two bytes, from two or three letters
+	if many == 2: to.add(u8(v >> 4 & 255))
+	else:
+		to.add(u8(v >> 10 & 255))
+		to.add(u8(v >> 2 & 255))
+fn digit_16(c: u32) -> u32: return c - '0' if c -% '0' < 10 else (c | 32) - 'a' + 10 if (c | 32) -% 'a' < 6 else 16
+fn from_16(s: u16[], most: u32) -> Decoded:
+	var d = Decoded()
+	d.wrong = s.len % 2 > 0
+	if d.wrong: return d
+	d.bytes.room(min(s.len / 2, most))
+	while d.read < s.len and d.bytes.len < most:
+		let a = digit_16(u32(s[d.read]))
+		let b = digit_16(u32(s[d.read + 1]))
+		d.wrong = a > 15 or b > 15
+		if d.wrong: return d
+		d.bytes.add(u8(a * 16 + b))
+		d.read += 2
+	return d
+
+// ---- what a program calls
+
+fn word_in(edit m: Cage, how: u64, name: u8[]) -> u8[+] or Thrown: // one of the options: "" if there is none, and "?" if it is no such text
+	let x = try get(edit m, how, named(edit m, name))
+	if x == UNDEFINED: return copy("")
+	if not is_text(m, x): return copy("?")
+	var all: u8[+]
+	let s = at_of(x)
+	for i in 0..<min(count_of(m, s), 24):
+		let c = text_unit(m, s, i)
+		all.add(u8(c) if c < 128 else '?')
+	if all.len == 0: all.add('?')
+	return all
+fn is_url(edit m: Cage, how: u64) -> bool or Thrown:
+	let name = try word_in(edit m, how, "alphabet")
+	if name == "base64url": return true
+	return false if name == "" or name == "base64" else fail(edit m, "TypeError: The \"alphabet\" option must be \"base64\" or \"base64url\"")
+fn how_64(edit m: Cage, how: u64) -> How64 or Thrown:
+	if not try asked(edit m, how): return How64(url: false, last: Ending.Loose)
+	let url = try is_url(edit m, how)
+	let name = try word_in(edit m, how, "lastChunkHandling")
+	let last = Ending.Strict if name == "strict" else Ending.Stops if name == "stop-before-partial" else Ending.Loose
+	if last == Ending.Loose and name != "" and name != "loose":
+		return fail(edit m, "TypeError: The \"lastChunkHandling\" option must be \"loose\", \"strict\" or \"stop-before-partial\"")
+	return How64(url:, last:)
+fn asked(edit m: Cage, how: u64) -> bool or Thrown:     // are there any options?
+	if how == UNDEFINED: return false
+	return true if body(edit m, how) != 0 else fail(edit m, "TypeError: The \"options\" argument must be an object")
+fn letters_of(edit m: Cage, x: u64) -> u16[+] or Thrown:
+	if not is_text(m, x): return fail(edit m, "TypeError: The argument must be a string")
+	let s = at_of(x)
+	let n = count_of(m, s)
+	var all: u16[+]
+	all.room(n)
+	for i in 0..<n: all.add(u16(text_unit(m, s, i)))
+	return all
+fn these_bytes(edit m: Cage, self: u64) -> u32 or Thrown: // where the Uint8Array is
+	let r = typed(edit m, self)
+	if r == 0 or kind_in(m, r) != 1: return fail(edit m, "TypeError: this is not a Uint8Array")
+	return r
+fn no_code(edit m: Cage, hex: bool) -> Thrown:
+	return fail(edit m, "SyntaxError: The string is not valid hex" if hex else "SyntaxError: The string is not valid base64")
+fn decoded_by(s: u16[], plan: How64, hex: bool, most: u32) -> Decoded:
+	if hex: return from_16(s, most)
+	return from_64(s, plan, most)
+pub fn s_u8_from(edit m: Cage, x, how: u64, hex: bool) -> u64:   // Uint8Array.fromBase64 and fromHex
+	held x, how
+	let r = from_text(edit m, x, how, hex) else: return UNDEFINED
+	return r
+fn from_text(edit m: Cage, x, how: u64, hex: bool) -> u64 or Thrown:
+	let s = try letters_of(edit m, x)
+	var plan = How64(url: false, last: Ending.Loose)
+	if not hex: plan = try how_64(edit m, how)
+	let d = decoded_by(s, plan, hex, 0xffffffff)
+	if d.wrong: return no_code(edit m, hex)
+	let r = try make_usual(edit m, 1, u64(d.bytes.len), false)
+	m.h.b[u64(data_of(m, r))..+d.bytes.len] = d.bytes
+	return text_at(r)
+pub fn s_u8_set(edit m: Cage, self, x, how: u64, hex: bool) -> u64:    // setFromBase64 and setFromHex
+	held self, x, how
+	let r = set_text(edit m, self, x, how, hex) else: return UNDEFINED
+	return r
+fn set_text(edit m: Cage, self, x, how: u64, hex: bool) -> u64 or Thrown:
+	try these_bytes(edit m, self)
+	let s = try letters_of(edit m, x)
+	var plan = How64(url: false, last: Ending.Loose)
+	if not hex: plan = try how_64(edit m, how)
+	let r = try these_bytes(edit m, self)
+	if data_of(m, r) == 0: return gone(edit m, "Uint8Array.prototype.setFromHex" if hex else "Uint8Array.prototype.setFromBase64")
+	let d = decoded_by(s, plan, hex, count_of(m, r))
+	m.h.b[u64(data_of(m, r))..+d.bytes.len] = d.bytes
+	if d.wrong: return no_code(edit m, hex)
+	let o = new_object(edit m, 2)
+	add_new(edit m, o, named(edit m, "read"), raw(f64(d.read)))
+	add_new(edit m, o, named(edit m, "written"), raw(f64(d.bytes.len)))
+	return text_at(o)
+pub fn s_u8_text(edit m: Cage, self, how: u64, hex: bool) -> u64:      // toBase64 and toHex
+	held self, how
+	let r = as_text(edit m, self, how, hex) else: return UNDEFINED
+	return r
+fn as_text(edit m: Cage, self, how: u64, hex: bool) -> u64 or Thrown:
+	try these_bytes(edit m, self)
+	var url = false
+	var pads = true
+	if not hex and try asked(edit m, how):
+		url = try is_url(edit m, how)
+		let x = try get(edit m, how, named(edit m, "omitPadding"))
+		pads = not counts(m, x)
+	let r = try these_bytes(edit m, self)
+	if data_of(m, r) == 0: return gone(edit m, "Uint8Array.prototype.toHex" if hex else "Uint8Array.prototype.toBase64")
+	let n = count_of(m, r)
+	let size = u64(n) * 2 if hex else size_64(n, pads)
+	if size > LONGEST_TEXT: return fail(edit m, "RangeError: Invalid string length")
+	if n == 0: return text_at(EMPTY)
+	let t = blank(edit m, u32(size), 0)
+	let same = try these_bytes(edit m, self)
+	let p = data_of(m, same)
+	if hex:
+		for i in 0..<n:
+			let c = byte_at(m.h, p +% i)
+			let two = [u8(c >> 4), u8(c & 15)]
+			for d, j in two: m.h.b[t +% 8 +% i *% 2 +% j] = d + '0' if d < 10 else d - 10 + 'a'
+	else: write_64(edit m.h, t +% 8, p, n, url, pads)
+	return text_at(t)

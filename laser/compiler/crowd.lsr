@@ -1,0 +1,136 @@
+// In a program with far too many kinds of objects: makes one of arrays that turn up together, as nothing is won by telling those apart, and of objects that the program
+// writes down with the same names.
+use map
+use sort
+use ir
+use number
+use value
+use sets
+use names
+use found
+use look
+use notes
+use alike
+use an
+
+const FAR_TOO_MANY = 200                                // so many kinds of objects in one value, or `most` kinds of arrays, and all begins again
+fn too_many(s: An, c: C) -> bool:
+	if s.sets.largest <= s.most: return false
+	let end = s.copies[c].at + s.first[s.copies[c].f + 1] - s.first[s.copies[c].f]
+	for a in s.vals[s.copies[c].at..<end]:
+		if s.many(a) <= s.most: continue
+		var arrays = 0
+		for i in 0..<s.many(a):
+			if s.sort_of(s.at(a, i)) == Sort.Arr: arrays += 1
+		if s.many(a) > FAR_TOO_MANY or arrays > s.most: return true
+	return false
+
+// Looks for values that can be arrays from many places. Were there any that were not known to belong together?
+fn crowd(p: Program, edit s: An, c: C) -> bool:
+	var more = false
+	let end = s.copies[c].at + s.first[s.copies[c].f + 1] - s.first[s.copies[c].f]
+	while s.checked.len < s.sets.sorts.len: s.checked.add(false)
+	for at in s.copies[c].at..<end:
+		let l = s.vals[at].objs
+		if s.checked[l]: continue
+		s.checked[l] = true
+		if s.sets.many(l) >= 3 and join_all(p, edit s, l): more = true
+	return more
+fn join_all(p: Program, edit s: An, l: Set) -> bool:
+	var arrays: Site[+]
+	var stands = false
+	for o in s.sets.all.entries[l].key:
+		let k = s.kind(o)
+		if k.sort != Sort.Arr or k.v & PAIR != 0: continue
+		let op = p.funcs[k.n].vals[k.v].op
+		if op != Op.Arr and op != Op.Call: continue
+		let at = s.site(k.n, k.v)
+		arrays.add(at)
+		stands = stands or s.notes.stands(at)
+	var more = false
+	if (arrays.len > 12 or arrays.len > 2 and stands) and join_places(edit s.like, arrays): more = true
+	if s.sets.many(l) <= 12: return more
+	var by: Map[Name[+], Site[+]]                   // object literals by their names
+	for o in s.sets.all.entries[l].key:
+		let k = s.kind(o)
+		if k.sort != Sort.Lit: continue
+		read f = p.funcs[k.n]
+		read x = f.vals[k.v]
+		if x.op != Op.Obj or x.many == 0: continue
+		var names: Name[+]
+		for a in f.args[x.from..+x.many]:
+			if a.with != NONE: names.add(a.with)
+		if names.len < x.many: continue
+		let i = by.entry(names)
+		by.entries[i].value.add(s.site(k.n, k.v))
+	for e in by.entries:
+		if join_places(edit s.like, e.value): more = true
+	return more
+
+fn merge(edit s: An):                                   // makes one kind of those that were found to be alike
+	s.notes.stand(s.first, s.like)
+	s.checked.cut(0)
+	var to = table(s.objs.len, NONE)                // by object: the one that it is part of now
+	while s.merged.len < s.objs.len: s.merged.add(false)
+	for o in 0..<to.len:
+		let k = s.kind(o)
+		if s.alike(k) == k or s.merged[o]: continue
+		s.merged[o] = true
+		to[o] = s.obj(k)
+	for x, o in to:
+		if x != NONE: s.move_into(o, x)
+	var now: Set[+]                                 // by set: the same with those
+	for l in 0..<s.sets.sorts.len:
+		var new: O[+]
+		for o in s.sets.all.entries[l].key: include(edit new, to[o] if o < to.len and to[o] != NONE else o)
+		now.add(l if new == s.sets.all.entries[l].key else s.sets.set_of(new))
+	for edit a in s.vals: a.objs = now[a.objs]
+	for edit k in s.copies:
+		for edit a in k.params: a.objs = now[a.objs]
+		k.this.objs = now[k.this.objs]
+		k.rest.objs = now[k.rest.objs]
+		k.gives.objs = now[k.gives.objs]
+	for edit b in s.objs:
+		for edit e in b.props.entries: e.value.is.objs = now[e.value.is.objs]
+		for edit a in b.caps: a.objs = now[a.objs]
+		b.elem.objs = now[b.elem.objs]
+		b.key.objs = now[b.key.objs]
+	for edit g in s.globals: g.is.objs = now[g.is.objs]
+	for edit e in s.trusts.entries: e.value.objs = now[e.value.objs]
+	for edit e in s.of_native.entries: e.value.objs = now[e.value.objs]
+	for edit x in s.news: x = ALL_NEWS
+fn move_into(edit s: An, o, x: O):
+	let k = s.kind(o)
+	let old = take(edit s.objs[o])
+	s.objs[o] = empty(k)
+	if old.general or k.sort == Sort.Arr: s.generalize(x)
+	let from = representative(edit s.elem_like, o)
+	let into = representative(edit s.elem_like, x)
+	s.elem_like[from] = into
+	if s.objs[x].general:
+		var all = old.elem
+		for p in old.props.entries: all = s.join(all, p.value.is)
+		s.add_elem(x, all)
+	else:
+		var had: Name[+]
+		for p in s.objs[x].props.entries: had.add(p.key)
+		for p in old.props.entries: s.add_prop(x, p.key, p.value.is, p.value.absent or not has(had, p.key))
+		if old.props.entries.len > 0:
+			for n in had:
+				if not old.props.has(n): s.add_prop(x, n, none(), true)
+	s.add_key(x, old.key)
+	for p in old.props.entries:
+		let i = s.named.find(p.key) else: NONE
+		if i != NONE: remove_from(edit s.named.entries[i].value, o)
+		if not s.same_prop.has(PropOf(obj: o, name: p.key)): continue
+		let a = s.prop_node(o, p.key)
+		let b = s.prop_node(x, p.key)
+		s.prop_like[a] = b
+	s.objs[x].mixed = s.objs[x].mixed or old.mixed
+	s.objs[x].bare = s.objs[x].bare or old.bare
+	if o < s.of_obj.of.len:
+		for c in take(edit s.of_obj.of[o]): s.of_obj.note(x, c)
+	s.changed(x)
+fn remove_from(edit l: u32[+], x: u32):
+	let i = place(l, x)
+	if i < l.len and l[i] == x: l.remove(i)

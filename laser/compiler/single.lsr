@@ -1,0 +1,330 @@
+// What the interpreter does alone, for compiled code that then goes on, and what is tried before it is asked.
+use told
+use quick
+use asked
+use map
+use text
+use sort
+use ir
+use names
+use number
+use value
+use sets
+use found
+use an
+use look
+use settle
+use flow
+use code
+use image
+use laid
+use em
+use conv
+use fields
+use going
+use live
+use plans
+use fits
+use hand
+use gc
+use facts
+
+// ---- which operations
+
+fn can_run(op: Op) -> bool:                             // for long? The others have no more than a getter or the like in them
+	match op:
+		Call, New, Class, Take, IterOpen, IterStep, IterMore, IterAt, IterNext, IterClose, Await, Settled, ArgCut: return true
+		_: return false
+fn is_taking(op: Op) -> bool:                           // it takes something apart or goes over it, and keeps the place in its own way
+	match op:
+		Take, IterOpen, IterStep, IterMore, IterAt, IterNext: return true
+		_: return false
+fn lends(s: Em, a: Value) -> bool:                      // is it a Map or Set in place of an iterator over it? The interpreter would make the iterator
+	for i in 0..<s.an.many(a):
+		if s.is_borrowed(s.an.at(a, i)): return true
+	return false
+fn takes_unset(s: Em, f: Func, at: Place, v: V) -> bool: // is one of its operands a variable that may not be set?
+	for a in f.args[f.vals[v].from..+f.vals[v].many]:
+		if s.an.vals[at + a.v].may(UNSET): return true
+	return false
+fn is_alone(s: Em, p: Program, c: C, v: V) -> bool:     // can the interpreter do an operation without the rest of the function?
+	let i = s.an.copies[c].f
+	let at = s.an.copies[c].at
+	read f = p.funcs[i]
+	let out = s.an.vals[at + v]
+	return askable(f.vals[v].op) and not s.lends(out) and not is_taking(f.vals[v].op) and not out.may(UNSET) and s.flows[i].of[v].needed and not s.takes_unset(f, at, v)
+fn left_alone(s: Em, p: Program, c: C, v: V) -> bool:   // the same for one that nobody expected it to do
+	match p.funcs[s.an.copies[c].f].vals[v].op:
+		IterClose: return false
+		_: return s.is_alone(p, c, v)
+fn is_asked(s: Em, v: V) -> bool: return s.an.said[s.an.copies[s.c].at + v].ask != 0 // does the interpreter do this one alone?
+record Split:                                           // what has to be the case for compiled code to do an operation. `alone`: the interpreter can do it if not. Otherwise it goes on from there
+	tests: Took[+]
+	alone: bool
+fn tests_of(edit s: Em, p: Program, c: C, v: V) -> Split:
+	let at = s.an.copies[c].at
+	read f = p.funcs[s.an.copies[c].f]
+	var l: Took[+]
+	let i = s.an.fast.find(at + v) else: NONE
+	if i != NONE: l = copy(s.an.fast.entries[i].value)
+	if s.an.softs:
+		for x in looked(p, s.an, c, v):
+			let a = s.an.vals[at + x]
+			var had = false
+			for t in l: had = had or t.v == x
+			if had or not s.may_change(a): continue
+			// What a function does is the same whatever form it has, as long as it holds nothing.
+			if f.vals[v].op == Op.Call and f.arg(v, 0) == x and a.bits & ~NULLISH == 0 and s.an.many(a) == 1 and s.an.all_are(a, FUNCS) and not s.laid.env[s.an.kind(s.an.at(a, 0)).n]: continue
+			l.add(Took(v: x, is: a.without(UNSET)))
+	return Split(alone: l.len > 0 and not s.an.vals[at + v].is_none() and s.is_alone(p, c, v), tests: take(edit l))
+
+// ---- going over a Map or Set
+
+// Does compiled code go over something by itself, with the place in variables of its own, although it has asked for it? The interpreter then does none of the steps, as it would keep
+// the place in its own way.
+fn goes_over(edit s: Em, p: Program, v: V) -> bool:
+	read f = p.funcs[s.f]
+	if f.vals[v].op != Op.IterOpen or not s.some_map(s.in_use(v)): return false
+	let place = s.an.copies[s.c].at + v
+	let had = s.hand.over_it.find(place) else: NONE
+	if had != NONE: return s.hand.over_it.entries[had].value
+	var is = true
+	for x, u in f.vals:
+		match x.op:
+			IterStep, IterMore, IterAt, IterNext: is = is and not (f.arg(u, 0) == v and s.is_asked(u))
+			_: pass
+	s.hand.over_it.set(place, is)
+	return is
+fn go_over(edit s: Em, p: Program, v: V, t: Text):
+	if not s.goes_over(p, v): return
+	add_c(edit s.decl, s.texts, [n(v), n(v)], "  u32 ep$ = 0; i64 ip$ = 0;\n")
+	s.begun.set(v, true)
+	s.w([t, t, t, n(v), t, n(v)], "if (is_obj($) && (WHAT((u32)$) == K_MAP || WHAT((u32)$) == K_SET)) { ep$ = map_over((u32)$); ip$ = 0;")
+	let k = s.kept_slot()
+	if k != NONE:
+		s.eps.set(v, k)
+		let m = s.e([t], "(u32)$")
+		let d = s.e([n(v)], "ep$")
+		s.keep_store(k, m, d)
+	s.line("}")
+
+// ---- asking
+
+record Alone:                                           // an operation as the interpreter does it by itself, with registers of its own, so that there are not more than it needs
+	pc: u32
+	values: V[+]                                    // what is in those
+	saves: Text[+]                                  // the same in C
+	ret, made: u32
+	t: Text                                         // the variable for what it gives
+fn prepare(edit s: Em, p: Program, out: Value) -> Alone:
+	var a = s.set_apart(p, out)
+	for v in copy(a.values): a.saves.add(s.put_aside(p, v))
+	a.t = s.tmp()
+	return a
+fn set_apart(edit s: Em, p: Program, out: Value) -> Alone:
+	let v = s.cur
+	let f = s.f
+	var a = Alone(pc: 0, ret: 0, made: 0, t: Text.None)
+	read x = p.funcs[f].vals[v]
+	var own: u16[+]                                 // the registers that it has in the function
+	var roots: V[+]
+	for y in p.funcs[f].args[x.from..+s.flows[f].of[v].takes]:
+		let r = s.flows[f].reg(y.v)
+		include(edit roots, s.flows[f].root(y.v))
+		if is_among(own, r): continue
+		a.values.add(y.v)
+		own.add(r)
+	let mine = s.flows[f].root(v)
+	let place = own.len
+	if not has(roots, mine): roots.add(mine)
+	else: own.add(s.flows[f].reg(v))
+	var old: u16[+]
+	for r in roots:
+		old.add(s.flows[f].of[r].reg)
+		var at = place
+		for y, i in own[0..<place]:
+			if y == s.flows[f].of[r].reg and (r != mine or own.len > place): at = i
+		s.flows[f].of[r].reg = u16(at)
+	a.made = s.head_made(p, f, v)
+	s.hand.code.kind = a.made
+	a.pc = s.hand.code.alone(p, f, s.flows[f], v, s.live.used[v])
+	for r, i in roots: s.flows[f].of[r].reg = old[i]
+	a.ret = s.fit(out) if s.live.used[v] else 0     // nobody looks at a result that is not used
+	return a
+fn save_own(edit s: Em, a: Alone):
+	for e, i in a.saves: s.w([n(i), e], "SAVE[$] = $;")
+fn next_site(s: Em) -> Text: return n(s.hand.sites.len)      // the next place where the interpreter takes over
+fn add_site(edit s: Em, a: Alone, nogc: bool):
+	let from = s.hand.regs.len
+	for i in 0..<a.values.len: s.hand.regs.add(u16(i))
+	s.hand.sites.add(HandAt(f: s.f, pc: a.pc, from:, to: s.hand.regs.len, ret: a.ret, many: a.values.len + 1, nogc:))
+fn resumes(edit s: Em, p: Program, a: Alone, out: Value, more: u8[]) -> Ex: // the end of something that is tried first and can run for long: the interpreter does it if that did not work
+	s.save_own(a)
+	s.w([s.next_site(), a.t, s.t(more)], "X.site = $; $ = resume(); } } $if (UNLIKELY(X.unwind)) { if (X.unwind != 3) goto out; X.unwind = 0;")
+	s.add_site(a, false)
+	s.hand_over(s.t("X.result"), p)
+	s.line("}")
+	s.leaves = true
+	return Ex(e: a.t, rep: Rep.V, is: out)
+fn single(edit s: Em, p: Program, out: Value) -> Ex:    // lets the interpreter do the current operation alone, and goes on with what it gives
+	let v = s.cur
+	let a = s.prepare(p, out)
+	read f = p.funcs[s.f]
+	read x = f.vals[v]
+	read l = f.args[x.from..+x.many]
+	let site = s.next_site()
+	match x.op:
+		Call:
+			var plain = true                // only the last argument can be a list of them
+			for y in l[2..<max(2, l.len - 1)]: plain = plain and y.how != How.Spread
+			if plain: return s.single_call(p, a, out)
+		New:
+			if all_plain(f, v):
+				let g = s.put_aside(p, l[0].v)
+				let all = s.aside_all(p, l[1..<l.len])
+				s.w([a.t, s.values(all), site, g, n(all.len), site, n(a.made), a.t], "u64 $; { u64 l_[] = {$}; QUICK($) if (!q_new($, $, l_, $, $, &$)) {")
+				return s.resumes(p, a, out, "")
+		IterStep:                               // a generator can run for long, and end with an exception
+			let y = s.put_aside(p, l[0].v)
+			let i = s.put_aside(p, l[1].v)
+			s.w([a.t, site, y, i, site, s.top(out, a.ret), a.t], "u64 $; { QUICK($) if (!l_step($, $, $, $, &$)) {")
+			return s.resumes(p, a, out, "")
+		Await:                                  // at the top of the program: everything else goes on until this is there
+			if not stops(f):
+				let y = s.put_aside(p, l[0].v)
+				s.w([a.t, site, y, site, a.t], "u64 $; { QUICK($) if (!q_await($, $, &$)) {")
+				return s.resumes(p, a, out, "")
+		IterClose(quiet):
+			let y = s.put_aside(p, l[0].v)
+			s.w([a.t, site, y, s.yes(quiet), site, a.t], "u64 $; { QUICK($) if (!q_close($, $, $, &$)) {")
+			return s.resumes(p, a, out, "")
+		_: pass
+	return s.short_single(p, a, out)
+fn aside_all(edit s: Em, p: Program, l: Arg[]) -> Text[+]:
+	var all: Text[+]
+	for y in l: all.add(s.put_aside(p, y.v))
+	return all
+fn values(edit s: Em, l: Text[]) -> Text: return s.t("0") if l.len == 0 else s.listed(l, ", ") // for an array in C, which cannot be empty
+fn short_single(edit s: Em, p: Program, a: Alone, out: Value) -> Ex: // one that has no more than a getter or the like in it
+	let v = s.cur
+	let t = a.t
+	// What later parts rely on can be something else after this.
+	let still = s.still_so(v, false)
+	let gone = Text.None if still == Text.None else s.e([still], " || !($)")
+	let q = s.quickly(p, v, t)
+	if q.e == Text.None:
+		s.save_own(a)
+		let what = s.t(told(p.funcs[s.f], v))
+		s.w([s.next_site(), what, t, gone, t], "X.site = $; /* $ */ u64 $ = resume(); if (UNLIKELY(X.unwind$)) { if (X.unwind && X.unwind != 3) goto out; if (!X.unwind) X.result = $; X.unwind = 0;")
+		// Only what can run for long counts as a place where memory is collected.
+		s.add_site(a, not can_run(p.funcs[s.f].vals[v].op))
+		s.hand_over(s.t("X.result"), p)
+		s.line("}")
+	else:
+		let first = s.at_once(p, v, t, out)
+		let fits = s.quick_fits(p, a)
+		let site = s.next_site()
+		s.w([t, s.unless(first), site, q.e, fits], "u64 $; ${ QUICK($) if (UNLIKELY(!($$))) {")
+		// A getter, a setter or a proxy trap can be called right here.
+		let got = s.got(p, v, q.got, t)
+		if got != Text.None: s.w([got], "if (!$) {")
+		s.save_own(a)
+		s.w([site, t, s.t("" if got == Text.None else "}"), gone, t], "X.site = $; $ = resume(); $ if (UNLIKELY(X.unwind$)) { if (X.unwind && X.unwind != 3) goto out; if (!X.unwind) X.result = $; X.unwind = 0;")
+		s.add_site(a, true)
+		s.hand_over(s.t("X.result"), p)
+		s.line("} } }")
+	s.go_over(p, v, t)
+	s.leaves = true
+	return Ex(e: t, rep: Rep.V, is: out)
+fn unless(edit s: Em, first: Text) -> Text: return Text.None if first == Text.None else s.e([first], "if (UNLIKELY(!$)) ")
+fn quick_fits(edit s: Em, p: Program, a: Alone) -> Text: // the look at what the quick way gave. What the interpreter gives is looked at by itself
+	let op = p.funcs[s.f].vals[s.cur].op
+	if a.ret == 0 or op == Op.Un(Un.Typeof) and s.reps[s.cur] != Rep.Z or op == Op.IterNext: return Text.None // `typeof` always gives a text, but not always the one that was known
+	return s.e([s.fits(a.t, s.cur, a.ret)], " && $")
+fn got(edit s: Em, p: Program, v: V, how: Got, t: Text) -> Text: // what calls that getter or trap, or nothing
+	let site = s.next_site()
+	read f = p.funcs[s.f]
+	if how == Got.No or how != Got.Read and how != Got.Put and not s.hand.proxies: return Text.None
+	let o = s.aside(p, v, 0)
+	match how:
+		Read: return s.attempt([o, n(s.str_const(name_in(f.vals[v].op))), n(s.hand.code.caches), site], t, "got", "q_got($, $, $, $, &@)")
+		Length: return s.attempt([o, site], t, "trap_len", "q_proxy_len($, $, &@)")
+		ReadAt: return s.attempt([o, s.aside(p, v, 1), site], t, "trap_get_at", "q_proxy_geti($, $, $, &@)")
+		Put: return s.attempt([o, n(s.str_const(name_in(f.vals[v].op))), s.aside(p, v, 1), site], t, "sets", "q_sets($, $, $, $)")
+		PutAt: return s.attempt([o, s.aside(p, v, 1), s.aside(p, v, 2), site], t, "trap_set_at", "q_proxy_seti($, $, $, $)")
+		_: return Text.None
+fn single_call(edit s: Em, p: Program, a: Alone, out: Value) -> Ex:
+	let v = s.cur
+	let t = a.t
+	read f = p.funcs[s.f]
+	read args = f.args[f.vals[v].from + 2..<f.vals[v].from + f.vals[v].many]
+	let g = s.put_aside(p, f.arg(v, 0))
+	let this = s.put_aside(p, f.arg(v, 1))
+	var l = s.aside_all(p, args)
+	let spreads = args.len > 0 and args[args.len - 1].how == How.Spread
+	let spread = l.pop() if spreads else Text.None
+	let lists = not spreads and args.len == 2 and is_list(f, args[1].v)
+	if lists: l[1] = s.e([g, l[1]], "args_from($, $)")
+	var first = Text.None
+	if not spreads:
+		first = s.at_once(p, v, t, out)
+		if first == Text.None:
+			let q = s.by_name(p, v, g, this, l, t)
+			if q != Text.None: first = s.e([q], "($)") if a.ret == 0 else s.e([q, s.fits(t, v, a.ret), t], "($ && ($ || as_it_is($)))")
+	var direct: Callee[+]
+	if first == Text.None and not spreads and not lists: direct = s.noted_callees(p, v)
+	s.w([t, s.unless(first)], "u64 $; ${")
+	let site = s.next_site()
+	var list = s.values(l)
+	if direct.len > 0:
+		// The functions that a training run has seen here, without a look for what to call. Everything else is as in q_call().
+		var ways: Text[+]
+		for d in direct: ways.add(s.e([n(d.f), n(d.header), g, this, n(l.len), site, t], "aimed(aim$, $, $, $, $, m_, $, &$)"))
+		for e, i in l: s.w([n(i), e], "u64 a$_ = $;")
+		if l.len > 0:
+			var again: Text[+]
+			for i in 0..<l.len: again.add(s.e([n(i)], "a$_"))
+			list = s.listed(again, ", ")
+		let fits = s.t("1") if a.ret == 0 else s.fits(t, v, a.ret)
+		s.w([list, s.listed(ways, " || "), fits, t], "u64 m_[] = {$}; if ($) { if (LIKELY(!X.unwind) && UNLIKELY(X.broken || !$)) { X.result = $; X.unwind = 3; } } else {")
+	s.w([list], "u64 l_[] = {$};")
+	if spreads: s.w([site, g, this, n(l.len), spread, site, n(a.made), t], "QUICK($) if (!q_spread($, $, $, l_, $, $, $, &$)) {")
+	else if l.len == 1 and s.only_tests(v): s.w([site, this, t], "QUICK($) if (!q_test($, l_[0], &$)) {")
+	else: s.w([site, g, this, n(l.len), site, n(a.made), t], "QUICK($) if (!q_call($, $, $, l_, $, $, &$)) {")
+	return s.resumes(p, a, out, "" if direct.len == 0 else "} ")
+fn only_tests(s: Em, v: V) -> bool:                     // is it a call of `test` on a regular expression, whatever comes?
+	let i = s.an.copies[s.c].calls.find(v) else: return false
+	read k = s.an.copies[s.c].calls.entries[i].value
+	if k.targets.len > 0 or k.natives.len == 0: return false
+	for b in k.natives:
+		if not s.an.name_is(b.name, "RegExp.prototype.test"): return false
+	return true
+fn is_list(f: Func, v: V) -> bool: return f.listed and f.vals[behind(f, v)].op == Op.Rest(from_in(f.vals[behind(f, v)].op)) // is it what stands for `arguments`?
+fn from_in(op: Op) -> u32:
+	match op:
+		Rest(from): return from
+		_: return 0
+
+// ---- what a training run has seen
+
+record Callee: f: F, header: u32
+fn noted_callees(edit s: Em, p: Program, v: V) -> Callee[+]: // the functions that were called here, if there were no more than two and nothing else, with the headers of their objects
+	read f = p.funcs[s.f]
+	let g = s.an.site(s.f, first_value(f, f.arg(v, 0)))
+	let i = s.an.notes.note_at(g)
+	if i == NONE or not s.an.notes.has_note(g): return []
+	let objs = copy(s.an.notes.list[i].objs)
+	if objs.len > 2 or s.an.notes.list[i].times < 100: return []
+	var l: Callee[+]
+	for x in objs:
+		if x.tag != 'F': return []
+	for x in objs:
+		if p.funcs[x.b].sort & CLASS != 0 or not callable(p.funcs[x.b]) or old_class(p, s.an, x.b) != NONE: return []
+		let h = s.head_of(made(Sort.Func, x.b, 0))
+		if h == 0: return []
+		l.add(Callee(f: x.b, header: h))
+	for x in l:
+		if s.hand.aims[x.f]: continue
+		s.hand.aims[x.f] = true
+		add_c(edit s.protos, s.texts, [n(x.f)], "static bool aim$(u32 env, u64 self, u32 n, const u64 *a, u64 *out);\n")
+	return l

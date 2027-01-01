@@ -1,0 +1,112 @@
+// The words of a program. Each text of it, a name as well as a string, is an atom: a number, so that two of them are the same if their numbers are.
+// The words that something here asks for have the first numbers, in the order in which `Tok` has them: `word(Tok.Async)` is the atom of `async`.
+use ir
+use text
+
+type Atom = u32
+const EMPTY = 98                                        // the atom of the empty text
+
+// What a program is made of for the parser. The order says something: `binds`, `is_word` and `is_name` ask for it.
+sum Tok:
+	End, Num, BigInt, Str, Template, Hash,          // Template: only the ` that it starts with. Hash: #name
+	LBrace, RBrace, LParen, RParen, LBracket, RBracket, Semi, Comma, Colon, Dot, Dots, Quest, QuestDot, Arrow, At, Not, Tilde, Inc, Dec,
+	Coalesce, OrOr, AndAnd, Or, Xor, And, Eq, Ne, SEq, SNe, Lt, Gt, Le, Ge, Shl, Shr, Ushr, Add, Sub, Mul, Div, Mod, Pow,
+	Assign, CoalesceAssign, OrOrAssign, AndAndAssign, OrAssign, XorAssign, AndAssign, ShlAssign, ShrAssign, UshrAssign, AddAssign, SubAssign, MulAssign,
+	DivAssign, ModAssign, PowAssign,
+	Escaped,                                        // a word that means something, but was written with an escape
+	Break, Case, Catch, Class, Const, Continue, Debugger, Default, Delete, Do, Else, Enum, Export, Extends, False, Finally, For, Function, If, Import,
+	In, Instanceof, New, Null, Return, Super, Switch, This, Throw, True, Try, Typeof, Var, Void, While, With, Await, Implements, Interface, Let,
+	Package, Private, Protected, Public, Static, Yield,
+	Name,                                           // from here on what a variable can be called
+	Abstract, Accessor, As, Asserts, Async, Constructor, Declare, Defer, From, Get, Global, Infer, Is, Keyof, Meta, Module, Namespace, Of, Out,
+	Override, Readonly, Require, Satisfies, Set, Source, Target, Type, Unique, Using,
+	Undefined, Arguments, Eval, Prototype, Proto, Nan, Infinity, Promise, Resolve, Symbol, Iterator, ToStringTag, Entries, Done, Value, Slice, Call,
+	Apply, Length, GlobalThis, TypeError, ReferenceError
+const WORDS = "break case catch class const continue debugger default delete do else enum export extends false finally for function if import in instanceof new null return super switch this throw true try typeof var void while with await implements interface let package private protected public static yield ? abstract accessor as asserts async constructor declare defer from get global infer is keyof meta module namespace of out override readonly require satisfies set source target type unique using undefined arguments eval prototype __proto__ NaN Infinity Promise resolve Symbol iterator toStringTag entries done value slice call apply length globalThis TypeError ReferenceError"
+const TOKS: Tok[98] = [
+	Tok.Break, Tok.Case, Tok.Catch, Tok.Class, Tok.Const, Tok.Continue, Tok.Debugger, Tok.Default, Tok.Delete, Tok.Do, Tok.Else, Tok.Enum, Tok.Export,
+	Tok.Extends, Tok.False, Tok.Finally, Tok.For, Tok.Function, Tok.If, Tok.Import, Tok.In, Tok.Instanceof, Tok.New, Tok.Null, Tok.Return, Tok.Super,
+	Tok.Switch, Tok.This, Tok.Throw, Tok.True, Tok.Try, Tok.Typeof, Tok.Var, Tok.Void, Tok.While, Tok.With, Tok.Await, Tok.Implements, Tok.Interface,
+	Tok.Let, Tok.Package, Tok.Private, Tok.Protected, Tok.Public, Tok.Static, Tok.Yield, Tok.Name, Tok.Abstract, Tok.Accessor, Tok.As, Tok.Asserts,
+	Tok.Async, Tok.Constructor, Tok.Declare, Tok.Defer, Tok.From, Tok.Get, Tok.Global, Tok.Infer, Tok.Is, Tok.Keyof, Tok.Meta, Tok.Module,
+	Tok.Namespace, Tok.Of, Tok.Out, Tok.Override, Tok.Readonly, Tok.Require, Tok.Satisfies, Tok.Set, Tok.Source, Tok.Target, Tok.Type, Tok.Unique,
+	Tok.Using, Tok.Undefined, Tok.Arguments, Tok.Eval, Tok.Prototype, Tok.Proto, Tok.Nan, Tok.Infinity, Tok.Promise, Tok.Resolve, Tok.Symbol,
+	Tok.Iterator, Tok.ToStringTag, Tok.Entries, Tok.Done, Tok.Value, Tok.Slice, Tok.Call, Tok.Apply, Tok.Length, Tok.GlobalThis, Tok.TypeError,
+	Tok.ReferenceError]
+
+fn word(t: Tok) -> Atom: return u32(t) - u32(Tok.Break)
+fn is_word(t: Tok) -> bool: return u32(t) >= u32(Tok.Escaped)   // can name a property
+fn is_name(t: Tok) -> bool: return u32(t) >= u32(Tok.Name)      // can name a variable
+
+record Spelling:                                        // text[from..+len]
+	head: u64                                       // all of a short text, and a hash of a longer one
+	from, len: u32
+record Atoms:
+	text: u8[+]
+	all: Spelling[+]
+	slots: u32[+]                                   // atoms by their hash, counted from 1. 0: free. At most half of them are taken
+
+fn head_of(text: u8[], at, len: u32) -> u64:            // reads up to 8 bytes behind the text that is meant
+	if len <= 8:
+		if len == 0: return 0
+		return (text[at..+8] as u64) & (0xffffffffffffffff >> (64 - len * 8))
+	var h: u64 = len
+	var i = at
+	while i + 8 < at + len:
+		h = (h ^ (text[i..+8] as u64)) *% 0x9e3779b97f4a7c15
+		h ^= h >> 29
+		i += 8
+	h = (h ^ (text[at + len - 8..+8] as u64)) *% 0x9e3779b97f4a7c15
+	return h ^ h >> 32
+fn slot(head: u64, len, many: u32) -> u32: return u32((head ^ len) *% 0x9e3779b97f4a7c15 >> 40) & (many - 1)
+fn grow(edit a: Atoms):
+	let many = max(1024, a.slots.len * 2)
+	clear(edit a.slots)
+	a.slots.add_many(many, 0)
+	for x, n in a.all:
+		var i = slot(x.head, x.len, many)
+		while a.slots[i] != 0: i = (i + 1) & (many - 1)
+		a.slots[i] = n + 1
+fn find(edit a: Atoms, text: u8[], at, len: u32) -> Atom: // the atom of text[at..+len], behind which there are 8 bytes more
+	let head = head_of(text, at, len)
+	if a.slots.len <= a.all.len * 2: grow(edit a)
+	let many = a.slots.len
+	var i = slot(head, len, many)
+	while a.slots[i] != 0:
+		read x = a.all[a.slots[i] - 1]
+		if x.head == head and x.len == len:
+			if len <= 8 or a.text[x.from..+len] == text[at..+len]: return a.slots[i] - 1
+		i = (i + 1) & (many - 1)
+	a.all.add(Spelling(head:, from: a.text.len, len:))
+	a.text.add_all(text[at..+len])
+	a.slots[i] = a.all.len
+	return a.all.len - 1
+fn atom(edit a: Atoms, text: u8[]) -> Atom:             // the same for any text
+	var t: u8[+]
+	t.add_all(text)
+	t.add_many(8, 0)
+	return find(edit a, t, 0, text.len)
+fn atoms() -> Atoms:                                    // with all that have a case of their own
+	var a: Atoms
+	var from = 0
+	for c, i in WORDS:
+		if c != ' ' and i + 1 < WORDS.len: continue
+		atom(edit a, WORDS[from..<(i if c == ' ' else i + 1)])
+		from = i + 1
+	atom(edit a, "")
+	return a
+fn spell(a: Atoms, x: Atom, edit to: u8[+]): to.add_all(a.text[a.all[x].from..+a.all[x].len])
+fn is_text(a: Atoms, x: Atom, text: u8[]) -> bool: return a.text[a.all[x].from..+a.all[x].len] == text
+
+law each_word_has_its_number():
+	let a = atoms()
+	assert a.all.len == TOKS.len + 1 and is_text(a, EMPTY, "")
+	for t, n in TOKS: assert t == Tok.Name or word(t) == n
+	assert is_text(a, word(Tok.Yield), "yield") and is_text(a, word(Tok.Abstract), "abstract") and is_text(a, word(Tok.ReferenceError), "ReferenceError")
+law each_text_has_one(texts: u8[+][]):
+	var a: Atoms
+	var all: Atom[+]
+	for t in texts: all.add(atom(edit a, t))
+	for t, i in texts:
+		assert is_text(a, all[i], t)
+		for u, j in texts: assert (all[i] == all[j]) == (t == u)

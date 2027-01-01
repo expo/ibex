@@ -1,0 +1,167 @@
+// The analysis from its start to its end. an.lsr says how it goes.
+use map
+use ir
+use value
+use sets
+use names
+use found
+use look
+use notes
+use load
+use unseen
+use an
+use classes
+use calls
+use builtin
+use general
+use quiet
+use overlooked
+use foresee
+use crowd
+use settle
+use work
+
+const ROOTS = "globalThis window self global"           // what the global object is called
+
+// Nothing is known yet, and only the main program waits. types: what a training run has noted. lost: what a trial run has lost. Both can be empty
+fn started(p: Program, types, lost: u8[], joins: bool) -> An or Bad:
+	var s = An()
+	for c in p.classes: s.names.own.add(c.private)
+	for e in p.names.entries[0..<p.names.entries.len - p.extra_names]: s.names.name(e.key)
+	s.says.entry("")
+	s.sets.begin()
+	s.first = firsts(p)
+	s.sites = sites_of(p, s.first)
+	s.about = abouts(p)
+	s.class_at = class_places(p)
+	s.literal = literals(p)
+	s.marks.add_many(s.sites.len, 0)
+	s.with.add_many(p.funcs.len, 0)
+	for _ in p.funcs: s.copies_of.add([])
+	for g in p.globals: s.globals.add(GlobalIs(is: none(), unset: g.within, soft: false, early: false))
+	s.global_times.add_many(p.globals.len, 0)
+	s.any_one = NONE
+	s.class_is.add_many(p.classes.len, NONE)
+	s.old_at.add_many(p.classes.len, NONE)
+	s.seeded.add_many(p.funcs.len, false)
+	s.raw_old.add_many(p.classes.len, false)
+	s.late.add_many(p.classes.len, false)
+	for _ in p.classes:
+		s.built.add(Builds(known: false, first: Map[Two, bool]()))
+		s.walked.add(Builds(known: false, first: Map[Two, bool]()))
+	for f in p.funcs:
+		for x in f.vals:
+			match x.op:
+				Class(c, heir):
+					if heir and not p.funcs[p.classes[c].ctor].calls_super(): s.late[c] = true
+				_: pass
+	s.bigs = has_big(p)
+	s.joins = joins
+	s.notes = try all_notes(p, s.first, edit s.marks, types, lost, joins)
+	s.like = copy(s.notes.alike)
+	if not s.notes.some: s.tables = tables_of(p, s.first)
+	// Without a training run most of what tells copies apart is a guess, and only small functions have more than one, see `enter`. With twelve for all, react-dom is a
+	// fifth slower, and with one for all Prettier is.
+	s.most_copies = 1 if not s.notes.some else 5 if joins else 12  // kinds that are told apart make better code, so arrays are only joined if that would take far too long
+	s.most = 80 if s.notes.some and not joins else NONE
+	find_unseen(p, edit s)
+	name_old(edit s)
+	find_dynamic(p, edit s)
+	enter(p, edit s, 0, [], prim(UNDEF), [], none())
+	return s
+fn all_notes(p: Program, first: Site[], edit marks: u8[], types, lost: u8[], joins: bool) -> Notes or Bad:
+	var n = Notes()
+	if types.len > 0: n = try load_types(p, first, edit marks, types, joins)
+	else:
+		n.ran.add_many(p.funcs.len, false)
+		n.inner.add_many(p.funcs.len, false)
+	n.makers.add_many(p.funcs.len, false)
+	if n.some:
+		for c in p.classes: n.makers[c.ctor] = not n.ran[c.ctor]
+	load_lost(edit n, first, edit marks, lost)
+	return n
+fn name_old(edit s: An):                                // the functions that are used as classes, with numbers for what is on their prototypes
+	var first = 0
+	for i in 0..<s.notes.old.len:
+		var x = Old(class: s.notes.old[i].class, parent: s.notes.old[i].parent, first:)
+		for h, j in s.notes.old[i].held: x.held.add(HeldAs(name: s.names.name(s.notes.old[i].names[j]), is: h.is, late: h.late))
+		first += x.held.len
+		s.old_at[x.class] = s.old.len
+		s.old.add(take(edit x))
+// Names of global variables that the program sets as properties of the global object. That can also be in a variable, as in `root._ = _`. So a name that is nothing at
+// the start and that the program sets on whatever object is looked up when it is needed. Others get there under another name for the global object, which the
+// training run has seen.
+fn find_dynamic(p: Program, edit s: An):
+	var set = table(s.names.marks.len, false)
+	var asked = table(s.names.marks.len, false)
+	for f in p.funcs:
+		for x, v in f.vals:
+			match x.op:
+				Set(n):
+					set[n] = true
+					var o = f.arg(v, 0)
+					while f.is_check(o): o = f.arg(o, 0)
+					match f.vals[o].op:
+						Native(root):
+							if is_word(ROOTS, s.names.texts.entries[root].key): s.dynamic.set(n, true)
+						_: pass
+				Native(n): asked[n] = true
+				TypeofGlobal(n): asked[n] = true
+				_: pass
+	for some, n in asked:
+		if not some: continue
+		read t = s.names.texts.entries[n].key
+		if set[n] and t != "undefined" and typeof_global(t) == Typed.Undefined or s.notes.globals.has(t): s.dynamic.set(n, true)
+fn run(p: Program, edit s: An):                         // it stops halfway if there are too many kinds: `crowded`
+	var since = 0                                   // how many passes there were since one found arrays that belong together
+	while true:
+		let c = s.work.first()
+		if c != NONE:
+			work_out(p, edit s, c)
+			s.crowded = s.too_many(c)
+			if s.crowded: return
+			if s.joins and crowd(p, edit s, c) or since > 0: since += 1
+			if since <= 200: continue
+		if since > 0:
+			since = 0
+			s.merge()
+		else if c == NONE and not go_on(p, edit s): break
+	orders(p, edit s)
+	settle(p, edit s)
+// No copy waits any more. Is there something left that makes others wait? What is known for sure comes before what is only likely, and what gives something up comes last.
+fn go_on(p: Program, edit s: An) -> bool:
+	let first = s.frozen == 0                       // the first part of the analysis
+	let noted = first and s.notes.some
+	let live = live(p, s)                           // it stays as it is until one of these finds something
+	if noted and widen_given(p, edit s, live) or grant(p, edit s, live): return true
+	if noted and (use_notes(p, edit s, live) or widen_far(p, edit s, live)) or walk_old(p, edit s): return true
+	let late = late_globals(p, edit s)
+	for g in late:
+		s.globals[g].unset = true
+		s.work.add_readers(s.of_global, g)
+	if late.len > 0: return true
+	if first and (not noted and surprised(p, edit s, live) or widen_missed(p, edit s) or foresee(p, edit s) or s.widen_large() or make_general(p, edit s)): return true
+	return new_kinds(p, edit s)
+fn widen_large(edit s: An) -> bool:                     // objects with more properties than they can note the order of are for looking things up by name
+	var more = false
+	for o in 0..<s.objs.len:
+		read b = s.objs[o]
+		if b.kind.sort != Sort.Lit or b.general or b.props.entries.len <= 200 or b.ordered() and not b.unsure(): continue
+		s.generalize(o)
+		more = true
+	return more
+fn analysis(p: Program, types, lost: u8[], counts, joins: bool) -> An or Bad: // counts: for a build that counts what gets lost. joins: as large programs are analyzed, whatever its size
+	var s = try started(p, types, lost, false)
+	s.counts = counts
+	run(p, edit s)
+	if s.crowded or joins and types.len > 0:
+		s = try started(p, types, lost, true)
+		s.counts = counts
+		run(p, edit s)
+	return s
+fn analyzed(p: Program, types, lost: u8[], counts: bool) -> Found or Bad:
+	var s = try analysis(p, types, lost, counts, false)
+	return Found(names: take(edit s.names), sets: take(edit s.sets), says: take(edit s.says), objs: take(edit s.objs), globals: take(edit s.globals), copies: take(edit s.copies), vals: take(edit s.vals),
+		said: take(edit s.said), went: take(edit s.went), fast: take(edit s.fast), trusts: take(edit s.trusts), lates: take(edit s.lates), direct: take(edit s.direct), first: take(edit s.first),
+		sites: take(edit s.sites), of_native: take(edit s.of_native), given: take(edit s.given), dynamic: take(edit s.dynamic), shared: take(edit s.shared), old: take(edit s.old),
+		failed: s.failed, softs: s.softs, bigs: s.bigs, joins: s.joins)

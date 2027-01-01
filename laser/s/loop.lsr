@@ -1,0 +1,1825 @@
+// The loop that runs a program written as bytecode. It does the common instructions itself, and whatever is rare about them, or about
+// all the others, `other` in rare.lsr does: one instruction, and then it comes back.
+//
+// Code, constants, registers, frames and objects all lie in the heap, and what names them is a number of 32 bits. So there is
+// nothing to check when an instruction is read, or a register, or a field of an object.
+use cage
+use heap
+use dict
+use props
+use ops
+use iter
+use maps
+use fast
+use math
+use rare
+use places
+use private
+use sums
+use literals
+use patterns
+use values
+use calls as c
+
+record World:                                           // the start of struct World in vm.h
+	globals, _: u32                                     // as addresses in C. The heap lies at a multiple of 4 GiB, so the lower half says where in there
+	places, _: u32
+	epoch, first: u32                                   // `epoch` changes when something changes that places remember. first: the header of the first form, or NONE
+	mega, _: u32
+	odd, fn, mode, plain refused: u32                            // odd: Array.prototype has elements. fn: the built-in function that runs. mode: how a generator goes on, 2 to return. refused: which trap was the last to say no, for the message, or 0 (proxies.lsr)
+// Where the program is, as in rt.h. The bytecode says of a constant, and of what a place remembers, where in the heap it lies.
+const CODE: u32 = 0xf3000000
+const FNS: u32 = 0xf7000000
+const GLOBALS: u32 = 0xf7c00000
+const MEGA: u32 = 0xf7dc0000                            // what all places together remember: 8192 of `Shared`
+record Ins:                                             // an instruction: which one it is, and what follows
+	op, _: u8
+	a, b, c, d, e, f, g: u16
+record Shared:                                          // here and in s/places.lsr. C only makes room for it
+	hdr, name, slot, epoch: u32
+	val: u64
+	off: u32
+	rank: u16
+	mem, absent: u8
+record Frame:                                           // what a call of a function of the program leaves behind the registers, with addresses as well
+	up, next, regs, me, args, top: u64
+	env, n, from, d: u32
+record Obj: hdr, n, a, b: u32                           // any object: `n` is what it is long, for a list `a` how much room there is and `b` where, for a typed array `a` where
+record Cell: hdr, _: u32, val: u64
+record Closure:                                         // struct Fun in vm.h
+	hdr, fn, props, home, was, from: u32
+	caps: u64[0x10000]
+// Where the loop is: places in the code and on the stack of values, and in `env` the function that runs, or the registers of a generator. Nobody has to hold a function: it is
+// only asked for what it has captured, and that is the first thing a function does (`is_entry` in ir.rs). So a getter may put something else in its own place and go on.
+record Now: plain pc, plain base, plain f, plain env: u32
+const BACK: u64 = 0xfffc000000000001                    // the loop goes on at `Now`
+const NOW: u32 = 4608
+const NEWS: u32 = 0x10000                               // in `d` of a frame: called with `new`
+const G_CELL = 18
+const G_MAP = 19
+const G_SET = 20
+const G_IT0 = 23
+const G_SYM = 27
+const G_BIG = 29
+const G_BUF = 35
+const G_TA0 = 37
+const G_GROW = 49
+const CHARS = 16                                        // the texts of one character, 16 bytes each
+const S_CLASS = 4
+const S_NOT_NEW = 59                                    // S_ARROW, S_METHOD, S_DERIVED, S_GEN, S_ASYNC
+const GLOBAL: u32 = 4948                                // the global object, in `World`
+const ONCE: u64 = 0xfffffff8ffffffff                    // a name without what may differ: read-only, hidden, fixed
+const NAN: u64 = 0x7ff8000000000000
+
+extern fn native(edit m: Cage, plain f: u32, me: u64, k, args: u32) -> u64     // calls a built-in function. If something is thrown, `unwind` says so, here and in all that follows. A built-in function looks at itself, f, only before anything else runs
+
+inline fn wide(low, high: u16) -> u32: return u32(low) | u32(high) << 16
+inline fn long(i: Ins, at: u32) -> u32:                 // the number of 32 bits in there
+	read b = i as u8[16]
+	return b[at..+4] as u32
+inline fn number(x: u64) -> bool: return x < TAGR
+inline fn is_obj(x: u64) -> bool: return u32(x >> 32) == u32(TAGR >> 32)      // also undefined and null, whose header is one that no object has
+inline fn at_of(x: u64) -> u32: return u32(x & LOW)
+inline fn plain(n: i32) -> u32:                         // a negative one becomes a large one, behind the end of any list
+	read w = n as u32
+	return w
+inline fn raw(x: f64) -> u64:
+	read w = x as u64
+	return w
+// What a calculation gives. All NaN are to be the same one, and Arm makes only that one of numbers. x86-64 makes another for 0 / 0: tools/s.sh puts a look at it in here for that
+inline fn made(x: f64) -> u64: return raw(x)
+inline fn truth(x: bool) -> u64: return TAGB | 1 if x else TAGB
+inline fn word16(heap: Heap, at: u32) -> u16: return heap.b[at..+2] as u16
+inline fn set(edit heap: Heap, at: u32, x: u64):
+	edit w = heap.b[at..+8] as u64
+	w = x
+
+// p === q: 1 if so, 0 if not, and 2 if it takes longer to find out.
+inline fn same(heap: Heap, texts: u32, p, q: u64) -> u32:
+	if p == q: return u32(p != NAN)
+	if is_obj(p) and is_obj(q):
+		let a = at_of(p)
+		let b = at_of(q)
+		if a <= 1 or b <= 1: return 0
+		let x = word(heap, a, 0)
+		let y = word(heap, b, 0)
+		if x != y: return 0 if at_of(x) != G_BIG or at_of(y) != G_BIG else 2
+		if at_of(x) > 1: return 0 if at_of(x) != G_BIG else 2
+		if a < texts and b < texts: return 0
+		if word(heap, a, 1) != word(heap, b, 1): return 0
+		return 1 if x >> 32 <<% u32(x & 1) <= 8 else 2
+	if number(p) and number(q): return u32(of_bits(p) == of_bits(q))
+	return 0
+// Whether x counts as true, or 2.
+inline fn holds(heap: Heap, x: u64) -> u32:
+	if x >= TAGB: return u32(x & 1)
+	if x < TAGR: return u32(of_bits(x) < 0 or of_bits(x) > 0)
+	let p = at_of(x)
+	if p <= 1: return 0
+	let h = low(heap, p, 0)
+	if h < 2: return u32(high_of(heap, p, 0) != 0)
+	return 2 if h == G_BIG else 1
+
+// Goes into function `to` of the program, with the `k` arguments whose registers stand at `list`. False if there is something
+// to look after first.
+inline fn enter(edit heap: Heap, edit s: Now, to, list, d: u32, k: u16, me: u64, sorts: u32) -> bool: return enter_as(edit heap, edit s, to, list, d, k, me, sorts, false)
+inline fn enter_as(edit heap: Heap, edit s: Now, to, list, d: u32, k: u16, me: u64, sorts: u32, looked: bool) -> bool:       // looked: somebody has looked after the fuel and the memory
+	read g = heap.b[FNS +% high_of(heap, to, 0) *% 64..+64] as Fn
+	if g.sort & sorts != 0: return false
+	edit x = heap.b[RUN..+248] as Run
+	let f = at_of(x.vsp)
+	let args = f +% 64
+	let base = args +% (k & g.copies) *% 8
+	let top = base +% g.nregs *% 8
+	if top >= at_of(x.vs_end) or not looked and (x.fuel <= 0 or x.gc != 0): return false
+	if not looked: x.fuel -%= 1
+	x.vsp = HEAP | top
+	x.pc = s.pc +% 2
+	var from = list
+	var p = args
+	let end = list +% u32(k) *% 2
+	while from != end:
+		set(edit heap, p, heap.b[s.base +% u32(word16(heap, from)) *% 8..+8] as u64)
+		from +%= 2
+		p +%= 8
+	while p < top:
+		edit two = heap.b[p..+16] as u64[2]
+		two[0] = TAGR
+		two[1] = TAGR
+		p +%= 16
+	edit fr = heap.b[f..+64] as Frame
+	fr = Frame(up: HEAP | s.f, next: HEAP | end, regs: HEAP | s.base, me:, args: HEAP | args, top: HEAP | top, env: s.env, n: k, from: 0, d:)
+	s.pc = CODE +% g.start *% 2
+	s.base = base
+	s.f = f
+	s.env = to
+	return true
+// Direct frame entry for fn.call(this, ...) and fn.apply(this, arr) when fn is a JS function (G_FUNC).
+fn enter_via(edit heap: Heap, pc, sbase, sf, senv, list, d: u32, k: u16, nf: u32, me: u64) -> bool:
+	ships
+	if not is_obj(me): return false
+	let to = at_of(me)
+	if low(heap, to, 0) != G_FUNC: return false
+	read g = heap.b[FNS +% high_of(heap, to, 0) *% 64..+64] as Fn
+	if g.sort & S_CLASS != 0: return false
+	if nf == NF_CALL:
+		if k == 0: return false
+		let n = k -% 1
+		let self = heap.b[sbase +% u32(word16(heap, list)) *% 8..+8] as u64
+		edit x = heap.b[RUN..+248] as Run
+		let f = at_of(x.vsp)
+		let args = f +% 64
+		let base = args +% (n & g.copies) *% 8
+		let end_a = args +% u32(n) *% 8
+		let end_r = base +% g.nregs *% 8
+		let top = end_a if end_a > end_r else end_r
+		if top >= at_of(x.vs_end) or x.fuel <= 0 or x.gc != 0 or x.broken == 0: return false
+		x.fuel -%= 1
+		x.vsp = HEAP | top
+		x.pc = pc +% 2
+		var from = list +% 2
+		var p = args
+		let end = list +% u32(k) *% 2
+		while from != end:
+			set(edit heap, p, heap.b[sbase +% u32(word16(heap, from)) *% 8..+8] as u64)
+			from +%= 2
+			p +%= 8
+		while p < top:
+			edit two = heap.b[p..+16] as u64[2]
+			two[0] = TAGR
+			two[1] = TAGR
+			p +%= 16
+		edit fr = heap.b[f..+64] as Frame
+		fr = Frame(up: HEAP | sf, next: HEAP | end, regs: HEAP | sbase, me: self, args: HEAP | args, top: HEAP | top, env: senv, n:, from: 0, d:)
+		edit nxt = heap.b[NOW..+16] as Now
+		nxt = Now(pc: CODE +% g.start *% 2, base:, f:, env: to)
+		return true
+	if k != 2: return false
+	let arr = heap.b[sbase +% u32(word16(heap, list +% 2)) *% 8..+8] as u64
+	if not is_obj(arr) or low(heap, at_of(arr), 0) != G_ARR: return false
+	let ap = at_of(arr)
+	let n = high_of(heap, ap, 0)
+	if n > 65535: return false
+	edit x = heap.b[RUN..+248] as Run
+	let f = at_of(x.vsp)
+	let args = f +% 64
+	let base = args +% (n & g.copies) *% 8
+	let end_a = args +% n *% 8
+	let end_r = base +% g.nregs *% 8
+	let top = end_a if end_a > end_r else end_r
+	if top >= at_of(x.vs_end) or x.fuel <= 0 or x.gc != 0 or x.broken == 0: return false
+	let src = high_of(heap, ap, 1)
+	for j in 0..<n:
+		let v = word(heap, src, j)
+		if v == HOLE: return false
+		set(edit heap, args +% j *% 8, v)
+	let self = heap.b[sbase +% u32(word16(heap, list)) *% 8..+8] as u64
+	x.fuel -%= 1
+	x.vsp = HEAP | top
+	x.pc = pc +% 2
+	var p = args +% n *% 8
+	while p < top:
+		edit two = heap.b[p..+16] as u64[2]
+		two[0] = TAGR
+		two[1] = TAGR
+		p +%= 16
+	edit fr = heap.b[f..+64] as Frame
+	fr = Frame(up: HEAP | sf, next: HEAP | list +% 4, regs: HEAP | sbase, me: self, args: HEAP | args, top: HEAP | top, env: senv, n: u16(n), from: 0, d:)
+	edit nxt = heap.b[NOW..+16] as Now
+	nxt = Now(pc: CODE +% g.start *% 2, base:, f:, env: to)
+	return true
+// Back to the caller with x. False if the function was called from C, or if `new` has something to look after.
+inline fn leave(edit heap: Heap, edit s: Now, gives: u64) -> bool:
+	read f = heap.b[s.f..+64] as Frame
+	if f.up == 0: return false
+	var x = gives
+	var to = f.d
+	if to & NEWS != 0:
+		if x != TAGR or low(heap, at_of(f.me), 0) -% G_OBJ <= G_EXTRA - G_OBJ: return false
+		x = f.me
+		to -%= NEWS
+	edit run = heap.b[RUN..+248] as Run
+	run.vsp = HEAP | s.f
+	s.pc = at_of(f.next)
+	s.base = at_of(f.regs)
+	s.env = f.env
+	s.f = at_of(f.up)
+	set(edit heap, s.base +% to *% 8, x)
+	return true
+
+inline fn outermost(heap: Heap, s: Now) -> bool: return word(heap, s.f, 0) == 0
+inline fn here(edit heap: Heap, pc: u32):               // for messages, and for whoever wants to know the line
+	edit x = heap.b[RUN..+248] as Run
+	x.pc = pc +% 2
+// Puts what C gave into a register, unless something was thrown: then `rare` looks for who catches it.
+inline fn done(edit heap: Heap, edit s: Now, to: u16, x: u64, size: u32) -> bool:
+	read run = heap.b[RUN..+248] as Run
+	if run.unwind != 0:
+		s.pc |= 1
+		return false
+	set(edit heap, s.base +% u32(to) *% 8, x)
+	s.pc +%= size
+	return true
+inline fn take(edit heap: Heap, size: u32) -> u32:      // room for something small, or 0
+	edit x = heap.b[RUN..+248] as Run
+	let p = x.top
+	if size > x.end -% p: return 0
+	x.top = p +% size
+	return p
+inline fn unhurried(edit heap: Heap) -> bool:           // takes a bit of fuel, if there is any
+	edit x = heap.b[RUN..+248] as Run
+	if x.fuel <= 0: return false
+	x.fuel -%= 1
+	return true
+// A generator or an asynchronous function stops: its registers, and where it goes on.
+inline fn save(edit heap: Heap, s: Now, size: u32, why: u32):
+	var n = high_of(heap, s.env, 0)
+	var from = s.base
+	var to = s.env +% 40
+	while n > 0:
+		set(edit heap, to, word(heap, from, 0))
+		from +%= 8
+		to +%= 8
+		n -%= 1
+	edit pc = heap.b[s.env +% 12..+4] as u32
+	pc = (s.pc +% size -% CODE) >> 1
+	edit x = heap.b[RUN..+248] as Run
+	x.yield = why
+
+// Calls f, which is no function of the program: a built-in one. 0: something else is to be done.
+inline fn call_native(edit m: Cage, edit s: Now, f, list, d: u32, k: u16, me: u64) -> bool:
+	read run = m.h.b[RUN..+248] as Run
+	if run.broken == 0: return false
+	let nf = low(m.h, f, 3)
+	if nf != 0:
+		let x = quickly(edit m, s.base, list, k, nf, me)
+		if x != HOLE:
+			set(edit m.h, s.base +% d *% 8, x)
+			s.pc = list +% u32(k) *% 2
+			return true
+	let args = at_of(run.vsp)
+	if args +% u32(k) *% 8 >= at_of(run.vs_end): return false
+	here(edit m.h, s.pc)
+	var from = list
+	var p = args
+	let end = list +% u32(k) *% 2
+	while from != end:
+		set(edit m.h, p, m.h.b[s.base +% u32(word16(m.h, from)) *% 8..+8] as u64)
+		from +%= 2
+		p +%= 8
+	edit x = m.h.b[RUN..+248] as Run
+	x.vsp = HEAP | p
+	let gives = native(edit m, f, me, k, args)
+	edit y = m.h.b[RUN..+248] as Run
+	y.vsp = HEAP | args
+	if y.unwind != 0:
+		s.pc |= 1
+		return false
+	set(edit m.h, s.base +% d *% 8, gives)
+	s.pc = end
+	return true
+
+const OWN: u64 = 0x100183f0                             // which headers have properties by name of their own: G_OBJ to G_OTHER, G_FUNC, G_NATIVE, G_RE
+const NF_PUSH = 1
+const NF_POP = 2
+const NF_ISARRAY = 3
+const NF_CHARCODEAT = 4
+const NF_MIN = 5
+const NF_MAX = 6
+const NF_POW = 7
+const NF_ABS = 8
+const NF_DVGETU8 = 9
+const NF_DVSETU8 = 10
+const NF_DVBYTES = 11
+const NF_TALEN = 12
+const NF_TABYTES = 13
+const NF_ISSAFE = 14
+const NF_CHARAT = 15
+const NF_ROUND = 16
+const NF_FLOOR = 17
+const NF_CLZ32 = 18
+const NF_MGET = 19
+const NF_MHAS = 20
+const NF_SHAS = 21
+const NF_MSET = 22
+const NF_CALL = 23
+const NF_APPLY = 24
+const NF_HASOWN = 25
+const NF_SQRT = 26
+const NF_CEIL = 27
+const NF_TRUNC = 28
+const NF_FROUND = 29
+const NF_IMUL = 30
+const NF_SIN = 31
+const NF_LAST = 39
+const NF_DV = 40                                        // then `get` and `set` of DataView by turns, for the kinds of numbers in the order of typed arrays
+inline fn js_min2(a, b: u64) -> u64:
+	let x = of_bits(a)
+	let y = of_bits(b)
+	if x < y: return a
+	if y < x: return b
+	if x == y: return a | b
+	return NAN
+inline fn js_max2(a, b: u64) -> u64:
+	let x = of_bits(a)
+	let y = of_bits(b)
+	if x > y: return a
+	if y > x: return b
+	if x == y: return a & b
+	return NAN
+
+// Separate helper for Map/Set/hasOwnProperty so quick() stays leaf-frameless.
+fn quick_map(edit m: Cage, base, list: u32, k: u16, nf: u32, me: u64) -> u64:
+	ships
+	let x = m.h.b[base +% u32(word16(m.h, list)) *% 8..+8] as u64 if k > 0 else TAGR
+	let p = at_of(me)
+	match nf:
+		NF_MGET:
+			if k <= 1:
+				let t = plain_table(m.h, me, G_MAP) else: return HOLE
+				let at = find(m, t, x)
+				return entry_in(m.h, t, at).val if at != NONE else TAGR
+		NF_MHAS:
+			if k <= 1:
+				let t = plain_table(m.h, me, G_MAP) else: return HOLE
+				return truth(find(m, t, x) != NONE)
+		NF_SHAS:
+			if k <= 1:
+				let t = plain_table(m.h, me, G_SET) else: return HOLE
+				return truth(find(m, t, x) != NONE)
+		NF_MSET:
+			if k == 2:
+				let t = plain_table(m.h, me, G_MAP) else: return HOLE
+				map_set(edit m, t, x, m.h.b[base +% u32(word16(m.h, list +% 2)) *% 8..+8] as u64)
+				return me
+		NF_CALL:
+			// Object.prototype.hasOwnProperty.call(o, k)
+			if k == 2 and is_obj(me) and low(m.h, p, 0) == G_NATIVE and low(m.h, p, 3) == NF_HASOWN:
+				let ks = m.h.b[base +% u32(word16(m.h, list +% 2)) *% 8..+8] as u64
+				if is_obj(x) and at_of(x) > 1 and is_obj(ks) and at_of(ks) > 1 and low(m.h, at_of(ks), 0) < 2:
+					let name = prop_atom(m, at_of(ks))
+					if name != 0 and m.h.b[name +% 8] -% 1 >= 2:
+						let oh = low(m.h, at_of(x), 0)
+						if oh -% G_OBJ <= G_OTHER - G_OBJ: return truth(prop_find(m, at_of(x), TAGR | name) >= 0)
+						if oh >= high_of(m.h, WORLD, 2):
+							read e = m.h.b[MEGA +% (((name >> 3) +% oh *% 181) & 8191) *% 32..+32] as Shared
+							if e.hdr == oh and e.name == name: return truth(e.slot != NONE)
+		_: pass
+	return HOLE
+
+// What some functions of the library do in the usual case, without a call. HOLE if it isn't that one.
+inline fn quickly(edit m: Cage, base, list: u32, k: u16, nf: u32, me: u64) -> u64:
+	if nf < NF_MGET: return quick(edit m.h, base, list, k, nf, me)
+	if nf < NF_SQRT: return quick_map(edit m, base, list, k, nf, me)
+	return quick_math(m.h, base, list, k, nf) if nf < NF_DV else quick_view(edit m.h, base, list, k, nf -% NF_DV, me)
+// `view.getInt16(at, little)` and `view.setInt16(at, x, little)`. way: twice the kind of number, and one more to set it
+fn quick_view(edit heap: Heap, base, list: u32, k: u16, way: u32, me: u64) -> u64:
+	ships
+	let sets = way & 1
+	if u32(k) <= sets or u32(k) > sets +% 2 or not is_obj(me) or low(heap, at_of(me), 0) != G_VIEW: return HOLE
+	let t = way >> 1
+	let n = place_in(heap.b[base +% u32(word16(heap, list)) *% 8..+8] as u64)
+	let p = at_of(me)
+	let data = low(heap, p, 1)
+	let wide = u64(1) << (0 if t < 3 else 1 if t < 5 else 2 if t < 8 else 3)
+	if data == 0 or u64(n) + wide > u64(high_of(heap, p, 0)): return HOLE
+	let order = heap.b[base +% u32(word16(heap, list +% sets *% 2 +% 2)) *% 8..+8] as u64 if u32(k) == sets +% 2 else TAGR
+	if order >> 1 != TAGB >> 1 and order != TAGR: return HOLE
+	let little = order == TAGB | 1
+	let at = data +% n
+	if sets == 0:
+		match t:
+			0: return raw(f64(heap.b[at..+1] as i8))
+			3: return raw(f64(in_turn(heap.b[at..+2] as u16, little) as i16))
+			4: return raw(f64(in_turn(heap.b[at..+2] as u16, little)))
+			5: return raw(f64(in_turn(heap.b[at..+4] as u32, little) as i32))
+			6: return raw(f64(in_turn(heap.b[at..+4] as u32, little)))
+			7: return bits(f64(in_turn(heap.b[at..+4] as u32, little) as f32))
+			8: return bits(of_bits(in_turn(heap.b[at..+8] as u64, little)))
+			_: return HOLE
+	let y = heap.b[base +% u32(word16(heap, list +% 2)) *% 8..+8] as u64
+	if not number(y): return HOLE
+	let d = of_bits(y)
+	match t:
+		0: heap.b[at] = u8(plain(js_i32(d)) & 255)
+		3, 4: heap.b[at..+2] as u16 = in_turn(u16(plain(js_i32(d)) & 0xffff), little)
+		5, 6: heap.b[at..+4] as u32 = in_turn(plain(js_i32(d)), little)
+		7: heap.b[at..+4] as u32 = in_turn(bits(f32(d)), little)
+		8: heap.b[at..+8] as u64 = in_turn(y, little)
+		_: return HOLE
+	return TAGR
+inline fn in_turn(x: T, little: bool) -> T: return x if little else reverse_bytes(x)
+fn quick(edit heap: Heap, base, list: u32, k: u16, nf: u32, me: u64) -> u64:
+	ships
+	let x = heap.b[base +% u32(word16(heap, list)) *% 8..+8] as u64 if k > 0 else TAGR
+	let p = at_of(me)
+	match nf:
+		NF_PUSH:
+			if is_obj(me) and low(heap, p, 0) == G_ARR and behind(heap) == 0:
+				let n = high_of(heap, p, 0)
+				if k == 1 and n < low(heap, p, 1):
+					set(edit heap, high_of(heap, p, 1) +% n *% 8, x)
+					edit len = heap.b[p +% 4..+4] as u32
+					len = n +% 1
+					return raw(f64(n +% 1))
+				if k == 2 and n +% 1 < low(heap, p, 1):
+					let y = heap.b[base +% u32(word16(heap, list +% 2)) *% 8..+8] as u64
+					let d = high_of(heap, p, 1) +% n *% 8
+					set(edit heap, d, x)
+					set(edit heap, d +% 8, y)
+					edit len = heap.b[p +% 4..+4] as u32
+					len = n +% 2
+					return raw(f64(n +% 2))
+		NF_POP:
+			let n = high_of(heap, p, 0)
+			if k == 0 and is_obj(me) and low(heap, p, 0) == G_ARR:
+				if n == 0: return TAGR
+				let y = word(heap, high_of(heap, p, 1), n -% 1)
+				if y != HOLE:
+					edit len = heap.b[p +% 4..+4] as u32
+					len = n -% 1
+				return y
+		NF_ISARRAY:
+			if k == 1:
+				if not is_obj(x) or at_of(x) <= 1: return TAGB
+				let h = low(heap, at_of(x), 0)
+				if h == G_ARR or h == G_ARRX: return TAGB | 1
+				if h >= high_of(heap, WORLD, 2) or h < KIND0 and h != G_PROXY and h != G_FWD and h != G_FWDT: return TAGB
+		NF_CHARCODEAT:
+			let n = place_in(x)
+			if k == 1 and is_obj(me) and p > 1 and low(heap, p, 0) < 2 and n < high_of(heap, p, 0): return raw(f64(unit(heap, p, n)))
+		NF_CHARAT:
+			let n = place_in(x)
+			if k == 1 and is_obj(me) and p > 1 and low(heap, p, 0) < 2:
+				if n < high_of(heap, p, 0):
+					let c = unit(heap, p, n)
+					if c < 256: return TAGR | CHARS +% u32(c) *% 16
+				else if number(x) and (of_bits(x) <= -1 or of_bits(x) >= f64(high_of(heap, p, 0))): return TAGR | EMPTY
+		NF_MIN:
+			if k == 2 and number(x):
+				let y = heap.b[base +% u32(word16(heap, list +% 2)) *% 8..+8] as u64
+				if number(y): return js_min2(x, y)
+			if k == 3 and number(x):
+				let y = heap.b[base +% u32(word16(heap, list +% 2)) *% 8..+8] as u64
+				let z = heap.b[base +% u32(word16(heap, list +% 4)) *% 8..+8] as u64
+				if number(y) and number(z): return js_min2(js_min2(x, y), z)
+		NF_MAX:
+			if k == 2 and number(x):
+				let y = heap.b[base +% u32(word16(heap, list +% 2)) *% 8..+8] as u64
+				if number(y): return js_max2(x, y)
+			if k == 3 and number(x):
+				let y = heap.b[base +% u32(word16(heap, list +% 2)) *% 8..+8] as u64
+				let z = heap.b[base +% u32(word16(heap, list +% 4)) *% 8..+8] as u64
+				if number(y) and number(z): return js_max2(js_max2(x, y), z)
+		NF_POW:
+			let y = heap.b[base +% u32(word16(heap, list +% 2)) *% 8..+8] as u64
+			if k == 2 and number(x) and y == raw(2): return bits(of_bits(x) * of_bits(x))
+		NF_ABS:
+			if k == 1 and number(x): return bits(abs(of_bits(x)))
+		NF_FLOOR:
+			if k == 1 and number(x): return bits(floor(of_bits(x)))
+		NF_ROUND:
+			if k == 1 and number(x):
+				let d = of_bits(x)
+				if d >= -0.5 and d < 0: return 0x8000000000000000
+				if d == 0 or not is_finite(d) or abs(d) >= 4503599627370496: return x
+				if d == 0.49999999999999994: return 0
+				return bits(floor(d + 0.5))
+		NF_CLZ32:
+			if k == 1 and number(x):
+				let u = js_i32(of_bits(x)) as u32
+				return raw(f64(leading(u))) if u != 0 else raw(32)
+		NF_ISSAFE:
+			if k == 1:
+				if not number(x): return TAGB
+				let d = of_bits(x)
+				return truth(is_finite(d) and trunc(d) == d and abs(d) <= 9007199254740991)
+		NF_DVBYTES:                                     // `byteLength`, `length`: not if the memory went somewhere else
+			if low(heap, p, 0) == G_VIEW and low(heap, p, 1) != 0: return raw(f64(high_of(heap, p, 0)))
+		NF_TALEN:
+			if low(heap, p, 0) -% G_TA0 <= 11 and low(heap, p, 1) != 0: return raw(f64(high_of(heap, p, 0)))
+		NF_TABYTES:
+			let t = low(heap, p, 0) -% G_TA0
+			if t <= 11 and low(heap, p, 1) != 0:
+				let sh: u32 = 0 if t < 3 else 1 if t < 5 or t == 11 else 2 if t < 8 else 3
+				return raw(f64(u64(high_of(heap, p, 0)) <<% sh))
+		NF_DVGETU8:
+			let n = place_in(x)
+			if k == 1 and is_obj(me) and low(heap, p, 0) == G_VIEW and n < high_of(heap, p, 0) and low(heap, p, 1) != 0: return raw(f64(heap.b[low(heap, p, 1) +% n]))
+		NF_DVSETU8:
+			let n = place_in(x)
+			let y = heap.b[base +% u32(word16(heap, list +% 2)) *% 8..+8] as u64 if k >= 2 else TAGR
+			if k == 2 and is_obj(me) and low(heap, p, 0) == G_VIEW and n < high_of(heap, p, 0) and low(heap, p, 1) != 0 and number(y):
+				heap.b[low(heap, p, 1) +% n] = u8(js_i32(of_bits(y)) & 255)
+				return TAGR
+		_: pass
+	return HOLE
+// The rest of Math, for numbers.
+fn quick_math(heap: Heap, base, list: u32, k: u16, nf: u32) -> u64:
+	ships
+	if k == 0: return HOLE
+	let x = heap.b[base +% u32(word16(heap, list)) *% 8..+8] as u64
+	if not number(x): return HOLE
+	let d = of_bits(x)
+	if nf == NF_IMUL:
+		if k < 2: return HOLE
+		let y = heap.b[base +% u32(word16(heap, list +% 2)) *% 8..+8] as u64
+		return raw(f64(signed(plain(js_i32(d)) *% plain(js_i32(of_bits(y)))))) if number(y) else HOLE
+	return bits(sqrt(d) if nf == NF_SQRT else ceil(d) if nf == NF_CEIL else trunc(d) if nf == NF_TRUNC else f64(f32(d)) if nf == NF_FROUND else in_loop(nf, d))
+const G_PROXY = 30
+const G_VIEW = 36
+inline fn behind(heap: Heap) -> u32: return low(heap, WORLD, 4)      // whether Array.prototype has elements
+inline fn bare_off(h: u32) -> u32:                      // where objects of a built-in kind say if they have something of their own
+	return 20 if h -% G_MAP <= 3 else 4 if h == G_RE else 16 if h -% G_BUF <= 13 else 0
+inline fn unit(heap: Heap, p, n: u32) -> u16:           // one character of a text
+	let at = chars_at(heap, p)
+	return heap.b[at +% n *% 2..+2] as u16 if low(heap, p, 0) == 1 else u16(heap.b[at +% n])
+// Element n of a typed array of numbers.
+inline fn element(heap: Heap, h, data, n: u32) -> u64:
+	match h -% G_TA0:
+		0: return raw(f64(heap.b[data +% n..+1] as i8))
+		1, 2: return raw(f64(heap.b[data +% n]))
+		3: return raw(f64(heap.b[data +% n *% 2..+2] as i16))
+		4: return raw(f64(heap.b[data +% n *% 2..+2] as u16))
+		5: return raw(f64(heap.b[data +% n *% 4..+4] as i32))
+		6: return raw(f64(heap.b[data +% n *% 4..+4] as u32))
+		7: return bits(f64(heap.b[data +% n *% 4..+4] as f32))
+		_: return bits(heap.b[data +% n *% 8..+8] as f64)
+inline fn store(edit heap: Heap, h, data, n: u32, x: f64):
+	match h -% G_TA0:
+		0, 1:
+			heap.b[data +% n] = u8(plain(js_i32(x)) & 255)
+		3, 4:
+			edit w = heap.b[data +% n *% 2..+2] as u16
+			w = u16(plain(js_i32(x)) & 0xffff)
+		5, 6:
+			edit w = heap.b[data +% n *% 4..+4] as i32
+			w = js_i32(x)
+		7:
+			edit w = heap.b[data +% n *% 4..+4] as f32
+			w = f32(x)
+		_:
+			edit w = heap.b[data +% n *% 8..+8] as f64
+			w = x
+fn element_far(heap: Heap, h, data, n: u32) -> u64:
+	ships
+	return element(heap, h, data, n)
+// What `typeof` gives, or 0 if it takes longer.
+inline fn type_of(heap: Heap, formed: u32, x: u64) -> u32:
+	read t = heap.b[TEXTS..+44] as Known
+	if number(x): return t.number
+	if x >= TAGB: return t.boolean
+	if at_of(x) <= 1: return t.object if at_of(x) == 1 else t.undefined
+	let h = low(heap, at_of(x), 0)
+	if h < 2: return t.string
+	if h == G_FUNC or h == G_NATIVE: return t.function
+	return t.object if h == G_OBJ or h == G_ARR or h >= formed else 0
+// p == q, where it is easy to say: 0, 1 or 2 as in `same`.
+inline fn alike_(heap: Heap, texts: u32, p, q: u64) -> u32:
+	if p | 1 == TAGR | 1 or q | 1 == TAGR | 1: return u32(p | 1 == q | 1)
+	if number(p) and number(q): return u32(of_bits(p) == of_bits(q))
+	if is_obj(p) and is_obj(q) and low(heap, at_of(p), 0) < 2 and low(heap, at_of(q), 0) < 2: return same(heap, texts, p, q)
+	return 2
+
+inline fn given(heap: Heap) -> u64: return word(heap, NOW, 0)
+
+inline fn signed(x: u32) -> i32:
+	read w = x as i32
+	return w
+inline fn and_(x, y: u32) -> f64: return f64(signed(x & y))
+inline fn or_(x, y: u32) -> f64: return f64(signed(x | y))
+inline fn xor_(x, y: u32) -> f64: return f64(signed(x ^ y))
+inline fn left(x, y: u32) -> f64: return f64(signed(x <<% (y & 31)))
+inline fn right(x, y: u32) -> f64: return f64(signed(x) >> (y & 31))
+inline fn right_(x, y: u32) -> f64: return f64(x >> (y & 31))
+inline fn less(x, y: f64) -> bool: return x < y
+inline fn most(x, y: f64) -> bool: return x <= y
+inline fn more(x, y: f64) -> bool: return x > y
+inline fn least(x, y: f64) -> bool: return x >= y
+inline fn plus(x, y: f64) -> f64: return x + y
+inline fn minus(x, y: f64) -> f64: return x - y
+inline fn times(x, y: f64) -> f64: return x * y
+inline fn over(x, y: f64) -> f64: return x / y
+
+pub fn s_run(edit m: Cage, start, first, frame, scope: u32) -> u64:
+	read w = m.h.b[WORLD..+48] as World
+	let formed = w.first
+	let texts = m.h.b[TEXTS..+4] as u32
+	var s = Now(pc: start, base: first, f: frame, env: scope)
+	// `held by m` below: a register keeps what it has until the same instruction puts its answer somewhere, whatever runs meanwhile. The numbers and texts of the code are always there.
+	while true:
+		if s.pc & 1 != 0 and rare(edit m, edit s, act): return given(m.h)      // something was thrown
+		edit r = m.h.b[s.base..+0x80000] as u64[0x10000]
+		while true:
+			read i = m.h.b[s.pc..+16] as Ins
+			match i.op:
+				O_GET:                                  // d r name name cache cache
+					let o = r[i.b] held by m
+					read c = m.h.b[long(i, 10)..+24] as Place
+					if is_obj(o):
+						let p = at_of(o)
+						let h = low(m.h, p, 0)
+						if h == c.hdr:
+							let at = c.at
+							if at & 3 == 2:
+								r[i.a] = word(m.h, p +% (at >> 2), 0)
+								s.pc +%= 14
+								continue
+							if at & 3 == 3 and c.epoch == epoch(m.h) and (at >> 2 == 0 or low(m.h, p +% (at >> 2), 0) == 0):
+								r[i.a] = word(m.h, long(i, 10), 2)
+								s.pc +%= 14
+								continue
+						else if h -% G_OBJ <= G_OTHER - G_OBJ:
+							let e = high_of(m.h, p, 1) +% c.at *% 16
+							if c.at < high_of(m.h, p, 0) and word(m.h, e, 0) & ONCE == TAGR | long(i, 6):
+								r[i.a] = word(m.h, e, 1)
+								s.pc +%= 14
+								continue
+						else if c.hdr == p ^ 0xfffffffd and c.epoch == epoch(m.h):
+							r[i.a] = word(m.h, long(i, 10), 2)
+							s.pc +%= 14
+							continue
+						else if h == G_FUNC and low(m.h, p, 1) != 0:        // what a function or class has of its own: static methods, constants
+							let own = low(m.h, p, 1)
+							let e = high_of(m.h, own, 1) +% c.at *% 16
+							if c.at < high_of(m.h, own, 0) and word(m.h, e, 0) & ONCE == TAGR | long(i, 6):
+								r[i.a] = word(m.h, e, 1)
+								s.pc +%= 14
+								continue
+						if h < 64 and OWN >> h & 1 != 0:
+							let x = prop_get(edit m, p, long(i, 6), long(i, 10))
+							if x < HOLE:
+								r[i.a] = x
+								s.pc +%= 14
+								continue
+							if x > HOLE and low(m.h, at_of(x), 0) == G_FUNC:
+								if enter(edit m.h, edit s, at_of(x), s.pc +% 14, i.a, 0, o, S_CLASS): break
+						// Many forms meet at some places. What was found for each is in a table for all of them.
+						let name = long(i, 6)
+						read e = m.h.b[MEGA +% (((name >> 3) +% h *% 181) & 8191) *% 32..+32] as Shared
+						if e.hdr == h and e.name == name:
+							edit new = m.h.b[long(i, 10)..+24] as Place
+							if e.slot != NONE:
+								if h >= formed:
+									let at = e.off
+									r[i.a] = word(m.h, p +% at, 0)
+									new.hdr = h
+									new.at = at <<% 2 | 2
+									s.pc +%= 14
+									continue
+							else:
+								let bare = bare_off(h)
+								if h >= formed or h < 2 or h == G_ARR or bare != 0 and low(m.h, p +% bare, 0) == 0:
+									if e.epoch == epoch(m.h):
+										let x = e.val
+										let at = e.epoch
+										r[i.a] = x
+										new.hdr = h
+										new.at = (bare if bare != 0 and h < formed else 0) <<% 2 | 3
+										new.proto = NONE
+										new.epoch = at
+										new.val = x
+										s.pc +%= 14
+										continue
+									if e.absent == 2 and e.off == epoch(m.h) and low(m.h, at_of(e.val), 0) == G_FUNC:       // a getter
+										if enter(edit m.h, edit s, at_of(e.val), s.pc +% 14, i.a, 0, o, S_CLASS): break
+									else if e.absent == 2 and e.off == epoch(m.h) and low(m.h, at_of(e.val), 0) == G_NATIVE:
+										if call_native(edit m, edit s, at_of(e.val), s.pc +% 14, i.a, 0, o): continue
+										if s.pc & 1 != 0: break         // it has thrown: see the head of the loop
+					if makes(edit m, edit s, 14, get_name): continue
+					break
+				O_K:
+					r[i.a] = word(m.h, long(i, 4), 0)
+					s.pc +%= 8
+					continue
+				O_MOV:
+					r[i.a] = r[i.b]
+					s.pc +%= 6
+					continue
+				O_GETI:
+					let o = r[i.b] held by m
+					let k = r[i.c] held by m
+					if is_obj(o):
+						let p = at_of(o)
+						read l = m.h.b[p..+16] as Obj
+						let n = place_in(k)
+						if l.hdr == G_ARR:
+							if n < l.n:
+								let x = word(m.h, l.b, n)
+								if x != HOLE:
+									r[i.a] = x
+									s.pc +%= 8
+									continue
+						else if n < l.n:
+							if l.hdr -% G_TA0 <= 8:
+								r[i.a] = element(m.h, l.hdr, l.a, n)
+								s.pc +%= 8
+								continue
+							else if l.hdr < 2:
+								let c = unit(m.h, p, n)
+								if c < 256:
+									r[i.a] = TAGR | CHARS +% u32(c) *% 16
+									s.pc +%= 8
+									continue
+					if is_obj(o) and is_obj(k) and low(m.h, at_of(o), 0) -% G_OBJ <= G_OTHER - G_OBJ and low(m.h, at_of(k), 0) < 2 and at_of(k) > 1:
+						let name = prop_atom(m, at_of(k))
+						if name != 0:
+							let x = prop_get(edit m, at_of(o), name, 0)
+							if x < HOLE:
+								r[i.a] = x
+								s.pc +%= 8
+								continue
+					if o | 1 != TAGR | 1:
+						here(edit m.h, s.pc)
+						let x = got_far(edit m, o, k)
+						if done(edit m.h, edit s, i.a, x, 8): continue
+					if rare(edit m, edit s, act): return given(m.h)
+					break
+				O_SETI:
+					let o = r[i.a]
+					let k = r[i.b]
+					let x = r[i.c]
+					if is_obj(o):
+						let p = at_of(o)
+						read l = m.h.b[p..+16] as Obj
+						let h = l.hdr
+						let n = place_in(k)
+						let len = l.n
+						if n <= len:
+							if h == G_ARR:
+								let to = l.b +% n *% 8
+								if n < len:
+									if word(m.h, to, 0) != HOLE:
+										set(edit m.h, to, x)
+										s.pc +%= 8
+										continue
+								else if len < l.a and behind(m.h) == 0:
+									set(edit m.h, to, x)
+									edit longer = m.h.b[p +% 4..+4] as u32
+									longer = len +% 1
+									s.pc +%= 8
+									continue
+							else if h -% G_TA0 <= 8 and h != G_TA0 + 2 and n < len and number(x):
+								store(edit m.h, h, l.a, n, of_bits(x))
+								s.pc +%= 8
+								continue
+					if is_obj(o) and is_obj(k) and low(m.h, at_of(o), 0) -% G_OBJ <= G_OTHER - G_OBJ and low(m.h, at_of(k), 0) < 2 and at_of(k) > 1:
+						let name = prop_atom(m, at_of(k))
+						if name != 0 and prop_set(edit m, at_of(o), name, 0, x):
+							s.pc +%= 8
+							continue
+					if goes(edit m, edit s, 8, set_element): continue
+					break
+				O_SET:                                  // r r name name cache cache
+					let o = r[i.a]
+					read c = m.h.b[long(i, 10)..+24] as Place
+					if is_obj(o):
+						let p = at_of(o)
+						if low(m.h, p, 0) == c.hdr:
+							let at = c.at
+							if at & 3 == 2:
+								set(edit m.h, p +% (at >> 2), r[i.b])
+								s.pc +%= 14
+								continue
+							if at & 3 == 3 and c.epoch == epoch(m.h):
+								let h = c.proto
+								set(edit m.h, p +% (at >> 2 & 0xfffffff8), r[i.b])
+								edit hdr = m.h.b[p..+4] as u32
+								hdr = h
+								s.pc +%= 14
+								continue
+					if is_obj(o) and at_of(o) > 1:
+						let p = at_of(o)
+						let h = low(m.h, p, 0)
+						let name = long(i, 6)
+						if h >= formed:
+							read e = m.h.b[MEGA +% (((name >> 3) +% h *% 181) & 8191) *% 32..+32] as Shared
+							if e.hdr == h and e.name == name and e.slot != NONE:
+								let at = e.off
+								edit new = m.h.b[long(i, 10)..+24] as Place
+								new.hdr = h
+								new.at = at <<% 2 | 2
+								set(edit m.h, p +% at, r[i.b])
+								s.pc +%= 14
+								continue
+						else if prop_set(edit m, p, name, long(i, 10), r[i.b]):
+							s.pc +%= 14
+							continue
+					if goes(edit m, edit s, 14, set_name): continue
+					break
+				O_DEF:                                  // r i name name r: a new property of an object that is being made
+					let o = r[i.a]
+					if i.b == 0 and is_obj(o) and low(m.h, at_of(o), 0) >= formed:
+						let p = at_of(o)
+						let to = grown(m.h, low(m.h, p, 0), long(i, 6))
+						if to != 0:
+							set(edit m.h, p +% u32(to >> 32), r[i.e])
+							edit hdr = m.h.b[p..+4] as u32
+							hdr = u32(to & LOW)
+							s.pc +%= 12
+							continue
+					if goes(edit m, edit s, 12, define_name): continue
+					break
+				O_LEN:
+					let o = r[i.b]
+					if is_obj(o):
+						read l = m.h.b[at_of(o)..+16] as Obj
+						if l.hdr < 2 or l.hdr == G_ARR:
+							r[i.a] = raw(f64(l.n))
+							s.pc +%= 6
+							continue
+					if is_obj(o):
+						let p = at_of(o)
+						let h = low(m.h, p, 0)
+						let name = high_of(m.h, TEXTS, 3)
+						read e = m.h.b[MEGA +% (((name >> 3) +% h *% 181) & 8191) *% 32..+32] as Shared
+						if e.hdr == h and e.name == name:
+							if h >= formed and e.slot != NONE:
+								r[i.a] = word(m.h, p +% e.off, 0)
+								s.pc +%= 6
+								continue
+							if h >= formed and e.absent == 2 and e.off == epoch(m.h) and low(m.h, at_of(e.val), 0) == G_FUNC:
+								if enter(edit m.h, edit s, at_of(e.val), s.pc +% 6, i.a, 0, o, S_CLASS): break
+							if h -% G_TA0 <= 11 and low(m.h, p, 2) == 0:
+								if e.absent == 2 and e.off == epoch(m.h) and low(m.h, at_of(e.val), 3) == NF_TALEN and low(m.h, p, 1) != 0:
+									r[i.a] = raw(f64(high_of(m.h, p, 0)))
+									s.pc +%= 6
+									continue
+					if makes(edit m, edit s, 6, get_length): continue
+					break
+				O_GGET:
+					let x = word(m.h, GLOBALS, i.b)
+					if x != HOLE and broken(m.h) != 0:
+						r[i.a] = x
+						s.pc +%= 6
+						continue
+					if rare(edit m, edit s, act): return given(m.h)
+					break
+				O_CGET:
+					read c = m.h.b[at_of(r[i.b])..+16] as Cell
+					if c.hdr == G_CELL and broken(m.h) != 0:
+						r[i.a] = c.val
+						s.pc +%= 6
+						continue
+					if rare(edit m, edit s, act): return given(m.h)
+					break
+				O_CGETT:
+					read c = m.h.b[at_of(r[i.b])..+16] as Cell
+					let x = c.val
+					if c.hdr == G_CELL and x != HOLE and broken(m.h) != 0:
+						r[i.a] = x
+						s.pc +%= 10
+						continue
+					if rare(edit m, edit s, act): return given(m.h)
+					break
+				O_CPEEK:                                // d r r name: what is in a variable, and how long that is if it is a text, before something is added to it
+					read c = m.h.b[at_of(r[i.b])..+16] as Cell
+					let x = c.val
+					if (c.hdr == G_CELL or c.hdr == G_GROW) and x != HOLE:
+						r[i.c] = raw(f64(high_of(m.h, at_of(x), 0))) if is_obj(x) and at_of(x) > 1 and low(m.h, at_of(x), 0) < 2 else TAGR
+						r[i.a] = x
+						s.pc +%= 12
+						continue
+					if rare(edit m, edit s, act): return given(m.h)
+					break
+				O_RESUMED:
+					r[i.a] = truth(m.h.b[WORLD +% 40..+4] as u32 == 2)
+					s.pc +%= 4
+					continue
+				O_KEY:
+					let k = r[i.b]
+					if is_obj(k) and at_of(k) > 1 and low(m.h, at_of(k), 0) < 2:
+						let name = prop_atom(m, at_of(k))
+						if name != 0:
+							r[i.a] = TAGR | name
+							s.pc +%= 6
+							continue
+					if makes(edit m, edit s, 6, as_key): continue
+					break
+				O_STILL:                                // d r r: does the object still have what a loop over its names has come to?
+					let o = r[i.b]
+					let k = r[i.c]
+					if is_obj(o) and is_obj(k) and at_of(o) > 1 and at_of(k) > 1 and low(m.h, at_of(k), 0) < 2 and prop_has(m, at_of(o), at_of(k), formed):
+						r[i.a] = truth(true)
+						s.pc +%= 8
+						continue
+					if makes(edit m, edit s, 8, still_there): continue
+					break
+				O_CAP:
+					read e = m.h.b[s.env..+0x80018] as Closure
+					if e.hdr == G_FUNC:
+						r[i.a] = e.caps[i.b]
+						s.pc +%= 6
+						continue
+					if rare(edit m, edit s, act): return given(m.h)
+					break
+				O_PARAM:
+					read f = m.h.b[s.f..+64] as Frame
+					r[i.a] = word(m.h, at_of(f.args), i.b) if i.b < f.n else TAGR
+					s.pc +%= 6
+					continue
+				O_THIS:
+					r[i.a] = word(m.h, s.f, 3)
+					s.pc +%= 4
+					continue
+				O_CALL:
+					let f = r[i.b]                          // d f this made made k registers…
+					if is_obj(f):
+						let fp = at_of(f)
+						let h = low(m.h, fp, 0)
+						if h == G_FUNC:
+							if enter(edit m.h, edit s, fp, s.pc +% 14, i.a, i.f, r[i.c], S_CLASS): break
+						else if h == G_NATIVE:
+							let nf = low(m.h, fp, 3)
+							if nf -% NF_CALL <= 1 and enter_via(edit m.h, s.pc, s.base, s.f, s.env, s.pc +% 14, i.a, i.f, nf, r[i.c]):
+								s.pc = low(m.h, NOW, 0)
+								s.base = high_of(m.h, NOW, 0)
+								s.f = low(m.h, NOW, 1)
+								s.env = high_of(m.h, NOW, 1)
+								break
+							if call_native(edit m, edit s, fp, s.pc +% 14, i.a, i.f, r[i.c] held by m): continue
+					if rare(edit m, edit s, call_): return given(m.h)
+					break
+				O_CALLU:
+					let f = r[i.b]
+					if is_obj(f):
+						let h = low(m.h, at_of(f), 0)
+						if h == G_FUNC:
+							if enter(edit m.h, edit s, at_of(f), s.pc +% 12, i.a, i.e, TAGR, S_CLASS): break
+						else if h == G_NATIVE:
+							if call_native(edit m, edit s, at_of(f), s.pc +% 12, i.a, i.e, TAGR): continue
+					if rare(edit m, edit s, call_plain): return given(m.h)
+					break
+				O_RET:
+					let x = r[i.a]
+					if leave(edit m.h, edit s, x): break
+					if outermost(m.h, s): return x
+					if rare(edit m, edit s, give): return given(m.h)
+					break
+				O_RETK:
+					let x = word(m.h, long(i, 2), 0)
+					if leave(edit m.h, edit s, x): break
+					if outermost(m.h, s): return x
+					if rare(edit m, edit s, give): return given(m.h)
+					break
+				O_LOOP:
+					edit x = m.h.b[RUN..+248] as Run
+					if x.fuel > 0 and x.gc == 0 and x.broken != 0:
+						x.fuel -%= 1
+						s.pc +%= long(i, 2)
+						continue
+					if rare(edit m, edit s, act): return given(m.h)
+					break
+				O_LOOPL:                                // After some turns s/fast.lsr looks whether there is a faster way through it.
+					edit x = m.h.b[RUN..+248] as Run
+					if x.fuel > 0 and x.gc == 0 and x.broken != 0:
+						let at = s.pc
+						x.fuel -%= 1
+						s.pc +%= long(i, 2)
+						let turn = u8(i.c >> 8) +% 1        // how often, beside how many registers are listed behind it
+						m.h.b[at +% 7] = turn
+						if guess(turn != 0): continue
+						hot(edit m, at, s.base, s.env)
+						continue
+					if rare(edit m, edit s, act): return given(m.h)
+					break
+				O_LOOPX:
+					edit x = m.h.b[RUN..+248] as Run
+					if x.fuel > 0 and x.gc == 0 and x.broken != 0:
+						x.fuel -%= 1
+						let to = fast(edit m, i.c >> 8, s.pc, s.base, s.env)
+						if to != 0: s.pc = to
+						else: s.pc +%= long(i, 2)
+						continue
+					if rare(edit m, edit s, act): return given(m.h)
+					break
+				O_JMP:
+					s.pc +%= long(i, 2)
+					continue
+				O_JF:
+					let t = holds(m.h, r[i.a])
+					if t < 2:
+						jump(edit s, t == 0, 4, long(i, 4))
+						continue
+					if rare(edit m, edit s, act): return given(m.h)
+					break
+				O_JT:
+					let t = holds(m.h, r[i.a])
+					if t < 2:
+						jump(edit s, t == 1, 4, long(i, 4))
+						continue
+					if rare(edit m, edit s, act): return given(m.h)
+					break
+				O_JNUL:
+					jump(edit s, r[i.a] | 1 == TAGR | 1, 4, long(i, 4))
+					continue
+				O_JNNUL:
+					jump(edit s, r[i.a] | 1 != TAGR | 1, 4, long(i, 4))
+					continue
+				O_JSEQ:
+					let t = same(m.h, texts, r[i.a], r[i.b])
+					if t < 2:
+						jump(edit s, t == 1, 6, long(i, 6))
+						continue
+					if branches(edit m, edit s, 6, long(i, 6), jump_same): continue
+					break
+				O_SWITCH:                               // r n {key to _}: `switch` over what is written in the program
+					let x = r[i.a]
+					if is_obj(x) and at_of(x) >= texts and low(m.h, at_of(x), 0) < 2:
+						s.pc +%= 6 +% u32(i.b) *% 16        // there can be more than one of this text, so the comparisons behind this look at what is in it
+						continue
+					let key = x if x != 0x8000000000000000 else 0
+					let mask = u32(i.b) -% 1
+					var k = (u32(key & LOW) ^ u32(key >> 32)) *% 0x9e3779b1 >> 16 & mask
+					while word(m.h, s.pc +% 6, k *% 2) != key and word(m.h, s.pc +% 6, k *% 2) != HOLE: k = k +% 1 & mask
+					s.pc +%= low(m.h, s.pc +% 6, k *% 2 +% 1)
+					continue
+				O_JFN:
+					jump(edit s, is_fn(m.h, r[i.a], long(i, 4)), 8, long(i, 8))
+					continue
+				O_JNFN:
+					jump(edit s, not is_fn(m.h, r[i.a], long(i, 4)), 8, long(i, 8))
+					continue
+				O_JGFN:
+					jump(edit s, is_fn(m.h, word(m.h, GLOBALS, i.a), long(i, 4)), 8, long(i, 8))
+					continue
+				O_JNGFN:
+					jump(edit s, not is_fn(m.h, word(m.h, GLOBALS, i.a), long(i, 4)), 8, long(i, 8))
+					continue
+				O_JSEQG:
+					let g = word(m.h, GLOBALS, i.b)
+					let t = same(m.h, texts, r[i.a], g)
+					if t < 2 and g != HOLE and broken(m.h) != 0:
+						jump(edit s, t == 1, 6, long(i, 6))
+						continue
+					if rare(edit m, edit s, act): return given(m.h)
+					break
+				O_JSNEG:
+					let g = word(m.h, GLOBALS, i.b)
+					let t = same(m.h, texts, r[i.a], g)
+					if t < 2 and g != HOLE and broken(m.h) != 0:
+						jump(edit s, t == 0, 6, long(i, 6))
+						continue
+					if rare(edit m, edit s, act): return given(m.h)
+					break
+				O_CAPS:                                 // n {d i}
+					read e = m.h.b[s.env..+0x80018] as Closure
+					if e.hdr == G_FUNC:
+						var at = s.pc +% 4
+						let end = at +% u32(i.a) *% 4
+						while at != end:
+							read c = m.h.b[at..+4] as u16[2]
+							r[c[0]] = e.caps[c[1]]
+							at +%= 4
+						s.pc = end
+						continue
+					if rare(edit m, edit s, act): return given(m.h)
+					break
+				O_JSNE:
+					let t = same(m.h, texts, r[i.a], r[i.b])
+					if t < 2:
+						jump(edit s, t == 0, 6, long(i, 6))
+						continue
+					if branches(edit m, edit s, 6, long(i, 6), jump_same): continue
+					break
+				O_JSEQK:
+					let t = same(m.h, texts, r[i.a], word(m.h, long(i, 4), 0))
+					if t < 2:
+						jump(edit s, t == 1, 8, long(i, 8))
+						continue
+					if branches(edit m, edit s, 8, long(i, 8), jump_same_k): continue
+					break
+				O_JSNEK:
+					let t = same(m.h, texts, r[i.a], word(m.h, long(i, 4), 0))
+					if t < 2:
+						jump(edit s, t == 0, 8, long(i, 8))
+						continue
+					if branches(edit m, edit s, 8, long(i, 8), jump_same_k): continue
+					break
+				O_JLT:
+					if order(edit s, r[i.a], r[i.b], 6, long(i, 6), true, less): continue
+					if branches(edit m, edit s, 6, long(i, 6), jump_ordered): continue
+					break
+				O_JNLT:
+					if order(edit s, r[i.a], r[i.b], 6, long(i, 6), false, less): continue
+					if branches(edit m, edit s, 6, long(i, 6), jump_ordered): continue
+					break
+				O_JLE:
+					if order(edit s, r[i.a], r[i.b], 6, long(i, 6), true, most): continue
+					if branches(edit m, edit s, 6, long(i, 6), jump_ordered): continue
+					break
+				O_JNLE:
+					if order(edit s, r[i.a], r[i.b], 6, long(i, 6), false, most): continue
+					if branches(edit m, edit s, 6, long(i, 6), jump_ordered): continue
+					break
+				O_JGT:
+					if order(edit s, r[i.a], r[i.b], 6, long(i, 6), true, more): continue
+					if branches(edit m, edit s, 6, long(i, 6), jump_ordered): continue
+					break
+				O_JNGT:
+					if order(edit s, r[i.a], r[i.b], 6, long(i, 6), false, more): continue
+					if branches(edit m, edit s, 6, long(i, 6), jump_ordered): continue
+					break
+				O_JGE:
+					if order(edit s, r[i.a], r[i.b], 6, long(i, 6), true, least): continue
+					if branches(edit m, edit s, 6, long(i, 6), jump_ordered): continue
+					break
+				O_JNGE:
+					if order(edit s, r[i.a], r[i.b], 6, long(i, 6), false, least): continue
+					if branches(edit m, edit s, 6, long(i, 6), jump_ordered): continue
+					break
+				O_JLTK:
+					if order(edit s, r[i.a], word(m.h, long(i, 4), 0), 8, long(i, 8), true, less): continue
+					if branches(edit m, edit s, 8, long(i, 8), jump_ordered_k): continue
+					break
+				O_JNLTK:
+					if order(edit s, r[i.a], word(m.h, long(i, 4), 0), 8, long(i, 8), false, less): continue
+					if branches(edit m, edit s, 8, long(i, 8), jump_ordered_k): continue
+					break
+				O_JNLEK:
+					if order(edit s, r[i.a], word(m.h, long(i, 4), 0), 8, long(i, 8), false, most): continue
+					if branches(edit m, edit s, 8, long(i, 8), jump_ordered_k): continue
+					break
+				O_JNGTK:
+					if order(edit s, r[i.a], word(m.h, long(i, 4), 0), 8, long(i, 8), false, more): continue
+					if branches(edit m, edit s, 8, long(i, 8), jump_ordered_k): continue
+					break
+				O_JNGEK:
+					if order(edit s, r[i.a], word(m.h, long(i, 4), 0), 8, long(i, 8), false, least): continue
+					if branches(edit m, edit s, 8, long(i, 8), jump_ordered_k): continue
+					break
+				O_SUB:
+					if math(edit s, edit r, i.a, r[i.b], r[i.c], 8, minus): continue
+					if rare(edit m, edit s, act): return given(m.h)
+					break
+				O_MUL:
+					if math(edit s, edit r, i.a, r[i.b], r[i.c], 8, times): continue
+					if rare(edit m, edit s, act): return given(m.h)
+					break
+				O_DIV:
+					if math(edit s, edit r, i.a, r[i.b], r[i.c], 8, over): continue
+					if rare(edit m, edit s, act): return given(m.h)
+					break
+				O_ADDK:
+					let p = r[i.b] held by m
+					let q = word(m.h, long(i, 6), 0) held by m
+					if math(edit s, edit r, i.a, p, q, 10, plus): continue
+					here(edit m.h, s.pc)
+					let x = added(edit m, p, q) else: TAGR
+					if done(edit m.h, edit s, i.a, x, 10): continue
+					break
+				O_SUBK:
+					if math(edit s, edit r, i.a, r[i.b], word(m.h, long(i, 6), 0), 10, minus): continue
+					if rare(edit m, edit s, act): return given(m.h)
+					break
+				O_MULK:
+					if math(edit s, edit r, i.a, r[i.b], word(m.h, long(i, 6), 0), 10, times): continue
+					if rare(edit m, edit s, act): return given(m.h)
+					break
+				O_INC:
+					let x = r[i.b]
+					if number(x):
+						read by = i.c as i16
+						r[i.a] = raw(of_bits(x) + f64(by))
+						s.pc +%= 8
+						continue
+					if makes(edit m, edit s, 8, add_one): continue
+					break
+				O_OBJN:                                 // d made made cache cache k, then name name r for each
+					read c = m.h.b[long(i, 8)..+24] as Place
+					edit x = m.h.b[RUN..+248] as Run
+					let p = x.top
+					let h = c.hdr
+					if h != NONE and c.at <= x.end -% p:
+						x.top = p +% c.at
+						var from = s.pc +% 18
+						var to = p +% 8
+						let end = from +% u32(i.f) *% 6
+						set(edit m.h, p, h)
+						while from != end:
+							set(edit m.h, to, r[word16(m.h, from)])
+							from +%= 6
+							to +%= 8
+						r[i.a] = TAGR | p
+						s.pc = end -% 4
+						continue
+					if makes(edit m, edit s, 14 +% u32(i.f) *% 6, object_plain): continue
+					break
+				O_ITFOR:
+					let o = r[i.b]                          // ITSTEP, and mostly also ITMORE, JF, ITAT and ITNEXT, which follow it
+					let k = r[i.c]
+					if is_obj(o) and at_of(o) > 1:
+						let p = at_of(o)
+						let h = low(m.h, p, 0)
+						if h == G_ARR and number(k):
+							read all = m.h.b[s.pc..+44] as u16[22]
+							let n = plain(js_i32(of_bits(k)))
+							if n >= high_of(m.h, p, 0):
+								r[i.a] = k
+								s.pc +%= 16 +% wide(all[10], all[11])
+								continue
+							let x = word(m.h, high_of(m.h, p, 1), n)
+							if x != HOLE:
+								r[i.a] = k
+								r[all[13]] = x
+								r[all[19]] = raw(of_bits(k) + 1)
+								s.pc +%= 44
+								continue
+						if h < 64 and (h -% G_IT0 > 2 or broken(m.h) != 0):     // compiled code makes lists of two in its own way
+							s.pc = turn_at(edit m, s.pc, s.base)
+							if s.pc & 1 == 0: continue
+					if rare(edit m, edit s, act): return given(m.h)
+					break
+				O_ITMORE:
+					let p = at_of(r[i.b])
+					read l = m.h.b[p..+16] as Obj
+					let h = l.hdr
+					if h < 2 or h == G_ARR or h -% G_TA0 <= 11 and low(m.h, p, 1) != 0:
+						r[i.a] = truth(of_bits(r[i.c]) < f64(l.n))
+						s.pc +%= 8
+						continue
+					if h -% G_IT0 <= 2 and number(r[i.c]):
+						r[i.a] = truth(of_bits(r[i.c]) < f64(high_of(m.h, l.n, 0)))
+						s.pc +%= 8
+						continue
+					if rare(edit m, edit s, act): return given(m.h)
+					break
+				O_ITAT:
+					let p = at_of(r[i.b])
+					let h = low(m.h, p, 0)
+					let n = plain(js_i32(of_bits(r[i.c])))
+					if n < high_of(m.h, p, 0):
+						if h == G_ARR:
+							let x = word(m.h, high_of(m.h, p, 1), n)
+							if x != HOLE:
+								r[i.a] = x
+								s.pc +%= 12
+								continue
+						else if h < 2:
+							let c = unit(m.h, p, n)
+							if c < 256:
+								r[i.a] = TAGR | CHARS +% u32(c) *% 16
+								s.pc +%= 12
+								continue
+						else if h -% G_TA0 <= 8:
+							r[i.a] = element_far(m.h, h, low(m.h, p, 1), n)
+							s.pc +%= 12
+							continue
+					if rare(edit m, edit s, act): return given(m.h)
+					break
+				O_ITNEXT:
+					let p = at_of(r[i.b])
+					let h = low(m.h, p, 0)
+					let k = r[i.c]
+					if number(k) and (h == G_ARR or h == 0 or h -% G_TA0 <= 11 or h -% G_IT0 <= 2):
+						r[i.a] = raw(of_bits(k) + 1)
+						s.pc +%= 8
+						continue
+					if rare(edit m, edit s, act): return given(m.h)
+					break
+				O_NEWA:
+					let f = r[i.b] held by m
+					if is_obj(f) and low(m.h, at_of(f), 0) == G_FUNC:
+						read g = m.h.b[FNS +% high_of(m.h, at_of(f), 0) *% 64..+64] as Fn
+						if g.sort & S_NOT_NEW == 0:
+							here(edit m.h, s.pc)
+							let me = c_begins(edit m, at_of(f))
+							if unwind(m.h) != 0: s.pc |= 1
+							else if enter(edit m.h, edit s, at_of(f), s.pc +% 12, u32(i.a) | NEWS, i.e, me, 0): break
+					if rare(edit m, edit s, made_new): return given(m.h)
+					break
+				O_GLOBAL:
+					let g = m.h.b[GLOBAL..+4] as u32
+					let at = low(m.h, long(i, 8) +% 4, 0)
+					if at < high_of(m.h, g, 0) and word(m.h, high_of(m.h, g, 1) +% at *% 16, 0) & ONCE == TAGR | long(i, 4):
+						r[i.a] = word(m.h, high_of(m.h, g, 1) +% at *% 16, 1)
+						s.pc +%= 12
+						continue
+					if rare(edit m, edit s, act): return given(m.h)
+					break
+				O_JTYPE:
+					let x = r[i.a]
+					var type = type_of(m.h, formed, x)
+					if type == 0: type = s_type_of(m, x)
+					jump(edit s, type == low(m.h, long(i, 4), 0), 8, long(i, 8))
+					continue
+				O_JNTYPE:
+					let x = r[i.a]
+					var type = type_of(m.h, formed, x)
+					if type == 0: type = s_type_of(m, x)
+					jump(edit s, type != low(m.h, long(i, 4), 0), 8, long(i, 8))
+					continue
+				O_TYPEOF:
+					let x = r[i.b]
+					var type = type_of(m.h, formed, x)
+					if type == 0: type = s_type_of(m, x)
+					r[i.a] = TAGR | type
+					s.pc +%= 6
+					continue
+				O_CSETT:
+					let p = at_of(r[i.a])
+					if low(m.h, p, 0) == G_CELL and word(m.h, p, 1) != HOLE:
+						set(edit m.h, p +% 8, r[i.b])
+						s.pc +%= 10
+						continue
+					if rare(edit m, edit s, act): return given(m.h)
+					break
+				O_CSET:
+					let p = at_of(r[i.a])
+					if low(m.h, p, 0) == G_CELL:
+						set(edit m.h, p +% 8, r[i.b])
+						s.pc +%= 6
+						continue
+					if rare(edit m, edit s, act): return given(m.h)
+					break
+				O_CELL:
+					if broken(m.h) != 0:
+						let p = take(edit m.h, 16)
+						if p != 0:
+							set(edit m.h, p, G_CELL)
+							set(edit m.h, p +% 8, r[i.b])
+							r[i.a] = TAGR | p
+							s.pc +%= 10
+							continue
+					if rare(edit m, edit s, act): return given(m.h)
+					break
+				O_GSET:
+					if broken(m.h) != 0:
+						set(edit m.h, GLOBALS +% u32(i.a) *% 8, r[i.b])
+						s.pc +%= 6
+						continue
+					if goes(edit m, edit s, 6, put_global): continue
+					break
+				O_AWAIT:
+					if s.env != 0 and low(m.h, s.env, 0) == G_GSTATE and outermost(m.h, s):
+						save(edit m.h, s, 6, 2)
+						return r[i.b]
+					if rare(edit m, edit s, act): return given(m.h)
+					break
+				O_YIELD:
+					if s.env != 0 and low(m.h, s.env, 0) == G_GSTATE and outermost(m.h, s):
+						save(edit m.h, s, 8, i.a)
+						return r[i.c]
+					if rare(edit m, edit s, act): return given(m.h)
+					break
+				O_MOVS:
+					let end = s.pc +% 4 +% u32(i.a) *% 4
+					read run = m.h.b[RUN..+248] as Run
+					var p = at_of(run.vsp)
+					var at = s.pc +% 4
+					while at != end:
+						set(edit m.h, p, r[word16(m.h, at +% 2)])
+						at +%= 4
+						p +%= 8
+					at = s.pc +% 4
+					p = at_of(run.vsp)
+					while at != end:
+						r[word16(m.h, at)] = word(m.h, p, 0)
+						at +%= 4
+						p +%= 8
+					s.pc = end
+					continue
+				O_NUMERIC:
+					let x = r[i.b]
+					if number(x):
+						r[i.a] = x
+						s.pc +%= 6
+						continue
+					if rare(edit m, edit s, act): return given(m.h)
+					break
+				O_PLUS:
+					let x = r[i.b]
+					if number(x):
+						r[i.a] = x
+						s.pc +%= 6
+						continue
+					if x < HOLE and x >= TAGB:
+						r[i.a] = raw(f64(u32(x & 1)))
+						s.pc +%= 6
+						continue
+					if x | 1 == TAGR | 1:                   // undefined, null
+						r[i.a] = NAN if x == TAGR else 0
+						s.pc +%= 6
+						continue
+					if rare(edit m, edit s, act): return given(m.h)
+					break
+				O_NEG:
+					let x = r[i.b]
+					if number(x):
+						r[i.a] = x if x == NAN else x ^ 0x8000000000000000
+						s.pc +%= 6
+						continue
+					if makes(edit m, edit s, 6, add_one): continue
+					break
+				O_BITNOT:
+					let x = r[i.b]
+					if number(x):
+						r[i.a] = raw(f64(signed(plain(js_i32(of_bits(x))) ^ 0xffffffff)))
+						s.pc +%= 6
+						continue
+					if makes(edit m, edit s, 6, add_one): continue
+					break
+				O_NOT:
+					let t = holds(m.h, r[i.b])
+					if t < 2:
+						r[i.a] = truth(t == 0)
+						s.pc +%= 6
+						continue
+					if rare(edit m, edit s, act): return given(m.h)
+					break
+				O_SEQ:
+					let t = same(m.h, texts, r[i.b], r[i.c])
+					if t < 2:
+						r[i.a] = truth(t == 1)
+						s.pc +%= 8
+						continue
+					if rare(edit m, edit s, act): return given(m.h)
+					break
+				O_SNE:
+					let t = same(m.h, texts, r[i.b], r[i.c])
+					if t < 2:
+						r[i.a] = truth(t == 0)
+						s.pc +%= 8
+						continue
+					if rare(edit m, edit s, act): return given(m.h)
+					break
+				O_EQ:
+					let t = alike_(m.h, texts, r[i.b], r[i.c])
+					if t < 2:
+						r[i.a] = truth(t == 1)
+						s.pc +%= 8
+						continue
+					if makes(edit m, edit s, 8, equal_loosely): continue
+					break
+				O_NE:
+					let t = alike_(m.h, texts, r[i.b], r[i.c])
+					if t < 2:
+						r[i.a] = truth(t == 0)
+						s.pc +%= 8
+						continue
+					if makes(edit m, edit s, 8, equal_loosely): continue
+					break
+				O_AND:
+					if words(edit s, edit r, i.a, r[i.b], r[i.c], 8, and_): continue
+					if rare(edit m, edit s, act): return given(m.h)
+					break
+				O_ANDK:
+					if words(edit s, edit r, i.a, r[i.b], word(m.h, long(i, 6), 0), 10, and_): continue
+					if rare(edit m, edit s, act): return given(m.h)
+					break
+				O_OR:
+					if words(edit s, edit r, i.a, r[i.b], r[i.c], 8, or_): continue
+					if rare(edit m, edit s, act): return given(m.h)
+					break
+				O_ORK:
+					if words(edit s, edit r, i.a, r[i.b], word(m.h, long(i, 6), 0), 10, or_): continue
+					if rare(edit m, edit s, act): return given(m.h)
+					break
+				O_XOR:
+					if words(edit s, edit r, i.a, r[i.b], r[i.c], 8, xor_): continue
+					if rare(edit m, edit s, act): return given(m.h)
+					break
+				O_XORK:
+					if words(edit s, edit r, i.a, r[i.b], word(m.h, long(i, 6), 0), 10, xor_): continue
+					if rare(edit m, edit s, act): return given(m.h)
+					break
+				O_SHL:
+					if words(edit s, edit r, i.a, r[i.b], r[i.c], 8, left): continue
+					if rare(edit m, edit s, act): return given(m.h)
+					break
+				O_SHLK:
+					if words(edit s, edit r, i.a, r[i.b], word(m.h, long(i, 6), 0), 10, left): continue
+					if rare(edit m, edit s, act): return given(m.h)
+					break
+				O_SHR:
+					if words(edit s, edit r, i.a, r[i.b], r[i.c], 8, right): continue
+					if rare(edit m, edit s, act): return given(m.h)
+					break
+				O_SHRK:
+					if words(edit s, edit r, i.a, r[i.b], word(m.h, long(i, 6), 0), 10, right): continue
+					if rare(edit m, edit s, act): return given(m.h)
+					break
+				O_USHR:
+					if words(edit s, edit r, i.a, r[i.b], r[i.c], 8, right_): continue
+					if rare(edit m, edit s, act): return given(m.h)
+					break
+				O_USHRK:
+					if words(edit s, edit r, i.a, r[i.b], word(m.h, long(i, 6), 0), 10, right_): continue
+					if rare(edit m, edit s, act): return given(m.h)
+					break
+				O_DIVK:
+					if math(edit s, edit r, i.a, r[i.b], word(m.h, long(i, 6), 0), 10, over): continue
+					if rare(edit m, edit s, act): return given(m.h)
+					break
+				O_LT:
+					if compare(edit s, edit r, i.a, r[i.b], r[i.c], less): continue
+					if rare(edit m, edit s, act): return given(m.h)
+					break
+				O_LE:
+					if compare(edit s, edit r, i.a, r[i.b], r[i.c], most): continue
+					if rare(edit m, edit s, act): return given(m.h)
+					break
+				O_GT:
+					if compare(edit s, edit r, i.a, r[i.b], r[i.c], more): continue
+					if rare(edit m, edit s, act): return given(m.h)
+					break
+				O_GE:
+					if compare(edit s, edit r, i.a, r[i.b], r[i.c], least): continue
+					if rare(edit m, edit s, act): return given(m.h)
+					break
+				O_MOD:
+					if rest(edit s, edit r, i.a, r[i.b], r[i.c], 8): continue
+					if number(r[i.b]) and number(r[i.c]):
+						r[i.a] = bits(rest_of(of_bits(r[i.b]), of_bits(r[i.c])))
+						s.pc +%= 8
+						continue
+					if rare(edit m, edit s, act): return given(m.h)
+					break
+				O_MODK:
+					let q = word(m.h, long(i, 6), 0)
+					if rest(edit s, edit r, i.a, r[i.b], q, 10): continue
+					if number(r[i.b]):
+						r[i.a] = bits(rest_of(of_bits(r[i.b]), of_bits(q)))
+						s.pc +%= 10
+						continue
+					if rare(edit m, edit s, act): return given(m.h)
+					break
+				O_ADD:
+					let p = r[i.b] held by m
+					let q = r[i.c] held by m
+					if math(edit s, edit r, i.a, p, q, 8, plus): continue
+					here(edit m.h, s.pc)
+					let x = added(edit m, p, q) else: TAGR
+					if done(edit m.h, edit s, i.a, x, 8): continue
+					break
+				O_GROW:
+					let p = r[i.b] held by m
+					let q = r[i.c] held by m
+					if math(edit s, edit r, i.a, p, q, 8, plus): continue
+					here(edit m.h, s.pc)
+					let x = made_longer(edit m, p, q)
+					if done(edit m.h, edit s, i.a, x, 8): continue
+					break
+				O_STR:
+					let x = r[i.b] held by m
+					if is_obj(x) and at_of(x) > 1 and low(m.h, at_of(x), 0) < 2:
+						r[i.a] = x
+						s.pc +%= 6
+						continue
+					here(edit m.h, s.pc)
+					let y = s_txt(edit m, x) | TAGR
+					if done(edit m.h, edit s, i.a, y, 6): continue
+					break
+				O_FUN:
+					here(edit m.h, s.pc)
+					let x = made_function(edit m, s.pc, s.base)
+					if done(edit m.h, edit s, i.a, x, 10 +% u32(i.d) *% 2): continue
+					break
+				O_CAT:
+					if makes(edit m, edit s, 6 +% u32(i.b) *% 2, made_text): continue
+					break
+				O_ARR:
+					if makes(edit m, edit s, 10 +% u32(i.d) *% 2, made_list): continue
+					break
+				O_REST:
+					here(edit m.h, s.pc)
+					let x = made_rest(edit m, s.pc, s.f)
+					if done(edit m.h, edit s, i.a, x, 10): continue
+					break
+				O_CHECK:
+					if r[i.a] | 1 != TAGR | 1:
+						s.pc +%= 4
+						continue
+					if rare(edit m, edit s, act): return given(m.h)
+					break
+				O_ITRES:
+					let x = r[i.a]
+					if is_obj(x) and at_of(x) > 1:
+						let h = low(m.h, at_of(x), 0)
+						if h == G_OBJ or h >= formed:
+							s.pc +%= 4
+							continue
+					if rare(edit m, edit s, act): return given(m.h)
+					break
+				O_STEP:
+					let p = at_of(r[i.b])
+					let n = long(i, 6) & 0x7fffffff
+					if low(m.h, p, 0) == G_ARR:
+						let x = word(m.h, high_of(m.h, p, 1), n) if n < high_of(m.h, p, 0) else TAGR
+						if x != HOLE:
+							if n >= high_of(m.h, p, 0): r[i.b] = TAGR | EMPTY   // whatever is added now, the pattern has seen the end
+							r[i.a] = x
+							s.pc +%= 10
+							continue
+					if rare(edit m, edit s, act): return given(m.h)
+					break
+				O_NEW:
+					if rare(edit m, edit s, made_new): return given(m.h)
+					break
+				O_JLEK, O_JGTK, O_JGEK:
+					if branches(edit m, edit s, 8, long(i, 8), jump_ordered_k): continue
+					break
+				O_ITOPEN:
+					if makes(edit m, edit s, 6, open_): continue
+					break
+				O_ITCLOSE:
+					if goes(edit m, edit s, 6, close_): continue
+					break
+				O_ITCALL:
+					if makes(edit m, edit s, 10, call_iterator): continue
+					break
+				O_SETTLED:
+					if makes(edit m, edit s, 12, resolve_): continue
+					break
+				O_GEN:
+					if rare(edit m, edit s, generator): return given(m.h)
+					break
+				O_SHUT:
+					grows_no_more(edit m, at_of(r[i.a]))
+					s.pc +%= 4
+					continue
+				O_CJOIN:
+					if goes(edit m, edit s, 10, join_cell): continue
+					break
+				O_GJOIN:
+					if goes(edit m, edit s, 10, join_variable): continue
+					break
+				O_GPEEK:
+					if makes(edit m, edit s, 8, peek_global): continue
+					break
+				O_GSETT:
+					if goes(edit m, edit s, 6, put_global): continue
+					break
+				O_EARLY:
+					if r[i.a] != HOLE:
+						s.pc +%= 8
+						continue
+					if rare(edit m, edit s, act): return given(m.h)
+					break
+				O_CHECKN:
+					if r[i.a] | 1 != TAGR | 1:
+						s.pc +%= 8
+						continue
+					if rare(edit m, edit s, act): return given(m.h)
+					break
+				O_INSTOF:
+					if makes(edit m, edit s, 8, is_one_of): continue
+					break
+				O_HAS:
+					if makes(edit m, edit s, 8, has_key): continue
+					break
+				O_DELI:
+					if makes(edit m, edit s, 8, delete_at): continue
+					break
+				O_FORIN:
+					if makes(edit m, edit s, 10, list_names): continue
+					break
+				O_GTYPE:
+					if makes(edit m, edit s, 8, type_undeclared): continue
+					break
+				O_TAKE:
+					if makes(edit m, edit s, 14, take_list): continue
+					break
+				O_STEPOVER:
+					if makes(edit m, edit s, 6, go_over): continue
+					break
+				O_STEPS:
+					if makes(edit m, edit s, 10, take_rest): continue
+					break
+				O_OMIT:
+					if makes(edit m, edit s, 12 +% u32(i.e) *% 2, rest_of_object): continue
+					break
+				O_OBJ:
+					if makes(edit m, edit s, 10 +% u32(i.d) *% 8, object_of): continue
+					break
+				O_LIT:
+					if makes(edit m, edit s, 6 +% u32(i.b) *% 10, literal): continue
+					break
+				O_TEMPL:
+					if makes(edit m, edit s, 8, give_strings): continue
+					break
+				O_REGEX:
+					if makes(edit m, edit s, 16, new_regexp): continue
+					break
+				O_GETP:
+					if makes(edit m, edit s, 18, get_private): continue
+					break
+				O_HASP:
+					if makes(edit m, edit s, 14, sees_private): continue
+					break
+				O_BRAND:
+					if goes(edit m, edit s, 10, mark_brand): continue
+					break
+				O_ENTRY:
+					r[i.a] = entry_value(m, s.f, s.env, i.b)
+					s.pc +%= 6
+					continue
+				O_CALLEE:
+					r[i.a] = entry_value(m, s.f, s.env, 0)
+					s.pc +%= 4
+					continue
+				O_ARGC:
+					read f = m.h.b[s.f..+64] as Frame
+					r[i.a] = raw(f64(f.n))
+					s.pc +%= 4
+					continue
+				O_ARGAT:
+					if makes(edit m, edit s, 8 +% u32(i.c) *% 2, argument_at): continue
+					break
+				O_CALLS:
+					if rare(edit m, edit s, call_spread): return given(m.h)
+					break
+				O_SUPERCALL:
+					if rare(edit m, edit s, super_call): return given(m.h)
+					break
+				O_SUPERGET:
+					if makes(edit m, edit s, 14, get_super): continue
+					break
+				_:
+					if rare(edit m, edit s, act): return given(m.h)
+					break
+
+inline fn unwind(heap: Heap) -> u32:
+	read x = heap.b[RUN..+248] as Run
+	return x.unwind
+inline fn broken(heap: Heap) -> u32:
+	read x = heap.b[RUN..+248] as Run
+	return x.broken
+// A jump that depends on the order of two numbers. `held`: whether it goes there if it holds. False if they are not numbers.
+inline fn order(edit s: Now, p, q: u64, from, by: u32, held: bool, f: fn(f64, f64) -> bool) -> bool:
+	if not (number(p) and number(q)): return false
+	jump(edit s, f(of_bits(p), of_bits(q)) == held, from, by)
+	return true
+// Goes to another place in the code, `by` bytes from here, or behind the instruction. As a jump of the machine, so that it guesses where to and is not made to wait for `there`.
+// Whether that is function `f` of the program: its header and its number lie side by side.
+inline fn is_fn(heap: Heap, x: u64, f: u32) -> bool: return is_obj(x) and word(heap, at_of(x), 0) == (u64(f) <<% 32 | u64(G_FUNC))
+inline fn jump(edit s: Now, there: bool, from, by: u32):
+	if guess(there): s.pc +%= by
+	else: s.pc +%= from +% 4
+inline fn math(edit s: Now, edit r: u64[0x10000], to: u16, p, q: u64, size: u32, f: fn(f64, f64) -> f64) -> bool:
+	if not (number(p) and number(q)): return false
+	r[to] = made(f(of_bits(p), of_bits(q)))
+	s.pc +%= size
+	return true
+inline fn words(edit s: Now, edit r: u64[0x10000], to: u16, p, q: u64, size: u32, f: fn(u32, u32) -> f64) -> bool:
+	if not (number(p) and number(q)): return false
+	r[to] = raw(f(plain(js_i32(of_bits(p))), plain(js_i32(of_bits(q)))))
+	s.pc +%= size
+	return true
+inline fn compare(edit s: Now, edit r: u64[0x10000], to: u16, p, q: u64, f: fn(f64, f64) -> bool) -> bool:
+	if not (number(p) and number(q)): return false
+	r[to] = truth(f(of_bits(p), of_bits(q)))
+	s.pc +%= 8
+	return true
+// Which element x means, or a number that no length reaches.
+inline fn place_in(x: u64) -> u32:
+	let n = i32(of_bits(x)) else: return NONE
+	return n as u32
+// The rest of a division, if both are whole numbers that fit 32 bits and the first one isn't negative. -0 has other bits than 0.
+inline fn rest(edit s: Now, edit r: u64[0x10000], to: u16, p, q: u64, size: u32) -> bool:
+	let x = js_i32(of_bits(p))
+	let y = js_i32(of_bits(q))
+	if raw(f64(x)) != p or f64(y) != of_bits(q) or x < 0 or y <= 0: return false
+	r[to] = raw(f64(plain(x) % plain(y)))
+	s.pc +%= size
+	return true

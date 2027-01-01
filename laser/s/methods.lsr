@@ -1,0 +1,983 @@
+// Object, Function, Symbol and Error. The native call holds the receiver and arguments.
+use cage
+use heap
+use dict
+use props
+use forms
+use loop
+use names
+use runtime
+use calls
+use objects
+use defining
+use iter as it
+use maps as map
+use build
+use errors
+use values
+use strings as str
+use layouts
+use orders
+use classes
+use proxies
+held self, at
+
+inline fn maybe_ref(r: u32) -> u64: return text_at(r) if r != 0 else NULL
+inline fn flags(f: u32) -> u64: return u64(f) << 32
+inline fn builtin(m: Cage, i: u32) -> u64: return text_at(built(m.h, i)) held by m
+inline fn dict_proto(m: Cage, r: u32) -> u32: return high_of(m.h, r, 2) & 0xfffffff8
+inline fn blank() -> Desc: return Desc(val: UNDEFINED, get: UNDEFINED, set: UNDEFINED, has: 0, flags: 0)
+
+// ---- Descs. A missing field is distinct from a field set to undefined.
+const FAR: u64 = HOLE | 1                               // `field_of`: that isn't to be seen from there
+inline fn field_of(edit m: Cage, o: u64, name: u32) -> u64:     // apart from `member`: a proxy asks for descriptions itself, and what is in such a circle can't be inline
+	let r = body(edit m, o)
+	if header(m.h, r) != G_OBJ: return FAR
+	let k = text_at(name)
+	let i = prop_find(m, r, k)
+	if i >= 0:
+		let e = entry_at(m, r, u32(i))
+		return e.val if e.key & ACCESSOR == 0 else FAR
+	if dict_proto(m, r) == 0: return HOLE
+	if dict_proto(m, r) != built(m.h, I_OBJECT): return FAR
+	let p = led_if(edit m, built(m.h, I_OBJECT))
+	return HOLE if dictionary(header(m.h, p)) and prop_find(m, p, k) < 0 else FAR
+fn member(edit m: Cage, o: u64, name: u32) -> u64 or Thrown:
+	let k = text_at(name)
+	if not try has(edit m, o, k): return HOLE
+	return try get(edit m, o, k)
+inline fn attribute(m: Cage, edit d: Desc, v: u64, bit: u8):
+	if v == HOLE: return
+	d.has |= bit
+	if not counts(m, v): d.flags |= bit                  // HAS_RO, HAS_HID, HAS_FIX have the same bits as F_…
+fn describe(edit m: Cage, o: u64) -> Desc or Thrown:
+	if not is_object(edit m, o): return fail_at(edit m, "TypeError: Property description must be an object: ", o, "")
+	var d = blank()                                     // each field is looked for anew: even a getter for enumerable can give the object another prototype
+	var e = field_of(edit m, o, T_enumerable)
+	if e == FAR: e = try member(edit m, o, T_enumerable)
+	attribute(m, edit d, e, HAS_HID)
+	var c = field_of(edit m, o, T_configurable)
+	if c == FAR: c = try member(edit m, o, T_configurable)
+	attribute(m, edit d, c, HAS_FIX)
+	var v = field_of(edit m, o, T_value)
+	if v == FAR: v = try member(edit m, o, T_value)
+	if v != HOLE: d.has |= HAS_VAL
+	with m.hold(v):
+		var w = field_of(edit m, o, T_writable)
+		if w == FAR: w = try member(edit m, o, T_writable)
+		attribute(m, edit d, w, HAS_RO)
+		var g = field_of(edit m, o, T_get)
+		if g == FAR: g = try member(edit m, o, T_get)
+		if g != HOLE:
+			if g != UNDEFINED and not callable(m, g): return fail_at(edit m, "TypeError: Getter must be a function: ", g, "")
+			d.has |= HAS_GET
+		with m.hold(g):
+			var s = field_of(edit m, o, T_set)
+			if s == FAR: s = try member(edit m, o, T_set)
+			if s != HOLE:
+				if s != UNDEFINED and not callable(m, s): return fail_at(edit m, "TypeError: Setter must be a function: ", s, "")
+				d.has |= HAS_SET
+				d.set = s
+			if d.has & (HAS_GET | HAS_SET) != 0 and d.has & (HAS_VAL | HAS_RO) != 0:
+				return fail_at(edit m, "TypeError: Invalid property descriptor. Cannot both specify accessors and a value or writable attribute, ", o, "")
+			if g != HOLE: d.get = g
+			if v != HOLE: d.val = v
+			return d
+
+pub fn s_desc_obj(edit m: Cage, p: Own) -> u64:
+	let o = new_object(edit m, 4)
+	if p.flags & F_ACC != 0:
+		prop_add(edit m, o, text_at(T_get), text_at(p.get))
+		prop_add(edit m, o, text_at(T_set), text_at(p.set))
+	else:
+		prop_add(edit m, o, text_at(T_value), p.val)
+		prop_add(edit m, o, text_at(T_writable), truth(p.flags & F_RO == 0))
+	prop_add(edit m, o, text_at(T_enumerable), truth(p.flags & F_HID == 0))
+	prop_add(edit m, o, text_at(T_configurable), truth(p.flags & F_FIX == 0))
+	return text_at(o)
+
+const ALL_KEYS = KEYS_STR | KEYS_SYM
+// own_at and keys already implement a primitive box's own properties. Its only
+// enumerable ones are string indices, whose Get also needs no observable box.
+inline fn own_source(edit m: Cage, x: u64) or Thrown:
+	if nothing(x): return fail(edit m, "TypeError: Cannot convert undefined or null to object")
+inline fn nth(m: Cage, list, i: u32) -> u64:
+	return word(m.h, high_of(m.h, list, 1), i) held by list
+inline fn shown(edit m: Cage, o, key: u64) -> bool or Thrown:
+	var p: Own
+	return try own_at(edit m, o, key, edit p) and p.flags & F_HID == 0
+
+// The private array holds five words per definition, including the key. No unbounded use of the value stack.
+record Definition: key: u64, d: Desc
+fn define_all(edit m: Cage, o, props: u64) -> u64 or Thrown:
+	try own_source(edit m, props)
+	let names = try keys(edit m, props, ALL_KEYS)
+	let plain n = count_of(m, names)
+	let all = new_list(edit m, min(n, 1024) * 5)
+	with m.hold(text_at(names)), m.hold(text_at(all)):
+		for i in 0..<n:
+			let its = try known_key(edit m, nth(m, names, i))
+			// A compiled dictionary can supply a non-interned string. Root its canonical key.
+			m.h.b[u64(high_of(m.h, names, 1)) + u64(i) * 8..+8] as u64 = its
+			let k = its held by names
+			if not try shown(edit m, props, k): continue
+			let x = try get(edit m, props, k)
+			with m.hold(x):
+				let d = try describe(edit m, x)
+				push(edit m, all, k)
+				push(edit m, all, d.val)
+				push(edit m, all, d.get)
+				push(edit m, all, d.set)
+				push(edit m, all, u64(d.flags) << 8 | d.has)
+		for i in 0..<count_of(m, all) / 5:
+			let slot = u64(high_of(m.h, all, 1)) + u64(i) * 40
+			let entry = m.h.b[slot..+40] as Definition held by all
+			try must_define(edit m, o, entry.key, entry.d)
+	return o
+pub fn s_o_define(edit m: Cage, o, k, desc: u64) -> u64 or Thrown:
+	held o, k, desc
+	if not is_object(edit m, o): return fail(edit m, "TypeError: Object.defineProperty called on non-object")
+	let key = try key_of(edit m, k)
+	with m.hold(key):
+		let d = try describe(edit m, desc)
+		try must_define(edit m, o, key, d)
+	return o
+pub fn s_o_defines(edit m: Cage, o, props: u64) -> u64 or Thrown:
+	held o, props
+	if not is_object(edit m, o): return fail(edit m, "TypeError: Object.defineProperties called on non-object")
+	return try define_all(edit m, o, props)
+pub fn s_o_desc(edit m: Cage, x, k: u64, only_has: bool) -> u64 or Thrown:
+	held x, k
+	try own_source(edit m, x)
+	let key = try key_of(edit m, k)
+	var p: Own
+	let had = try own_at(edit m, x, key, edit p)
+	if only_has: return truth(had)
+	return s_desc_obj(edit m, p) if had else UNDEFINED
+pub fn s_o_descs(edit m: Cage, x: u64) -> u64 or Thrown:
+	held x
+	try own_source(edit m, x)
+	let names = try keys(edit m, x, ALL_KEYS)
+	let out = new_object(edit m, min(1024, count_of(m, names)))
+	with m.hold(text_at(names)), m.hold(text_at(out)):
+		for i in 0..<count_of(m, names):
+			let k = try known_key(edit m, nth(m, names, i)) held by names
+			var p: Own
+			if try own_at(edit m, x, k, edit p):
+				let d = s_desc_obj(edit m, p)
+				put_own(edit m, out, k, d)
+	return text_at(out)
+
+// ---- Constructors, prototypes and integrity
+pub fn s_c_object(edit m: Cage, x, plain made: u64) -> u64 or Thrown:
+	let t = new_target(m)
+	read w = m.h.b[WORLD..+48] as World
+	if t != UNDEFINED and t != text_at(w.fn) and t != builtin(m, I_COBJECT):
+		let p = try prototype_for(edit m, t, I_OBJECT)
+		return text_at(new_under(edit m, p, 4))
+	if not nothing(x): return try object(edit m, x)
+	let o = new_object(edit m, 4)
+	return as_made(edit m, text_at(o), made)
+fn valid_proto(edit m: Cage, p: u64) or Thrown:
+	if p != NULL and not is_object(edit m, p): return fail_at(edit m, "TypeError: Object prototype may only be an Object or null: ", p, "")
+pub fn s_o_create(edit m: Cage, p, props, plain made: u64) -> u64 or Thrown:
+	held p, props
+	try valid_proto(edit m, p)
+	if p != NULL:
+		watch(edit m, ref(p))
+		if props == UNDEFINED:
+			let r = instance_of_proto(edit m, ref(p))
+			if r != 0: return text_at(r)
+	let o = text_at(new_under(edit m, ref(p) if p != NULL else 0, 4))
+	if props == UNDEFINED: return as_made(edit m, o, made) if p == NULL else o
+	with m.hold(o):
+		return try define_all(edit m, o, props)
+pub fn s_o_setproto(edit m: Cage, o, p: u64, legacy: bool) -> u64 or Thrown:
+	held o, p
+	if legacy:
+		if nothing(o): return fail(edit m, "TypeError: Object.prototype.__proto__ called on null or undefined")
+		if p != NULL and not is_object(edit m, p): return UNDEFINED
+	else:
+		if nothing(o): return fail(edit m, "TypeError: Object.setPrototypeOf called on null or undefined")
+		try valid_proto(edit m, p)
+	if is_object(edit m, o):
+		if not try give_above(edit m, o, ref(p) if p != NULL else 0, false):
+			let r = body(edit m, o)
+			if is_proxy(m, o) and trap_refused(edit m, HOLE if legacy else UNDEFINED): return Thrown.Thrown
+			if is_builtin(edit m, I_OBJECT, led_if(edit m, behind_all(m, r))): return fail(edit m, "TypeError: Immutable prototype object 'Object.prototype' cannot have their prototype set")
+			let whose = text_at(behind_all(m, r)) if is_proxy(m, o) else o      // it can have been revoked by now
+			return fail_at(edit m, "TypeError: ", whose, " is not extensible")
+	return UNDEFINED if legacy else o
+pub fn s_o_is(m: Cage, a, b: u64) -> u64: return truth(s_same_value(m, a, b))
+pub fn s_integrity(edit m: Cage, o: u64, mode: u32, test: bool) -> u64 or Thrown:
+	held o
+	let obj = is_object(edit m, o)
+	if test:
+		if not obj: return truth(mode != 0)
+		if mode != 0: return truth(try is_fixed(edit m, o, mode == 2))
+		return truth(try extensible(edit m, o))
+	if obj:
+		let ok = try prevent(edit m, o) if mode == 0 else try make_fixed(edit m, o, mode == 2)
+		if not ok:
+			if is_proxy(m, o) and trap_refused(edit m, HOLE): return Thrown.Thrown
+			if mode == 0: return fail(edit m, "TypeError: Cannot prevent extensions")
+			return fail(edit m, "TypeError: Cannot freeze" if mode == 2 else "TypeError: Cannot seal")
+	return o
+
+// Don't thaw an iced object to find its parent. The extra dictionary, if any, preserves
+// the reference that setPrototypeOf was given, including a forwarding reference.
+inline fn raw_body(edit m: Cage, x: u64) -> u32:
+	if not thing(x): return 0
+	let what = layout(m, header(m.h, ref(x))).what
+	if what == K_ICE: return ref(x)
+	return body(edit m, x)
+const ERR_ID: u32 = 0xfffffffe
+fn class_base(m: Cage, c: u32) -> u32:                  // what the class itself has above it
+	let up = above_class(m, c)
+	return built(m.h, I_FUNCTION) if up == NONE else class_there(m, up).cell
+fn parent(edit m: Cage, r: u32) -> u64:
+	let h = header(m.h, r)
+	if dictionary(h): return maybe_ref(dict_proto(m, r))
+	let k = layout(m, h)
+	if k.form != FORMED and k.mine != 0:
+		if k.what == K_ARR or k.what == K_ROW or k.what == K_ICE and k.row == 3: return builtin(m, I_ARRAY)
+		if k.what == K_CLASS: return text_at(class_base(m, k.id))
+		if k.what == K_REC or k.what == K_DICT or k.what == K_ICE:
+			if k.id == 0: return builtin(m, I_OBJECT)
+			if k.id == NONE: return NULL
+			if k.id == ERR_ID: return builtin(m, I_ERROR)
+	else if k.what == K_ARR and k.form == 1: return builtin(m, I_ARRAY)
+	let at = extras_at(m, r)
+	let extra = low(m.h, at, 0) if at != 0 else 0
+	if extra != 0: return maybe_ref(dict_proto(m, extra))
+	let p = above_of(edit m, r)
+	if p == 0: return NULL
+	for i in 0..<(I_TA11 + 1):
+		let b = built(m.h, i)
+		if b == p or b != 0 and led_if(edit m, b) == p: return text_at(b)
+	return text_at(p)
+pub fn s_proto_val(edit m: Cage, x: u64) -> u64 or Thrown:
+	let r = raw_body(edit m, x)
+	if r == 0:
+		if nothing(x): return try object(edit m, x)
+		return builtin(m, I_STRING if is_text(m, x) else I_NUMBER if number(x) else I_BOOLEAN if boolean(x) else I_SYMBOL if is_symbol(m, x) else I_BIGINT)
+	if layout(m, header(m.h, r)).what != K_PROXY: return parent(edit m, r)
+	return try proxy_above(edit m, r)
+// A hole tells compiled callers to fall back, before any trap can run.
+pub fn s_protoof_slow(edit m: Cage, x: u64) -> u64:
+	let r = raw_body(edit m, x)
+	if r == 0 or layout(m, header(m.h, r)).what == K_PROXY: return HOLE
+	return parent(edit m, r)
+pub fn s_isproto(edit m: Cage, self, x: u64) -> u64:
+	let want = raw_body(edit m, self)
+	if want == 0: return HOLE
+	var q = raw_body(edit m, x)
+	while q != 0:
+		if layout(m, header(m.h, q)).what == K_PROXY: return HOLE
+		let p = parent(edit m, q)
+		q = raw_body(edit m, p)
+		if q == want: return truth(true)
+	return truth(false)
+fn above(edit m: Cage, p, x: u64) -> u64 or Thrown:
+	var q = x
+	var plain met: u32 = 0
+	while true:
+		let r = body(edit m, q)
+		q = try above_proxy(edit m, r, edit met) if what_at(m, r) == K_PROXY else try s_proto_val(edit m, q)
+		if q == NULL: return truth(false)
+		if q == p or body(edit m, q) == body(edit m, p): return truth(true)
+		try turn(edit m)
+pub fn s_op_isproto(edit m: Cage, self, x: u64) -> u64 or Thrown:
+	held x
+	if not is_object(edit m, x): return truth(false)
+	let p = try object(edit m, self)
+	with m.hold(p):
+		return try above(edit m, p, x)
+pub fn s_op_has(edit m: Cage, self, k: u64, enumerable: bool) -> u64 or Thrown:
+	let key = try key_of(edit m, k)                     // before ToObject, unlike Object.hasOwn
+	let o = try object(edit m, self)
+	return truth(try shown(edit m, o, key)) if enumerable else truth(try has_own(edit m, o, key))
+pub fn s_def_acc(edit m: Cage, self, k, f: u64, setter: bool) -> u64 or Thrown:
+	held k, f
+	let o = try object(edit m, self)
+	if not callable(m, f):
+		return fail(edit m, "TypeError: Object.prototype.__defineSetter__: Expecting function" if setter else "TypeError: Object.prototype.__defineGetter__: Expecting function")
+	with m.hold(o):
+		let key = try key_of(edit m, k)
+		var d = blank()
+		d.has = HAS_HID | HAS_FIX | (HAS_SET if setter else HAS_GET)
+		if setter: d.set = f
+		else: d.get = f
+		try must_define(edit m, o, key, d)
+	return UNDEFINED
+pub fn s_look_acc(edit m: Cage, self, k: u64, setter: bool) -> u64 or Thrown:
+	held k
+	let o = try object(edit m, self)
+	with m.hold(o):
+		let key = try key_of(edit m, k)
+		with m.hold(key):
+			var q = o
+			var plain met: u32 = 0
+			while q != NULL:
+				var p: Own
+				with m.hold(q):
+					if try own_at(edit m, q, key, edit p):
+						if p.flags & F_ACC == 0: return UNDEFINED
+						return text_at(p.set if setter else p.get)
+					let r = body(edit m, q)
+					q = try above_proxy(edit m, r, edit met) if what_at(m, r) == K_PROXY else try s_proto_val(edit m, q)
+				try turn(edit m)
+	return UNDEFINED
+pub fn s_op_value(edit m: Cage, self: u64) -> u64 or Thrown: return try object(edit m, self)
+pub fn s_op_locale(edit m: Cage, self: u64) -> u64 or Thrown:
+	if nothing(self): return fail(edit m, "TypeError: Object.prototype.toLocaleString called on null or undefined")
+	let f = try get(edit m, self, text_at(T_toString))
+	if not callable(m, f): return fail_kind(edit m, "TypeError: ", f, " is not a function")
+	return try call(edit m, f, self, [])
+
+inline fn error_body(m: Cage, r: u32) -> bool:
+	let h = header(m.h, r)
+	let k = layout(m, h)
+	return h == G_ERROR or k.mine != 0 and k.what == K_REC and k.id == ERR_ID
+inline fn literal(edit m: Cage, s: u8[]) -> u64: return text_at(new_text_short(edit m, s))
+// One allocation, also when the middle text is a view or has wide characters.
+inline fn put_literal(edit h: Heap, at: u64, wide: bool, bytes: u8[]):
+	if wide:
+		for c, i in bytes: h.b[at + u64(i) * 2..+2] as u16 = c
+	else: h.b[at..+bytes.len] = bytes
+inline fn fits_text(n: u64) -> bool: return n <= str_MAX_TEXT
+inline fn wrapped(edit m: Cage, before: u8[], t: u32, after: u8[]) -> u64:
+	let n = count_of(m, t)
+	let w = header(m.h, t)
+	let len = u64(before.len) + n + after.len
+	if not fits_text(len):
+		let _ = fail(edit m, "RangeError: Invalid string length")
+		return UNDEFINED
+	let r = str_blank(edit m, u32(len), w)
+	put_literal(edit m.h, u64(r) + 8, w != 0, before)
+	str_write_part(edit m, r, before.len, w, t, 0, n)
+	put_literal(edit m.h, u64(r) + 8 + ((u64(before.len) + n) << w), w != 0, after)
+	return text_at(r)
+pub fn s_op_string(edit m: Cage, self: u64) -> u64 or Thrown:
+	if self == NULL: return literal(edit m, "[object Null]")
+	if self == UNDEFINED: return literal(edit m, "[object Undefined]")
+	let o = try object(edit m, self)
+	let r = body(edit m, o)
+	if header(m.h, r) == G_PROXY and high_of(m.h, r, 1) == 0: return fail(edit m, "TypeError: Cannot perform 'Object.prototype.toString' on a proxy that has been revoked")
+	let array = try is_array(edit m, o)
+	let what = layout(m, header(m.h, r)).what
+	let h = header(m.h, r)
+	let error = error_body(m, r)
+	let fn = callable(m, o)
+	let box = unboxed(m, r) if h == G_BOX else UNDEFINED
+	let kind = 1 if is_text(m, box) else 2 if number(box) else 3 if boolean(box) else 0
+	let tag = try get_rare(edit m, o, symbol(m, SY_TOSTRINGTAG))
+	if is_text(m, tag): return wrapped(edit m, "[object ", ref(tag), "]")
+	if array: return literal(edit m, "[object Array]")
+	if fn: return literal(edit m, "[object Function]")
+	if what == K_RE: return literal(edit m, "[object RegExp]")
+	if error: return literal(edit m, "[object Error]")
+	if h == G_DATE: return literal(edit m, "[object Date]")
+	if h == G_ARGS: return literal(edit m, "[object Arguments]")
+	if kind == 1: return literal(edit m, "[object String]")
+	if kind == 2: return literal(edit m, "[object Number]")
+	if kind == 3: return literal(edit m, "[object Boolean]")
+	return literal(edit m, "[object Object]")
+
+pub fn s_o_assign(edit m: Cage, at, plain n: u32) -> u64 or Thrown:
+	let o = try object(edit m, arg(m, at, n, 0))
+	with m.hold(o):
+		for i in 1..<n:
+			try assign_source(edit m, o, arg(m, at, n, i))
+	return o
+fn assign_source(edit m: Cage, o, x: u64) or Thrown:
+	if nothing(x): return
+	let r = body(edit m, x)
+	if r == 0 and not is_text(m, x): return
+	if r != 0 and copy_data(edit m, body(edit m, o), r): return
+	let names = try keys(edit m, x, ALL_KEYS)
+	with m.hold(text_at(names)):
+		for i in 0..<count_of(m, names):
+			let k = try known_key(edit m, nth(m, names, i)) held by names
+			if not try shown(edit m, x, k): continue
+			let v = try get(edit m, x, k)
+			try put(edit m, o, k, v)
+
+// ---- Own keys, values, entries. The direct walk is private until it succeeds. On
+// an index (numeric order) or an accessor (observable order), start with a snapshot.
+const BY_NAME = 0
+const BY_VALUE = 1
+const BY_PAIR = 2
+inline fn emit(edit m: Cage, l: u32, how: u32, name, value, made: u64):
+	let x = name if how == BY_NAME else value if how == BY_VALUE else it_s_pair(edit m, name, value, made)
+	push(edit m, l, x)
+inline fn visible(m: Cage, s: u32) -> bool:
+	return header(m.h, s) < 2 and (s >= m.gc.low or not s_private_tail(m, s))
+inline fn simple_key(k: u64, values: bool) -> bool:
+	return k >> 48 != 0xfffd and (not values or k & ACCESSOR == 0)
+fn dict_list(edit m: Cage, r: u32, how: u32, made: u64) -> u32:
+	let n = count_of(m, r)
+	let l = it_list(edit m, n)
+	for i in 0..<n:
+		let e = entry_at(m, r, i)
+		if not simple_key(e.key, how != BY_NAME): return 0
+		if e.key == HOLE or e.key & flags(F_HID) != 0 or not visible(m, ref(e.key)): continue
+		emit(edit m, l, how, text_at(ref(e.key)), e.val, made)
+	return l
+inline fn present(h: Heap, r: u32, s: Slot, x: u64) -> bool:
+	if s.rank != 0: return h.b[u64(r) + s.rank] != 0
+	return s.absent == 0 or x != UNDEFINED
+fn record_list(edit m: Cage, r: u32, k: Kind, how: u32, made: u64) -> u32:
+	var order: u8[256] = unset
+	let n = k.n if k.sub == 0 else order_in(edit m, r, edit order)
+	let l = it_list(edit m, n)
+	for i in 0..<n:
+		let j = i if k.sub == 0 else u32(order[i])
+		let s = slot_at(m, k.slots + j)
+		if s.name == T_xiterator and k.form != FORMED or not visible(m, s.name): continue
+		if s.mem > M_V or s.absent & 4 != 0: return 0
+		let x = stored(m.h, r + s.off, s.mem, s.known)
+		if not present(m.h, r, s, x): continue
+		emit(edit m, l, how, text_at(s.name), x, made)
+	return l
+fn listed(edit m: Cage, o: u64, plain how: u32, plain made: u64) -> u32 or Thrown:
+	let r = raw_body(edit m, o)
+	if r != 0:
+		let h = header(m.h, r)
+		let k = layout(m, h)
+		if h == G_OBJ:
+			let l = dict_list(edit m, r, how, made)
+			if l != 0: return l
+		else if k.mine != 0 and k.what == K_REC and k.sub < 2 and k.id != ERR_ID:
+			let l = record_list(edit m, r, k, how, made)
+			if l != 0: return l
+	if how == BY_NAME: return try keys_shown(edit m, o, KEYS_STR | KEYS_SHOWN)
+	let names = try keys(edit m, o, KEYS_STR)
+	let l = it_list(edit m, count_of(m, names))
+	with m.hold(text_at(names)), m.hold(text_at(l)):
+		for i in 0..<count_of(m, names):
+			let name = nth(m, names, i) held by names
+			let key = try known_key(edit m, name) held by names
+			if not try shown(edit m, o, key): continue
+			let x = try get(edit m, o, key)
+			emit(edit m, l, how, name, x, made)
+	return l
+pub fn s_listed(edit m: Cage, x: u64, plain how: u32, plain made: u64) -> u64 or Thrown:
+	held x
+	try own_source(edit m, x)
+	let l = try listed(edit m, x, how, made)
+	return as_made(edit m, text_at(l), made)
+pub fn s_names(edit m: Cage, x: u64, symbols: bool, plain made: u64) -> u64 or Thrown:
+	held x
+	try own_source(edit m, x)
+	let l = try keys(edit m, x, KEYS_SYM if symbols else KEYS_STR)
+	return text_at(l) if symbols else as_made(edit m, text_at(l), made)
+
+// A plain target can still inherit a setter or a read-only property. Check before
+// writing anything. Exclude watched objects, and leave symbols to the ordered walk.
+inline fn ordinary_source(m: Cage, r, n: u32) -> bool:
+	for i in 0..<n:
+		let k = entry_at(m, r, i).key
+		if k == HOLE or k & flags(F_HID) != 0: continue
+		if not simple_key(k, true) or ref(k) == T___proto__ or not visible(m, ref(k)): return false
+	return true
+fn copy_data(edit m: Cage, t, r: u32) -> bool:
+	if t == r or header(m.h, t) != G_OBJ or header(m.h, r) != G_OBJ: return false
+	let p = high_of(m.h, t, 2)
+	if p != 0 and p != built(m.h, I_OBJECT): return false
+	for i in 0..<count_of(m, t):
+		let k = entry_at(m, t, i).key
+		if k & FLAGS != 0: return false
+	if p != 0:
+		let root = led_if(edit m, p)
+		if not dictionary(header(m.h, root)) or dict_proto(m, root) != 0: return false
+		for i in 0..<count_of(m, root):
+			let k = entry_at(m, root, i).key
+			if k & flags(F_ACC | F_RO) != 0 and ref(k) != T___proto__: return false
+	let n = count_of(m, r)
+	if not ordinary_source(m, r, n): return false
+	for i in 0..<n:
+		let e = entry_at(m, r, i)
+		if e.key != HOLE and e.key & flags(F_HID) == 0:
+			put_own(edit m, t, e.key & ~FLAGS, e.val)
+	return true
+
+// ---- Iterables. Close on a failure in the body, never on a failure of next itself.
+fn take_entry(edit m: Cage, out: u32, entry: u64) or Thrown:
+	var e: Ent
+	if not map_is_entry(edit m, entry, edit e):
+		if not is_object(edit m, entry): return fail_at(edit m, "TypeError: Iterator value ", entry, " is not an entry object")
+		with m.hold(entry):
+			e.key = try element_at(edit m, entry, 0)
+			with m.hold(e.key):
+				e.val = try element_at(edit m, entry, 1)
+	with m.hold(e.val):
+		let key = try key_of(edit m, e.key)
+		put_own(edit m, out, key, e.val)
+pub fn s_o_from(edit m: Cage, x, plain made: u64) -> u64 or Thrown:
+	held x
+	if nothing(x): return fail(edit m, "TypeError: undefined is not iterable")
+	let iter = it_opened(edit m, x, true) else: return Thrown.Thrown
+	let n = it_places_of(m, ref(iter))
+	let out = new_object(edit m, n if n <= 64 else 4)
+	var plain pos: u32
+	with m.hold(iter), m.hold(text_at(out)):
+		while true:
+			let e = it_follow(edit m, iter, edit pos) else: return Thrown.Thrown
+			if e == HOLE: return as_made(edit m, text_at(out), made)
+			take_entry(edit m, out, e) else:
+				let _ = it_fail(edit m, iter, pos)
+				return Thrown.Thrown
+pub fn s_o_group(edit m: Cage, x, f: u64) -> u64 or Thrown:
+	held x, f
+	if nothing(x): return fail(edit m, "TypeError: Object.groupBy called on null or undefined")
+	if not callable(m, f): return fail_at(edit m, "TypeError: ", f, " is not a function")
+	let iter = it_opened(edit m, x, true) else: return Thrown.Thrown
+	let out = new_under(edit m, 0, 4)
+	var plain pos: u32
+	var g: Caller
+	var i: f64 = 0
+	with m.hold(iter), m.hold(text_at(out)):
+		while true:
+			let v = it_follow(edit m, iter, edit pos) else: return Thrown.Thrown
+			if v == HOLE: return text_at(out)
+			let args = ref(m.held())
+			with m.hold_two(v, bits(i)):
+				let result = call_again(edit m, edit g, f, 2, args) else:
+					let _ = it_fail(edit m, iter, pos)
+					return Thrown.Thrown
+				let key = key_of(edit m, result) else:
+					let _ = it_fail(edit m, iter, pos)
+					return Thrown.Thrown
+				let j = prop_find(m, out, key)
+				var l: u32
+				if j < 0:
+					l = it_list(edit m, 4)
+					add_new(edit m, out, key, text_at(l))
+				else: l = ref(entry_at(m, out, u32(j)).val)
+				push(edit m, l, v)
+			i += 1
+
+// ---- Function.prototype. Never borrow a heap slice across a call into the program.
+inline fn fits_stack(m: Cage, n: u64) -> bool:
+	read run = m.h.b[RUN..+248] as Run
+	return run.vsp + n * 8 <= run.vs_end
+fn full_stack(edit m: Cage) -> Thrown: return fail(edit m, "RangeError: Maximum call stack size exceeded")
+
+// The source is an array's storage, disjoint from the value stack. A hole needs Get,
+// so stop at the first one and never use this storage again after it.
+inline fn dense_prefix(edit h: Heap, dest, src, n: u32) -> u32:
+	for i in 0..<n:
+		let x = h.b[u64(src) + u64(i) * 8..+8] as u64
+		if x == HOLE: return i
+		h.b[u64(dest) + u64(i) * 8..+8] as u64 = x
+	return n
+fn spread(edit m: Cage, list: u64) -> u32 or Thrown:
+	if nothing(list): return 0
+	let r = body(edit m, list) held by list
+	if r == 0: return fail(edit m, "TypeError: CreateListFromArrayLike called on non-object")
+	let h = header(m.h, r)
+	let k = layout(m, h)
+	let array = k.what == K_ARR
+	let len = i64(count_of(m, r)) if array else try length_of(edit m, list)
+	if not fits_stack(m, u64(len)): return full_stack(edit m)
+	let plain n = u32(len)
+	var plain from = 0
+	if h == G_ARR or array and k.mine != 0 and k.mem == M_V and k.form != 2:
+		from = dense_prefix(edit m.h, ref(m.held()), high_of(m.h, r, 1), n)
+		edit run = m.h.b[RUN..+248] as Run
+		run.vsp += u64(from) * 8
+	for i in from..<n:
+		let x = try element_at(edit m, list, i)
+		m.hold(x)
+	return n
+pub fn s_apply_to(edit m: Cage, f, self, list, plain made: u64) -> u64 or Thrown:
+	held f, list                                        // calls with a list of arguments, apply and Reflect.apply
+	let base = m.held()
+	let at = next_place(m)
+	let n = spread(edit m, list) else: 0
+	let x = UNDEFINED if threw(m) else call_it(edit m, f, self, HEAP | at, n, made)
+	// Restore the dynamic range, including a partial list after a throwing getter.
+	edit run = m.h.b[RUN..+248] as Run
+	run.vsp = base
+	return asked(m, x)
+fn make_with(edit m: Cage, f, newt, list, plain made: u64) -> u64 or Thrown:   // the same with `new`
+	let base = m.held()
+	let at = next_place(m)
+	let n = spread(edit m, list) else: 0
+	var x = UNDEFINED
+	if not threw(m):
+		x = make(edit m, f, newt, HEAP | at, n, made) else: UNDEFINED
+	edit run = m.h.b[RUN..+248] as Run
+	run.vsp = base
+	return asked(m, x)
+fn not_applied(edit m: Cage, f: u64) -> Thrown:         // V8 has it so, also "a undefined"
+	ships
+	read what = "undefined" if f == UNDEFINED else "number" if number(f) else "boolean" if boolean(f) else "string" if is_text(m, f) else "symbol" if is_symbol(m, f) else "bigint" if is_big(m, f) else "object"
+	var after: u8[+]
+	after.add_all(", which is ")
+	if f == NULL: after.add_all("null")
+	else:
+		after.add_all("an " if what == "object" else "a ")
+		after.add_all(what)
+	after.add_all(" and not a function")
+	return fail_named(edit m, "Function.prototype.apply was called on ", f, after)
+pub fn s_f_apply(edit m: Cage, self, receiver, list, plain made: u64) -> u64 or Thrown:
+	held receiver, list
+	if not callable(m, self): return not_applied(edit m, self)
+	return try s_apply_to(edit m, self, receiver, list, made)
+pub fn s_f_call(edit m: Cage, self: u64, at, plain n: u32, plain made: u64) -> u64:
+	let receiver = arg(m, at, n, 0)
+	return call_it(edit m, self, receiver, HEAP | (at + 8), n - 1 if n > 0 else 0, made)
+
+record Bound:
+	hdr, plain n, props, _: u32
+	target, receiver: u64
+inline fn bound_length(value: u64, n: u32) -> f64:
+	if not number(value): return 0
+	let x = trunc(of_bits(value))
+	return x - f64(n) if x > f64(n) else 0
+fn length_when_bound(edit m: Cage, f: u64, plain n: u32) -> f64 or Thrown:
+	var p: Own
+	if not try own_at(edit m, f, text_at(T_length), edit p): return 0
+	let r = body(edit m, f)
+	if p.flags & F_ACC == 0 and header(m.h, r) != G_PROXY: return bound_length(p.val, n)
+	let x = try get(edit m, f, text_at(T_length))
+	return bound_length(x, n)
+
+// Rebinding must retain the target (it can acquire its own @@hasInstance). Retaining
+// all the growing names too would take 30 GB at depth 100,000. In a bound function's
+// G_EXTRA, slot is unused. Its high bit says that nobody has asked for this dictionary yet,
+// so all in it is as make_bound left it, and the rest is a count of prefixes. The name entry
+// roots the original suffix until then. `extras_far` in objects.lsr, through which everybody else
+// gets here, puts the name together first.
+const PREFIX: u32 = 0x80000000
+record BoundName: suffix: u32, plain count: u32
+fn name_when_bound(edit m: Cage, f: u64) -> BoundName or Thrown:
+	let name = try get(edit m, f, text_at(T_name))
+	return BoundName(suffix: ref(name) if is_text(m, name) else EMPTY, count: 1)
+pub fn s_bound_name(edit m: Cage, d: u32):
+	let n = low(m.h, d, 3) & ~PREFIX
+	let j = prop_find(m, d, text_at(T_name))
+	if j < 0: return
+	let p = u64(high_of(m.h, d, 1)) + u64(j) * 16 + 8
+	let suffix = ref(m.h.b[p..+8] as u64)
+	var b: Builder
+	for i in 0..<n: b.bytes("bound ")
+	b.append(m, suffix)
+	let t = b.finish(edit m)
+	m.h.b[p..+8] as u64 = text_at(t)
+	m.h.b[u64(d) + 24..+4] as u32 = 0
+inline fn bound_of(edit m: Cage, self: u64, at, plain n, plain count, proto: u32, len: f64, name: BoundName) -> u64 or Thrown:
+	if not fits_text(u64(name.count) * 6 + count_of(m, name.suffix)): return fail(edit m, "RangeError: Invalid string length")
+	return make_bound(edit m, self, at, n, count, proto, len, name)
+inline fn make_bound(edit m: Cage, self: u64, at, n, count, proto: u32, len: f64, name: BoundName) -> u64:
+	// The two own properties are known, including their order. The next one
+	// grows the ordinary extra dictionary in exactly the same way as obj_of.
+	let d = room(edit m, 64)
+	m.h.b[d..+32] as Dict = Dict(hdr: G_EXTRA, len: 2, cap: 2, data: Entries(at: d + 32), live: 2,
+		proto:, slot: PREFIX | name.count, inner: 2)
+	m.h.b[u64(d) + 32..+16] as Ent = Ent(key: text_at(T_length) | flags(F_RO | F_HID), val: bits(len))
+	m.h.b[u64(d) + 48..+16] as Ent = Ent(key: text_at(T_name) | flags(F_RO | F_HID), val: text_at(name.suffix))
+	let bytes = u64(count) * 8
+	let r = room(edit m, 32 + bytes)
+	let receiver = arg(m, at, n, 0)
+	m.h.b[r..+32] as Bound = Bound(hdr: G_BOUND, n: count, props: d, target: self, receiver:)
+	m.h.b[u64(r) + 32..+bytes] = m.h.b[u64(at) + 8..+bytes]
+	return text_at(r)
+pub fn s_f_bind(edit m: Cage, self: u64, at, plain n: u32, made: u64) -> u64 or Thrown:
+	let plain count = n - 1 if n > 0 else 0
+	let r = body(edit m, self)
+	if r != 0:
+		if header(m.h, r) == G_BOUND:
+			let d = low(m.h, r, 1)
+			let prefix = low(m.h, d, 3)
+			if prefix & PREFIX != 0:
+				let len = bound_length(entry_at(m, d, 0).val, count)
+				let name = BoundName(suffix: ref(entry_at(m, d, 1).val), count: (prefix & ~PREFIX) + 1)
+				return try bound_of(edit m, self, at, n, count, (m.h.b[d..+32] as Dict).proto, len, name)
+		let k = layout(m, header(m.h, r))
+		// Without an extra dictionary, ordinary function metadata is immutable.
+		if k.what == K_FUNC and (k.mine != 0 or low(m.h, r, 1) == 0):
+			let id = k.id if k.mine != 0 else high_of(m.h, r, 0)
+			let fn = m.h.b[u64(FNS) + u64(id) * 64..+64] as Fn
+			if fn.sort & OTHERS == 0 and fn.name != 0:
+				let len = fn.length - count if fn.length > count else 0
+				return try bound_of(edit m, self, at, n, count, built(m.h, I_FUNCTION), f64(len), BoundName(suffix: fn.name, count: 1))
+	if not callable(m, self): return fail(edit m, "TypeError: Bind must be called on a function")
+	let p = try s_proto_val(edit m, self)
+	with m.hold(p):
+		let len = try length_when_bound(edit m, self, count)
+		let name = try name_when_bound(edit m, self)
+		if p != NULL and p != builtin(m, I_FUNCTION): watch(edit m, ref(p))
+		return try bound_of(edit m, self, at, n, count, ref(p) if p != NULL else 0, len, name)
+pub fn s_f_hasinstance(edit m: Cage, self, x: u64) -> u64 or Thrown:
+	held x
+	if not callable(m, self): return truth(false)
+	let r = body(edit m, self)
+	if header(m.h, r) == G_BOUND: return truth(try instance(edit m, x, word(m.h, r, 2)))
+	if not is_object(edit m, x): return truth(false)
+	let p = try get(edit m, self, text_at(T_prototype))
+	if not is_object(edit m, p): return fail_at(edit m, "TypeError: Function has non-object prototype '", p, "' in instanceof check")
+	with m.hold(p):
+		return try above(edit m, p, x)
+pub fn s_c_function(edit m: Cage) -> u64 or Thrown:
+	return fail(edit m, "EvalError: Code generation from strings disallowed for this context")
+pub fn s_f_string(edit m: Cage, self: u64) -> u64 or Thrown:
+	if not callable(m, self): return fail(edit m, "TypeError: Function.prototype.toString requires that 'this' be a Function")
+	let r = body(edit m, self)
+	var kind: Look
+	look(edit m, r, edit kind)
+	// A proxy is opaque, even to a lookup of name.
+	var p: Own
+	let known = kind.what != K_PROXY and kind.what != K_BOUND and try own_at(edit m, self, text_at(T_name), edit p)
+	let name = ref(p.val) if known and p.flags & F_ACC == 0 and is_text(m, p.val) else EMPTY
+	if (kind.what == K_CLASS or kind.what == K_FUNC) and kind.sort & S_CLASS != 0:
+		return wrapped(edit m, "class ", name, " { }")
+	return wrapped(edit m, "function ", name, "() { [native code] }")
+
+// ---- Symbols. Symbol() has no description. Symbol("") has one.
+inline fn fresh_symbol(edit m: Cage, description: u32) -> u64:
+	let r = room(edit m, 8)
+	m.h.b[r..+8] as Symbol = Symbol(hdr: G_SYM, text: description)
+	return text_at(r)
+pub fn s_c_symbol(edit m: Cage, description, plain made: u64) -> u64 or Thrown:
+	if new_target(m) != UNDEFINED: return fail(edit m, "TypeError: Symbol is not a constructor")
+	let s = 0 if description == UNDEFINED else try to_text(edit m, description)
+	let sym = fresh_symbol(edit m, s)
+	return as_made(edit m, sym, made)
+pub fn s_sym_for(edit m: Cage, x: u64) -> u64 or Thrown:
+	let name = try to_text(edit m, x)
+	let registry = Table(at: built(m.h, I_REGISTRY))
+	let key = text_at(name)
+	let i = map_find(m, registry, key)
+	if i != NONE: return map_entry_in(m.h, registry, i).val
+	let y = fresh_symbol(edit m, name)
+	map_add(edit m, registry, key, y)
+	return y
+fn not_symbol(edit m: Cage, x: u64) -> Thrown:
+	return fail_at(edit m, "TypeError: ", x, " is not a symbol")
+pub fn s_sym_keyfor(edit m: Cage, x: u64) -> u64 or Thrown:
+	if not is_symbol(m, x): return not_symbol(edit m, x)
+	let name = count_of(m, ref(x))
+	if name != 0:
+		let registry = Table(at: built(m.h, I_REGISTRY))
+		let i = map_find(m, registry, text_at(name))
+		if i != NONE and map_entry_in(m.h, registry, i).val == x: return text_at(name)
+	return UNDEFINED
+fn as_symbol(edit m: Cage, self: u64, how: u32) -> u64 or Thrown:
+	if is_symbol(m, self): return self
+	let r = body(edit m, self)
+	if r != 0 and header(m.h, r) == G_BOX:
+		let x = unboxed(m, r)
+		if is_symbol(m, x): return x
+	if how == 0: return fail(edit m, "TypeError: Symbol.prototype.valueOf requires that 'this' be a Symbol")
+	if how == 1: return fail(edit m, "TypeError: Symbol.prototype.description requires that 'this' be a Symbol")
+	if how == 2: return fail(edit m, "TypeError: Symbol.prototype.toString requires that 'this' be a Symbol")
+	return fail(edit m, "TypeError: Symbol.prototype [ @@toPrimitive ] requires that 'this' be a Symbol")
+pub fn s_sym_text(edit m: Cage, x: u64) -> u32:
+	let s = count_of(m, ref(x))
+	return ref(wrapped(edit m, "Symbol(", s if s != 0 else EMPTY, ")"))
+pub fn s_symbol_method(edit m: Cage, self: u64, how: u32) -> u64 or Thrown:
+	let x = try as_symbol(edit m, self, how)
+	if how == 0 or how == 3: return x
+	if how == 1: return text_at(count_of(m, ref(x)))
+	return text_at(s_sym_text(edit m, x))
+
+// ---- Errors. make_error owns the lazy stack and records the current line.
+pub fn s_error_new(edit m: Cage, which: u32, text: u8[]) -> u64:
+	let t = new_text(edit m, text)
+	return text_at(new_error(edit m, built(m.h, which), text_at(t)))
+pub fn s_error(edit m: Cage, plain which: u32, items, message, options: u64) -> u64 or Thrown:
+	held items, message, options
+	let p = try prototype_for(edit m, new_target(m), which)
+	var e: u32
+	with m.hold(text_at(p)):
+		let msg = UNDEFINED if message == UNDEFINED else text_at(try to_text(edit m, message))
+		e = new_error(edit m, p, msg)
+	with m.hold(text_at(e)):
+		if is_object(edit m, options) and try has(edit m, options, text_at(T_cause)):
+			let cause = try get(edit m, options, text_at(T_cause))
+			add_new(edit m, e, text_at(T_cause) | flags(F_HID), cause)
+		if which == I_AGGREGATEERROR:
+			let l = try list_of(edit m, items)
+			add_new(edit m, e, text_at(T_errors) | flags(F_HID), text_at(l))
+		return as_made(edit m, text_at(e), 0)
+pub fn s_e_string(edit m: Cage, self: u64) -> u64 or Thrown:
+	if not is_object(edit m, self): return fail_at(edit m, "TypeError: Method Error.prototype.toString called on incompatible receiver ", self, "")
+	let x = try get(edit m, self, text_at(T_name))
+	let s = T_Error if x == UNDEFINED else try to_text(edit m, x)
+	with m.hold(text_at(s)):
+		let y = try get(edit m, self, text_at(T_message))
+		let t = EMPTY if y == UNDEFINED else try to_text(edit m, y)
+		if count_of(m, s) == 0: return text_at(t)
+		if count_of(m, t) == 0: return text_at(s)
+		if not fits_text(u64(count_of(m, s)) + 2 + count_of(m, t)): return fail(edit m, "RangeError: Invalid string length")
+		let sep = new_text_short(edit m, ": ")
+		let start = join(edit m, s, sep)
+		return text_at(join(edit m, start, t))
+pub fn s_e_capture(edit m: Cage, o: u64) -> u64 or Thrown:
+	held o
+	let r = body(edit m, o)
+	if r == 0: return fail(edit m, "TypeError: Invalid object passed to captureStackTrace")
+	if header(m.h, r) == G_ERROR and low(m.h, r, 3) != 0 and word(m.h, low(m.h, r, 3), 1) != HOLE: return UNDEFINED
+	var b: Builder
+	let x = try get(edit m, o, text_at(T_name))
+	let name = T_Error if x == UNDEFINED else try to_text(edit m, x)
+	let some = count_of(m, name) != 0
+	var plain all: u64 = count_of(m, name)
+	b.append(m, name)
+	let y = try get(edit m, o, text_at(T_message))
+	let msg = EMPTY if y == UNDEFINED else try to_text(edit m, y)
+	all += count_of(m, msg)
+	if not fits_text(all + 40): return fail(edit m, "RangeError: Invalid string length")
+	if count_of(m, msg) != 0:
+		if some: b.bytes(": ")
+		b.append(m, msg)
+	b.bytes("\n    at line ")
+	b.decimal(f64(ask_line(m)))
+	var d = blank()
+	d.has = HAS_VAL | HAS_RO | HAS_HID | HAS_FIX
+	d.flags = F_HID
+	d.val = text_at(b.finish(edit m))
+	try must_define(edit m, o, text_at(T_stack), d)
+	return UNDEFINED
+pub fn s_e_iserror(edit m: Cage, x: u64) -> u64:
+	let r = body(edit m, x)
+	return truth(r != 0 and error_body(m, r))
+
+// A nested bound call needs one stack range, in binding order. Count first, then
+// walk outside-in again, filling backwards. No JS until all arguments are visible.
+fn bound_args(edit h: Heap, first, end: u32):
+	var r = first
+	var dst = u64(end)
+	while header(h, r) == G_BOUND:
+		let len = u64(high_of(h, r, 0)) * 8
+		dst -= len
+		h.b[dst..+len] = h.b[u64(r) + 32..+len]
+		r = ref(word(h, r, 2))
+
+// ---- Laws
+law prefix_stops_at_hole(edit h: Heap, xs: u64[], hole: u32):
+	if xs.len > 512: return
+	let pos = hole % (xs.len + 1)
+	for x, i in xs:
+		h.b[8192 + u64(i) * 8..+8] as u64 = HOLE if i == pos else x
+		h.b[16384 + u64(i) * 8..+8] as u64 = ~x
+	let copied = dense_prefix(edit h, 16384, 8192, xs.len)
+	var finished = false
+	for x, i in xs:
+		if x == HOLE or i == pos: finished = true
+		assert (i < copied) != finished
+		assert word(h, 16384, i) == (~x if finished else x)
+	assert copied <= xs.len
+
+law bound_in_call_order(edit h: Heap, groups: u8[]):
+	if groups.len > 64: return
+	var total = 0
+	var f = 8192
+	h.b[f..+4] as u32 = G_FUNC
+	for group in groups:
+		let r = f + 128
+		let n = u32(group % 13)
+		h.b[r..+32] as Bound = Bound(hdr: G_BOUND, n:, props: 0, target: text_at(f), receiver: 0)
+		for j in 0..<n:
+			total += 1
+			h.b[u64(r) + 32 + u64(j) * 8..+8] as u64 = total
+		f = r
+	let end = 32768 + total * 8
+	h.b[32760..+8] as u64 = NULL
+	h.b[end..+8] as u64 = UNDEFINED
+	bound_args(edit h, f, end)
+	assert word(h, 32760, 0) == NULL and word(h, end, 0) == UNDEFINED
+	for i in 0..<total: assert word(h, 32768, i) == i + 1
+
+law text_limit(n: u32):
+	assert fits_text(str_MAX_TEXT)
+	assert not fits_text(str_MAX_TEXT + 1)
+	assert fits_text(u64(n) + 9) == (n <= 536870879)
+
+law length_of_bound(x: f64, n: u32):
+	let want = max(0.0, floor(x) - f64(n)) if x > 0 else 0.0
+	assert alike(bound_length(bits(x), n), want)
+	assert bound_length(UNDEFINED, n) == 0 and bound_length(text_at(10000), n) == 0
+
+law accepts_data_key(x: u32, attributes: u8):
+	let k = text_at(x) | flags(attributes & 15)
+	assert simple_key(k, true) == (attributes & 8 == 0)
+	assert simple_key(k, false) and simple_key(HOLE, true)
+	assert not simple_key(index(x), true) and not simple_key(index(x), false)
+law record_presence(edit h: Heap, rank: u16, mark, absent: u8, defined: bool):
+	var s = Slot()
+	s.rank = rank
+	s.absent = absent
+	h.b[8192 + u64(rank)] = mark
+	let x = NULL if defined else UNDEFINED
+	let omitted = rank != 0 and mark == 0 or rank == 0 and absent != 0 and not defined
+	assert present(h, 8192, s, x) != omitted
+
+// The heap model has a small, already cleared allocation area. No real runtime
+// services are involved. The only names below the image boundary would be private.
+fn test_room(edit m: Cage):
+	clear(edit m.h.b[32768..+16384])
+	edit run = m.h.b[RUN..+248] as Run
+	run.top = 32768
+	run.end = 49152
+	m.gc.low = 8192
+law dictionary_order(edit m: Cage, names: u8[], values: bool):
+	if names.len > 80: return
+	test_room(edit m)
+	m.h.b[T___proto__..+8] as u64 = 0
+	m.h.b[0..+4] as u32 = 2
+	m.h.b[8000..+4] as u32 = 2
+	assert not visible(m, 8000)
+	m.h.b[8192..+16] as u32[4] = [G_OBJ, names.len, 80, 8256]
+	var expected: u64[+]
+	var ok = true
+	var assignable = true
+	for x, i in names:
+		let s = 10000 + i * 16
+		let sym = x & 16 != 0
+		m.h.b[s..+4] as u32 = G_SYM if sym else u32(x & 1)
+		let name = T___proto__ if x & 128 != 0 else s
+		let key = HOLE if x & 32 != 0 else (index(i) if x & 64 != 0 else text_at(name)) | flags(x & 15)
+		m.h.b[8256 + u64(i) * 16..+16] as Ent = Ent(key:, val: i)
+		if x & 32 != 0: continue
+		if x & 64 != 0 or values and x & 8 != 0: ok = false
+		if x & 2 == 0 and x & (8 | 16 | 64 | 128) != 0: assignable = false
+		if (not sym or x & 128 != 0) and x & 2 == 0: expected.add(u64(i) if values else text_at(name))
+	assert ordinary_source(m, 8192, names.len) == assignable
+	let l = dict_list(edit m, 8192, BY_VALUE if values else BY_NAME, 0)
+	assert (l != 0) == ok
+	if ok:
+		assert count_of(m, l) == expected.len
+		for v, i in expected: assert nth(m, l, i) == v
+law viewed_tag(edit m: Cage, text: u16[], wide: bool):
+	if text.len > 900: return
+	test_room(edit m)
+	let t = SLICES_AT
+	m.h.b[t..+8] as Hdr = Hdr(hdr: u32(wide), len: text.len)
+	m.h.b[u64(t) + 16..+4] as u32 = 12000
+	for c, i in text:
+		if wide: m.h.b[12000 + u64(i) * 2..+2] as u16 = c
+		else: m.h.b[12000 + i] = u8(c & 255)
+	let r = ref(wrapped(edit m, "[object ", t, "]"))
+	assert count_of(m, r) == text.len + 9 and header(m.h, r) == u32(wide)
+	for c, i in "[object ": assert text_unit(m, r, i) == c
+	for c, i in text: assert text_unit(m, r, 8 + i) == (c if wide else c & 255)
+	assert text_unit(m, r, 8 + text.len) == ']'
+law binding_layout(edit m: Cage, a: u64[], f: u64, proto, suffix: u32):
+	if a.len > 256: return
+	test_room(edit m)
+	for x, i in a: m.h.b[8192 + u64(i) * 8..+8] as u64 = x
+	let n = a.len - 1 if a.len != 0 else 0
+	let r = ref(make_bound(edit m, f, 8192, a.len, n, proto, 7.5, BoundName(suffix:, count: 23)))
+	let b = m.h.b[r..+32] as Bound
+	assert b.hdr == G_BOUND and b.target == f and b.n == n
+	assert b.receiver == (a[0] if a.len != 0 else UNDEFINED)
+	for i in 0..<n: assert word(m.h, r, i + 4) == a[i + 1]
+	let d = m.h.b[b.props..+32] as Dict
+	assert d.hdr == G_EXTRA and d.proto == proto and d.slot == PREFIX | 23
+	assert d.cap == 2 and d.len == 2 and d.live == 2 and d.inner == 2
+	assert entry_at(m, b.props, 0) == Ent(key: text_at(T_length) | flags(F_RO | F_HID), val: bits(7.5))
+	assert entry_at(m, b.props, 1) == Ent(key: text_at(T_name) | flags(F_RO | F_HID), val: text_at(suffix))

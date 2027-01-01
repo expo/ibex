@@ -1,0 +1,564 @@
+// What the compiled functions of a program use. `src/say.rs` writes those functions, one below the other, behind this.
+//
+// An object is named by the place of its first byte in the heap. A place is worked out in 64 bits, so that what an instruction
+// can add by itself stays apart from the register. That lies in the heap whatever the reference is, because there is room behind it.
+use cage
+use how                                                 // VIEWS and OFTEN, as the driver writes them for each program
+
+const UNDEFV: u64 = 0xfffa000000000000
+const NULLV: u64 = 0xfffa000000000001
+const CHARS: u32 = 16                                   // the texts of one character, 16 bytes each
+const ROOTS: u64 = HEAP + 0x900100000            // where `roots` lies behind heap and marks: said.h compares
+const MARKS_SIZE: u64 = 0xa6010000
+
+// ---- numbers and values
+
+inline fn un(x: i64) -> u64:
+	read w = x as u64
+	return w
+inline fn signed(x: u64) -> i64:
+	read w = x as i64
+	return w
+inline fn plain(x: i32) -> u32:
+	read w = x as u32
+	return w
+inline fn sign(x: u32) -> i32:
+	read w = x as i32
+	return w
+inline fn raw(x: f64) -> u64:                           // the bits as they are. `undefined` can be among numbers, and is a NaN then
+	read w = x as u64
+	return w
+inline fn sat(x: f64) -> i64:                           // as a place in a text: what is too large is -1, and nowhere
+	let n = i64(trunc(x)) else: return 0 if is_nan(x) else -1
+	return n
+inline fn idx(x: f64) -> i64:                           // -1 or worse if there can be no such element
+	let i = i32(x) else: return rt_idx(x)
+	return i64(i)
+inline fn canon(x: f64) -> f64: return x if x == x else of_bits(0x7ff8000000000000)
+inline fn round_js(x: f64) -> f64:                      // halves go up, and what is not below zero by itself keeps its sign
+	let r = floor(x)
+	let n = r + 1 if x - r >= 0.5 else r
+	return of_bits(0x8000000000000000) if n == 0 and x < 0 else n
+inline fn rel(x: f64, n: i64) -> i64:                   // a place in something n long, counted from its end if it is negative
+	if x != x: return 0
+	if x > -1: return n if x > rounded(n) else sat(x)
+	let y = ceil(x) + rounded(n)
+	return sat(y) if y > 0 else 0
+inline fn cut32(x: i64) -> u32: return u32(un(x) & LOW)
+inline fn is_whole(x: f64) -> bool: return is_finite(x) and trunc(x) == x
+inline fn key_num(x: f64) -> u64: return raw(canon(x + 0.0))    // a number as Maps have it: there is one zero
+inline fn key_v(x: u64) -> u64: return 0 if x == 0x8000000000000000 else x
+inline fn cut(x: i64) -> i32: return sign(u32(un(x) & LOW))
+inline fn number(x: u64) -> bool: return x < TAGR
+inline fn refers(x: u64) -> bool: return x -% TAGR < 0x100000000 and x & LOW > 1       // to an object or a text
+inline fn yes(x: u64) -> bool: return x & 1 != 0
+inline fn inside(i: i64, n: u32) -> bool: return un(i) < n
+inline fn far(x: i64, most: u64) -> bool: return un(x) +% most > 2 *% most          // whether it is not between -most and most
+inline fn shl(x, by: i32) -> i64: return i64(sign(plain(x) <<% (plain(by) & 31)))
+inline fn shr(x, by: i32) -> i64: return i64(x >> (plain(by) & 31))
+inline fn ushr(x, by: i32) -> i64: return i64(plain(x) >> (plain(by) & 31))
+inline fn true_d(x: f64) -> bool: return x < 0 or x > 0
+inline fn num_in(v: u64, lo, hi: f64, int, nz: bool) -> bool:
+	if v >= TAGR: return false
+	let x = of_bits(v)
+	return x >= lo and x <= hi and (not int or x == rounded(whole(x))) and (nz or v != 0x8000000000000000)
+
+// ---- memory
+
+inline fn at32(h: Heap, r, at: u64) -> u32: return h.b[u64(r) +% at..+4] as u32
+inline fn ati(h: Heap, r, at: u64) -> i64: return i64(h.b[u64(r) +% at..+4] as i32)
+inline fn atu(h: Heap, r, at: u64) -> i64: return i64(h.b[u64(r) +% at..+4] as u32)
+inline fn at64(h: Heap, r, at: u64) -> u64: return h.b[u64(r) +% at..+8] as u64
+inline fn atl(h: Heap, r, at: u64) -> i64: return h.b[u64(r) +% at..+8] as i64
+inline fn atd(h: Heap, r, at: u64) -> f64: return h.b[u64(r) +% at..+8] as f64
+inline fn atb(h: Heap, r, at: u64) -> bool: return h.b[u64(r) +% at] != 0
+inline fn put32(edit h: Heap, r, at: u64, x: u32):
+	edit w = h.b[u64(r) +% at..+4] as u32
+	w = x
+inline fn puti(edit h: Heap, r, at: u64, x: i64): put32(edit h, r, at, u32(un(x) & LOW))
+inline fn put64(edit h: Heap, r, at: u64, x: u64):
+	edit w = h.b[u64(r) +% at..+8] as u64
+	w = x
+inline fn putl(edit h: Heap, r, at: u64, x: i64):
+	edit w = h.b[u64(r) +% at..+8] as i64
+	w = x
+inline fn putd(edit h: Heap, r, at: u64, x: f64):
+	edit w = h.b[u64(r) +% at..+8] as f64
+	w = x
+inline fn putb(edit h: Heap, r, at: u64, x: bool): h.b[u64(r) +% at] = 1 if x else 0
+inline fn hdr(h: Heap, r: u32) -> u32: return at32(h, r, 0)
+inline fn len(h: Heap, r: u32) -> u32: return at32(h, r, 4)
+inline fn there(x: u64) -> u64: return x if x != HOLE else UNDEFV      // an element that was never set
+inline fn there_h(x: i64) -> u64: return raw(rounded(x)) if x != -0x80000000 else UNDEFV
+
+// Elements: `r` is a list and `i` one of its places, which whoever calls this has made sure of.
+inline fn place(h: Heap, r: u32, i: i64, size: u32) -> u64: return u64(at32(h, r, 12)) +% un(i) *% u64(size)
+inline fn place_ta(h: Heap, r: u32, i: i64, size: u32) -> u64: return u64(at32(h, r, 8)) +% un(i) *% u64(size)
+inline fn ta0(h: Heap, at: u64, _: u32) -> i64: return i64(h.b[u64(at)..+1] as i8)
+inline fn ta1(h: Heap, at: u64, _: u32) -> i64: return i64(h.b[u64(at)])
+inline fn ta2(h: Heap, at: u64, _: u32) -> i64: return i64(h.b[u64(at)])
+inline fn ta3(h: Heap, at: u64, _: u32) -> i64: return i64(h.b[u64(at)..+2] as i16)
+inline fn ta4(h: Heap, at: u64, _: u32) -> i64: return i64(h.b[u64(at)..+2] as u16)
+inline fn ta7(h: Heap, at: u64, _: u32) -> f64: return f64(h.b[u64(at)..+4] as f32)
+inline fn tp0(edit h: Heap, at: u64, x: i32): h.b[u64(at)] = u8(plain(x) & 255)
+inline fn tp2(edit h: Heap, at: u64, x: f64): h.b[u64(at)] = rt_clamp(x)
+inline fn tp3(edit h: Heap, at: u64, x: i32):
+	edit w = h.b[u64(at)..+2] as u16
+	w = u16(plain(x) & 65535)
+inline fn tp5(edit h: Heap, at: u64, x: i32): put32(edit h, at, 0, plain(x))
+inline fn tp7(edit h: Heap, at: u64, x: f64):
+	edit w = h.b[u64(at)..+4] as f32
+	w = f32(x)
+extern fn rt_clamp(x: f64) -> u8
+extern fn rt_clz(x: u32) -> u32
+inline fn is_i32(x: f64) -> bool: return raw(rounded(i64(js_i32(x)))) == raw(x)
+inline fn unit(h: Heap, r: u32, i: i64) -> u32:         // of a text, which can be a view of another one
+	let n = un(i) & LOW
+	let at = u64(chars_at(h, r) if VIEWS else r +% 8)
+	return u32(h.b[at +% n]) if hdr(h, r) == 0 else u32(h.b[at +% n *% 2..+2] as u16)
+
+extern fn rt_more(edit m: Cage, size: u32) -> u32        // room for so many bytes, all of them zero
+extern fn rt_grow(edit m: Cage, r, need, size: u32)      // more room in a list, for `need` elements of `size` bytes
+inline fn alloc(edit m: Cage, kind, size: u32) -> u32:
+	let p = at32(m.h, RUN, 0)
+	if guess(size <= at32(m.h, RUN, 4) -% p):
+		put32(edit m.h, RUN, 0, p +% size)
+		put32(edit m.h, p, 0, kind)
+		return p
+	let q = rt_more(edit m, size)
+	put32(edit m.h, q, 0, kind)
+	return q
+inline fn room(edit m: Cage, r, size: u32) -> u32:      // where one more element goes. It counts from now on
+	let n = len(m.h, r)
+	if n == at32(m.h, r, 8): rt_grow(edit m, r, n +% 1, size)
+	put32(edit m.h, r, 4, n +% 1)
+	return at32(m.h, r, 12) +% n *% size
+extern fn rt_ranks(edit m: Cage, r: u32)
+extern fn rt_shut(edit m: Cage, r: u32)               // nothing is put behind this text any more, because something else can see it now
+extern fn rt_shut_v(edit m: Cage, v: u64)
+inline fn has_now(edit m: Cage, r: u32, at: u64):          // the object has this property from now on, if it did not have it already
+	if m.h.b[u64(r) +% at] != 0: return
+	if len(m.h, r) >= 255: rt_ranks(edit m, r)
+	let n = len(m.h, r) +% 1
+	put32(edit m.h, r, 4, n)
+	m.h.b[u64(r) +% at] = u8(n & 255)
+
+// ---- coming back without having ended, fuel, the collector
+
+inline fn unwound(h: Heap) -> u32: return at32(h, RUN, 16)          // 1: something was thrown, 2: the program ends, 3: the interpreter goes on after the call
+inline fn result(h: Heap) -> u64: return at64(h, RUN, 128)
+inline fn cracked(h: Heap) -> bool: return at32(h, RUN, 176) != 0
+inline fn goes_on(edit h: Heap): put32(edit h, RUN, 16, 0)
+extern fn rt_left(edit m: Cage, site: u32, kept: u64[]) -> u64         // the interpreter does the rest of the function: what that gives, or 0 if it doesn't end
+extern fn rt_left_firm(edit m: Cage, site: u32, kept: u64[]) -> u64    // the same for a copy that counts on every object to keep its form
+extern fn rt_aside(edit m: Cage, at: u32, l: u64[])                    // the first of what one of these is given, if that is much. The rest of it is in `kept`
+extern fn rt_ended(edit m: Cage, site: u32, kept: u64[]) -> u64        // the same after a call that has come back without its end: only if it was the interpreter that ended it
+extern fn rt_ended_firm(edit m: Cage, site: u32, kept: u64[]) -> u64
+extern fn rt_ended_in(edit m: Cage, gs: u32, site: u32, l: u64[]) -> u64
+extern fn rt_ended_back(edit m: Cage, site: u32, l: u64[]) -> u64
+extern fn rt_asked(edit m: Cage, site: u32, kept: u64[]) -> u64        // the interpreter does one operation
+extern fn rt_no_fuel(edit m: Cage, line: u32) -> bool
+extern fn rt_collect(edit m: Cage)
+extern fn rt_deep(edit m: Cage, line: u32) -> bool
+extern fn rt_leave_now(edit m: Cage) -> bool
+extern fn rt_no_prop(edit m: Cage, line: u32, v, key: u64, sets: u32)
+extern fn rt_no_call(edit m: Cage, line: u32, v: u64)
+extern fn rt_thrown(edit m: Cage, line: u32, x: u64)
+inline fn tick(edit m: Cage, line: u32) -> bool:        // whether the program has to end here
+	let f = atl(m.h, RUN, 8) -% 1
+	putl(edit m.h, RUN, 8, f)
+	if guess(f >= 0): return false
+	return rt_no_fuel(edit m, line)
+extern fn rt_long(edit m: Cage, n: i64)
+inline fn long_step(edit m: Cage, n: i64):              // something has gone over n elements without asking whether the program has to end: `took` in heap.lsr
+	if guess(n >= 4096): rt_long(edit m, n)
+inline fn poll(edit m: Cage):
+	if (OFTEN or at32(m.h, RUN, 20) != 0) and at32(m.h, RUN, 24) == 0: rt_collect(edit m)
+inline fn roots_end(h: Heap) -> u64: return at64(h, RUN, 48)
+inline fn frame(edit m: Cage, sp: u64, n: u32) -> u32:  // room for n roots. It begins below 0x4000000, and `roots` is longer, so nothing looks where root k is
+	put64(edit m.h, RUN, 48, sp +% u64(n) *% 4)
+	let fp = u32((sp -% ROOTS -% MARKS_SIZE) >> 2 & 0x3ffffff)
+	for i in 0..<n: m.roots[u64(fp) + i] = 0
+	return fp
+inline fn unframe(edit m: Cage, sp: u64): put64(edit m.h, RUN, 48, sp)
+inline fn root(edit m: Cage, fp: u32, k: u64, r: u32): m.roots[u64(fp) + k] = r
+inline fn ref_of(x: u64) -> u32: return u32(x & LOW) if x -% TAGR < 0x100000000 else 0
+
+// ---- Maps and Sets, and what goes over them
+
+inline fn entries(r: u32, h: Heap) -> u32: return at32(h, r, 12)         // the place where they lie now
+inline fn key_at(h: Heap, r: u32, i: i64) -> u64: return at64(h, u64(entries(r, h)) +% un(i) *% 16, 0)
+inline fn val_at(h: Heap, r: u32, i: i64) -> u64: return at64(h, u64(entries(r, h)) +% un(i) *% 16, 8)
+inline fn store_of(r, d: u32) -> u32: return r | 2 if d == r +% 32 else d -% 16      // what the collector has to know so that these entries stay
+inline fn map_over(edit m: Cage, r: u32) -> u32:        // something goes over it from now on: they stay where they are, even if it gets others
+	let d = entries(r, m.h)
+	put32(edit m.h, d -% 8, 4, 1)
+	return d
+inline fn map_next(m: Cage, r: u32, i: i64) -> i64:     // the next entry that is still there, from this one on
+	if i >= len(m.h, r) or key_at(m.h, r, i) != HOLE: return i
+	return i64(rt_past_holes(m, r, u32(un(i) & LOW)))
+inline fn step_it(edit m: Cage, t: u32) -> i64:         // an iterator goes on by one: which entry that is
+	let r = at32(m.h, t, 4)
+	if entries(r, m.h) != at32(m.h, t, 12): rt_it_moved(edit m, t)
+	let i = map_next(m, r, i64(at32(m.h, t, 8)))
+	put32(edit m.h, t, 8, u32(un(i) & LOW) +% 1 if i < len(m.h, r) else 0xffffffff)
+	return i
+extern fn rt_past_holes(m: Cage, r, i: u32) -> u32
+extern fn rt_it_moved(edit m: Cage, t: u32)
+extern fn rt_map_moved(edit m: Cage, r, was: u32, i: i64) -> i64       // the place in the entries of today for place i in entries that have moved
+extern fn rt_opened(edit m: Cage, x: u64, what: i32, in: u32, at: i64) -> u64  // a Map or Set as an iterator at a place, for the interpreter
+extern fn rt_is_map(m: Cage, x: u64) -> bool
+extern fn rt_gaps(m: Cage, r: u32) -> bool
+extern fn rt_is_gone(m: Cage, r: u32) -> bool
+extern fn rt_point(edit m: Cage, r: u32, i: i64) -> u32                // the character there, which may be a pair of surrogates
+inline fn point_len(h: Heap, r: u32, i: i64) -> i64:
+	if hdr(h, r) == 0 or unit(h, r, i) & 0xfc00 != 0xd800 or i + 1 >= len(h, r): return 1
+	return 2 if unit(h, r, i + 1) & 0xfc00 == 0xdc00 else 1
+
+// ---- what is still in C
+
+extern fn rt_same(m: Cage, a, b: u32) -> bool         // of two texts that aren't the same object
+extern fn rt_ref_eq(m: Cage, a, b: u32) -> bool
+extern fn rt_eq(m: Cage, a, b: u64) -> bool
+extern fn rt_val_eq(m: Cage, a, b: u64) -> bool
+extern fn rt_any_eq(m: Cage, a, b: u32) -> bool
+extern fn rt_obj_eq(m: Cage, a, b: u32) -> bool
+extern fn rt_loose(m: Cage, a, b: u64) -> bool
+extern fn rt_str_cmp(m: Cage, a, b: u32) -> i32
+extern fn rt_less(m: Cage, a, b: u64) -> i32
+extern fn rt_true(m: Cage, x: u64) -> bool
+extern fn rt_truthy(m: Cage, x: u64) -> bool           // the same in a program with big integers, which can be zero
+extern fn rt_num(m: Cage, x: u64) -> f64
+extern fn rt_fits(edit m: Cage, x: u64, fit: u32) -> bool
+extern fn rt_idx(x: f64) -> i64
+extern fn rt_mod(x, y: f64) -> f64
+extern fn rt_max(x, y: f64) -> f64
+extern fn rt_min(x, y: f64) -> f64
+extern fn rt_math(which: u32, x: f64) -> f64
+extern fn rt_atan2(y, x: f64) -> f64
+extern fn rt_key(m: Cage, x: u64) -> u64
+extern fn rt_fitted(m: Cage, kind, fit: u32) -> bool
+extern fn rt_is_object(m: Cage, x: u64) -> bool       // for the program: no symbol or big integer
+extern fn rt_is_class(m: Cage, class: u32) -> bool     // is this function one by now, so that `new` can make something with it?
+extern fn rt_stands(m: Cage, r: u32, x: u64) -> bool
+extern fn rt_set(kind, set: u32) -> bool
+extern fn rt_pow(x, y: f64) -> f64
+extern fn rt_num_str(edit m: Cage, x: f64) -> u32
+extern fn rt_bool_str(edit m: Cage, x: bool) -> u32
+extern fn rt_str(edit m: Cage, x: u64) -> u32
+extern fn rt_cat(edit m: Cage, parts: u32[]) -> u32
+extern fn rt_add(edit m: Cage, a, b: u64) -> u64
+extern fn rt_chr(edit m: Cage, unit: u32) -> u32
+extern fn rt_adds(edit m: Cage, r, more: u32) -> u32                   // puts more behind a text that nothing else can see
+extern fn rt_grows(edit m: Cage, r: u32, more: u32[]) -> u32           // the same for several at once
+extern fn rt_join(edit m: Cage, r, was, more, own: u32) -> u32         // the same for the text of a variable that others can see, which was so long when it was read
+extern fn rt_peeked(edit m: Cage, x: u64, was: u32) -> u64             // what the variable had, for something that doesn't know that it can have grown
+extern fn rt_seen(edit m: Cage, r: u32)                                // nothing is put behind it any more
+inline fn len_of(m: Cage, x: u64) -> u32: return len(m.h, ref(x)) if is_text(m.h, x) else 0
+extern fn rt_arr(edit m: Cage, kind, len, cap, size: u32) -> u32
+extern fn rt_list(edit m: Cage, cap: u32) -> u32                       // a list for values of any kind
+extern fn rt_rest_of(edit m: Cage, all: u64[], kind: u32) -> u32       // a list with these values, of a kind that is known or 0
+extern fn rt_rest_own(edit m: Cage, x: u64, size: u32) -> u64
+extern fn rt_as_kind(edit m: Cage, r, kind: u32) -> u32
+extern fn rt_dict_has(m: Cage, r, name, cache: u32) -> bool             // has it this name, maybe with the value undefined?
+extern fn rt_dict_at(m: Cage, r, name, cache: u32) -> u64              // cache: which of the places where the runtime remembers where it has found a name
+extern fn rt_dict_to(edit m: Cage, r, name: u32, x: u64, cache: u32)
+extern fn rt_dict_get(m: Cage, r, name: u32) -> u64
+extern fn rt_dict_set(edit m: Cage, r, name: u32, x: u64)
+extern fn rt_drop(edit m: Cage, r, name: u32)                          // a dictionary loses a name
+extern fn rt_inherited(m: Cage, name: u32) -> bool                     // does every object answer to it?
+extern fn rt_is_proto(m: Cage, name: u32) -> bool                      // is it `__proto__`?
+extern fn rt_old_proto(edit m: Cage, class: u32) -> u64
+extern fn rt_its_proto(edit m: Cage, class: u32) -> u64
+extern fn rt_is_live(m: Cage, class: u32) -> bool                      // has something been made with it?
+extern fn rt_is_held(m: Cage, i: u32) -> bool                          // is this property on its prototype by now?
+extern fn rt_gap_v(edit m: Cage, r: u32, to: i64)
+extern fn rt_gap_h(edit m: Cage, r: u32, to: i64)
+inline fn is_obj(h: Heap, x: u64) -> bool: return refers(x) and hdr(h, ref(x)) > 1
+inline fn is_text(h: Heap, x: u64) -> bool: return refers(x) and hdr(h, ref(x)) < 2
+inline fn true_r(h: Heap, r: u32) -> bool: return r > 1 and (hdr(h, r) > 1 or len(h, r) != 0)
+inline fn text_is(m: Cage, a, b: u32) -> bool: return a == b or a >= at32(m.h, RUN, 168) and rt_same(m, a, b)
+inline fn val_is(m: Cage, x: u64, b: u32) -> bool: return x == TAGR | b or x -% TAGR < 0x100000000 and ref(x) >= at32(m.h, RUN, 168) and rt_same(m, ref(x), b)
+inline fn str_eq(m: Cage, a, b: u32) -> bool: return a == b or at64(m.h, a, 0) == at64(m.h, b, 0) and at64(m.h, a, 8) == at64(m.h, b, 8) and rt_same(m, a, b)
+
+// ---- what is tried before the interpreter is asked. Nobody can notice any of it, `t` gets what it gives, and if one of these says false nothing has happened
+//
+// f: the function that is called. site: the operation, among those that the interpreter does alone. made: the kind of the object that comes out, or 0. cache: where the interpreter
+// remembers where an object of that form has the property.
+
+extern fn try_len(edit m: Cage, o: u64, edit t: u64) -> bool
+extern fn try_own_get(edit m: Cage, o: u64, name, cache: u32, edit t: u64) -> bool
+extern fn try_private(edit m: Cage, o: u64, name, brand: u32, edit t: u64) -> bool
+extern fn try_read_native(edit m: Cage, o: u64, name, cache: u32, edit t: u64) -> bool
+extern fn try_bytes(edit m: Cage, o: u64, edit t: u64) -> bool                  // byteLength of binary data
+extern fn try_read(edit m: Cage, o: u64, name, cache: u32, edit t: u64) -> bool
+extern fn try_read_nth(edit m: Cage, o: u64, i: i64, edit t: u64) -> bool
+extern fn try_read_at(edit m: Cage, o, k: u64, edit t: u64) -> bool
+extern fn try_got(edit m: Cage, o: u64, name, cache, site: u32, edit t: u64) -> bool
+extern fn try_trap_len(edit m: Cage, o: u64, site: u32, edit t: u64) -> bool
+extern fn try_trap_get_at(edit m: Cage, o, k: u64, site: u32, edit t: u64) -> bool
+extern fn try_own_set(edit m: Cage, o: u64, name, cache: u32, x: u64, edit t: u64) -> bool
+extern fn try_set(edit m: Cage, o: u64, name, cache: u32, x: u64, edit t: u64) -> bool
+extern fn try_set_at(edit m: Cage, o, k, x: u64, edit t: u64) -> bool
+extern fn try_sets(edit m: Cage, o: u64, name: u32, x: u64, site: u32, edit t: u64) -> bool
+extern fn try_trap_set_at(edit m: Cage, o, k, x: u64, site: u32, edit t: u64) -> bool
+extern fn try_has_private(edit m: Cage, o: u64, name: u32, edit t: u64) -> bool
+extern fn try_delete_at(edit m: Cage, o, k: u64, edit t: u64) -> bool
+extern fn try_cell(edit m: Cage, c: u64, edit t: u64) -> bool
+extern fn try_set_cell(edit m: Cage, c, x: u64, edit t: u64) -> bool
+extern fn try_global(edit m: Cage, g: u32, edit t: u64) -> bool
+extern fn try_set_global(edit m: Cage, g: u32, x: u64, edit t: u64) -> bool
+extern fn try_native(edit m: Cage, name: u32, edit t: u64) -> bool
+extern fn try_fun(edit m: Cage, g: u32, l: u64[], edit t: u64) -> bool
+extern fn try_codes(edit m: Cage, x: u64, edit t: u64) -> bool
+extern fn try_empty_list(edit m: Cage, edit t: u64) -> bool
+extern fn try_spread_list(edit m: Cage, x: u64, made: u32, edit t: u64) -> bool
+extern fn try_list(edit m: Cage, made: u32, l: u64[], edit t: u64) -> bool
+extern fn try_literal(edit m: Cage, made: u32, l: u64[], edit t: u64) -> bool
+extern fn try_literal_at(edit m: Cage, made: u32, l: u64[], edit t: u64) -> bool
+extern fn try_parts(edit m: Cage, made: u32, l: u64[], edit t: u64) -> bool
+extern fn try_take(edit m: Cage, x: u64, most: u32, edit t: u64) -> bool
+extern fn try_key(edit m: Cage, x: u64, edit t: u64) -> bool
+extern fn try_cat(edit m: Cage, l: u64[], edit t: u64) -> bool
+extern fn try_regex(edit m: Cage, text, flags, made: u32, edit t: u64) -> bool
+extern fn try_big(edit m: Cage, at: u32, edit t: u64) -> bool
+extern fn try_arg_at(edit m: Cage, k: u64, l: u64[], rest: u64, edit t: u64) -> bool
+extern fn try_omit(edit m: Cage, x: u64, made: u32, l: u64[], edit t: u64) -> bool
+extern fn try_cut(edit m: Cage, call, f, k, count: u64, has: bool, l: u64[], made: u32, edit t: u64) -> bool
+extern fn try_settled(edit m: Cage, x, f, self: u64, edit t: u64) -> bool
+extern fn try_copy_in(edit m: Cage, to, x: u64, l: u64[], edit t: u64) -> bool
+extern fn try_pairs(edit m: Cage, x: u64, edit t: u64) -> bool
+extern fn try_names(edit m: Cage, x: u64, made: u32, edit t: u64) -> bool
+extern fn try_still(edit m: Cage, x, k: u64, edit t: u64) -> bool
+extern fn try_open(edit m: Cage, x: u64, edit t: u64) -> bool
+extern fn try_over(edit m: Cage, x: u64, edit t: u64) -> bool
+extern fn try_step(edit m: Cage, x, i: u64, site: u32, top: f64, edit t: u64) -> bool
+extern fn try_more(edit m: Cage, x, i: u64, edit t: u64) -> bool
+extern fn try_at(edit m: Cage, x, i: u64, made: u32, edit t: u64) -> bool
+extern fn try_next(edit m: Cage, x, i: u64, top: f64, fit: u32, edit t: u64) -> bool
+extern fn try_close(edit m: Cage, x: u64, quiet: bool, site: u32, edit t: u64) -> bool
+extern fn try_await(edit m: Cage, x: u64, site: u32, edit t: u64) -> bool
+extern fn try_call(edit m: Cage, f, self: u64, l: u64[], site, made: u32, edit t: u64) -> bool
+extern fn try_spread(edit m: Cage, f, self: u64, l: u64[], rest: u64, site, made: u32, edit t: u64) -> bool
+extern fn try_new(edit m: Cage, f: u64, l: u64[], site, made: u32, edit t: u64) -> bool
+extern fn try_tests(edit m: Cage, self, x: u64, edit t: u64) -> bool
+extern fn try_typeof(edit m: Cage, x: u64, number, boolean, none, object, text_: u32, edit t: u64) -> bool
+extern fn try_not(edit m: Cage, x: u64, edit t: u64) -> bool
+extern fn try_neg(edit m: Cage, x: u64, edit t: u64) -> bool
+extern fn try_plus(edit m: Cage, x: u64, edit t: u64) -> bool
+extern fn try_bitnot(edit m: Cage, x: u64, edit t: u64) -> bool
+extern fn try_numeric(edit m: Cage, x: u64, edit t: u64) -> bool
+extern fn try_textof(edit m: Cage, x: u64, edit t: u64) -> bool
+extern fn try_add(edit m: Cage, a, b: u64, own: u32, edit t: u64) -> bool
+extern fn try_join(edit m: Cage, a: u64, len: u32, b: u64, own: u32, edit t: u64) -> bool
+extern fn try_same(edit m: Cage, a, b: u64, edit t: u64) -> bool
+extern fn try_not_same(edit m: Cage, a, b: u64, edit t: u64) -> bool
+extern fn try_eq(edit m: Cage, a, b: u64, edit t: u64) -> bool
+extern fn try_ne(edit m: Cage, a, b: u64, edit t: u64) -> bool
+extern fn try_inst(edit m: Cage, a, b: u64, edit t: u64) -> bool
+extern fn try_has(edit m: Cage, a, b: u64, edit t: u64) -> bool
+extern fn try_sub(edit m: Cage, a, b: u64, edit t: u64) -> bool
+extern fn try_mul(edit m: Cage, a, b: u64, edit t: u64) -> bool
+extern fn try_div(edit m: Cage, a, b: u64, edit t: u64) -> bool
+extern fn try_mod(edit m: Cage, a, b: u64, edit t: u64) -> bool
+extern fn try_pow(edit m: Cage, a, b: u64, edit t: u64) -> bool
+extern fn try_and(edit m: Cage, a, b: u64, edit t: u64) -> bool
+extern fn try_or(edit m: Cage, a, b: u64, edit t: u64) -> bool
+extern fn try_xor(edit m: Cage, a, b: u64, edit t: u64) -> bool
+extern fn try_shl(edit m: Cage, a, b: u64, edit t: u64) -> bool
+extern fn try_shr(edit m: Cage, a, b: u64, edit t: u64) -> bool
+extern fn try_ushr(edit m: Cage, a, b: u64, edit t: u64) -> bool
+extern fn try_lt(edit m: Cage, a, b: u64, edit t: u64) -> bool
+extern fn try_le(edit m: Cage, a, b: u64, edit t: u64) -> bool
+extern fn try_gt(edit m: Cage, a, b: u64, edit t: u64) -> bool
+extern fn try_ge(edit m: Cage, a, b: u64, edit t: u64) -> bool
+extern fn try_context(edit m: Cage, f: u64, edit t: u64) -> bool
+extern fn try_context_to(edit m: Cage, f, x: u64, edit t: u64) -> bool
+extern fn try_pop(edit m: Cage, f, self: u64, edit t: u64) -> bool
+extern fn try_push(edit m: Cage, f, self, x: u64, edit t: u64) -> bool
+extern fn try_array_at(edit m: Cage, f, self, i: u64, edit t: u64) -> bool
+extern fn try_code_at(edit m: Cage, f, self, i: u64, edit t: u64) -> bool
+extern fn try_char_at(edit m: Cage, f, self, i: u64, edit t: u64) -> bool
+extern fn try_map_get(edit m: Cage, f, self, k: u64, edit t: u64) -> bool
+extern fn try_map_has(edit m: Cage, f, self, k: u64, edit t: u64) -> bool
+extern fn try_map_set(edit m: Cage, f, self, k, x: u64, edit t: u64) -> bool
+extern fn try_set_add(edit m: Cage, f, self, k: u64, edit t: u64) -> bool
+extern fn try_replace(edit m: Cage, f, self, x, k: u64, site: u32, edit t: u64) -> bool
+extern fn try_freeze(edit m: Cage, f, x: u64, site: u32, edit t: u64) -> bool
+extern fn try_is_nan(edit m: Cage, f, x: u64, edit t: u64) -> bool
+extern fn try_is_frozen(edit m: Cage, f, x: u64, edit t: u64) -> bool
+extern fn try_is_view(edit m: Cage, f, x: u64, edit t: u64) -> bool
+extern fn try_is_prototype(edit m: Cage, f, self, x: u64, edit t: u64) -> bool
+extern fn try_prototype(edit m: Cage, f, x: u64, edit t: u64) -> bool
+extern fn try_keys(edit m: Cage, f, x: u64, made: u32, edit t: u64) -> bool
+extern fn try_exec(edit m: Cage, f, self, x: u64, site: u32, edit t: u64) -> bool
+extern fn try_exec_quiet(edit m: Cage, f, self, x: u64, site: u32, edit t: u64) -> bool
+extern fn try_test(edit m: Cage, f, self, x: u64, site: u32, edit t: u64) -> bool
+extern fn rt_as_it_is(edit m: Cage, x: u64) -> bool        // this can't be used here, so the interpreter goes on with it
+extern fn rt_args_from(edit m: Cage, f, x: u64) -> u64  // an `arguments` as a list
+inline fn has_names(edit m: Cage, r, n, names: u32):    // a new dictionary has the n names that were put there. names: a bit for each, see `dict_add`
+	put32(edit m.h, r, 4, n)
+	put32(edit m.h, r, 16, n)
+	put32(edit m.h, r, 20, names)
+extern fn rt_find(m: Cage, r: u32, k: u64) -> i64                       // where a key is in a Map, or -1. No text, and no number that isn't as Maps have them
+extern fn rt_find_any(m: Cage, r: u32, k: u64) -> i64
+extern fn rt_find_name(m: Cage, r: u32, k: u32) -> i64
+extern fn rt_map(edit m: Cage, kind: u32, cap: u32) -> u32
+extern fn rt_map_cap(m: Cage, n: u32) -> u32
+extern fn rt_map_put(edit m: Cage, r: u32, at: i64, k: u64, x: u64)     // at: where the key is, or -1
+extern fn rt_map_drop(edit m: Cage, r: u32, at: i64) -> bool
+extern fn rt_map_clear(edit m: Cage, r: u32)
+extern fn rt_dict(edit m: Cage, kind: u32, cap: u32) -> u32
+extern fn rt_dict_from(edit m: Cage, t: u32, r: u32)                    // all that another dictionary has
+extern fn rt_keys(edit m: Cage, x: u64, kind: u32) -> u32               // the names of its properties, if they are at hand
+extern fn rt_ordered(m: Cage, r: u32) -> u32                            // finds out in which order an object got its properties: how many it has
+extern fn rt_nth(m: Cage, i: i64) -> i64                                // and which one is there. Not a u32: a loop with nothing but a `match` over one of these gets a table of jumps behind each arm, and a function can have hundreds of them
+extern fn rt_type_error(edit m: Cage, line: u32, what: u32)
+extern fn rt_no_print(m: Cage) -> bool
+extern fn rt_no_clock(m: Cage) -> bool
+extern fn rt_no_random(m: Cage) -> bool
+extern fn rt_random(edit m: Cage) -> f64
+extern fn rt_now(m: Cage, real: bool) -> f64
+extern fn rt_has_format(m: Cage, x: u64) -> bool
+extern fn rt_minus_zero(edit m: Cage, x: u64, r: u32) -> u32            // how console.log() has a number whose text is r
+extern fn rt_log(edit m: Cage, errors: bool, l: u32[])
+extern fn rt_json_parse(edit m: Cage, line: u32, r: u32, list: u32, dict: u32) -> u64// or HOLE if it isn't JSON
+extern fn rt_radix(edit m: Cage, x: f64, radix: i64) -> u32
+extern fn rt_fixed(edit m: Cage, x: f64, digits: i64) -> u32
+extern fn rt_is_same(m: Cage, a: u64, b: u64) -> bool
+extern fn rt_hypot(m: Cage, l: f64[]) -> f64
+extern fn rt_sub(edit m: Cage, r: u32, from: i64, to: i64) -> u32       // a part of a text
+extern fn rt_text_in(m: Cage, r: u32, what: u32, from: i64) -> i64      // where it is in it, or -1
+extern fn rt_text_at(m: Cage, r: u32, what: u32, at: i64) -> bool
+extern fn rt_cased(edit m: Cage, r: u32, up: bool) -> u32
+extern fn rt_trim(edit m: Cage, r: u32) -> u32
+extern fn rt_repeat(edit m: Cage, r: u32, n: i64) -> u32
+extern fn rt_pad(edit m: Cage, r: u32, n: i64, with: u32, start: bool) -> u32
+extern fn rt_cut_out(edit m: Cage, kind: u32, r: u32, from: i64, to: i64, size: u32) -> u32// a part of an array as a new one
+extern fn rt_open(edit m: Cage, r: u32, i: i64, n: i64, size: u32)      // room for n more elements
+extern fn rt_cut(edit m: Cage, r: u32, i: i64, n: i64, size: u32)
+extern fn rt_joining(edit m: Cage, n: i64)                              // what `join` puts together, one text after the other
+extern fn rt_joins(edit m: Cage, r: u32)
+extern fn rt_joined(edit m: Cage) -> u32
+extern fn rt_ta(edit m: Cage, kind: u32, n: i64, size: u32) -> u32
+extern fn rt_ta_part(edit m: Cage, r: u32, from: i64, to: i64, size: u32) -> u32
+extern fn rt_loosened(m: Cage) -> u32                                   // counts how often an object got another form than it had
+extern fn rt_over_on(edit m: Cage, what: u32, l: u64, f: u64, on: u64, sum: u64, i: i64, n: i64, x: u64, got: u64) -> u64// the interpreter does the rest of a method of an array, from what the callback gave for element i
+extern fn rt_from_on(edit m: Cage, r: u64, f: u64, on: u64, i: i64, rest: u64, got: u64) -> u64
+extern fn rt_each_in(edit m: Cage, x: u64, f: u64, on: u64, it: u64) -> u64
+extern fn rt_blanks(edit m: Cage, n: i64) -> u64
+extern fn rt_super_gave(edit m: Cage, x: u64, got: u64) -> u64          // what `this` is after the constructor of the parent has given something
+extern fn rt_left_in(edit m: Cage, gs: u32, site: u32, l: u64[]) -> u64 // the same for a function that has stopped before
+extern fn rt_stops(edit m: Cage, gs: u32, pc: u32, at: u32, why: u32)   // a generator stops: with a value to hand out (1), one to wait for (2), or what another one gave (3)
+extern fn rt_waits(edit m: Cage, gs: u32, pc: u32, at: u32)
+extern fn rt_gen_new(edit m: Cage, f: u32) -> u32
+extern fn rt_async_call(edit m: Cage, gs: u32) -> u64
+extern fn rt_it_bad(edit m: Cage, pc: u32, x: u64)
+extern fn rt_it_op(edit m: Cage, what: u32, x: u64, y: u64, site: u32) -> u64
+extern fn rt_plain(m: Cage) -> bool                                     // are promises as they were?
+extern fn rt_plain_val(m: Cage, x: u64) -> bool
+// What `sort` does: in the same order as compiled C, so that the program sees the same comparisons.
+inline fn sort_js(edit m: Cage, edit a: T[], ctx: u32, gt: fn(edit Cage, u32, T, T) -> bool):
+	let n = a.len
+	if n <= 16: sort_few(edit m, edit a, 0, n, ctx, gt)
+	else:
+		var from = 0
+		while from < n:
+			let to = min(from + 8, n)
+			sort_few(edit m, edit a, from, to, ctx, gt)
+			from = to
+		var b: T[+]
+		b.add_all(a)
+		var w = 8
+		var there = false                       // is the last state in b?
+		while w < n:
+			if there: merge_js(edit m, b, edit a, w, ctx, gt)
+			else: merge_js(edit m, a, edit b, w, ctx, gt)
+			there = not there
+			w = w * 2
+		if there:
+			for x, i in b: a[i] = x
+inline fn sort_few(edit m: Cage, edit a: T[], from, to, ctx: u32, gt: fn(edit Cage, u32, T, T) -> bool):
+	var i = from + 1
+	while i < to:
+		let x = a[i]
+		var j = i
+		while j > from:
+			let y = a[j - 1]
+			if not gt(edit m, ctx, y, x): break
+			a[j] = y
+			j -= 1
+		a[j] = x
+		i += 1
+inline fn merge_js(edit m: Cage, a: T[], edit b: T[], w, ctx: u32, gt: fn(edit Cage, u32, T, T) -> bool):
+	let n = a.len
+	var lo = 0
+	while lo < n:
+		let mid = min(lo + w, n)
+		let hi = min(mid + w, n)
+		var i = lo
+		var j = mid
+		var k = lo
+		if j < hi and not gt(edit m, ctx, a[j - 1], a[j]): j = hi        // they are in order already
+		if j == hi and mid < hi:
+			while k < hi:
+				b[k] = a[k]
+				k += 1
+		else:
+			while i < mid and j < hi:
+				if gt(edit m, ctx, a[i], a[j]):
+					b[k] = a[j]
+					j += 1
+				else:
+					b[k] = a[i]
+					i += 1
+				k += 1
+			while i < mid:
+				b[k] = a[i]
+				i += 1
+				k += 1
+			while j < hi:
+				b[k] = a[j]
+				j += 1
+				k += 1
+		lo = hi
+extern fn rt_trouble(m: Cage, firm: bool) -> bool                       // has the comparison ended in another way, or may compiled code not be used any more?
+extern fn rt_compare(edit m: Cage, f: u64, a: u64, b: u64) -> f64       // the interpreter does it
+extern fn rt_compared(edit m: Cage) -> f64                              // or goes on with it, and gives what came out
+extern fn rt_no_gc(edit m: Cage, by: i32)
+extern fn rt_sorted_back(edit m: Cage, r: u32, q: u32, n: i64, all: i64)// the array got another form while it was sorted
+extern fn rt_ta_slice(edit m: Cage, kind: u32, r: u32, from: i64, to: i64, size: u32) -> u32
+extern fn rt_ta_move(edit m: Cage, r: u32, at: i64, from: u32, n: i64, size: u32)
+extern fn rt_left_of(edit m: Cage, x: u64, from: i64) -> u64
+extern fn rt_left_in_map(edit m: Cage, map: u32, what: u32, data: u32, from: i64) -> u64// the entries of a map from this one on, as something to go over
+extern fn rt_left_back(edit m: Cage, site: u32, l: u64[]) -> u64        // the same for a loop that the interpreter had handed over
+extern fn rt_js_put(edit m: Cage, t: u8[])                              // JSON, piece by piece
+extern fn rt_js_num(edit m: Cage, x: f64)
+extern fn rt_js_text(edit m: Cage, r: u32)
+extern fn rt_js_next(edit m: Cage)                                      // before each element
+extern fn rt_js_key(edit m: Cage, t: u8[])                              // before each property
+extern fn rt_js_name(edit m: Cage, r: u32)
+extern fn rt_js_in(edit m: Cage) -> bool                                // false if this is too deep, which is an object in itself
+extern fn rt_js_out(edit m: Cage)
+extern fn rt_js_done(edit m: Cage) -> u32                               // the text, or 0 if it was too deep
+extern fn rt_js_ordered(edit m: Cage, r: u32, many: u32) -> u32         // in which order an object got its properties: how many it has
+extern fn rt_js_nth(m: Cage, many: u32, i: u32) -> u32                  // and which one is there
+extern fn rt_js_drop(edit m: Cage, many: u32)
+extern fn rt_global_is(m: Cage, g: u32) -> bool         // has a variable of the program the form that is known for it?
+extern fn rt_global_set(m: Cage, g: u32) -> bool        // is it set already?
+extern fn rt_sets_global(edit m: Cage, g: u32)
+// For regular expressions.
+inline fn char_at(h: Heap, r: u32, i, n: i64) -> u32:   // the character there. Two units can be one
+	let c = unit(h, r, i)
+	if c & 0xfc00 != 0xd800 or i +% 1 >= n: return c
+	let d = unit(h, r, i +% 1)
+	return 0x10000 + ((c & 1023) << 10 | d & 1023) if d & 0xfc00 == 0xdc00 else c
+inline fn width(c: u32) -> i64: return 2 if c > 0xffff else 1
+fn in_ranges(c: u32, l: u32[]) -> bool:                 // first and last of each range, in order
+	var lo = 0
+	var hi = l.len / 2
+	while lo < hi:
+		let mid = (lo + hi) / 2
+		if c > l[mid * 2 + 1]: lo = mid + 1
+		else: hi = mid
+	return lo * 2 < l.len and c >= l[lo * 2]

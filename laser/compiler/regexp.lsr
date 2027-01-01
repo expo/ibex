@@ -1,0 +1,390 @@
+// Is a regular expression valid? What it means is found out when the program runs; here only what the language refuses is refused.
+// The texts of the four tables are those of oxc (regular_expression/parser/pattern_parser/unicode_property.rs, MIT), which has them from the standard.
+use lexer
+use words
+use text
+use ir
+
+const CATEGORIES = " C Other Cc Control cntrl Cf Format Cn Unassigned Co Private_Use Cs Surrogate L Letter LC Cased_Letter Ll Lowercase_Letter Lm Modifier_Letter Lo Other_Letter Lt Titlecase_Letter Lu Uppercase_Letter M Mark Combining_Mark Mc Spacing_Mark Me Enclosing_Mark Mn Nonspacing_Mark N Number Nd Decimal_Number digit Nl Letter_Number No Other_Number P Punctuation punct Pc Connector_Punctuation Pd Dash_Punctuation Pe Close_Punctuation Pf Final_Punctuation Pi Initial_Punctuation Po Other_Punctuation Ps Open_Punctuation S Symbol Sc Currency_Symbol Sk Modifier_Symbol Sm Math_Symbol So Other_Symbol Z Separator Zl Line_Separator Zp Paragraph_Separator Zs Space_Separator "
+const SCRIPTS = " Adlm Adlam Aghb Caucasian_Albanian Ahom Arab Arabic Armi Imperial_Aramaic Armn Armenian Avst Avestan Bali Balinese Bamu Bamum Bass Bassa_Vah Batk Batak Beng Bengali Berf Beria_Erfe Bhks Bhaiksuki Bopo Bopomofo Brah Brahmi Brai Braille Bugi Buginese Buhd Buhid Cakm Chakma Cans Canadian_Aboriginal Cari Carian Cham Cher Cherokee Chrs Chorasmian Copt Coptic Qaac Cpmn Cypro_Minoan Cprt Cypriot Cyrl Cyrillic Deva Devanagari Diak Dives_Akuru Dogr Dogra Dsrt Deseret Dupl Duployan Egyp Egyptian_Hieroglyphs Elba Elbasan Elym Elymaic Ethi Ethiopic Gara Garay Geor Georgian Glag Glagolitic Gong Gunjala_Gondi Gonm Masaram_Gondi Goth Gothic Gran Grantha Grek Greek Gujr Gujarati Gukh Gurung_Khema Guru Gurmukhi Hang Hangul Hani Han Hano Hanunoo Hatr Hatran Hebr Hebrew Hira Hiragana Hluw Anatolian_Hieroglyphs Hmng Pahawh_Hmong Hmnp Nyiakeng_Puachue_Hmong Hrkt Katakana_Or_Hiragana Hung Old_Hungarian Ital Old_Italic Java Javanese Kali Kayah_Li Kana Katakana Kawi Khar Kharoshthi Khmr Khmer Khoj Khojki Kits Khitan_Small_Script Knda Kannada Krai Kirat_Rai Kthi Kaithi Lana Tai_Tham Laoo Lao Latn Latin Lepc Lepcha Limb Limbu Lina Linear_A Linb Linear_B Lisu Lyci Lycian Lydi Lydian Mahj Mahajani Maka Makasar Mand Mandaic Mani Manichaean Marc Marchen Medf Medefaidrin Mend Mende_Kikakui Merc Meroitic_Cursive Mero Meroitic_Hieroglyphs Mlym Malayalam Modi Mong Mongolian Mroo Mro Mtei Meetei_Mayek Mult Multani Mymr Myanmar Nagm Nag_Mundari Nand Nandinagari Narb Old_North_Arabian Nbat Nabataean Newa Nkoo Nko Nshu Nushu Ogam Ogham Olck Ol_Chiki Onao Ol_Onal Orkh Old_Turkic Orya Oriya Osge Osage Osma Osmanya Ougr Old_Uyghur Palm Palmyrene Pauc Pau_Cin_Hau Perm Old_Permic Phag Phags_Pa Phli Inscriptional_Pahlavi Phlp Psalter_Pahlavi Phnx Phoenician Plrd Miao Prti Inscriptional_Parthian Rjng Rejang Rohg Hanifi_Rohingya Runr Runic Samr Samaritan Sarb Old_South_Arabian Saur Saurashtra Sgnw SignWriting Shaw Shavian Shrd Sharada Sidd Siddham Sidt Sidetic Sind Khudawadi Sinh Sinhala Sogd Sogdian Sogo Old_Sogdian Sora Sora_Sompeng Soyo Soyombo Sund Sundanese Sunu Sunuwar Sylo Syloti_Nagri Syrc Syriac Tagb Tagbanwa Takr Takri Tale Tai_Le Talu New_Tai_Lue Taml Tamil Tang Tangut Tavt Tai_Viet Tayo Tai_Yo Telu Telugu Tfng Tifinagh Tglg Tagalog Thaa Thaana Thai Tibt Tibetan Tirh Tirhuta Tnsa Tangsa Todr Todhri Tols Tolong_Siki Toto Tutg Tulu_Tigalari Ugar Ugaritic Vaii Vai Vith Vithkuqi Wara Warang_Citi Wcho Wancho Xpeo Old_Persian Xsux Cuneiform Yezi Yezidi Yiii Yi Zanb Zanabazar_Square Zinh Inherited Qaai Zyyy Common Zzzz Unknown "
+const PROPERTIES = " ASCII ASCII_Hex_Digit AHex Alphabetic Alpha Any Assigned Bidi_Control Bidi_C Bidi_Mirrored Bidi_M Case_Ignorable CI Cased Changes_When_Casefolded CWCF Changes_When_Casemapped CWCM Changes_When_Lowercased CWL Changes_When_NFKC_Casefolded CWKCF Changes_When_Titlecased CWT Changes_When_Uppercased CWU Dash Default_Ignorable_Code_Point DI Deprecated Dep Diacritic Dia Emoji Emoji_Component EComp Emoji_Modifier EMod Emoji_Modifier_Base EBase Emoji_Presentation EPres Extended_Pictographic ExtPict Extender Ext Grapheme_Base Gr_Base Grapheme_Extend Gr_Ext Hex_Digit Hex IDS_Binary_Operator IDSB IDS_Trinary_Operator IDST ID_Continue IDC ID_Start IDS Ideographic Ideo Join_Control Join_C Logical_Order_Exception LOE Lowercase Lower Math Noncharacter_Code_Point NChar Pattern_Syntax Pat_Syn Pattern_White_Space Pat_WS Quotation_Mark QMark Radical Regional_Indicator RI Sentence_Terminal STerm Soft_Dotted SD Terminal_Punctuation Term Unified_Ideograph UIdeo Uppercase Upper Variation_Selector VS White_Space space XID_Continue XIDC XID_Start XIDS "
+const SEQUENCES = " Basic_Emoji Emoji_Keycap_Sequence RGI_Emoji_Modifier_Sequence RGI_Emoji_Flag_Sequence RGI_Emoji_Tag_Sequence RGI_Emoji_ZWJ_Sequence RGI_Emoji "
+
+const SET = 0x110000                                    // stands where a character could, but is several: \d and the like
+record Group: name: Atom, hidden: bool, _: u8[3]
+record Pattern:
+	at, end: u32
+	low: u32                                        // the second half of the character that was read last, if a character is 16 bits here, or 0
+	unicode, sets: bool                             // the flag u or v, and the flag v
+	_: u8[2]
+	many: u32                                       // how many groups have a number
+	most: u32                                       // the greatest number of a group that is asked for, and where
+	most_at: u32
+	named: Group[+]                                 // hidden: it stands in another alternative, so that one here can have the same name
+	asked: Group[+]                                 // the names behind \k
+	no_name: u32                                    // where there is a \k without a name, which only means k if no group has a name
+
+fn check_regex(edit p: Parser, at: u32):                // it starts at `at`, and `now` is its token
+	var end = p.now.to - 1
+	while p.text[end] != '/': end -= 1
+	var r = Pattern()
+	r.at = at
+	r.end = end
+	for c in p.text[end..<p.now.to]:
+		if c == 'u' or c == 'v': r.unicode = true
+		if c == 'v': r.sets = true
+	either(edit p, edit r)
+	if r.at < r.end: wrong(edit p, edit r, "There is no ( for this )", r.at)
+	if r.unicode and r.most > r.many: wrong(edit p, edit r, "There is no group with this number", r.most_at)
+	if r.no_name > 0 and (r.unicode or r.named.len > 0): wrong(edit p, edit r, "\\k needs the name of a group", r.no_name)
+	for a in r.asked:
+		var found = false
+		for g in r.named: found = found or g.name == a.name
+		if not found and (r.unicode or r.named.len > 0): wrong(edit p, edit r, "There is no group with this name", at)
+fn wrong(edit p: Parser, edit r: Pattern, why: u8[], at: u32):
+	ships
+	fail(edit p, at, why)
+	r.at = r.end
+fn is_at(p: Parser, r: Pattern, what: u8[]) -> bool: return r.at + what.len <= r.end and r.low == 0 and p.text[r.at..+what.len] == what
+fn eat(p: Parser, edit r: Pattern, what: u8[]) -> bool:
+	if not is_at(p, r, what): return false
+	r.at += what.len
+	return true
+fn number_at(p: Parser, edit r: Pattern) -> u64:        // the digits here
+	var x: u64 = 0
+	while r.at < r.end and sign(p.text[r.at]) == Sign.Digit:
+		x = min(x * 10 + p.text[r.at] - '0', 1 << 53)
+		r.at += 1
+	return x
+
+fn either(edit p: Parser, edit r: Pattern):             // alternatives, up to a ) or the end
+	let first = r.named.len
+	while true:
+		while r.at < r.end and not is_at(p, r, "|") and not is_at(p, r, ")"): term(edit p, edit r)
+		for i in first..<r.named.len: r.named[i].hidden = true
+		if not eat(p, edit r, "|"): break
+	for i in first..<r.named.len: r.named[i].hidden = false
+fn term(edit p: Parser, edit r: Pattern):
+	let from = r.at
+	var again = true                                // can it be repeated?
+	match p.text[r.at]:
+		'^', '$':
+			again = false
+			r.at += 1
+		'(':
+			again = not is_at(p, r, "(?<=") and not is_at(p, r, "(?<!") and not (r.unicode and (is_at(p, r, "(?=") or is_at(p, r, "(?!")))
+			group(edit p, edit r)
+		'[':
+			r.at += 1
+			char_class(edit p, edit r)
+		'\\':
+			again = not is_at(p, r, "\\b") and not is_at(p, r, "\\B")
+			r.at += 1
+			if not again: r.at += 1
+			else if sign(p.text[r.at]) == Sign.Digit and p.text[r.at] != '0' and r.unicode:
+				let x = number_at(p, edit r)
+				if x > r.most:
+					r.most = u32(min(x, 0xffffffff))
+					r.most_at = from
+			else if p.text[r.at] == 'k':
+				r.at += 1
+				ask(edit p, edit r)
+			else: escaped(edit p, edit r)
+		'*', '+', '?': return wrong(edit p, edit r, "There is nothing to repeat", r.at)
+		']', '{', '}':
+			if r.unicode: return wrong(edit p, edit r, "This character needs a \\ before it", r.at)
+			if repeats(edit p, edit r): return wrong(edit p, edit r, "There is nothing to repeat", from)
+			r.at += 1
+		_: r.at += char_at(p.text, r.at).size
+	let to = r.at
+	if repeats(edit p, edit r) and not again: wrong(edit p, edit r, "This can't be repeated", to)
+fn repeats(edit p: Parser, edit r: Pattern) -> bool:    // * and the like
+	let from = r.at
+	if not (eat(p, edit r, "*") or eat(p, edit r, "+") or eat(p, edit r, "?")):
+		if not eat(p, edit r, "{"): return false
+		let least = number_at(p, edit r)
+		var valid = r.at > from + 1
+		if eat(p, edit r, ",") and not is_at(p, r, "}"):
+			let digits = r.at
+			if number_at(p, edit r) < least and r.at > digits and is_at(p, r, "}"): wrong(edit p, edit r, "The numbers in {} have to ascend", from)
+			valid = valid and r.at > digits
+		if not valid or not eat(p, edit r, "}"):
+			if r.unicode: wrong(edit p, edit r, "This character needs a \\ before it", from)
+			else: r.at = from
+			return false
+	eat(p, edit r, "?")
+	return true
+fn group(edit p: Parser, edit r: Pattern):
+	let from = r.at
+	r.at += 1
+	if not eat(p, edit r, "?"): r.many += 1
+	else if not (eat(p, edit r, ":") or eat(p, edit r, "=") or eat(p, edit r, "!") or eat(p, edit r, "<=") or eat(p, edit r, "<!")):
+		if is_at(p, r, "<"):
+			r.many += 1
+			let name = name_at(edit p, edit r)
+			if name == NONE: return wrong(edit p, edit r, "This group needs a name", r.at)
+			for g in r.named:
+				if g.name == name and not g.hidden: return wrong(edit p, edit r, "Another group has this name already", from)
+			r.named.add(Group(name:, hidden: false))
+		else:
+			let on = modifiers(p, edit r)
+			let off = modifiers(p, edit r) if eat(p, edit r, "-") else 0
+			if not eat(p, edit r, ":") or on & off > 0 or on | off == 0: return wrong(edit p, edit r, "Invalid group", from)
+	either(edit p, edit r)
+	if not eat(p, edit r, ")"): wrong(edit p, edit r, "There is no ) for this (", from)
+fn modifiers(p: Parser, edit r: Pattern) -> u32:        // a bit for each. Nothing is valid behind one that stands there twice
+	var found: u32 = 0
+	while r.at < r.end:
+		let i = index_of("ims", p.text[r.at..+1]) else: return found
+		let bit = u32(1) << i
+		if found & bit > 0: return found
+		found |= bit
+		r.at += 1
+	return found
+fn name_at(edit p: Parser, edit r: Pattern) -> Atom:    // <name>, or NONE
+	if not eat(p, edit r, "<"): return NONE
+	p.made.cut(0)
+	while r.at < r.end and p.text[r.at] != '>':
+		var c = char_at(p.text, r.at)
+		if c.c == '\\':
+			if p.text[r.at + 1] != 'u': return NONE
+			r.at += 2
+			c = pair(p.text, r.at)
+			if c.size == 0: return NONE
+		if not letter(edit p, c.c, p.made.len == 0): return NONE
+		p.made.add_char(c.c)
+		r.at += c.size
+	if p.made.len == 0 or not eat(p, edit r, ">"): return NONE
+	return atom(edit p.tree.atoms, p.made)
+fn ask(edit p: Parser, edit r: Pattern):                // behind \k
+	let from = r.at
+	let name = name_at(edit p, edit r)
+	if name != NONE: return r.asked.add(Group(name:, hidden: false))
+	r.at = from
+	r.no_name = from
+fn pair(text: u8[], at: u32) -> Char:                   // as `code`, but \ud83d\ude00 is one character
+	let c = code(text, at)
+	if c.size != 4 or text[at] == '{' or c.c & 0xfffffc00 != 0xd800 or text[at + 4] != '\\' or text[at + 5] != 'u' or text[at + 6] == '{': return c
+	let d = code(text, at + 6)
+	if d.size == 0 or d.c & 0xfffffc00 != 0xdc00: return c
+	return Char(c: 0x10000 + ((c.c & 0x3ff) << 10) + (d.c & 0x3ff), size: 10)
+fn escaped(edit p: Parser, edit r: Pattern) -> u32:     // what follows a \, in a class or not: a character or SET
+	let c = p.text[r.at]
+	let from = r.at - 1
+	r.at += 1
+	match c:
+		'd', 'D', 's', 'S', 'w', 'W': return SET
+		'f': return 12
+		'n': return 10
+		'r': return 13
+		't': return 9
+		'v': return 11
+		'c':
+			let d = p.text[r.at]
+			if sign(d) == Sign.Letter and d != '_' and d != '$':
+				r.at += 1
+				return d % 32
+			if not r.unicode:
+				r.at -= 1
+				return '\\'
+		'x':
+			let x = hex(p.text[r.at])
+			let y = hex(p.text[r.at + 1]) if x < 16 else 16
+			if y < 16:
+				r.at += 2
+				return x * 16 + y
+			if not r.unicode: return c
+		'u':
+			let x = pair(p.text, r.at) if r.unicode else code(p.text, r.at)
+			if x.size > 0 and (r.unicode or p.text[r.at] != '{'):
+				r.at += x.size
+				return x.c
+			if not r.unicode: return c
+		'0'..+10:
+			if c == '0' and sign(p.text[r.at]) != Sign.Digit: return 0
+			if not r.unicode:
+				if c > '7': return c
+				var x = u32(c - '0')
+				while x < 32 and p.text[r.at] & 0xf8 == '0' and r.at < from + 4:
+					x = x * 8 + p.text[r.at] - '0'
+					r.at += 1
+				return x
+		'p', 'P':
+			if not r.unicode: return c
+			if property(edit p, edit r) and c == 'P': wrong(edit p, edit r, "What several characters can be has no opposite", from)
+			return SET
+		'k':
+			r.no_name = from
+			if not r.unicode: return c
+		'^', '$', '\\', '.', '*', '+', '?', '(', ')', '[', ']', '{', '}', '|', '/': return c
+		_:
+			if not r.unicode:
+				let x = char_at(p.text, r.at - 1)
+				r.at = from + 1 + x.size
+				return half(edit r, x.c)
+	wrong(edit p, edit r, "Invalid escape in a regular expression", from)
+	return SET
+fn half(edit r: Pattern, c: u32) -> u32:                // without u or v such a character is two
+	if r.unicode or c < 0x10000: return c
+	r.low = 0xdc00 + (c & 0x3ff)
+	return 0xd7c0 + (c >> 10)
+fn property(edit p: Parser, edit r: Pattern) -> bool:   // behind \p. Can it be several characters?
+	let from = r.at + 1
+	var to = r.at
+	while to < r.end and p.text[to] != '}': to += 1
+	if to < from or p.text[r.at] != '{' or to == r.end:
+		wrong(edit p, edit r, "\\p needs the name of a property", r.at)
+		return false
+	r.at = to + 1
+	let found = known(p.text[from..<to], r.sets)
+	if found == 0: wrong(edit p, edit r, "There is no such property", from)
+	return found == 2
+fn known(name: u8[], sets: bool) -> u32:                // is it a property? 2: one of several characters
+	let i = index_of(name, "=") else: name.len
+	if i < name.len:
+		read what = name[0..<i]
+		read value = name[i + 1..<name.len]
+		if what == "gc" or what == "General_Category": return u32(is_among(CATEGORIES, value))
+		if what == "sc" or what == "Script" or what == "scx" or what == "Script_Extensions": return u32(is_among(SCRIPTS, value))
+		return 0
+	if is_among(CATEGORIES, name) or is_among(PROPERTIES, name): return 1
+	return 2 if sets and is_among(SEQUENCES, name) else 0
+fn is_among(names, name: u8[]) -> bool:
+	var word: u8[+]
+	word.add(' ')
+	for c in name: word.add('?' if c == ' ' else c)
+	word.add(' ')
+	let i = index_of(names, word) else: return false
+	return name.len > 0
+
+// ---- classes
+
+fn char_class(edit p: Parser, edit r: Pattern) -> bool:      // behind the [. Can it be several characters?
+	let from = r.at
+	let other = eat(p, edit r, "^")
+	var several = false
+	if r.sets: several = operation(edit p, edit r)
+	else: ranges(edit p, edit r)
+	if not eat(p, edit r, "]"): wrong(edit p, edit r, "Unexpected character in a class of characters", r.at)
+	if other and several: wrong(edit p, edit r, "What several characters can be has no opposite", from)
+	return several and not other
+fn ranges(edit p: Parser, edit r: Pattern):
+	while r.at < r.end and not is_at(p, r, "]"):
+		let from = r.at
+		let first = one(edit p, edit r)
+		if not is_at(p, r, "-") or p.text[r.at + 1] == ']': continue
+		r.at += 1
+		let last = one(edit p, edit r)
+		if first != SET and last != SET: ascends(edit p, edit r, first, last, from)
+		else if r.unicode: wrong(edit p, edit r, "Only a character can be the end of a range", from)
+fn ascends(edit p: Parser, edit r: Pattern, first, last, at: u32):
+	if first > last: wrong(edit p, edit r, "The first character of a range has to come before the last", at)
+fn one(edit p: Parser, edit r: Pattern) -> u32:         // character of a class without v, or SET
+	if r.low > 0:
+		let c = r.low
+		r.low = 0
+		return c
+	let c = char_at(p.text, r.at)
+	r.at += c.size
+	if c.c != '\\': return half(edit r, c.c)
+	match p.text[r.at]:
+		'b':
+			r.at += 1
+			return 8
+		'-':
+			r.at += 1
+			return '-'
+		'c':
+			let d = p.text[r.at + 1]
+			if not r.unicode and (sign(d) == Sign.Digit or d == '_'):
+				r.at += 2
+				return d % 32
+		_: pass
+	return escaped(edit p, edit r)
+fn operation(edit p: Parser, edit r: Pattern) -> bool:  // what stands in a class with v. Can it be several characters?
+	var several = false
+	var between: u8 = 0                             // & or -, which stand there twice
+	var many = 0
+	while r.at < r.end and not is_at(p, r, "]"):
+		if many == 1 and (is_at(p, r, "&&") or is_at(p, r, "--")): between = p.text[r.at]
+		if between > 0 and not (eat(p, edit r, "&&") if between == '&' else eat(p, edit r, "--")) or many > 0 and is_at(p, r, "&"): wrong(edit p, edit r, "Unexpected character in a class of characters", r.at)
+		if r.at == r.end: return false
+		let from = r.at
+		let nested = is_at(p, r, "[")
+		var more = false
+		if nested or is_at(p, r, "\\q{"): more = operand(edit p, edit r)
+		else:
+			let first = member(edit p, edit r)
+			more = first == SET + 1
+			if between == 0 and is_at(p, r, "-") and not is_at(p, r, "--"):
+				r.at += 1
+				let last = member(edit p, edit r)
+				if first >= SET or last >= SET: wrong(edit p, edit r, "Only a character can be the end of a range", from)
+				ascends(edit p, edit r, first, last, from)
+				many += 1
+		many += 1
+		if many == 1 or between == 0: several = several or more
+		else if between == '&': several = several and more
+	return several
+fn operand(edit p: Parser, edit r: Pattern) -> bool:    // [..] or \q{a|bc}
+	if eat(p, edit r, "["): return char_class(edit p, edit r)
+	let from = r.at
+	r.at += 3
+	var several = false
+	var many = 0
+	while r.at < r.end and not is_at(p, r, "}"):
+		if eat(p, edit r, "|"):
+			several = several or many != 1
+			many = 0
+		else:
+			if member(edit p, edit r) >= SET: wrong(edit p, edit r, "Unexpected character in a class of characters", r.at)
+			many += 1
+	if not eat(p, edit r, "}"): wrong(edit p, edit r, "\\q has no end", from)
+	return several or many != 1
+fn member(edit p: Parser, edit r: Pattern) -> u32:      // a character of a class with v, or SET, or SET + 1 if it can be several
+	let c = char_at(p.text, r.at)
+	let d = p.text[r.at + 1]
+	match u8(c.c) if c.c < 128 else 'a':
+		'(', ')', '[', ']', '{', '}', '/', '-', '|':
+			wrong(edit p, edit r, "This character needs a \\ before it", r.at)
+			return SET
+		'&', '!', '#', '$', '%', '*', '+', ',', '.', ':', ';', '<', '=', '>', '?', '@', '^', '`', '~':
+			if d == c.c: wrong(edit p, edit r, "This character needs a \\ before it", r.at)
+		'\\':
+			r.at += 2
+			match d:
+				'b': return 8
+				'&', '-', '!', '#', '%', ',', ':', ';', '<', '=', '>', '@', '`', '~': return d
+				'p': return SET + (1 if property(edit p, edit r) else 0)
+				_: r.at -= 1
+			return escaped(edit p, edit r)
+		_: pass
+	r.at += c.size
+	return c.c
+
+fn check(text, flags: u8[]) -> bool:                    // for the law
+	var t: u8[+]
+	t.add('/')
+	t.add_all(text)
+	t.add('/')
+	t.add_all(flags)
+	var p = parser(t)
+	next(edit p)
+	regex(edit p)
+	if p.why.len == 0: check_regex(edit p, 1)
+	return p.why.len == 0
+fn valid(texts, flags: u8[]) -> u32:                    // how many of these are valid
+	var from, n: u32 = 0
+	for c, i in texts:
+		if c != ' ' and i + 1 < texts.len: continue
+		n += u32(check(texts[from..<(i if c == ' ' else i + 1)], flags))
+		from = i + 1
+	return n
+law what_is_valid():
+	assert check("a|(b)*?[^c-e\\d-x]{2,3}$ a{ ]} (?=x)* \\1 \\8 \\c \\k \\u{2} [\\c-\\d] (?i-ms:x)", "")
+	assert valid("(?<a>x)|(?<a>y) (?:(?<a>x)|b)(?<b>y)\\k<b>", "") == 2
+	assert valid("( ) * a** ^* (?<=a)* a{2,1} {1} [b-a] [ (?<a>)(?<a>) (?<a>)\\k (?<a>)\\k<b> (?ii:a) (?-:a) [\u{1f4a9}-\u{1f4ab}]", "") == 0
+	assert valid("(?=x)* { a{ ] \\1 \\- \\c \\u{110000} [\\d-a] \\p{Foo} \\p{RGI_Emoji} \\k \\00", "u") == 0
+	assert valid("[\u{1f4a9}-\u{1f4ab}]\\p{Lu}\\p{sc=Greek}\\u{1f4a9}\\/[\\-](\\1) (?<\\ud835\\udc9c>)\\k<\u{1d49c}>", "u") == 2
+	assert valid("[[a-z]&&\\q{a|b}] [^\\p{L}--[a]] \\p{RGI_Emoji} [\\p{RGI_Emoji}ab-c] [^\\p{RGI_Emoji}&&a] []", "v") == 6
+	assert valid("[a&&&b] [a--b&&c] [(] [^\\p{RGI_Emoji}] [^\\q{ab}] [a&&b-c] [ab&&c] [!!]", "v") == 0

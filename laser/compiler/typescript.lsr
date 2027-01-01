@@ -1,0 +1,271 @@
+// What only TypeScript has, but what still does something when the program runs: enums, namespaces and parameters that are fields. It becomes
+// JavaScript in the tree, in the same form as esbuild writes it.
+use expressions
+use functions
+use ir
+use lexer
+use statements
+use tree
+use types
+use words
+
+fn here(edit p: Parser, what: What) -> N:               // a node that isn't in the source
+	return node(edit p, p.now.last, what)
+fn puts(edit p: Parser, on, name: Atom, value: N) -> N: // on.name = value
+	let of = here(edit p, What.Name(on))
+	let left = here(edit p, What.Member(of:, name:, optional: false))
+	return here(edit p, What.Assign(left:, right: value))
+fn does(edit p: Parser, what: N):
+	let n = here(edit p, What.Expr(what))
+	p.stack.add(n)
+fn variable_of(edit p: Parser, from: u32, how: Decl, target, value: N) -> N:
+	let base = p.stack.len
+	p.stack.add(node(edit p, from, What.Declarator(target:, value:)))
+	let vars = list(edit p, base)
+	return node(edit p, from, What.Var(how:, vars:))
+// var name = (own => { …; return own })(name || {}). The body is what the stack has from `base` on
+fn made_of(edit p: Parser, from: u32, name: N, called, own: Atom, base: u32) -> N:
+	let it = here(edit p, What.Name(own))
+	p.stack.add(here(edit p, What.Return(it)))
+	let body = list(edit p, base)
+	p.stack.add(here(edit p, What.Bound(own)))
+	let params = list(edit p, base)
+	let f = made(edit p, p.now.last, FunctionNode(name: NONE, params:, rest: NONE, body:, value: NONE, sort: Sort.Arrow, waits: false, gives: false, bodiless: false))
+	let left = here(edit p, What.Name(called))
+	let right = here(edit p, What.Object(List(at: 0, many: 0)))
+	p.stack.add(here(edit p, What.Logical(how: Logic.Or, left:, right:)))
+	let args = list(edit p, base)
+	let value = here(edit p, What.Call(callee: f, args:, optional: false))
+	let n = variable_of(edit p, from, Decl.Var, name, value)
+	p.told.add(n)
+	return n
+
+// ---- enums
+
+fn is_text(t: Tree, n: N, called: Atom, texts: Atom[]) -> bool: // the value of a member. Only numbers have a name too
+	match t.nodes[n].what:
+		Str, Template: return true
+		Paren(of): return is_text(t, of, called, texts)
+		Typed(of): return is_text(t, of, called, texts)
+		NotNull(of): return is_text(t, of, called, texts)
+		Binary(how, left, right): return how == Bin.Add and (is_text(t, left, called, texts) or is_text(t, right, called, texts))
+		Name(name): return has(texts, name)
+		Member(of, name, _):
+			let Name(on) = t.what(of) else: return false
+			return on == called and has(texts, name)
+		_: return false
+record Count: is: bool, _: u8[7], x: f64
+fn count_of(t: Tree, n: N) -> Count:                    // a number that is written down
+	match t.nodes[n].what:
+		Num(x): return Count(is: true, x:)
+		Paren(of): return count_of(t, of)
+		Typed(of): return count_of(t, of)
+		Unary(how, of):
+			let c = count_of(t, of)
+			return Count(is: c.is and how == Un.Neg, x: -c.x)
+		_: return Count(is: false, x: 0)
+fn is_constant(t: Tree, n: N) -> bool:                  // what TypeScript itself can work out, if the names in it are constants or members of enums
+	match t.nodes[n].what:
+		Num, Name: return true
+		Paren(of): return is_constant(t, of)
+		Typed(of): return is_constant(t, of)
+		Unary(_, of): return is_constant(t, of)
+		Binary(_, left, right): return is_constant(t, left) and is_constant(t, right)
+		Member(of, _, _): return is_constant(t, of)
+		_: return false
+// Behind its name. Each member is also a constant, as the ones behind it can use it by its name alone: const A = 0; E[E.A = A] = "A"
+fn enumeration(edit p: Parser, from: u32, name: N) -> N:
+	let Bound(called) = p.tree.what(name) else: return name
+	let base = p.stack.len
+	let was = p.at
+	p.at.waits = false
+	p.at.gives = false
+	p.at.in_ = true
+	var texts: Atom[+]
+	var before = NONE
+	var text = false
+	var last = Count(is: true, x: -1)
+	var constant = true
+	expect(edit p, Tok.LBrace)
+	while p.now.tok != Tok.RBrace and p.why.len == 0:
+		forbid(edit p, p.now.tok == Tok.Num or p.now.tok == Tok.BigInt, "A number can't be a name in an enum")
+		let at = p.now.from
+		let k = key(edit p)
+		let member = key_name(p, k.n)
+		if member == NONE:
+			fail(edit p, at, "The name of a member of an enum has to be a text")
+			break
+		var value = NONE
+		if eat(edit p, Tok.Assign):
+			value = assignment(edit p)
+			if p.why.len > 0: break
+			text = is_text(p.tree, value, called, texts)
+			last = count_of(p.tree, value)
+			constant = is_constant(p.tree, value)
+		else if text:
+			fail(edit p, at, "A member of an enum behind a text needs a value")
+			break
+		else if not constant:
+			fail(edit p, at, "A member of an enum needs a value behind one that is only worked out when the program runs")
+			break
+		else if last.is:
+			last.x += 1
+			value = here(edit p, What.Num(last.x))
+		else:
+			let on = here(edit p, What.Name(called))
+			let left = here(edit p, What.Member(of: on, name: before, optional: false))
+			let right = here(edit p, What.Num(1))
+			value = here(edit p, What.Binary(how: Bin.Add, left:, right:))
+		before = member
+		if text: texts.add(member)
+		if member != called:
+			let target = node(edit p, at, What.Bound(member))
+			let alone = variable_of(edit p, at, Decl.Const, target, value)
+			p.stack.add(alone)
+			value = here(edit p, What.Name(member))
+		let set = puts(edit p, called, member, value)
+		if text: does(edit p, set)
+		else:
+			let of = here(edit p, What.Name(called))
+			let left = here(edit p, What.Index(of:, at: set, optional: false))
+			let right = here(edit p, What.Str(member))
+			let back = here(edit p, What.Assign(left:, right:))
+			does(edit p, back)
+		if p.now.tok != Tok.RBrace: expect(edit p, Tok.Comma)
+	expect(edit p, Tok.RBrace)
+	p.at = was
+	return made_of(edit p, from, name, called, called, base)
+
+// ---- namespaces
+
+fn says_types(t: Tree, n: N) -> bool:                   // and nothing else
+	match t.nodes[n].what:
+		Empty: return true
+		Untold(names): return names.many == 0
+		Function(f): return t.functions[f].bodiless
+		Export(of): return says_types(t, of)
+		_: return false
+fn called_by(t: Tree, n: N) -> Atom:                    // the name of a class or a function that is declared there, or NONE
+	var name = NONE
+	match t.nodes[n].what:
+		Export(of): return called_by(t, of)
+		Function(f): name = t.functions[f].name
+		Class(c): name = t.classes[c].name
+		Var(_, vars):
+			if vars.many != 1: return NONE
+			let Declarator(target, _) = t.what(t.kids[vars.at]) else: return NONE
+			name = target
+		_: return NONE
+	if name == NONE: return NONE
+	let Bound(is) = t.what(name) else: return NONE
+	return is
+fn all_put(edit p: Parser, on: Atom, n: N):             // all names of a pattern
+	match p.tree.nodes[n].what:
+		Bound(name):
+			let value = here(edit p, What.Name(name))
+			let set = puts(edit p, on, name, value)
+			does(edit p, set)
+		Default(target, _): all_put(edit p, on, target)
+		ArrayPattern(items, rest):
+			for i in 0..<items.many: all_put(edit p, on, p.tree.kids[items.at + i])
+			if rest != NONE: all_put(edit p, on, rest)
+		ObjectPattern(parts, rest):
+			for i in 0..<parts.many:
+				let Prop(_, _, _, _, _, value) = p.tree.what(p.tree.kids[parts.at + i]) else: continue
+				all_put(edit p, on, value)
+			if rest != NONE: all_put(edit p, on, rest)
+		_: pass
+fn namespace(edit p: Parser, from: u32) -> N:           // from its name on, which can be a.b.c
+	let name = binding(edit p)
+	let base = p.stack.len
+	let was = p.at
+	p.at.waits = false
+	if eat(edit p, Tok.Dot):
+		let inside = namespace(edit p, p.now.from)
+		p.stack.add(here(edit p, What.Export(inside)))
+	else:
+		let inner = p.inner
+		p.inner = 0
+		expect(edit p, Tok.LBrace)
+		statements(edit p)
+		expect(edit p, Tok.RBrace)
+		p.inner = inner
+	p.at = was
+	let Bound(called) = p.tree.what(name) else:
+		p.stack.cut(base)
+		return name
+	var all: N[+]
+	all.add_all(p.stack[base..<p.stack.len])
+	p.stack.cut(base)
+	var types = true
+	var own = called
+	for n in all:
+		types = types and says_types(p.tree, n)
+		if called_by(p.tree, n) == called: own = NONE
+	if types: return untold(edit p, from, NONE)
+	if own == NONE:                                 // something in it has the same name
+		var text: u8[+]
+		spell(p.tree.atoms, called, edit text)
+		text.add(' ')
+		own = atom(edit p.tree.atoms, text)
+	for n in all:
+		let at = p.tree.nodes[n].from
+		match p.tree.nodes[n].what:
+			Export(of):
+				p.stack.add(of)
+				match p.tree.nodes[of].what:
+					Function(f):
+						if p.tree.functions[f].name != NONE and not p.tree.functions[f].bodiless: all_put(edit p, own, p.tree.functions[f].name)
+					Class(c):
+						if p.tree.classes[c].name != NONE: all_put(edit p, own, p.tree.classes[c].name)
+					Var(how, vars):
+						if how != Decl.Const and not has(p.told, of): fail(edit p, at, "not supported: variable that a namespace exports and that can change")
+						for i in 0..<vars.many:
+							let Declarator(target, _) = p.tree.what(p.tree.kids[vars.at + i]) else: continue
+							all_put(edit p, own, target)
+					_: pass
+			ExportNames, ExportDefault, ExportAll, ImportFrom: fail(edit p, at, "A namespace can only export what it declares")
+			_: p.stack.add(n)
+	return made_of(edit p, from, name, called, own, base)
+
+// ---- parameters that are fields
+
+fn field_of(edit p: Parser, from: u32, target: N):      // `private a` among parameters
+	let Bound(name) = p.tree.what(target) else:
+		fail(edit p, from, "A parameter that is a field needs a name")
+		return
+	let key = node(edit p, from, What.Key(name))
+	p.props.add(node(edit p, from, What.Field(fixed: false, computed: false, key:, value: NONE)))
+fn at(edit p: Parser, from: u32, what: What) -> N:
+	p.tree.nodes.add(Node(from:, to: from, what:))
+	return p.tree.nodes.len - 1
+fn set_all(edit p: Parser, from, props: u32):           // this.a = a
+	for i in props..<p.props.len:
+		let Field(_, _, key, _) = p.tree.what(p.props[i]) else: continue
+		let Key(name) = p.tree.what(key) else: continue
+		let this = at(edit p, from, What.This)
+		let left = at(edit p, from, What.Member(of: this, name:, optional: false))
+		let right = at(edit p, from, What.Name(name))
+		let set = at(edit p, from, What.Assign(left:, right:))
+		p.stack.add(at(edit p, from, What.Expr(set)))
+fn is_super_call(t: Tree, n: N) -> bool:
+	let Expr(of) = t.what(n) else: return false
+	let Call(callee, _, _) = t.what(of) else: return false
+	match t.nodes[callee].what:
+		Super: return true
+		_: return false
+fn fill(edit p: Parser, f: N, props: u32, heir: bool):  // the body of a constructor gets what sets them: at its start, or behind `super()`
+	let Function(i) = p.tree.what(f) else: return
+	let from = p.tree.nodes[f].from
+	let body = p.tree.functions[i].body
+	let base = p.stack.len
+	var done = not heir
+	if done: set_all(edit p, from, props)
+	for k in 0..<body.many:
+		let n = p.tree.kids[body.at + k]
+		p.stack.add(n)
+		if done or not is_super_call(p.tree, n): continue
+		set_all(edit p, p.tree.nodes[n].to, props)
+		done = true
+	if not done: fail(edit p, from, "With parameters that are fields, `super()` has to be a statement of its own")
+	p.tree.functions[i].body = list(edit p, base)

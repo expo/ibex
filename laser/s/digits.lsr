@@ -1,0 +1,150 @@
+// Numbers as JavaScript writes them. Ported from num_text, int_text, short_digits and fixed_str in rt.h and lib_number.c of Ibex 5.
+use text
+
+fn put(edit to: u8[64], at: u32, some: u8[]) -> u32:    // gives the place behind it
+	needs at <= 40 and some.len <= 24
+	gives result == at + some.len
+	for x, i in some:
+		to[at + i] = x
+	return at + some.len
+
+fn zeros(edit to: u8[64], at, n: u32) -> u32:
+	needs at <= 40 and n <= 24
+	gives result == at + n
+	for i in 0..<n:
+		to[at + i] = '0'
+	return at + n
+
+pub fn s_num_text(x: f64, edit to: u8[64]) -> u32:      // how many characters it wrote
+	if x != x: return put(edit to, 0, "NaN")
+	var at: u32 = 0
+	if x < 0:
+		to[0] = '-'
+		at = 1
+	let y = abs(x)
+	if y == inf: return put(edit to, at, "Infinity")
+	var d: u8[20]
+	if y < 1000000000000000 and y == trunc(y):
+		let from = digits(edit d, u64(y))
+		return put(edit to, at, d[from..<20])
+	let s = shortest(y, false)
+	var n = s.digits
+	var ten = s.ten
+	for _ in 0..<20:
+		if n % 10 != 0 or n == 0: break
+		n /= 10
+		ten +%= 1
+	let from = digits(edit d, n)
+	read all = d[from..<20]
+	let point = i32(all.len) +% ten                        // so many of them stand before the point
+	if point > 21 or point < -5:
+		to[at] = all[0]
+		at += 1
+		if all.len > 1:
+			to[at] = '.'
+			at = put(edit to, at + 1, all[1..<all.len])
+		to[at] = 'e'
+		to[at + 1] = '+' if point > 0 else '-'
+		var e: u8[20]
+		let first = digits(edit e, u64(abs(point -% 1)))
+		return put(edit to, at + 2, e[first..<20])
+	if point <= 0:
+		at = put(edit to, at, "0.")
+		at = zeros(edit to, at, u32(-point))
+		return put(edit to, at, all)
+	let whole = u32(point)
+	if whole >= all.len:
+		at = put(edit to, at, all)
+		return zeros(edit to, at, whole - all.len)
+	at = put(edit to, at, all[0..<whole])
+	to[at] = '.'
+	return put(edit to, at + 1, all[whole..<all.len])
+
+fn text_of(x: f64) -> u8[+]:
+	var to: u8[64]
+	let n = s_num_text(x, edit to)
+	var out: u8[+]
+	out.add_all(to[0..<n])
+	return out
+law as_javascript():
+	assert text_of(0) == "0" and text_of(-0.0) == "0" and text_of(-1.5) == "-1.5" and text_of(0.1) == "0.1"
+	assert text_of(1e21) == "1e+21" and text_of(1.2345678901234568e20) == "123456789012345680000"
+	assert text_of(0.000001) == "0.000001" and text_of(0.0000001) == "1e-7" and text_of(5e-324) == "5e-324"
+	assert text_of(1.7976931348623157e308) == "1.7976931348623157e+308" and text_of(nan) == "NaN" and text_of(-inf) == "-Infinity"
+law reads_back(x: f64):
+	if not is_finite(x) or x == 0: return
+	var to: u8[64]
+	let n = s_num_text(x, edit to)
+	assert fine(to_f64(to[0..<n]))
+	let back = to_f64(to[0..<n]) else: return
+	assert back == x
+
+const POWERS: u64[20] = [1, 10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000, 1000000000, 10000000000, 100000000000, 1000000000000,
+	10000000000000, 100000000000000, 1000000000000000, 10000000000000000, 100000000000000000, 1000000000000000000, 10000000000000000000]
+
+// x.toFixed(d), for up to 19 digits and an x below 2^53: how many characters it wrote, or 0 if x isn't one of those. A number is
+// exact in memory, m / 2^s. Its whole part has at most 53 bits. The rest times 10^d has at most 117, and what the shift by s cuts
+// off there says how to round: a half goes away from zero, other than in C.
+pub fn s_fixed_text(x: f64, d: u32, edit to: u8[64]) -> u32:
+	let y = abs(x)
+	if not (y < 9007199254740992) or d > 19: return 0
+	let u = bits(y)
+	let e = u32(u >> 52)
+	let m = u & 0xfffffffffffff | (u64(1) << 52 if e > 0 else 0)
+	let s = 1075 -% (e if e > 0 else 1)
+	var whole: u64 = 0
+	var rest = m
+	if s < 64:
+		whole = m >> s
+		rest = m & ((u64(1) <<% s) -% 1)
+	let p = POWERS[d]
+	let lo = rest *% p
+	let hi = high(rest, p)
+	var f: u64 = 0
+	if s >= 64:
+		let t = s -% 64
+		if t < 64: f = hi >> t
+		if t == 0: f +%= lo >> 63
+		if t > 0 and t <= 64: f +%= hi >> (t -% 1) & 1
+	else if s > 0: f = (hi <<% (64 -% s) | lo >> s) +% (lo >> (s -% 1) & 1)
+	if f >= p:
+		whole +%= 1
+		f = 0
+	var at: u32 = 0
+	if x < 0:
+		to[0] = '-'
+		at = 1
+	var w: u8[20]
+	let from = digits(edit w, whole)
+	at = put(edit to, at, w[from..<20])
+	if d == 0: return at
+	to[at] = '.'
+	var r: u8[20]
+	let first = digits(edit r, f)
+	let some = 20 - first
+	at += 1
+	if some < d: at = zeros(edit to, at, d - some)
+	return put(edit to, at, r[first..<20])
+
+fn fixed_of(x: f64, d: u32) -> u8[+]:
+	var to: u8[64]
+	let n = s_fixed_text(x, d, edit to)
+	var out: u8[+]
+	out.add_all(to[0..<n])
+	return out
+law fixed_as_javascript():
+	assert fixed_of(0, 0) == "0" and fixed_of(0, 2) == "0.00" and fixed_of(-0.0, 2) == "0.00" and fixed_of(-0.001, 2) == "-0.00"
+	assert fixed_of(0.5, 0) == "1" and fixed_of(1.5, 0) == "2" and fixed_of(2.5, 0) == "3" and fixed_of(-2.5, 0) == "-3" and fixed_of(0.4999999999999999, 0) == "0"
+	assert fixed_of(1.005, 2) == "1.00" and fixed_of(1.125, 2) == "1.13" and fixed_of(9.995, 2) == "9.99" and fixed_of(9.999, 2) == "10.00" and fixed_of(12.5, 2) == "12.50"
+	assert fixed_of(0.1, 19) == "0.1000000000000000056" and fixed_of(5e-324, 19) == "0.0000000000000000000" and fixed_of(0.0000001, 7) == "0.0000001"
+	assert fixed_of(9007199254740991, 3) == "9007199254740991.000" and fixed_of(4503599627370495.5, 0) == "4503599627370496" and fixed_of(9007199254740992, 0) == ""
+	assert fixed_of(nan, 2) == "" and fixed_of(inf, 2) == "" and fixed_of(1, 20) == ""
+law fixed_is_near(x: f64, d: u32):                      // it is x, to half of the last digit
+	let y = x if abs(x) < 1000000 else 1 / x
+	if not is_finite(y): return
+	let k = d % 9
+	var to: u8[64]
+	let n = s_fixed_text(y, k, edit to)
+	assert n > k
+	let back = to_f64(to[0..<n]) else: return
+	assert abs(back - y) * f64(POWERS[k]) <= 0.500001

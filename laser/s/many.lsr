@@ -1,0 +1,819 @@
+// Many turns of a loop at once.
+//
+// A loop often looks at rows and does something with a few of them: it filters, searches or adds up what fits. `split_of` cuts the plan of such
+// a loop in two. The first part only reads, calculates and compares, and nothing in it depends on another turn. `columns` does that for 64 turns
+// at once, one operation after the other, each on a column of 64 numbers. What comes out is where each turn goes on. The second part, from the
+// first operation that writes something or needs a number from the turn before, is done by `turns` as ever, one turn after the other, but only
+// for those that get there. So sums, ways out of the loop and whatever stops in the middle are the same as without all this.
+use cage
+use props
+use ops
+use fast
+use loop
+
+const COLS: u32 = 0xf7ff0000                            // 64 columns of 64 numbers, behind the plans
+const GONE = 7                                          // the way of the turns that are over
+const INNER = 8                                         // from here on: ways to an operation of the first part itself
+record Pair: from, to: u8
+// Operations on columns of 32 bits, and what only exists for columns.
+const Q_LD_ = 128                                       // +kind, 0 to 6
+const Q_MOV_ = 136
+const Q_I2F_ = 137
+const Q_ADD_ = 138
+const Q_SUB_ = 139
+const Q_AND_ = 140                                      // in the order of Q_AND to Q_USHR
+const Q_OR_ = 141
+const Q_XOR_ = 142
+const Q_SHL_ = 143
+const Q_SHR_ = 144
+const Q_USHR_ = 145
+const Q_JLT_ = 146                                      // in the order of Q_JLT to Q_JNE
+const Q_JGE_ = 147
+const Q_JEQ_ = 148
+const Q_JNE_ = 149
+const Q_JLTU_ = 150
+const Q_JGEU_ = 151
+const Q_WIDE = 152                                      // 64 bits from 32, with a sign if c isn't 0
+const Q_BLEND_ = 153
+record Rows:
+	first, fuel, now: i64                               // the first of these 64 turns, the fuel before it, and what is left for the turn that is next
+	mask: u64                                           // turns that still have to be done one by one
+	ways: u64[16]                                       // which turns go on where
+	way: u32[8]                                         // where that is
+	ops, main, batches, through: u32                    // main: the plan for single turns. through: how many turns weren't over after the first part
+	counter, limit, view, more: u8                      // view: the list whose length is the limit, or 255. more: 1 if the limit is a turn itself
+	ninits, ncopies, nloads, nstores: u8
+	on, ramp, inner, off, one: u8                       // on: these are not the first ones since the loop was entered. inner: whether there are ways inside. one: there is only one way out
+	_: u8[3]
+	start: u32                                          // the operation that begins with all this
+	all: u32                                            // how often 64 turns were done at once
+	adds, count, cap, list, kind, from: u8              // adds: 1 if the second part only appends to a list. count: how long it is. cap: its limit, or 255. from: the column of what is appended, or 255 for the number of the turn
+	_: u8[2]
+	inits, copies: Pair[32]                             // slot to column, column to slot
+	loads, stores: Pair[8]                              // the slots of lists, and the kinds of their elements
+record Slots: w: u64[4]
+inline fn has(s: Slots, i: u8) -> bool: return s.w[i >> 6] >> (i & 63) & 1 != 0
+inline fn enter_(edit s: Slots, i: u8):
+	s.w[i >> 6] |= u64(1) <<% (i & 63)
+
+// What an operation gives, and what it takes.
+inline fn gives_(op: u8) -> bool: return op >= Q_MOV and op <= Q_FNEG or op >= Q_SLT and op < Q_ST or op >= Q_SQRT and op <= Q_LEN
+inline fn single(op: u8) -> bool:
+	match op:
+		Q_MOV, Q_I2F, Q_F2I, Q_F2W, Q_NEGC, Q_FNEG, Q_JFT, Q_JFF, Q_JBT, Q_JBF, Q_SNOT, Q_SQRT, Q_ABS, Q_FLOOR, Q_CEIL, Q_TRUNC, Q_LIBM, Q_CLZ, Q_FROUND, Q_LEN: return true
+		_: return false
+inline fn stores_(op: u8) -> bool: return op >= Q_ST and op < Q_LOOP
+inline fn jump_(op: u8) -> bool: return op >= Q_JLT and op <= Q_JMP
+fn takes(o: Do, edit s: Slots):
+	if o.op == Q_JMP or o.op == Q_EXIT or o.op == Q_LOOP: return
+	enter_(edit s, o.b)
+	if not single(o.op): enter_(edit s, o.c)
+	if stores_(o.op): enter_(edit s, o.a)
+// The slots of what `note_left` writes down.
+fn leaves(p: Plan, k: Known_, live: u64, edit s: Slots):
+	for i in 0..<min(p.nids, 64):
+		if p.written & bit(i) != 0 and live & bit(i) != 0 and k.kind[i] != T_DEAD: enter_(edit s, k.slot[i])
+fn needs_at(p: Plan, i: u32, edit s: Slots):
+	let o = p.ops[min(i, NOPS - 1)]
+	takes(o, edit s)
+	if stops_(o.op):
+		let t = min(p.of[min(i, NOPS - 1)], NSTEPS - 1)
+		leaves(p, p.before[t], p.live[t], edit s)
+	if jump_(o.op) and o.to >= 0x1000: leaves(p, p.left[min(o.to -% 0x1000, 63)], 0xffffffffffffffff, edit s)
+// The operation that a jump leads to.
+inline fn leads_(p: Plan, to, body: u32) -> u32: return p.place[min(to, NLABELS - 1)] if to < NLABELS else body +% (to -% 0x1000)
+// What `columns` can do.
+inline fn wide_op(op: u8) -> bool:
+	match op:
+		Q_MOV, Q_I2F, Q_F2W, Q_ADD, Q_ADDC, Q_SUB, Q_SUBC, Q_AND, Q_OR, Q_XOR, Q_SHL, Q_SHR, Q_USHR, Q_FADD, Q_FSUB, Q_FMUL, Q_FDIV, Q_FNEG, Q_SQRT, Q_ABS, Q_FLOOR, Q_CEIL, Q_TRUNC: return true
+		Q_JLT, Q_JGE, Q_JEQ, Q_JNE, Q_JFLT, Q_JFNL, Q_JFLE, Q_JFNG, Q_JFEQ, Q_JFNQ, Q_JFT, Q_JFF, Q_JMP: return true
+		_: return op >= Q_LD and op < Q_ST
+record Cut:                                             // where a plan is cut in two
+	split, latch, head: u32                             // split: 0 if it isn't. latch: the counter goes up there
+	counter, limit, view, more: u8
+	carried: Slots                                      // slots with something from the turn before
+fn split_of(p: Plan, body: u32) -> Cut:
+	var c = Cut()
+	c.view = 255
+	if body < 5 or body > 200 or p.nstubs > 30: return c
+	let end = p.ops[body - 1]
+	let head: u32 = 1 if end.op == Q_LOOP and p.ops[0].op == Q_LEN else 0
+	if end.op != Q_LOOPGE and end.op != Q_LOOPLT and head == 0 or p.place[min(end.to, NLABELS - 1)] != 0: return c
+	let h = p.ops[head]
+	if h.op != Q_JGE and h.op != Q_JLT or h.to < 0x1000: return c
+	c.counter = h.b if h.op == Q_JGE else h.c
+	c.limit = h.c if h.op == Q_JGE else h.b
+	c.more = u8(h.op == Q_JLT)
+	if head == 1:
+		c.view = p.ops[0].b
+		if p.ops[0].a != c.limit: return c
+	let latch = body - 2
+	let up = p.ops[latch]
+	if up.op != Q_ADDC and up.op != Q_ADD or up.a != c.counter or up.b != c.counter or up.c < 64 or up.c >= LAST_K or p.ks[up.c & 63] != 1 or c.counter >= 64: return c
+	// What is written in a turn, and nothing leads back.
+	var written = Slots()
+	for i in head + 1..<latch:
+		let o = p.ops[i]
+		if o.op >= Q_LOOP and o.op <= Q_LOOPNL or jump_(o.op) and leads_(p, o.to, body) <= i: return c
+		if gives_(o.op): enter_(edit written, o.a)
+	if has(written, c.counter) or has(written, c.limit) or c.view != 255 and has(written, c.view): return c
+	// What is taken before it surely has been written in the same turn comes from the turn before.
+	var sure = Slots()
+	var there: Slots[NLABELS]
+	var been: u8[NLABELS]
+	var reached = true
+	var all = Slots()
+	needs_at(p, head, edit all)
+	for i in head + 1..<body:
+		for l in 0..<min(p.nlabels, NLABELS):
+			if been[l] == 0 or p.place[l] != i: continue
+			for k in 0..<4: sure.w[k] = sure.w[k] & there[l].w[k] if reached else there[l].w[k]
+			reached = true
+		if not reached: continue
+		let o = p.ops[i]
+		var t = Slots()
+		needs_at(p, i, edit t)
+		for k in 0..<4: all.w[k] |= t.w[k] & ~sure.w[k]
+		if jump_(o.op):
+			if o.to < NLABELS:
+				for k in 0..<4: there[o.to].w[k] = sure.w[k] & there[o.to].w[k] if been[o.to] != 0 else sure.w[k]
+				been[o.to] = 1
+			if o.op == Q_JMP: reached = false
+		if gives_(o.op): enter_(edit sure, o.a)
+	for k in 0..<4: c.carried.w[k] = all.w[k] & written.w[k]
+	// As far as it goes without that.
+	var i = head + 1
+	var over = false
+	while i < latch:
+		let o = p.ops[min(i, NOPS - 1)]
+		if not wide_op(o.op): break
+		var t = Slots()
+		takes(o, edit t)
+		if o.op >= Q_LD and o.op < Q_ST and (o.c != c.counter or has(written, o.b)): break
+		if gives_(o.op): enter_(edit t, o.a)
+		if t.w[0] & c.carried.w[0] | t.w[1] & c.carried.w[1] | t.w[2] & c.carried.w[2] | t.w[3] & c.carried.w[3] != 0: break
+		if jump_(o.op):
+			let to = leads_(p, o.to, body)
+			if to >= latch and o.op != Q_JMP: over = true
+		i += 1
+	if not over: return c
+	c.split = i
+	c.latch = latch
+	c.head = head
+	return c
+
+// A column has 64 words of 64 bits, or 64 of 32 if that is known to be enough: then twice as many fit into a register of the processor.
+record Range: lo, hi: i64
+const ANY = Range(lo: -0x7fffffffffffffff, hi: 0x7fffffffffffffff)
+inline fn fits_i32(x: Range) -> bool: return x.lo >= -0x80000000 and x.hi <= 0x7fffffff
+inline fn fits_u32(x: Range) -> bool: return x.lo >= 0 and x.hi <= 0xffffffff
+inline fn thin_(x: Range) -> bool: return fits_i32(x) or fits_u32(x)
+record Made:                                            // while the first part is written down
+	col, thin: u8[256]                                  // the columns of a slot with 64 and with 32 bits, 255 if there is none
+	seen: Slots                                         // slots that the first part has written
+	ncols, nops, nways, ninner: u32
+	full: bool
+	_: u8[7]
+	idx: u32[16]                                        // the operation behind each way
+	range: Range[256]                                   // what the numbers in a slot can be, if they are integers
+	ops: Do[128]
+fn add_op(edit d: Made, op, a, b, c: u8, to: u32, k: u64):
+	if d.nops >= 127:
+		d.full = true
+		return
+	d.ops[d.nops] = Do(op: op, a: a, b: b, c: c, to: to, k: k)
+	d.nops += 1
+fn new_col(edit d: Made) -> u8:
+	if d.ncols >= 64:
+		d.full = true
+		return 0
+	d.ncols += 1
+	return u8(d.ncols - 1)
+// The column where a slot stands, with 32 bits if `thin`. What the loop only reads is written there once.
+fn col_of(edit d: Made, edit q: Rows, s: u8, thin: bool) -> u8:
+	if s == q.counter:
+		q.ramp |= 2 if thin else 1
+		return 1 if thin else 0
+	let have = d.thin[s] if thin else d.col[s]
+	if have != 255: return have
+	let c = new_col(edit d)
+	if has(d.seen, s):                                  // it is there with 32 bits
+		add_op(edit d, Q_WIDE, c, d.thin[s], u8(fits_i32(d.range[s])), 0, 0)
+		if thin: d.full = true
+	else if q.ninits >= 32: d.full = true
+	else:
+		q.inits[q.ninits] = Pair(from: s, to: c | (0x80 if thin else 0))
+		q.ninits += 1
+	if thin: d.thin[s] = c
+	else: d.col[s] = c
+	return c
+// The first part has something new for a slot: `op` puts it into a new column. Turns that are elsewhere by now keep what they had, if anyone asks.
+fn gives_col(edit d: Made, edit q: Rows, s: u8, thin, keeps: bool, op, b, c: u8, to: u32, k: u64, x: Range):
+	var n = new_col(edit d)
+	add_op(edit d, op, n, b, c, to, k)
+	var small = thin
+	var range = x
+	if keeps and has(d.seen, s):
+		let was = d.range[s]
+		range = Range(lo: min(was.lo, x.lo), hi: max(was.hi, x.hi))
+		if thin and d.thin[s] != 255 and thin_(range): add_op(edit d, Q_BLEND_, n, n, d.thin[s], 0, 0)
+		else:
+			let old = col_of(edit d, edit q, s, false)
+			if thin:
+				let wide = new_col(edit d)
+				add_op(edit d, Q_WIDE, wide, n, u8(fits_i32(x)), 0, 0)
+				n = wide
+			small = false
+			add_op(edit d, Q_BLEND, n, n, old, 0, 0)
+	d.col[s] = 255 if small else n
+	d.thin[s] = n if small else 255
+	d.range[s] = range
+	enter_(edit d.seen, s)
+fn way_of(edit d: Made, idx, split, latch: u32) -> u32:
+	if idx == latch: return GONE
+	if idx < split:
+		for j in 0..<min(d.ninner, 8):
+			if d.idx[INNER + j] == idx: return INNER + j
+		if d.ninner >= 8:
+			d.full = true
+			return GONE
+		d.idx[INNER + d.ninner] = idx
+		d.ninner += 1
+		return INNER - 1 + d.ninner
+	for j in 0..<min(d.nways, GONE):
+		if d.idx[j] == idx: return j
+	if d.nways >= GONE:
+		d.full = true
+		return GONE
+	d.idx[d.nways] = idx
+	d.nways += 1
+	return d.nways - 1
+fn also(edit l: Pair[8], n: u8, x: Pair) -> u8:        // how many there are then, or 9
+	for j in 0..<min(n, 8):
+		if l[j].from == x.from and l[j].to == x.to: return n
+	if n >= 8: return 9
+	l[n] = x
+	return n + 1
+// Is the second part `if (n < cap) { list[n] = x; n++; }` or without the question?
+fn appends(p: Plan, c: Cut, d: Made, edit q: Rows):
+	var i = c.split
+	q.cap = 255
+	if i + 2 > c.latch or i + 3 < c.latch: return
+	let ask = p.ops[min(i, NOPS - 1)]
+	if i + 3 == c.latch:
+		if ask.op != Q_JGE: return
+		q.cap = ask.c
+		i += 1
+	let put = p.ops[min(i, NOPS - 1)]
+	let up = p.ops[min(i + 1, NOPS - 1)]
+	if put.op < Q_ST or put.op >= Q_ST + 9 or up.op != Q_ADD and up.op != Q_ADDC or up.c < 64 or up.c >= LAST_K or p.ks[up.c & 63] != 1: return
+	let n = up.a
+	if up.b != n or put.c != n or put.a == n or put.b == n or n == q.counter or q.cap != 255 and (ask.b != n or q.cap == n) or has(d.seen, q.cap) and q.cap != 255 or has(d.seen, put.b): return
+	q.from = 255
+	if put.a != q.counter:
+		if not has(d.seen, put.a) or d.col[put.a] == 255: return
+		q.from = d.col[put.a]
+	q.count = n
+	q.list = put.b
+	q.kind = put.op -% Q_ST
+	q.adds = 1
+fn of_kind(kind: u8) -> Range:
+	match kind:
+		0: return Range(lo: -128, hi: 127)
+		1, 2: return Range(lo: 0, hi: 255)
+		3: return Range(lo: -32768, hi: 32767)
+		4: return Range(lo: 0, hi: 65535)
+		5: return Range(lo: -0x80000000, hi: 0x7fffffff)
+		6: return Range(lo: 0, hi: 0xffffffff)
+		_: return ANY
+// Writes both parts down. `ops` has room for the second one behind the `n` operations of the plan. Gives what `fast` needs for it, or 0.
+fn rows_plan(p: Plan, edit heap: Heap, c: Cut, ops, outs, body, n: u32) -> u32:
+	var q = Rows()
+	q.counter = c.counter
+	q.limit = c.limit
+	q.view = c.view
+	q.more = c.more
+	q.main = ops
+	var d = Made()
+	d.ncols = 2
+	for i in 0..<256:
+		d.col[i] = 255
+		d.thin[i] = 255
+		d.range[i] = ANY
+	for i in 0..<64:
+		let k = int(p.ks[i])
+		d.range[64 + i] = Range(lo: k, hi: k)
+		if is_int(p.start[i]): d.range[i] = Range(lo: -0x80000000, hi: 0x7fffffff)
+	d.range[c.counter] = Range(lo: 0, hi: 0x7fffffff)   // `next_row` sees to that
+	// What the second part and the ways out need of the first.
+	var need = Slots()
+	for i in c.split..<min(c.latch, NOPS):
+		needs_at(p, i, edit need)
+		let o = p.ops[i]
+		if stores_(o.op):
+			let k = also(edit q.stores, q.nstores, Pair(from: o.b, to: o.op -% (Q_ST if o.op < Q_SX else Q_SX)))
+			if k > 8: return 0
+			q.nstores = k
+	for i in 0..<min(p.nstubs, 64): leaves(p, p.left[i], 0xffffffffffffffff, edit need)
+	var jumped = false
+	for i in c.head + 1..<min(c.split, NOPS):
+		for j in 0..<min(d.ninner, 8):
+			if d.idx[INNER + j] == i: add_op(edit d, Q_LABEL, 0, 0, 0, INNER + j, 0)
+		let o = p.ops[i]
+		if o.op >= Q_LD and o.op < Q_ST:
+			let kind = o.op -% (Q_LD if o.op < Q_LX else Q_LX)
+			let k = also(edit q.loads, q.nloads, Pair(from: o.b, to: kind))
+			if k > 8: return 0
+			q.nloads = k
+			let keeps = jumped and (d.ninner != 0 or has(need, o.a))
+			let by = o.to if o.op >= Q_LX else 1
+			let plus = o.k if o.op >= Q_LX else 0
+			gives_col(edit d, edit q, o.a, kind < 7, keeps, (Q_LD_ if kind < 7 else Q_LD) +% kind, o.b, 0, by, plus, of_kind(kind))
+		else if o.op == Q_JMP:
+			add_op(edit d, Q_JMP, 0, 0, 0, way_of(edit d, leads_(p, o.to, body), c.split, c.latch), 0)
+			jumped = true
+		else if jump_(o.op):
+			let x = d.range[o.b]
+			let y = d.range[o.c]
+			let ints = o.op <= Q_JNE
+			let thin = ints and (fits_i32(x) and fits_i32(y) or fits_u32(x) and fits_u32(y))
+			let signed_ = fits_i32(x) and fits_i32(y)
+			let b = col_of(edit d, edit q, o.b, thin)
+			let e = col_of(edit d, edit q, o.c, thin) if not single(o.op) else 0
+			let op = o.op if not thin else o.op -% Q_JLT +% (Q_JLT_ if signed_ or o.op >= Q_JEQ else Q_JLTU_)
+			add_op(edit d, op, 0, b, e, way_of(edit d, leads_(p, o.to, body), c.split, c.latch), 0)
+			jumped = true
+		else:
+			let keeps = jumped and (d.ninner != 0 or has(need, o.a))
+			let x = d.range[o.b]
+			let y = d.range[o.c] if not single(o.op) else Range(lo: 0, hi: 0)
+			var thin = thin_(x) and thin_(y)
+			var small = thin
+			var op = o.op
+			var z = ANY
+			match o.op:
+				Q_MOV:
+					op = Q_MOV_ if thin else Q_MOV
+					z = x
+				Q_I2F:
+					thin = fits_i32(x)
+					op = Q_I2F_ if thin else Q_I2F
+					small = false
+				Q_F2W:
+					thin = false
+					small = true
+					z = Range(lo: -0x80000000, hi: 0x7fffffff)
+				Q_ADD, Q_ADDC, Q_SUB, Q_SUBC:
+					let up = o.op <= Q_ADDC
+					if thin: z = Range(lo: x.lo + y.lo, hi: x.hi + y.hi) if up else Range(lo: x.lo - y.hi, hi: x.hi - y.lo)
+					let i32s = Range(lo: -0x80000000, hi: 0x7fffffff)
+					if thin and thin_(z): op = Q_ADD_ if up else Q_SUB_              // it can't get too large
+					else:
+						thin = false
+						small = false
+						if o.op == Q_ADDC or o.op == Q_SUBC: z = i32s
+				Q_AND, Q_OR, Q_XOR, Q_SHL, Q_SHR, Q_USHR:
+					if thin: op = o.op -% Q_AND +% Q_AND_
+					z = Range(lo: -0x80000000, hi: 0x7fffffff) if o.op != Q_USHR else Range(lo: 0, hi: 0xffffffff)
+					if o.op == Q_AND and (x.lo >= 0 and x.hi <= 0x7fffffff): z = Range(lo: 0, hi: x.hi)
+					if o.op == Q_AND and (y.lo >= 0 and y.hi <= 0x7fffffff): z = Range(lo: 0, hi: min(z.hi, y.hi))
+				_:
+					thin = false
+					small = false
+			let b = col_of(edit d, edit q, o.b, thin)
+			let e = col_of(edit d, edit q, o.c, thin) if not single(o.op) else 0
+			gives_col(edit d, edit q, o.a, small, keeps, op, b, e, 0, 0, z)
+		if d.full: return 0
+	for i in 0..<256:
+		let s = u8(i)
+		if not has(d.seen, s) or not has(need, s): continue
+		if q.ncopies >= 32: return 0
+		q.copies[q.ncopies] = Pair(from: col_of(edit d, edit q, s, false), to: s)
+		q.ncopies += 1
+	add_op(edit d, Q_EXIT, 0, 0, 0, way_of(edit d, c.split, c.split, c.latch), 0)
+	if d.full: return 0
+	q.inner = u8(d.ninner != 0)
+	appends(p, c, d, edit q)
+	let at = take_room(edit heap, 400)
+	let list = take_room(edit heap, d.nops *% 16)
+	if at == 0 or list == 0: return 0
+	q.ops = list
+	q.start = ops +% 16 *% (n +% (c.latch -% c.split))
+	for i in 0..<min(d.nops, 128):
+		edit w = heap.b[list +% i *% 16..+16] as Do
+		w = d.ops[i]
+	q.one = u8(d.nways == 1)
+	for j in 0..<min(d.nways, GONE):
+		let i = d.idx[j]
+		q.way[j] = ops +% 16 *% (n +% (i -% c.split) if i < c.latch else i)
+	// The second part once more, with a way to the next turn at its end.
+	let last = n +% (c.latch -% c.split)
+	for i in c.split..<min(c.latch, NOPS):
+		var o = p.ops[i]
+		if jump_(o.op):
+			let to = leads_(p, o.to, body)
+			o.to = ops +% 16 *% (last if to == c.latch else n +% (to -% c.split) if to < c.latch else to)
+		edit w = heap.b[ops +% (n +% (i -% c.split)) *% 16..+16] as Do
+		w = o
+		let note = low(heap, outs +% i *% 4, 0)
+		edit e = heap.b[outs +% (n +% (i -% c.split)) *% 4..+4] as u32
+		e = note
+	edit w = heap.b[ops +% last *% 16..+16] as Do
+	w = Do(op: Q_ROW, a: 0, b: 0, c: 0, to: at, k: 0)
+	edit r = heap.b[at..+400] as Rows
+	r = q
+	return at
+
+// ---- doing it
+
+inline fn lanes(heap: Heap, c: u8, j: u32) -> u64x8:
+	read w = heap.b[COLS +% u32(c) *% 512 +% j *% 64..+64] as u64[8]
+	return u64x8(w[0..+8])
+inline fn lay(edit heap: Heap, c: u8, j: u32, x: u64x8):
+	edit w = heap.b[COLS +% u32(c) *% 512 +% j *% 64..+64] as u64[8]
+	w[0..+8] = x
+inline fn lanes_(heap: Heap, c: u8, j: u32) -> u32x16:
+	read w = heap.b[COLS +% u32(c) *% 512 +% j *% 64..+64] as u32[16]
+	return u32x16(w[0..+16])
+inline fn lay_(edit heap: Heap, c: u8, j: u32, x: u32x16):
+	edit w = heap.b[COLS +% u32(c) *% 512 +% j *% 64..+64] as u32[16]
+	w[0..+16] = x
+inline fn half(heap: Heap, c: u8, j: u32) -> u32x8:     // 8 of 32 bits
+	read w = heap.b[COLS +% u32(c) *% 512 +% j *% 32..+32] as u32[8]
+	return u32x8(w[0..+8])
+inline fn floats_(heap: Heap, c: u8, j: u32) -> f64x8: return lanes(heap, c, j) as f64x8
+// Eight answers, as bytes behind the plans. `answers` makes a bit of each of the 64.
+inline fn answer(edit heap: Heap, j: u32, x: u64x8):
+	edit w = heap.b[COLS -% 64 +% j *% 8..+8] as u8[8]
+	w[0..+8] = x.narrow().narrow().narrow()
+inline fn answer_(edit heap: Heap, j: u32, x: u32x16):
+	edit w = heap.b[COLS -% 64 +% j *% 16..+16] as u8[16]
+	w[0..+16] = x.narrow().narrow()
+inline fn answers(heap: Heap) -> u64:
+	read w = heap.b[COLS -% 64..+64] as u8[64]
+	return u64(u8x64(w[0..+64]).bits())
+inline fn short(x: u64x8) -> u64x8: return ((x <<% 32) as i64x8 >> 32) as u64x8        // 32 bits with a sign
+inline fn too_long(x: u64x8) -> u64: return u64(((x +% u64x8(0x80000000)) >> 32).ne(u64x8(0)).bits())
+// 64 elements that lie `by` apart, with 64 bits. The usual distances in one go.
+inline fn gather(edit heap: Heap, kind, c: u8, data, n, by: u32):
+	let size = size_of(kind)
+	let from = data +% n *% size
+	let step = by *% size
+	if step == 16 and size == 8:
+		for j in 0..<8:
+			read w = heap.b[from +% j *% 128..+128] as u64[16]
+			lay(edit heap, c, j, u64x8(w[0..+8]).evens(u64x8(w[8..+8])))
+	else if step == 8 and size == 8:
+		for j in 0..<8:
+			read w = heap.b[from +% j *% 64..+64] as u64[8]
+			lay(edit heap, c, j, u64x8(w[0..+8]))
+	else:
+		let to = COLS +% u32(c) *% 512
+		for k in 0..<64: set(edit heap, to +% k *% 8, part(heap, kind, from +% k *% step, 0))
+// The same with 32 bits. At most 12 bytes too many are read, and behind the lists there is always more heap.
+inline fn gather_(edit heap: Heap, kind, c: u8, data, n, by: u32):
+	let size = size_of(kind)
+	let from = data +% n *% size
+	let step = by *% size
+	if size == 4 and step == 16:
+		for j in 0..<4:
+			read w = heap.b[from +% j *% 256..+256] as u32[64]
+			let x = u32x16(w[0..+16]).evens(u32x16(w[16..+16]))
+			let y = u32x16(w[32..+16]).evens(u32x16(w[48..+16]))
+			lay_(edit heap, c, j, x.evens(y))
+	else if size == 4 and step == 8:
+		for j in 0..<4:
+			read w = heap.b[from +% j *% 128..+128] as u32[32]
+			lay_(edit heap, c, j, u32x16(w[0..+16]).evens(u32x16(w[16..+16])))
+	else if size == 4 and step == 4:
+		for j in 0..<4:
+			read w = heap.b[from +% j *% 64..+64] as u32[16]
+			lay_(edit heap, c, j, u32x16(w[0..+16]))
+	else if size == 1 and step == 1:
+		for j in 0..<4:
+			let x = u32x16(u8x16(heap.b[from +% j *% 16..+16]))
+			lay_(edit heap, c, j, ((x <<% 24) as i32x16 >> 24) as u32x16 if kind == 0 else x)
+	else if size == 2 and step == 2:
+		for j in 0..<4:
+			read w = heap.b[from +% j *% 32..+32] as u16[16]
+			let x = u32x16(u16x16(w[0..+16]))
+			lay_(edit heap, c, j, ((x <<% 16) as i32x16 >> 16) as u32x16 if kind == 3 else x)
+	else:
+		let to = COLS +% u32(c) *% 512
+		for k in 0..<64:
+			edit w = heap.b[to +% k *% 4..+4] as u32
+			w = u32(part(heap, kind, from +% k *% step, 0) & LOW)
+inline fn size_of(kind: u8) -> u32: return 1 if kind < 3 else 2 if kind < 5 else 4 if kind < 8 else 8
+// The first part for the turns i to i + 63. False if one of them stops in it: then the plan for single turns finds out which.
+fn columns(edit m: Cage, qa, bank: u32, i: i64) -> bool:
+	ships
+	read q0 = m.h.b[qa..+400] as Rows
+	var plain at = q0.ops
+	if q0.ramp & 1 != 0:
+		for k in 0..<64: set(edit m.h, COLS +% k *% 8, word_of(i +% i64(k)))
+	if q0.ramp & 2 != 0:
+		let x = u32x16(low32(word_of(i))) +% u32x16([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15])
+		for j in 0..<4: lay_(edit m.h, 1, j, x +% u32x16(j *% 16))
+	var ways: u64[16]
+	var cur: u64 = 0xffffffffffffffff
+	var out: u64 = 0                                    // turns that go on elsewhere and may need columns that aren't there yet
+	while true:
+		let o = m.h.b[at..+16] as Do                       // a copy: the columns are in the same heap, and what is only borrowed would be read again after each store
+		at +%= 16
+		var hit: u64 = 0
+		match o.op:
+			Q_EXIT:
+				ways[o.to & 15] |= cur
+				break
+			Q_LABEL:
+				cur |= ways[o.to & 15]
+				continue
+			Q_BLEND:
+				for j in 0..<8:
+					let mine = (u64x8(cur >> (j *% 8)) & u64x8([1, 2, 4, 8, 16, 32, 64, 128])).ne(u64x8(0))
+					lay(edit m.h, o.a, j, mine.pick(lanes(m.h, o.b, j), lanes(m.h, o.c, j)))
+				continue
+			Q_BLEND_:
+				for j in 0..<4:
+					let mine = (u32x16(low32(cur >> (j *% 16))) & u32x16([1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768])).ne(u32x16(0))
+					lay_(edit m.h, o.a, j, mine.pick(lanes_(m.h, o.b, j), lanes_(m.h, o.c, j)))
+				continue
+			Q_WIDE:
+				if o.c != 0:
+					for j in 0..<8: lay(edit m.h, o.a, j, short(u64x8(half(m.h, o.b, j))))
+				else:
+					for j in 0..<8: lay(edit m.h, o.a, j, u64x8(half(m.h, o.b, j)))
+				continue
+			Q_MOV_:
+				for j in 0..<4: lay_(edit m.h, o.a, j, lanes_(m.h, o.b, j))
+				continue
+			Q_I2F_:
+				for j in 0..<8: lay(edit m.h, o.a, j, (short(u64x8(half(m.h, o.b, j))) as i64x8).rounded() as u64x8)
+				continue
+			Q_ADD_:
+				for j in 0..<4: lay_(edit m.h, o.a, j, lanes_(m.h, o.b, j) +% lanes_(m.h, o.c, j))
+				continue
+			Q_SUB_:
+				for j in 0..<4: lay_(edit m.h, o.a, j, lanes_(m.h, o.b, j) -% lanes_(m.h, o.c, j))
+				continue
+			Q_AND_:
+				for j in 0..<4: lay_(edit m.h, o.a, j, lanes_(m.h, o.b, j) & lanes_(m.h, o.c, j))
+				continue
+			Q_OR_:
+				for j in 0..<4: lay_(edit m.h, o.a, j, lanes_(m.h, o.b, j) | lanes_(m.h, o.c, j))
+				continue
+			Q_XOR_:
+				for j in 0..<4: lay_(edit m.h, o.a, j, lanes_(m.h, o.b, j) ^ lanes_(m.h, o.c, j))
+				continue
+			Q_SHL_:
+				for j in 0..<4: lay_(edit m.h, o.a, j, lanes_(m.h, o.b, j) <<% (lanes_(m.h, o.c, j) & u32x16(31)))
+				continue
+			Q_SHR_:
+				for j in 0..<4: lay_(edit m.h, o.a, j, (lanes_(m.h, o.b, j) as i32x16 >> (lanes_(m.h, o.c, j) & u32x16(31)) as i32x16) as u32x16)
+				continue
+			Q_USHR_:
+				for j in 0..<4: lay_(edit m.h, o.a, j, lanes_(m.h, o.b, j) >> (lanes_(m.h, o.c, j) & u32x16(31)))
+				continue
+			Q_MOV:
+				for j in 0..<8: lay(edit m.h, o.a, j, lanes(m.h, o.b, j))
+				continue
+			Q_I2F:
+				for j in 0..<8: lay(edit m.h, o.a, j, (lanes(m.h, o.b, j) as i64x8).rounded() as u64x8)
+				continue
+			Q_F2W:
+				for k in 0..<64:
+					edit w = m.h.b[COLS +% u32(o.a) *% 512 +% k *% 4..+4] as u32
+					w = low32(word_of(i64(js_i32(of_bits(word(m.h, COLS +% u32(o.b) *% 512, k))))))
+				continue
+			Q_ADD:
+				for j in 0..<8: lay(edit m.h, o.a, j, lanes(m.h, o.b, j) +% lanes(m.h, o.c, j))
+				continue
+			Q_SUB:
+				for j in 0..<8: lay(edit m.h, o.a, j, lanes(m.h, o.b, j) -% lanes(m.h, o.c, j))
+				continue
+			Q_ADDC:
+				var bad: u64 = 0
+				for j in 0..<8:
+					let x = lanes(m.h, o.b, j) +% lanes(m.h, o.c, j)
+					bad |= too_long(x) <<% (j *% 8)
+					lay(edit m.h, o.a, j, x)
+				if bad & cur != 0: return false
+				continue
+			Q_SUBC:
+				var bad: u64 = 0
+				for j in 0..<8:
+					let x = lanes(m.h, o.b, j) -% lanes(m.h, o.c, j)
+					bad |= too_long(x) <<% (j *% 8)
+					lay(edit m.h, o.a, j, x)
+				if bad & cur != 0: return false
+				continue
+			Q_AND:
+				for j in 0..<8: lay(edit m.h, o.a, j, short(lanes(m.h, o.b, j) & lanes(m.h, o.c, j)))
+				continue
+			Q_OR:
+				for j in 0..<8: lay(edit m.h, o.a, j, short(lanes(m.h, o.b, j) | lanes(m.h, o.c, j)))
+				continue
+			Q_XOR:
+				for j in 0..<8: lay(edit m.h, o.a, j, short(lanes(m.h, o.b, j) ^ lanes(m.h, o.c, j)))
+				continue
+			Q_SHL:
+				for j in 0..<8: lay(edit m.h, o.a, j, short(lanes(m.h, o.b, j) <<% (lanes(m.h, o.c, j) & u64x8(31))))
+				continue
+			Q_SHR:
+				for j in 0..<8: lay(edit m.h, o.a, j, (short(lanes(m.h, o.b, j)) as i64x8 >> (lanes(m.h, o.c, j) & u64x8(31)) as i64x8) as u64x8)
+				continue
+			Q_USHR:
+				for j in 0..<8: lay(edit m.h, o.a, j, (lanes(m.h, o.b, j) & u64x8(LOW)) >> (lanes(m.h, o.c, j) & u64x8(31)))
+				continue
+			Q_FADD:
+				for j in 0..<8: lay(edit m.h, o.a, j, (floats_(m.h, o.b, j) + floats_(m.h, o.c, j)) as u64x8)
+				continue
+			Q_FSUB:
+				for j in 0..<8: lay(edit m.h, o.a, j, (floats_(m.h, o.b, j) - floats_(m.h, o.c, j)) as u64x8)
+				continue
+			Q_FMUL:
+				for j in 0..<8: lay(edit m.h, o.a, j, (floats_(m.h, o.b, j) * floats_(m.h, o.c, j)) as u64x8)
+				continue
+			Q_FDIV:
+				for j in 0..<8: lay(edit m.h, o.a, j, (floats_(m.h, o.b, j) / floats_(m.h, o.c, j)) as u64x8)
+				continue
+			Q_FNEG:
+				for j in 0..<8: lay(edit m.h, o.a, j, lanes(m.h, o.b, j) ^ u64x8(0x8000000000000000))
+				continue
+			Q_SQRT:
+				for j in 0..<8: lay(edit m.h, o.a, j, sqrt(floats_(m.h, o.b, j)) as u64x8)
+				continue
+			Q_ABS:
+				for j in 0..<8: lay(edit m.h, o.a, j, abs(floats_(m.h, o.b, j)) as u64x8)
+				continue
+			Q_FLOOR:
+				for j in 0..<8: lay(edit m.h, o.a, j, floor(floats_(m.h, o.b, j)) as u64x8)
+				continue
+			Q_CEIL:
+				for j in 0..<8: lay(edit m.h, o.a, j, ceil(floats_(m.h, o.b, j)) as u64x8)
+				continue
+			Q_TRUNC:
+				for j in 0..<8: lay(edit m.h, o.a, j, trunc(floats_(m.h, o.b, j)) as u64x8)
+				continue
+			55, 56, 57, 128, 129, 130, 131, 132, 133, 134:
+				let w = word(m.h, bank, o.b)
+				let n = word_of(i) *% u64(o.to) +% o.k
+				let far = n +% 63 *% u64(o.to)
+				if n >= w >> 32 or far >= w >> 32: return false
+				let data = u32(w & LOW)
+				let first = low32(n)
+				match o.op:
+					128: gather_(edit m.h, 0, o.a, data, first, o.to)
+					129, 130: gather_(edit m.h, 1, o.a, data, first, o.to)
+					131: gather_(edit m.h, 3, o.a, data, first, o.to)
+					132: gather_(edit m.h, 4, o.a, data, first, o.to)
+					133, 134: gather_(edit m.h, 6, o.a, data, first, o.to)
+					55: gather(edit m.h, 7, o.a, data, first, o.to)
+					56: gather(edit m.h, 8, o.a, data, first, o.to)
+					_:
+						gather(edit m.h, 8, o.a, data, first, o.to)
+						for j in 0..<8: answer(edit m.h, j, lanes(m.h, o.a, j).ge(u64x8(TAGR)))
+						if answers(m.h) & cur != 0: return false
+				continue
+			Q_JLT_:
+				for j in 0..<4: answer_(edit m.h, j, (lanes_(m.h, o.b, j) as i32x16).lt(lanes_(m.h, o.c, j) as i32x16) as u32x16)
+				hit = answers(m.h)
+			Q_JGE_:
+				for j in 0..<4: answer_(edit m.h, j, (lanes_(m.h, o.b, j) as i32x16).ge(lanes_(m.h, o.c, j) as i32x16) as u32x16)
+				hit = answers(m.h)
+			Q_JEQ_:
+				for j in 0..<4: answer_(edit m.h, j, lanes_(m.h, o.b, j).eq(lanes_(m.h, o.c, j)))
+				hit = answers(m.h)
+			Q_JNE_:
+				for j in 0..<4: answer_(edit m.h, j, lanes_(m.h, o.b, j).ne(lanes_(m.h, o.c, j)))
+				hit = answers(m.h)
+			Q_JLTU_:
+				for j in 0..<4: answer_(edit m.h, j, lanes_(m.h, o.b, j).lt(lanes_(m.h, o.c, j)))
+				hit = answers(m.h)
+			Q_JGEU_:
+				for j in 0..<4: answer_(edit m.h, j, lanes_(m.h, o.b, j).ge(lanes_(m.h, o.c, j)))
+				hit = answers(m.h)
+			Q_JLT:
+				for j in 0..<8: answer(edit m.h, j, (lanes(m.h, o.b, j) as i64x8).lt(lanes(m.h, o.c, j) as i64x8) as u64x8)
+				hit = answers(m.h)
+			Q_JGE:
+				for j in 0..<8: answer(edit m.h, j, (lanes(m.h, o.b, j) as i64x8).ge(lanes(m.h, o.c, j) as i64x8) as u64x8)
+				hit = answers(m.h)
+			Q_JEQ:
+				for j in 0..<8: answer(edit m.h, j, lanes(m.h, o.b, j).eq(lanes(m.h, o.c, j)))
+				hit = answers(m.h)
+			Q_JNE:
+				for j in 0..<8: answer(edit m.h, j, lanes(m.h, o.b, j).ne(lanes(m.h, o.c, j)))
+				hit = answers(m.h)
+			Q_JFLT:
+				for j in 0..<8: answer(edit m.h, j, floats_(m.h, o.b, j).lt(floats_(m.h, o.c, j)))
+				hit = answers(m.h)
+			Q_JFNL:
+				for j in 0..<8: answer(edit m.h, j, floats_(m.h, o.b, j).lt(floats_(m.h, o.c, j)))
+				hit = ~answers(m.h)
+			Q_JFLE:
+				for j in 0..<8: answer(edit m.h, j, floats_(m.h, o.b, j).le(floats_(m.h, o.c, j)))
+				hit = answers(m.h)
+			Q_JFNG:
+				for j in 0..<8: answer(edit m.h, j, floats_(m.h, o.b, j).le(floats_(m.h, o.c, j)))
+				hit = ~answers(m.h)
+			Q_JFEQ:
+				for j in 0..<8: answer(edit m.h, j, floats_(m.h, o.b, j).eq(floats_(m.h, o.c, j)))
+				hit = answers(m.h)
+			Q_JFNQ:
+				for j in 0..<8: answer(edit m.h, j, floats_(m.h, o.b, j).eq(floats_(m.h, o.c, j)))
+				hit = ~answers(m.h)
+			Q_JFT, Q_JFF:                               // neither 0 nor NaN
+				for j in 0..<8: answer(edit m.h, j, (abs(floats_(m.h, o.b, j))).gt(f64x8(0)))
+				hit = answers(m.h)
+				if o.op == Q_JFF: hit = ~hit
+			Q_JMP: hit = cur
+			_: return false
+		hit = hit & cur
+		ways[o.to & 15] |= hit
+		cur = cur & ~hit
+		if o.to != GONE: out |= hit
+		if cur | out == 0: break
+	edit q = m.h.b[qa..+400] as Rows
+	q.ways = ways
+	return true
+// Whether nothing that the second part writes is read by the first, and what the loop doesn't change goes into its columns.
+fn rows_ready(edit m: Cage, qa, bank: u32) -> bool:
+	ships
+	let q = m.h.b[qa..+400] as Rows
+	for a in 0..<min(q.nstores, 8):
+		let w = word(m.h, bank, q.stores[a].from)
+		let to = w & LOW
+		let end = to +% (w >> 32) *% u64(size_of(q.stores[a].to))
+		for b in 0..<min(q.nloads, 8):
+			let r = word(m.h, bank, q.loads[b].from)
+			let from = r & LOW
+			if from < end and to < from +% (r >> 32) *% u64(size_of(q.loads[b].to)): return false
+	for a in 0..<min(q.ninits, 32):
+		let x = word(m.h, bank, q.inits[a].from)
+		let c = q.inits[a].to
+		if c >= 0x80:
+			for j in 0..<4: lay_(edit m.h, c & 0x7f, j, u32x16(low32(x)))
+		else:
+			for j in 0..<8: lay(edit m.h, c, j, u64x8(x))
+	return true
+// All turns that got through, if they only append something. False if there may be no room for them.
+inline fn append(edit m: Cage, qa, bank: u32) -> bool:
+	let q = m.h.b[qa..+400] as Rows
+	let n = int(word(m.h, bank, q.count))
+	let w = word(m.h, bank, q.list)
+	var most = i64(w >> 32)
+	if q.cap != 255: most = min(most, int(word(m.h, bank, q.cap)))
+	let end = n +% i64(ones(q.mask))
+	if n < 0 or end > most or end < n: return false
+	var to = low32(word_of(n))
+	var rest = q.mask
+	while rest != 0:
+		let k = u32(trailing(rest))
+		rest &= rest -% 1
+		put_part(edit m.h, q.kind, u32(w & LOW), to, word_of(q.first +% i64(k)) if q.from == 255 else word(m.h, COLS +% u32(q.from) *% 512, k))
+		to +%= 1
+	set(edit m.h, bank +% u32(q.count) *% 8, word_of(end))
+	edit e = m.h.b[qa..+400] as Rows
+	e.mask = 0
+	return true
+// The next turn that has to be done by itself: where it goes on. Or the way back into the plan for single turns.
+fn next_row(edit m: Cage, qa, bank: u32, left: i64) -> u32:
+	ships
+	edit q = m.h.b[qa..+400] as Rows
+	if q.mask == 0:
+		var i = q.first +% 64 if q.on != 0 else int(word(m.h, bank, q.counter))
+		var fuel = q.fuel -% 64 if q.on != 0 else left
+		while true:
+			edit s = m.h.b[qa..+400] as Rows
+			set(edit m.h, bank +% u32(s.counter) *% 8, word_of(i))
+			s.now = fuel
+			if s.view != 255: set(edit m.h, bank +% u32(s.limit) *% 8, word(m.h, bank, s.view) >> 32)
+			if fuel <= 64 or i < 0 or i > 0x7fffff00 or int(word(m.h, bank, s.limit)) -% i +% i64(s.more) <= 64 or s.off != 0: return s.main
+			if s.on == 0 and not rows_ready(edit m, qa, bank): return s.main
+			if not columns(edit m, qa, bank, i): return s.main
+			edit t = m.h.b[qa..+400] as Rows
+			t.on = 1
+			let mask = t.ways[0] | t.ways[1] | t.ways[2] | t.ways[3] | t.ways[4] | t.ways[5] | t.ways[6]
+			t.batches +%= 1
+			t.all +%= 1
+			t.through +%= u32(ones(mask))
+			if t.batches == 64:                         // It doesn't pay if most of them get through. Later that may be different.
+				if t.through > 64 * 28 and t.adds == 0: t.off = 200
+				t.batches = 0
+				t.through = 0
+			t.first = i
+			t.fuel = fuel
+			t.mask = mask
+			if mask != 0 and (t.adds == 0 or not append(edit m, qa, bank)): break
+			i +%= 64
+			fuel -%= 64
+	edit t = m.h.b[qa..+400] as Rows
+	let k = u32(trailing(t.mask))
+	t.mask &= t.mask -% 1
+	t.now = t.fuel -% i64(k)
+	set(edit m.h, bank +% u32(t.counter) *% 8, word_of(t.first +% i64(k)))
+	for c in 0..<min(t.ncopies, 32): set(edit m.h, bank +% u32(t.copies[c].to) *% 8, word(m.h, COLS +% u32(t.copies[c].from) *% 512, k))
+	var w = 0
+	while w < 6 and t.ways[w] >> k & 1 == 0: w += 1
+	return t.way[w]

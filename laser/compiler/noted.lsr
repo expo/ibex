@@ -1,0 +1,591 @@
+// How the notes of a training run are used: what an operation gives if the program itself doesn't say, and what is most likely of far more that it could give.
+use map
+use ir
+use number
+use value
+use sets
+use names
+use found
+use look
+use notes
+use an
+use classes
+use calls
+use general
+
+const COLD = "something that the training run did not get to"
+const LATER = "something that the training run has noted, but that is not known"
+const FEW_KINDS = 4                                     // of so many kinds of objects a value may have been, to be taken for one of those
+
+// ---- the objects that a note names
+
+const GONE = 0xfffffffe                                 // in place of an object that has no name after all
+fn is_strange(s: An, a, b: u32) -> bool: return a < s.about.len and b < s.first[a + 1] - s.first[a] and s.marks[s.first[a] + b] & STRANGE != 0 // only the interpreter has a form for what is made there
+fn is_nameless(s: An, x: Made) -> bool: return is_foreign(x) or (x.tag == 'O' or x.tag == 'A') and s.is_strange(x.a, x.b)
+fn has_nameless(s: An, note: u32) -> bool:              // this looks at both numbers of each, whatever it is, as Rust does
+	for x in s.notes.list[note].objs:
+		if is_foreign(x) or s.is_strange(x.a, x.b): return true
+	return false
+fn thing(p: Program, edit s: An, x: Made, last: bool) -> O: // one of them, or NONE if the analysis may still find it. last: it has not
+	var o = NONE
+	match x.tag:
+		'F':
+			if s.caught(x.b) and homed(p, s, x.b): o = s.obj(made(Sort.Func, x.b, 0))
+		'C', 'I':
+			if x.b >= s.class_is.len: pass  // of an older version of the program
+			else:
+				let c = s.old_obj(x.b) if s.is_old(x.b) else s.class_is[x.b]
+				o = c
+				if c != NONE and x.tag == 'I': o = s.obj(made(Sort.Inst, x.b, 0))
+		'T':
+			if not is_foreign(x): o = s.obj(made(Sort.Ta, x.a, 0))
+		'O':
+			if not s.is_strange(x.a, x.b): o = s.find(made(Sort.Lit, x.a, x.b))
+		'A':
+			if s.is_strange(x.a, x.b): pass
+			else if p.funcs[x.a].vals[x.b].op == Op.IterAt: return noted_pair(p, edit s, x.a, x.b, last)
+			else: o = s.find(made(Sort.Arr, x.a, x.b))
+		'M': o = s.find(made(Sort.Map, x.a, x.b))
+		'S': o = s.find(made(Sort.Set, x.a, x.b))
+		_: pass
+	if o != NONE and (x.tag == 'A' or x.tag == 'M' or x.tag == 'S') and not fill_in(p, edit s, o, x.a, x.b, last): return NONE
+	if o != NONE: return o
+	if s.is_nameless(x): return s.obj(made(Sort.Odd, 0, 0))
+	if not last: return NONE
+	return GONE if s.joins else s.obj(made(Sort.Odd, 0, 0))
+sum Named: Is(a: Value), Later, Nothing                 // Later: it names something that the analysis may still find
+fn named(p: Program, edit s: An, note: u32, last: bool) -> Named: // what a note says. The objects that only the interpreter fills get what they had
+	if s.notes.says_nothing(note): return Named.Nothing
+	var l: O[+]
+	for i in 0..<s.notes.list[note].objs.len:
+		let x = s.notes.list[note].objs[i]
+		let o = thing(p, edit s, x, last)
+		if o == NONE: return Named.Later
+		if o != GONE: include(edit l, o)
+	// Next to others that have a name, a program with far too many kinds is better off without what has none: whoever gets it leaves it to the interpreter.
+	if l.len == 0 and s.notes.list[note].objs.len > 0: l.add(s.obj(made(Sort.Odd, 0, 0)))
+	let all = s.these(l).objs
+	return Named.Is(s.notes.list[note].is.with_objs(all))
+fn noted(p: Program, edit s: An, v: V, last: bool) -> Named: return named(p, edit s, s.notes.seen[s.site(s.f, v)], last) // about a value of the copy that is looked at
+fn known(p: Program, edit s: An, note: u32) -> O[+]:    // those of its objects that there are by now
+	var l: O[+]
+	for i in 0..<s.notes.list[note].objs.len:
+		let x = s.notes.list[note].objs[i]
+		let o = thing(p, edit s, x, false)
+		if o != NONE and not s.unseen(o): include(edit l, o)
+	return l
+fn turned_up(p: Program, edit s: An, note: u32) -> u32: // how many. Some of them can count as the same
+	var many = 0
+	for i in 0..<s.notes.list[note].objs.len:
+		let x = s.notes.list[note].objs[i]
+		let o = thing(p, edit s, x, false)
+		if o != NONE and not s.unseen(o): many += 1
+	return many
+fn wait_for(p: Program, edit s: An, v: V, note: u32):   // whoever used a note has to look again once more of its objects are there
+	let many = turned_up(p, edit s, note)
+	if many == s.notes.list[note].objs.len: return
+	let site = s.site(s.f, v)
+	let first = not s.not_all.has(site)
+	let i = s.not_all.entry(site)
+	edit w = s.not_all.entries[i].value
+	w.many = many if first else min(w.many, many)
+	include(edit w.copies, s.cur)
+fn noted_pair(p: Program, edit s: An, f: F, v: V, last: bool) -> O: // what going over a Map gives: a new array with the key and the value
+	var l: Value[+]
+	for note in [s.notes.keys.get_or(s.site(f, v), NONE), s.notes.elems.get_or(s.site(f, v), NONE)]:
+		match named(p, edit s, note, last):
+			Is(a): l.add(a)
+			Later: return NONE
+			Nothing: l.add(s.any())
+	let o = s.obj(made(Sort.Arr, f, v | PAIR))
+	let both = s.join(l[0], l[1])
+	s.fill_pair(o, l[0], l[1], both)
+	return o
+fn fill_in(p: Program, edit s: An, o: O, f: F, v: V, last: bool) -> bool: // puts into an array, a Map or a Set what the training run had there. Could all of it be named?
+	if p.funcs[f].vals[v].op == Op.Arr and not s.objs[o].general or s.filled[o]: return true // the program itself says what is in those that it writes down, unless they grow
+	s.filled[o] = true
+	let elems = s.notes.elems.get_or(s.site(f, v), NONE)
+	let keys = s.notes.keys.get_or(s.site(f, v), NONE)
+	if s.joins:                                     // as far as that is known
+		let many = s.objs.len
+		if s.filled_at[o] != many:
+			s.filled_at[o] = many
+			if elems != NONE and not s.notes.list[elems].more: fill_with(p, edit s, o, elems, false)
+			if keys != NONE and not s.notes.list[keys].more: fill_with(p, edit s, o, keys, true)
+		s.filled[o] = false
+		return true
+	match named(p, edit s, elems, last):
+		Is(a): s.put_all(o, a, false)
+		Later:
+			s.filled[o] = false
+			return false
+		Nothing: pass
+	if elems != NONE and s.notes.list[elems].is.may(UNSET) and s.objs[o].general: s.add_elem(o, prim(UNSET))
+	match named(p, edit s, keys, last):
+		Is(a): s.put_all(o, a, true)
+		Later:
+			s.filled[o] = false
+			return false
+		Nothing: pass
+	return true
+fn fill_with(p: Program, edit s: An, o: O, note: u32, key: bool):
+	var l = known(p, edit s, note)
+	if s.has_nameless(note):
+		let odd = s.obj(made(Sort.Odd, 0, 0))
+		include(edit l, odd)
+	let all = s.these(l).objs
+	s.put_all(o, s.notes.list[note].is.with_objs(all), key)
+fn put_all(edit s: An, o: O, a: Value, key: bool):
+	if key and s.sort_of(o) != Sort.Arr: return s.add_key(o, a)
+	if s.sort_of(o) == Sort.Arr: s.generalize(o)
+	s.add_elem(o, a)
+
+// ---- what an operation gives, if the program itself doesn't say
+
+fn with_notes(p: Program, edit s: An, f: Func, v: V, cold: bool, new: Value) -> Value:
+	let at = s.here + v
+	if not cold and s.copies[s.cur].general: return trusted(p, edit s, f, v, new, false)
+	if not cold:
+		var now = false
+		let is = from_notes(p, edit s, f, v, new, edit now)
+		return trusted(p, edit s, f, v, is, now)
+	let x = s.said[at]
+	if not s.is_open(new) and x.error == 0 and (x.ask == 0 or s.flags[at] & HOPING != 0) and not s.is_quick(v): return trusted(p, edit s, f, v, new, false)
+	s.said[at] = Said(error: s.says.entry(COLD), ask: 0)
+	if s.is_quick(v): s.fast.remove_unordered(at)
+	s.vals[at] = none()                             // it can have looked possible before
+	return trusted(p, edit s, f, v, none(), false)
+fn hand_over(edit s: An, v: V, why: u8[], a: Value) -> Value: // the interpreter does it, and gives this
+	if s.is_quick(v): s.fast.remove_unordered(s.here + v)
+	return s.ask(v, why, a)
+fn trust(edit s: An, v: V, new: Value):                 // compiled code looks whether it is what is expected, of all that it can be
+	let at = s.here + v
+	let old = s.trusts.get(at) else: new
+	let all = s.join(old, new)
+	s.trusts.set(at, all)
+fn from_notes(p: Program, edit s: An, f: Func, v: V, new: Value, edit now: bool) -> Value: // now: compiled code does it, and has just been told what to expect
+	let at = s.here + v
+	let old = s.vals[at]
+	let site = s.site(s.f, v)
+	let does = askable(f.vals[v].op)
+	if s.marks[site] & TOOK != 0 and not s.is_any(new) and does: // it gave something in a trial run that it cannot give according to the analysis
+		match noted(p, edit s, v, true):
+			Is(a):
+				let all = s.join(a, new)
+				if all != new: return s.hand_over(v, "something that a trial run got", all)
+			_: pass
+	if s.flags[at] & HIDDEN != 0:
+		match noted(p, edit s, v, true):
+			Is(a):
+				let all = s.join(a, new)
+				return s.hand_over(v, "property that the program sets in a way that the analysis does not see", all)
+			_: pass
+	match f.vals[v].op:
+		Caught:                                 // only the interpreter ever gets to this, but what comes after it has to be known
+			match noted(p, edit s, v, true):
+				Is(a): return a
+				_: return new
+		IterCall(what):
+			if what == 1 or what == 2: return new
+		ForIn: return new                       // the analysis knows this better, as the notes are not about the kind that compiled code has
+		Omit, ArgCut:
+			if not new.is_none(): return new
+		_: pass
+	// Where the interpreter does it, what it gave is better than a guess.
+	let alone = s.said[at].ask == 0 and not s.is_quick(v)
+	if not s.is_open(new) and (new.is_none() or alone) or not does or not s.notes.ran[s.f]: return new
+	let last = s.flags[at] & LATE != 0
+	let direct = alone and gives_something(f.vals[v].op) // compiled code can do it, and only what it gives is unknown: then that is all there is to look at
+	if direct:
+		let o = s.inherits(f, v, new)
+		if o != NONE:
+			s.trust(v, new)
+			s.flags[at] |= DIRECT
+			now = true
+			let a = s.of(o)
+			return s.join(a, old)
+	match noted_now(p, edit s, v, last):
+		Is(a):
+			if direct and not s.is_any(a):
+				let b = s.siblings(f, v, a)
+				s.trust(v, new)
+				s.flags[at] |= DIRECT
+				now = true
+				return b
+			if s.is_quick(v) and not s.is_open(new): return s.join(a, new)
+			let b = s.siblings(f, v, a)
+			if s.is_quick(v): s.fast.remove_unordered(at)
+			if s.said[at].ask == 0: s.said[at].ask = s.says.entry("something that the training run has noted")
+			return b
+		Later:
+			include(edit s.waits, at)
+			if s.is_quick(v): s.fast.remove_unordered(at)
+			s.said[at] = Said(error: s.says.entry(LATER), ask: 0)
+			return none()
+		Nothing: return new
+fn gives_something(op: Op) -> bool:                     // that is not in the program but in what it works on
+	match op:
+		Get, GetI, CGet, GGet, Call, IterAt: return true
+		_: return false
+// `cache.hasOwnProperty` or `rows.map`, where that can also be an object that holds anything: the notes have no name for a built-in function, but if only one comes
+// into question, it is that one. Compiled code compares it exactly.
+fn inherits(s: An, f: Func, v: V, new: Value) -> O:
+	match f.vals[v].op:
+		Get: pass
+		_: return NONE
+	let i = s.notes.seen[s.site(s.f, v)]
+	if s.notes.says_nothing(i) or not s.notes.list[i].is.is_none(): return NONE
+	for x in s.notes.list[i].objs:
+		if x.tag != 'X': return NONE
+	var is = NONE
+	for j in 0..<s.many(new):
+		if s.sort_of(s.at(new, j)) != Sort.Native: continue
+		if is != NONE: return NONE
+		is = s.at(new, j)
+	return is
+// What a note says. In a program with far too many kinds that does not wait until all of them are known.
+fn noted_now(p: Program, edit s: An, v: V, last: bool) -> Named:
+	if not s.joins: return noted(p, edit s, v, last)
+	let note = s.notes.seen[s.site(s.f, v)]
+	if s.notes.says_nothing(note): return Named.Nothing
+	var l = known(p, edit s, note)
+	wait_for(p, edit s, v, note)
+	let nothing = l.len == 0 and s.notes.list[note].is.is_none()
+	if nothing and not last: return Named.Later
+	if nothing or s.has_nameless(note):
+		let odd = s.obj(made(Sort.Odd, 0, 0))
+		include(edit l, odd)
+	let all = s.these(l).objs
+	return Named.Is(s.notes.list[note].is.with_objs(all))
+// A property by a computed name can also be of the other kinds that the objects have there. The training run may not have had one of each.
+fn siblings(edit s: An, f: Func, v: V, a: Value) -> Value:
+	if f.vals[v].op != Op.GetI: return a
+	let sorts = s.sets.sorts[a.objs] & (LITS | INSTS)
+	if sorts == 0: return a
+	let of = s.raw(f.arg(v, 0))
+	var l = a.objs
+	for i in 0..<s.many(of):                        // what is known of the others counts even if one of them is unknown
+		let x = s.at(of, i)
+		s.reads(x)
+		var all = s.objs[x].elem.objs
+		for j in 0..<s.objs[x].props.entries.len:
+			all = s.sets.union(all, s.prop_is(x, j).is.objs)
+			s.of_name.note(s.objs[x].props.entries[j].key, s.cur)
+		let some = s.picked(objects(all), sorts).objs
+		l = s.sets.union(l, some)
+	return a.with_objs(l)
+
+// ---- fewer sorts of values than the analysis has
+
+// A property or an element that can be much according to the analysis, such as all that JSON can give, is taken to be what the training run had there. It can always
+// be missing.
+fn trusted(p: Program, edit s: An, f: Func, v: V, new: Value, now: bool) -> Value:
+	let at = s.here + v
+	let op = f.vals[v].op
+	if op == Op.This or f.is_param(v): return handed_in(p, edit s, f, v, new)
+	if not gives_something(op) and not f.multiplies(v): return new
+	let general = s.copies[s.cur].general
+	let can = not general or s.trusts.has(at)
+	let old = s.vals[at]
+	// Once the analysis knows what an operation gives, that can still be much more than it ever was.
+	if s.flags[at] & DIRECT != 0 and (now or not can or old.is_none() or not fine(s.fewer_of(f, v, new, false))):
+		if s.trusts.has(at): s.trust(v, new)
+		return new
+	let does = s.said[at].error == 0 and s.said[at].ask == 0
+	let note = s.notes.seen[s.site(s.f, v)]
+	if does and can and not s.notes.says_nothing(note):
+		match s.likely_number(f, v, new, note):
+			Fine(a):
+				if a == new: s.trusts.remove_unordered(at)
+				else: s.trusts.set(at, new)
+				return a
+			Failed: pass
+	if s.joins and not new.is_none() and does and gives_something(op):
+		match far_fewer(p, edit s, v, new):
+			Fine(a): return a
+			Failed: pass
+	if new.is_none(): return new
+	if not does or not f.reads_one(v):              // it is all that it can be from now on. What was said about it before is no longer true
+		s.trusts.remove_unordered(at)
+		return new
+	let i = s.trusts.find(at) else: NONE
+	if i != NONE:
+		s.trust(v, new)
+		let num = either(old.num, new.num) if old.may(NUM) else no_number()
+		return Value(num:, objs: s.sets.union(old.objs, new.objs) if old.objs != 0 else 0, text: old.text, bits: old.bits | new.bits & NULLISH)
+	if general or s.is_any(new) or s.notes.says_nothing(note): return new
+	let part = s.fewer_of(f, v, new, false) else: return new
+	let a = s.join(part, old)                       // what it had before stays possible
+	if a != new: s.trusts.set(at, new)
+	return a
+fn is_param(f: Func, v: V) -> bool:
+	match f.vals[v].op:
+		Param: return true
+		_: return false
+fn reads_one(f: Func, v: V) -> bool:                    // a property or an element
+	match f.vals[v].op:
+		Get, GetI: return true
+		_: return false
+fn multiplies(f: Func, v: V) -> bool: return f.vals[v].op == Op.Bin(Bin.Mul)
+// Numbers of which the analysis knows less than the training run has seen. `note` says something, and compiled code can do the operation.
+fn likely_number(edit s: An, f: Func, v: V, new: Value, note: u32) -> Value or Missing:
+	let old = s.vals[s.here + v]
+	let is = s.notes.list[note].is
+	let whole = s.notes.list[note].objs.len == 0 and is.is_num() and is.num.is_whole()
+	let times = s.notes.list[note].times
+	let within = num(number(max_number(new.num.lo, -START), min_number(new.num.hi, START), true, false, false))
+	if f.multiplies(v):                             // a product of integers that could be too large to be exact, and never was in the training run
+		if not whole or times < 2 or not new.is_num() or new.num.int and not new.num.nz or new.num.nan: return Missing.NotThere
+		if not s.is_sure_int(f.arg(v, 0)) or not s.is_sure_int(f.arg(v, 1)): return Missing.NotThere
+		let a = s.join(within, old)             // what it had before stays possible, which can be a bit further out
+		if a.is_num() and a.num.is_whole(): return a
+		return Missing.NotThere
+	if s.is_quick(v): return Missing.NotThere
+	var a = none()
+	match f.vals[v].op:
+		Call:                                   // what only gives no number at the end of a text never did
+			if not new.is_num() or not new.num.int or not new.num.nan or not s.only_calls(v, "String.prototype.charCodeAt"): return Missing.NotThere
+			if s.notes.list[note].objs.len > 0 or not is.is_num() or is.num.nan: return Missing.NotThere
+			var n = new.num
+			n.nan = false
+			return s.join(num(n), old)
+		Get:
+			// A property that can be any number according to the analysis, or missing, often because of a place that the program hardly ever gets to, is taken
+			// to be an integer if it always was one. So is everything that is worked out from it.
+			if not whole or times < 2 or not new.only(NUM | NULLISH) or not new.may(NUM) or new.is_num() and new.num.is_whole(): return Missing.NotThere
+			if new.num.lo > START or new.num.hi < -START or not s.wants_whole(f, v): return Missing.NotThere
+			a = within
+		GetI, CGet:
+			// An element of an array that can have gaps, where the training run never got to one. Nor to a variable of a function around this one before that was set.
+			let cell = f.vals[v].op != Op.GetI
+			var gaps = cell
+			let from = s.raw(f.arg(v, 0))
+			for i in 0..<s.many(from): gaps = gaps or s.objs[s.at(from, i)].elem.may(UNSET)
+			let what: u8 = NULLISH & ~is.bits if cell else UNDEF
+			if not gaps or not new.may(NULLISH if cell else UNDEF) or new.only(NULLISH) or s.is_any(new) or is.may(UNDEF) or times < 2: return Missing.NotThere
+			a = new.without(what)
+			if a == new: return Missing.NotThere
+		_: return Missing.NotThere
+	if old.is_none() or s.covers(a, old): return a  // what it had before stays possible
+	return Missing.NotThere
+fn is_sure_int(s: An, v: V) -> bool:
+	let a = s.raw(v)
+	return a.is_num() and a.num.lo <= a.num.hi and a.num.is_whole()
+fn only_calls(s: An, v: V, name: u8[]) -> bool:         // is this built-in function all that it can call?
+	let i = s.copies[s.cur].calls.find(v) else: return false
+	read k = s.copies[s.cur].calls.entries[i].value
+	for n in k.natives:
+		if not s.name_is(n.name, name): return false
+	return k.targets.len == 0 and k.natives.len > 0
+// Whether anything is gained if a number is known to be whole: not where it is only compared for being the same, put into an object, or part of a sum or product that
+// gains nothing either. Looking at each of them would cost more.
+fn wants_whole(edit s: An, f: Func, v: V) -> bool:
+	while s.wants.len <= s.f: s.wants.add([])
+	if s.wants[s.f].len == 0: s.wants[s.f] = f.all_wants()
+	return s.wants[s.f][v]
+fn all_wants(f: Func) -> bool[+]:
+	var l = table(f.vals.len, false)
+	for b in f.blocks:
+		match b.term:
+			Ret(x): l[x] = true
+			_: pass
+	var more = true
+	while more:
+		more = false
+		for x, w in f.vals:
+			read args = f.args[x.from..+x.many]
+			var on = l[w]
+			var many = args.len
+			match x.op:
+				Bin(how):
+					if how == Bin.SEq or how == Bin.SNe or how == Bin.Eq or how == Bin.Ne: many = 0
+					else if how != Bin.Add and how != Bin.Sub and how != Bin.Mul: on = true
+				Un(how):
+					if how == Un.Not or how == Un.Typeof: many = 0
+					else if how != Un.Neg and how != Un.Numeric: on = true
+				Is, Check: many = 1
+				Phi: pass
+				Set, Def:
+					many = 1
+					on = true
+				_: on = true
+			if not on: continue
+			for a in args[0..<many]:
+				more = more or not l[a.v]
+				l[a.v] = true
+	return l
+fn sorts_in(a: Value, objs: bool) -> u32: return u32(a.may(NUM)) + u32(a.may(BOOL)) + u32(a.may(STR)) + u32(objs)
+// What a value was in the training run, if that is fewer sorts of values than the analysis has. Of objects there are often more kinds than one run has, so that all of
+// those stay if there were any. plain: it can be anything as far as the analysis knows, but the training run only had numbers, booleans and text.
+fn fewer_of(edit s: An, f: Func, v: V, new: Value, plain: bool) -> Value or Missing:
+	let note = s.notes.seen[s.site(s.f, v)]
+	if note == NONE or s.notes.list[note].times < 2: return Missing.NotThere
+	read n = s.notes.list[note]
+	let none_there = n.objs.len == 0
+	var named = not n.more and not none_there
+	for x in n.objs: named = named and not s.is_nameless(x)
+	// Something that only the interpreter knows is not among them, if the training run could name all that it had. Nor is a sort of object that was never handed
+	// in there: such as a function as `this`, where that always was an object of some class.
+	var strange = ODDS
+	if f.is_param(v) or f.vals[v].op == Op.This: strange = n.never_had()
+	let sorts = s.sets.sorts[new.objs]
+	let less = named and sorts & strange != 0 and sorts & ~strange != 0
+	if not plain and (s.is_open(new) or not less and s.is_any(new)): return Missing.NotThere
+	if not less and sorts_in(new, new.objs != 0) <= sorts_in(n.is, not none_there): return Missing.NotThere
+	if n.is.bits & ~(new.bits | NULLISH) != 0 or not none_there and new.objs == 0: return Missing.NotThere
+	if none_there and (n.is.only(NULLISH) or n.more): return Missing.NotThere
+	var r = Value(num: new.num if n.is.may(NUM) else no_number(), objs: new.objs, text: new.text if n.is.may(STR) else NONE, bits: n.is.bits & ~UNSET | new.bits & (NULLISH | UNSET))
+	if none_there: r.objs = 0
+	else if less: r.objs = s.picked(new, ~strange).objs
+	return r
+fn never_had(n: Note) -> u32:                           // sorts of objects that nobody has handed in there
+	var sorts = ODDS | FUNCS | INSTS | LITS | ARRS
+	for x in n.objs:
+		match x.tag:
+			'F', 'C': sorts &= ~(FUNCS | INSTS)
+			'I': sorts &= ~INSTS
+			'O': sorts &= ~LITS
+			'A': sorts &= ~ARRS
+			_: pass
+	return sorts
+// A property or an element that could be a lot more than it ever was, as with `props` of all sorts, if that was one of a few functions or kinds of objects, or no
+// object. Only for a program with far too many kinds.
+fn far_fewer(p: Program, edit s: An, v: V, new: Value) -> Value or Missing:
+	let at = s.here + v
+	let wide = s.flags[at] & WIDE != 0
+	let far = s.flags[at] & FAR_OFF != 0
+	let note = s.notes.seen[s.site(s.f, v)]
+	if s.copies[s.cur].general and not s.trusts.has(at) or wide and not far or note == NONE or not s.is_narrow(note): return Missing.NotThere
+	let before = s.trusts.get(at) else: new
+	let all = s.join(before, new)
+	let many = s.notes.list[note].objs.len
+	if not far and not s.is_any(all) and (s.many(all) < 4 or s.many(all) <= many * 2): return Missing.NotThere
+	let l = known(p, edit s, note)
+	wait_for(p, edit s, v, note)
+	let old = s.vals[at]
+	if wide and turned_up(p, edit s, note) < many:  // not all of those turned up, so that it can be anything that the analysis has
+		s.trusts.set(at, all)
+		return s.join(all, old)
+	let bits: u8 = s.notes.list[note].is.bits & all.bits & ~UNSET | all.bits & (NULLISH | UNSET)
+	s.flags[at] |= FAR_OFF
+	s.trusts.set(at, all)
+	let few = s.these(l).objs
+	return s.join(Value(num: all.num if bits & NUM != 0 else no_number(), objs: few, text: all.text if bits & STR != 0 else NONE, bits:), old)
+fn is_narrow(s: An, note: u32) -> bool:                 // does it name only functions, or a few kinds of objects, or none?
+	read n = s.notes.list[note]
+	if n.times < 2 or n.more or n.objs.len == 0 and n.is.only(NULLISH | UNSET): return false
+	var funs = true
+	for x in n.objs: funs = funs and x.tag == 'F'
+	return funs or n.objs.len <= FEW_KINDS and not s.has_nameless(note)
+
+// ---- arguments
+
+fn looks(f: Func, v: V) -> bool:                        // is an argument there before everything else, and does something come after it where the interpreter can take over?
+	if f.sort & (GEN | ASYNC | NEWT) != 0: return false
+	var found = false
+	for x in f.blocks[f.order[0]].ins:
+		if not entry_value(f.vals[x].op): return found
+		found = found or x == v
+	return false
+// An argument that is an object starts as those that the training run had there, and only gets what else the analysis has found in the end, if that is not much.
+// Otherwise the function looks at it once, at its start.
+fn handed_in(p: Program, edit s: An, f: Func, v: V, new: Value) -> Value:
+	let at = s.here + v
+	let old = s.vals[at]
+	if s.is_other_sort(f, v, new):                  // the first thing that gets here can be something that it never was in the training run. What it was may still come
+		s.flags[at] |= HELD
+		return s.wait(at, old)
+	if s.flags[at] & HELD != 0:
+		s.flags[at] &= ~HELD
+		s.waits.leave_out(at)
+	if s.copies[s.cur].general or s.cur == 0 or new.objs == 0 and (s.joins or not fine(s.plain_in(f, v, new))) or not f.looks(v): return new
+	if f.sort & DERIVED != 0 and f.vals[v].op == Op.This: return new // the interpreter has none yet where such a constructor begins, so there is no note of it
+	if s.joins: return few_in(p, edit s, v, new, old)
+	if not s.is_open(new):
+		let part = s.plain_in(f, v, new) else: return new
+		let a = s.join(part, old)               // what it had before stays possible
+		if a == new: s.trusts.remove_unordered(at)
+		else: s.trusts.set(at, new)
+		return a
+	match noted(p, edit s, v, s.flags[at] & LATE != 0):
+		Is(a):
+			if not s.is_any(a) and not a.is_none():
+				s.trusts.set(at, new)
+				return s.join(a.without(UNSET), old)
+		Later: return s.wait(at, old)
+		Nothing: pass
+	s.trusts.remove_unordered(at)
+	return new
+fn wait(edit s: An, at: Place, old: Value) -> Value:    // for what else the argument was
+	include(edit s.waits, at)
+	if old.is_none(): s.said[at].error = s.says.entry(LATER)
+	return old
+fn leave_out(edit l: u32[+], x: u32):                   // l is sorted
+	let i = place(l, x)
+	if i < l.len and l[i] == x: l.remove(i)
+fn is_other_sort(s: An, f: Func, v: V, new: Value) -> bool: // whether an argument that was always the same sort of plain value in the training run is only others up to now
+	if s.joins or s.copies[s.cur].general or s.cur == 0 or new.only(NULLISH) or s.is_any(new) or s.flags[s.here + v] & LATE != 0: return false
+	let note = s.notes.seen[s.site(s.f, v)]
+	if note == NONE: return false
+	read n = s.notes.list[note]
+	if n.times < 2 or n.more or n.objs.len > 0 or sorts_in(n.is, false) != 1: return false
+	for b in [NUM, BOOL, STR]:
+		if n.is.bits & b != 0 and new.bits & b != 0: return false
+	return f.looks(v)
+fn plain_in(edit s: An, f: Func, v: V, new: Value) -> Value or Missing: // fewer sorts of values, for an argument. That can also be something that nothing is known about
+	let note = s.notes.seen[s.site(s.f, v)]
+	if s.is_any(new) and not s.joins and note != NONE and s.notes.list[note].objs.len == 0 and not s.notes.list[note].more and s.notes.list[note].is.may(NUM | BOOL | STR):
+		return try s.fewer_of(f, v, Value(num: any_number(), objs: new.objs, text: NONE, bits: new.bits | NUM | BOOL | STR), true)
+	return try s.fewer_of(f, v, new, false)
+fn few_in(p: Program, edit s: An, v: V, all, old: Value) -> Value: // that in a program with far too many kinds: only those that the training run had, as soon as they are known
+	let at = s.here + v
+	let site = s.site(s.f, v)
+	let note = s.notes.seen[site]
+	if s.notes.says_nothing(note) or s.has_nameless(note): return all
+	var l = known(p, edit s, note)
+	wait_for(p, edit s, v, note)
+	s.trusts.set(at, all)
+	let wide = s.flags[at] & WIDE != 0
+	var few: O[+]
+	var some = false
+	for i in 0..<s.many(all):
+		let o = s.at(all, i)
+		if s.unseen(o): continue
+		some = some or is_in(l, o)
+		if wide or is_in(l, o): few.add(o)
+	var is = all
+	if s.is_open(all): is = s.notes.list[note].is.without(UNSET)
+	// The training run is right about what it had here, even if the analysis knows of no way for that to get here.
+	if s.is_open(all) or s.marks[site] & TOOK != 0 or not some: include_all(edit few, l)
+	let objs = s.these(few).objs
+	is = s.join(is.with_objs(objs), old)
+	return all if wide and is.is_none() else is
+
+// ---- where else the notes are asked
+
+fn created(p: Program, edit s: An, v: V) -> O:          // the instance that something always was, or NONE
+	if not s.notes.some: return NONE
+	let note = s.notes.seen[s.site(s.f, v)]
+	if note == NONE or s.notes.list[note].objs.len != 1 or s.notes.list[note].objs[0].tag != 'I': return NONE
+	let class = s.notes.list[note].objs[0].b
+	var c = class
+	while c != NONE:                                // private names are something else than properties: only a constructor gives those
+		if p.classes[c].brand or p.classes[c].private: return NONE
+		c = s.parent_class(c)
+	return s.find(made(Sort.Inst, class, 0))
+// A number that is about to be put into arrays which had only whole numbers in the training run, as one of those.
+fn as_noted(p: Program, edit s: An, a, x: Value) -> Value or Missing:
+	if s.notes.elems.entries.len == 0 or not x.is_num() or a.bits & ~NULLISH != 0 or a.objs == 0 or not s.all_are(a, ARRS): return Missing.NotThere
+	var all = no_number()
+	for i in 0..<s.many(a):
+		let k = s.kind(s.at(a, i))
+		if k.v & PAIR != 0: return Missing.NotThere
+		let note = s.notes.elems.get(s.site(k.n, k.v)) else: return Missing.NotThere
+		read n = s.notes.list[note]
+		if n.more or n.objs.len > 0 or not n.is.only(NUM | UNSET) or not n.is.may(NUM): return Missing.NotThere
+		all = either(all, n.is.num)
+	if not all.is_whole() or all.lo < LOW32 or all.hi > HIGH32 or either(all, x.num) == all: return Missing.NotThere
+	if fine(x.constant()): return Missing.NotThere  // it is never one of them, and nothing would ask for that when the program runs
+	let both = number(max_number(all.lo, x.num.lo), min_number(all.hi, x.num.hi), true, false, false)
+	if both.lo > both.hi: return Missing.NotThere
+	return num(both)

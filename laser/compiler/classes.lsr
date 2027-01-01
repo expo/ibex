@@ -1,0 +1,458 @@
+// Classes, and functions that are used as classes: what their instances have from them, and what a constructor has surely set before anything else can see
+// the object.
+use map
+use text
+use ir
+use value
+use sets
+use names
+use found
+use look
+use notes
+use an
+
+// ---- what a class has under a name
+
+fn class_obj(s: An, c: u32) -> O: return s.class_is[c] if c < s.class_is.len else NONE // a method of an object literal has a number that no class has
+fn parent_class(s: An, c: u32) -> u32:                  // or NONE
+	let o = s.class_obj(c)
+	if o == NONE or s.objs[o].parent == NONE: return NONE
+	let k = s.kind(s.objs[o].parent)
+	return k.n if k.sort == Sort.Class else NONE
+fn is_a(s: An, o: O, class: u32) -> bool:
+	let k = s.kind(o)
+	if k.sort != Sort.Inst: return false
+	var c = k.n
+	while c != NONE:
+		if c == class: return true
+		c = s.parent_class(c)
+	return false
+fn has_method(p: Program, c: u32, n: Name) -> bool:
+	for m in p.classes[c].methods:
+		if m.key == n and not m.fixed: return true
+	return false
+
+record HeldAt:
+	number: u32                                     // over all that prototypes hold, or NONE if there is nothing
+	is: Held
+	late: bool
+fn held(p: Program, s: An, class: u32, n: Name) -> HeldAt: // what the prototypes of functions that are used as classes have
+	let nothing = HeldAt(number: NONE, is: Held.Other, late: false)
+	if s.old.len == 0: return nothing
+	var c = class
+	while c != NONE:
+		if not s.is_old(c):                     // a class can extend such a function
+			if has_method(p, c, n): return nothing
+			c = s.parent_class(c)
+			continue
+		read k = s.old[s.old_at[c]]
+		for h, i in k.held:
+			if h.name == n: return HeldAt(number: k.first + i, is: h.is, late: h.late)
+		// SYMBOLS stands for whatever symbols name there. Compiled code asks for those.
+		if s.names.marked(n, SYMBOLIC):
+			for h, i in k.held:
+				if s.name_is(h.name, SYMBOLS): return HeldAt(number: k.first + i, is: Held.Acc, late: false)
+		c = k.parent
+	return nothing
+fn has_held(p: Program, s: An, class: u32, n: Name) -> bool: return held(p, s, class, n).number != NONE
+
+record Member:
+	f: F                                            // or NONE
+	kind: MKind
+fn in_class(p: Program, s: An, class: u32, n: Name, fixed: bool) -> Member: // looks a name up in the classes that an instance belongs to
+	let nothing = Member(f: NONE, kind: MKind.Method)
+	var c = class
+	while c != NONE:
+		if s.is_old(c):
+			if fixed: return nothing
+			match held(p, s, c, n).is:
+				Fun(f): return Member(f:, kind: MKind.Method)
+				_: return nothing
+		var last = nothing                      // a setter counts only if there is nothing else
+		read all = p.classes[c].methods
+		for i in 0..<all.len:
+			read m = all[all.len - 1 - i]
+			if m.key != n or m.fixed != fixed: continue
+			if m.kind != MKind.Set: return Member(f: m.f, kind: m.kind)
+			if last.f == NONE: last = Member(f: m.f, kind: m.kind)
+		if last.f != NONE: return last
+		c = s.parent_class(c)
+	return nothing
+const NO_SETTER = 0xfffffffe
+fn setter(p: Program, s: An, class: u32, n: Name, fixed: bool) -> F: // of a property with accessors, NO_SETTER if it only has a getter, or NONE if it isn't one
+	var c = class
+	while c != NONE:
+		var is = NONE
+		read all = p.classes[c].methods
+		for i in 0..<all.len:
+			read m = all[all.len - 1 - i]
+			if m.key != n or m.fixed != fixed: continue
+			if is == NONE and m.kind == MKind.Method: return NONE
+			if m.kind == MKind.Set: return m.f
+			is = NO_SETTER
+		if is != NONE: return is
+		c = s.parent_class(c)
+	return NONE
+// Whether the program puts something with this name on the prototype of a class, or of one that it extends, later on.
+fn comes_later(p: Program, s: An, class: u32, n: Name, set: bool) -> bool:
+	if s.notes.added_to.entries.len == 0: return false
+	var t = s.names.text_of(n)
+	let own = starts_with(t, SYMBOL)
+	if own:                                         // a symbol of the program goes by the place that makes it
+		let o = to_u64(t[SYMBOL.len..<t.len]) else: return false
+		let k = s.kind(u32(o))
+		t.cut(0)
+		t.add('@')
+		t.add_number(k.n)
+		t.add(':')
+		t.add_number(k.v)
+	var c = class
+	while c != NONE:
+		let i = s.notes.added_to.find(c) else: NONE
+		if i != NONE:
+			read l = s.notes.added_to.entries[i].value
+			let j = l.names.find(t) else: NONE
+			if j != NONE and (l.names.entries[j].value or not set): return true
+			if not own and s.names.marked(n, SYMBOLIC) and l.symbols & (2 if set else 1) != 0: return true
+		if has_method(p, c, n): return false    // it hides what comes later further up
+		c = s.parent_class(c)
+	return false
+// What the parents of a class have as a static property, which it then has as well while there is none of its own.
+fn of_parents(edit s: An, o: O, n: Name) -> Value or Missing:
+	if s.name_is(n, "prototype") or s.name_is(n, "name") or s.name_is(n, "length"): return Missing.NotThere // every class has these itself
+	var up = s.objs[o].parent
+	var r = none()
+	var some = false
+	while up != NONE:
+		s.reads(up)
+		let i = s.prop(up, n)
+		if i != NONE:
+			let x = s.prop_is(up, i)
+			r = s.join(r, x.is)
+			if not x.absent: return r
+			r = r.with(UNDEF)
+			some = true
+		up = s.objs[up].parent
+	if some: return r
+	return Missing.NotThere
+
+// ---- functions that are used as classes
+
+fn old_obj(edit s: An, c: u32) -> O:
+	let o = s.obj(made(Sort.Class, c, 0))
+	let up = s.old[s.old_at[c]].parent
+	if s.objs[o].parent == NONE and up != NONE:
+		let q = s.old_obj(up)
+		s.objs[o].parent = q
+	return o
+fn take_held(edit s: An, h: HeldAt, v: V) -> Value:     // what a prototype has, as a value for an operation
+	if h.late: s.late(v, h.number)
+	match h.is:
+		Fun(f): return s.func(f)
+		Val(is): return is
+		Acc:
+			let any = s.any()
+			return s.ask(v, "getter on the prototype of a function", any)
+		Other: return s.error(v, "property of a prototype that can be anything")
+fn proto_at(s: An, f: Func, x: V) -> u32:               // the class whose prototype a value is, if the program has just asked for that, or NONE
+	var y = x
+	while true:
+		match f.vals[y].op:
+			Check: y = f.arg(y, 0)
+			Get(n):
+				if not s.name_is(n, "prototype"): return NONE
+				let a = s.vals[s.here + f.arg(y, 0)]
+				let o = s.one(a)
+				if a.bits & ~NULLISH != 0 or o == NONE: return NONE
+				let k = s.kind(o)
+				return k.n if k.sort == Sort.Class and s.is_old(k.n) else NONE
+			_: return NONE
+
+// ---- constructors
+
+fn join_ways(edit a: State, b: State, some: bool):           // where two ways meet, if this isn't the first one
+	if some: a.sure = in_both(a.sure, b.sure)
+	else: a.sure = copy(b.sure)
+	a.can = merged(a.can, b.can)
+	a.lost = a.lost or b.lost
+fn puts(edit x: Builds, edit s: State, n: Name):        // the constructor sets this one
+	if not is_in(s.sure, n):
+		for m in s.can:
+			if m != n: x.first.entry(Two(before: m, after: n))
+		if s.lost: include(edit x.late, n)
+	include(edit s.sure, n)
+	include(edit s.can, n)
+fn lose(edit x: Builds, edit s: State):                 // something else sees the object, and can miss what isn't there yet
+	s.lost = true
+	let l = left(x.all, s.sure)
+	include_all(edit x.gone, l)
+record Outs:                                            // what holds at the end of each block, for those that are known
+	known: bool[+]
+	is: State[+]
+fn outs(f: Func) -> Outs:
+	var o: Outs
+	for _ in f.blocks:
+		o.known.add(false)
+		o.is.add(State())
+	return o
+fn before(f: Func, o: Outs, b: B) -> State or Missing:  // what holds where it begins, if anything is known
+	var s = State()
+	var some = false
+	for q in f.blocks[b].preds:
+		if not o.known[q]: continue
+		join_ways(edit s, o.is[q], some)
+		some = true
+	if some: return s
+	return Missing.NotThere
+fn is_return(f: Func, b: B) -> bool:
+	match f.blocks[b].term:
+		Ret: return true
+		_: return false
+// Follows the constructors that make an object of a class, from the first parent on, to the end of the one of class k. last: after this one the program has the object.
+fn follow(p: Program, s: An, edit x: Builds, k: u32, last: bool) -> State:
+	for e in x.ends:
+		if e.class == k: return copy(e.is)
+	read f = p.funcs[p.classes[k].ctor]
+	let is_this = f.news()
+	var out = f.outs()
+	var end = State()
+	for _ in 0..<min(f.order.len, 20) + 1:
+		var ends = false
+		end = State()
+		for b in f.order:
+			var at = State()
+			match f.before(out, b):
+				Fine(is): at = copy(is)
+				Failed: pass
+			for v in f.blocks[b].ins:
+				if f.builds_on(edit x, edit at, v, is_this): continue
+				var up = NONE
+				match f.vals[v].op:
+					SuperCall(c, own, all): up = s.parent_class(c)
+					_: pass
+				if up != NONE: at = follow(p, s, edit x, up, false)
+				else: x.lose(edit at)
+			if f.is_return(b):
+				if last:
+					let l = left(x.all, at.sure)
+					include_all(edit x.gone, l)
+				join_ways(edit end, at, ends)
+				ends = true
+			out.known[b] = true
+			out.is[b] = take(edit at)
+	x.ends.add(EndOf(class: k, is: copy(end)))
+	return end
+fn builds_on(f: Func, edit x: Builds, edit at: State, v: V, is_this: bool[]) -> bool: // is this all that it does with the new object?
+	match f.vals[v].op:
+		This, Check, Is, Phi, Early, Brand: return true
+		Def(n):
+			if is_this[f.arg(v, 0)] and not is_this[f.arg(v, 1)]:
+				x.puts(edit at, n)
+				return true
+		Set(n):
+			if is_this[f.arg(v, 0)] and not is_this[f.arg(v, 1)] and not is_in(x.accessors, n):
+				x.puts(edit at, n)
+				return true
+		Get(n):
+			if is_this[f.arg(v, 0)] and not is_in(x.accessors, n):
+				if not is_in(at.sure, n) and not is_in(x.methods, n): include(edit x.gone, n)
+				return true
+		SuperCall: return false
+		_: pass
+	return not f.uses_any(v, is_this)
+fn builds(p: Program, edit s: An, class: u32):          // sees to it that `s.built[class]` is known
+	if s.built[class].known: return
+	var x = Builds(known: true, first: Map[Two, bool]())
+	var c = class
+	while c != NONE:
+		read f = p.funcs[p.classes[c].ctor]
+		let is_this = f.news()
+		for y, v in f.vals:
+			match y.op:
+				Set(n):
+					if is_this[f.arg(v, 0)]: include(edit x.all, n)
+				Def(n):
+					if is_this[f.arg(v, 0)]: include(edit x.all, n)
+				_: pass
+		for m in p.classes[c].methods:
+			if m.fixed: continue
+			if m.kind == MKind.Method: include(edit x.methods, m.key)
+			else: include(edit x.accessors, m.key)
+		c = s.parent_class(c)
+	follow(p, s, edit x, class, true)
+	s.built[class] = take(edit x)
+fn definite(p: Program, edit s: An, class: u32, n: Name) -> bool: // whether a constructor has surely set a field before anything else can see the object
+	builds(p, edit s, class)
+	read x = s.built[class]
+	return is_in(x.all, n) and not is_in(x.gone, n)
+// Finds the classes whose objects do not always get their properties in the order in which these were found here: that can depend on the way through the constructors.
+fn orders(p: Program, edit s: An):
+	for c in 0..<p.classes.len:
+		let o = s.find(made(Sort.Inst, c, 0))
+		if o == NONE: continue
+		if s.objs[o].props.entries.len == 0: continue
+		var odd = false
+		if s.is_old(c): odd = not s.walked[c].known or s.disorder(o, s.walked[c]) // else nobody has looked at what its constructor does, and anything can be missing at any time
+		else:
+			builds(p, edit s, c)
+			odd = s.disorder(o, s.built[c])
+		s.objs[o].mixed = s.objs[o].mixed or odd
+fn disorder(s: An, o: O, x: Builds) -> bool:
+	for t in x.first.entries:
+		let i = s.prop(o, t.key.before)
+		let j = s.prop(o, t.key.after)
+		if i != NONE and j != NONE and i > j: return true
+	read all = s.objs[o].props.entries
+	for n in x.late:
+		let j = s.prop(o, n)
+		if j == NONE: continue
+		for e in all[j + 1..<all.len]:
+			if e.value.absent: return true
+	for n in x.all:                                 // only the interpreter sets it, and gets an object that is not finished
+		if s.prop(o, n) == NONE and not is_in(x.accessors, n): return true
+	return false
+
+record Walked:
+	copy: C
+	start, end: State
+	ends: bool                                      // it gets to its end
+// Looks at which fields the constructors of functions really set before anything can miss them. Until then all of them count as always there. Gives whether some don't.
+fn walk_old(p: Program, edit s: An) -> bool:
+	var more = false
+	for i in 0..<s.old.len:
+		let c = s.old[i].class
+		let o = s.find(made(Sort.Inst, c, 0))
+		if o == NONE: continue
+		var x = Builds(known: true, first: Map[Two, bool]())
+		for e in s.objs[o].props.entries: include(edit x.all, e.key)
+		if x.all.len == 0: continue
+		// Objects that turned up only with the general copies are not settled yet: what they can miss is found out as for all others before.
+		let set = s.frozen > 0 and o < s.frozen
+		var starts: C[+]
+		for q in s.copies_of[p.classes[c].ctor]:
+			read k = s.copies[q]
+			if s.holds(k.this, o) and (k.general == (s.frozen > 0) or not set and s.frozen > 0): starts.add(q)
+		if set and (starts.len == 0 or s.raw_old[c]): continue
+		if starts.len == 0: x.gone = copy(x.all)
+		for q in starts:
+			var memo: Walked[+]
+			let end = walk(p, s, edit x, edit memo, q, State(), 0) else: continue
+			let l = left(x.all, end.sure)
+			include_all(edit x.gone, l)
+		var gone: Name[+]
+		for e in s.objs[o].props.entries:
+			if not e.value.absent and is_in(x.gone, e.key): gone.add(e.key)
+		// The objects stay as they are once there are general copies. If those could miss a field, only the interpreter makes objects there.
+		if set:
+			if gone.len > 0:
+				s.raw_old[c] = true
+				s.classes_changed()
+				more = true
+			continue
+		for n in gone:
+			s.add_prop(o, n, none(), true)
+			more = true
+		s.walked[c] = take(edit x)
+	return more
+// Follows one function that has a new object as `this`, and those that it calls with that. Gives what is there at its end, if it gets there.
+fn walk(p: Program, s: An, edit x: Builds, edit memo: Walked[+], c: C, start: State, deep: u32) -> State or Missing:
+	for e in memo:
+		if e.copy == c and e.start == start:
+			if e.ends: return copy(e.end)
+			return Missing.NotThere
+	if deep > 12:
+		var at = copy(start)
+		x.lose(edit at)
+		return at
+	read f = p.funcs[s.copies[c].f]
+	let is_this = f.news()
+	var out = f.outs()
+	var end = State()
+	var ends = false
+	for _ in 0..<min(f.order.len, 8) + 1:
+		ends = false
+		end = State()
+		var more = false
+		for b in f.order:
+			var at = State()
+			if b == f.order[0]: at = copy(start)
+			else if f.catches(b):           // an exception can come before anything here was set
+				at = State(sure: copy(start.sure), can: copy(x.all), lost: true)
+				x.lose(edit at)
+			else:
+				match f.before(out, b):
+					Fine(is): at = copy(is)
+					Failed: continue
+			if not walk_block(p, s, edit x, edit memo, c, edit at, b, is_this, deep):
+				more = more or out.known[b]
+				out.known[b] = false
+				continue
+			if f.is_return(b):
+				join_ways(edit end, at, ends)
+				ends = true
+			if out.known[b] and out.is[b] == at: continue
+			more = true
+			out.known[b] = true
+			out.is[b] = take(edit at)
+		if not more: break
+	memo.add(Walked(copy: c, start: copy(start), end: copy(end), ends:))
+	if ends: return end
+	return Missing.NotThere
+fn catches(f: Func, b: B) -> bool:
+	for k in f.blocks:
+		if k.exc == b: return true
+	return false
+fn walk_block(p: Program, s: An, edit x: Builds, edit memo: Walked[+], c: C, edit at: State, b: B, is_this: bool[], deep: u32) -> bool: // does it get to its end?
+	read f = p.funcs[s.copies[c].f]
+	for v in f.blocks[b].ins:
+		match f.vals[v].op:
+			This, Check, Is, Phi, Early: continue
+			Un(how):
+				if how == Un.Not or how == Un.Typeof: continue
+			Bin(how):
+				if how == Bin.SEq or how == Bin.SNe or how == Bin.Eq or how == Bin.Ne or how == Bin.InstOf: continue
+			Set(n):
+				if is_this[f.arg(v, 0)] and not is_this[f.arg(v, 1)]:
+					x.puts(edit at, n)
+					continue
+			Get(n):
+				if is_this[f.arg(v, 0)]:
+					if not is_in(at.sure, n): include(edit x.gone, n)
+					continue
+			Call:
+				let i = s.copies[c].calls.find(v) else: NONE
+				if i != NONE and s.starts_other(c, v, i, f, is_this):
+					var all = State()
+					var some = false
+					for t in s.copies[c].calls.entries[i].value.targets:
+						for q in [t.copy, t.fast]:
+							if q == NONE: continue
+							let e = walk(p, s, edit x, edit memo, q, at, deep + 1) else: continue
+							join_ways(edit all, e, some)
+							some = true
+					if not some: return false
+					at = take(edit all)
+					continue
+			_: pass
+		if f.uses_any(v, is_this): x.lose(edit at)
+	return true
+// Whether a call gives the new object to functions of the program, as `this` and nothing else.
+fn starts_other(s: An, c: C, v: V, i: u32, f: Func, is_this: bool[]) -> bool:
+	read k = s.copies[c].calls.entries[i].value
+	let x = s.said[s.copies[c].at + v]
+	if k.natives.len > 0 or k.targets.len == 0 or x.error != 0 or x.ask != 0: return false
+	read a = f.args[f.vals[v].from..+f.vals[v].many]
+	let to = 2 if k.shift else 1                    // `f.call(this)`
+	if to >= a.len or not is_this[a[to].v]: return false
+	for y, j in a:
+		if j != to and is_this[y.v]: return false
+	return true
+// Whether a class that passes all arguments on to its parent gets to one that has to know how many there were. Compiled code always passes on 8.
+fn can_tell(p: Program, s: An, class: u32) -> bool:
+	var c = class
+	while s.about[p.classes[c].ctor].hands_on:
+		c = s.parent_class(c)
+		if c == NONE: return false
+		read a = s.about[p.classes[c].ctor]
+		if p.funcs[p.classes[c].ctor].params > 8 or a.rest != NONE or a.args or a.argc: return true
+	return false

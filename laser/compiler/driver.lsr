@@ -1,0 +1,169 @@
+// The compiler as a command. It reads what is wanted, calls the stages and starts the programs that do the rest.
+//   cc run FILE.js                    in the interpreter
+//   cc FILE.js -o OUT [--stress] [--as=laser]  a program for this Mac, written as Laser S or, as it is without that, as C. TYPES and LOST in the environment: the notes of a training run, and what a trial run has lost
+//   cc FILE.js --record OUT           a training run: OUT gets notes of what the values of the program are
+//   cc FILE.js --bytecode OUT         what the interpreter gets
+//   cc --words                        the header words.h that this compiler and the C of the runtime share
+// Behind them: --script, what the program may do (powers.lsr), and flags for clang that start with -D, -O, -f or -g.
+// In the environment for tests: LIB=0 to 3, PGO=0, LTO=full (runtime.lsr), KEEP=FILE leaves the bytecode there, JOINS=1 analyzes any trained program like a large one, WHY=1 says what of a program doesn't become Laser S.
+// The parser is a program of its own, with a border in bytes: many of its names mean something else in the stages behind it.
+use text
+use ir
+use handed
+use enums
+use small
+use bytecode
+use image
+use same
+use commands
+use gathered
+use powers
+use runtime
+use natively
+use analysis
+use program
+
+const USAGE = "usage: cc [run] FILE.js [-o OUT] [--record OUT] [--bytecode OUT] [--script] [--stress] [--as=c | --as=laser] [-D… -O… -f… -g…]\n  what the program may do (only print, if nothing is said): --allow-all | --allow=print,clock,random,timers,os,env,files,net\n  --allow-env=NAME --no-lockdown --max-heap-mb=N --fuel=N --timeout-ms=N"
+record Wanted:
+	file, out, record, bytecode: u8[+]              // names, or "" for what isn't wanted
+	runs, script, stress, words, laser: bool
+	flags: u8[+]                                    // for clang, each with a 0 at its end
+	policy: Policy
+
+fn wanted(args: u8[]) -> Wanted or Stop:                // each argument ends with 0
+	var w = Wanted(file: copy(""), out: copy(""), record: copy(""), bytecode: copy(""), runs: false, script: false, stress: false, words: false, laser: false, flags: copy(""), policy: only_prints())
+	var next: u32 = 0                               // the argument before wants a name: 1 -o, 2 --record, 3 --bytecode
+	for p, i in split(args, "\0"):
+		if p.to == args.len: break
+		read a = args[p.from..<p.to]
+		if next > 0:
+			if next == 1: w.out = copy(a)
+			else if next == 2: w.record = copy(a)
+			else: w.bytecode = copy(a)
+			next = 0
+			continue
+		match w.policy.takes(a):
+			Policy: continue
+			Wrong: return stopped("cannot use ", a)
+			Other: pass
+		if i == 0 and a == "run": w.runs = true
+		else if a == "-o": next = 1
+		else if a == "--record": next = 2
+		else if a == "--bytecode": next = 3
+		else if a == "--script": w.script = true
+		else if a == "--stress": w.stress = true
+		else if a == "--as=laser" or a == "--as=c": w.laser = a == "--as=laser"
+		else if a == "--words": w.words = true
+		else if starts_with(a, "-D") or starts_with(a, "-O") or starts_with(a, "-f") or starts_with(a, "-g"):
+			w.flags.add_all(a)
+			w.flags.add(0)
+		else if starts_with(a, "-"): return stopped("there is no ", a)
+		else if w.file.len > 0: return stopped("one program at a time, and not also ", a)
+		else: w.file = copy(a)
+	if next > 0: return stopped("a name is missing at the end", "")
+	return w
+
+fn is_private(p: Program) -> bool:                      // has it private names of a class?
+	for i in 0..<p.names.entries.len - p.extra_names:
+		read name = p.names.entries[i].key
+		if name.len > 0 and (name[0] == PRIVATE or name[0] == BRANDED): return true
+	return false
+fn parsed(w: Wanted) -> Program or Stop:                // the program, with what every way needs done to it
+	var handed: u8[+]
+	let fine = try parse(w.file, w.script, edit handed)
+	if not fine:
+		stopped("SyntaxError: ", handed)
+		return Stop.NoProgram
+	var p = read_program(handed) else: return stopped("the parser handed over what is no program", "")
+	// In a script the variables are properties of the global object, which anyone can change
+	if not w.script: fold(edit p)
+	inner(edit p)
+	p.policy = w.policy.spelled(is_private(p))
+	return p
+fn coded(p: Program, trains: bool, edit out, edit watch: u8[+]) or Stop:
+	let hot = setting("HOT") != "0"                     // tools/phases.py compares with HOT=0
+	translate(p, trains, hot, edit out, edit watch) else:
+		return stopped("a pass left a program that can't become bytecode", "")
+fn interpreted(edit c: Command, code: u8[]) -> i32 or Stop: // what the command is begins with the interpreter. It gets the program
+	let folder = setting("TMPDIR")
+	let bin = numbered(text_of(folder, "/", "") if folder.len > 0 else "/tmp/", sys_id(), ".ibex.bin")
+	try write_file(bin, code)
+	c.add(bin)
+	let gives = c.run()
+	sys_remove(bin)
+	return gives
+
+fn records(w: Wanted, home: u8[], p: Program) -> i32 or Stop: // a training run
+	var code, watch: u8[+]
+	try p.coded(true, edit code, edit watch)
+	let bin = text_of(w.record, ".bin", "")
+	let places = text_of(w.record, ".watch", "")
+	try write_file(bin, code)
+	try write_file(places, watch)
+	sys_remove(w.record)
+	var c = Command()
+	c.add(text_of(try runtime(home, "-DREC\0"), "/vmrun", ""))
+	c.add(bin)
+	c.set("REC_WATCH", places)
+	c.set("REC_OUT", w.record)
+	let gives = try c.run()
+	var notes = shape(p)
+	if is_there(w.record): notes.add_all(try file(w.record))
+	try write_file(w.record, notes)
+	if setting("KEEP").len == 0:
+		sys_remove(bin)
+		sys_remove(places)
+	return gives
+fn runs(w: Wanted, home, code: u8[]) -> i32 or Stop:    // in the interpreter
+	let keep = setting("KEEP")
+	if keep.len > 0: try write_file(keep, code)
+	let given = setting("VMRUN")                      // for tests: another interpreter
+	var c = Command()
+	c.add(given if given.len > 0 else text_of(try runtime(home, w.flags), "/vmrun", ""))
+	return c.interpreted(code)
+fn written(w: Wanted, p: Program, notes: u8[]) -> Written or Stop: // the analysis, and the C that comes of it
+	let from = setting("LOST")
+	let tried = from.len > 0 and is_there(from)     // a trial run that lost nothing leaves an empty file
+	var lost: u8[+]
+	if tried: lost = try file(from)
+	let counts = any_starts(w.flags, "-DLOSSES")
+	var an = analysis(p, notes, lost, counts, setting("JOINS").len > 0) else:
+		return stopped(setting("TYPES"), ": these are no notes of a training run")
+	var out = Written(c: [], said: [], blob: [], report: [], views: false)
+	var why: u8[+]
+	if not write_program(p, edit an, lost, tried, w.stress, w.laser and not counts, edit out, edit why): return stopped("cannot write this program: ", why)
+	if out.report.len > 0 and setting("WHY").len > 0: sys_say(out.report)
+	return out
+fn does(home, args: u8[]) -> i32 or Stop:
+	let w = try wanted(args)
+	if w.words:
+		try write_file(w.out, header())
+		return 0
+	if w.file.len == 0: return stopped(USAGE, "")
+	var p = try parsed(w)
+	if w.record.len > 0: return w.records(home, p)
+	var code, watch: u8[+]
+	if w.out.len > 0:                               // the analysis wants the functions as they are now
+		var plain = copy(p)
+		small(edit plain)
+		try plain.coded(false, edit code, edit watch)
+	else:
+		small(edit p)
+		try p.coded(false, edit code, edit watch)
+	if w.bytecode.len > 0: try write_file(w.bytecode, code)
+	if w.out.len > 0:
+		let types = setting("TYPES")
+		var notes: u8[+]
+		if types.len > 0: notes = try file(types)
+		let all = try written(w, p, notes)
+		var flags = copy(w.flags)
+		if w.stress: flags.add_all("-DSTRESS\0")
+		try natively(all, p, code, notes, home, w.out, flags)
+	return w.runs(home, code) if w.runs else 0
+pub fn drive(home, args: u8[]) -> i32:                  // home: the folder of the compiler. args: each ends with 0
+	match does(home, args):
+		Fine(code): return code
+		Failed(why):
+			match why:
+				NoProgram: return 1
+				Trouble: return 2

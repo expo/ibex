@@ -1,0 +1,574 @@
+// Where compiled code and the loop hand over to each other, and generators, which go on where they stopped.
+//
+// Compiled code that can't go on puts its values aside and names the place, a `Site`: where that is in the bytecode, which register each of the values belongs into, and what it expects
+// back. The loop does the rest of the function from there (`resumed`), or, for a property that only leads to a getter or a proxy, that is asked at once. The way back are the `Entry`s:
+// places where compiled code can go on with the registers of the loop, at the head of a loop or in a generator.
+//
+// Who holds what (RULE.md): compiled code holds what it still needs in frames of its own, and what it puts aside is held by nobody. So that goes into registers, or is held, before
+// anything else happens. Whoever lets a generator go on holds its state, and the state holds its registers while it waits.
+use cage
+use heap
+use dict
+use props
+use loop
+use names
+use ops
+use world as realm
+use runtime
+use objects
+use calls
+use layouts
+use rare
+use proxies
+use places
+use asks as a
+use promises as p
+use iter as i
+
+held o, k, x, t, g, s                            // C holds these for each `pub fn` here
+
+// The tables of a compiled program lie outside of the heap, and what is called there is an address.
+extern fn site_at(m: Cage, plain i: u32, edit to: Site): quiet
+extern fn goer_at(m: Cage, plain i: u32, edit to: Entry): quiet
+extern fn goers(m: Cage) -> plain u32: quiet            // how many places there are where generators can go on
+extern fn loop_at(m: Cage, plain i: u32, edit to: Entry): quiet
+extern fn loops(m: Cage) -> plain u32: quiet
+extern fn all_fit(edit m: Cage, plain base, plain regs, plain fits, plain n: u32) -> bool: quiet     // whether the registers at `base` are what an Entry expects
+extern fn is_ready(m: Cage, plain need: u32) -> bool: quiet    // whether so many globals of the program are set
+extern fn to_goer(edit m: Cage, s: u32, sent: u64, mode: u32) -> u64: takes sent   // compiled code goes on with a generator
+extern fn catches(m: Cage, plain pc: u32) -> bool: quiet       // whether a `catch` or `finally` stands around this place
+extern fn line_of(m: Cage, plain pc: u32) -> i32: quiet
+extern fn ticks() -> u64: quiet                         // the clock of the processor
+record Site: plain fn_, plain pc, plain regs, plain ret: u32, plain n, plain nogc: u16, plain nregs: u32        // struct Site in hand.h
+record Entry: plain pc, plain at: u32, plain run: u64, plain regs, plain fits, plain n, plain need: u32         // struct Go and struct Loop
+
+inline fn code_at(m: Cage, plain pc: u32) -> plain u32: return u32(m.h.b[CODE +% pc *% 2..+2] as u16)
+inline fn number_at(m: Cage, plain pc: u32) -> u32: return m.h.b[CODE +% pc *% 2..+4] as u32 held by m
+inline fn at_site(edit m: Cage, s: Site):               // for messages, and for the line of an error
+	edit run = m.h.b[RUN..+248] as Run
+	run.pc = s.pc << 1 | 1
+inline fn steady(edit m: Cage, plain by: u32):         // some places of compiled code can't have a collection
+	edit run = m.h.b[RUN..+248] as Run
+	run.nogc +%= by
+fn wanted(edit m: Cage, x: u64, plain ret: u32) -> u64:         // x for compiled code. If that can't use it, it goes on in the loop behind the call: 3
+	if threw(m): return UNDEFINED
+	if is_broken(m) or not fits(edit m, x, ret):
+		edit run = m.h.b[RUN..+248] as Run
+		run.result = x held by m
+		run.unwind = 3
+	return x
+
+// ---- Compiled code gives up
+
+inline fn laid_out(edit m: Cage, s: Site, kept: u64[], plain regs: u16[]) -> plain u32:         // the registers with what was put aside
+	let base = registers(edit m, s.nregs, 0)
+	for x, i in kept: m.h.b[u64(base) + u64(regs[i]) * 8..+8] as u64 = x
+	return base
+fn aside(kept: u64[], plain regs: u16[], plain r: u32) -> u64:         // what was put aside for a register, or HOLE
+	for x, i in regs:
+		if x == r: return kept[i]
+	return HOLE
+// kept: the values, regs: the registers for them.
+pub fn s_resume(edit m: Cage, plain site: u32, kept: u64[], plain regs: u16[]) -> u64:
+	held kept                                           // by nobody, but as long as `kept` is needed nothing has run: by_proxy says HOLE before it asks anybody, and `resumed` begins with the registers
+	edit run = m.h.b[RUN..+248] as Run
+	run.hands += 1
+	var s = Site()
+	site_at(m, site, edit s)
+	if run.me == 0 and not catches(m, s.pc):            // a `try` has to see what is thrown
+		let o = aside(kept, regs, code_at(m, s.pc +% 2))
+		let g = getter_at(edit m, s, kept, regs, o)
+		if g != 0: return given_by(edit m, g, o, s)
+		let x = by_proxy(edit m, s, kept, regs)
+		if x != HOLE: return x
+	return resumed(edit m, s, kept, regs)
+fn resumed(edit m: Cage, s: Site, kept: u64[], plain regs: u16[]) -> u64:
+	edit run = m.h.b[RUN..+248] as Run
+	let me = run.me
+	let place = ref(m.held())
+	run.me = 0
+	with m.hold(me if me != 0 else UNDEFINED):          // in front of the registers of a constructor is what its parent gave in place of the object, if it did
+		if me != 0: finished(edit m, me)
+		let was = m.held()
+		let base = laid_out(edit m, s, kept, regs)
+		steady(edit m, u32(s.nogc))
+		var x = run_from(edit m, s.pc, base, 0)
+		m.drop(was)
+		steady(edit m, 0 -% u32(s.nogc))
+		if x == UNDEFINED: x = m.h.b[place..+8] as u64
+		return wanted(edit m, x, s.ret)
+// The rest of a function whose arguments nobody needs any more. Compiled code also comes here with something that was thrown.
+inline fn run_from(edit m: Cage, plain pc, plain base, env: u32) -> u64:
+	return from_catch(edit m, pc, base, env) if threw(m) else run(edit m, CODE +% pc *% 2, base, env, UNDEFINED, 0, 0)
+fn from_catch(edit m: Cage, plain pc, plain base, env: u32) -> u64:  // something was thrown in front of `pc`. If somebody catches that in this function, it goes on there
+	let f = frame_for(edit m, UNDEFINED, 0, 0)
+	let y = caught_by(edit m, CODE +% pc *% 2 -% 3, base, f, env)
+	if y != BACK: return y
+	let at = m.h.b[NOW..+16] as Now
+	return to_loop(edit m, at.pc, at.base, at.f, at.env held by env)
+// The same for a generator, which goes on in the loop until it stops the next time.
+pub fn s_resume_in(edit m: Cage, g: u32, plain site: u32, kept: u64[], plain regs: u16[]) -> u64:
+	edit run = m.h.b[RUN..+248] as Run
+	run.hands += 1
+	var s = Site()
+	site_at(m, site, edit s)
+	let was = m.held()
+	let base = laid_out(edit m, s, kept, regs)
+	m.h.b[g +% 32..+4] as u32 = 0
+	let x = run_from(edit m, s.pc, base, g)
+	m.drop(was)
+	return x
+
+// If all that a place wants is a property of o, and there is a getter for it, then this finds that.
+fn getter_at(edit m: Cage, s: Site, kept: u64[], plain regs: u16[], o: u64) -> u32:
+	let op = code_at(m, s.pc)
+	let to = code_at(m, s.pc +% 1)
+	let end = s.pc +% (7 if op == O_GET else 4)
+	if op != O_GET and op != O_GETI or code_at(m, end) != O_RET or code_at(m, end +% 1) != to or not is_object(edit m, o): return 0
+	var key: u64
+	if op == O_GET:
+		let name = number_at(m, s.pc +% 3)
+		if is_private(m, name): return 0
+		key = name_key(m, name) held by m
+	else:
+		let k = aside(kept, regs, code_at(m, s.pc +% 3))
+		if not is_text(m, k) and not is_symbol(m, k): return 0
+		key = known_key(edit m, k) else: return 0
+	var r = body(edit m, o)
+	var p = Own()
+	for _ in 0..<40:
+		if r == 0 or what_at(m, r) == K_PROXY: return 0
+		match find_own(edit m, r, key, edit p):
+			One: return p.get if p.flags & F_ACC != 0 else 0
+			None: r = above_of(edit m, r)
+			Later: return 0
+	return 0
+inline fn is_private(m: Cage, name: u32) -> bool: return m.h.b[u64(name) + 8] == 1
+// If all that it wants is something of a proxy, the handler is asked for it right here. HOLE if it is something else.
+fn by_proxy(edit m: Cage, s: Site, kept: u64[], plain regs: u16[]) -> u64:
+	let op = code_at(m, s.pc)
+	if op != O_GET and op != O_GETI and op != O_LEN and op != O_SET and op != O_SETI: return HOLE
+	let puts = op == O_SET or op == O_SETI
+	let end = s.pc +% (3 if op == O_LEN else 4 if op == O_GETI or op == O_SETI else 7)
+	let first = code_at(m, s.pc +% 1)
+	let gives = end +% 4 if puts else end               // what is written is followed by a constant: `undefined`, or what the assignment gives
+	if code_at(m, gives) != O_RET or puts and (code_at(m, end) != O_K or code_at(m, gives +% 1) != code_at(m, end +% 1)) or not puts and code_at(m, gives +% 1) != first: return HOLE
+	let o = aside(kept, regs, first if puts else code_at(m, s.pc +% 2))
+	if not thing(o) or header(m.h, at_of(o)) != G_PROXY: return HOLE
+	var key = text_at(T_length)
+	if op == O_GETI or op == O_SETI: key = aside(kept, regs, code_at(m, s.pc +% (2 if puts else 3)))
+	else if op != O_LEN:
+		let name = number_at(m, s.pc +% 3)
+		if is_private(m, name): return HOLE
+		key = name_key(m, name) held by m
+	if key == HOLE or is_object(edit m, key): return HOLE
+	if op == O_GETI or op == O_SETI:
+		key = known_key(edit m, key) else: return UNDEFINED
+	if not puts: return from_proxy(edit m, o, key, s)
+	let y = aside(kept, regs, code_at(m, s.pc +% (2 if op == O_SET else 3)))
+	if y == HOLE: return HOLE
+	let last = word(m.h, number_at(m, end +% 2), 0) held by m
+	to_proxy(edit m, o, key, y, s)
+	return wanted(edit m, last, s.ret)
+fn from_proxy(edit m: Cage, o, key: u64, s: Site) -> u64:
+	at_site(edit m, s)
+	steady(edit m, u32(s.nogc))
+	let x = proxy_get(edit m, at_of(o), key, o) else: UNDEFINED
+	steady(edit m, 0 -% u32(s.nogc))
+	return wanted(edit m, x, s.ret)
+fn to_proxy(edit m: Cage, o, key, x: u64, s: Site):
+	at_site(edit m, s)
+	steady(edit m, u32(s.nogc))
+	let _ = fine(put(edit m, o, key, x))
+	steady(edit m, 0 -% u32(s.nogc))
+
+// What the getter g gives for o, where compiled code wants nothing else. What bind() made of `return this[key]` is no more than another place to look.
+fn given_by(edit m: Cage, g: u32, o: u64, s: Site) -> u64:
+	var f = led_if(edit m, g) held by o                 // the getter that is asked is always one that `it` leads to, until it runs
+	var it = o
+	var x = HOLE
+	for _ in 0..<1000:                                  // it can lead back to itself. Then a call finds out
+		let e = a_bound_entry(edit m, f) if header(m.h, f) == G_BOUND else 0
+		if e == 0: break
+		let y = word(m.h, e, 1) held by o
+		if word(m.h, e, 0) & u64(F_ACC) << 32 == 0:
+			x = y
+			break
+		it = word(m.h, f, 3) held by o
+		let next = low(m.h, at_of(y), 1) held by it
+		if next == 0:
+			x = UNDEFINED
+			break
+		f = led_if(edit m, next) held by it
+	at_site(edit m, s)
+	if x == HOLE:
+		steady(edit m, u32(s.nogc))
+		// Where compiled code asks a getter, `nogc` says that nothing may be collected, unless somebody has `o`. And `it` may be known only to a function that `o` loses while it runs.
+		with m.hold_two(text_at(f), it): x = call_it(edit m, text_at(f), it, 0, 0, 0)
+		steady(edit m, 0 -% u32(s.nogc))
+	return wanted(edit m, x, s.ret)
+
+// ---- What compiled code asks for before it gives up. HOLE: this can't say it either
+
+inline fn may_ask(m: Cage, o: u64) -> bool:             // as long as the program is as it was compiled, and no constructor is in the middle of it
+	read run = m.h.b[RUN..+248] as Run
+	return started(m) and run.broken == 0 and run.me == 0 and is_obj(o)
+inline fn site_of(m: Cage, plain site: u32) -> Site:
+	var s: Site
+	site_at(m, site, edit s)
+	return s
+pub fn s_q_proxy(edit m: Cage, o, k: u64, plain site: u32) -> u64:     // o[k]. k: a key, or what one is made of
+	if not may_ask(m, o) or header(m.h, at_of(o)) != G_PROXY or k == HOLE or is_object(edit m, k): return HOLE
+	let key = known_key(edit m, k) else: return UNDEFINED
+	return from_proxy(edit m, o, key, site_of(m, site))
+pub fn s_q_proxy_put(edit m: Cage, o, k, x: u64, plain site: u32) -> bool:
+	if not may_ask(m, o) or header(m.h, at_of(o)) != G_PROXY or k == HOLE or is_object(edit m, k): return false
+	let key = known_key(edit m, k) else: return true
+	to_proxy(edit m, o, key, x, site_of(m, site))
+	if not threw(m) and is_broken(m):
+		edit run = m.h.b[RUN..+248] as Run
+		run.result = UNDEFINED
+		run.unwind = 3
+	return true
+// o.name = x by a setter or a proxy's trap. false: there is none, and nothing has happened
+pub fn s_q_sets(edit m: Cage, o: u64, plain name: u32, x: u64, plain site: u32) -> bool:
+	if not may_ask(m, o) or is_private(m, name): return false
+	let r = led_if(edit m, at_of(o)) held by o          // it can have another form by now, somewhere else
+	let h = header(m.h, r)
+	if h == G_PROXY: return s_q_proxy_put(edit m, o, text_at(name), x, site)
+	let f = setter_of(edit m, r, h, name) held by o
+	if f == 0: return false
+	let s = site_of(m, site)
+	at_site(edit m, s)
+	steady(edit m, u32(s.nogc))
+	with m.hold(x): let _ = call_it(edit m, text_at(f), o, HEAP | (ref(m.held()) -% 8), 1, 0)
+	steady(edit m, 0 -% u32(s.nogc))
+	if not threw(m) and is_broken(m):
+		edit run = m.h.b[RUN..+248] as Run
+		run.result = UNDEFINED
+		run.unwind = 3
+	return true
+// The setter that an object has for a name, or gets from its prototypes. For objects that have no such property themselves, which their kind says, it is remembered
+// where nobody looks for a value: with ~h for h. That holds as long as `epoch` stays the same.
+fn setter_of(edit m: Cage, r, plain h, name: u32) -> u32:
+	let line = shared_at(h ^ 0x155, name)
+	read e = m.h.b[line..+32] as Shared
+	if e.hdr == ~h and e.name == name and e.off == epoch(m.h): return at_of(e.val) held by r
+	let key = name_key(m, name) held by m
+	let k = m.kinds[h & 0xfffff]
+	if h != G_OBJ and (k.mine == 0 or k.what != K_REC): return 0
+	var p = Own()
+	match find_own(edit m, r, key, edit p):
+		One: return p.set if p.flags & F_ACC != 0 else 0
+		Later: return 0
+		None: pass
+	let first = above_of(edit m, r)
+	let f = pair_from(edit m, first, key).set held by r
+	if f != 0 and h != G_OBJ and spot(edit m, h, key).at == NONE and watched(edit m, first, key):
+		m.h.b[line..+32] as Shared = Shared(hdr: ~h, name:, slot: NONE, epoch: NONE, val: text_at(f), off: epoch(m.h), rank: 0, mem: 0, absent: 0)
+	return f
+const PAIRED: u32 = 0x80000000                          // in `hdr` of a Place: objects with the rest as their header have a pair of functions there
+// o.name by a getter, if there is one. `at`: the number of the place that remembers where it was.
+pub fn s_q_got(edit m: Cage, o: u64, plain name, plain at, plain site: u32) -> u64:
+	if not may_ask(m, o) or is_private(m, name): return HOLE
+	let r = led_if(edit m, at_of(o)) held by o          // it can have another form by now, somewhere else
+	let h = low(m.h, r, 0)
+	let place = a_place_at(at)
+	let k = m.kinds[h & 0xfffff]
+	var g = 0
+	if h == G_OBJ:
+		var i = high_of(m.h, place, 0)
+		if i >= high_of(m.h, r, 0) or word(m.h, high_of(m.h, r, 1) +% i *% 16, 0) & ~FLAGS != text_at(name):
+			let j = prop_find(m, r, name_key(m, name))
+			i = u32(j) if j >= 0 else NONE
+		if i == NONE: g = getter_above(edit m, r, name, place, h)
+		else:
+			let e = entry(m.h, r, i)
+			if e.key & u64(F_ACC) << 32 == 0: return HOLE
+			g = low(m.h, at_of(e.val), 1) held by o
+	else if h == G_PROXY:
+		return from_proxy(edit m, o, name_key(m, name) held by m, site_of(m, site))
+	else if k.mine == 0 or k.what == K_VIEW or k.what == K_TA or k.what == K_BUF or k.what == K_MAP or k.what == K_SET:     // what is built in, such as `byteLength`
+		if k.what != K_VIEW and k.what != K_TA and k.what != K_BUF and k.what != K_RE and k.what != K_MAP and k.what != K_SET: return HOLE
+		if not bare(m, r, h) or k.what == K_TA and numbered(m, text_at(name)): return HOLE
+		if (k.what == K_MAP or k.what == K_SET) and proto_word(m.h, r) != 0: return HOLE       // those of a compiled program can have something of their own, too, which `bare` doesn't know
+		g = getter_above(edit m, r, name, place, h)
+	else:
+		read e = m.h.b[MEGA +% (((name >> 3) +% h *% 181) & 8191) *% 32..+32] as Shared
+		if e.hdr == h and e.name == name and e.absent == 2 and e.off == epoch(m.h): g = at_of(e.val) held by o
+		else if k.what == K_REC or k.what == K_ICE and m.kinds[was_kind(m, h) & 0xfffff].what == K_REC:
+			let seen = low(m.h, place, 0)
+			var plain i = high_of(m.h, place, 0) >> 2 if seen == h | PAIRED else NONE
+			if seen != h | PAIRED and seen != ~h: i = spot(edit m, h, name_key(m, name)).at
+			if i == NONE:
+				g = getter_above(edit m, r, name, place, h)
+				if g != 0 and k.what == K_REC: remember(edit m, r, name)
+			else:
+				let s = slot_at(m, i)
+				let y = slot_value(m.h, r, s)
+				if s.absent & 4 == 0: return HOLE
+				m.h.b[place..+8] as u32[2] = [h | PAIRED, i << 2]
+				if not is_pair(m.h, s, y): return HOLE
+				g = low(m.h, at_of(y), 1) held by o
+		else: return HOLE
+	if g == 0: return HOLE
+	if header(m.h, g) == G_NATIVE and low(m.h, g, 3) != 0:          // `byteLength` and the like, by the shortcut that the interpreter has for it
+		let y = quick(edit m.h, 0, 0, 0, low(m.h, g, 3), o)
+		if y != HOLE: return wanted(edit m, y, site_of(m, site).ret)
+	return given_by(edit m, g, o, site_of(m, site))
+// The getter that an object gets from its prototypes, as long as `epoch` stays the same. Whoever looks for a value there goes by the header or the prototype, and neither ever looks
+// like what is noted here.
+fn getter_above(edit m: Cage, r, plain name, plain place, plain h: u32) -> u32:
+	let first = above_of(edit m, r)
+	let c = m.h.b[place..+24] as Place
+	if c.hdr == ~h and c.epoch == epoch(m.h) and c.proto == ~first: return at_of(c.val) held by r
+	let key = name_key(m, name) held by m
+	var q = first
+	var p = Own()
+	for _ in 0..<40:
+		if q == 0 or header(m.h, q) != G_OBJ and header(m.h, q) != G_BOX: return 0
+		if find_own(edit m, q, key, edit p) == Found.One:
+			if p.flags & F_ACC == 0 or p.get == 0: return 0
+			var x = first
+			while true:
+				is_inherited(edit m, x)
+				if x == q: break
+				x = above_of(edit m, x)
+			m.h.b[place..+24] as Place = Place(hdr: ~h, at: c.at, proto: ~first, epoch: epoch(m.h), val: u64(p.get))
+			return p.get
+		q = above_of(edit m, q)
+	return 0
+
+// What compiled code has the interpreter do with iterators. HOLE stands for nothing, as an argument and for a method that is not there.
+pub fn s_it_op(edit m: Cage, plain what: u32, t, x: u64, plain site: u32) -> u64:
+	let s = site_of(m, site)
+	at_site(edit m, s)
+	var y: u64
+	match what:                                         // a record and what is sent are held by compiled code, and what is gone over by `get` and `call`, one after the other
+		3: y = it_sync(edit m, t) else: UNDEFINED
+		4: y = it_async(edit m, t) else: UNDEFINED
+		_: y = it_call(edit m, at_of(t), what, x) else: UNDEFINED
+	return wanted(edit m, y, s.ret)
+
+// ---- Generators and asynchronous functions. Their registers lie in an object while they wait: `Sleeper`
+
+pub fn s_gen_new(edit m: Cage, plain fn_: u32) -> u32:         // an asynchronous function that compiled code calls
+	let n = fn_at(m, fn_).nregs
+	var s = (m.kept.calls.spent[n] if n < 32 else 0) held by m
+	if s != 0: m.kept.calls.spent[n] = low(m.h, s, 3) held by m
+	else: s = room(edit m, 40 + u64(n) * 8)
+	m.h.b[s..+40] as p_Sleeper = p_Sleeper(hdr: G_GSTATE, nregs: n, fn_:, pc: 0, state: 0, kind: realm_S_ASYNC, obj: 0, queue: 0, at: 0, over: 0)
+	return s
+// One that has come to its end is of no use to anyone, so the next one of that size gets its place. A collection forgets them all.
+fn gen_done(edit m: Cage, s: u32):
+	edit g = m.h.b[s..+40] as p_Sleeper
+	let n = g.nregs
+	if n >= 32 or g.state != realm_OVER: return
+	g.obj = m.kept.calls.spent[n]
+	m.kept.calls.spent[n] = s held by m
+// Finds where compiled code can go on with one that the loop has had, if all it needs is as expected.
+fn finds_goer(edit m: Cage, s: u32) -> bool:
+	let pc = high_of(m.h, s, 1)
+	var e: Entry
+	var plain a = 0
+	var plain b = goers(m)
+	let end = b
+	while a < b:
+		let mid = (a + b) / 2
+		goer_at(m, mid, edit e)
+		if e.pc < pc: a = mid + 1
+		else: b = mid
+	while a < end:
+		goer_at(m, a, edit e)
+		if e.pc != pc: break
+		a += 1
+		if is_ready(m, e.need) and all_fit(edit m, s +% 40, e.regs, e.fits, e.n):
+			m.h.b[s +% 32..+4] as u32 = a
+			return true
+	return false
+inline fn emptied(edit h: Heap, plain at, plain n: u32):     // n registers. In pairs, since most functions have so few that asking for more at once takes longer
+	var p = at
+	let end = at +% n *% 8
+	for i in 0..<n / 2:
+		edit two = h.b[p..+16] as u64[2]
+		two[0] = 0
+		two[1] = 0
+		p +%= 16
+	if p != end: h.b[p..+8] as u64 = 0                  // what lies behind them may be another object
+law only_these_are_empty(edit h: Heap, n: u8, seen: u64):
+	for i in 0..<u32(n) + 2: h.b[8192 + u64(i) * 8..+8] as u64 = seen ^ i
+	emptied(edit h, 8200, n)
+	for i in 0..<u32(n) + 2: assert word(h, 8192, i) == (0 if i > 0 and i <= n else seen ^ i)
+// Lets one go on: with a value, an exception, or as if its `yield` were a `return`. If it stops again, `yield` in Run says why. Whoever calls holds s. `sent` is held here until the function
+// has it, and then the function sees to that.
+inline fn gen_run(edit m: Cage, s: u32, sent: u64, plain mode: u32) -> u64:
+	if ask_deep(edit m): return UNDEFINED
+	if is_broken(m) or goers(m) == 0: return gen_loop(edit m, s, sent, mode)
+	if low(m.h, s, 4) == 0 and not finds_goer(edit m, s): return gen_loop(edit m, s, sent, mode)
+	goes_on(edit m, s, mode)
+	let was = m.held()
+	with m.hold(sent): collects(edit m)
+	let x = to_goer(edit m, s, sent, mode)
+	m.drop(was)
+	stops(edit m, s)
+	return x
+fn gen_loop(edit m: Cage, s: u32, sent: u64, plain mode: u32) -> u64:
+	ships
+	let was = m.held()
+	edit g = m.h.b[s..+40] as p_Sleeper
+	let begun = g.kind & i_BEGUN != 0
+	let pc = g.pc
+	let n = g.nregs
+	g.at = 0
+	goes_on(edit m, s, mode)
+	let base = registers(edit m, n, n)
+	handed_on(edit m.h, base, s +% 40, n)
+	var x: u64
+	if mode == realm_GO_THROW: x = thrown_in(edit m, s, sent, pc, base)
+	else:
+		// `pc` is behind the operation that stopped, whose first operand is where the value goes.
+		if begun: set(edit m.h, base +% code_at(m, pc -% 2) *% 8, sent)
+		collects(edit m)
+		x = run(edit m, CODE +% pc *% 2, base, s, UNDEFINED, 0, 0)
+	m.drop(was)
+	stops(edit m, s)
+	return x
+inline fn goes_on(edit m: Cage, s: u32, plain mode: u32):
+	edit g = m.h.b[s..+40] as p_Sleeper
+	g.state = realm_AT_WORK
+	g.kind |= i_BEGUN
+	m.h.b[WORLD +% 40..+4] as u32 = mode
+	edit now = m.h.b[RUN..+248] as Run
+	now.yield = 0
+inline fn stops(edit m: Cage, s: u32):                  // it waits again, or has come to its end
+	edit now = m.h.b[RUN..+248] as Run
+	if now.yield != 0 and now.unwind == 0:
+		m.h.b[s +% 16..+4] as u32 = 0
+		return
+	now.yield = 0
+	m.h.b[s +% 16..+4] as u32 = realm_OVER
+	emptied(edit m.h, s +% 40, high_of(m.h, s, 0))
+fn thrown_in(edit m: Cage, s: u32, x: u64, plain pc, plain base: u32) -> u64:         // the operation that stopped throws x
+	let line = line_of(m, pc)
+	let wrong = throw(edit m, x)
+	edit run_ = m.h.b[RUN..+248] as Run
+	run_.line = plain(line)
+	return from_catch(edit m, pc, base, s)
+
+// ---- From the loop into compiled code
+
+// Behind the code lies a table with a word for each of its places: the number of the first loop there that compiled code can go on with, or 0. And before that, down from the end, what is
+// known about each of these loops.
+record Tried: plain wait, plain misses, plain gave, _: u8
+const CODE_END: u32 = 0xf6000000
+const LOOP_AT: u32 = 0xf5fc0000
+const GAVE_UP = 8
+const FEW_TURNS = 32
+inline fn tried_at(plain i: u32) -> plain u32: return CODE_END -% (i +% 1) *% 4
+inline fn first_at(plain pc: u32) -> plain u32: return LOOP_AT -% (pc +% 1) *% 2
+fn note_loops(edit m: Cage):
+	ships
+	m.kept.calls.loops = 1
+	var e: Entry
+	var plain i = min(loops(m), 0xffff)
+	while i > 0:                                        // the first one of a place is the last one that is noted
+		loop_at(m, i - 1, edit e)
+		m.h.b[first_at(e.pc)..+2] as u16 = u16(i)
+		i -= 1
+// The number of a loop, or 0. The loop of the program is about to go back to its head, at `pc`. If something is in the way it does not look again for a few turns, more each time. A copy
+// that gave up after a few turns, time after time, is only taken if there is no other: what it can't do comes again, and the general copy can.
+pub fn s_loop_at(edit m: Cage, plain pc, plain base: u32) -> u32:
+	if m.kept.calls.loops == 0: note_loops(edit m)
+	let i = u32(m.h.b[first_at(pc)..+2] as u16)
+	if i == 0: return 0
+	edit t = m.h.b[tried_at(i)..+4] as Tried
+	if t.wait != 0:
+		t.wait -= 1
+		return 0
+	var e: Entry
+	var poor = 0
+	var plain k = i
+	let end = min(loops(m), 0xffff)
+	while k <= end:
+		loop_at(m, k - 1, edit e)
+		if e.pc != pc: break
+		if is_ready(m, e.need) and all_fit(edit m, base, e.regs, e.fits, e.n):
+			if m.h.b[tried_at(k) +% 2] < GAVE_UP:
+				m.h.b[tried_at(i) +% 1] = 0
+				return k
+			if poor == 0: poor = k
+		k += 1
+	edit now = m.h.b[tried_at(i)..+4] as Tried
+	if poor != 0 and now.misses >= 6:
+		now.misses = 5
+		return poor
+	if now.misses < 6: now.misses += 1
+	now.wait = u8((u32(1) <<% now.misses) - 1)
+	return 0
+pub fn s_loop_gave(edit m: Cage, plain i: u32, plain turns: u64):      // it came back after so many
+	edit gave = m.h.b[tried_at(i) +% 2]
+	gave = 0 if turns >= FEW_TURNS else min(gave + 1, GAVE_UP)
+
+// ---- A copy that is made for certain objects, against the general one. If the first often gives up, both are timed. How much of the program's time this function needs does not matter:
+// with many small ones it is little for each. The better the first one fared the last time, the longer it takes until the next.
+
+record Slip:                                            // struct Slip in vm.h
+	begun: u64
+	took: u64[2]
+	n: u32
+	calls: u32[2]
+	tries: u32
+	bad, now: u8                                        // bad: 1 if the general copy is better, 2 while both are timed. now: which one does the call that is being timed
+	timing: bool
+	_: u8[5]
+const COLD_CALLS = 8                                    // the first ones do not count, as nothing is where it will be then
+const TIMED_CALLS = 40
+const SLIPS: u32 = 32
+inline fn enough(s: Slip) -> bool: return s.n >= SLIPS << 3 * s.tries
+fn begin_timing(edit s: Slip): s = Slip(begun: s.begun, took: [0, 0], n: 0, calls: [0, 0], tries: s.tries, bad: 2, now: s.now, timing: false)
+pub fn s_slipped(edit s: Slip):                         // it gave up
+	s.n +%= 1
+	if enough(s) and s.bad == 0: begin_timing(edit s)
+inline fn chosen(s: Slip) -> u8:                        // which one is timed next: as if by chance, as long as both need some more
+	let x = (s.calls[0] +% s.calls[1] +% 1) *% 2654435769
+	return 1 if s.calls[0] >= TIMED_CALLS else 0 if s.calls[1] >= TIMED_CALLS else u8((x ^ x >> 15) >> 7 & 1)
+// Which copy does a call: 0 this one, 1 the general one, and 2 and 3 the same if that is timed. Calls in calls belong to the outermost one, and are done by the same copy.
+pub fn s_slip_turn(edit s: Slip) -> u32:
+	if s.bad == 1: return 1
+	if s.bad == 0:                                      // something has another form than it is made for. It can do with that, but not always well
+		s.n +%= 1
+		if not enough(s): return 0
+		begin_timing(edit s)
+	if s.timing: return s.now
+	s.now = chosen(s)
+	s.timing = true
+	s.begun = ticks()
+	return 2 + s.now
+pub fn s_slip_done(edit s: Slip):
+	if s.timing: timed(edit s, ticks() -% s.begun)
+fn timed(edit s: Slip, t: u64):
+	s.timing = false
+	let i = s.now & 1
+	if s.calls[i] >= COLD_CALLS: s.took[i] +%= t
+	s.calls[i] +%= 1
+	if s.calls[0] < TIMED_CALLS or s.calls[1] < TIMED_CALLS: return
+	let own = s.took[0] / (s.calls[0] - COLD_CALLS)
+	let general = s.took[1] / (s.calls[1] - COLD_CALLS)
+	s.bad = u8(s.took[1] < s.took[0] and general <= own)
+	s.n = 0
+	s.tries = min(s.tries + 1, 5)
+// Calls that take `own` ticks by this copy and `general` by the general one: the better one is chosen, and as each of them is asked again and again, it takes 80 calls and no more.
+law the_better_copy_wins(own, general: u16, seed: u32):
+	var s = Slip(begun: 0, took: [0, 0], n: 0, calls: [0, 0], tries: seed % 6, bad: 2, now: 0, timing: false)
+	let tries = s.tries
+	var calls = [u32(0), 0]
+	for i in 0..<2 * TIMED_CALLS:
+		assert s.bad == 2
+		let by = chosen(s)
+		s.now = by | u8(seed >> 16 & 2)                     // 2 and 3 are the same two, for the outermost call
+		s.timing = true
+		timed(edit s, u64(general if by == 1 else own) if calls[by] >= COLD_CALLS else u64(by) * (seed & 1) * 10000000)     // the first ones can take any time
+		calls[by] += 1
+		assert not s.timing
+	assert calls == [TIMED_CALLS, TIMED_CALLS]
+	assert s.bad == u8(general < own) and s.n == 0 and s.tries == min(tries + 1, 5)

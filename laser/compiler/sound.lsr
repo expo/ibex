@@ -1,0 +1,188 @@
+// Is a function in order? For laws about whatever changes one: `law …(edit f: Func)` is given only functions that are (`draw`), and says `sound(f)` in the end.
+use ir
+
+record Place: b: B, at: u32
+fn places(f: Func) -> Place[+]:                         // by value
+	var all = table(f.vals.len, Place(b: NONE, at: 0))
+	for b in f.order:
+		for v, i in f.blocks[b].ins:
+			assert all[v].b == NONE         // it stands only once
+			all[v] = Place(b:, at: i)
+	return all
+fn dominators(f: Func) -> B[+]:                         // by block: the last one that the program always comes through on its way there. NONE for the first
+	var pos = table(f.blocks.len, NONE)
+	var dom = table(f.blocks.len, NONE)
+	for b, i in f.order: pos[b] = i
+	var more = true
+	while more:
+		more = false
+		for b in f.order[1..<f.order.len]:
+			var d = NONE
+			for p in f.blocks[b].preds:
+				if p != f.order[0] and dom[p] == NONE: continue
+				if d == NONE: d = p
+				var q = p
+				while q != d:
+					if pos[q] > pos[d]: q = dom[q]
+					else: d = dom[d]
+			if d != dom[b]: more = true
+			dom[b] = d
+	return dom
+law nothing_goes_around(f: Func):                       // without the block that dominates it, no way leads to a block
+	let dom = dominators(f)
+	for b in f.order[1..<f.order.len]:
+		var walk = walk_in(f)
+		walk.begin()
+		walk.visit(b)
+		while walk.todo.len > 0:
+			for p in f.blocks[walk.todo.pop()].preds:
+				if p != dom[b]: walk.visit(p)
+		assert dom[b] == f.order[0] or walk.seen[f.order[0]] == 0
+fn dominates(dom: B[], a, b: B) -> bool:
+	var d = b
+	while d != NONE:
+		if d == a: return true
+		d = dom[d]
+	return false
+fn is_early(f: Func, made: Place) -> bool:              // before all in its block that can throw?
+	for v in f.blocks[made.b].ins[0..<made.at]:
+		if throws(f, v): return false
+	return true
+fn is_made(f: Func, place: Place[], dom: B[], v: V, b: B, at: u32) -> bool: // is it always when the program gets there?
+	let made = place[v]
+	if made.b == b: return made.at < at
+	if not dominates(dom, made.b, b): return false
+	let caught = f.blocks[made.b].exc
+	if caught == NONE or is_early(f, made): return true
+	var walk = walk_in(f)                           // it isn't if an exception can lead there that comes before it
+	walk.begin()
+	walk.visit(b)
+	while walk.todo.len > 0:
+		let c = walk.todo.pop()
+		if c == caught: return false
+		for p in f.blocks[c].preds:
+			if p != made.b: walk.visit(p)
+	return true
+fn is_ready(f: Func, place: Place[], dom: B[], v: V, b: B, at: u32, to: B) -> bool: // can it be used there, or by a phi in block `to`?
+	var x = v
+	while true:
+		let made = place[x]
+		if is_made(f, place, dom, x, b, at) and (to == NONE or made.b != b or f.blocks[b].exc != to or is_early(f, made)): return true
+		// Behind an exception, a Check that wasn't reached is the value that it asks about.
+		if f.blocks[made.b].exc == NONE or f.vals[x].many == 0: return false
+		match f.vals[x].op:
+			Is, Check: x = f.arg(x, 0)
+			_: return false
+
+fn sound(f: Func):                                      // stops at the first thing that is wrong
+	let place = places(f)
+	let dom = dominators(f)
+	var seen = table(f.blocks.len, false)
+	for b, n in f.order:
+		read x = f.blocks[b]
+		assert not seen[b]
+		seen[b] = true
+		var found = n == 0                      // each comes after one that leads to it
+		for p, i in x.preds:
+			let next = after(f.blocks[p])
+			assert has(next.to[0..<next.many], b) and has(f.order, p) and not has(x.preds[0..<i], p)
+			found = found or p != b and seen[p]
+		assert found
+		let next = after(x)
+		for t in next.to[0..<next.many]: assert has(f.blocks[t].preds, b)
+		var phis = true
+		for v, i in x.ins:
+			read y = f.vals[v]
+			let phi = is_phi(f, v)
+			assert phis or not phi
+			phis = phi
+			for a in f.args[y.from..+y.many]: assert is_ready(f, place, dom, a.v, a.with, NONE, b) if phi else is_ready(f, place, dom, a.v, b, i, NONE)
+			if not phi: continue
+			assert y.many == x.preds.len
+			for p in x.preds: assert from_block(f, v, p) != NONE
+		let on = asked(x.term)
+		assert on == NONE or is_ready(f, place, dom, on, b, NONE, NONE)
+
+fn some_block(given: Func, b, n: u32) -> Block:         // one of n
+	var x = Block(term: Term.Ret(0), exc: NONE)
+	if n == 1: return x
+	read y = given.blocks[b % given.blocks.len]
+	match y.term:
+		Jump(to): x.term = Term.Jump(to % (n - 1) + 1)
+		Br(on, yes, no): x.term = Term.Br(on: 0, yes: yes % (n - 1) + 1, no: no % (n - 1) + 1)
+		Throw: x.term = Term.Throw(0)
+		None, Ret: pass
+	let next = after(x)
+	let to = y.exc % (n - 1) + 1
+	if y.exc % 3 == 0 and not has(next.to[0..<next.many], to): x.exc = to
+	return x
+fn draw(edit f: Func):                                  // what a law is given: any operations, in up to 8 blocks that lead anywhere but to the first
+	let given = take(edit f)
+	let n = given.blocks.len % 8 + 1
+	for b in 0..<n: f.blocks.add(some_block(given, b, n))
+	f.find_order()
+	f.blocks[0].ins.add(f.new(Op.This, [], 0))      // this one can be used everywhere
+	for x in given.vals:
+		let b = x.pos % n
+		let phi = x.op == Op.Phi or x.from % 4 == 0
+		if phi and b == 0: continue
+		let v = f.new(Op.Phi if phi else Op.Check(NONE) if x.from % 4 == 1 else x.op, [], x.pos)
+		f.blocks[b].ins.insert(0 if phi else f.blocks[b].ins.len, v)
+	if given.args.len == 0: f.args.add(plain(0))
+	let place = places(f)
+	let dom = dominators(f)
+	for phis in [false, true]:
+		for b in f.order:
+			for i in 0..<f.blocks[b].ins.len:
+				let v = f.blocks[b].ins[i]
+				if is_phi(f, v) != phis or v == 0: continue
+				var args: Arg[+]
+				if phis:
+					for p in f.blocks[b].preds: args.add(Arg(v: 0, with: p, how: How.Plain))
+				else: args.add_many(v % 3 + 1, plain(0))
+				for edit a, k in args:
+					if given.args.len == 0: break
+					read some = given.args[(v + k) % given.args.len]
+					let w = some.v % f.vals.len
+					if not dominates(dom, place[w].b, a.with if phis else b): continue
+					if not phis: a.how = some.how
+					if is_ready(f, place, dom, w, a.with, NONE, b) if phis else is_ready(f, place, dom, w, b, i, NONE): a.v = w
+				let op = f.vals[v].op
+				put(edit f, v, op, args)
+	if given.args.len == 0: return
+	for b in f.order:
+		let w = given.args[b % given.args.len].v % f.vals.len
+		if asked(f.blocks[b].term) == NONE or not dominates(dom, place[w].b, b) or not is_ready(f, place, dom, w, b, NONE, NONE): continue
+		f.blocks[b].term = asking(f.blocks[b].term, w)
+law what_a_law_is_given_is_sound(f: Func): sound(f)
+law what_is_cut_stays_sound(edit f: Func, which, cut: u32):
+	let b = f.order[which % f.order.len]
+	let all = copy(f.blocks[b].ins)
+	let at = cut % (all.len + 1)
+	if at < all.len and is_phi(f, all[at]): return
+	let behind = f.cut_block(b, at)
+	sound(f)
+	assert f.blocks[b].ins == all[0..<at] and f.blocks[behind].ins == all[at..<all.len]
+law what_is_put_is_there(edit f: Func, which: u32, op: Op, args: Arg[]):
+	let v = which % f.vals.len
+	let was = copy(f)
+	f.put(v, op, args)
+	for x, i in f.vals:
+		read now = f.args[x.from..+x.many]
+		if i == v: assert alike(x.op, op) and now == args
+		else: assert alike(x, was.vals[i]) and now == was.args[x.from..+x.many]
+law what_is_renamed_is_used_no_more(edit f: Func, which: u32):
+	let v = which % f.vals.len
+	if v == 0: return
+	var to: V[+]
+	for x in 0..<f.vals.len: to.add(0 if x == v else x)
+	f.rename(to)
+	sound(f)
+	for a in f.args: assert a.v != v
+	for b in f.order: assert asked(f.blocks[b].term) != v
+law what_leads_elsewhere_stays_sound(edit f: Func, which: u32): // a branch that always goes the same way
+	let b = f.order[which % f.order.len]
+	let Br(on, yes, no) = f.blocks[b].term else: return
+	f.blocks[b].term = Term.Jump(yes)
+	f.find_order()
+	sound(f)

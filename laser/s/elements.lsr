@@ -1,0 +1,291 @@
+// The elements of lists and of typed arrays, in whatever form they lie.
+//
+// A list has one of four forms. PLAIN: values of 64 bits, HOLE where there is nothing. EXTRA: the same, and a dictionary beside them for whatever has a name or is
+// special about an element; elements too far away for the room there are in that dictionary, too. The other two are of compiled programs: a list whose elements are all of
+// one kind, `mem` saying how they lie, and a row (K_ROW), whose places are those of a layout, each with a kind of its own.
+// What puts an element somewhere gives the place where the list is then, as one of a compiled program has to take another form if the element doesn't fit.
+// Nothing here runs anything of the program, and nobody is asked for elements but the list itself.
+use cage
+use heap
+use dict
+use props
+use forms
+use loop
+use maps
+use rows
+use big
+use runtime
+use names
+use objects
+use floats
+use layouts
+use fits
+use loosen
+
+extern fn ask_missed(m: Cage, h, what, name: u32, x: u64): quiet        // for a training run: what didn't fit
+extern fn ask_gap(m: Cage, r: u32): quiet               // the same: a list that has got holes
+
+const FAR = 1000000                                     // a list that grows by more than this keeps what is out there in its dictionary
+
+inline fn row_place(m: Cage, h, i: u32) -> Slot: return slot_at(m, m.kinds[h].slots +% i)       // place i of a row
+inline fn list_long_as(m: Cage, r: u32) -> plain u32:   // how many elements there are
+	read k = m.kinds[head(m, r)]
+	return k.n if k.what == K_ROW else high_of(m.h, r, 0)
+pub fn s_a_get(m: Cage, r, i: u32) -> u64: return element_here(m, r, i)
+pub fn s_a_cap(m: Cage, r: u32) -> u32: return list_cap(m, r)
+fn list_cap(m: Cage, r: u32) -> plain u32:              // how many there is room for among the values
+	let cap = low(m.h, r, 1)
+	return low(m.h, cap, 3) if m.kinds[head(m, r)].form == EXTRA else cap
+inline fn list_end(m: Cage, r, plain n: u32) -> plain u32:   // n, or less for a list with gaps, which has the elements behind that in its dictionary
+	return min(n, list_cap(m, r)) if m.kinds[head(m, r)].form == EXTRA else n
+inline fn at_value(data, plain i: u32) -> u64: return u64(data) + u64(i) * 8
+
+// An element, HOLE if there is none. i: less than there are.
+inline fn element_here(m: Cage, r, plain i: u32) -> u64:
+	let h = head(m, r)
+	return m.h.b[at_value(high_of(m.h, r, 1), i)..+8] as u64 if m.kinds[h].form == PLAIN else element_other(m, r, h, i)
+fn element_other(m: Cage, r, plain h, plain i: u32) -> u64:
+	read k = m.kinds[h]
+	if k.form == EXTRA: return m.h.b[at_value(high_of(m.h, r, 1), i)..+8] as u64 if i < list_cap(m, r) else HOLE
+	if k.what == K_ROW: return slot_value(m.h, r, row_place(m, h, i))       // it can end before the word where a list says where its elements lie
+	return lies(m.h, high_of(m.h, r, 1), i, k.mem) if k.mem != 0 else k.known
+// Whether a list has nothing above it that has elements: its prototype is the usual one, and that and the one above it have none.
+inline fn stands_alone(m: Cage, r: u32) -> bool:
+	if behind(m.h) != 0: return false
+	return m.kinds[head(m, r)].form != EXTRA or proto_word(m.h, low(m.h, r, 1)) & 0xfffffff8 == built(m.h, I_ARRAY)
+fn ruled_elements(m: Cage, r: u32) -> u32:              // F_RO and F_FIX, if they hold for all elements
+	if m.kinds[head(m, r)].form != EXTRA: return 0
+	let x = high_of(m.h, low(m.h, r, 1), 3)
+	return F_RO | F_FIX if x & X_FROZEN != 0 else F_FIX if x & X_SEALED != 0 else 0
+
+pub fn s_list_new(edit m: Cage, cap: u32) -> u32:
+	let r = room(edit m, 16 + u64(cap) * 8)
+	m.h.b[r..+16] as u32[4] = [G_ARR, 0, cap, r +% 16]
+	return r
+
+// Room for so many elements among the values, for the two forms of the interpreter.
+fn list_space(edit m: Cage, r: u32, need: u64):
+	if m.kinds[head(m, r)].form == PLAIN:
+		if need > low(m.h, r, 1): ask_room(edit m, r, u32(need), 8)
+		return
+	let e = low(m.h, r, 1)
+	let cap = low(m.h, e, 3)
+	if need > cap: extra_space(edit m, r, e, cap, max(u64(cap) * 2, need))
+fn extra_space(edit m: Cage, r, e, cap: u32, more: u64):
+	ships
+	if more > 1 << 28:
+		let _ = no_memory()
+		return
+	let p = room(edit m, more * 8)
+	let len = high_of(m.h, r, 0)
+	let n = min(len, cap)
+	m.h.b[u64(p)..+u64(n) * 8] = m.h.b[u64(high_of(m.h, r, 1))..+u64(n) * 8]
+	for edit x in m.h.b[at_value(p, n)..<at_value(p, u32(more))] as u64[]: x = HOLE
+	if len > cap: brought_near(edit m.h, e, p, u32(more))
+	m.h.b[r +% 12..+4] as u32 = p
+	m.h.b[e +% 24..+4] as u32 = u32(more)
+// What was too far away until now may have room among the values, which begin at p.
+fn brought_near(edit heap: Heap, e, p, more: u32):
+	var i = high_of(heap, e, 0)
+	while i > 0:
+		i -= 1
+		let t = entry(heap, e, i)
+		if not is_index(t.key & ~FLAGS) or flags_of(t.key) != 0 or at_of(t.key) >= more: continue
+		heap.b[at_value(p, at_of(t.key))..+8] as u64 = t.val
+		taken_out(edit heap, e, i)
+fn drawn_key(i: u32, k: u8) -> u64: return (HOLE if k & 15 == 15 else text_at(i * 16) if k & 15 == 14 else index((k & 31) * 8 + i)) | flag(0 if k < 128 else k >> 4 & 7)
+law near_or_still_there(edit h: Heap, keys: u8[], more: u8, plain at: u32):    // no two alike: each has a number of its own in its low bits
+	if keys.len > 8 or at >= keys.len: return
+	h.b[4096..+32] as Dict = Dict(hdr: G_EXTRA, len: keys.len, cap: 8, data: Entries(at: 4128), live: keys.len, proto: 0, slot: 0, inner: 0)
+	for k, i in keys: h.b[4128 + i * 16..+16] as Ent = Ent(key: drawn_key(i, k), val: bits(f64(i)))
+	let key = drawn_key(at, keys[at])
+	if is_index(key): h.b[at_value(8192, at_of(key))..+8] as u64 = HOLE
+	brought_near(edit h, 4096, 8192, more)
+	var there = 0
+	for i in 0..<high_of(h, 4096, 0): there += 1 if entry(h, 4096, i) == Ent(key:, val: bits(f64(at))) else 0
+	let near = is_index(key) and flags_of(key) == 0 and at_of(key) < more
+	assert there == (0 if near else 1)
+	if is_index(key): assert h.b[at_value(8192, at_of(key))..+8] as u64 == (bits(f64(at)) if near else HOLE)
+
+inline fn put_last(edit m: Cage, r, n: u32, plain mem: u8, x: u64):     // there is room for it
+	if mem != 0: lay(edit m.h, u64(high_of(m.h, r, 1)) + (u64(n) << shift(mem)), shift(mem), cell(mem, x))
+	m.h.b[r +% 4..+4] as u32 = n +% 1
+pub fn s_list_push(edit m: Cage, r: u32, x: u64) -> u32: return list_push(edit m, r, x)
+fn list_push(edit m: Cage, r: u32, x: u64) -> u32:
+	let h = head(m, r)
+	let k = m.kinds[h]
+	let n = high_of(m.h, r, 0)
+	if k.form == PLAIN or k.form == EXTRA:
+		if n >= low(m.h, r, 1) or k.form == EXTRA: list_space(edit m, r, u64(n) + 1)
+		put_last(edit m, r, n, VALUES, x)
+		return r
+	if k.what == K_ROW or not takes(edit m, k.mine, x, k.fit):
+		if k.what != K_ROW: ask_missed(m, h, 'e', 0, x)
+		return list_push(edit m, loosened(edit m, r), x)
+	push_one(edit m, r, n, k.mem, x)
+	return r
+inline fn push_one(edit m: Cage, r, n: u32, plain mem: u8, x: u64):     // onto a list of a compiled program that takes this
+	if n >= low(m.h, r, 1) and mem != 0: ask_room(edit m, r, n + 1, 1 << shift(mem))
+	put_last(edit m, r, n, mem, x)
+
+pub fn s_list_put(edit m: Cage, r, plain i: u32, x: u64) -> u32: return element_put(edit m, r, i, x)
+fn element_put(edit m: Cage, r, plain i: u32, x: u64) -> u32:   // i: less than there are. x: also HOLE
+	let h = head(m, r)
+	let k = m.kinds[h]
+	if k.form == PLAIN: m.h.b[at_value(high_of(m.h, r, 1), i)..+8] as u64 = x
+	else if k.form == EXTRA:
+		if i < list_cap(m, r): m.h.b[at_value(high_of(m.h, r, 1), i)..+8] as u64 = x
+		else if x == HOLE: forget(edit m, low(m.h, r, 1), index(i))
+		else: s_d_put(edit m, low(m.h, r, 1), index(i), x)
+	else if k.what == K_ROW:
+		let s = row_place(m, h, i)
+		if not takes(edit m, k.mine, x, s.fit): return element_put(edit m, loosened(edit m, r), i, x)
+		lay_down(edit m.h, u64(r) + u64(s.off), s.mem, x)
+	else:
+		if not takes(edit m, k.mine, x, k.fit):
+			ask_missed(m, h, 'e', 0, x)
+			return element_put(edit m, loosened(edit m, r), i, x)
+		if k.mem != 0: lay(edit m.h, u64(high_of(m.h, r, 1)) + (u64(i) << shift(k.mem)), shift(k.mem), cell(k.mem, x))
+	return r
+
+// Makes a list as long as this. The new places are empty.
+pub fn s_list_to(edit m: Cage, r: u32, n: i64) -> u32: return list_to(edit m, r, n)
+fn list_to(edit m: Cage, r0: u32, n: i64) -> u32:
+	let len = list_long_as(m, r0)
+	let k = m.kinds[head(m, r0)]
+	if n > len: ask_gap(m, r0)
+	var r = r0
+	if k.mine != 0:
+		if n > len and n - len < 1000 and k.what == K_ARR and it_fits(edit m, HOLE, k.fit):
+			for _ in 0..<n - len: r = list_push(edit m, r, HOLE)
+			return r
+		if n > len or k.what == K_ROW: r = loosened(edit m, r)
+	if n > len:
+		let have = list_cap(m, r) if m.kinds[head(m, r)].form == EXTRA else len
+		if (n - len > FAR or len > have) and (n > i64(have) * 4 or n > 1 << 26):
+			let _ = extras(edit m, r)                       // the room behind the end can have anything in it
+			empty(edit m, r, len, max(len, list_cap(m, r)))
+		else:
+			list_space(edit m, r, u64(n))
+			empty(edit m, r, len, u32(n))
+	else if m.kinds[head(m, r)].form == EXTRA:
+		let e = low(m.h, r, 1)
+		var i = high_of(m.h, e, 0)
+		while i > 0:
+			i -= 1
+			let key = entry(m.h, e, i).key & ~FLAGS
+			if is_index(key) and at_of(key) >= n: s_d_drop(edit m, e, i)
+	m.h.b[r +% 4..+4] as u32 = u32(n)
+	return r
+inline fn empty(edit m: Cage, r, from, to: u32):
+	let data = high_of(m.h, r, 1)
+	for edit x in m.h.b[at_value(data, from)..<at_value(data, to)] as u64[]: x = HOLE
+
+// ---- What compiled code asks for if it can't do it itself. HOLE: it isn't so easy
+
+inline fn long_now(m: Cage, r: u32) -> u64: return bits(f64(high_of(m.h, r, 0)))
+pub fn s_push_more(edit m: Cage, was: u32, x: u64) -> u64:
+	let to = high_of(m.h, was, 0) if m.kinds[head(m, was)].what == K_FWD else 0         // one that has moved, as `[1, 2]` does when it grows
+	let r = to if to != 0 else was
+	let h = head(m, r)
+	let k = m.kinds[h]
+	if h == G_ARR:
+		let n = high_of(m.h, r, 0)
+		push_one(edit m, r, n, VALUES, x)
+		return long_now(m, r)
+	let n = high_of(m.h, r, 0)
+	if k.mine != 0 and k.what == K_ARR:
+		if not it_fits(edit m, x, k.fit): return HOLE
+		push_one(edit m, r, n, k.mem, x)
+		return long_now(m, r)
+	if h != G_ARRX: return HOLE
+	let d = low(m.h, r, 1)                              // an ordinary list but for what hangs on it
+	read e = m.h.b[d..+32] as Dict
+	if e.inner & (X_LENRO | X_SEALED | X_FROZEN) != 0 or e.proto & 0xfffffff8 != built(m.h, I_ARRAY) or e.proto & F_NOEXT != 0 or n > e.slot or n >= 0xfffffffe: return HOLE
+	if guess(n >= e.slot):
+		list_space(edit m, r, u64(n) + 1)
+		if threw(m): return UNDEFINED
+	put_last(edit m, r, n, VALUES, x)
+	return long_now(m, r)
+pub fn s_at_more(m: Cage, r: u32, x: f64) -> u64:       // at(x)
+	read k = m.kinds[head(m, r)]
+	if k.mine == 0 or k.what != K_ARR: return HOLE
+	let n = f64(high_of(m.h, r, 0))
+	let y = trunc(x) if x == x else 0.0
+	let i = y + n if y < 0 else y
+	return element_here(m, r, u32(i)) if i >= 0 and i < n else UNDEFINED
+pub fn s_set_more(edit m: Cage, r: u32, key, x: u64) -> u64:    // set(key, x)
+	let k = m.kinds[head(m, r)]
+	if k.mine == 0 or k.what != K_MAP or not it_fits(edit m, normal(key), k.key) or not it_fits(edit m, x, k.fit): return HOLE
+	map_set(edit m, Table(at: r), key, x)
+	return text_at(r)
+pub fn s_add_more(edit m: Cage, r: u32, key: u64) -> u64:       // add(key)
+	let k = m.kinds[head(m, r)]
+	if k.mine == 0 or k.what != K_SET or not it_fits(edit m, normal(key), k.key): return HOLE
+	set_add(edit m, Table(at: r), key)
+	return text_at(r)
+
+// ---- Typed arrays. t: which of them, from Int8Array on
+
+const BYTES: u8[12] = [0, 0, 0, 1, 1, 2, 2, 2, 3, 3, 3, 1]      // how far to shift for the place of an element
+inline fn holds_big(t: u8) -> bool: return t == 9 or t == 10
+fn typed_at(edit m: Cage, plain t: u8, data, plain i: u32) -> u64:
+	let at = u64(data) + (u64(i) << BYTES[t & 15])
+	if holds_big(t): return s_big_from_i64(edit m, m.h.b[at..+8] as i64) if t == 9 else s_big_from_u64(edit m, m.h.b[at..+8] as u64)
+	return number_at(m.h, t, at)
+fn number_at(heap: Heap, t: u8, at: u64) -> u64:
+	match t:
+		0: return bits(f64(heap.b[at] as i8))
+		1, 2: return bits(f64(heap.b[at]))
+		3: return bits(f64(heap.b[at..+2] as i16))
+		4: return bits(f64(heap.b[at..+2] as u16))
+		5: return bits(f64(heap.b[at..+4] as i32))
+		6: return bits(f64(heap.b[at..+4] as u32))
+		7: return number_value(f64(heap.b[at..+4] as f32))
+		8: return number_value(heap.b[at..+8] as f64)
+		_: return number_value(of_bits16(heap.b[at..+2] as u16))
+fn typed_put(edit m: Cage, plain t: u8, data, plain i: u32, y: u64):    // y: a number, or a big integer for the two kinds that hold those
+	let at = u64(data) + (u64(i) << BYTES[t & 15])
+	if holds_big(t): m.h.b[at..+8] as u64 = s_big_u64(m, at_of(y))
+	else: number_put(edit m.h, t, at, of_bits(y))
+fn number_put(edit heap: Heap, t: u8, at: u64, x: f64):
+	match t:
+		0, 1: heap.b[at] = u8(js_i32(x) & 255)
+		2: heap.b[at] = clamped(x)
+		3, 4: heap.b[at..+2] as u16 = u16(js_i32(x) & 65535)
+		5, 6: heap.b[at..+4] as i32 = js_i32(x)
+		7: heap.b[at..+4] as f32 = f32(x)
+		8: heap.b[at..+8] as f64 = x
+		_: heap.b[at..+2] as u16 = bits16_of(x)
+inline fn clamped(x: f64) -> u8:                        // to 0 … 255, and halves to the even one
+	if not (x > 0): return 0
+	if x >= 255: return 255
+	let y = floor(x + 0.5)                              // too far for one half above an even number, and for what the sum has rounded up to one
+	return u8(y - 1 if y - x > 0.5 or y - x == 0.5 and u32(y) & 1 == 1 else y)
+law clamped_to_the_nearest(x: f64, near: u8, how: u8):  // also what lies halfway, and right beside that
+	let half = f64(near) + 0.5
+	let y = half if how & 3 == 0 else of_bits(bits(half) + 1) if how & 3 == 1 else of_bits(bits(half) - 1) if how & 3 == 2 else x
+	let c = f64(clamped(y))
+	if not (y > 0): assert c == 0
+	else if y >= 255: assert c == 255
+	else: assert abs(c - y) < 0.5 or abs(c - y) == 0.5 and u32(c) & 1 == 0
+law put_there_and_nowhere_else(edit h: Heap, t: u8, x: f64, n: i32, whole: bool):
+	let kind = t % 12
+	if holds_big(kind): return
+	let y = f64(n) if whole else x
+	let size = u64(1) << BYTES[kind]
+	for edit c in h.b[4096..+32]: c = 0x5a
+	number_put(edit h, kind, 4104, y)
+	for i in 0..<32: assert h.b[4096 + u64(i)] == 0x5a or i >= 8 and i < 8 + size
+	let z = number_at(h, kind, 4104)
+	assert number(z)                                    // a NaN of any kind is none of the values that mean something else
+	number_put(edit h, kind, 4112, of_bits(z))
+	assert number_at(h, kind, 4112) == z
+	if whole and kind < 7 and kind != 2:
+		let turns_ = (of_bits(z) - y) / (256.0 if size == 1 else 65536.0 if size == 2 else 4294967296.0)
+		assert turns_ == trunc(turns_)
+	if whole and (kind == 8 or kind == 11 and abs(y) <= 2048): assert of_bits(z) == y
+	if whole and kind == 2: assert of_bits(z) == (0.0 if y < 0 else 255.0 if y > 255 else y)
+	if kind == 7 and y == y: assert of_bits(z) == f64(f32(y))
+pub fn s_ta_at(edit m: Cage, t: u8, data, i: u32) -> u64: return typed_at(edit m, t, data, i)
+pub fn s_ta_to(edit m: Cage, t: u8, data, i: u32, y: u64): typed_put(edit m, t, data, i, y)

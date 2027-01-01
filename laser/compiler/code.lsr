@@ -1,0 +1,727 @@
+// Bytecode for the interpreter, from the program in SSA form and without looking at any type.
+use ir
+use lists
+use image
+use flow
+use grow
+use plan
+use bits
+use map
+use sort
+use text
+
+// Where the constants of a program lie in the heap, and what the places in its code remember, 8 and 24 bytes each: the bytecode names them by where they are. KS_AT and CACHES_AT in rt.h.
+const KS_AT = 0xf6000000
+const CACHES_AT = 0xf0000000
+const SPREAD = 0x8000                                   // marks an argument or element that is spread. Registers stay below it
+const TAGR: u64 = 0xfffa000000000000
+const TAGB: u64 = 0xfffb000000000000
+const HOLE: u64 = 0xfffc000000000000
+const MANY = 0x10000
+const NOBODY: u16 = 0xffff                              // no register, for whoever reads the code
+
+record Line: at, line: u32
+record Handler: from, to, at: u32                       // exceptions from here to there are caught at `at`
+record Made:                                            // a function
+	entry, regs: u32
+	taken: u32                                      // if a call can put the arguments right into the first registers: how many words from its entry it goes on after it has fetched them. Else NONE
+record Code:
+	code: u16[+]
+	start: u32                                      // where the last instruction begins
+	image: Image
+	ks: Map[u64, bool]                              // what is written in the program, each once
+	lines: Line[+]                                  // the line of each piece of code that starts another one
+	line_from, line_to: u32                         // where the last one starts in the source, and the next one
+	handlers: Handler[+]
+	funcs: Made[+]
+	caches: u32
+	asks: u32                                       // how many arguments the function at hand has fetched, and MANY for a list of them
+	known: Known
+	fuse: bool                                      // several operations can become one instruction. Not in a function that compiled code can hand over in, between any two of its operations
+	joins: bool                                     // texts grow in cells and globals. Not if compiled code does that by itself
+	hot: bool                                       // loops say which registers matter where they start
+	kinds: u32[+]                                   // which kinds of objects the places in a function make, by value. If that is empty all make `kind`, which is 0 if nobody knows
+	kind: u32
+	places: Places[+]                               // where everything is, if `keeps`
+	keeps: bool
+	trains: bool                                    // a training run sees what each operation gives: with a NOTE behind it, a NOTED before whatever sets a property, and NOTEF to make a function
+	notes: u32
+	watch: u8[+]                                    // for each of those: the end of the operation, the register, the function, the value, and if the names of its properties are of interest
+record Places:                                          // of a function
+	from, to: u32[+]                                // by value: where its operation starts and ends
+	blocks: u32[+]
+record Hole:                                            // a place in the code that says how far it is to a block
+	at, start: u32                                  // `start` is where its instruction begins
+	to: B
+	only: bool                                      // its instruction is a JMP
+record Layout:                                          // of the function at hand
+	order: B[+]
+	leads: B[+]                                     // by block: itself, or if it does nothing the one that it leads to
+	pos, place: u32[+]                              // by block: its number in `order`, and where it is in the code
+	led: bool[+]                                    // by block: a comparison that an earlier SWITCH leads to
+	holes, tables: Hole[+]                          // those in a SWITCH are filled in last
+	steps: u32[+]                                   // where the code has an ITSTEP
+record Move: to, from: u16
+
+fn op(edit c: Code, n: Ins, with: u16[]):
+	c.start = c.code.len
+	c.code.add(u16(u32(n)))
+	c.code.add_all(with)
+fn low(x: u32) -> u16: return u16(x & 0xffff)
+fn wide(edit c: Code, x: u32): c.code.add_all([low(x), low(x >> 16)])
+fn kind_of(c: Code, v: V) -> u32: return c.kind if c.kinds.len == 0 else c.kinds[v]
+fn cache(edit c: Code):
+	c.caches += 1
+	c.wide(CACHES_AT + c.caches * 24)
+fn constant(edit c: Code, x: u64): c.wide(KS_AT + c.ks.entry(x) * 8)
+fn load(edit c: Code, to: u16, x: u64):
+	c.op(Ins.K, [to])
+	c.constant(x)
+fn as_written(edit c: Code, p: Program, op: Op) -> u64: // what is written in the program, as the interpreter has it
+	match op:
+		Undef(hole): return HOLE if hole else TAGR
+		Null: return TAGR | 1
+		Bool(is): return TAGB | u64(is)
+		Num(x): return bits(x)
+		Str(name): return TAGR | c.image.name(p, name)
+		_: assert false
+fn say(edit c: Code, n: Ins, f: Func, s: Flow, v: V):   // an instruction with nothing but the registers of what it uses
+	c.op(n, [])
+	for a in f.args[f.vals[v].from..+f.vals[v].many]: c.code.add(s.reg(a.v))
+fn give(edit c: Code, n: Ins, f: Func, s: Flow, v: V):  // the same, and first the register for what it gives
+	c.op(n, [s.reg(v)])
+	for a in f.args[f.vals[v].from..+f.vals[v].many]: c.code.add(s.reg(a.v))
+fn list(edit c: Code, f: Func, s: Flow, v: V, from: u32): // what it uses from there on: how many, and each
+	let many = f.vals[v].many - from
+	c.code.add(u16(many))
+	for a in f.args[f.vals[v].from + from..+many]: c.code.add(s.reg(a.v) | (SPREAD if a.how == How.Spread else 0))
+
+const BIN_INS: Ins[22] = [Ins.ADD, Ins.SUB, Ins.MUL, Ins.DIV, Ins.MOD, Ins.POW, Ins.AND, Ins.OR, Ins.XOR, Ins.SHL, Ins.SHR, Ins.USHR,
+	Ins.LT, Ins.LE, Ins.GT, Ins.GE, Ins.EQ, Ins.NE, Ins.SEQ, Ins.SNE, Ins.HAS, Ins.INSTOF]
+const BIN_K: Ins[12] = [Ins.ADDK, Ins.SUBK, Ins.MULK, Ins.DIVK, Ins.MODK, Ins.NOP, Ins.ANDK, Ins.ORK, Ins.XORK, Ins.SHLK, Ins.SHRK, Ins.USHRK]
+const UN_INS: Ins[7] = [Ins.NEG, Ins.PLUS, Ins.NOT, Ins.BITNOT, Ins.TYPEOF, Ins.STR, Ins.NUMERIC]
+// The jumps for Lt, Le, Gt and Ge: if so, if not, and both with something written in the program
+const LESS: Ins[4][4] = [[Ins.JLT, Ins.JNLT, Ins.JLTK, Ins.JNLTK], [Ins.JLE, Ins.JNLE, Ins.JLEK, Ins.JNLEK], [Ins.JGT, Ins.JNGT, Ins.JGTK, Ins.JNGTK], [Ins.JGE, Ins.JNGE, Ins.JGEK, Ins.JNGEK]]
+
+// ---- one operation
+
+fn together(edit c: Code, p: Program, f: Func, s: Flow, plan: Plan, v: V) -> bool: // one that does what others would have done for it. False if it isn't
+	if plan.of[v].step:
+		c.op(Ins.INC, [s.reg(v), s.reg(f.arg(f.arg(v, 0), 0)), step(f, v)])
+		return true
+	if not plan.of[v].right: return false
+	match f.vals[v].op:
+		Bin(how):
+			let k = c.as_written(p, f.vals[s.root(f.arg(v, 1))].op)
+			c.op(BIN_K[u32(how)], [s.reg(v), s.reg(f.arg(v, 0))])
+			c.constant(k)
+		_:
+			c.op(Ins.CALLU, [s.reg(v), s.reg(f.arg(v, 0))])
+			c.wide(c.kind_of(v))
+			c.list(f, s, v, 2)
+	return true
+fn checks_itself(f: Func, s: Flow, v: V, rest: V[]) -> bool: // does an operation that comes right after a check of an object say the same itself?
+	for n in rest:
+		match f.vals[n].op:
+			Get, GetI, Set, SetI, Del, IterOpen, Take: return f.arg(n, 0) == v
+			Is: pass
+			_:
+				if s.of[n].needed: return false
+	return false
+fn is_flat(f: Func, p: Program, v: V) -> bool:          // names that are written down and all differ: nothing has to be searched for
+	read x = f.vals[v]
+	if not all_plain(f, v): return false
+	var seen: Map[Name, bool]
+	for a in f.args[x.from..+x.many]:
+		read name = p.names.entries[a.with].key
+		if name.len > 0 and name[0] >= '0' and name[0] <= '9': return false
+		seen.set(a.with, true)
+	return seen.entries.len == x.many
+fn one(edit c: Code, p: Program, id: F, f: Func, s: Flow, v: V, rest: V[]):
+	read x = f.vals[v]
+	let d = s.reg(v)
+	let a = s.reg(f.arg(v, 0)) if x.many > 0 else 0
+	let b = s.reg(f.arg(v, 1)) if x.many > 1 else 0
+	match x.op:
+		Phi, Is, Try: pass
+		Undef, Null, Bool, Num, Str: c.load(d, c.as_written(p, x.op))
+		BigInt(digits): c.load(d, TAGR | c.image.big(p.names.entries[digits].key))
+		Native(name):
+			c.op(Ins.GLOBAL, [d])
+			c.wide(c.image.name(p, name))
+			c.cache()
+		Regex(text, flags):
+			c.op(Ins.REGEX, [d])
+			c.wide(c.image.name(p, text))
+			c.wide(c.image.name(p, flags))
+			c.wide(c.kind_of(v))
+		Template(n):
+			c.op(Ins.TEMPL, [d])
+			c.wide(n)
+		Param(n):
+			c.asks += 1
+			c.op(Ins.PARAM, [d, u16(n)])
+		Rest(from):
+			c.asks += MANY
+			c.op(Ins.REST, [d, u16(from)])
+			c.wide(c.kind_of(v))
+		This: c.op(Ins.THIS, [d])
+		Callee: c.op(Ins.CALLEE, [d])
+		Cap(n): c.op(Ins.CAP, [d, u16(n)])
+		Args:
+			c.asks += MANY
+			c.op(Ins.ARGS, [d])
+		Argc:
+			c.asks += MANY
+			c.op(Ins.ARGC, [d])
+		ArgAt:
+			c.op(Ins.ARGAT, [d, a])
+			c.list(f, s, v, 1)
+		Active: c.op(Ins.ENTRY, [d, 0])
+		Home: c.op(Ins.ENTRY, [d, 1])
+		Newt: c.op(Ins.ENTRY, [d, 2])
+		Check(sought):
+			if sought != NONE:
+				c.op(Ins.CHECKN, [a])
+				c.wide(c.image.name(p, sought))
+			else if not checks_itself(f, s, v, rest): c.op(Ins.CHECK, [a])
+		Bin(how):
+			let by = step(f, v)
+			if c.joins and s.of[v].join != NONE: pass
+			else if s.of[v].grows: c.op(Ins.GROW, [d, a, b])
+			else if by != 0: c.op(Ins.INC, [d, a, by])
+			else: c.op(BIN_INS[u32(how)], [d, a, b])
+		Un(how): c.op(UN_INS[u32(how)], [d, a])
+		Cat:
+			c.op(Ins.CAT, [d])
+			c.list(f, s, v, 0)
+		IsFn: assert false                      // only a jump asks that
+		TypeofGlobal(name):
+			c.op(Ins.GTYPE, [d])
+			c.wide(c.image.name(p, name))
+		SetGlobal(name):
+			c.op(Ins.GPUT, [a])
+			c.wide(c.image.name(p, name))
+		GGet(g):
+			if c.joins and s.of[v].join != NONE: c.op(Ins.GPEEK, [d, u16(g), s.joins[s.of[v].join].len])
+			else: c.op(Ins.GGET, [d, u16(g)])
+		GSet(g, unset):
+			if c.joins and s.of[v].join != NONE:
+				read j = s.joins[s.of[v].join]
+				c.op(Ins.GJOIN, [u16(g), s.reg(j.old), j.len, s.reg(j.x)])
+			else: c.op(Ins.GSET if unset == SURE else Ins.GSETT, [u16(g), a])
+		NewCell:
+			c.op(Ins.CELL, [d, a])
+			c.wide(c.kind_of(v))
+		CGet(unset):
+			if c.joins and s.of[v].join != NONE:
+				c.op(Ins.CPEEK, [d, a, s.joins[s.of[v].join].len])
+				c.wide(NO_THIS if unset == SURE else c.image.name(p, unset))
+			else if unset == SURE: c.op(Ins.CGET, [d, a])
+			else:
+				c.op(Ins.CGETT, [d, a])
+				c.wide(c.image.name(p, unset))
+		CSet(unset):
+			if c.joins and s.of[v].join != NONE:
+				read j = s.joins[s.of[v].join]
+				c.op(Ins.CJOIN, [a, s.reg(j.old), j.len, s.reg(j.x)])
+			else if unset == SURE: c.op(Ins.CSET, [a, b])
+			else:
+				c.op(Ins.CSETT, [a, b])
+				c.wide(c.image.name(p, unset))
+		Early(unset):
+			c.op(Ins.EARLY, [a])
+			c.wide(c.image.name(p, unset))
+		Const: c.op(Ins.RDONLY, [])
+		SetThis: c.op(Ins.SETTHIS, [a, b])
+		Get(name):
+			if name == c.known.length:
+				c.op(Ins.LEN, [d, a])
+				return
+			let text = c.image.name(p, name)
+			let mark = c.image.brand_of(p, name)
+			c.op(Ins.GET if mark == 0 else Ins.GETP, [d, a])
+			c.wide(text)
+			c.cache()
+			if mark != 0: c.wide(mark)
+		Set(name):
+			let text = c.image.name(p, name)
+			let mark = c.image.brand_of(p, name)
+			if mark != 0:
+				c.op(Ins.SETP, [a, b])
+				c.wide(text)
+				c.wide(mark)
+				return
+			if c.trains:
+				c.op(Ins.NOTED, [a, b, NOBODY])
+				c.wide(text)
+			c.op(Ins.SET, [a, b])
+			c.wide(text)
+			c.cache()
+		Del(name):
+			c.op(Ins.DEL, [d, a])
+			c.wide(c.image.name(p, name))
+		GetI: c.give(Ins.GETI, f, s, v)
+		SetI:
+			if c.trains:
+				c.op(Ins.NOTED, [a, s.reg(f.arg(v, 2)), b])
+				c.wide(0)
+			c.say(Ins.SETI, f, s, v)
+		DelAt: c.give(Ins.DELI, f, s, v)
+		Def(name):
+			c.op(Ins.DEF, [a, 0])
+			c.wide(c.image.name(p, name))
+			c.code.add(b)
+		DefAt: c.op(Ins.DEF, [a, 1, b, 0, s.reg(f.arg(v, 2))])
+		HasPrivate(name):
+			let text = c.image.name(p, name)
+			let mark = c.image.brand_of(p, name)
+			c.op(Ins.HASP, [d, a])
+			c.wide(text)
+			c.wide(text if mark == 0 else mark)
+		Key: c.op(Ins.KEY, [d, a])
+		Brand(class):
+			c.op(Ins.BRAND, [a, b])
+			c.wide(c.image.brand(class))
+		Obj:
+			if is_flat(f, p, v):
+				c.op(Ins.OBJN, [d])
+				c.wide(c.kind_of(v))
+				c.cache()
+				c.code.add(u16(x.many))
+				for part in f.args[x.from..+x.many]:
+					c.wide(c.image.name(p, part.with))
+					c.code.add(s.reg(part.v))
+			else:
+				c.op(Ins.OBJ, [d])
+				c.wide(c.kind_of(v))
+				c.parts(p, f, s, v, false)
+		Lit:
+			c.op(Ins.LIT, [d])
+			c.parts(p, f, s, v, true)
+		Arr, Holey:
+			c.op(Ins.ARR, [d])
+			c.wide(c.kind_of(v))
+			c.list(f, s, v, 0)
+		Omit:
+			c.op(Ins.OMIT, [d, a])
+			c.wide(c.kind_of(v))
+			c.list(f, s, v, 1)
+		CopyIn:
+			c.op(Ins.COPYIN, [d, a, b])
+			c.list(f, s, v, 2)
+		Fun(g):
+			c.op(Ins.NOTEF if c.trains else Ins.FUN, [d])
+			c.wide(g)
+			c.list(f, s, v, 0)
+		Class(class, heir):
+			c.op(Ins.CLASS, [d, u16(class), a if heir else NOBODY])
+			c.list(f, s, v, u32(heir))
+		Call:
+			c.op(Ins.APPLY if applies(f, v) else Ins.CALL if all_plain(f, v) else Ins.CALLS, [d, a, b])
+			c.wide(c.kind_of(v))
+			c.list(f, s, v, 2)
+		New:
+			c.op(Ins.NEW if c.trains or not all_plain(f, v) else Ins.NEWA, [d, a])
+			c.wide(c.kind_of(v))
+			c.list(f, s, v, 1)
+		SuperCall(class, own, all):
+			c.op(Ins.SUPERCALL, [d, a, b, s.reg(f.arg(v, 2)), u16(class), u16(own) | u16(all) << 1])
+			c.wide(c.kind_of(v))
+			c.list(f, s, v, 3)
+		Super(class, name): c.op(Ins.SUPERGET, [d, a, b, s.reg(f.arg(v, 2)), u16(class), 0])
+		SuperFixed(class, name): c.op(Ins.SUPERGET, [d, a, b, s.reg(f.arg(v, 2)), u16(class), 1])
+		SuperGet(class, fixed): c.op(Ins.SUPERGET, [d, a, b, s.reg(f.arg(v, 2)), u16(class), u16(fixed)])
+		SuperSet(class, fixed): c.op(Ins.SUPERSET, [a, b, s.reg(f.arg(v, 2)), s.reg(f.arg(v, 3)), u16(class), u16(fixed)])
+		ArgCut(from):
+			c.op(Ins.ARGCUT, [d, a, b, s.reg(f.arg(v, 2)), s.reg(f.arg(v, 3)), u16(from)])
+			c.wide(c.kind_of(v))
+			c.list(f, s, v, 4)
+		Settled(n):
+			c.give(Ins.SETTLED, f, s, v)
+			c.code.add(u16(n))
+		Take(n):
+			c.op(Ins.TAKE, [d, a])
+			c.wide(c.kind_of(v))
+			c.wide(n)
+		IterOpen: c.op(Ins.ITOPEN, [d, a])
+		IterStep: c.op(Ins.ITSTEP, [d, a, b])
+		IterMore: c.op(Ins.ITMORE, [d, a, b])
+		IterAt:
+			c.op(Ins.ITAT, [d, a, b])
+			c.wide(c.kind_of(v))
+		IterNext: c.op(Ins.ITNEXT, [d, a, b])
+		IterClose(quiet): c.op(Ins.ITCLOSE, [a, u16(quiet)])
+		ForIn:
+			c.op(Ins.FORIN, [d, a])
+			c.wide(c.kind_of(v))
+		Still: c.op(Ins.STILL, [d, a, b])
+		Pairs: c.op(Ins.PAIRS, [d, a])
+		StepOver: c.op(Ins.STEPOVER, [d, a])
+		Step(n):
+			c.op(Ins.STEP, [d, a])
+			c.wide(n)
+		Steps(n):
+			c.op(Ins.STEPS, [d, a])
+			c.wide(n)
+		AsyncIter: c.op(Ins.AITER, [d, a])
+		IterRec: c.op(Ins.ITREC, [d, a])
+		IterCall(what): c.op(Ins.ITCALL, [d, a, u16(what), b])
+		Missing: c.op(Ins.MISSING, [d, a])
+		IterRes: c.op(Ins.ITRES, [a])
+		Caught: c.op(Ins.CAUGHT, [d])
+		Gen(kind):
+			c.op(Ins.GEN, [u16(kind)])
+			c.wide(id)
+			c.code.add(a)
+		Yield(plain): c.op(Ins.YIELD, [3 if plain else 1, d, a])
+		Resumed: c.op(Ins.RESUMED, [d])
+		Await: c.op(Ins.AWAIT, [d, a])
+		Unsup(why):
+			c.op(Ins.UNSUP, [])
+			c.wide(c.image.name(p, why))
+fn parts(edit c: Code, p: Program, f: Func, s: Flow, v: V, lit: bool): // of an object: how many, and for each what it is, its name and its value
+	let at = c.code.len
+	c.code.add(0)
+	var many = 0
+	var named = 0                                   // how the name is given, if it is a value
+	var key: u16 = 0
+	for a in f.args[f.vals[v].from..+f.vals[v].many]:
+		if a.how == How.Key or a.how == How.Naming:
+			named = 1 if a.how == How.Key else 2
+			key = s.reg(a.v)
+			continue
+		var kind = 0
+		match a.how:
+			Method: kind = 1
+			Get: kind = 2
+			Set: kind = 3
+			Spread: kind = 4
+			Proto: kind = 5
+			_: pass
+		if lit: c.code.add_all([u16(kind), u16(named)])
+		else: c.code.add(u16(2 if kind == 4 else named * 2 - 1 if named > 0 else 0))
+		if a.with != NONE: c.wide(c.image.name(p, a.with))
+		else: c.code.add_all([key if named > 0 else 0, 0])
+		c.code.add(s.reg(a.v))
+		named = 0
+		many += 1
+	c.code[at] = u16(many)
+
+// ---- one function
+
+fn layout_of(f: Func, s: Flow, plan: Plan, fuse: bool) -> Layout:
+	var l = Layout(leads: table(f.blocks.len, 0), pos: table(f.blocks.len, NONE), place: table(f.blocks.len, NONE), led: table(f.blocks.len, false))
+	for edit b, i in l.leads: b = i
+	if fuse: l.skip_empty(f, s, plan)
+	for b in f.order:
+		if l.leads[b] != b: continue
+		l.pos[b] = l.order.len
+		l.order.add(b)
+	return l
+fn skip_empty(edit l: Layout, f: Func, s: Flow, plan: Plan): // blocks that do nothing but lead to one further on, as after the first half of `a || b`. Whoever leads there goes right to where they lead
+	var caught = table(f.blocks.len, false)
+	for b, i in f.order:
+		l.pos[b] = i
+		if f.blocks[b].exc != NONE: caught[f.blocks[b].exc] = true
+	for i in 1..<f.order.len:
+		let b = f.order[f.order.len - i]
+		let Jump(next) = f.blocks[b].term else: continue
+		if l.pos[next] <= l.pos[b] or caught[b] or works(f, s, plan, b) or moves(f, s, b, next).len > 0: continue
+		// Someone who gets there in both ways can bring different things.
+		var both = false
+		for p in f.blocks[b].preds:
+			for q in f.blocks[l.leads[next]].preds: both = both or p == q
+		if not both: l.leads[b] = l.leads[next]
+fn works(f: Func, s: Flow, plan: Plan, b: B) -> bool:   // is there any code for what is in it?
+	for v in f.blocks[b].ins:
+		if s.of[v].shut or s.of[v].needed and not plan.of[v].gone and not is_fact(f, v): return true
+	return false
+fn moves(f: Func, s: Flow, from, to: B) -> Move[+]:     // what goes from one register to another on this way
+	var all: Move[+]
+	for v in f.blocks[to].ins:
+		if not is_phi(f, v): break
+		let x = from_block(f, v, from)          // NONE behind a block that was left out: there is nothing to move then
+		if x == NONE or not s.of[v].used: continue
+		let m = Move(to: s.reg(v), from: s.reg(x))
+		if m.to != m.from: all.add(m)
+	return all
+fn move_all(edit c: Code, all: Move[]):
+	if all.len == 1: c.op(Ins.MOV, [all[0].to, all[0].from])
+	if all.len < 2: return
+	c.op(Ins.MOVS, [u16(all.len)])
+	c.code.add_all(all as u16[])
+
+fn patch(edit c: Code, h: Hole, to: u32):               // a jump says how many bytes it is from the start of its instruction to the place where it goes
+	let far = (to -% h.start) *% 2
+	c.code[h.at] = low(far)
+	c.code[h.at + 1] = low(far >> 16)
+fn leads(c: Code, start, at: u32) -> u32:
+	let far = u32(c.code[at + 1]) << 16 | c.code[at]
+	return start +% (far >> 1 | far & 0x80000000)   // half of it, and it may be negative
+fn jump(edit c: Code, n: Ins, with: u16[]) -> Hole:     // one whose way isn't known yet
+	c.op(n, with)
+	c.wide(0)
+	return Hole(at: c.code.len - 2, start: c.start, to: 0, only: false)
+
+fn function(edit c: Code, p: Program, id: F, s: Flow, plan: Plan):
+	read f = p.funcs[id]
+	assert s.regs < SPREAD
+	let entry = c.code.len
+	let caught = c.handlers.len
+	c.asks = 0
+	var l = layout_of(f, s, plan, c.fuse)
+	if c.keeps: c.places.add(Places(from: table(f.vals.len, NONE), to: table(f.vals.len, NONE), blocks: table(f.blocks.len, NONE)))
+	for b, i in l.order:
+		l.place[b] = c.code.len
+		if c.keeps: c.places[id].blocks[b] = c.code.len
+		c.operations(p, id, f, s, plan, b, edit l.steps)
+		match f.blocks[b].term:
+			None: assert false
+			Jump(to): c.edge(edit l, f, s, i, l.leads[to])
+			Br(on, yes, no): c.branch(edit l, p, f, s, plan, i, l.leads[yes], l.leads[no])
+			Ret(x):
+				if not c.fuse or not written(f, s, x): c.op(Ins.RET, [s.reg(x)])
+				else:
+					let k = c.as_written(p, f.vals[s.root(x)].op)
+					c.op(Ins.RETK, [])
+					c.constant(k)
+			Throw(x): c.op(Ins.THROW, [s.reg(x)])
+		if f.blocks[b].exc != NONE: c.handlers.add(Handler(from: l.place[b], to: c.code.len, at: b))
+	c.catch(f, s, l.place, caught)
+	l.holes.add_all(l.tables)
+	var again = false                               // does anything lead back to the start?
+	for h in l.holes:
+		c.patch(h, l.place[h.to])
+		again = again or h.to == f.order[0]
+	if c.fuse: c.shorten(l)
+	c.funcs.add(Made(entry:, regs: s.regs, taken: NONE if not c.fuse or again else c.taken(f, entry)))
+fn alone(edit c: Code, p: Program, id: F, s: Flow, v: V, used: bool) -> u32: // one operation, which gives its result back. Says where that is
+	let start = c.code.len
+	c.lines.add(Line(at: start, line: line_in_file(p, p.funcs[id].vals[v].pos)))
+	c.one(p, id, p.funcs[id], s, v, [])
+	if not used: c.load(0, TAGR)
+	c.op(Ins.RET, [s.reg(v) if used else 0])
+	return start
+fn new_line(edit c: Code, p: Program, pos: u32):
+	let n = lines_to(p, pos)
+	c.line_from = p.lines[n - 1] if n > 0 else 0
+	c.line_to = p.lines[n] if n < p.lines.len else NONE
+	if p.starts.len > 0:                            // the last line of a file ends where the next one starts
+		let k = file_at(p, pos)
+		c.line_from = max(c.line_from, p.starts[2 * k])
+		if 2 * k + 2 < p.starts.len: c.line_to = min(c.line_to, p.starts[2 * k + 2])
+	c.lines.add(Line(at: c.code.len, line: line_in_file(p, pos)))
+fn operations(edit c: Code, p: Program, id: F, f: Func, s: Flow, plan: Plan, b: B, edit steps: u32[+]):
+	read ins = f.blocks[b].ins
+	var done = 0                                    // so many of the next ones are in a CAPS
+	for v, i in ins:
+		read h = s.of[v]
+		let from = c.code.len
+		let pos = f.vals[v].pos
+		if pos < c.line_from or pos >= c.line_to: c.new_line(p, pos)
+		if h.needed and not plan.of[v].gone:
+			if done > 0: done -= 1
+			else:
+				if c.fuse: done = c.captured(f, s, plan, ins[i..<ins.len])
+				if done > 0: done -= 1
+				else if not c.together(p, f, s, plan, v): c.one(p, id, f, s, v, ins[i + 1..<ins.len])
+		if f.vals[v].op == Op.IterStep and c.code.len > from: steps.add(from)
+		if c.keeps:
+			c.places[id].from[v] = from
+			c.places[id].to[v] = c.code.len
+		if c.trains and c.code.len > from: c.note(f, s, id, v)
+		if h.shut and h.needed: c.op(Ins.SHUT, [s.reg(v)])
+fn captured(edit c: Code, f: Func, s: Flow, plan: Plan, ins: V[]) -> u32: // fetches several captured variables at once, if that is what comes next, and says how many
+	let Cap(first) = f.vals[ins[0]].op else: return 0
+	var l: u16[+]
+	for v in ins:
+		if not s.of[v].needed or plan.of[v].gone: continue
+		let Cap(n) = f.vals[v].op else: break
+		l.add_all([s.reg(v), u16(n)])
+	if l.len == 2: return 0
+	c.op(Ins.CAPS, [u16(l.len / 2)])
+	c.code.add_all(l)
+	return l.len / 2
+fn note(edit c: Code, f: Func, s: Flow, id: F, v: V):   // for a training run: which place this is, and what is there
+	read x = f.vals[v]
+	var copies = false                              // an object that starts with what others have
+	if x.op == Op.Obj:
+		for a in f.args[x.from..+x.many]: copies = copies or a.how == How.Spread
+	for n in [c.code.len, u32(s.reg(v) if is_used(f, s, v) else NOBODY), id, v]:
+		c.watch.add_number(n)
+		c.watch.add(' ')
+	c.watch.add_number(u32(copies))
+	c.watch.add('\n')
+	c.notes += 1
+	c.op(Ins.NOTE, [])
+	c.wide(c.notes)
+
+fn edge(edit c: Code, edit l: Layout, f: Func, s: Flow, i: u32, to: B): // from the end of one block to another
+	c.move_all(moves(f, s, l.order[i], to))
+	let back = l.pos[to] <= i
+	if l.pos[to] == i + 1: return
+	var live: Bits                                  // the registers that matter where a loop starts, so that s/fast.lsr can look for a faster way through it
+	if back and c.hot:
+		for r in s.start.items[s.start.from[to]..<s.start.from[to + 1]]: live.set(s.of[r].reg)
+		for v in f.blocks[to].ins:
+			if not is_phi(f, v): break
+			if s.of[v].used: live.set(s.of[v].reg)
+	let many = live.count()
+	let told = back and c.hot and many < 255
+	var h = c.jump(Ins.LOOPL if told else Ins.LOOP if back else Ins.JMP, [])
+	h.to = to
+	h.only = not back
+	l.holes.add(h)
+	if not told: return
+	c.code.add_all([u16(many + 1), NOBODY])         // a place for s/fast.lsr to remember something, then the registers
+	var r = live.next(0)
+	while r != NONE:
+		c.code.add(u16(r))
+		r = live.next(r + 1)
+fn branch(edit c: Code, edit l: Layout, p: Program, f: Func, s: Flow, plan: Plan, i: u32, yes, no: B):
+	let b = l.order[i]
+	let next = l.order[i + 1] if i + 1 < l.order.len else NONE
+	// The test can lead straight to a side that needs no moves. The other one comes right after it.
+	let to_yes = l.is_direct(f, s, i, b, yes)
+	let to_no = l.is_direct(f, s, i, b, no)
+	let when = not (to_no and (next == yes or not to_yes) or not to_yes)
+	let far = yes if when else no
+	let near = no if when else yes
+	if c.fuse and not l.led[b]: c.switch(edit l, p, f, s, plan, i)
+	var test = c.test(p, f, s, plan, b, when)
+	test.to = far
+	c.edge(edit l, f, s, i, near)
+	if to_yes if when else to_no:
+		l.holes.add(test)
+		return
+	// What follows is not the next block but the moves for the other side.
+	var skip = test
+	if next == near: skip = c.jump(Ins.JMP, [])
+	c.patch(test, c.code.len)
+	c.edge(edit l, f, s, i, far)
+	if next == near: c.patch(skip, c.code.len)
+fn is_direct(l: Layout, f: Func, s: Flow, i: u32, from, to: B) -> bool: return l.pos[to] > i and moves(f, s, from, to).len == 0
+fn test(edit c: Code, p: Program, f: Func, s: Flow, plan: Plan, b: B, when: bool) -> Hole: // the jump at the end of a block
+	read j = plan.jumps[b]
+	let x = s.reg(j.x)
+	let same = when != (j.how == Bin.SNe or j.how == Bin.Ne)
+	match j.against:
+		Global(g): return c.jump(Ins.JSEQG if same else Ins.JSNEG, [x, u16(g)])
+		Kind:
+			let k = c.as_written(p, f.vals[s.root(j.y)].op)
+			return c.jump_k(Ins.JTYPE if same else Ins.JNTYPE, x, k)
+		Nothing:
+			let on = asked(f.blocks[b].term)
+			let IsFn(g) = f.vals[on].op else: return c.jump(Ins.JT if when else Ins.JF, [s.reg(on)])
+			let asked = f.arg(on, 0)
+			let GGet(from) = f.vals[asked].op else: return c.jump(Ins.JFN if when else Ins.JNFN, [s.reg(asked), low(g), low(g >> 16)])
+			if plan.of[asked].gone: return c.jump(Ins.JGFN if when else Ins.JNGFN, [u16(from), low(g), low(g >> 16)])
+			return c.jump(Ins.JFN if when else Ins.JNFN, [s.reg(asked), low(g), low(g >> 16)])
+		_: pass
+	let known = j.against == Against.Written
+	match j.how:
+		Eq, Ne: return c.jump(Ins.JNUL if same else Ins.JNNUL, [x])
+		SEq, SNe:
+			if not known: return c.jump(Ins.JSEQ if same else Ins.JSNE, [x, s.reg(j.y)])
+			let k = c.as_written(p, f.vals[s.root(j.y)].op)
+			return c.jump_k(Ins.JSEQK if same else Ins.JSNEK, x, k)
+		_:
+			read names = LESS[u32(j.how) - u32(Bin.Lt)]
+			if not known: return c.jump(names[0] if when else names[1], [x, s.reg(j.y)])
+			let k = c.as_written(p, f.vals[s.root(j.y)].op)
+			return c.jump_k(names[2] if when else names[3], x, k)
+fn jump_k(edit c: Code, n: Ins, x: u16, k: u64) -> Hole: // with something that is written in the program
+	let at = KS_AT + c.ks.entry(k) * 8
+	return c.jump(n, [x, low(at), low(at >> 16)])
+record Case:
+	k: u64
+	to, block: B
+fn switch(edit c: Code, edit l: Layout, p: Program, f: Func, s: Flow, plan: Plan, i: u32): // over things that are written in the program: a table says where to go on. The comparisons stay behind it for what the table can't tell
+	let b = l.order[i]
+	let x = s.root(plan.jumps[b].x)
+	var cases: Case[+]
+	var at = b
+	var last = b
+	while true:
+		let Br(on, y, n) = f.blocks[at].term else: break
+		read j = plan.jumps[at]
+		if j.against != Against.Written or j.how != Bin.SEq or s.root(j.x) != x or at != b and works(f, s, plan, at): break
+		let yes = l.leads[y]
+		let no = l.leads[n]
+		var k = c.as_written(p, f.vals[s.root(j.y)].op)
+		if k == 1 << 63: k = 0                  // -0
+		var there = false
+		for a in cases: there = there or a.k == k
+		if not there: cases.add(Case(k:, to: yes if l.is_direct(f, s, i, at, yes) else at, block: at))
+		last = at
+		if l.pos[no] <= l.pos[at] or moves(f, s, at, no).len > 0: break
+		at = no
+	if cases.len < 4: return
+	var size = 8
+	while size < cases.len * 2: size *= 2
+	// Where none of them fits, the last comparison says what comes next, unless it has nothing to do for that.
+	var other = last
+	let Br(on, y, n) = f.blocks[last].term else: assert false
+	if l.is_direct(f, s, i, last, l.leads[n]): other = l.leads[n]
+	var slots = table(size, Case(k: HOLE, to: other, block: NONE))
+	for a in cases:
+		l.led[a.block] = true
+		var h = (u32(a.k & 0xffffffff) ^ u32(a.k >> 32)) *% 0x9e3779b1 >> 16 & size - 1
+		while slots[h].k != HOLE: h = h + 1 & size - 1
+		slots[h] = a
+	c.op(Ins.SWITCH, [s.reg(plan.jumps[b].x), u16(size)])
+	for a in slots:
+		c.wide(u32(a.k & 0xffffffff))
+		c.wide(u32(a.k >> 32))
+		if a.to != b: l.tables.add(Hole(at: c.code.len, start: c.start, to: a.to, only: false))
+		c.wide(6 + 16 * size if a.to == b else 0)
+		c.wide(0)
+
+fn catch(edit c: Code, f: Func, s: Flow, place: u32[], first: u32): // an exception first puts what the block that catches it needs where that expects it
+	var stubs: Map[u32[+], u32]                     // the block, and what moves
+	for i in first..<c.handlers.len:
+		let b = c.handlers[i].at
+		let to = f.blocks[b].exc
+		let all = moves(f, s, b, to)
+		var at = place[to]
+		if all.len > 0:
+			var key: u32[+] = [to]
+			key.add_all(all[0..<all.len] as u32[])
+			at = stubs.get(key) else: NONE
+			if at == NONE:
+				at = c.code.len
+				stubs.set(key, at)
+				c.move_all(all)
+				let h = c.jump(Ins.JMP, [])
+				c.patch(h, place[to])
+		c.handlers[i].at = at
+	var n = first
+	for i in first..<c.handlers.len:                // neighbours that are caught at the same place are one
+		let h = c.handlers[i]
+		if n > first and c.handlers[n - 1].to == h.from and c.handlers[n - 1].at == h.at: c.handlers[n - 1].to = h.to
+		else:
+			c.handlers[n] = h
+			n += 1
+	c.handlers.cut(n)
+fn shorten(edit c: Code, l: Layout):                    // jumps that lead to other jumps go right to where those lead, and loops over lists get an instruction for all that happens at their start
+	for h in l.holes:
+		var to = c.leads(h.start, h.at)
+		for _ in 0..<8:
+			if c.is(to, Ins.JMP): to = c.leads(to, to + 1)
+		// Only an instruction with nothing but the place to go to is right in front of it.
+		if h.only and (c.is(to, Ins.LOOP) or c.is(to, Ins.LOOPL)):
+			c.code[h.start] = u16(u32(Ins.LOOP))
+			to = c.leads(to, to + 1)
+		c.patch(h, to)
+	for at in l.steps:                              // ITSTEP d t p, ITMORE m t d, JF m …, ITAT x t d …, ITNEXT n t d
+		if at + 22 > c.code.len or not c.is(at + 4, Ins.ITMORE) or not c.is(at + 8, Ins.JF) or not c.is(at + 12, Ins.ITAT) or not c.is(at + 18, Ins.ITNEXT): continue
+		let d = c.code[at + 1]
+		let t = c.code[at + 2]
+		if c.code[at + 6..+2] == [t, d] and c.code[at + 5] == c.code[at + 9] and c.code[at + 14..+2] == [t, d] and c.code[at + 20..+2] == [t, d]: c.code[at] = u16(u32(Ins.ITFOR))
+fn is(c: Code, at: u32, n: Ins) -> bool: return c.code[at] == u32(n)
+fn taken(c: Code, f: Func, entry: u32) -> u32:          // how many words it takes to fetch the arguments, if they go right into the first registers and nothing else asks for them
+	if f.sort & (DERIVED | FIELDS) != 0: return NONE
+	var n = 0
+	while entry + n + 3 <= c.code.len and c.is(entry + n, Ins.PARAM) and c.code[entry + n + 1] == c.code[entry + n + 2]: n += 3
+	return n if n == c.asks *% 3 else NONE

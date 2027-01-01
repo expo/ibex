@@ -1,0 +1,297 @@
+again --allow-all: exit 0 | 
+again --allow-all: exit 0 | 
+again --allow=print: exit 6 | line 1: Uncaught TypeError: capability denied: clock
+await native: exit 4 | line 1: out of time
+await native: start
+await plain: exit 4 | line 1: out of time
+await plain: start
+deep native: exit 0 | 
+deep native: start
+deep native: true true
+deep plain: exit 0 | 
+deep plain: start
+deep plain: true true
+denied native: exit 0 | 
+denied native: now true CAP_DENIED not-granted exact:clock capability denied: clock true
+denied native: date true CAP_DENIED not-granted exact:clock capability denied: clock true
+denied native: dates true CAP_DENIED not-granted exact:clock capability denied: clock true
+denied native: perf true CAP_DENIED not-granted exact:clock capability denied: clock true
+denied native: random true CAP_DENIED not-granted exact:random capability denied: random true
+denied native: timeout true CAP_DENIED not-granted exact:timers capability denied: timers true
+denied native: interval true CAP_DENIED not-granted exact:timers capability denied: timers true
+denied native: immediate true CAP_DENIED not-granted exact:timers capability denied: timers true
+denied native: hr true CAP_DENIED not-granted exact:clock capability denied: clock true
+denied native: big true CAP_DENIED not-granted exact:clock capability denied: clock true
+denied native: cwd true CAP_DENIED not-granted exact:os capability denied: os true
+denied native: mem true CAP_DENIED not-granted exact:os capability denied: os true
+denied native: up true CAP_DENIED not-granted exact:clock capability denied: clock true
+denied native: HOME undefined undefined 5
+denied native: alias CAP_DENIED
+denied native: inside map CAP_DENIED
+denied plain: exit 0 | 
+denied plain: now true CAP_DENIED not-granted exact:clock capability denied: clock true
+denied plain: date true CAP_DENIED not-granted exact:clock capability denied: clock true
+denied plain: dates true CAP_DENIED not-granted exact:clock capability denied: clock true
+denied plain: perf true CAP_DENIED not-granted exact:clock capability denied: clock true
+denied plain: random true CAP_DENIED not-granted exact:random capability denied: random true
+denied plain: timeout true CAP_DENIED not-granted exact:timers capability denied: timers true
+denied plain: interval true CAP_DENIED not-granted exact:timers capability denied: timers true
+denied plain: immediate true CAP_DENIED not-granted exact:timers capability denied: timers true
+denied plain: hr true CAP_DENIED not-granted exact:clock capability denied: clock true
+denied plain: big true CAP_DENIED not-granted exact:clock capability denied: clock true
+denied plain: cwd true CAP_DENIED not-granted exact:os capability denied: os true
+denied plain: mem true CAP_DENIED not-granted exact:os capability denied: os true
+denied plain: up true CAP_DENIED not-granted exact:clock capability denied: clock true
+denied plain: HOME undefined undefined 5
+denied plain: alias CAP_DENIED
+denied plain: inside map CAP_DENIED
+denied-end native: exit 6 | line 1: Uncaught TypeError: capability denied: clock
+denied-end native: before
+denied-end plain: exit 6 | line 1: Uncaught TypeError: capability denied: clock
+denied-end plain: before
+fake native: exit 1 | line 1: Uncaught TypeError: capability denied: clock
+fake plain: exit 1 | line 1: Uncaught TypeError: capability denied: clock
+fuel native: exit 4 | line 1: out of fuel
+fuel native: start
+fuel plain: exit 4 | line 1: out of fuel
+fuel plain: start
+fuel-big native: exit 4 | line 1: out of fuel
+fuel-big native: start
+fuel-big plain: exit 4 | line 1: out of fuel
+fuel-big plain: start
+fuel-launch native: exit 4 | line 1: out of fuel
+fuel-launch native: start
+fuel-launch plain: exit 4 | line 1: out of fuel
+fuel-launch plain: start
+fuel-steps native: exit 4 | line 1: out of fuel
+fuel-steps native: begins 14
+fuel-steps plain: exit 4 | line 1: out of fuel
+fuel-steps plain: begins 14
+launch-less native: exit 6 | line 1: Uncaught TypeError: capability denied: clock
+launch-less native: before
+launch-less plain: exit 6 | line 1: Uncaught TypeError: capability denied: clock
+launch-less plain: before
+locked native: exit 0 | 
+locked native: method TypeError
+locked native: added TypeError
+locked native: object TypeError
+locked native: static_ TypeError
+locked native: math TypeError
+locked native: json TypeError
+locked native: console_ TypeError
+locked native: del TypeError
+locked native: define TypeError
+locked native: define2 TypeError
+locked native: proto TypeError
+locked native: proto2 TypeError
+locked native: proto3 TypeError
+locked native: index TypeError
+locked native: push TypeError
+locked native: len TypeError
+locked native: fn TypeError
+locked native: fnname TypeError
+locked native: fndel TypeError
+locked native: global_ TypeError
+locked native: global2 TypeError
+locked native: iter TypeError
+locked native: gen TypeError
+locked native: asyncfn TypeError
+locked native: typed TypeError
+locked native: re TypeError
+locked native: sym TypeError
+locked native: getter TypeError
+locked native: assign TypeError
+locked native: reflect TypeError
+locked native: ctor EvalError: Code generation from strings disallowed for this context
+locked native: 2,3 undefined 0 true true true true
+locked native: {"value":0,"writable":false,"enumerable":false,"configurable":false} false
+locked native: mine 5 toString,constructor,valueOf
+locked native: A!
+locked native: 7 F?
+locked native: 9 arr
+locked native: own
+locked native: y Mine err
+locked native: 4 5 1
+locked native: toString
+locked native: 1 2
+locked native: pushed
+locked native: 5 number
+locked native: 6
+locked native: undefined
+locked native: 1 2,3
+locked native: 0
+locked native: 1988890 1,2,3 axb
+locked native: still true
+locked plain: exit 0 | 
+locked plain: method TypeError
+locked plain: added TypeError
+locked plain: object TypeError
+locked plain: static_ TypeError
+locked plain: math TypeError
+locked plain: json TypeError
+locked plain: console_ TypeError
+locked plain: del TypeError
+locked plain: define TypeError
+locked plain: define2 TypeError
+locked plain: proto TypeError
+locked plain: proto2 TypeError
+locked plain: proto3 TypeError
+locked plain: index TypeError
+locked plain: push TypeError
+locked plain: len TypeError
+locked plain: fn TypeError
+locked plain: fnname TypeError
+locked plain: fndel TypeError
+locked plain: global_ TypeError
+locked plain: global2 TypeError
+locked plain: iter TypeError
+locked plain: gen TypeError
+locked plain: asyncfn TypeError
+locked plain: typed TypeError
+locked plain: re TypeError
+locked plain: sym TypeError
+locked plain: getter TypeError
+locked plain: assign TypeError
+locked plain: reflect TypeError
+locked plain: ctor EvalError: Code generation from strings disallowed for this context
+locked plain: 2,3 undefined 0 true true true true
+locked plain: {"value":0,"writable":false,"enumerable":false,"configurable":false} false
+locked plain: mine 5 toString,constructor,valueOf
+locked plain: A!
+locked plain: 7 F?
+locked plain: 9 arr
+locked plain: own
+locked plain: y Mine err
+locked plain: 4 5 1
+locked plain: toString
+locked plain: 1 2
+locked plain: pushed
+locked plain: 5 number
+locked plain: 6
+locked plain: undefined
+locked plain: 1 2,3
+locked plain: 0
+locked plain: 1988890 1,2,3 axb
+locked plain: still true
+mem-array native: exit 5 | out of memory
+mem-array native: start
+mem-array plain: exit 5 | out of memory
+mem-array plain: start
+mem-bytes native: exit 5 | out of memory
+mem-bytes native: start
+mem-bytes plain: exit 5 | out of memory
+mem-bytes plain: start
+mem-garbage native: exit 0 | 
+mem-garbage native: 4500001500000 600000 40000
+mem-garbage plain: exit 0 | 
+mem-garbage plain: 4500001500000 600000 40000
+mem-jobs native: exit 5 | out of memory
+mem-jobs native: start
+mem-jobs plain: exit 5 | out of memory
+mem-jobs plain: start
+mem-map native: exit 5 | out of memory
+mem-map native: start
+mem-map plain: exit 5 | out of memory
+mem-map plain: start
+mem-objects native: exit 5 | out of memory
+mem-objects native: start
+mem-objects plain: exit 5 | out of memory
+mem-objects plain: start
+mem-regex native: exit 5 | out of memory
+mem-regex native: start
+mem-regex plain: exit 5 | out of memory
+mem-regex plain: start
+mem-shift native: exit 5 | out of memory
+mem-shift native: start
+mem-shift plain: exit 5 | out of memory
+mem-shift plain: start
+mem-small native: exit 0 | 
+mem-small native: 4500001500000 600000 40000
+mem-small plain: exit 0 | 
+mem-small plain: 4500001500000 600000 40000
+mem-text native: exit 5 | out of memory
+mem-text native: start
+mem-text plain: exit 5 | out of memory
+mem-text plain: start
+more-not-granted native: exit 6 | line 1: Uncaught TypeError: capability denied: clock
+more-not-granted native: before
+more-not-granted plain: exit 6 | line 1: Uncaught TypeError: capability denied: clock
+more-not-granted plain: before
+private1 native: exit 1 | not supported: a text that looks like the private name of a class
+private1 plain: exit 1 | not supported: a text that looks like the private name of a class
+private2 native: exit 1 | not supported: a text that looks like the private name of a class
+private2 plain: exit 1 | not supported: a text that looks like the private name of a class
+private3 native: exit 1 | not supported: a text that looks like the private name of a class
+private3 plain: exit 1 | not supported: a text that looks like the private name of a class
+private4 native: exit 1 | not supported: a text that looks like the private name of a class
+private4 plain: exit 1 | not supported: a text that looks like the private name of a class
+private5 native: exit 0 | 
+private5 plain: exit 0 | 
+private6 native: exit 0 | 
+private6 plain: exit 0 | 
+private7 native: exit 0 | 
+private7 plain: exit 0 | 
+private8 native: exit 1 | not supported: a text that looks like the private name of a class
+private8 plain: exit 1 | not supported: a text that looks like the private name of a class
+refused1 native: exit 1 | A name has to stand here, and no word that means something
+refused1 plain: exit 1 | A name has to stand here, and no word that means something
+refused2 native: exit 1 | With parameters that are fields, `super()` has to be a statement of its own
+refused2 plain: exit 1 | With parameters that are fields, `super()` has to be a statement of its own
+refused3 native: exit 1 | A member of an enum needs a value behind one that is only worked out when the program runs
+refused3 plain: exit 1 | A member of an enum needs a value behind one that is only worked out when the program runs
+refused4 native: exit 1 | A member of an enum behind a text needs a value
+refused4 plain: exit 1 | A member of an enum behind a text needs a value
+refused5 native: exit 1 | not supported: variable that a namespace exports and that can change
+refused5 plain: exit 1 | not supported: variable that a namespace exports and that can change
+refused6 native: exit 1 | Only a constructor has parameters that are fields
+refused6 plain: exit 1 | Only a constructor has parameters that are fields
+refused7 native: exit 1 | Only a constructor has parameters that are fields
+refused7 plain: exit 1 | Only a constructor has parameters that are fields
+refused8 native: exit 1 | Something else has to stand here
+refused8 plain: exit 1 | Something else has to stand here
+refused9 native: exit 2 | not supported: statement of this kind
+refused9 plain: exit 2 | not supported: statement of this kind
+rejected native: exit 1 | line 2: Uncaught (in promise) Error: nobody waits
+rejected native: first
+rejected native: later
+rejected plain: exit 1 | line 2: Uncaught (in promise) Error: nobody waits
+rejected plain: first
+rejected plain: later
+rejected-on native: exit 0 | 
+rejected-on native: first
+rejected-on native: later
+rejected-on plain: exit 0 | 
+rejected-on plain: first
+rejected-on plain: later
+time-big native: exit 4 | line 1: out of time
+time-big native: start
+time-big plain: exit 4 | line 1: out of time
+time-big plain: start
+time-catch native: exit 4 | line 1: out of time
+time-catch native: start
+time-catch plain: exit 4 | line 1: out of time
+time-catch plain: start
+time-launch native: exit 4 | line 1: out of time
+time-launch native: start
+time-launch plain: exit 4 | line 1: out of time
+time-launch plain: start
+time-long native: exit 4 | line 1: out of time
+time-long native: start
+time-long plain: exit 4 | line 1: out of time
+time-long plain: start
+time-loop native: exit 4 | line 1: out of time
+time-loop native: start
+time-loop plain: exit 4 | line 1: out of time
+time-loop plain: start
+time-regex native: exit 4 | line 1: out of time
+time-regex native: start
+time-regex plain: exit 4 | line 1: out of time
+time-regex plain: start
+time-steps native: exit 4 | line 1: out of time
+time-steps native: begins 14
+time-steps plain: exit 4 | line 1: out of time
+time-steps plain: begins 14
+time-timer native: exit 4 | line 1: out of time
+time-timer native: start
+time-timer plain: exit 4 | line 1: out of time
+time-timer plain: start

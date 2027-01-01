@@ -1,0 +1,1362 @@
+// From the text of a regular expression to code: a tree, a simpler tree that fits the same, and instructions. matchers.lsr makes functions of those,
+// and regex_run.lsr lays them out for the matcher.
+use cage
+use runtime
+use regex_sets
+use sort
+use unicode
+
+// What the code is made of. Each is followed by its words, as `length` says.
+const R_END = 0
+const R_CHAR = 1
+const R_CHAR2 = 2
+const R_SET = 3
+const R_JMP = 4
+const R_SPLIT = 5                                       // goes on, and to another place if that fails
+const R_SPLIT2 = 6                                      // goes there first
+const R_IF = 7                                          // goes on if the next character is in the set, and else there
+const R_SPLITF = 8                                      // the same, but also there if it fails
+const R_SAVE = 9
+const R_RESET = 10
+const R_BOL = 11
+const R_EOL = 12
+const R_MBOL = 13
+const R_MEOL = 14
+const R_WB = 15
+const R_NWB = 16
+const R_LOOK = 17
+const R_PEEK = 18
+const R_NPEEK = 19
+const R_PEEKB = 20
+const R_NPEEKB = 21
+const R_SPLITG = 22                                     // like R_SPLITF, but only for characters that are in a second set
+const R_SWITCH = 23                                     // a place for each character below 256, or 0
+const R_REF = 24
+const R_REFB = 25
+const R_PREV = 26
+const R_SETPOS = 27
+const R_CHKPOS = 28
+const R_SETCNT = 29
+const R_LOOPC = 30
+const R_INC = 31
+const R_GREEDY = 32                                     // a loop over one character: at least, at most, whether it never has to give any back, what comes after it, and R_CHAR, R_CHAR2 or R_SET
+const R_LAZY = 33
+const R_FAIL = 34
+const RX_SET: u32 = 0x40000000                          // in what comes after a loop: a set by its number, and not one character
+const REPEAT = 8                                        // how long the longest one is but for R_SWITCH and R_REF
+
+sum Bad: Bad                                            // what is wrong stands in Maker.why
+sum Part: Empty, One, Set, Row, Either, Group, Loop, Bol, Eol, MBol, MEol, Wb, NWb, Look, Ref, Named, Never      // Never fits nowhere
+record Node:
+	a, next: u32                                        // the first of the parts, a character, a set or a group; and the next part. 0: none
+	min, max, from, to: u32                             // from, to: the groups in a loop. A group has its number in from, and its name in min
+	kind: Part
+	greedy, behind, neg, icase: bool
+	_: u8[3]
+record Name: name, cap: u32
+record Then:                                            // what comes after something: a part, and what comes after that
+	x, next: u32
+	end: bool                                           // that is all
+	maybe: u8                                           // 1: or nothing at all. 2: that too, but not always
+	_: u8[2]
+record First:                                           // what something can start with
+	set: Chars
+	any: bool                                           // it can't be said
+	cond: bool                                          // something on the way can still say no
+	end: bool                                           // the match can be over there
+record Word:                                            // a text that is one of a list
+	n: u8
+	s: u8[31]
+record Words: all: Word[+]
+record Text: c: u32[+]
+record Class:                                           // with the v flag a class can have texts, too
+	one: Chars
+	texts: Text[+]
+	maybe: bool                                         // whether it looks as if it had some
+record Lit:                                             // text that is in every match, at least `lo` and at most `hi` units after its start
+	c: u16[32]
+	n, lo, hi: u32
+// Code for one kind of text.
+record Side:
+	code: u32[+]
+	regs: u32
+	filter, start: bool                                 // whether `first` says what a match starts with, and whether it only fits at the start
+	first, second, before: Chars                        // second: what the second unit can be. before: what has to be before it, if it isn't at the start. Nobody if that isn't known
+	lit: Lit
+	words: Word[+]                                      // if it only says which whole texts of bytes it wants
+record Maker:
+	text: u16[+]
+	i: u32
+	u, v, icase, multi, dot, named, gone, halves: bool  // named: there are groups with names. gone: something fits nowhere since the text only has characters up to `most`. halves: programs that are compiled already do it wrong, as they compare the halves of a character with a group and not whole ones
+	caps, total, depth, deep, most, regs: u32
+	why: u8[+]
+	nodes: Node[+]
+	sets: Chars[+]
+	names: Name[+]
+	thens: Then[+]
+	code: u32[+]
+
+fn no(edit p: Maker, why: u8[]) -> Bad:
+	ships
+	p.why.cut(0)
+	p.why.add_all(why)
+	return Bad.Bad
+fn node(edit p: Maker, kind: Part, a: u32) -> u32:
+	p.nodes.add(Node(a:, next: 0, min: 0, max: 0, from: 0, to: 0, kind:, greedy: false, behind: false, neg: false, icase: p.icase))
+	return p.nodes.len - 1
+fn keep_set(edit p: Maker, s: Chars) -> u32:            // its number. One that is there already isn't kept twice, if it is one of the last
+	let n = p.sets.len
+	for i in 0..<min(n, 16):
+		if same(p.sets[n - 1 - i], s): return n - 1 - i
+	p.sets.add(copy(s))
+	return n
+fn set_node(edit p: Maker, s: Chars) -> u32:
+	let f = few(s)
+	if f.n == 0: return node(edit p, Part.Never, 0)
+	if f.n == 1: return node(edit p, Part.One, f.a)
+	let k = keep_set(edit p, s)
+	return node(edit p, Part.Set, k)
+
+// ---- reading
+
+inline fn ahead(p: Maker, k: u32) -> u32: return p.text[p.i + k] if p.i + k < p.text.len else NONE
+inline fn peek(p: Maker) -> u32: return ahead(p, 0)
+fn eat(edit p: Maker, c: u32) -> bool:
+	if peek(p) != c: return false
+	p.i += 1
+	return true
+inline fn digit(c: u32) -> bool: return c -% '0' < 10
+inline fn letter(c: u32) -> bool: return (c | 32) -% 'a' < 26
+fn hex(c: u32) -> u32: return c - '0' if digit(c) else (c | 32) - 'a' + 10 if (c | 32) -% 'a' < 6 else NONE
+fn among(c: u32, some: u8[]) -> bool:
+	for x in some:
+		if x == c: return true
+	return false
+fn pair(a, b: u32) -> bool: return a & 0xfffffc00 == 0xd800 and b & 0xfffffc00 == 0xdc00
+fn paired(a, b: u32) -> u32: return 0x10000 + ((a & 1023) << 10) + (b & 1023)
+fn character(edit p: Maker, whole: bool) -> u32:        // one of the expression. `whole`: both halves of a pair
+	let c = peek(p)
+	let d = ahead(p, 1)
+	p.i += 1
+	if not whole or not pair(c, d): return c
+	p.i += 1
+	return paired(c, d)
+fn hexes(edit p: Maker, n: u32) -> u32:                 // NONE if there aren't so many
+	var x: u32 = 0
+	for k in 0..<n:
+		let h = hex(ahead(p, k))
+		if h == NONE: return NONE
+		x = x << 4 | h
+	p.i += n
+	return x
+fn escaped_unit(edit p: Maker, u: bool) -> u32 or Bad:  // after \u
+	if u and peek(p) == '{':
+		var k: u32 = 1
+		var x: u32 = 0
+		while hex(ahead(p, k)) != NONE:
+			x = x << 4 | hex(ahead(p, k))
+			if x > TOP: return no(edit p, "Invalid Unicode escape")
+			k += 1
+		if k == 1 or ahead(p, k) != '}': return NONE
+		p.i += k + 1
+		return x
+	let x = hexes(edit p, 4)
+	if u and x & 0xfffffc00 == 0xd800 and peek(p) == '\\' and ahead(p, 1) == 'u':
+		let was = p.i
+		p.i += 2
+		let y = hexes(edit p, 4)
+		if pair(x, y): return paired(x, y)
+		p.i = was
+	return x
+// What stands behind a backslash for one character, in a class or not.
+fn escaped(edit p: Maker, class: bool) -> u32 or Bad:
+	if p.i >= p.text.len: return no(edit p, "\\ at end of pattern")
+	let c = character(edit p, p.u)
+	match c:
+		't': return 9
+		'n': return 10
+		'v': return 11
+		'f': return 12
+		'r': return 13
+		'c':
+			let d = peek(p)
+			if letter(d) or class and not p.u and (digit(d) or d == '_'):
+				p.i += 1
+				return d & 31
+			if p.u: return no(edit p, "Invalid Unicode escape")
+			p.i -= 1
+			return '\\'
+		'0'..+8:
+			if c == '0' and not digit(peek(p)): return 0
+			if p.u: return no(edit p, "Invalid decimal escape")
+			var x = c - '0'
+			if peek(p) -% '0' < 8:
+				x = x * 8 + peek(p) - '0'
+				p.i += 1
+				if x < 32 and peek(p) -% '0' < 8:
+					x = x * 8 + peek(p) - '0'
+					p.i += 1
+			return x
+		'x':
+			let x = hexes(edit p, 2)
+			if x == NONE and p.u: return no(edit p, "Invalid escape")
+			return x if x != NONE else c
+		'u':
+			let x = try escaped_unit(edit p, p.u)
+			if x == NONE and p.u: return no(edit p, "Invalid Unicode escape")
+			return x if x != NONE else c
+		_: pass
+	if p.u and (among(c, "^$\\.*+?()[]{}|/") or class and c == '-' or p.v and class and among(c, "&-!#%,:;<=>@`~")): return c
+	if p.u or c == 'k' and p.named: return no(edit p, "Invalid escape")
+	return c
+fn property(edit m: Cage, edit p: Maker, edit s: Class, neg: bool) -> bool or Bad:     // after \p. False: there is no such thing
+	var name, value: u8[+]
+	var two = false
+	if not eat(edit p, '{'): return false
+	while peek(p) != '}':
+		let c = peek(p)
+		if c == 0 or c > 127 or name.len + value.len > 90: return false        // for C, a text ends at a 0
+		p.i += 1
+		if c == '=' and not two: two = true
+		else if two: value.add(u8(c))
+		else: name.add(u8(c))
+	p.i += 1
+	var got: u32[4096] = unset
+	var n = u_property(name, value, edit got) if value.len > 0 or not two else NONE
+	if n == NONE and p.v and not two: n = u_singles(name, edit got)
+	if n == NONE: return false
+	var t: Chars
+	for i in 0..<n / 2: span(edit t, got[i * 2], got[i * 2 + 1])
+	// Texts, as in \p{RGI_Emoji}
+	var k: u32 = 0
+	while true:
+		let long = u_string(name, k, edit got)
+		if long == NONE: break
+		if neg or not p.v: return false
+		s.maybe = true
+		s.texts.add(Text(c: []))
+		for c in got[0..<long]: s.texts[s.texts.len - 1].c.add(c)
+		k += 1
+	if p.icase and neg and p.v: close(edit m, edit t, true)      // with u, what is left out is still found in the other case
+	if neg: t = others(t)
+	unite(edit s.one, t)
+	return true
+fn class_escape(edit m: Cage, edit p: Maker, edit s: Class, class: bool) -> bool or Bad:     // \d, \p{…} and the others that stand for a set
+	let c = peek(p)
+	if among(c, "dDwWsS"):
+		p.i += 1
+		if p.icase and p.u and c | 32 == 'w':
+			var t = set_named('w')
+			close(edit m, edit t, true)
+			if c == 'W': t = others(t)
+			unite(edit s.one, t)
+		else: unite(edit s.one, set_named(c))
+		return true
+	if not p.u or c | 32 != 'p': return false
+	p.i += 1
+	if try property(edit m, edit p, edit s, c == 'P'): return true
+	return no(edit p, "Invalid property name in character class" if class else "Invalid property name")
+fn add_text(edit m: Cage, edit p: Maker, edit s: Class, edit t: Text):
+	if t.c.len == 1: return span(edit s.one, t.c[0], t.c[0])
+	if p.icase:
+		for edit c in t.c: c = folded(edit m, c)
+	for x in s.texts:
+		if x.c == t.c: return
+	s.texts.add(take(edit t))
+fn class_text(edit m: Cage, edit p: Maker, edit s: Class) or Bad:      // \q{…|…}
+	if not eat(edit p, '{'): return no(edit p, "Invalid escape")
+	while true:
+		var t: Text
+		while peek(p) != '|' and peek(p) != '}':
+			if eat(edit p, '\\'):
+				let c = try class_character(edit p)
+				t.c.add(c)
+			else:
+				let c = try plain_character(edit p)
+				t.c.add(c)
+		if t.c.len != 1: s.maybe = true
+		add_text(edit m, edit p, edit s, edit t)
+		if eat(edit p, '}'): return
+		p.i += 1
+fn class_character(edit p: Maker) -> u32 or Bad: return 8 if eat(edit p, 'b') else try escaped(edit p, true)
+fn plain_character(edit p: Maker) -> u32 or Bad:
+	if p.i >= p.text.len: return no(edit p, "Unterminated character class")
+	let c = character(edit p, true)
+	if among(c, "()[]{}/-|"): return no(edit p, "Invalid character in character class")
+	if peek(p) == c and among(c, "&!#$%*+,.:;<=>?@^`~"): return no(edit p, "Invalid set operation in character class")
+	return c
+// [...] with the v flag, where classes can be inside others and be taken from each other.
+fn class_v(edit m: Cage, edit p: Maker) -> Class or Bad:
+	p.depth += 1
+	if p.depth > 1000: return no(edit p, "Regular expression too large")
+	let neg = eat(edit p, '^')
+	var s: Class
+	var op, parts: u32                                  // op: 1 for --, 2 for &&, 3 if parts follow each other
+	while true:
+		if p.i >= p.text.len: return no(edit p, "Unterminated character class")
+		if eat(edit p, ']'): break
+		let c = peek(p)
+		let sign = 0 if parts == 0 or ahead(p, 1) != c else 1 if c == '-' else 2 if c == '&' else 0
+		if sign != 0:
+			if op != 0 and op != sign: return no(edit p, "Invalid set operation in character class")
+			op = sign
+			p.i += 2
+			if peek(p) == '&' and sign == 2: return no(edit p, "Invalid character in character class")
+		else if parts > 0:
+			if op == 1 or op == 2: return no(edit p, "Invalid set operation in character class")
+			op = 3
+		parts += 1
+		var t: Class
+		if eat(edit p, '['): t = try class_v(edit m, edit p)
+		else:
+			var whole = false
+			var x: u32 = 0
+			if eat(edit p, '\\'):
+				whole = try class_escape(edit m, edit p, edit t, true)
+				if not whole and eat(edit p, 'q'):
+					try class_text(edit m, edit p, edit t)
+					whole = true
+				if not whole: x = try class_character(edit p)
+			else: x = try plain_character(edit p)
+			if whole and peek(p) == '-' and ahead(p, 1) != '-': return no(edit p, "Invalid character class")
+			if not whole:
+				var y = x
+				if peek(p) == '-' and ahead(p, 1) != '-':
+					if ahead(p, 1) == '\\' and (among(ahead(p, 2), "dDwWsSpP")): return no(edit p, "Invalid character class")
+					p.i += 1
+					if op == 1 or op == 2: return no(edit p, "Invalid set operation in character class")
+					op = 3
+					if p.i >= p.text.len: return no(edit p, "Unterminated character class")
+					y = try class_character(edit p) if eat(edit p, '\\') else try plain_character(edit p)
+					if y < x: return no(edit p, "Range out of order in character class")
+				span(edit t.one, x, y)
+		if p.icase: close(edit m, edit t.one, true)
+		if parts == 1 or op == 3:
+			s.maybe = s.maybe or t.maybe
+			unite(edit s.one, t.one)
+			for edit x in t.texts: add_text(edit m, edit p, edit s, edit x)
+			continue
+		if op == 2: s.maybe = s.maybe and t.maybe
+		s.one = common(s.one, others_if(t.one, op == 1))
+		var left: Text[+]
+		for edit x in s.texts:
+			var there = false
+			for y in t.texts: there = there or x.c == y.c
+			if there == (op == 2): left.add(take(edit x))
+		s.texts = take(edit left)
+	p.depth -= 1
+	if not neg: return s
+	if s.maybe: return no(edit p, "Negated character class may contain strings")
+	s.one = others(s.one)
+	return s
+// A class with texts is the longest of those first, then its characters, then the empty text.
+fn longer(a, b: Text) -> bool: return a.c.len > b.c.len
+fn class_node(edit m: Cage, edit p: Maker, edit s: Class) -> u32:
+	if s.texts.len == 0: return whole_set(edit p, s.one)
+	sort_with(edit s.texts, longer)
+	var parts: u32[+]
+	var i: u32 = 0
+	while i < s.texts.len and s.texts[i].c.len > 0:
+		var row: u32[+]
+		for c in s.texts[i].c: row.add(char_node(edit m, edit p, c))
+		parts.add(linked(edit p, row, Part.Row))
+		i += 1
+	if not nobody(s.one): parts.add(whole_set(edit p, s.one))
+	if i < s.texts.len: parts.add(node(edit p, Part.Empty, 0))
+	return alternatives_of(edit p, parts)
+fn whole_set(edit p: Maker, s: Chars) -> u32:
+	let k = keep_set(edit p, s)
+	return node(edit p, Part.Set, k)
+fn class_part(edit m: Cage, edit p: Maker, edit s: Class) -> u32 or Bad:       // a character, or NONE after something that is a set
+	if not eat(edit p, '\\'): return character(edit p, p.u)
+	if try class_escape(edit m, edit p, edit s, true): return NONE
+	if eat(edit p, 'b'): return 8
+	return try escaped(edit p, true)
+fn class_of(edit m: Cage, edit p: Maker) -> u32 or Bad:
+	if p.v:
+		var s = try class_v(edit m, edit p)
+		return class_node(edit m, edit p, edit s)
+	let neg = eat(edit p, '^')
+	var s: Class
+	while not eat(edit p, ']'):
+		if p.i >= p.text.len: return no(edit p, "Unterminated character class")
+		let c = try class_part(edit m, edit p, edit s)
+		if peek(p) != '-' or ahead(p, 1) == ']' or ahead(p, 1) == NONE:
+			if c != NONE: span(edit s.one, c, c)
+			continue
+		p.i += 1
+		let d = try class_part(edit m, edit p, edit s)
+		if c != NONE and d != NONE:
+			if d < c: return no(edit p, "Range out of order in character class")
+			span(edit s.one, c, d)
+			continue
+		if p.u: return no(edit p, "Invalid character class")
+		span(edit s.one, '-', '-')
+		if c != NONE: span(edit s.one, c, c)
+		if d != NONE: span(edit s.one, d, d)
+	if p.icase: close(edit m, edit s.one, p.u)
+	return whole_set(edit p, others_if(s.one, neg))
+fn char_node(edit m: Cage, edit p: Maker, c: u32) -> u32:
+	if p.icase:
+		var s: Chars
+		span(edit s, c, c)
+		close(edit m, edit s, p.u)
+		if few(s).n > 1: return whole_set(edit p, s)
+	return node(edit p, Part.One, c)
+fn group_name(edit m: Cage, edit p: Maker) -> u32 or Bad:      // after < or \k<
+	var name: u16[+]
+	while not eat(edit p, '>'):
+		if p.i >= p.text.len: return no(edit p, "Invalid capture group name")
+		var c = character(edit p, true)
+		if c == '\\':
+			if not eat(edit p, 'u'): return no(edit p, "Invalid capture group name")
+			c = try escaped_unit(edit p, true)
+			if c == NONE: return no(edit p, "Invalid Unicode escape")
+		if not (letter(c) or c == '_' or c == '$' or name.len > 0 and digit(c) or c >= 128 and u_name(c, name.len == 0)): return no(edit p, "Invalid capture group name")
+		if c > 0xffff:
+			name.add(u16(0xd800 + ((c - 0x10000) >> 10)))
+			name.add(u16(0xdc00 + (c & 1023)))
+		else: name.add(u16(c))
+	if name.len == 0: return no(edit p, "Invalid capture group name")
+	let t = new_text16(edit m, name)
+	return atom_of(edit m, t)
+
+record Times: min, max: u32
+fn numeral(edit p: Maker) -> u32:                        // as far as it goes, at most 0x7fffffff
+	var a: u64 = 0
+	while digit(peek(p)):
+		a = min(a * 10 + (peek(p) - '0'), 0x7fffffff)
+		p.i += 1
+	return u32(a)
+fn braces(edit p: Maker, ordered: bool) -> Times or Bad:       // {2}, {2,} or {2,5}. min is NONE if it is none of those
+	let was = p.i
+	p.i += 1
+	if digit(peek(p)):
+		let a = numeral(edit p)
+		var b = a
+		if eat(edit p, ','): b = numeral(edit p) if digit(peek(p)) else NONE
+		if eat(edit p, '}'):
+			if ordered and b < a: return no(edit p, "numbers out of order in {} quantifier")
+			return Times(min: a, max: b)
+	p.i = was
+	return Times(min: NONE, max: 0)
+fn flags_for(edit p: Maker) or Bad:                     // (?ims-ims:
+	var seen: u32 = 0
+	var off = false
+	while not eat(edit p, ':'):
+		let c = peek(p)
+		if c == '-':
+			if off: return no(edit p, "Multiple dashes in flag group")
+			off = true
+			p.i += 1
+			continue
+		let bit: u32 = 1 if c == 'i' else 2 if c == 'm' else 4 if c == 's' else 0
+		if bit == 0: return no(edit p, "Invalid group")
+		if seen & bit != 0: return no(edit p, "Repeated flag in flag group")
+		seen |= bit
+		p.i += 1
+		if bit == 1: p.icase = not off
+		else if bit == 2: p.multi = not off
+		else: p.dot = not off
+	if seen == 0: return no(edit p, "Invalid flag group")
+fn group(edit m: Cage, edit p: Maker) -> u32 or Bad:    // after (
+	p.depth += 1
+	if p.depth > 2000: return no(edit p, "Regular expression too large")
+	let before = p.caps
+	var x: u32 = 0
+	var name: u32 = 0
+	if eat(edit p, '?'):
+		let c = peek(p)
+		let behind = c == '<' and (ahead(p, 1) == '=' or ahead(p, 1) == '!')
+		if behind or c == '=' or c == '!':
+			if behind: p.i += 1
+			let neg = peek(p) == '!'
+			p.i += 1
+			let a = try alternatives(edit m, edit p)
+			x = node(edit p, Part.Look, a)
+			edit q = p.nodes[x]
+			q.behind = behind
+			q.neg = neg
+			q.from = before
+			q.to = p.caps
+		else if eat(edit p, '<'): name = try group_name(edit m, edit p)
+		else if eat(edit p, ':'): x = try alternatives(edit m, edit p)
+		else:
+			let i = p.icase
+			let many = p.multi
+			let dot = p.dot
+			try flags_for(edit p)
+			x = try alternatives(edit m, edit p)
+			p.icase = i
+			p.multi = many
+			p.dot = dot
+	if x == 0:
+		p.caps += 1
+		if name != 0: p.names.add(Name(name:, cap: before + 1))
+		let a = try alternatives(edit m, edit p)
+		x = node(edit p, Part.Group, a)
+		p.nodes[x].from = before + 1
+		p.nodes[x].min = name
+	if not eat(edit p, ')'): return no(edit p, "Unterminated group")
+	p.depth -= 1
+	return x
+fn after_backslash(edit m: Cage, edit p: Maker) -> u32 or Bad:
+	let c = peek(p)
+	if c -% '1' < 9:
+		let was = p.i
+		let v = numeral(edit p)
+		if v <= p.total: return node(edit p, Part.Ref, v)
+		if p.u: return no(edit p, "Invalid escape")
+		p.i = was
+		if c >= '8':
+			p.i += 1
+			return char_node(edit m, edit p, c)
+	if c == 'k' and p.named:
+		p.i += 1
+		if not eat(edit p, '<'): return no(edit p, "Invalid named reference")
+		let name = try group_name(edit m, edit p)
+		return node(edit p, Part.Named, name)
+	var s: Class
+	if try class_escape(edit m, edit p, edit s, false):
+		if p.icase and p.u: close(edit m, edit s.one, true)
+		return class_node(edit m, edit p, edit s)
+	let x = try escaped(edit p, false)
+	return char_node(edit m, edit p, x)
+fn term(edit m: Cage, edit p: Maker) -> u32 or Bad:
+	let from = p.caps
+	let c = peek(p)
+	var x, look: u32                                    // look: 1 for (?= and (?!, 2 for those that look back
+	match c:
+		'^':
+			p.i += 1
+			return node(edit p, Part.MBol if p.multi else Part.Bol, 0)
+		'$':
+			p.i += 1
+			return node(edit p, Part.MEol if p.multi else Part.Eol, 0)
+		'(':
+			let d = ahead(p, 2)
+			if ahead(p, 1) == '?': look = 1 if d == '=' or d == '!' else 2 if d == '<' and (ahead(p, 3) == '=' or ahead(p, 3) == '!') else 0
+			p.i += 1
+			x = try group(edit m, edit p)
+		'.':
+			p.i += 1
+			var s: Chars
+			if not p.dot:
+				for a in [10, 13]: span(edit s, a, a)
+				span(edit s, 0x2028, 0x2029)
+			x = whole_set(edit p, others(s))
+		'[':
+			p.i += 1
+			x = try class_of(edit m, edit p)
+		'*', '+', '?': return no(edit p, "Nothing to repeat")
+		'{', '}', ']':
+			if c == '{' and (try braces(edit p, false)).min != NONE: return no(edit p, "Nothing to repeat")
+			if p.u: return no(edit p, "Lone quantifier brackets")
+			p.i += 1
+			x = char_node(edit m, edit p, c)
+		'\\':
+			p.i += 1
+			if eat(edit p, 'b'): return node(edit p, Part.Wb, 0)
+			if eat(edit p, 'B'): return node(edit p, Part.NWb, 0)
+			x = try after_backslash(edit m, edit p)
+		_:
+			let one = character(edit p, p.u)
+			x = char_node(edit m, edit p, one)
+	var t = Times(min: 0, max: NONE)
+	if peek(p) == '{':
+		t = try braces(edit p, true)
+		if t.min == NONE:
+			if p.u: return no(edit p, "Incomplete quantifier")
+			return x
+	else if eat(edit p, '?'): t.max = 1
+	else if eat(edit p, '+'): t.min = 1
+	else if not eat(edit p, '*'): return x
+	let lazy = eat(edit p, '?')
+	if look == 2 or look == 1 and p.u: return no(edit p, "Invalid quantifier")
+	x = node(edit p, Part.Loop, x)
+	edit q = p.nodes[x]
+	q.min = t.min
+	q.max = t.max
+	q.greedy = not lazy
+	q.from = from + 1
+	q.to = p.caps
+	return x
+fn sequence(edit m: Cage, edit p: Maker) -> u32 or Bad:
+	var parts: u32[+]
+	while p.i < p.text.len and peek(p) != '|' and peek(p) != ')':
+		let x = try term(edit m, edit p)
+		parts.add(x)
+	return linked(edit p, parts, Part.Row)
+fn alternatives(edit m: Cage, edit p: Maker) -> u32 or Bad:
+	let first = try sequence(edit m, edit p)
+	if peek(p) != '|': return first
+	var parts: u32[+]
+	parts.add(first)
+	while eat(edit p, '|'):
+		let x = try sequence(edit m, edit p)
+		parts.add(x)
+	return alternatives_of(edit p, parts)
+fn alternatives_of(edit p: Maker, parts: u32[]) -> u32:       // each one in a node of its own, because `next` may be taken
+	var all: u32[+]
+	for x in parts: all.add(node(edit p, Part.Row, x))
+	return linked(edit p, all, Part.Either) if all.len > 1 else parts[0]
+fn linked(edit p: Maker, parts: u32[], kind: Part) -> u32:
+	if parts.len == 0: return node(edit p, Part.Empty, 0)
+	for x, i in parts: p.nodes[x].next = parts[i + 1] if i + 1 < parts.len else 0
+	return node(edit p, kind, parts[0]) if parts.len > 1 else parts[0]
+
+// How many groups there are, and whether any has a name, which changes what some escapes mean.
+fn count_groups(edit p: Maker):
+	var class = false
+	var i: u32 = 0
+	while i < p.text.len:
+		let c = p.text[i]
+		i += 1
+		if c == '\\': i += 1
+		else if class: class = c != ']'
+		else if c == '[': class = true
+		else if c == '(':
+			let a = p.text[i] else: 0
+			let b = p.text[i + 1] else: 0
+			let d = p.text[i + 2] else: 0
+			let name = a == '?' and b == '<' and d != 0 and d != '=' and d != '!'
+			if a != '?' or name: p.total += 1
+			if name: p.named = true
+// Two groups can only have the same name if they are not both part of a match. How many there are in x at most, 2 for more.
+fn twice(p: Maker, x, name: u32) -> u32:
+	read q = p.nodes[x]
+	var n: u32 = 0
+	match q.kind:
+		Row, Either:
+			var y = q.a
+			while y != 0:
+				let k = twice(p, y, name)
+				n = max(n, k) if q.kind == Part.Either else n + k
+				if n > 1: return 2
+				y = p.nodes[y].next
+		Group, Loop, Look:
+			n = u32(q.kind == Part.Group and q.min == name) + twice(p, q.a, name)
+		_: pass
+	return min(n, 2)
+
+// ---- a simpler tree that fits the same
+
+inline fn single(p: Maker, x: u32) -> bool: return p.nodes[x].kind == Part.One or p.nodes[x].kind == Part.Set
+fn add_one(p: Maker, x: u32, edit s: Chars):
+	read q = p.nodes[x]
+	if q.kind == Part.One: span(edit s, q.a, q.a)
+	else: unite(edit s, p.sets[q.a])
+fn alike_one(p: Maker, x, y: u32) -> bool:
+	read a = p.nodes[x]
+	read b = p.nodes[y]
+	if a.kind != b.kind: return false
+	return a.a == b.a or a.kind == Part.Set and same(p.sets[a.a], p.sets[b.a])
+// Parts one after the other. What is asked about the next character goes into the character that comes then.
+fn row_of(edit p: Maker, parts: u32[]) -> u32:
+	var o: u32[+]
+	for x in parts:
+		if p.nodes[x].kind == Part.Never: return x
+		if p.nodes[x].kind == Part.Row:
+			var y = p.nodes[x].a
+			while y != 0:
+				o.add(y)
+				y = p.nodes[y].next
+		else if p.nodes[x].kind != Part.Empty: o.add(x)
+	var k, i: u32
+	while i < o.len:
+		var j = i
+		while j < o.len and p.nodes[o[j]].kind == Part.Look and not p.nodes[o[j]].behind and single(p, p.nodes[o[j]].a): j += 1
+		if j == i or j == o.len or not single(p, o[j]):
+			o[k] = o[i]
+			i += 1
+		else:
+			var s: Chars
+			add_one(p, o[j], edit s)
+			for z in o[i..<j]:
+				var t: Chars
+				add_one(p, p.nodes[z].a, edit t)
+				s = common(s, others_if(t, p.nodes[z].neg))
+			let x = set_node(edit p, s)
+			if p.nodes[x].kind == Part.Never: return x
+			o[k] = x
+			i = j + 1
+		k += 1
+	return linked(edit p, o[0..<k], Part.Row)
+fn head_of(p: Maker, x: u32) -> u32: return p.nodes[x].a if p.nodes[x].kind == Part.Row else x
+fn tail_of(edit p: Maker, x: u32) -> u32:               // what is left of a part without its first one
+	if p.nodes[x].kind != Part.Row: return node(edit p, Part.Empty, 0)
+	let y = p.nodes[p.nodes[x].a].next
+	if p.nodes[y].next == 0: return y
+	p.nodes[x].a = y
+	return x
+// One of several parts. Characters next to each other become a set. Parts that start with the same character share it, if none of those in between
+// can start with it: which one of them is tried first makes no difference then. `back`: this is matched from its end.
+fn either_of(edit p: Maker, parts: u32[], back: bool) -> u32:
+	var o, l: u32[+]
+	for x in parts:
+		if p.nodes[x].kind == Part.Never: continue
+		if p.nodes[x].kind != Part.Either: o.add(x)
+		else:
+			var y = p.nodes[x].a
+			while y != 0:
+				o.add(y)
+				y = p.nodes[y].next
+	if o.len == 0: return node(edit p, Part.Never, 0)
+	var i: u32 = 0
+	while i < o.len:
+		var j = i
+		while j < o.len and single(p, o[j]): j += 1
+		if j < i + 2:
+			l.add(o[i])
+			i += 1
+			continue
+		var s: Chars
+		for x in o[i..<j]: add_one(p, x, edit s)
+		l.add(set_node(edit p, s))
+		i = j
+	if back or l.len < 2 or l.len > 4000 or p.deep >= 200: return linked(edit p, l, Part.Either)
+	p.deep += 1
+	var all = true
+	for x in l: all = all and p.nodes[head_of(p, x)].kind == Part.Bol
+	if all:
+		for edit x in l: x = tail_of(edit p, x)
+		let a = node(edit p, Part.Bol, 0)
+		let b = either_of(edit p, l, false)
+		p.deep -= 1
+		return row_of(edit p, [a, b])
+	share(edit p, edit l)
+	p.deep -= 1
+	return linked(edit p, l, Part.Either)
+fn share(edit p: Maker, edit l: u32[+]):
+	var f: Chars[+]                                     // what each can start with, if somebody asked
+	var known: u8[+]                                    // 1: that is known, 2: it isn't
+	f.room(l.len)
+	for i in 0..<l.len: f.add(Chars())
+	known.add_many(l.len, 0)
+	for i in 0..<l.len:
+		let h = head_of(p, l[i]) if l[i] != 0 else 0
+		if h == 0 or not single(p, h) or p.nodes[h].kind == Part.Set and l.len > 300: continue
+		var me: Chars
+		add_one(p, h, edit me)
+		var rest: u32[+]
+		for j in i + 1..<l.len:
+			if l[j] == 0: continue
+			let hj = head_of(p, l[j])
+			if alike_one(p, h, hj):
+				if rest.len == 0: rest.add(tail_of(edit p, l[i]))
+				rest.add(tail_of(edit p, l[j]))
+				l[j] = 0
+				continue
+			if p.nodes[h].kind == Part.One and p.nodes[hj].kind == Part.One: continue
+			if known[j] == 0:
+				var a: First
+				let empty = first_of(p, l[j], edit a, false)
+				known[j] = 2 if empty or a.any else 1
+				f[j] = take(edit a.set)
+			if known[j] == 2 or not apart(me, f[j]): break
+		if rest.len == 0: continue
+		let one = node(edit p, p.nodes[h].kind, p.nodes[h].a)
+		let more = either_of(edit p, rest, false)
+		l[i] = row_of(edit p, [one, more])
+		known[i] = 0
+	var k: u32 = 0
+	for i in 0..<l.len:
+		if l[i] == 0: continue
+		l[k] = l[i]
+		k += 1
+	l.cut(k)
+fn simpler(edit p: Maker, x: u32, back: bool) -> u32:
+	let q = p.nodes[x]
+	match q.kind:
+		One:
+			if q.a <= p.most: return x
+			p.gone = true
+			return node(edit p, Part.Never, 0)
+		Set:
+			let top = highest(p.sets[q.a])
+			if top > p.most:
+				var t: Chars
+				t.low = p.sets[q.a].low
+				if nobody(t): p.gone = true
+				return set_node(edit p, t)
+			return x if few(p.sets[q.a]).n > 1 else set_node(edit p, copy(p.sets[q.a]))
+		Row, Either:
+			var l: u32[+]
+			var y = q.a
+			while y != 0:
+				let next = p.nodes[y].next
+				let z = simpler(edit p, y, back)
+				p.nodes[z].next = 0
+				l.add(z)
+				y = next
+			return row_of(edit p, l) if q.kind == Part.Row else either_of(edit p, l, back)
+		Group, Loop, Look:
+			let a = simpler(edit p, q.a, q.behind if q.kind == Part.Look else back)
+			let kind = p.nodes[a].kind
+			if q.kind == Part.Look:
+				if kind == Part.Never or kind == Part.Empty: return node(edit p, Part.Empty if (kind == Part.Never) == q.neg else Part.Never, 0)
+			else if kind == Part.Never: return a if q.kind == Part.Group or q.min > 0 else node(edit p, Part.Empty, 0)
+			// What takes up nothing does the same in each round, and a round that isn't needed must take up something.
+			else if q.kind == Part.Loop and width(p, a).max == 0: return a if q.min > 0 else node(edit p, Part.Empty, 0)
+			p.nodes[a].next = 0
+			p.nodes[x].a = a
+			return x
+		_: return x
+
+// ---- what is known about a part
+
+// Adds what something can start with. True if it can also be nothing at all, so that what follows counts as well.
+// `ends`: whether the end of the text counts as a character that is in no set.
+fn first_of(p: Maker, x: u32, edit f: First, ends: bool) -> bool:
+	read q = p.nodes[x]
+	match q.kind:
+		Empty: return true
+		Never: return false
+		One, Set:
+			add_one(p, x, edit f.set)
+			return false
+		Row, Either:
+			let row = q.kind == Part.Row
+			var y = q.a
+			var empty = row
+			while y != 0:
+				if first_of(p, y, edit f, ends) != row:
+					if row: return false
+					empty = true
+				y = p.nodes[y].next
+			return empty
+		Group: return first_of(p, q.a, edit f, ends)
+		Loop: return q.max == 0 or first_of(p, q.a, edit f, ends) or q.min == 0
+		// These take up nothing, so what follows them says what comes next. But they can say no.
+		Bol, MBol, Wb, NWb:
+			f.cond = true
+			return true
+		Eol, MEol:
+			if not ends:
+				f.cond = true
+				return true
+			if q.kind == Part.MEol:
+				for a in [10, 13]: span(edit f.set, a, a)
+				span(edit f.set, 0x2028, 0x2029)
+			return false
+		Look:
+			f.cond = true
+			if q.neg or q.behind: return true
+			var t: First
+			if first_of(p, q.a, edit t, ends) or t.any: return true
+			unite(edit f.set, t.set)
+			return false
+		Ref, Named:
+			f.any = true
+			return false
+// What can come after. False if nothing is known about it. f.end: the match can be over there, and nothing stands in the way of that.
+fn then_of(p: Maker, after: u32, edit f: First, ends: bool) -> bool:
+	f.end = false
+	f.any = false
+	f.cond = false
+	var at = after
+	for i in 0..<40:                                    // further on it isn't worth the time
+		if at == NONE: break
+		read t = p.thens[at]
+		if t.end:
+			f.end = true
+			return not f.any and not f.cond
+		let empty = first_of(p, t.x, edit f, ends)
+		if f.any: return false
+		if t.maybe == 2: f.cond = true
+		if not empty and t.maybe == 0: return true
+		at = t.next
+	return false
+fn can_be_empty(p: Maker, x: u32) -> bool:
+	read q = p.nodes[x]
+	match q.kind:
+		One, Set, Never: return false
+		Row, Either:
+			let row = q.kind == Part.Row
+			var y = q.a
+			while y != 0:
+				if can_be_empty(p, y) != row: return not row
+				y = p.nodes[y].next
+			return row
+		Group: return can_be_empty(p, q.a)
+		Loop: return q.min == 0 or can_be_empty(p, q.a)
+		_: return true
+fn size_of(p: Maker, x: u32) -> u32:                    // about how much code it becomes
+	read q = p.nodes[x]
+	match q.kind:
+		Row, Either:
+			var n: u32 = 1
+			var y = q.a
+			while y != 0:
+				n +%= size_of(p, y)
+				y = p.nodes[y].next
+			return min(n, 0xfffff)
+		Group, Look: return 2 + size_of(p, q.a)
+		Loop:
+			let k = u64(q.min + 1 if q.max == NONE else q.max) * size_of(p, q.a)
+			return 10000 if k > 10000 else u32(k) + 3
+		_: return 1
+// The fewest and the most units that something takes up. max is NONE if there is no limit.
+const FAR: u32 = 1 << 20
+fn width(p: Maker, x: u32) -> Times:
+	read q = p.nodes[x]
+	match q.kind:
+		One: return Times(min: 2, max: 2) if q.a > 0xffff else Times(min: 1, max: 1)
+		Set: return Times(min: 1, max: 2 if p.u else 1)
+		Row, Either:
+			var y = q.a
+			var w = Times(min: 0 if q.kind == Part.Row else NONE, max: 0)
+			while y != 0:
+				let a = width(p, y)
+				if q.kind == Part.Row:
+					w.min = min(w.min + a.min, FAR)
+					w.max = NONE if w.max == NONE or a.max == NONE or w.max + a.max > FAR else w.max + a.max
+				else:
+					w.min = min(w.min, a.min)
+					w.max = max(w.max, a.max)
+				y = p.nodes[y].next
+			return w
+		Group: return width(p, q.a)
+		Loop:
+			let a = width(p, q.a)
+			let least = u64(a.min) * q.min
+			let most = u64(a.max) * q.max
+			return Times(min: FAR if least > FAR else u32(least), max: 0 if most == 0 else NONE if a.max == NONE or q.max == NONE or most > FAR else u32(most))
+		Ref, Named: return Times(min: 0, max: NONE)
+		_: return Times(min: 0, max: 0)
+// What the first unit and the second one can be, for a filter. Which of 0 and 1 units may have been before it stands in `reach` as bits,
+// and the result says the same for what comes behind it. Bit 2: nobody knows.
+fn two_of(p: Maker, x, reach: u32, edit a: Chars, edit b: Chars) -> u32:
+	read q = p.nodes[x]
+	match q.kind:
+		One, Set:
+			let long = q.kind == Part.One and q.a > 0xffff
+			if long: return 4
+			if reach & 1 != 0: add_one(p, x, edit a)
+			if reach & 2 != 0: add_one(p, x, edit b)
+			return reach << 1 & 2
+		Row:
+			var y = q.a
+			var at = reach
+			while y != 0 and at -% 1 < 3:
+				at = two_of(p, y, at, edit a, edit b)
+				y = p.nodes[y].next
+			return at
+		Either:
+			var y = q.a
+			var to: u32 = 0
+			while y != 0:
+				to |= two_of(p, y, reach, edit a, edit b)
+				y = p.nodes[y].next
+			return to
+		Group: return two_of(p, q.a, reach, edit a, edit b)
+		Loop:
+			if q.max == 0: return reach
+			let one = two_of(p, q.a, reach, edit a, edit b)
+			if one & 4 != 0: return 4
+			let more = two_of(p, q.a, one, edit a, edit b) if q.max > 1 and one != 0 else 0
+			return one | more | (reach if q.min == 0 else 0)
+		Never: return 0
+		Ref, Named: return 4
+		_: return reach
+
+// ---- the code
+
+fn length(code: u32[], i: u32) -> u32:                  // of the instruction there
+	match code[i]:
+		R_END, R_BOL, R_EOL, R_MBOL, R_MEOL, R_PREV, R_FAIL: return 1
+		R_CHAR2, R_IF, R_SPLITF, R_RESET, R_LOOK: return 3
+		R_CHKPOS: return 4 if code[i + 1] >> 31 != 0 else 2
+		R_SPLITG: return 4
+		R_LOOPC: return 6
+		R_GREEDY, R_LAZY: return REPEAT
+		R_REF, R_REFB: return 3 + code[i + 1]
+		R_SWITCH: return 257
+		_: return 2
+fn words(edit p: Maker, words: u32[]): p.code.add_all(words)
+fn hole(edit p: Maker, words: u32[]) -> u32:            // ends with a place that isn't known yet: where that stands
+	p.code.add_all(words)
+	p.code.add(0)
+	return p.code.len - 1
+fn here(edit p: Maker, hole: u32): p.code[hole] = p.code.len
+fn put_one(edit p: Maker, x: u32):
+	let q = p.nodes[x]
+	if q.kind == Part.One: return p.words([R_CHAR, q.a])
+	let f = few(p.sets[q.a])
+	if f.n == 1 or f.n == 2 and f.b != f.a + 1: p.words([R_CHAR2, f.a, f.b if f.n == 2 else f.a])
+	else: p.words([R_SET, q.a])
+fn put_row(edit p: Maker, first: u32, back: bool, then: u32):
+	var l: u32[+]
+	var x = first
+	while x != 0:
+		l.add(x)
+		x = p.nodes[x].next
+	if back:
+		for i in 0..<l.len: emit(edit p, l[l.len - 1 - i], true, NONE)
+		return
+	let was = p.thens.len                               // what comes after each part is the rest of them
+	for i in 1..<l.len: p.thens.add(Then(x: l[i], next: then if i + 1 == l.len else was + i, end: false, maybe: 0))
+	for y, i in l: emit(edit p, y, false, then if i + 1 == l.len else was + i)
+	p.thens.cut(was)
+// How to choose between something that starts with `f` and another way: by the next character alone, or by noting the other way for later, always or only
+// for the characters that `other` has as well. `known`: whether `other` says all about that way.
+record Way: op, set, more: u32
+fn way(edit p: Maker, f, other: Chars, known: bool) -> Way:
+	var w = Way(op: R_SPLITF, set: 0, more: 0)
+	if known:
+		let both = common(f, other)
+		if nobody(both): w.op = R_IF
+		else if not same(both, f):
+			w.op = R_SPLITG
+			w.more = keep_set(edit p, both)
+	w.set = keep_set(edit p, f)
+	return w
+fn put_way(edit p: Maker, w: Way) -> u32: return p.hole([w.op, w.set, w.more]) if w.op == R_SPLITG else p.hole([w.op, w.set])
+fn repeat_one(edit p: Maker, q: Node, never, known: bool, t: First):          // `never`: it doesn't have to give anything back
+	var after: u32 = NONE
+	if known and not t.end and not never:
+		let one = few(t.set)
+		after = one.a if one.n == 1 and one.a < 0x10000 else RX_SET | keep_set(edit p, t.set)
+	p.words([R_GREEDY if q.greedy or never else R_LAZY, q.min, q.max, u32(never), after])
+	let at = p.code.len
+	put_one(edit p, q.a)
+	while p.code.len < at + 3: p.code.add(0)
+fn round(edit p: Maker, q: Node, pos: u32, back: bool, then: u32):    // one turn of a loop. pos: the register for where it began, or 0
+	if pos != 0: p.words([R_SETPOS, pos])
+	if q.from <= q.to: p.words([R_RESET, q.from * 2, q.to * 2 + 1])
+	emit(edit p, q.a, back, then)
+fn put_loop(edit p: Maker, x: u32, back: bool, then: u32):
+	var q = p.nodes[x]
+	if q.max == 0: return
+	var f, t: First
+	let known = not back and then_of(p, then, edit t, true)
+	let empty = can_be_empty(p, q.a)
+	if not back:
+		let _ = first_of(p, q.a, edit f, false)
+	let sure = not back and not f.any and not empty
+	let clear = known and not t.end and sure and apart(f.set, t.set)
+	if not q.greedy and known and t.end: q.max = q.min  // as few as possible, and what follows fits anyway
+	if q.max == 0: return
+	// Giving characters back cannot help if the rest fits anyway or starts with something else. Then as few as possible are as many as possible.
+	if single(p, q.a) and not back: return repeat_one(edit p, q, known and (t.end or clear) if q.greedy else clear, known, t)
+	let size = size_of(p, q.a)
+	var pos: u32 = 0
+	if empty:
+		pos = p.regs
+		p.regs += 1
+	// The best way to start or skip a round: with what the next character says, if that is enough.
+	var w = Way(op: R_SPLIT if q.greedy else R_SPLIT2, set: 0, more: 0)
+	let chosen = sure if q.greedy else clear
+	if chosen: w = way(edit p, f.set, t.set, known and not t.end)
+	let was = p.thens.len                               // what comes after a round: another one, or what comes after all of them. Before there are enough rounds only another one
+	p.thens.add(Then(x: q.a, next: then, end: false, maybe: 1))
+	p.thens.add(Then(x: q.a, next: NONE, end: false, maybe: 0))
+	p.thens.add(Then(x: q.a, next: then, end: false, maybe: 2))
+	let unknown = empty or back
+	if u64(size) * max(q.min if q.max == NONE else q.max, 1) < 400 and not (empty and q.min > 1):
+		for i in 0..<q.min: round(edit p, q, 0, back, NONE if unknown else was + 1 if i + 1 < q.min else then if i + 1 == q.max else was)
+		let top = p.code.len
+		var holes: u32[+]
+		for i in q.min..<(q.min + 1 if q.max == NONE else q.max):
+			holes.add(put_way(edit p, w) if chosen else p.hole([w.op]))
+			round(edit p, q, pos, back, NONE if unknown else then if i + 1 == q.max else was)
+			if empty: p.words([R_CHKPOS, pos])
+		if q.max == NONE: p.words([R_JMP, top])
+		for h in holes: p.here(h)
+	else:
+		let count = p.regs
+		p.regs += 1
+		p.words([R_SETCNT, count])
+		let top = p.code.len
+		let h = p.hole([R_LOOPC, count, q.min, q.max, u32(q.greedy)])
+		p.words([R_INC, count])
+		round(edit p, q, pos, back, NONE if unknown else was + 2)
+		if empty: p.words([R_CHKPOS, pos | 1 << 31, count, q.min])
+		p.words([R_JMP, top])
+		p.here(h)
+	p.thens.cut(was)
+fn put_either(edit p: Maker, first: u32, back: bool, then: u32):
+	var l: u32[+]
+	var y = first
+	while y != 0:
+		l.add(y)
+		y = p.nodes[y].next
+	let n = l.len
+	// What each can start with, with what follows if it can be nothing; and what those after it can start with.
+	var f, later: Chars[+]
+	var ok, all: bool[+]
+	var known: u32 = 0
+	for x in l:
+		let was = p.thens.len
+		p.thens.add(Then(x:, next: then, end: false, maybe: 0))
+		var a: First
+		let sure = not back and then_of(p, was, edit a, false) and not a.end
+		p.thens.cut(was)
+		ok.add(sure)
+		f.add(take(edit a.set))
+		known += u32(sure)
+	later.room(n)
+	for i in 0..<n: later.add(Chars())
+	all.add_many(n, true)
+	for k in 1..<n:
+		let i = n - 1 - k
+		all[i] = all[i + 1] and ok[i + 1]
+		if not all[i]: continue
+		if later[i + 1].high.len > 32:                  // that would take up too much room for thousands of them
+			all[i] = false
+			continue
+		var s = copy(later[i + 1])
+		unite(edit s, f[i + 1])
+		later[i] = take(edit s)
+	var table: u32 = 0
+	if known > 3:
+		p.code.add(R_SWITCH)
+		table = p.code.len
+		p.code.add_many(256, 0)
+	var begin, body, holes: u32[+]
+	for x, i in l:
+		begin.add(p.code.len)
+		var other: u32 = 0
+		if i + 1 < n:
+			if ok[i]:
+				let w = way(edit p, f[i], later[i], all[i])
+				other = put_way(edit p, w)
+			else: other = p.hole([R_SPLIT])
+		body.add(p.code.len)
+		emit(edit p, x, back, then)
+		if i + 1 < n:
+			holes.add(p.hole([R_JMP]))
+			p.here(other)
+	for h in holes: p.here(h)
+	if table == 0: return
+	// For each byte the only one that it can be, or the first of them.
+	var by: u32[256]                                    // that one, and how many there are
+	var many: u8[256]
+	for i in 0..<n:
+		for k in 0..<4:
+			var w = f[i].low[k] if ok[i] else ~u64(0)
+			while w != 0:
+				let c = k * 64 + trailing(w)
+				w &= w - 1
+				if many[c] == 0: by[c] = i
+				if many[c] < 2: many[c] += 1
+	for c in 0..<256:
+		if many[c] != 0: p.code[table + c] = body[by[c]] if many[c] == 1 else begin[by[c]]
+fn emit(edit p: Maker, x: u32, back: bool, then: u32):
+	let q = p.nodes[x]
+	if p.code.len > 0x1000000: return                   // `lay` refuses that anyway
+	match q.kind:
+		Empty: pass
+		Never: p.words([R_FAIL])
+		One, Set:
+			if back: p.words([R_PREV])
+			put_one(edit p, x)
+			if back: p.words([R_PREV])
+		Row: put_row(edit p, q.a, back, then)
+		Either: put_either(edit p, q.a, back, then)
+		Group:
+			p.words([R_SAVE, q.from * 2 + u32(back)])
+			emit(edit p, q.a, back, then)
+			p.words([R_SAVE, q.from * 2 + u32(not back)])
+		Loop: put_loop(edit p, x, back, then)
+		Bol: p.words([R_BOL])
+		Eol: p.words([R_EOL])
+		MBol: p.words([R_MBOL])
+		MEol: p.words([R_MEOL])
+		Wb, NWb: p.words([R_WB if q.kind == Part.Wb else R_NWB, u32(q.icase and p.u)])
+		Look:
+			if single(p, q.a):
+				var s: Chars
+				add_one(p, q.a, edit s)
+				let k = keep_set(edit p, s)
+				return p.words([(R_NPEEKB if q.neg else R_PEEKB) if q.behind else R_NPEEK if q.neg else R_PEEK, k])
+			let h = p.hole([R_LOOK, u32(q.neg)])
+			let was = p.thens.len
+			p.thens.add(Then(x: 0, next: NONE, end: true, maybe: 0))
+			emit(edit p, q.a, q.behind, NONE if q.behind else was)
+			p.thens.cut(was)
+			p.words([R_END])
+			p.here(h)
+		Ref, Named:
+			let at = p.code.len
+			p.words([R_REFB if back else R_REF, 1, u32(q.icase)])
+			if q.kind == Part.Ref: return p.code.add(q.a)
+			for a in p.names:
+				if a.name == q.a: p.code.add(a.cap)
+			p.code[at + 1] = p.code.len - at - 3
+
+// ---- shorter ways
+
+fn keep_lit(edit best: Lit, edit run: Lit):
+	if run.n > best.n: best = run
+	run.n = 0
+// Looks for the longest text that every match has not too far from its start. `at`: what comes before takes up.
+fn find_lit(p: Maker, x: u32, edit best: Lit, edit run: Lit, edit at: Times):
+	read q = p.nodes[x]
+	if at.max > 64: return
+	if q.kind == Part.Row:
+		var y = q.a
+		while y != 0:
+			find_lit(p, y, edit best, edit run, edit at)
+			y = p.nodes[y].next
+		return
+	if q.kind == Part.Group: return find_lit(p, q.a, edit best, edit run, edit at)
+	let w = width(p, x)
+	if w.max == 0: return
+	if q.kind == Part.One and q.a <= 0xffff and not (p.u and q.a & 0xf800 == 0xd800):
+		if run.n == 32: keep_lit(edit best, edit run)
+		if run.n == 0:
+			run.lo = at.min
+			run.hi = at.max
+		run.c[run.n] = u16(q.a)
+		run.n += 1
+	else: keep_lit(edit best, edit run)
+	at.min += w.min
+	at.max = NONE if w.max == NONE else at.max + w.max
+fn longer_by(edit l: Word[], c: u32) -> bool:
+	for edit w in l:
+		if w.n == 31 or c > 255: return false
+		w.s[w.n] = u8(c)
+		w.n += 1
+	return true
+// All the texts that a part fits, put after each of those in the list, if they are few, short and of bytes.
+fn add_texts(p: Maker, x: u32, edit l: Word[+]) -> bool:
+	read q = p.nodes[x]
+	var ways: u32[+]                                    // the parts, or the characters of a set
+	match q.kind:
+		Empty: return true
+		One: return longer_by(edit l, q.a)
+		Row, Either:
+			var y = q.a
+			while y != 0:
+				if q.kind == Part.Either: ways.add(y)
+				else if not add_texts(p, y, edit l): return false
+				y = p.nodes[y].next
+			if q.kind == Part.Row: return true
+		Set:
+			if highest(p.sets[q.a]) > 255: return false
+			for k in 0..<4:
+				var w = p.sets[q.a].low[k]
+				while w != 0:
+					if ways.len == 4: return false
+					ways.add(k * 64 + trailing(w))
+					w &= w - 1
+		Loop:
+			if q.min != 0 or q.max != 1: return false
+			ways = [0, q.a]
+		_: return false
+	var o: Word[+]
+	for y in ways:
+		var one = copy(l)
+		let ok = longer_by(edit one, y) if q.kind == Part.Set else y == 0 or add_texts(p, y, edit one)
+		if not ok or o.len + one.len > 400: return false
+		o.add_all(one)
+	l = take(edit o)
+	return true
+fn before(a, b: Word) -> bool:
+	if a.n != b.n: return a.n < b.n
+	return a.s[0..<a.n] < b.s[0..<b.n]
+// Something that only says which whole texts it wants is a list of those.
+fn as_words(p: Maker, x: u32) -> Word[+]:
+	var l: Word[+]
+	if p.nodes[x].kind != Part.Row or p.caps != 0 or p.nodes[p.nodes[x].a].kind != Part.Bol: return l
+	var y = p.nodes[p.nodes[x].a].next
+	var last = y
+	while p.nodes[last].next != 0: last = p.nodes[last].next
+	if p.nodes[last].kind != Part.Eol: return l
+	l.add(Word())
+	while y != last:
+		if not add_texts(p, y, edit l): return []
+		y = p.nodes[y].next
+	sort_with(edit l, before)
+	var k: u32 = 0
+	for i in 0..<l.len:
+		if i > 0 and l[i] == l[k - 1]: continue
+		l[k] = l[i]
+		k += 1
+	l.cut(k)
+	return l
+fn starts(p: Maker, x: u32) -> bool:                    // whether a match can only be at the start of the text
+	read q = p.nodes[x]
+	match q.kind:
+		Bol: return true
+		Row, Group: return starts(p, q.a)
+		Either:
+			var y = q.a
+			while y != 0:
+				if not starts(p, y): return false
+				y = p.nodes[y].next
+			return true
+		_: return false
+fn before_of(p: Maker, x: u32, first: Chars) -> Chars:  // what has to be before something that starts with those
+	read q = p.nodes[x]
+	var s: Chars
+	match q.kind:
+		Row, Group: return before_of(p, q.a, first)
+		Look:
+			if not q.behind or not single(p, q.a): return s
+			add_one(p, q.a, edit s)
+			s = others_if(s, q.neg)
+		Wb, NWb:
+			let word = set_named('w')
+			let yes = apart(first, others(word))
+			if yes == apart(first, word) or q.icase and p.u: return s
+			s = others_if(word, yes == (q.kind == Part.Wb))
+		_: return s
+	if p.u and highest(s) > 0xffff: span(edit s, 0xd800, 0xdfff)
+	return s
+fn side_of(edit p: Maker, x: u32) -> Side:
+	var o: Side
+	p.regs = (p.caps + 1) * 2
+	var f: First
+	o.filter = not first_of(p, x, edit f, false) and not f.any
+	o.start = starts(p, x)
+	if o.filter:
+		var a, b: Chars
+		if two_of(p, x, 1, edit a, edit b) == 0: o.second = take(edit b)
+		o.before = before_of(p, x, f.set)
+	o.first = take(edit f.set)
+	p.thens.add(Then(x: 0, next: NONE, end: true, maybe: 0))
+	emit(edit p, x, false, 0)
+	p.thens.cut(0)
+	p.words([R_END])
+	var run: Lit
+	var at: Times
+	find_lit(p, x, edit o.lit, edit run, edit at)
+	keep_lit(edit o.lit, edit run)
+	o.words = as_words(p, x)
+	o.code = take(edit p.code)
+	o.regs = p.regs
+	return o
+// The whole way, to code for texts with characters of 16 bits, and to other code for texts of bytes if that is simpler, because parts of it need characters that aren't there.
+// `only`: it is there as C already, and just the numbers of its groups and their names are needed.
+fn compiled(edit m: Cage, edit p: Maker, edit wide: Side, edit bytes: Side, only: bool) or Bad:
+	let _ = node(edit p, Part.Empty, 0)
+	count_groups(edit p)
+	p.named = p.named or p.u
+	var x = try alternatives(edit m, edit p)
+	if p.i < p.text.len: return no(edit p, "Unmatched ')'")
+	if p.caps > 32767: return no(edit p, "Too many captures")
+	for a, i in p.names:
+		for b in p.names[0..<i]:
+			if a.name != b.name: continue
+			if twice(p, x, a.name) > 1: return no(edit p, "Duplicate capture group name")
+			break
+	for i in 0..<p.nodes.len:
+		let q = p.nodes[i]
+		if p.u and (q.kind == Part.Ref or q.kind == Part.Named): p.halves = true
+		if q.kind != Part.Named: continue
+		var there = false
+		for a in p.names: there = there or a.name == q.a
+		if not there: return no(edit p, "Invalid named capture referenced")
+	if only and not p.halves:
+		wide.code.add(R_FAIL)
+		wide.regs = (p.caps + 1) * 2
+		return
+	p.most = TOP
+	x = simpler(edit p, x, false)
+	wide = side_of(edit p, x)
+	p.most = 255
+	p.gone = false
+	x = simpler(edit p, x, false)
+	if p.gone: bytes = side_of(edit p, x)

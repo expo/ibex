@@ -1,0 +1,545 @@
+// Text as bytes and back: TextEncoder, TextDecoder, atob and btoa, and what the Node library needs of that. Texts are Latin-1 or UTF-16 here.
+use cage
+use heap
+use dict
+use props
+use loop
+use names
+use runtime
+use typed
+use strings
+use base64
+held self, x, how, into                                 // whoever calls a built-in function holds what it is handed
+
+const LOST = 0xfffd                                     // stands for what isn't valid
+inline fn follows(c: u32) -> bool: return c & 0xc0 == 0x80        // a byte that goes on with a letter
+inline fn byte_at(h: Heap, at: u32) -> u32: return u32(h.b[at])
+inline fn unit_at(h: Heap, at, i: u32) -> u32: return u32(h.b[at +% i *% 2..+2] as u16)
+
+pub fn s_is_ascii(xs: u8[]) -> bool:
+	var i = 0
+	while xs.len - i >= 64:
+		if u8x64(xs[i..+64]).most() > 127: return false
+		i += 64
+	while xs.len - i >= 16:
+		if u8x16(xs[i..+16]).most() > 127: return false
+		i += 16
+	return u8x16(xs[i..<xs.len], 0).most() < 128
+
+// ---- to UTF-8, with U+FFFD for half of a pair that stands alone
+
+fn size_as_utf8(h: Heap, p, n: u32, wide: bool) -> u64:
+	var more: u32 = 0
+	if not wide:
+		for c in h.b[u64(p)..+n]: more +%= u32(c >> 7)
+		return u64(n) + more
+	read units = h.b[u64(p)..+u64(n) * 2] as u16[]
+	for c in units: more +%= u32(c >= 0x80) +% u32(c >= 0x800)
+	var pairs: u32 = 0                                  // four bytes and not six
+	for i in 1..<n: pairs +%= u32(units[i - 1] & 0xfc00 == 0xd800) & u32(units[i] & 0xfc00 == 0xdc00)
+	return u64(n) + more - 2 * u64(pairs)
+// Whoever calls has made room for just what size_as_utf8 says. Up to three bytes behind a letter are written with it, so the last few go by themselves.
+fn write_utf8(edit h: Heap, to, p, n: u32, wide: bool):
+	var q = to
+	var i = 0
+	while i < n:
+		if not wide and n - i >= 16:
+			let v = u8x16(h.b[p +% i..+16])
+			if v.most() < 128:
+				h.b[q..+16] = v
+				i += 16
+				q +%= 16
+				continue
+		else if wide and n - i >= 8:
+			let v = u8x16(h.b[p +% i *% 2..+16]) as u16x8
+			if v.most() < 128:
+				h.b[q..+8] = v.narrow()
+				i += 8
+				q +%= 8
+				continue
+		let stop = min(n, i + 16)
+		while i < stop:
+			let c = unit_at(h, p, i) if wide else byte_at(h, p +% i)
+			i += 1
+			if c < 0x800:
+				let two = 0x80c0 | c >> 6 | (c & 63) << 8
+				if n - i >= 3:
+					h.b[q..+2] as u16 = u16((two if c > 127 else c) & 0xffff)
+					q +%= 1 + u32(c > 127)
+				else if c < 128:
+					h.b[q] = u8(c)
+					q +%= 1
+				else:
+					h.b[q..+2] as u16 = u16(two)
+					q +%= 2
+				continue
+			let d = unit_at(h, p, i) if i < n else 0
+			if c & 0xfc00 == 0xd800 and d & 0xfc00 == 0xdc00:
+				let x = 0x10000 + ((c & 1023) << 10) + (d & 1023)
+				i += 1
+				h.b[q..+4] as u32 = 0x808080f0 | x >> 18 | (x >> 12 & 63) << 8 | (x >> 6 & 63) << 16 | (x & 63) << 24
+				q +%= 4
+				continue
+			let x = LOST if c & 0xf800 == 0xd800 else c
+			h.b[q..+2] as u16 = u16(0x80e0 | x >> 12 | (x >> 6 & 63) << 8)
+			h.b[q +% 2] = u8(0x80 | x & 63)
+			q +%= 3
+fn encoded(edit m: Cage, s: u32) -> u32 or Thrown:      // as a new Uint8Array
+	let n = count_of(m, s)
+	let p = chars_at(m.h, s)
+	let wide = low(m.h, s, 0) != 0
+	let plain_text = not wide and s_is_ascii(m.h.b[u64(p)..+n])
+	let r = try make_usual(edit m, 1, u64(n) if plain_text else size_as_utf8(m.h, p, n, wide), false)
+	if plain_text: move_over(edit m.h, data_of(m, r), p, u64(n))
+	else: write_utf8(edit m.h, data_of(m, r), p, n, wide)
+	return r
+pub fn s_encoded(edit m: Cage, s: u32) -> u32:
+	let r = encoded(edit m, s) else: return 0
+	return r
+
+// ---- from UTF-8, as browsers read it
+
+record Letter:
+	code, size: u32                                     // what isn't valid is LOST, with as many bytes as the standard takes together
+	good: bool
+	_: u8[3]
+fn letter(h: Heap, p, left: u32) -> Letter:
+	needs left > 0
+	let bad = Letter(code: LOST, size: 1, good: false)
+	let c = byte_at(h, p)
+	if c < 0x80: return Letter(code: c, size: 1, good: true)
+	if c < 0xc2 or c > 0xf4 or left < 2: return bad
+	let d = byte_at(h, p +% 1)
+	if not follows(d) or c == 0xe0 and d < 0xa0 or c == 0xed and d > 0x9f or c == 0xf0 and d < 0x90 or c == 0xf4 and d > 0x8f: return bad
+	if c < 0xe0: return Letter(code: (c & 31) << 6 | d & 63, size: 2, good: true)
+	let e = byte_at(h, p +% 2) if left > 2 else 0
+	if not follows(e): return Letter(code: LOST, size: 2, good: false)
+	if c < 0xf0: return Letter(code: (c & 15) << 12 | (d & 63) << 6 | e & 63, size: 3, good: true)
+	let f = byte_at(h, p +% 3) if left > 3 else 0
+	if not follows(f): return Letter(code: LOST, size: 3, good: false)
+	return Letter(code: (c & 7) << 18 | (d & 63) << 12 | (e & 63) << 6 | f & 63, size: 4, good: true)
+
+// Which bytes of four units of 16 bits stay, for each choice of them.
+const PACK: u8[128] = [
+	255, 255, 255, 255, 255, 255, 255, 255,
+	0, 1, 255, 255, 255, 255, 255, 255,
+	2, 3, 255, 255, 255, 255, 255, 255,
+	0, 1, 2, 3, 255, 255, 255, 255,
+	4, 5, 255, 255, 255, 255, 255, 255,
+	0, 1, 4, 5, 255, 255, 255, 255,
+	2, 3, 4, 5, 255, 255, 255, 255,
+	0, 1, 2, 3, 4, 5, 255, 255,
+	6, 7, 255, 255, 255, 255, 255, 255,
+	0, 1, 6, 7, 255, 255, 255, 255,
+	2, 3, 6, 7, 255, 255, 255, 255,
+	0, 1, 2, 3, 6, 7, 255, 255,
+	4, 5, 6, 7, 255, 255, 255, 255,
+	0, 1, 4, 5, 6, 7, 255, 255,
+	2, 3, 4, 5, 6, 7, 255, 255,
+	0, 1, 2, 3, 4, 5, 6, 7]
+inline fn goes_on(x: u8x16) -> u8x16: return (x & u8x16(0xc0)).eq(u8x16(0x80))
+// Of four units in v those that stay, to place k. Gives the place behind them. How many there are is looked up in a number, without a way through a vector.
+inline fn squeeze(edit h: Heap, to, k: u32, v: u8x16, stay: u32, half: u8, wide: bool) -> u32:
+	let some = v.look((u8x8(PACK[(stay & 15) * 8..+8]) | u8x8(half)).join(u8x8(255)))
+	if wide: h.b[to +% k *% 2..+8] = some.low()
+	else: h.b[to +% k..+8] = (some as u16x8).narrow()
+	return k +% u32(0x4332322132212110 >> (stay & 15) *% 4 & 7)
+// All of it, if it is valid. `to` has room for one unit for each byte that begins a letter, and one more for each that begins one of four bytes. So a letter
+// never lacks room before something is found that isn't valid.
+inline fn read_valid(edit h: Heap, to, p, n, units: u32, wide: bool) -> bool:
+	var i = 0
+	var k = 0
+	while i < n:
+		var taken = 16
+		if n - i >= 16:
+			let v = u8x16(h.b[p +% i..+16])
+			if v.most() < 128:
+				if wide: h.b[to +% k *% 2..+32] = u16x16(v) as u8x32
+				else: h.b[to +% k..+16] = v
+				i += 16
+				k += 16
+				continue
+			// 16 places at once: at each of them the unit that would begin there, and then those stay where one does. Whether the byte two places on has to
+			// go on with a letter is known from the two before it. So the first two are looked at here, and every other one there. What lies in front of the
+			// first place that is wrong, or has a letter of four bytes, is right and is taken.
+			if follows(byte_at(h, p +% i)) or follows(byte_at(h, p +% i +% 1)) != (byte_at(h, p +% i) >= 0xc0): return false
+			let start = i
+			while n - i >= 19 and units - k >= 20 and taken == 16:
+				let a = u8x16(h.b[p +% i..+16])
+				let b = u8x16(h.b[p +% i +% 1..+16])
+				let c = u8x16(h.b[p +% i +% 2..+16])
+				let two = a.ge(u8x16(0xc0))
+				let three = a.ge(u8x16(0xe0))
+				let bad = goes_on(c) ^ (b.ge(u8x16(0xc0)) | three) | (a & u8x16(0xfe)).eq(u8x16(0xc0)) | a.ge(u8x16(0xf0)) | a.eq(u8x16(0xe0)) & b.lt(u8x16(0xa0)) | a.eq(u8x16(0xed)) & b.ge(u8x16(0xa0))
+				taken = bad.first()                     // 16 if there is none
+				var low = two.pick(a <<% 6 | b & u8x16(0x3f), a)
+				var high = two & a >> 2 & u8x16(7)
+				if wide:
+					low = three.pick(b <<% 6 | c & u8x16(0x3f), low)
+					high = three.pick(a <<% 4 | b >> 2 & u8x16(15), high)
+				let stay = u32((~goes_on(a)).bits()) & (1 << taken) - 1
+				let x = low.join(high).order(0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23)
+				let y = low.join(high).order(8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31)
+				k = squeeze(edit h, to, k, x, stay, 0, wide)
+				k = squeeze(edit h, to, k, x, stay >> 4, 8, wide)
+				k = squeeze(edit h, to, k, y, stay >> 8, 0, wide)
+				k = squeeze(edit h, to, k, y, stay >> 12, 8, wide)
+				i += taken
+			if i > start:                                   // the rest of a letter that is written already
+				let last = byte_at(h, p +% i -% 1)
+				i += 2 if last >= 0xe0 else u32(last >= 0xc0 or i > 1 and byte_at(h, p +% i -% 2) >= 0xe0)
+		let stop = min(n, i + (16 if taken == 16 else 1))
+		while i < stop or i < n and byte_at(h, p +% i) >= 0xf0:
+			let x = letter(h, p +% i, n - i)
+			if not x.good: return false
+			i += x.size
+			if not wide: h.b[to +% k] = u8(x.code & 255)
+			else if x.code < 0x10000: h.b[to +% k *% 2..+2] as u16 = u16(x.code)
+			else:
+				h.b[to +% k *% 2..+4] as u32 = 0xd7c0 + (x.code >> 10) | (0xdc00 | x.code & 1023) << 16
+				k += 1
+			k += 1
+	return true
+// How many units of 16 bits it has if it is valid, and whether a letter has no room in a byte, which is so from 0xc4 on.
+fn units_in(h: Heap, p, n: u32, edit wide: bool) -> u32:
+	var units: u32 = 0
+	var i = 0
+	while n - i >= 64:
+		let v = u8x64(h.b[p +% i..+64])
+		units +%= u32((((v & u8x64(0xc0)).ne(u8x64(0x80)) & u8x64(1)) +% (v.ge(u8x64(0xf0)) & u8x64(1))).sum())
+		wide = wide or v.most() > 0xc3
+		i += 64
+	for c in h.b[u64(p +% i)..+n - i]:
+		units +%= u32(c & 0xc0 != 0x80) +% u32(c >= 0xf0)
+		wide = wide or c > 0xc3
+	return units
+// 0 if it isn't valid and has to be.
+fn decoded(edit m: Cage, p, n: u32, strictly: bool) -> u32 or Thrown:
+	if n > 0x7fffffff: return fail(edit m, "RangeError: Invalid string length")
+	if s_is_ascii(m.h.b[u64(p)..+n]):
+		if n == 1: return CHARS +% byte_at(m.h, p) *% 16
+		if n > 536870888: return fail(edit m, "RangeError: Invalid string length")
+		let r = blank(edit m, n, 0)
+		if n > 0: move_over(edit m.h, r +% 8, p, u64(n))
+		return r
+	var wide = false
+	let units = units_in(m.h, p, n, edit wide)
+	if units > 536870888: return fail(edit m, "RangeError: Invalid string length")
+	if units > 1 and not follows(byte_at(m.h, p)):
+		let r = blank(edit m, units, u32(wide))
+		let to = r +% 8
+		if (read_valid(edit m.h, to, p, n, units, true) if wide else read_valid(edit m.h, to, p, n, units, false)): return r
+	var all: u16[+]
+	all.room(n)
+	var i = 0
+	while i < n:
+		let x = letter(m.h, p +% i, n - i)
+		if not x.good and strictly: return 0
+		i += x.size
+		if x.code > 0xffff:
+			all.add(u16(0xd7c0 + (x.code >> 10)))
+			all.add(u16(0xdc00 | x.code & 1023))
+		else: all.add(u16(x.code))
+	if all.len > MAX_TEXT: return fail(edit m, "RangeError: Invalid string length")      // each byte that isn't valid is a unit
+	return s_of16(edit m, all)
+pub fn s_from_utf8(edit m: Cage, at, n: u32, strictly: bool) -> u32:
+	let r = decoded(edit m, at, n, strictly) else: return EMPTY
+	return r
+
+// The bytes of a buffer or of a view of one.
+record Bytes: at, plain n: u32
+fn bytes_of(edit m: Cage, x: u64) -> Bytes or Thrown:
+	if x == UNDEFINED: return Bytes(at: 0, n: 0)
+	let r = body(edit m, x)
+	if r != 0:
+		let what = m.kinds[low(m.h, r, 0) & 0xfffff].what
+		if what == K_BUF or what == K_VIEW: return Bytes(at: data_of(m, r), n: count_of(m, r))
+		if what == K_TA: return Bytes(at: data_of(m, r), n: count_of(m, r) <<% TA_SHIFT[kind_in(m, r)])
+	return fail(edit m, "TypeError: The \"list\" argument must be an instance of SharedArrayBuffer, ArrayBuffer or ArrayBufferView.")
+pub fn s_bytes_of(edit m: Cage, x: u64, edit n: u64) -> i64:      // where they are, or -1 if it threw
+	let b = bytes_of(edit m, x) else: return -1
+	n = u64(b.n)
+	return i64(b.at)
+
+// ---- TextEncoder
+
+fn no_new(edit m: Cage, name: u8[]) -> Thrown:
+	var s: u8[+]
+	s.add_all("TypeError: Class constructor ")
+	s.add_all(name)
+	s.add_all(" cannot be invoked without 'new'")
+	return fail(edit m, s)
+pub fn s_c_encoder(edit m: Cage) -> u64:
+	let new = new_target(m)
+	if new == UNDEFINED: return thrown(no_new(edit m, "TextEncoder"))
+	let p = prototype_for(edit m, new, I_OBJECT) else: return UNDEFINED
+	let r = new_other(edit m, p)
+	m.h.b[r +% 24..+4] as u32 = EMPTY                   // `slot` in Dict: no other object has this text there
+	return text_at(r)
+fn this_encoder(edit m: Cage, self: u64) or Thrown:
+	let r = body(edit m, self)
+	if r == 0 or low(m.h, r, 0) != G_OTHER or low(m.h, r, 3) != EMPTY: return fail(edit m, "TypeError: Value of \"this\" must be of type TextEncoder")
+pub fn s_e_name(edit m: Cage, self: u64) -> u64:
+	this_encoder(edit m, self) else: return UNDEFINED
+	return encoding_name(edit m, UTF8)
+pub fn s_e_encode(edit m: Cage, self, x: u64) -> u64:
+	this_encoder(edit m, self) else: return UNDEFINED
+	let s = EMPTY if x == UNDEFINED else to_text(edit m, x) else: return UNDEFINED
+	let r = encoded(edit m, s) else: return UNDEFINED
+	return text_at(r)
+pub fn s_e_into(edit m: Cage, self, x, into: u64) -> u64:
+	this_encoder(edit m, self) else: return UNDEFINED
+	let s = to_text(edit m, x) else: return UNDEFINED
+	let r = typed(edit m, into)
+	if r == 0 or kind_in(m, r) != 1:
+		return thrown(fail(edit m, "TypeError: The \"dest\" argument must be an instance of Uint8Array."))
+	let space = count_of(m, r)
+	let p = chars_at(m.h, s)
+	let wide = low(m.h, s, 0) != 0
+	var n = count_of(m, s)
+	var size = u64(n)
+	if not wide and n <= space and s_is_ascii(m.h.b[u64(p)..+n]): move_over(edit m.h, data_of(m, r), p, size)
+	else:
+		size = size_as_utf8(m.h, p, n, wide)
+		if size > space:                                // as many letters as there is room for
+			size = 0
+			var i = 0
+			while i < n:
+				let c = unit_at(m.h, p, i) if wide else byte_at(m.h, p +% i)
+				let two = c & 0xfc00 == 0xd800 and i + 1 < n and unit_at(m.h, p, i + 1) & 0xfc00 == 0xdc00
+				let k = 1 if c < 0x80 else 2 if c < 0x800 else 4 if two else 3
+				if size + k > space: break
+				size += k
+				i += 2 if two else 1
+			n = i
+		write_utf8(edit m.h, data_of(m, r), p, n, wide)
+	let o = new_object(edit m, 2)
+	add_new(edit m, o, named(edit m, "read"), raw(f64(n)))
+	add_new(edit m, o, named(edit m, "written"), raw(rounded(size)))
+	return text_at(o)
+
+// ---- TextDecoder. It keeps a list with what stands here.
+
+const NAME = 0                                          // "utf-8", "utf-16le" or "windows-1252"
+const FATAL = 1
+const KEEPS_MARK = 2                                    // whether the mark at the start stays
+const LEFT = 3                                          // the bytes of a letter that isn't complete yet, or undefined
+const GOES_ON = 4                                       // whether the start of the stream is over, so that a mark is a letter like any other
+const SIZE = 5
+const UTF8 = 0
+const UTF16 = 1
+const LATIN = 2
+const UTF16B = 3                                        // the high byte comes first
+fn encoding_name(edit m: Cage, code: u32) -> u64: return named(edit m, "utf-8" if code == UTF8 else "utf-16le" if code == UTF16 else "utf-16be" if code == UTF16B else "windows-1252")
+fn encoding_of(edit m: Cage, x: u64) -> u32 or Thrown:
+	if x == UNDEFINED: return UTF8
+	let s = try to_text(edit m, x)
+	var from = 0
+	var to = count_of(m, s)
+	while from < to and is_blank(text_unit(m, s, from)): from += 1
+	while from < to and is_blank(text_unit(m, s, to - 1)): to -= 1
+	var name: u8[+]
+	name.add('|')
+	for i in from..<min(to, from + 40):
+		let c = text_unit(m, s, i)
+		name.add(u8(c + 32) if c -% 'A' < 26 else u8(c) if c < 128 and c != '|' else '?')
+	name.add('|')
+	if name.len > 2:
+		if has_part("|utf-8|utf8|unicode-1-1-utf-8|unicode11utf8|unicode20utf8|x-unicode20utf8|", name): return UTF8
+		if has_part("|utf-16le|utf-16|ucs-2|unicode|unicodefeff|csunicode|iso-10646-ucs-2|", name): return UTF16
+		if has_part("|utf-16be|unicodefffe|", name): return UTF16B
+		if has_part("|latin1|iso-8859-1|ascii|us-ascii|windows-1252|l1|cp1252|x-cp1252|ansi_x3.4-1968|cp819|csisolatin1|ibm819|iso-ir-100|iso8859-1|iso88591|iso_8859-1|iso_8859-1:1987|", name): return LATIN
+	return fail_at(edit m, "RangeError: The \"", text_at(s), "\" encoding is not supported")
+fn has_part(all, part: u8[]) -> bool:
+	for i in 0..<all.len:
+		if all.len - i >= part.len and all[i..+part.len] == part: return true
+	return false
+inline fn is_blank(c: u32) -> bool: return c == 32 or c -% 9 < 5 and c != 11       // what the web counts as white space
+pub fn s_c_decoder(edit m: Cage, x, how: u64) -> u64:
+	let r = decoder(edit m, x, how) else: return UNDEFINED
+	return text_at(r)
+fn decoder(edit m: Cage, x, how: u64) -> u32 or Thrown:
+	let new = new_target(m)
+	if new == UNDEFINED: return no_new(edit m, "TextDecoder")
+	let code = try encoding_of(edit m, x)
+	var fatal, keeps = false
+	if try options(edit m, how):
+		let y = try get(edit m, how, named(edit m, "fatal"))
+		fatal = counts(m, y)
+		let z = try get(edit m, how, named(edit m, "ignoreBOM"))
+		keeps = counts(m, z)
+	let r = new_other(edit m, try prototype_for(edit m, new, I_OBJECT))
+	let l = new_list(edit m, SIZE)
+	push(edit m, l, encoding_name(edit m, code))
+	push(edit m, l, truth(fatal))
+	push(edit m, l, truth(keeps))
+	push(edit m, l, UNDEFINED)
+	push(edit m, l, truth(false))
+	m.h.b[r +% 24..+4] as u32 = l                       // `slot` in Dict
+	return r
+fn this_decoder(edit m: Cage, self: u64) -> u32 or Thrown:    // its list
+	let r = body(edit m, self)
+	if r != 0 and low(m.h, r, 0) == G_OTHER:
+		let l = low(m.h, r, 3) held by self
+		if l != 0 and low(m.h, l, 0) == G_ARR and count_of(m, l) == SIZE: return l
+	return fail(edit m, "TypeError: Value of \"this\" must be of type TextDecoder")
+fn options(edit m: Cage, how: u64) -> bool or Thrown:   // whether there are any
+	if nothing(how): return false
+	return true if body(edit m, how) != 0 else fail(edit m, "TypeError: The \"options\" argument must be of type object.")
+inline fn kept_in(m: Cage, l, i: u32) -> u64: return word_at(m, high_of(m.h, l, 1) +% i *% 8)
+inline fn keep_in(edit m: Cage, l, i: u32, x: u64): set(edit m.h, high_of(m.h, l, 1) +% i *% 8, x)
+pub fn s_d_kept(edit m: Cage, self: u64, i: u32) -> u64:
+	let l = this_decoder(edit m, self) else: return UNDEFINED
+	return kept_in(m, l, i)
+pub fn s_d_decode(edit m: Cage, self, x, how: u64) -> u64:
+	let s = decode(edit m, self, x, how) else: return UNDEFINED
+	return text_at(s)
+fn decode(edit m: Cage, self, x, how: u64) -> u32 or Thrown:
+	let l = try this_decoder(edit m, self)
+	var from = try bytes_of(edit m, x)
+	var goes_on = false
+	if try options(edit m, how):
+		let y = try get(edit m, how, named(edit m, "stream"))
+		goes_on = counts(m, y)
+		from = try bytes_of(edit m, x)
+	let left = kept_in(m, l, LEFT)
+	if left != UNDEFINED:                               // what was left comes first
+		let s = ref(left)
+		let k = count_of(m, s)
+		if u64(from.n) + k > MOST: return fail(edit m, "RangeError: Invalid string length")
+		let at = room(edit m, up8(u64(from.n) + k))
+		move_over(edit m.h, at, s +% 8, u64(k))
+		move_over(edit m.h, at +% k, from.at, u64(from.n))
+		from = Bytes(at:, n: from.n + k)
+		keep_in(edit m, l, LEFT, UNDEFINED)
+	let length = count_of(m, ref(kept_in(m, l, NAME)))
+	let fatal = is_true(kept_in(m, l, FATAL))
+	if length == 12: return latin(edit m, from)         // "windows-1252"
+	let wide = length == 8                              // "utf-16le" or "utf-16be"
+	let given = from.at
+	if wide and byte_at(m.h, ref(kept_in(m, l, NAME)) +% 14) == 'b': from.at = turned(edit m, from)
+	if goes_on:
+		let k = unfinished_wide(m, from) if wide else unfinished(m, from)
+		if k > 0:
+			from.n -= k
+			let t = blank(edit m, k, 0)
+			move_over(edit m.h, t +% 8, given +% from.n, u64(k))
+			keep_in(edit m, l, LEFT, text_at(t))
+	let begins = not is_true(kept_in(m, l, GOES_ON))
+	keep_in(edit m, l, GOES_ON, truth(goes_on and (not begins or from.n > 0)))
+	if begins and not is_true(kept_in(m, l, KEEPS_MARK)):
+		let p = u64(from.at)
+		let size = 2 if wide else 3
+		if from.n >= size and (m.h.b[p..+2] == "\xff\xfe" if wide else m.h.b[p..+3] == "\xef\xbb\xbf"): from = Bytes(at: from.at + size, n: from.n - size)
+	let s = try from_utf16(edit m, from, fatal) if wide else try decoded(edit m, from.at, from.n, fatal)
+	if s != 0: return s
+	keep_in(edit m, l, LEFT, UNDEFINED)                 // after a mistake it is as new
+	keep_in(edit m, l, GOES_ON, truth(false))
+	return fail_at(edit m, "TypeError: The encoded data was not valid for encoding ", kept_in(m, l, NAME), "")
+// The same units with their low bytes first, and an odd one at the end as it is.
+fn turned(edit m: Cage, b: Bytes) -> u32:
+	let to = room(edit m, up8(u64(b.n)))
+	for i in 0..<b.n / 2:
+		let c = unit_at(m.h, b.at, i)
+		m.h.b[to +% i *% 2..+2] as u16 = u16(c >> 8 | (c & 255) << 8)
+	if b.n & 1 != 0: m.h.b[to +% (b.n -% 1)] = u8(byte_at(m.h, b.at +% (b.n -% 1)))
+	return to
+// How many bytes at the end begin a letter that can still become one.
+fn unfinished(m: Cage, b: Bytes) -> u32:
+	for k in 1..<min(b.n, 3) + 1:
+		let p = b.at +% (b.n - k)
+		let c = byte_at(m.h, p)
+		if follows(c): continue
+		if c < 0xc2 or c > 0xf4 or k >= (2 if c < 0xe0 else 3 if c < 0xf0 else 4): return 0
+		if k == 1: return k
+		let d = byte_at(m.h, p +% 1)
+		return 0 if c == 0xe0 and d < 0xa0 or c == 0xed and d > 0x9f or c == 0xf0 and d < 0x90 or c == 0xf4 and d > 0x8f else k
+	return 0
+fn unfinished_wide(m: Cage, b: Bytes) -> u32:
+	let odd = b.n & 1
+	let n = b.n / 2
+	return odd + 2 if n > 0 and unit_at(m.h, b.at, n - 1) & 0xfc00 == 0xd800 else odd
+fn from_utf16(edit m: Cage, b: Bytes, strictly: bool) -> u32 or Thrown:
+	var all: u16[+]
+	let n = b.n / 2
+	if n + (b.n & 1) > MAX_TEXT: return fail(edit m, "RangeError: Invalid string length")
+	all.add_all(m.h.b[u64(b.at)..+u64(n) * 2] as u16[])
+	let odd = b.n & 1 != 0
+	var bad = odd
+	var half = false                                    // whether it ends with half a pair. Then that and an odd byte are one mistake
+	var i = 0
+	while i < n:
+		let c = all[i]
+		i += 1
+		if c & 0xf800 != 0xd800: continue
+		if c < 0xdc00 and i < n and all[i] & 0xfc00 == 0xdc00: i += 1
+		else:
+			all[i - 1] = LOST
+			bad = true
+			half = c < 0xdc00 and i == n
+	if odd and not half: all.add(LOST)
+	return 0 if bad and strictly else s_of16(edit m, all)
+const HIGH: u16[32] = [                                 // what the bytes from 0x80 on stand for in windows-1252. All others are what they are
+	0x20ac, 0x81, 0x201a, 0x192, 0x201e, 0x2026, 0x2020, 0x2021, 0x2c6, 0x2030, 0x160, 0x2039, 0x152, 0x8d, 0x17d, 0x8f,
+	0x90, 0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2013, 0x2014, 0x2dc, 0x2122, 0x161, 0x203a, 0x153, 0x9d, 0x17e, 0x178]
+fn latin(edit m: Cage, b: Bytes) -> u32 or Thrown:
+	if b.n > 536870888: return fail(edit m, "RangeError: Invalid string length")
+	var all: u16[+]
+	all.room(b.n)
+	for c in m.h.b[u64(b.at)..+b.n]: all.add(HIGH[c & 31] if c >> 5 == 4 else c)
+	return s_of16(edit m, all)
+
+// ---- atob and btoa
+
+pub fn s_g_btoa(edit m: Cage, x: u64, n: u32) -> u64:
+	if n == 0: return thrown(fail(edit m, "TypeError: The \"input\" argument must be specified"))
+	let s = to_text(edit m, x) else: return UNDEFINED
+	let k = count_of(m, s)
+	let p = chars_at(m.h, s)
+	if low(m.h, s, 0) != 0:
+		for i in 0..<k:
+			if unit_at(m.h, p, i) > 255: return wrong_character(edit m)
+	let size = (u64(k) + 2) / 3 * 4
+	if size > 536870888: return thrown(fail(edit m, "RangeError: Invalid string length"))
+	let r = blank(edit m, u32(size), 0)
+	if low(m.h, s, 0) == 0: write_64(edit m.h, r +% 8, p, k, false, true)
+	else:
+		var to = r +% 8
+		var i = 0
+		while i < k:
+			var v: u32 = 0
+			for j in 0..<3: v = v << 8 | (text_unit(m, s, i + j) if i + j < k else 0)
+			for j in 0..<4: m.h.b[to +% j] = B64[v >> (18 - 6 * j) & 63] if i + j <= k else '='
+			to +%= 4
+			i += 3
+	return text_at(r)
+inline fn six_of(c: u32) -> u32:                        // 64 for a letter that has no meaning there
+	return c - 'A' if c -% 'A' < 26 else c - 'a' + 26 if c -% 'a' < 26 else c - '0' + 52 if c -% '0' < 10 else 62 if c == '+' else 63 if c == '/' else 64
+pub fn s_g_atob(edit m: Cage, x: u64, n: u32) -> u64:
+	if n == 0: return thrown(fail(edit m, "TypeError: The \"input\" argument must be specified"))
+	let s = to_text(edit m, x) else: return UNDEFINED
+	var out: u8[+]
+	let k = count_of(m, s)
+	out.room(k / 4 * 3 + 3)
+	var v, many, ends: u32
+	for i in 0..<k:
+		let c = text_unit(m, s, i)
+		if is_blank(c): continue
+		let six = six_of(c)
+		if c == '=': ends += 1
+		else if six > 63 or ends > 0: return wrong_character(edit m)
+		else:
+			v = v <<% 6 | six
+			many += 1
+			if many & 3 == 0:
+				out.add(u8(v >> 16 & 255))
+				out.add(u8(v >> 8 & 255))
+				out.add(u8(v & 255))
+	if many & 3 == 1: return thrown(fail(edit m, "InvalidCharacterError: The string to be decoded is not correctly encoded."))
+	if ends > 0 and (ends > 2 or many + ends & 3 != 0): return wrong_character(edit m)
+	if many & 3 == 2: out.add(u8(v >> 4 & 255))
+	if many & 3 == 3:
+		out.add(u8(v >> 10 & 255))
+		out.add(u8(v >> 2 & 255))
+	return text_at(new_text(edit m, out))
+fn wrong_character(edit m: Cage) -> u64: return thrown(fail(edit m, "InvalidCharacterError: Invalid character"))

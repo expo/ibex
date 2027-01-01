@@ -1,0 +1,245 @@
+// Inner functions first, including closures. In the interpreter also inline globals and methods,
+// keeping a guarded call when the function might be a different one at run time.
+use ir
+
+const ROUNDS = 3
+const INNER = 24
+const MOST = 14
+const INNER_GROWN = 1500
+const GROWN = 4000
+
+sum Ineligible: NeedsCall
+fn weight(f: Func, v: V, inner: bool) -> u32 or Ineligible:
+	read x = f.vals[v]
+	match x.op:
+		Undef, Null, Bool, Num, Str, Param, This, Phi, Is: return 0
+		Bin, Un, GGet, GSet, Get, Set, GetI, SetI, Native, Check: return 1
+		Cat: return 1 + x.many / 2
+		Obj:
+			var parts = 0
+			for a in f.args[x.from..+x.many]:
+				if a.how != How.Key and a.how != How.Naming: parts += 1
+			return 2 + parts / 2
+		Arr: return 2 + x.many / 2
+		Call:
+			if all_plain(f, v): return 4
+		Cap:
+			if inner: return 0
+		CGet, CSet:
+			if inner: return 1
+		_: pass
+	return Ineligible.NeedsCall
+record Body:
+	size: u32                                       // all vals, even those no longer in a block. Zero means ineligible
+	this: bool
+fn body(f: Func, inner: bool) -> Body:
+	if f.order.len > 8 or not ordinary(f, inner): return Body()
+	var cost = 0
+	var returns, this: bool
+	for b, i in f.order:
+		read k = f.blocks[b]
+		if k.exc != NONE: return Body()
+		let next = after(k)
+		for t in next.to[0..<next.many]:
+			if has(f.order[0..+i + 1], t): return Body()
+		match k.term:
+			Ret: returns = true
+			_: pass
+		for v in k.ins:
+			let w = weight(f, v, inner) else: return Body()
+			cost += w
+			if cost > (INNER if inner else MOST): return Body()
+			match f.vals[v].op:
+				This: this = true
+				_: pass
+	if not returns: return Body()
+	return Body(size: f.vals.len, this:)
+
+// Facts leave a callee unchanged. Unlike first_value, don't look through a Check.
+fn seen(f: Func, v: V) -> V:
+	var x = v
+	while true:
+		match f.vals[x].op:
+			Is: x = f.arg(x, 0)
+			_: return x
+fn is_list(f: Func, v: V) -> bool:
+	if not f.listed: return false
+	var x = v
+	while true:
+		match f.vals[x].op:
+			Check: x = f.arg(x, 0)
+			Rest: return true
+			_: return false
+fn spread(f: Func, x: Val) -> bool:
+	for a in f.args[x.from + 2..<x.from + x.many]:
+		if a.how == How.Spread or is_list(f, a.v): return true
+	return false
+
+// Only reachable stores count. A single distinct function for a method name suffices.
+// Other assignments are why we still test IsFn.
+const SEVERAL = 0xfffffffe
+fn method(edit all: F[], name: Name, op: Op):
+	let Fun(h) = op else: return
+	if all[name] == NONE: all[name] = h
+	else if all[name] != h: all[name] = SEVERAL
+
+sum Phase: Constants, Inner, Small
+record Binding: count: u32, op: Op, sure: bool
+record CallSite: id: F, b: B, at: u32
+record Index:
+	globals: Binding[+]
+	methods: F[+]
+	calls: CallSite[+]
+
+// Collect targets and call positions in one scan. Choices wait until we have seen every store.
+fn index_program(p: Program, phase: Phase) -> Index:
+	var found: Index
+	if phase != Phase.Inner: found.globals = table(p.globals.len, Binding())
+	if phase == Phase.Small: found.methods = table(p.names.entries.len, NONE)
+	for f, id in p.funcs:
+		for b in f.order:
+			// The owner can establish a global before the first possible throw.
+			var quiet = phase != Phase.Inner and b == f.order[0]
+			read block = f.blocks[b]
+			for v, at in block.ins:
+				read x = f.vals[v]
+				match x.op:
+					Call:
+						if phase != Phase.Constants and block.exc == NONE: found.calls.add(CallSite(id:, b:, at:))
+					GSet(g, unset):
+						if phase == Phase.Inner: continue
+						edit k = found.globals[g]
+						k.count += 1
+						k.sure = quiet and p.globals[g].owner == id and unset == SURE
+						k.op = f.vals[seen(f, f.arg(v, 0))].op
+					Set(n):
+						if phase == Phase.Small: method(edit found.methods, n, f.vals[seen(f, f.arg(v, 1))].op)
+					Def(n):
+						if phase == Phase.Small: method(edit found.methods, n, f.vals[seen(f, f.arg(v, 1))].op)
+					Obj:
+						if phase == Phase.Small:
+							for a in f.args[x.from..+x.many]:
+								if a.with != NONE: method(edit found.methods, a.with, f.vals[seen(f, a.v)].op)
+					_: pass
+				if quiet and f.throws(v): quiet = false
+	if phase == Phase.Small:
+		for c in p.classes:
+			for k in c.methods:
+				if k.at == NONE and k.kind == MKind.Method: method(edit found.methods, k.key, Op.Fun(k.f))
+	return found
+fn constants(edit p: Program):
+	let index = index_program(p, Phase.Constants)
+	var writer = table(p.globals.len, NONE)
+	for edit f, id in p.funcs:
+		// Even a store outside order excludes its own function.
+		for x in f.vals:
+			let GSet(g, unset) = x.op else: continue
+			writer[g] = id
+		for edit x in f.vals:
+			let GGet(g) = x.op else: continue
+			read k = index.globals[g]
+			if writer[g] == id or k.count != 1 or not k.sure: continue
+			match k.op:
+				Num, Str, Bool, Null: x.op = k.op
+				_: pass
+
+record Expansion: site: CallSite, h: F, closure: V, sure: bool
+fn choose(p: Program, inner: bool) -> Expansion[+]:
+	let index = index_program(p, Phase.Inner if inner else Phase.Small)
+	var bodies: Body[+]
+	for f in p.funcs: bodies.add(body(f, inner))
+	var growth = table(p.funcs.len, 0)
+	let limit = INNER_GROWN if inner else GROWN
+	var sites: Expansion[+]
+	for c in index.calls:
+		if growth[c.id] >= limit: continue
+		read f = p.funcs[c.id]
+		let v = f.blocks[c.b].ins[c.at]
+		let callee = seen(f, f.arg(v, 0))
+		var h = NONE
+		var sure = inner
+		match f.vals[callee].op:
+			Fun(fun):
+				if not inner: continue
+				h = fun
+			GGet(g):
+				if inner or index.globals[g].count != 1: continue
+				let Fun(fun) = index.globals[g].op else: continue
+				h = fun
+				sure = index.globals[g].sure
+			Get(n):
+				if inner: continue
+				h = index.methods[n]
+				if h == NONE or h == SEVERAL: continue
+			_: continue
+		if h == c.id or bodies[h].size == 0: continue
+		if spread(f, f.vals[v]) or not inner and has(f.kept, v): continue
+		if bodies[h].this:
+			match f.vals[seen(f, f.arg(v, 1))].op:
+				Undef: continue
+				_: pass
+		growth[c.id] += bodies[h].size
+		if growth[c.id] < limit: sites.add(Expansion(site: c, h:, closure: callee if inner else NONE, sure:))
+	return sites
+
+fn fallback_last(edit f: Func):                         // stable partition in the new order, independent of when the calls were kept
+	if f.aside.len == 0: return
+	var slow = table(f.blocks.len, false)
+	for b in f.aside: slow[b] = true
+	var tail: B[+]
+	var n = 0
+	for i in 0..<f.order.len:
+		let b = f.order[i]
+		if slow[b]: tail.add(b)
+		else:
+			f.order[n] = b
+			n += 1
+	f.order.cut(n)
+	f.order.add_all(tail)
+
+fn expand(edit p: Program, inner: bool) -> bool:
+	var sites = choose(p, inner)
+	if sites.len == 0: return false
+
+	// Every call sees the same start of the round. Snapshot just the bodies that will be used.
+	var which = table(p.funcs.len, NONE)
+	var saved: Func[+]
+	for s in sites:
+		if which[s.h] != NONE: continue
+		which[s.h] = saved.len
+		saved.add(copy(p.funcs[s.h]))
+	// Last call first, so each earlier call stays at its original position.
+	while sites.len > 0:
+		let id = sites[sites.len - 1].site.id
+		edit f = p.funcs[id]
+		var asked: V[+]
+		while sites.len > 0 and sites[sites.len - 1].site.id == id:
+			let s = sites.pop()
+			if not inner and s.sure:
+				let g = f.arg(f.blocks[s.site.b].ins[s.site.at], 0)
+				match f.vals[g].op:
+					GGet: asked.add(g)
+					_: pass
+			f.splice(s.site.b, s.site.at, saved[which[s.h]], s.closure, NONE if s.sure else s.h)
+		if inner:
+			let live = used(f)
+			for v in 0..<f.vals.len:
+				match f.vals[v].op:
+					Fun:
+						if not live[v]: f.put(v, Op.Undef(false), [])
+					_: pass
+		else if asked.len > 0:
+			let live = used(f)
+			for g in asked:
+				if not live[g]: f.put(g, Op.Undef(false), [])
+		f.finish()
+		if not inner: fallback_last(edit f)
+	return true
+
+fn inner(edit p: Program):
+	for _ in 0..<ROUNDS:
+		if not expand(edit p, true): break
+fn small(edit p: Program):
+	constants(edit p)
+	for _ in 0..<ROUNDS:
+		if not expand(edit p, false): break

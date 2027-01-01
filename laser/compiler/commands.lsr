@@ -1,0 +1,80 @@
+// Other programs that the compiler starts, and files. What needs the system is in driver.c.
+use text
+
+const NOTHING: u64 = 0xffffffffffffffff
+extern fn sys_size(name: u8[]) -> u64                   // of a file, or NOTHING if there is none
+extern fn sys_read(name: u8[], edit to: u8[]) -> bool   // all of it. `to` has its size
+extern fn sys_write(name, bytes: u8[]) -> bool          // under another name first, so that nobody sees half a file
+extern fn sys_folder(name: u8[]) -> bool                // makes it, and those around it. It may be there already
+extern fn sys_remove(name: u8[])                        // a file, or a folder with all that is in it. It may be gone already
+extern fn sys_move(from, to: u8[]) -> bool              // not if there is something else already
+extern fn sys_whole(name: u8[], edit to: u8[]) -> u32   // the whole path of a file. How long it is, or 0
+extern fn sys_known(name: u8[]) -> u64                  // how long a variable of the environment is, or NOTHING
+extern fn sys_get(name: u8[], edit to: u8[])
+extern fn sys_start(words, sets, folder: u8[]) -> i32   // each word ends with 0, and so does each NAME=VALUE for the environment. In that folder, or here if it is "". Its number, or -1
+extern fn sys_end(id: i32) -> i32                       // waits for it. 128 and more is a signal
+extern fn sys_say(text: u8[])                           // to whom it may concern, not to the output of the program
+extern fn sys_id() -> u32                               // of this process
+extern fn sys_kind() -> u32                             // what this runs on. 0: macOS on Arm, 1: Linux on Arm, 2: Linux on x86-64
+
+record Command:                                         // see sys_start
+	words, sets, folder: u8[+]
+sum Stop: NoProgram, Trouble                            // what the command ends with: 1 if the text is no program, else 2. The reason has been said
+
+fn text_of(a, b, c: u8[]) -> u8[+]:                         // one behind the other
+	var s: u8[+]
+	s.said(a, b, c)
+	return s
+fn numbered(a: u8[], n: u32, b: u8[]) -> u8[+]:
+	var s = copy(a)
+	s.add_number(n)
+	s.add_all(b)
+	return s
+fn add(edit c: Command, word: u8[]):
+	c.words.add_all(word)
+	c.words.add(0)
+fn add_words(edit c: Command, all: u8[]):               // with spaces between them, one or more
+	for w in split(all, " "):
+		if w.from < w.to: c.add(all[w.from..<w.to])
+fn set(edit c: Command, name, value: u8[]):
+	c.sets.said(name, "=", value)
+	c.sets.add(0)
+fn start(c: Command) -> i32 or Stop:
+	let id = sys_start(c.words, c.sets, c.folder)
+	if id >= 0: return id
+	let end = index_of(c.words, "\0") else: 0
+	return stopped("cannot run ", c.words[0..<end])
+fn run(c: Command) -> i32 or Stop: return sys_end(try start(c))
+
+fn stopped(a, b: u8[]) -> Stop:
+	sys_say(text_of(a, b, "\n"))
+	return Stop.Trouble
+fn is_there(name: u8[]) -> bool: return sys_size(name) != NOTHING
+fn file(name: u8[]) -> u8[+] or Stop:
+	let size = sys_size(name)
+	if size == NOTHING: return stopped(name, ": there is no such file")
+	if size > 0x7ffffff0: return stopped(name, " is too large")
+	var s: u8[+]
+	s.add_many(u32(size), 0)
+	if not sys_read(name, edit s): return stopped(name, ": cannot be read")
+	return s
+fn write_file(name, bytes: u8[]) or Stop:
+	if not sys_write(name, bytes): return stopped("cannot write ", name)
+fn whole_name(name: u8[]) -> u8[+]:                     // or the name as it is, if there is no such file
+	var to: u8[4096]
+	let n = sys_whole(name, edit to)
+	if n == 0: return copy(name)
+	return copy(to[0..<n])
+fn setting(name: u8[]) -> u8[+]:                          // a variable of the environment, or "" if it isn't set
+	var s: u8[+]
+	let n = sys_known(name)
+	if n == NOTHING: return s
+	s.add_many(u32(n), 0)
+	sys_get(name, edit s)
+	return s
+fn says(name, value: u8[]) -> bool: return setting(name) == value
+
+fn marked(from: u64, text: u8[]) -> u64:                  // FNV-1a. Only for the names of folders that are made again if they aren't there
+	var h = from
+	for c in text: h = (h ^ c) *% 0x100000001b3
+	return h

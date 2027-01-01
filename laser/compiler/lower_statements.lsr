@@ -1,0 +1,512 @@
+// What becomes of statements.
+use ir
+use lower
+use lower_expressions
+use lower_functions
+use lower_patterns
+use scopes
+use text
+use tree
+use uses
+use words
+
+fn statements(edit l: Lower, all: List):
+	l.hoist(all)
+	for i in 0..<all.many: l.statement(l.t.kids[all.at + i])
+fn hoist(edit l: Lower, all: List):                     // the functions of a block are there from its start
+	for i in 0..<all.many:
+		let s = l.t.kids[all.at + i]
+		var n = s
+		match l.t.nodes[s].what:
+			Export(of): n = of
+			ExportDefault(of): n = of
+			_: pass
+		let Function(f) = l.t.what(n) else: continue
+		let x = l.t.functions[f]
+		if x.sort != Sort.Declaration or x.bodiless: continue
+		l.f.pos = l.t.nodes[n].from
+		if n == s and only_makes(l, f): l.make_class(n, f)
+		else:
+			let v = l.function(n, f, word(Tok.Default), EMPTY)
+			if x.name != NONE: l.set_var(l.s.of[x.name], v)
+fn statement(edit l: Lower, n: N):
+	l.f.pos = l.t.nodes[n].from
+	let labels = l.fresh_labels
+	l.fresh_labels = 0
+	match l.t.nodes[n].what:
+		Expr(of): l.effect(of)
+		Var(how, vars): l.declaration(how, vars)
+		Return(of): l.gives(l.expr(of) if of != NONE else NONE)
+		If(test, yes, no):
+			let end = l.labelled(labels)
+			l.choice(test, yes, no)
+			l.end_labelled(end)
+		Block(body):
+			l.enter_scope(l.s.of[n])
+			let end = l.labelled(labels)
+			l.statements(body)
+			l.end_labelled(end)
+		Function, Empty: pass
+		Untold(names):
+			if names.many > 0: l.unsup("statement of this kind") // an enum or a namespace. Types are only left out
+		For(first, test, next, body): l.for_loop(l.s.of[n], first, test, next, body, labels)
+		ForOf(left, right, body, waits):
+			if waits: l.for_await(l.s.of[n], left, right, body, labels)
+			else: l.for_of(l.s.of[n], left, right, body, labels)
+		ForIn(left, right, body): l.for_in(l.s.of[n], left, right, body, labels)
+		While(test, body):
+			let head = l.block()
+			let inside = l.block()
+			let end = l.block()
+			l.go(head)
+			l.cond(test, inside, end)
+			l.into(inside)
+			l.body(body, end, head, labels)
+			l.jump(head)
+			l.seal(head)
+			l.into(end)
+		DoWhile(body, test):
+			let head = l.block()
+			let tail = l.block()
+			let end = l.block()
+			l.go(head)
+			l.body(body, end, tail, labels)
+			l.jump(tail)
+			l.into(tail)
+			l.cond(test, head, end)
+			l.seal(head)
+			l.into(end)
+		Switch(on, cases): l.switch(l.s.of[n], on, cases, labels)
+		Break(label): l.leave_loop(label, false)
+		Continue(label): l.leave_loop(label, true)
+		Labeled(label, body):
+			l.labels.add(label)
+			l.fresh_labels = labels + 1
+			l.statement(body)
+			l.fresh_labels = 0
+			l.labels.pop()
+		Throw(of): l.end(Term.Throw(l.expr(of)))
+		Try(block, caught, last):
+			let end = l.labelled(labels)
+			l.op(Op.Try, [])
+			if last == NONE: l.try_catch(block, caught)
+			else: l.try_finally(block, caught, last)
+			l.end_labelled(end)
+		Class(c): l.class(n, c, EMPTY)
+		Export(of):
+			match l.t.nodes[of].what:
+				Var(how, vars): l.declaration(how, vars)
+				Class(c): l.class(of, c, EMPTY)
+				Untold(names):
+					if names.many > 0: l.unsup("statement of this kind") // an enum or a namespace. Types are only left out
+				_: pass
+		ExportDefault(of):
+			match l.t.nodes[of].what:
+				Function(f):
+					if l.t.functions[f].sort != Sort.Declaration: l.named_expr(of, word(Tok.Default), EMPTY)
+				Untold: pass
+				_: l.named_expr(of, word(Tok.Default), EMPTY)
+		ExportNames(_, from):
+			if from != NONE: l.unsup("statement of this kind")
+		ImportFrom(_, _, from):
+			var why: u8[+]
+			why.add_all("import from \"")
+			spell(l.t.atoms, from, edit why)
+			why.add('"')
+			l.unsup(why)
+		_: l.unsup("statement of this kind")
+fn declaration(edit l: Lower, how: Decl, vars: List):
+	if how == Decl.Using or how == Decl.AwaitUsing:
+		l.unsup("using declaration")
+		return
+	for i in 0..<vars.many:
+		let Declarator(target, value) = l.t.what(l.t.item(vars, i)) else: continue
+		if value == NONE and how == Decl.Var: continue
+		let name = target_name(l, target)
+		l.assign_to(target, l.named_expr(value, name, name) if value != NONE else l.undef())
+fn choice(edit l: Lower, test, yes, no: N):             // `if`
+	let one = l.block()
+	let other = l.block()
+	let end = l.block() if no != NONE else other
+	l.cond(test, one, other)
+	l.into(one)
+	l.statement(yes)
+	l.jump(end)
+	if no != NONE:
+		l.into(other)
+		l.statement(no)
+		l.jump(end)
+	l.into(end)
+
+// ---- labels, break and continue
+
+fn labelled(edit l: Lower, labels: u32) -> B:           // here starts what is no loop, but a `break` with a label can end it. Gives what `end_labelled` needs
+	if labels == 0: return NONE
+	let end = l.block()
+	l.f.ways.add(Way.Loop(stop: end, next: NONE, open: false, own: 0, labels: l.labels.len - labels, many: labels))
+	return end
+fn end_labelled(edit l: Lower, end: B):
+	if end == NONE: return
+	l.f.ways.pop()
+	l.go(end)
+	l.seal(end)
+fn loop(edit l: Lower, stop, next: B, own, labels: u32):
+	l.f.ways.add(Way.Loop(stop:, next:, open: true, own:, labels: l.labels.len - labels, many: labels))
+fn body(edit l: Lower, n: N, stop, next: B, labels: u32): // of a loop
+	l.loop(stop, next, 0, labels)
+	l.statement(n)
+	l.f.ways.pop()
+fn leave_loop(edit l: Lower, label: Atom, on: bool):    // on: with the next turn
+	var i = l.f.ways.len
+	while i > 0:
+		i -= 1
+		match l.f.ways[i]:
+			Loop(stop, next, open, own, labels, many):
+				if on and next == NONE or not (has(l.labels[labels..+many], label) if label != NONE else on or open): continue
+				return l.leave(Exit.Jump(to: next if on else stop, depth: i + 1 + own if on else i), NONE)
+			_: pass
+
+// ---- loops
+
+fn for_loop(edit l: Lower, scope: S, first, test, next, body: N, labels: u32):
+	l.enter_scope(scope)
+	var own: N[+]                                   // each turn has its own copy of these
+	if first != NONE:
+		match l.t.nodes[first].what:
+			Var(how, vars):
+				l.declaration(how, vars)
+				if how != Decl.Var: l.kept_by_turns(vars, edit own)
+			_: l.effect(first)
+		var early = false                       // a closure in the first part keeps the variable as it is there
+		for y in own: early = early or l.s.vars[y].first < l.t.nodes[first].to
+		if early: l.renew(own)
+	let head = l.block()
+	let inside = l.block()
+	let on = l.block()
+	let end = l.block()
+	l.go(head)
+	if test != NONE: l.cond(test, inside, end)
+	else: l.jump(inside)
+	l.into(inside)
+	l.body(body, end, on, labels)
+	l.jump(on)
+	l.into(on)
+	l.renew(own)
+	if next != NONE:
+		l.f.pos = l.t.nodes[next].from
+		l.effect(next)
+	l.jump(head)
+	l.seal(head)
+	l.into(end)
+fn kept_by_turns(l: Lower, vars: List, edit to: Y[+]):  // the variables of a loop that a closure may keep, and that change
+	var names: N[+]
+	for d in l.t.kids[vars.at..+vars.many]:
+		let Declarator(target, _) = l.t.what(d) else: continue
+		names_in(l.t, target, edit names)
+	for n in names:
+		let y = l.s.of[n]
+		if l.s.vars[y].cell and changes(l.s, y): to.add(y)
+fn renew(edit l: Lower, all: Y[]):
+	for y in all:
+		let old = l.op(Op.CGet(SURE), [l.read(FIRST + y)])
+		l.write(FIRST + y, l.op(Op.NewCell, [old]))
+fn head(edit l: Lower, scope: S, n: N) -> V:            // what a loop goes over. Its variables are there already, but not set
+	if l.s.scopes[scope].head: l.enter_scope(scope)
+	return l.expr(n)
+fn turn(edit l: Lower, scope: S, left: N, x: V, body: N): // gives the variable of a loop its next value and runs the body
+	l.enter_scope(scope)
+	match l.t.nodes[left].what:
+		Var: l.assign_to(loop_target(l.t, left), x)
+		_: l.assign_to(left, x)
+	l.statement(body)
+fn loop_target(t: Tree, left: N) -> N:                  // the pattern of `for (let x of …)`, or NONE if nothing is declared there
+	let Var(_, vars) = t.what(left) else: return NONE
+	let Declarator(target, _) = t.what(t.item(vars, 0)) else: return NONE
+	return target
+record Pairs: list, target: N                           // `for (const [i, x] of list.entries())`: what `entries` is asked of, and the pattern
+fn pairs_of(l: Lower, left, right: N) -> Pairs:         // or NONE
+	let none = Pairs(list: NONE, target: NONE)
+	let target = loop_target(l.t, left)
+	if target == NONE: return none
+	let ArrayPattern(items, rest) = l.t.what(target) else: return none
+	if rest != NONE or items.many == 0 or items.many > 2 or not is_quiet_list(l, items, rest): return none
+	let Call(callee, args, _) = l.t.what(right) else: return none
+	if args.many > 0: return none
+	let Member(of, name, _) = l.t.what(callee) else: return none
+	return none if name != word(Tok.Entries) or is_super(l.t, of) else Pairs(list: callee, target:)
+fn for_of(edit l: Lower, scope: S, left, right, body: N, labels: u32):
+	let pairs = pairs_of(l, left, right)
+	var plain: V = NONE                             // is it an ordinary array? Then no pairs are made
+	var over: V
+	if pairs.list == NONE: over = l.head(scope, right)
+	else:
+		let list = l.head(scope, object_of(l, pairs.list))
+		plain = l.op(Op.Pairs, [list])
+		let both = l.temp()
+		let end = l.block()
+		let two = l.branch(plain)
+		l.at(two.yes)
+		l.write(both, list)
+		l.jump(end)
+		l.at(two.no)
+		let f = l.part_of(pairs.list, list, false)
+		l.write(both, l.op(Op.Call, [f.value, f.this]))
+		l.jump(end)
+		l.into(end)
+		over = l.read(both)
+	let it = l.op(Op.IterOpen, [l.op(Op.Check(NONE), [over])])
+	let place = l.temp()
+	l.write(place, l.num(0))
+	let head = l.block()
+	let inside = l.block()
+	let end = l.block()
+	l.go(head)
+	let at = l.op(Op.IterStep, [it, l.read(place)])
+	l.end(Term.Br(on: l.op(Op.IterMore, [it, at]), yes: inside, no: end))
+	l.into(inside)
+	let x = l.op(Op.IterAt, [it, at])
+	l.write(place, l.op(Op.IterNext, [it, at]))
+	l.loop(end, head, 2, labels)
+	let handler = l.over(it, false)
+	if pairs.list == NONE: l.turn(scope, left, x, body)
+	else: l.pair_turn(scope, pairs.target, plain, at, x, body)
+	l.end_over(it, false, handler)
+	l.f.ways.pop()
+	l.jump(head)
+	l.seal(head)
+	l.into(end)
+fn pair_turn(edit l: Lower, scope: S, target: N, plain, at, x: V, body: N): // no pair is made if the list is an ordinary array
+	l.enter_scope(scope)
+	match l.t.nodes[target].what:
+		ArrayPattern(items, _):
+			let first = l.temp()
+			let second = l.temp()
+			let end = l.block()
+			let two = l.branch(plain)
+			l.at(two.yes)
+			l.write(first, at)
+			if items.many == 2: l.write(second, x)
+			l.jump(end)
+			l.at(two.no)
+			let pair = l.elements(x, items.many)
+			l.write(first, l.element(pair, 0))
+			if items.many == 2: l.write(second, l.element(pair, 1))
+			l.jump(end)
+			l.into(end)
+			l.assign_to(l.t.kids[items.at], l.read(first))
+			if items.many == 2: l.assign_to(l.t.kids[items.at + 1], l.read(second))
+		_: pass
+	l.statement(body)
+fn for_await(edit l: Lower, scope: S, left, right, body: N, labels: u32):
+	let it = l.op(Op.AsyncIter, [l.head(scope, right)])
+	let none = l.hole()
+	let head = l.block()
+	let end = l.block()
+	l.go(head)
+	let r = l.op(Op.Await, [l.op(Op.IterCall(0), [it, none])])
+	l.op(Op.IterRes, [r])
+	let done = l.get(r, word(Tok.Done))
+	let inside = l.block()
+	l.end(Term.Br(on: done, yes: end, no: inside))
+	l.into(inside)
+	let x = l.get(r, word(Tok.Value))
+	l.loop(end, head, 2, labels)
+	let handler = l.over(it, true)
+	l.turn(scope, left, x, body)
+	l.end_over(it, true, handler)
+	l.f.ways.pop()
+	l.jump(head)
+	l.seal(head)
+	l.into(end)
+fn for_in(edit l: Lower, scope: S, left, right, body: N, labels: u32): // goes through a list of the names, and leaves out those that are gone by then
+	let from = l.head(scope, right)
+	let copy = copies(l, left, right, body)
+	let end = l.block()
+	if copy.to != NONE:
+		let base = l.stack.len
+		l.push(l.read(FIRST + copy.to), How.Plain, NONE)
+		l.push(from, How.Plain, NONE)
+		for name in copy.but: l.push(l.str(name), How.Plain, NONE)
+		let done = l.op_of(Op.CopyIn, base)
+		let rest = l.block()
+		l.end(Term.Br(on: done, yes: end, no: rest))
+		l.into(rest)
+	let names = l.op(Op.ForIn, [from])
+	let place = l.temp()
+	l.write(place, l.num(0))
+	let head = l.block()
+	let inside = l.block()
+	l.go(head)
+	let at = l.read(place)
+	l.end(Term.Br(on: l.op(Op.IterMore, [names, at]), yes: inside, no: end))
+	l.into(inside)
+	let x = l.op(Op.IterAt, [names, at])
+	l.write(place, l.op(Op.IterNext, [names, at]))
+	let still = l.op(Op.Still, [from, x])
+	let go = l.block()
+	l.end(Term.Br(on: still, yes: go, no: head))
+	l.into(go)
+	l.loop(end, head, 0, labels)
+	l.turn(scope, left, x, body)
+	l.f.ways.pop()
+	l.jump(head)
+	l.seal(head)
+	l.into(end)
+
+// Whether all that `for (k in o)` does is to put what o has into another object, except for some names: `if (k !== "a" && k !== "b") x[k] = o[k]`
+record Copy: to: Y, but: Atom[+]                        // to: NONE if it isn't so
+fn only_one(t: Tree, n: N) -> N:                        // the statement in these braces, if it is the only one, or NONE
+	var x = n
+	while x != NONE:
+		let Block(body) = t.what(x) else: return x
+		x = t.kids[body.at] if body.many == 1 else NONE
+	return NONE
+fn names_but(l: Lower, k: Y, n: N, edit but: Atom[+]) -> bool: // k !== "a" && k !== "b"
+	match l.t.nodes[bare(l.t, n)].what:
+		Logical(how, left, right): return how == Logic.And and names_but(l, k, left, edit but) and names_but(l, k, right, edit but)
+		Binary(how, left, right):
+			if how != Bin.SNe and how != Bin.Ne: return false
+			let name = text_of(l.t, right) if meant(l.s, l.t, left) == k else (text_of(l.t, left) if meant(l.s, l.t, right) == k else NONE)
+			if name == NONE or has_half(l, name): return false
+			but.add(name)
+			return true
+		_: return false
+fn text_of(t: Tree, n: N) -> Atom:
+	let Str(text) = t.what(n) else: return NONE
+	return text
+record Element: of, at: Y                               // x[k], or NONE
+fn element_of(l: Lower, n: N) -> Element:
+	let Index(of, at, _) = l.t.what(bare(l.t, n)) else: return Element(of: NONE, at: NONE)
+	return Element(of: meant(l.s, l.t, of), at: meant(l.s, l.t, at))
+fn copies(l: Lower, left, right, body: N) -> Copy:
+	var copy = Copy(to: NONE)
+	let name = loop_target(l.t, left)
+	if name == NONE or not is_simple(l.t, name): return copy
+	let k = l.s.of[name]
+	var but: Atom[+]
+	var n = only_one(l.t, body)
+	if n == NONE: return copy
+	match l.t.nodes[n].what:
+		If(test, yes, no):
+			if no != NONE or not names_but(l, k, test, edit but): return copy
+			n = only_one(l.t, yes)
+			if n == NONE: return copy
+		_: pass
+	let Expr(of) = l.t.what(n) else: return copy
+	n = bare(l.t, of)
+	match l.t.nodes[n].what:
+		Logical(how, test, then):
+			if how != Logic.And or not names_but(l, k, test, edit but): return copy
+			n = bare(l.t, then)
+		_: pass
+	match l.t.nodes[n].what:
+		Assign(to, from):
+			let x = element_of(l, to)
+			let o = element_of(l, from)
+			if x.of == NONE or o.of == NONE or x.at != k or o.at != k or meant(l.s, l.t, bare(l.t, right)) != o.of: return copy
+			// The name is used for nothing else
+			if x.of == o.of or x.of == k or o.of == k or not is_value(l.s, x.of) or not is_value(l.s, o.of) or but.len > 8 or l.s.vars[k].uses != but.len + 2: return copy
+			copy.to = x.of
+			copy.but = take(edit but)
+		_: pass
+	return copy
+
+// ---- switch and try
+
+fn switch(edit l: Lower, scope: S, on: N, cases: List, labels: u32):
+	let d = l.expr(on)
+	l.enter_scope(scope)
+	for i in 0..<cases.many:
+		let Case(_, body) = l.t.what(l.t.item(cases, i)) else: continue
+		l.hoist(body)
+	let who = var_of(l, on)
+	let end = l.block()
+	let first = l.f.blocks.len                      // the first of the blocks for the cases, which come one behind the other
+	for _ in 0..<cases.many: l.block()
+	var other = end
+	for i in 0..<cases.many:
+		let Case(test, _) = l.t.what(l.t.item(cases, i)) else: continue
+		if test == NONE:
+			other = first + i
+			continue
+		let k = l.expr(test)
+		let two = l.branch(l.op(Op.Bin(Bin.SEq), [d, k]))
+		l.at(two.yes)
+		l.learn(who, d, Fact.Cmp(how: Bin.SEq, sure: true), k)
+		l.jump(first + i)
+		l.at(two.no)
+	l.jump(other)
+	l.f.ways.add(Way.Loop(stop: end, next: NONE, open: true, own: 0, labels: l.labels.len - labels, many: labels))
+	for i in 0..<cases.many:
+		l.into(first + i)
+		match l.t.nodes[l.t.kids[cases.at + i]].what:
+			Case(_, body):
+				for j in 0..<body.many: l.statement(l.t.kids[body.at + j])
+			_: pass
+		l.jump(first + i + 1 if i + 1 < cases.many else end)
+	l.f.ways.pop()
+	l.into(end)
+fn block_statement(edit l: Lower, n: N):
+	let Block(body) = l.t.what(n) else: return
+	l.enter_scope(l.s.of[n])
+	l.statements(body)
+fn try_catch(edit l: Lower, block, caught: N):
+	let handler = l.block()
+	let end = l.block()
+	l.guard(handler, true)
+	l.block_statement(block)
+	l.guarded()
+	l.jump(end)
+	let e = l.catch(handler)
+	match l.t.nodes[caught].what:
+		Catch(target, body):
+			let scope = l.s.of[caught]
+			let given = l.s.scopes[scope].given
+			if given != NONE: l.enter_vars(l.s.scopes[scope].first, given)
+			if target != NONE: l.assign_to(target, e)
+			l.enter_vars(l.s.scopes[scope].first if given == NONE else l.s.vars[given].next, NONE)
+			match l.t.nodes[body].what:
+				Block(all): l.statements(all)
+				_: pass
+		_: pass
+	l.jump(end)
+	l.into(end)
+fn try_finally(edit l: Lower, block, caught, last: N):
+	let entry = l.block()
+	let handler = l.block()
+	let end = l.block()
+	let kind = l.temp()                             // where the code was going when it came here, see Finally in lower.lsr
+	let val = l.temp()
+	let way = l.f.ways.len
+	l.f.ways.add(Way.Finally(entry:, kind:, val:))
+	l.guard(handler, true)
+	if caught != NONE: l.try_catch(block, caught)
+	else: l.block_statement(block)
+	l.guarded()
+	l.write(kind, l.num(0))
+	l.write(val, l.undef())
+	l.jump(entry)
+	let e = l.catch(handler)
+	l.write(kind, l.num(1))
+	l.write(val, e)
+	l.jump(entry)
+	l.f.ways.pop()
+	var exits: Exit[+]
+	var others: Leaving[+]
+	for x in l.f.leaving:
+		if x.way == way: exits.add(x.exit)
+		else: others.add(x)
+	l.f.leaving = take(edit others)
+	l.into(entry)
+	l.block_statement(last)
+	// Then on to where the code was going
+	let k = l.read(kind)
+	let v = l.read(val)
+	for i in 0..<exits.len + 1:
+		let two = l.branch(l.op(Op.Bin(Bin.SEq), [k, l.num(rounded(i + 1))]))
+		l.at(two.yes)
+		if i == 0: l.end(Term.Throw(v))
+		else: l.leave(exits[i - 1], v)
+		l.at(two.no)
+	l.jump(end)
+	l.into(end)

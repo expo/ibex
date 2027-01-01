@@ -1,0 +1,338 @@
+// The whole program: from what it does to what the C compiler reads, with the bytecode for the interpreter in it.
+use map
+use bits
+use sort
+use text
+use ir
+use names
+use number
+use value
+use sets
+use notes
+use found
+use an
+use asked
+use general
+use classes
+use laid
+use flow
+use grow as g
+use code
+use image
+use live
+use em
+use plans
+use conv
+use fields
+use going
+use fits
+use hand
+use gc
+use calling
+use body
+use tables
+use say
+use say_fields
+use spoken
+use json
+use texts
+
+const HEAD = "#include \"vm.h\"\n#include \"with.h\"\n#include \"patterns.h\"\n"
+const TEXTS = "/* Whether something is a text that is there from the start, `b`. What is there as well is only the same if it is the\n   very same one, so that most comparisons need no memory. */\nFN __attribute__((noinline)) bool is_text_of(u32 a, u32 b) { return HDR(a) < 2 && str_eq(a, b); }\nALWAYS bool text_is(u32 a, u32 b) { return a == b || (UNLIKELY(a >= IMAGE) && is_text_of(a, b)); }\nALWAYS bool ref_is(u32 a, u32 b) { return a == b || (UNLIKELY(a >= IMAGE) && is_text_of(a, b)); }\nALWAYS bool val_is(u64 a, u32 b) { return a == (TAGR | b) || (UNLIKELY(a >= (TAGR | IMAGE)) && a < TAGB && is_text_of((u32)a, b)); }\n\n"
+
+record Written:                                         // what a compiled program is made of
+	c, said, blob: u8[+]                            // `said` is the part in Laser S, and `blob` is what the interpreter in it reads
+	report: u8[+]                                   // for people: what is in C although Laser S was asked for
+	views: bool                                     // a program that cuts long texts again and again gets views of them. Others would only pay for the question
+fn write_program(p: Program, edit an: An, lost: u8[], tried, stress, say: bool, edit out: Written, edit why: u8[+]) -> bool: // tried: there was a trial run. False if this writer can't do something in the program, and `why` says what
+	if an.failed:
+		why.add_all("the analysis has not come to an end")
+		return false
+	var s = begin_program(p, edit an, lost, tried, stress, say)
+	let live = live(p, s.an)
+	for f in p.funcs:
+		var x = flow_of(f) else:
+			why.add_all("a function that has no order")
+			return false
+		s.flows.add(take(edit x))
+	s.hand.code.known = g_known(p)
+	for f, i in p.funcs: g_look(f, edit s.flows[i], s.hand.code.known)
+	for i in 0..<p.funcs.len: s.walked.add([])
+	for is, c in live:
+		if is and s.walked[s.an.copies[c].f].len == 0: s.walked[s.an.copies[c].f] = find_walked(p, s.an, s.an.copies[c].f)
+	s.ran = copy(live)
+	s.closer = closer_ones(p, s.an, live)
+	for c in 0..<live.len: s.gives.add(given(edit s.an, p, c))
+	s.plan_waits(p)
+	s.hand_start(p)
+	s.find_firm(p, live)
+	if s.any_firm: s.find_doubtful(p)
+	s.solid = true
+	for is, c in copy(s.firm):
+		if is: s.write_copy(p, c)
+	s.solid = false
+	for is, c in live:
+		if is: s.write_copy(p, c)
+	s.out.cut(0)
+	if s.say.on: s.say_json()
+	if s.say.fell or not s.say.on: s.json_all()
+	if s.say.fell:
+		if s.has_json: s.protos.add_all("static void json(Sb *s, u64 v);\n")
+		s.regexes_in_c()
+		for o in copy(s.say.recs): s.write_record_fn(o)
+	s.done.add_all(s.out)
+	s.texts.cut(0)
+	s.write_tables(p, live, edit out.blob)
+	s.protos.add_all(TEXTS)
+	s.done.add_all(s.helpers)
+	s.done.add_all(s.text)
+	s.out.cut(0)
+	s.write_tracing()
+	s.done.add_all(s.out)
+	if s.refused.entries.len > 0:
+		for e, i in s.refused.entries:
+			if i > 0: why.add_all(", ")
+			why.add_all(e.key)
+			why.add_all(" at line ")
+			why.add_number(e.value)
+		return false
+	s.put_together(p, live, edit out)
+	out.views = s.an.notes.cuts_much or puts_behind(p, s, live)
+	return true
+// Is there something like `o.text += more`, as far as the training run or else the analysis can tell? Every step of that would copy all of the text, as only a variable is known to be the
+// only one that has it. So pieces of long texts are kept as such then.
+fn puts_behind(p: Program, s: Em, live: bool[]) -> bool:
+	for runs, c in live:
+		if not runs: continue
+		read k = s.an.copies[c]
+		read f = p.funcs[k.f]
+		for b in f.order:
+			if s.an.went[k.blocks + b] & EXEC == 0: continue
+			for v in f.blocks[b].ins:
+				let sum = sum_put_back(f, v)
+				if sum == NONE: continue
+				let old = behind_all(f, f.arg(sum, 0))
+				let more = s.an.vals[k.at + f.arg(sum, 1)]
+				if not s.an.notes.some:
+					if s.an.vals[k.at + old].may(STR) and more.may(STR): return true
+					continue
+				let note = s.an.notes.seen_at(s.an.first[k.f] + old)
+				if more.only(STR) or note != NONE and s.an.notes.list[note].is.may(STR): return true
+	return false
+fn sum_put_back(f: Func, v: V) -> V:                    // of an operation that sets a property: the sum that it puts there, if what was there comes first in that, or NONE
+	match f.vals[v].op:
+		Set, SetI: pass
+		_: return NONE
+	let sum = behind_all(f, f.arg(v, f.vals[v].many - 1))
+	match f.vals[sum].op:
+		Bin(how):
+			if how != Bin.Add: return NONE
+		Cat:
+			if f.vals[sum].many < 2: return NONE
+		_: return NONE
+	let old = behind_all(f, f.arg(sum, 0))
+	var same = false
+	match f.vals[old].op:
+		Get(name): same = f.vals[v].op == Op.Set(name)
+		GetI: same = f.vals[v].op == Op.SetI and behind_all(f, f.arg(v, 1)) == behind_all(f, f.arg(old, 1))
+		_: pass
+	return sum if same and behind_all(f, f.arg(v, 0)) == behind_all(f, f.arg(old, 0)) else NONE
+fn begin_program(p: Program, edit an: An, lost: u8[], tried, stress, say: bool) -> Em:
+	var s = Em()
+	s.an = take(edit an)
+	s.say.on = say
+	s.laid = laid(p, edit s.an, not say)
+	s.described = descriptions(p, s.an)
+	s.stress = stress
+	s.hand.code.image = image_for(p)
+	let copies = s.an.copies.len
+	s.firm = table(copies, false)
+	s.hand.ups = table(copies, false)
+	s.hand.slips = table(copies, false)
+	s.hand.aims = table(p.funcs.len, false)
+	s.hand.caps = table(p.funcs.len, 0)
+	s.hand.looks_of = NONE
+	s.live_of = NONE
+	s.quick = NONE
+	s.listed = NONE
+	s.leaving = table(2 * copies, false)
+	s.written = table(2 * copies, false)
+	for _ in 0..<2 * copies: s.calls.add(Bits())
+	s.tails.at = table(65536, NONE)
+	s.ctors = table(p.funcs.len, false)
+	for k in p.classes: s.ctors[k.ctor] = true
+	for f, i in p.funcs: s.counts.add(s.an.about[i].argc)
+	s.read_losses(p, lost, tried)
+	return s
+// Lines of a trial run: `lost n f v` and `gone n f v` say that n times something had another form than expected in front of an operation, or right after it, and `form n kind tag` and
+// `glob n g` which kinds of objects and which globals did not stay as they were.
+fn read_losses(edit s: Em, p: Program, lost: u8[], tried: bool):
+	if not tried: return
+	s.shaky.some = true
+	s.shaky.objs = table(s.an.objs.len, false)
+	s.shaky.globals = table(p.globals.len, false)
+	s.lossy = table(s.an.sites.len, false)
+	s.gone = table(s.an.sites.len, false)
+	for l in lines(lost):
+		read line = lost[l.from..<l.to]
+		let words = split(line, " ")
+		if words.len < 3: continue
+		read what = line[words[0].from..<words[0].to]
+		let times = to_u64(line[words[1].from..<words[1].to]) else: continue
+		let a = to_u64(line[words[2].from..<words[2].to]) else: continue
+		if (what == "lost" or what == "gone") and words.len > 3 and times >= 100:
+			let v = to_u64(line[words[3].from..<words[3].to]) else: continue
+			if a >= p.funcs.len or v >= p.funcs[u32(a)].vals.len: continue
+			if what == "lost": s.lossy[s.an.site(u32(a), u32(v))] = true
+			else: s.gone[s.an.site(u32(a), u32(v))] = true
+		if what == "glob" and a < p.globals.len: s.shaky.globals[u32(a)] = true
+		// By name if there is one, as the numbers can be others in another build.
+		if what == "form":
+			let o = s.kind_called(line[words[4].from..<words[4].to]) if words.len > 4 else u32(a) -% KIND0
+			if o < s.shaky.objs.len: s.shaky.objs[o] = true
+fn kind_called(s: Em, name: u8[]) -> O:                 // or NONE
+	var t: u8[+]
+	for x, o in s.an.objs:
+		t.cut(0)
+		add_tag(edit t, x.kind)
+		if t == name: return o
+	return NONE
+fn lines(t: u8[]) -> Part[+]: return split(t, "\n")
+fn find_firm(edit s: Em, p: Program, live: bool[]):     // which copies are written twice
+	if not s.shaky.some or not s.an.softs: return
+	for is, c in live:
+		let f = s.an.copies[c].f
+		if not is or stops(p.funcs[f]) or s.an.copies[c].general: continue
+		var most = 0
+		for v in 0..<p.funcs[f].vals.len: most = max(most, s.an.notes.times_at(s.an.site(f, v)))
+		if most < 1000: continue
+		s.firm[c] = true
+		s.any_firm = true
+record Variable: name: Text, mem: Mem, is: Value, place: u32 // place: its number among those that lie in the heap, or NONE
+fn sorted_statics(edit s: Em) -> Variable[+]:           // the variables of the program, by name
+	var l: Static[+]
+	for e, i in s.statics.entries:
+		var name: u8[+]
+		if e.key.class == NONE: add_c(edit name, [], [n(e.key.n)], "g$")
+		else: add_c(edit name, [], [n(e.key.class), n(e.key.n)], "s$_$")
+		l.add(Static(name: take(edit name), i:))
+	sort_with(edit l, is_first_name)
+	var all: Variable[+]
+	for x in l:
+		read e = s.statics.entries[x.i]
+		let from = s.texts.len
+		s.texts.add_all(x.name)
+		let place = s.say.placed.find(e.key) else: NONE
+		all.add(Variable(name: Text.Piece(from:, to: s.texts.len), mem: e.value.mem, is: e.value.is, place:))
+	return all
+record Static: name: u8[+], i: u32
+fn is_first_name(a, b: Static) -> bool: return a.name < b.name
+fn put_together(edit s: Em, p: Program, live: bool[], edit to: Written):
+	var out = take(edit to.c)
+	add_c(edit out, [], [n(to.blob.len)], "#define MAIN 1\n#define PROGRAM_SIZE $\n")
+	out.add_all(HEAD)
+	s.find_leaving()
+	for is, i in s.written:
+		if is: add_c(edit out, [], [n(i / 2), n(u32(s.leaving[i]))], "#define U$ $\n" if i % 2 == 1 else "#define W$ $\n")
+	for is, c in s.firm:
+		if is: add_c(edit out, [], [n(c), n(c), n(c)], "#define sw$(...) (UNLIKELY(X.cracked) ? so$(__VA_ARGS__) : fn$(__VA_ARGS__))\n")
+	s.name_copies(live, edit out)
+	s.write_structs(edit out)
+	out.add_all(s.protos)
+	var said: Speech
+	if s.say.done.len > 0:
+		said = s.speak(p)
+		add_c(edit out, [], [n(s.say.caches + 1)], "static u32 DICTAT[$];\n")
+		out.add_all("#include \"said.h\"\nTO_S bool rt_set(u32 kind, u32 set) { switch (set / 64) { ")
+		for i in 0..<(s.hand.sets.entries.len + 63) / 64: add_c(edit out, [], [n(i), n(i)], "case $: return KSETS$[kind] >> set % 64 & 1; ")
+		out.add_all("} return false; }\n")
+		out.add_all(said.protos)
+		out.add_all(said.glue)
+	out.add_all(s.done)
+	out.add_all("static void program(void) {\n")
+	s.write_start(edit out)
+	out.add_all("  sw0();\n}\n#include \"start.h\"\n" if s.firm[0] else "  so0();\n}\n#include \"start.h\"\n")
+	to.c = take(edit out)
+	to.said = take(edit said.text)
+	if s.say.on: s.report(edit to.report)
+fn find_leaving(edit s: Em):                            // who calls a copy that can come back before it is done can do that as well
+	var more = true
+	while more:
+		more = false
+		for i in 0..<s.leaving.len:
+			if s.leaving[i] or not s.written[i]: continue
+			var t = s.calls[i].next(0)
+			while t != NONE and not s.leaving[t]: t = s.calls[i].next(t + 1)
+			if t == NONE: continue
+			s.leaving[i] = true
+			more = true
+// The profile of a training run goes by the names of the C functions, and the numbers of copies are others in another program. So these names come from the place of the function and from
+// which of its copies it is.
+record Called: f: F, key: u8[+], c: C
+fn is_before_it(a, b: Called) -> bool:
+	if a.f != b.f: return a.f < b.f
+	if a.key != b.key: return a.key < b.key
+	return a.c < b.c
+const NAMES: u8[4][7] = ["fnjs", "soks", "gojg", "lpjl", "slkl", "lnjn", "thjt"]
+fn name_copies(edit s: Em, live: bool[], edit out: u8[+]):
+	var l: Called[+]
+	for is, c in live:
+		if not is: continue
+		var all, key: u8[+]
+		all.add_name_of(s, c)
+		for x in all:
+			if x < '0' or x > '9': key.add(x)
+		l.add(Called(f: s.an.copies[c].f, key: take(edit key), c:))
+	sort_with(edit l, is_before_it)
+	for _ in live: s.say.names.add([])
+	var k = 0
+	for x, i in l:
+		k = k + 1 if i > 0 and l[i - 1].f == x.f and l[i - 1].key == x.key else 0
+		var h: u32 = 0
+		for b in x.key: h = h *% 31 +% b
+		var name: u8[+]
+		name.add_small(x.f)
+		name.add('_')
+		name.add_hex(h, 1)
+		name.add('_')
+		name.add_small(k)
+		for pair in NAMES:
+			out.add_all("#define ")
+			out.add_all(pair[0..<2])
+			out.add_small(x.c)
+			out.add(' ')
+			out.add_all(pair[2..<4])
+			out.add_all(name)
+			out.add('\n')
+		s.say.names[x.c] = take(edit name)
+const HELD_IN: Mem[12] = [Mem.I32, Mem.U32, Mem.I64, Mem.D, Mem.N, Mem.B, Mem.R, Mem.V, Mem.H, Mem.O, Mem.U, Mem.G]
+fn write_structs(edit s: Em, edit out: u8[+]):
+	var mems: Mem[+]
+	var is: bool[+]
+	for f in s.laid.fields:
+		mems.add_many(max(f.class + 1, mems.len) - mems.len, Mem.Z)
+		is.add_many(max(f.class + 1, is.len) - is.len, false)
+		mems[f.class] = f.mem
+		is[f.class] = true
+	for m, c in mems:
+		let type = s.mtype(m)
+		if is[c]: add_c(edit out, s.texts, [n(c), type], "struct P$ { $ v; };\n")
+	for m in HELD_IN:
+		let name = s.mem_name(m)
+		let type = s.mtype(m)
+		add_c(edit out, s.texts, [name, type], "struct C$ { $ v; };\n")
+	for x in s.sorted_statics():
+		let type = s.mtype(x.mem)
+		if x.mem == Mem.Z: continue
+		if x.place == NONE:
+			add_c(edit out, s.texts, [type, x.name], "static $ $;\n")
+			continue
+		let at = n(u32(heap_place(x.place)))
+		add_c(edit out, s.texts, [x.name, type, x.name, x.name, at], "struct G_$ { $ v; };\n#define $ (((struct G_$ *)(H + $ull))->v)\n")
+fn write_start(edit s: Em, edit out: u8[+]):            // what variables hold before the program sets them, if that is not 0
+	for x in s.sorted_statics():
+		match x.mem:
+			N: add_c(edit out, s.texts, [x.name], "  $ = dbl(UNDEFV);\n")
+			O, U: add_c(edit out, s.texts, [x.name], "  $ = NO_INT;\n")
+			V: add_c(edit out, s.texts, [x.name], "  $ = HOLE;\n" if x.is.may(UNSET) else "  $ = UNDEFV;\n")
+			_: pass

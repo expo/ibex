@@ -1,0 +1,116 @@
+// Sets of objects. Each is there once and has a number, so two of them are compared at once, and a value that has one is a few words.
+use map
+use ir
+
+type O = u32                                            // the number of an object, which stands for all that are alike
+type Set = u32                                          // the number of a set of those. 0 is the empty one
+
+// ---- lists that are sorted, and have each number once
+
+fn place(l: u32[], x: u32) -> u32:                      // where it is, or would be
+	if l.len > 0 and l[l.len - 1] < x: return l.len
+	var from = 0
+	var to = l.len
+	while from < to:
+		let middle = (from + to) / 2
+		if l[middle] < x: from = middle + 1
+		else: to = middle
+	return from
+fn is_in(l: u32[], x: u32) -> bool:
+	let i = place(l, x)
+	return i < l.len and l[i] == x
+fn include(edit l: u32[+], x: u32):
+	let i = place(l, x)
+	if i == l.len or l[i] != x: insert(edit l, i, x)
+fn include_all(edit l: u32[+], more: u32[]):
+	for x in more: include(edit l, x)
+fn in_both(a, b: u32[]) -> u32[+]:
+	var l: u32[+]
+	for x in a:
+		if is_in(b, x): l.add(x)
+	return l
+fn meet(a, b: u32[]) -> bool:                           // is there anything in both?
+	for x in a:
+		if is_in(b, x): return true
+	return false
+fn left(a, b: u32[]) -> u32[+]:                         // what is in the first one only
+	var l: u32[+]
+	for x in a:
+		if not is_in(b, x): l.add(x)
+	return l
+
+// ---- sets
+
+record Pair:
+	key: u64
+	is: Set
+record Sets:
+	all: Map[O[+], bool]                            // `all.entries[l].key` has the objects of set l, the smallest first
+	joined: Pair[+]                                 // some that have been put together lately, each at a place that the two of them say
+	kinds: u32[+]                                   // by object: a bit for what sort of object it is. Whoever makes objects sees to that
+	sorts: u32[+]                                   // by set: those of all its objects
+	largest: u32                                    // how many are in one
+
+const JOINED = 4096
+fn begin(edit t: Sets):
+	t.set_of([])
+	t.joined.add_many(JOINED, Pair())
+fn many(t: Sets, l: Set) -> u32: return t.all.entries[l].key.len
+fn at(t: Sets, l: Set, i: u32) -> O: return t.all.entries[l].key[i]
+fn list(t: Sets, l: Set) -> O[+]: return copy(t.all.entries[l].key) // for a loop in which more sets are made
+fn contains(t: Sets, l: Set, o: O) -> bool: return is_in(t.all.entries[l].key, o)
+fn set_of(edit t: Sets, l: O[]) -> Set:                 // l is sorted, and has each of them once
+	let is = t.all.entry(l)
+	if is == t.sorts.len:
+		var sorts = 0
+		for o in l: sorts |= t.kinds[o]
+		t.sorts.add(sorts)
+		t.largest = max(t.largest, l.len)
+	return is
+fn merged(a, b: O[]) -> O[+]:
+	var r: O[+]
+	r.room(a.len + b.len)
+	var i = 0
+	var j = 0
+	while i < a.len or j < b.len:
+		if j == b.len or i < a.len and a[i] < b[j]:
+			r.add(a[i])
+			i += 1
+		else:
+			if i < a.len and a[i] == b[j]: i += 1
+			r.add(b[j])
+			j += 1
+	return r
+fn shares(t: Sets, a, b: Set) -> bool: return a != 0 and b != 0 and (a == b or t.sorts[a] & t.sorts[b] != 0 and meet(t.all.entries[a].key, t.all.entries[b].key))
+fn union(edit t: Sets, a, b: Set) -> Set:
+	if a == b or b == 0: return a
+	if a == 0: return b
+	let key = u64(min(a, b)) << 32 | max(a, b)
+	let at = u32(key *% 0x9e3779b97f4a7c15 >> 52)
+	if t.joined[at].key == key: return t.joined[at].is
+	let l = merged(t.all.entries[a].key, t.all.entries[b].key)
+	let is = t.set_of(l)
+	t.joined[at] = Pair(key:, is:)
+	return is
+fn common(edit t: Sets, a, b: Set) -> Set:
+	if a == b or a == 0: return a
+	if b == 0: return 0
+	let l = in_both(t.all.entries[a].key, t.all.entries[b].key)
+	return t.set_of(l)
+fn some_set(edit t: Sets, l: u8[]) -> Set:
+	var s = 0
+	for x in l: s = t.union(s, t.set_of([u32(x) % 16]))
+	return s
+law sets_are_sets(a, b: u8[], o: u8):
+	var t: Sets
+	t.begin()
+	t.kinds.add_many(16, 0)
+	let p = t.some_set(a)
+	let q = t.some_set(b)
+	let x = u32(o) % 16
+	let all = t.union(p, q)
+	let both = t.common(p, q)
+	assert t.contains(all, x) == (t.contains(p, x) or t.contains(q, x))
+	assert t.contains(both, x) == (t.contains(p, x) and t.contains(q, x))
+	let again = t.union(q, p)
+	assert all == again and t.some_set(a) == p

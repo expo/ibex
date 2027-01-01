@@ -1,0 +1,565 @@
+// The regular expressions of a program as C, which the compiler puts in front of it: `vmrun PROGRAM --patterns LIST OUT`. What each of these functions does is decided in matchers.lsr.
+// Here stands how that is said in C, with the macros of vm/hand.h (RX_TWO, struct Bt, …).
+//
+// For each expression there is a function for texts of bytes, rx7_0, and one for texts of units, rx7_1 or rx7_2, if the program needs them. Each place that something jumps to is a label
+// L12, with the number that it has in the code of regex_code.lsr. Registers are variables r2, r3, … A choice that can be taken back later is a struct Bt on the stack `bt`, and a case
+// in the switch at the end of the function, and so is the old value of a register. At f0 something didn't fit.
+//
+// In the texts here `$` stands for the next one of the numbers, `@` for reading the character at pos, into c, and with PAIRS also how long it is, into k, `^` for that length, and `~` for the
+// condition that c is what an instruction wants. None of these is in the C itself.
+use text
+use cage
+use runtime
+use regex_sets
+use regex_code
+use regex_run
+use regex
+use matchers
+use lines
+
+record Sheet:                                           // where it is written
+	out: u8[+]
+	id: u32                                         // the number of the expression
+	kind: u32                                       // BYTES, UNITS or PAIRS
+	sets: Ranges[+]                                 // those of the code, and behind them what a match starts with: for units, and for bytes
+	same_code: bool                                 // for both kinds of text. Then they share that last one
+
+fn put_text(edit o: Sheet, text: u8[]):
+	ships                                           // once, and not at each of these many places: nobody waits for this
+	o.out.add_all(text)
+fn put_c(edit o: Sheet, text: u8[], some: u32[]):
+	ships
+	put_if(edit o, text, some, [])
+fn put_if(edit o: Sheet, text: u8[], some, wants: u32[]):      // wants: one character, as an instruction says it: [R_CHAR, c], [R_CHAR2, c, d] or [R_SET, number]
+	ships
+	var k: u32 = 0
+	for c in text:
+		match c:
+			'$':
+				o.out.add_number(some[k])
+				k += 1
+			'@': put_text(edit o, "u32 c = t[pos]; i32 k = 1; if (RX_TWO(pos)) { c = RX_POINT(pos); k = 2; }" if o.kind == PAIRS else "u32 c = t[pos];")
+			'^': o.out.add('k' if o.kind == PAIRS else '1')
+			'~': put_test(edit o, wants)
+			_: o.out.add(c)
+	assert k == some.len
+fn put_test(edit o: Sheet, wants: u32[]):
+	match wants[0]:
+		R_CHAR: put_c(edit o, "(c == $)", [wants[1]])
+		R_CHAR2: put_c(edit o, "(c == $ || c == $)", [wants[1], wants[2]])
+		_: put_member(edit o, wants[1])
+inline fn number_of_set(o: Sheet, set: u32) -> u32: return set - 1 if o.same_code and set == o.sets.len - 1 else set          // the number that it has in the C
+fn put_member(edit o: Sheet, set: u32):                 // that c is in this set
+	ships
+	let name = number_of_set(o, set)
+	let low = o.sets[set].low
+	let high = wants_search(o.sets[set])
+	let n = o.sets[set].all.len
+	o.out.add('(')
+	if o.kind != BYTES: put_text(edit o, "c < 256 ? ")
+	if wants_table(o.sets[set], o.kind): put_c(edit o, "Z$_$[c]", [o.id, name])
+	else: put_ranges(edit o, set, 0, 255)
+	if o.kind != BYTES:
+		put_text(edit o, " : ")
+		if high: put_c(edit o, "rx_in(Y$_$, $, c)", [o.id, name, n])
+		else: put_ranges(edit o, set, 256, TOP)
+	o.out.add(')')
+fn put_ranges(edit o: Sheet, set, from, to: u32):       // the same with comparisons, if c is known to be between `from` and `to`
+	var any = false
+	for i in 0..<o.sets[set].all.len:
+		let x = o.sets[set].all[i]
+		if x.lo > to or x.hi < from: continue
+		let a = max(x.lo, from)
+		let b = min(x.hi, to)
+		if any: put_text(edit o, " || ")
+		any = true
+		if a == b: put_c(edit o, "c == $", [a])
+		else if a == from and b == to: o.out.add('1')
+		else if a == from: put_c(edit o, "c <= $", [b])
+		else if b == to: put_c(edit o, "c >= $", [a])
+		else: put_c(edit o, "c - $u <= $u", [a, b - a])
+	if not any: o.out.add('0')
+fn put_tables(edit o: Sheet, set: u32, bytes, units: bool):    // what `put_member` needs for texts of bytes and of units
+	ships
+	let name = number_of_set(o, set)
+	if bytes and wants_table(o.sets[set], BYTES) or units and wants_table(o.sets[set], UNITS):
+		put_c(edit o, "static const u8 Z$_$[256] = {", [o.id, name])
+		var c: u32 = 0
+		for x in o.sets[set].all:
+			while c < min(x.lo, 256):
+				put_text(edit o, "0,")
+				c += 1
+			while c <= min(x.hi, 255):
+				put_text(edit o, "1,")
+				c += 1
+		while c < 256:
+			put_text(edit o, "0,")
+			c += 1
+		put_text(edit o, "};\n")
+	if units and wants_search(o.sets[set]):
+		put_c(edit o, "static const u32 Y$_$[] = {", [o.id, name])
+		for i in 0..<o.sets[set].all.len: put_c(edit o, "$,$,", [o.sets[set].all[i].lo, o.sets[set].all[i].hi])
+		put_text(edit o, "};\n")
+fn put_near(edit o: Sheet, s: Chars, yes: bool):        // the table that rx_next takes
+	ships
+	put_text(edit o, "static const u8 h[32] = {")
+	for x in near_of(s, yes): put_c(edit o, "$,", [x])
+	put_text(edit o, "};")
+fn put_half(edit o: Sheet):                             // c is the first half of a pair, and the set is asked about whole characters
+	if o.kind == PAIRS: put_text(edit o, " || (c & 0xFC00) == 0xD800")
+fn put_after(edit o: Sheet, after: u32):                // that what comes after a loop can start with c, a unit
+	if after & RX_SET == 0: return put_c(edit o, "c == $", [after])
+	put_member(edit o, after & ~RX_SET)
+	put_half(edit o)
+
+// ---- what can be tried later
+
+fn put_later(edit o: Sheet, choice: u32, a, b: u8[]):   // a and b: what to keep for then
+	ships
+	put_c(edit o, "  if (UNLIKELY(sp == cap)) { if (!bt_more()) return false; bt = BT; cap = BTN; } bt[sp++] = (struct Bt){ $, ", [choice])
+	put_text(edit o, a)
+	put_text(edit o, ", ")
+	put_text(edit o, b)
+	put_text(edit o, " };\n")
+fn put_register(edit o: Sheet, plan: Plan, i, r: u32, x: u8[]):        // instruction i sets register r to x. Its old value is kept only if something can be tried later
+	ships
+	if plan.steps[i].way == 2:
+		var was: u8[+] = ['r']
+		was.add_number(r)
+		put_later(edit o, plan.choices + r, was, "0")
+	put_c(edit o, "  r$ = ", [r])
+	put_text(edit o, x)
+	put_text(edit o, ";\n")
+
+// ---- a whole function
+
+fn put_matcher(edit o: Sheet, p: Maker, s: Side, kind, first: u32):    // first: the set of what a match starts with
+	o.kind = kind
+	if kind == BYTES and s.words.len > 0: return put_words(edit o, s.words)
+	let plan = plan_of(p, s, kind)
+	put_c(edit o, "static bool rx$_$(const void *t_, i32 n, i32 pos, bool here, i32 *out) {\n  const ", [o.id, kind])
+	put_type(edit o)
+	put_text(edit o, " *t = t_; i32 start, at = -1; u32 sp = 0;")
+	if plan.choices > 0: put_text(edit o, " struct Bt *bt = BT; u32 cap = BTN;")
+	for r in 2..<max(s.regs, 2): put_c(edit o, " i32 r$;", [r])
+	for k in 0..<plan.choices: put_c(edit o, " u32 k$; i32 p$;", [k, k])
+	put_text(edit o, "\n  goto first;\nnext:\n")
+	match plan.seek:
+		AtStart: put_text(edit o, "  return false;\n")
+		_:
+			put_text(edit o, "  if (here || start >= n) return false; pos = start + 1;")
+			put_text(edit o, " if (RX_TWO(start)) pos++;\n" if kind == PAIRS else "\n")
+	put_text(edit o, "first:\n")
+	put_seek(edit o, plan.seek, s, first)
+	put_text(edit o, "  start = pos; if (UNLIKELY(--X.fuel < 0) && rx_over()) return false;\n")
+	if s.regs > 2:
+		o.out.add(' ')
+		for r in 2..<s.regs: put_c(edit o, " r$ =", [r])
+		put_text(edit o, " -1;\n")
+	var i: u32 = 0
+	while i < s.code.len:
+		put_c(edit o, "L$:;\n", [i])
+		if plan.steps[i].way != 0: put_step(edit o, p, s, plan, i)
+		i = plan.steps[i].to if plan.steps[i].to != 0 else i + length(s.code, i)
+	put_text(edit o, "f0:\n")
+	if plan.choices == 0: put_text(edit o, "  goto next;\n")
+	else: put_choices(edit o, s, plan)
+	put_text(edit o, "}\n")
+fn put_type(edit o: Sheet): put_text(edit o, "u8" if o.kind == BYTES else "u16")
+fn put_seek(edit o: Sheet, seek: Seek, s: Side, first: u32):   // goes on to the next place where a match can start, unless it has to start here
+	ships
+	match seek:
+		AtStart, Each: return
+		Never: put_text(edit o, "  if (!here) return false;\n")
+		Lit:
+			put_text(edit o, "  if (!here) {\n    static const ")
+			put_type(edit o)
+			put_text(edit o, " lit[] = {")
+			for c in s.lit.c[0..<s.lit.n]: put_c(edit o, "$,", [c])
+			put_c(edit o, "};\n    if (at < pos + $) { at = rx_lit$(t, n, pos + $, lit, $); if (at < 0) return false; }\n", [s.lit.lo, min(o.kind, 1), s.lit.lo, s.lit.n])
+			put_c(edit o, "    if (pos < at - $) {", [s.lit.hi])
+			if o.kind == PAIRS: put_text(edit o, " i32 p = pos;")
+			put_c(edit o, " pos = at - $; ", [s.lit.hi])
+			if o.kind == PAIRS: put_text(edit o, "if (pos > p && RX_TWO(pos - 1)) pos--; ")
+			put_text(edit o, "}\n  }\n")
+		One(c):
+			put_few(edit o, first)
+			put_c(edit o, "    { const u8 *q = memchr(t + pos, $, n - pos); pos = q ? (i32)(q - t) : n; }\n", [c])
+			put_found(edit o)
+		OneOf:
+			put_few(edit o, first)
+			if o.kind == BYTES:
+				put_text(edit o, "    ")
+				put_near(edit o, s.first, true)
+				put_text(edit o, " pos = rx_next(h, t, pos, n);\n")
+			else:
+				put_text(edit o, "    for (; pos < n; pos++) { u32 c = t[pos]; if (")
+				put_member(edit o, first)
+				put_half(edit o)
+				put_text(edit o, ") break; }\n")
+			put_found(edit o)
+fn put_few(edit o: Sheet, first: u32):                  // often it is one of the next 24
+	put_text(edit o, "  if (!here) {\n    i32 e = n - pos > 24 ? pos + 24 : n; for (; pos < e; pos++) { u32 c = t[pos]; if (")
+	put_member(edit o, first)
+	put_half(edit o)
+	put_text(edit o, ") goto found; }\n    if (pos >= n) return false;\n    e = pos;\n")
+fn put_found(edit o: Sheet): put_text(edit o, "    X.fuel -= (pos - e) >> 4; if (pos >= n) return false;\n  }\nfound:\n")
+
+fn put_step(edit o: Sheet, p: Maker, s: Side, plan: Plan, i: u32):     // the instruction at i
+	ships
+	read code = s.code
+	read step = plan.steps[i]
+	read a = code[i + 1..<i + length(code, i)]
+	match code[i]:
+		R_END:
+			if step.look != NONE: put_look_end(edit o, plan, code, step.look)
+			else:
+				assert i + 1 == code.len
+				put_text(edit o, "  out[0] = start; out[1] = pos;")
+				for r in 2..<(p.caps + 1) * 2: put_c(edit o, " out[$] = r$;", [r, r])
+				put_text(edit o, " return true;\n")
+		R_FAIL: put_text(edit o, "  goto f0;\n")
+		R_CHAR, R_CHAR2, R_SET: put_singles(edit o, code, i, step)
+		R_JMP: put_c(edit o, "  goto L$;\n", [a[0]])
+		R_SPLIT: put_later(edit o, step.choice, "pos", "0")
+		R_SPLIT2:
+			put_later(edit o, step.choice, "pos", "0")
+			put_c(edit o, "  goto L$;\n", [a[0]])
+		R_IF, R_SPLITF:
+			put_if(edit o, "  if (pos >= n) goto L$; { @ if (!~) goto L$; }\n", [a[1], a[1]], [R_SET, a[0]])
+			if code[i] == R_SPLITF: put_later(edit o, step.choice, "pos", "0")
+		R_SPLITG:
+			put_if(edit o, "  if (pos >= n) goto L$; { @ if (!~) goto L$; if (", [a[2], a[2]], [R_SET, a[0]])
+			put_member(edit o, a[1])
+			put_text(edit o, ") {\n")
+			put_later(edit o, step.choice, "pos", "0")
+			put_text(edit o, "  } }\n")
+		R_SWITCH: put_switch(edit o, a)
+		R_PEEK:
+			if not step.fits: put_if(edit o, "  if (pos >= n) goto f0; { @ if (!~) goto f0; }\n", [], [R_SET, a[0]])
+		R_NPEEK: put_if(edit o, "  if (pos < n) { @ if (~) goto f0; }\n", [], [R_SET, a[0]])
+		R_PEEKB, R_NPEEKB:
+			put_text(edit o, "  { bool in = false; if (pos) { ")
+			put_if(edit o, "i32 was = pos; pos -= RX_BACK(pos, 0); @ pos = was; (void)k; in = ~" if o.kind == PAIRS else "u32 c = t[pos - 1]; in = ~", [], [R_SET, a[0]])
+			put_text(edit o, "; } if (!in) goto f0; }\n" if code[i] == R_PEEKB else "; } if (in) goto f0; }\n")
+		R_SAVE, R_SETPOS: put_register(edit o, plan, i, a[0], "pos")
+		R_RESET:
+			for r in a[0]..<a[1] + 1:
+				put_c(edit o, "  if (r$ >= 0) {\n", [r])
+				put_register(edit o, plan, i, r, "-1")
+				put_text(edit o, "  }\n")
+		R_BOL: put_text(edit o, "  if (pos) goto f0;\n")
+		R_EOL: put_text(edit o, "  if (pos != n) goto f0;\n")
+		R_MBOL: put_text(edit o, "  if (pos && !RX_LINE(t[pos - 1])) goto f0;\n")
+		R_MEOL: put_text(edit o, "  if (pos != n && !RX_LINE(t[pos])) goto f0;\n")
+		R_WB, R_NWB:
+			let more = min(a[0], 1)
+			put_c(edit o, "  if ((pos > 0 && rx_word(t[pos - 1], $)) ", [more])
+			put_text(edit o, "==" if code[i] == R_WB else "!=")
+			put_c(edit o, " (pos < n && rx_word(t[pos], $))) goto f0;\n", [more])
+		R_LOOK:
+			put_c(edit o, "  k$ = sp; p$ = pos;\n", [step.choice, step.choice])
+			put_later(edit o, step.choice, "pos", "0")
+		R_REF, R_REFB: put_again(edit o, a, code[i] == R_REFB, p.u or p.v)
+		R_PREV: put_text(edit o, "  if (!pos) goto f0; pos -= RX_BACK(pos, 0);\n" if o.kind == PAIRS else "  if (!pos) goto f0; pos -= 1;\n")
+		R_CHKPOS:                                       // a turn of a loop that took nothing doesn't count
+			if a.len == 1: put_c(edit o, "  if (r$ == pos) goto f0;\n", [a[0]])
+			else: put_c(edit o, "  if (r$ == pos && r$ > $) goto f0;\n", [a[0] & 0x7fffffff, a[1], a[2]])
+		R_SETCNT: put_register(edit o, plan, i, a[0], "0")
+		R_INC:
+			var x: u8[+] = ['r']
+			x.add_number(a[0])
+			x.add_all(" + 1")
+			put_register(edit o, plan, i, a[0], x)
+		R_LOOPC:
+			put_c(edit o, "  if (UNLIKELY(--X.fuel < 0) && rx_over()) return false;\n  if ((u32)r$ >= $u) {\n  if ((u32)r$ >= $u) goto L$;\n", [a[0], a[1], a[0], a[2], a[4]])
+			put_later(edit o, step.choice, "pos", "0")
+			if a[3] == 0: put_c(edit o, "  goto L$;\n", [a[4]])
+			put_text(edit o, "  }\n")
+		R_GREEDY: put_greedy(edit o, p, a, step.choice)
+		R_LAZY: put_lazy(edit o, a, step.choice)
+		_: assert false
+fn put_look_end(edit o: Sheet, plan: Plan, code: u32[], look: u32):    // what was looked at fits. Nothing of that is tried again, but the old values of registers stay
+	let k = plan.steps[look].choice
+	put_c(edit o, "  { u32 k = k$; for (u32 j = k + 1; j < sp; j++) if (bt[j].pc >= $) bt[k++] = bt[j]; sp = k; pos = p$; goto ", [k, plan.choices, k])
+	if code[look + 1] != 0: put_text(edit o, "f0; }\n")
+	else: put_c(edit o, "L$; }\n", [code[look + 2]])
+fn put_singles(edit o: Sheet, code: u32[], from: u32, step: Step):
+	if o.kind == PAIRS:
+		if step.fits: put_c(edit o, "  { @ pos += k; (void)c; }\n", [])
+		else: put_if(edit o, "  if (pos >= n) goto f0; { @ if (!~) goto f0; pos += k; }\n", [], code[from..<step.to])
+		return
+	var many: u32 = 0
+	var i = from
+	while i < step.to:
+		many += 1
+		i += length(code, i)
+	if not step.fits or many > 1: put_c(edit o, "  if (n - pos < $) goto f0;\n", [many])
+	i = from
+	for k in 0..<many:
+		if k > 0 or not step.fits: put_if(edit o, "  { u32 c = t[pos + $]; if (!~) goto f0; }\n", [k], code[i..<step.to])
+		i += length(code, i)
+	put_c(edit o, "  pos += $;\n", [many])
+fn put_switch(edit o: Sheet, to: u32[]):                // where it goes on for each character below 256. Those with the same place share a line
+	put_text(edit o, "  if (pos < n) switch (t[pos]) {\n" if o.kind == BYTES else "  if (pos < n && t[pos] < 256) switch (t[pos]) {\n")
+	for x, i in to:
+		if x == 0 or any_same(to[0..<i], x): continue
+		put_text(edit o, "   ")
+		for y, k in to[i..<to.len]:
+			if y == x: put_c(edit o, " case $:", [i + k])
+		put_c(edit o, " goto L$;\n", [x])
+	put_text(edit o, "    default: goto f0;\n  }\n")
+fn any_same(all: u32[], x: u32) -> bool:
+	for y in all:
+		if y == x: return true
+	return false
+fn put_again(edit o: Sheet, a: u32[], behind, u: bool):        // the same text again as in the last one of these groups that has one. If none has, that fits
+	put_text(edit o, "  { i32 a = -1, b = -1;")
+	for g in a[2..<a.len]: put_c(edit o, " if (r$ >= 0 && r$ >= 0) { a = r$; b = r$; }", [g * 2, g * 2 + 1, g * 2, g * 2 + 1])
+	put_text(edit o, "\n    if (a >= 0) { i32 k = b - a, q = pos")
+	if behind: put_text(edit o, " - k")
+	put_text(edit o, "; if (q < 0 || q + k > n) goto f0;")
+	if o.kind == PAIRS: put_text(edit o, " if (q > 0 && RX_TWO(q - 1)) goto f0;" if behind else " if (q + k > 0 && RX_TWO(q + k - 1)) goto f0;")
+	put_text(edit o, " for (i32 i = 0; i < k; i++) { u32 c = t[a + i], d = t[q + i]; ")
+	if o.kind == PAIRS: put_text(edit o, "if (RX_TWO(a + i) && RX_TWO(q + i)) { c = RX_POINT(a + i); d = RX_POINT(q + i); i++; } ")
+	put_text(edit o, "if (c != d")
+	if a[1] != 0: put_c(edit o, " && !same_letter(c, d, $)", [u32(u)])
+	put_text(edit o, ") goto f0; } if (UNLIKELY(k > 64)) X.fuel -= k >> 4; pos ")
+	put_text(edit o, "-= k; }\n  }\n" if behind else "+= k; }\n  }\n")
+
+// A loop over one character. a: at least, at most, whether it never has to give any back, what comes after it, and what it wants.
+fn put_greedy(edit o: Sheet, p: Maker, a: u32[], choice: u32): // takes as many as there are, and keeps how few would do
+	let least = a[0]
+	let most = a[1]
+	read wants = a[4..<a.len]
+	put_text(edit o, "  { i32 low = pos;\n")
+	if o.kind == PAIRS:
+		put_if(edit o, "    u32 m = 0; i32 from = pos; while (m < $u && pos < n) { @ if (!~) break; pos += k; if (++m == $u) low = pos; }\n    if (UNLIKELY(pos - from > 64)) X.fuel -= (pos - from) >> 4;\n", [most, least], wants)
+		if least > 0: put_c(edit o, "    if (m < $) goto f0;\n", [least])
+	else:
+		let far = o.kind == BYTES and most == NONE and wants[0] == R_SET        // after 16 it looks at many at once
+		if far: put_text(edit o, "    i32 e = n - pos > 16 ? pos + 16 : n;")
+		else if most == NONE: put_text(edit o, "    i32 e = n;")
+		else: put_c(edit o, "    i32 e = n - pos > $ ? pos + $ : n;", [most, most])
+		put_if(edit o, " while (pos < e) { u32 c = t[pos]; if (!~) break; pos++; }\n", [], wants)
+		if far:
+			put_text(edit o, "    if (UNLIKELY(pos == e && pos < n)) { ")
+			put_near(edit o, p.sets[wants[1]], false)
+			put_text(edit o, " pos = rx_next(h, t, pos, n); }\n")
+		put_text(edit o, "    if (UNLIKELY(pos - low > 64)) X.fuel -= (pos - low) >> 4;\n")
+		if least > 0: put_c(edit o, "    if (pos - low < $) goto f0; low += $;\n", [least, least])
+	if choice != NONE:
+		put_text(edit o, "  if (pos > low) {\n")
+		put_later(edit o, choice, "low", "pos")
+		put_text(edit o, "  }\n")
+	put_text(edit o, "  }\n")
+fn put_lazy(edit o: Sheet, a: u32[], choice: u32):      // takes as few as it must, and keeps how many more there can be
+	if a[0] > 0: put_if(edit o, "  for (u32 m = 0; m < $; m++) { if (pos >= n) goto f0; @ if (!~) goto f0; pos += ^; }\n", [a[0]], a[4..<a.len])
+	if choice == NONE: return
+	var left: u8[+]
+	left.add_number(0x7fffffff if a[1] == NONE else a[1] - a[0])
+	put_later(edit o, choice, "pos", left)
+	if a[3] == NONE: return
+	put_text(edit o, "  if (pos < n) { u32 c = t[pos]; if (!(")
+	put_after(edit o, a[3])
+	put_text(edit o, ")) goto f0; }\n")
+
+fn put_choices(edit o: Sheet, s: Side, plan: Plan):     // something didn't fit: the last choice is taken back, and it goes on from there
+	ships
+	read code = s.code
+	put_text(edit o, "  if (!sp) goto next; if (UNLIKELY(--X.fuel < 0) && rx_over()) return false;\nf1:\n  if (!sp) goto next;\n  { struct Bt *b = &bt[--sp];\n  switch (b->pc) {\n")
+	var i: u32 = 0
+	while i < code.len:
+		let next = i + length(code, i)
+		let k = plan.steps[i].choice
+		if k != NONE:
+			match code[i]:
+				R_GREEDY: put_fewer(edit o, code[i + 1..<next], k, next)
+				R_LAZY: put_more(edit o, code[i + 1..<next], k, next)
+				R_LOOK:
+					// Nothing of what it looked at fits. That is what one that must not fit wants.
+					if code[i + 1] != 0: put_c(edit o, "  case $: pos = b->a; goto L$;\n", [k, code[i + 2]])
+					else: put_c(edit o, "  case $: goto f1;\n", [k])
+				_:
+					let to = code[i + 1] if code[i] == R_SPLIT else code[i + 2] if code[i] == R_SPLITF else code[i + 3] if code[i] == R_SPLITG else code[i + 5] if code[i] == R_LOOPC and code[i + 4] != 0 else next
+					put_c(edit o, "  case $: pos = b->a; goto L$;\n", [k, to])
+		i = next
+	for r in 2..<max(s.regs, 2): put_c(edit o, "  case $: r$ = b->a; goto f1;\n", [plan.choices + r, r])
+	put_text(edit o, "  default: __builtin_unreachable();\n  } }\n")
+fn put_width(edit o: Sheet): put_text(edit o, "RX_BACK(q, low)" if o.kind == PAIRS else "1")
+fn put_fewer(edit o: Sheet, a: u32[], k, next: u32):    // one character less, or as many as it takes until what comes after the loop can begin
+	put_c(edit o, "  case $: { i32 q = b->b, low = b->a; q -= ", [k])
+	put_width(edit o)
+	o.out.add(';')
+	if a[3] != NONE:
+		put_text(edit o, " i32 e = q; while (q > low) { u32 c = t[q]; if (")
+		put_after(edit o, a[3])
+		put_text(edit o, ") break; q -= ")
+		put_width(edit o)
+		put_text(edit o, "; } if (UNLIKELY(e - q > 64)) X.fuel -= (e - q) >> 4;")
+	put_c(edit o, " if (q > low) { b->b = q; sp++; } pos = q; goto L$; }\n", [next])
+fn put_more(edit o: Sheet, a: u32[], k, next: u32):     // one more, or as many as it takes until then
+	put_if(edit o, "  case $: { i32 left = b->b, from = pos = b->a; bool ok = false; while (left > 0 && pos < n) { @ if (!~) { left = 0; break; } pos += ^; if (left != 0x7FFFFFFF) left--; ", [k], a[4..<a.len])
+	if a[3] == NONE: put_text(edit o, "ok = true; break; }")
+	else:
+		put_text(edit o, "if (pos >= n) { ok = true; break; } { u32 c = t[pos]; if (")
+		put_after(edit o, a[3])
+		put_text(edit o, ") { ok = true; break; } } }")
+	put_c(edit o, " if (UNLIKELY(pos - from > 64)) X.fuel -= (pos - from) >> 4; if (!ok) goto f1; if (left) { b->a = pos; b->b = left; sp++; } goto L$; }\n", [next])
+
+// An expression that only says which whole texts it wants. They are compared by 8 bytes at a time, and the first ones are cases of a switch.
+fn put_words(edit o: Sheet, words: Word[]):
+	put_c(edit o, "static bool rx$_0(const void *t_, i32 n, i32 pos, bool here, i32 *out) {\n  const u8 *t = t_; (void)here; if (pos) return false;\n#define AT(T, i) ({ T v_; memcpy(&v_, t + (i), sizeof v_); (u64)v_; })\n  switch (n) {\n", [o.id])
+	var i: u32 = 0
+	while i < words.len:
+		let n = words[i].n
+		var to = i
+		while to < words.len and words[to].n == n: to += 1
+		put_c(edit o, "    case $: ", [n])
+		if n == 0: put_text(edit o, "goto yes;\n")
+		else: put_same_length(edit o, words[i..<to], n)
+		i = to
+	put_text(edit o, "  }\n  return false;\nyes:\n  out[0] = 0; out[1] = n; return true;\n#undef AT\n}\n")
+fn put_same_length(edit o: Sheet, words: Word[], n: u32):
+	match n:
+		1: put_text(edit o, "switch (t[0]) {")
+		2: put_text(edit o, "switch (AT(u16, 0)) {")
+		3: put_text(edit o, "switch (AT(u16, 0) | (u64)t[2] << 16) {")
+		4: put_text(edit o, "switch (AT(u32, 0)) {")
+		5..+3: put_c(edit o, "switch (AT(u32, 0) | AT(u32, $) << 32) {", [n - 4])
+		_: put_text(edit o, "switch (AT(u64, 0)) {")
+	for x, i in words:
+		let start = little(x.s[0..<min(n, 8)]) if n < 5 or n > 7 else little(x.s[0..+4]) | little(x.s[n - 4..+4]) << 32
+		if n <= 8 or i == 0 or words[i - 1].s[0..+8] != x.s[0..+8]: put_word(edit o, " case ", start, "u:")
+		if n > 8:
+			put_c(edit o, " if (AT(u64, $) ", [n - 8])
+			put_word(edit o, "== ", little(x.s[n - 8..+8]), "u")
+			var q: u32 = 8
+			while q + 8 < n:
+				put_c(edit o, " && AT(u64, $) ", [q])
+				put_word(edit o, "== ", little(x.s[q..+8]), "u")
+				q += 8
+			put_text(edit o, ") goto yes;")
+			if i + 1 == words.len or words[i + 1].s[0..+8] != x.s[0..+8]: put_text(edit o, " break;")
+		else: put_text(edit o, " goto yes;")
+	put_text(edit o, " }\n      return false;\n")
+fn put_word(edit o: Sheet, before: u8[], x: u64, after: u8[]):
+	ships
+	put_text(edit o, before)
+	o.out.add_number(x)
+	put_text(edit o, after)
+fn little(s: u8[]) -> u64:                              // up to 8 bytes as they are read
+	var x: u64 = 0
+	for c, i in s: x |= u64(c) << i * 8
+	return x
+
+// ---- the list
+
+record Line:                                            // FLAGS BYTES UNITS TEXT: the flags or -, whether it is needed for texts of bytes and for others, and the units of its text, each with 4 digits
+	flags: u8[+]
+	bytes, units: bool
+	text: u16[+]
+fn next_part(line: u8[], edit at: u32) -> u8[+]:       // up to the next space
+	while at < line.len and line[at] == ' ': at += 1
+	var o: u8[+]
+	while at < line.len and line[at] != ' ':
+		o.add(line[at])
+		at += 1
+	return o
+fn read_line(line: u8[], edit o: Line) -> bool:         // false if this is none
+	var at: u32 = 0
+	o.flags = next_part(line, edit at)
+	if o.flags.len == 0 or o.flags.len > 15: return false
+	if o.flags[0] == '-': o.flags.cut(0)
+	let bytes = to_u64(next_part(line, edit at)) else: return false
+	let units = to_u64(next_part(line, edit at)) else: return false
+	o.bytes = bytes != 0
+	o.units = units != 0
+	let text = next_part(line, edit at)
+	for i in 0..<text.len / 4:
+		var x: u32 = 0
+		for c in text[i * 4..+4]:
+			let d = hex(c)
+			if d == NONE: return true               // the text ends before what is no digit
+			x = x << 4 | d
+		o.text.add(u16(x))
+	return true
+const MOST_CODE = 8000                                  // what is longer than that stays with the interpreter, as clang would take too long
+const MOST_REGS = 400
+pub fn s_matchers(edit m: Cage, list: u8[]):
+	var o: Sheet
+	var rows: u8[+]
+	var at: u32 = 0
+	while at < list.len:
+		let from = at
+		while at < list.len and list[at] != '\n': at += 1
+		var x: Line
+		if read_line(list[from..<at], edit x) and one_expression(edit m, edit o, x):
+			add_row(edit rows, x, o.id, o.kind)
+			o.id += 1
+		at += 1
+		if o.out.len > 1 << 20:
+			ask_out(o.out)
+			o.out.cut(0)
+	put_text(edit o, "static const struct RxC RXS[] = {\n")
+	put_text(edit o, rows)
+	put_c(edit o, "  { 0 } };\n#define NRXS $\n", [o.id])
+	ask_out(o.out)
+fn one_expression(edit m: Cage, edit o: Sheet, x: Line) -> bool:       // false if it stays with the interpreter, or isn't one
+	ships
+	let flags = ask_text_new(edit m, x.flags)
+	let kinds = bits_of(m, flags)
+	if kinds == NONE: return false
+	let src = new_text16(edit m, x.text)
+	var p = maker(m, src, kinds)
+	var wide, bytes: Side
+	if not fine(compiled(edit m, edit p, edit wide, edit bytes, false)): return false
+	var size, i: u32
+	while i < wide.code.len:
+		size += 20 if wide.code[i] == R_SWITCH else length(wide.code, i)
+		i += length(wide.code, i)
+	if size >= MOST_CODE or wide.regs >= MOST_REGS: return false
+	// If nothing else would fit a text of bytes, one code is for both.
+	if bytes.code.len == 0: put_expression(edit o, edit p, x, wide, wide, true)
+	else: put_expression(edit o, edit p, x, wide, bytes, false)
+	return true
+fn put_expression(edit o: Sheet, edit p: Maker, x: Line, wide, bytes: Side, one: bool):
+	if not one: more_sets(edit p, bytes)
+	more_sets(edit p, wide)
+	o.same_code = bytes.code == wide.code
+	o.sets.cut(0)
+	for s in p.sets: o.sets.add(ranges_of(s))
+	let n = o.sets.len
+	o.sets.add(ranges_of(wide.first))
+	o.sets.add(ranges_of(bytes.first))
+	for i in 0..<n: put_tables(edit o, i, x.bytes, x.units)
+	if wide.filter: put_tables(edit o, n, x.bytes and o.same_code, x.units)
+	if bytes.filter and not o.same_code: put_tables(edit o, n + 1, x.bytes, false)
+	let mode = PAIRS if p.u else UNITS
+	if x.bytes: put_matcher(edit o, p, bytes, BYTES, n + 1)
+	if x.units: put_matcher(edit o, p, wide, mode, n)
+	o.kind = mode
+	put_c(edit o, "static const u16 rxs$[] = {", [o.id])
+	for c in x.text: put_c(edit o, "$,", [c])
+	put_text(edit o, "0};\n")
+fn more_sets(edit p: Maker, s: Side):                   // what the first two characters can be is among the sets, too, though nobody here asks for the second one
+	if s.filter:
+		let _ = keep_set(edit p, s.first)
+	if not nobody(s.second):
+		let _ = keep_set(edit p, s.second)
+fn add_row(edit rows: u8[+], x: Line, id, mode: u32):   // struct RxC in vm/hand.h
+	rows.add_all("  { \"")
+	rows.add_all(x.flags)
+	rows.add_all("\", rxs")
+	rows.add_number(id)
+	rows.add_all(", ")
+	rows.add_number(x.text.len)
+	rows.add_all(", ")
+	for there, i in [x.bytes, x.units]:
+		if there:
+			rows.add_all("rx")
+			rows.add_number(id)
+			rows.add('_')
+			rows.add_number(mode if i == 1 else BYTES)
+		else: rows.add('0')
+		rows.add_all(", " if i == 0 else " },\n")

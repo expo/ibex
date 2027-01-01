@@ -1,0 +1,220 @@
+// Properties by name, of what the interpreter makes itself. Each function does the usual cases and says so if it can't: then C
+// does it, with proxies, accessors, what is read-only and the kinds of compiled code. Ported from get_key and put_key in object.c.
+use cage
+use heap
+use dict
+use forms
+
+const WORLD: u32 = 4672                                 // struct World in vm.h, W_AT in rt.h
+const TEXTS: u32 = 4624                                 // TEXTS_AT in rt.h
+const ATOMS: u32 = 0xf7e10000                           // ATC_AT in rt.h
+const FORMS_AT: u32 = 0xf7e20000
+const G_FWD = 2
+const G_OBJ = 4                                         // the first one with a dictionary of its own. G_OTHER is the last that a program sees
+const G_OTHER = 9
+const G_ERROR = 10
+const G_BOX = 11
+const G_ARR = 13
+const G_ARRX = 14
+const G_FUNC = 15
+const G_NATIVE = 16
+const G_RE = 28
+const FUNCS: u32 = 0xfffffffe                           // OF_FUNCS: in the place of a header, for what all functions have
+const ONLY: u32 = 0xfffffffd                            // and with a reference, for what one built-in object has
+const ACCESSOR: u64 = 0x800000000
+const PROTO: u32 = 2                                    // F_PROTO, F_REALM: what a dictionary says of itself beside its prototype
+const REALM: u32 = 4
+const FN: u32 = 0xf7000000                              // the functions of the program, 64 bytes each, and which of them have another prototype: S_GEN, S_ASYNC
+const OTHERS: u8 = 48
+
+record Place:                                           // struct Cache in hand.h
+	hdr, at, proto, epoch: u32
+	val: u64
+record Known: low, number, string, boolean, undefined, object, function, length, name, prototype, last_index: u32     // texts, of which there is only one each. The program came with those below `low`
+
+inline fn epoch(heap: Heap) -> u32: return low(heap, WORLD, 2)
+inline fn dictionary(h: u32) -> bool: return h -% G_OBJ <= G_EXTRA - G_OBJ
+inline fn built(heap: Heap, i: u32) -> u32: return heap.b[WORLD +% 56 +% i *% 4..+4] as u32      // I_FUNCTION and so on
+inline fn led(heap: Heap, r: u32) -> u32:               // what is there now, if an object had to move
+	var at = r
+	while at != 0 and low(heap, at, 0) == G_FWD: at = high_of(heap, at, 0)
+	return at
+
+// Whether a name is one like any other. "12" is the number of an element, and what begins with a 1 is private.
+inline fn plain_name(heap: Heap, name: u32) -> bool:
+	let c = overread(heap.b[name +% 8..+1] as u8)
+	return c != 1 and c -% 48 >= 10
+
+// The dictionary with what an object has of its own: 0 if there is none yet, NONE if this is nothing that is known here.
+inline fn own_of(heap: Heap, r: u32) -> u32:
+	let h = low(heap, r, 0)
+	if dictionary(h): return r
+	if h == G_FUNC: return low(heap, r, 1)
+	if h == G_NATIVE: return high_of(heap, r, 0)
+	if h == G_ARRX: return low(heap, r, 1)
+	return NONE
+
+// The prototype as the object names it, 0 for none, NONE if C has to say. `own` is what own_of gave.
+inline fn proto_of(heap: Heap, r, own: u32) -> u32:
+	if own == NONE: return NONE
+	if own != 0: return high_of(heap, own, 2) & 0xfffffff8
+	if low(heap, r, 0) == G_FUNC and heap.b[FN +% high_of(heap, r, 0) *% 64 +% 20] & OTHERS != 0: return NONE
+	return built(heap, 1)
+
+inline fn of_each(k: Known, name: u32) -> bool: return name == k.length or name == k.name or name == k.prototype      // what each function has for itself
+
+inline fn noted(edit heap: Heap, place, hdr, at, proto: u32, val: u64):
+	let now = epoch(heap)
+	edit c = heap.b[place..+24] as Place
+	c = Place(hdr: hdr, at: at, proto: proto, epoch: now, val: val)
+inline fn noted_at(edit heap: Heap, place, at: u32):
+	edit c = heap.b[place..+24] as Place
+	c.hdr = NONE
+	c.at = at
+
+inline fn getter(heap: Heap, pair: u64) -> u64:         // struct Pair in vm.h: a header, then the functions to get and to set
+	let f = low(heap, u32(pair & LOW), 1)
+	return HOLE | f if f != 0 else TAGR
+
+// What `o.name` gives, or HOLE if C has to say, and with more than that the function that has to be called for it. `place` is where the code remembers what it found, or 0.
+pub fn prop_get(edit m: Cage, r, name, place: u32) -> u64:
+	ships
+	read k = m.h.b[TEXTS..+44] as Known
+	let h = low(m.h, r, 0)
+	let dict = h -% G_OBJ <= G_OTHER - G_OBJ
+	if not dict and h != G_FUNC and h != G_NATIVE:
+		return word(m.h, r, 2) if h == G_RE and name == k.last_index else HOLE
+	if not plain_name(m.h, name): return HOLE
+	let each = of_each(k, name)
+	let key = TAGR | name
+	let own = own_of(m.h, r)
+	if own != 0:
+		if place != 0 and not dict:                     // a function's own ones are remembered by their place
+			read c = m.h.b[place..+24] as Place
+			if c.at < high_of(m.h, own, 0):
+				let at = high_of(m.h, own, 1) +% c.at *% 16
+				if word(m.h, at, 0) & ~FLAGS == key and word(m.h, at, 0) & ACCESSOR == 0: return word(m.h, at, 1)
+		let i = prop_find(m, own, key)
+		if i >= 0:
+			let e = high_of(m.h, own, 1) +% u32(i) *% 16
+			let val = word(m.h, e, 1)
+			if word(m.h, e, 0) & ACCESSOR != 0: return getter(m.h, val)
+			if place != 0:
+				if not dict and high_of(m.h, own, 2) & REALM != 0 and r < 0x80000000: noted(edit m.h, place, r ^ ONLY, NONE, NONE, val)      // and no object has this as its prototype
+				else: noted_at(edit m.h, place, u32(i))
+			return val
+	else if each: return HOLE                           // they are made when somebody asks
+	let first = proto_of(m.h, r, own)
+	if first == NONE: return HOLE
+	let hdr = NONE if dict else FUNCS
+	if place != 0:
+		read c = m.h.b[place..+24] as Place
+		if c.epoch == epoch(m.h) and c.proto == first and (dict or c.hdr == FUNCS): return c.val
+	// What the prototypes have
+	var q = led(m.h, first)
+	var simple = dict == (h == G_OBJ) and not each
+	while q != 0:
+		let d = own_of(m.h, q)
+		let kind = low(m.h, q, 0)
+		if d == NONE or kind == G_ERROR or kind == G_BOX and name == k.length: return HOLE
+		if d == 0:
+			if each: return HOLE
+			simple = false
+		else:
+			let i = prop_find(m, d, key)
+			if i >= 0:
+				let e = high_of(m.h, d, 1) +% u32(i) *% 16
+				let val = word(m.h, e, 1)
+				if word(m.h, e, 0) & ACCESSOR != 0: return getter(m.h, val)
+				if place != 0 and (dict or not each): noted(edit m.h, place, hdr, high_of(m.h, place, 0) if dict else NONE, first, val)
+				return val
+			if kind == G_BOX or dictionary(kind) and kind != G_OBJ: simple = false
+			if kind == G_ARRX: return HOLE
+		q = proto_of(m.h, q, d)
+		if q == NONE: return HOLE
+		q = led(m.h, q)
+	// Nothing has it. The epoch changes when one of the prototypes gets it.
+	if place != 0 and simple:
+		q = led(m.h, first)
+		while q != 0:
+			let d = own_of(m.h, q)
+			edit flags = m.h.b[d +% 20..+4] as u32
+			flags |= PROTO
+			q = led(m.h, proto_of(m.h, q, d))
+		noted(edit m.h, place, hdr, high_of(m.h, place, 0) if dict else NONE, first, TAGR)
+	return TAGR
+
+// `o.name = x`. false if C has to do it.
+pub fn prop_set(edit m: Cage, r, name, place: u32, x: u64) -> bool:
+	ships
+	let h = low(m.h, r, 0)
+	if h -% G_OBJ > G_OTHER - G_OBJ:
+		read k = m.h.b[TEXTS..+44] as Known
+		if h == G_ARR and name == k.length:             // a list gets shorter
+			let n = js_i32(of_bits(x))
+			if x >= TAGR or f64(n) != of_bits(x) or n as u32 > high_of(m.h, r, 0): return false
+			edit len = m.h.b[r +% 4..+4] as u32
+			len = n as u32
+			return true
+		if h != G_RE or name != k.last_index or high_of(m.h, r, 3) != 0: return false
+		edit last = m.h.b[r +% 16..+8] as u64
+		last = x
+		return true
+	let proto = high_of(m.h, r, 2)
+	if proto & 7 != 0 or not plain_name(m.h, name): return false
+	let key = TAGR | name
+	let i = prop_find(m, r, key)
+	if i >= 0:
+		let e = high_of(m.h, r, 1) +% u32(i) *% 16
+		if word(m.h, e, 0) & FLAGS != 0: return false
+		edit val = m.h.b[e +% 8..+8] as u64
+		val = x
+		if place != 0: noted_at(edit m.h, place, u32(i))
+		return true
+	var known = false
+	if place != 0:
+		read c = m.h.b[place..+24] as Place
+		known = c.epoch == epoch(m.h) and c.proto == proto and c.val == 1
+	if not known:                                       // does a prototype have a say?
+		var q = led(m.h, proto)
+		while q != 0:
+			let kind = low(m.h, q, 0)
+			if not dictionary(kind) or kind == G_BOX or kind == G_ERROR: return false
+			let j = prop_find(m, q, key)
+			if j >= 0:
+				if word(m.h, high_of(m.h, q, 1) +% u32(j) *% 16, 0) & FLAGS != 0: return false
+				break
+			q = led(m.h, high_of(m.h, q, 2) & 0xfffffff8)
+		if place != 0: noted(edit m.h, place, NONE, high_of(m.h, place, 0), proto, 1)
+	prop_add(edit m, r, key, x)
+	return true
+
+// The one text of all that are equal to this one, if it was asked for lately. 0 if C has to look for it, or if it can be the number of an element.
+pub fn prop_atom(m: Cage, s: u32) -> u32:
+	let c = m.h.b[s +% 8]
+	if high_of(m.h, s, 0) == 0 or c -% 48 < 10: return 0
+	if s < low(m.h, TEXTS, 0): return s
+	let at = ATOMS +% (s >> 3 & 1023) *% 8
+	return high_of(m.h, at, 0) if low(m.h, at, 0) == s else 0
+
+// The form that an object of form `h` gets with one more property, and in the upper half where that lies in it. 0 if C has to make it.
+inline fn grown(heap: Heap, h, name: u32) -> u64:
+	var i = (h *% 0x9e3779b1 ^ (name >> 3) *% 0x85ebca6b) >> 18
+	while true:
+		read t = heap.b[FORMS_AT +% 16 +% i *% 16..+16] as Step
+		if t.from == 0: return 0
+		if t.from == h and t.name == name: return u64(t.at) << 32 | t.to
+		i = i +% 1 & 0x3fff
+
+// Whether the object has a property of its own with the name `s`. false if that isn't easy to say. `formed`: the header of the first form.
+fn prop_has(m: Cage, r, s, formed: u32) -> bool:
+	ships
+	let name = prop_atom(m, s)
+	let h = low(m.h, r, 0)
+	if name == 0: return false
+	if h -% G_OBJ <= G_OTHER - G_OBJ: return prop_find(m, r, TAGR | name) >= 0
+	if h < formed: return false
+	read e = m.h.b[SHARED +% (((name >> 3) +% h *% 181) & 8191) *% 32..+32] as Seen
+	return e.hdr == h and e.name == name and e.slot != NONE
+record Seen: hdr, name, slot, epoch, val, _, off, last: u32      // what all places together remember: 8192 of them, W.mega in C
+const SHARED: u32 = 0xf7dc0000

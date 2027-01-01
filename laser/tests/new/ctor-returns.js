@@ -1,0 +1,14 @@
+// Constructors that give another object than the new one, sometimes, always or never.
+class Ver { constructor(v, o) { o = o || Ver.none; if (v instanceof Ver) { if (v.loose === !!o.loose) return v; v = v.text } else if (typeof v !== 'string') throw new TypeError('no ' + typeof v); this.loose = !!o.loose; this.text = v; this.parts = v.split('.').map(Number) }
+  static none = Object.freeze({}); compare(o) { o = new Ver(o, this); for (let i = 0; i < 3; i++) if (this.parts[i] !== o.parts[i]) return this.parts[i] < o.parts[i] ? -1 : 1; return 0 } }
+const cmp = (a, b, l) => new Ver(a, l).compare(new Ver(b, l)); const all = ['1.2.3', '1.2.4', '0.9.1', new Ver('2.0.0'), new Ver('1.10.0', { loose: true })]; let n = 0;
+for (let i = 0; i < 4000; i++) n = n * 3 + cmp(all[i % 5], all[i * 7 % 5], i % 3 ? undefined : { loose: true }) | 0; console.log(n, new Ver(all[3]) === all[3], new Ver(all[4]) === all[4], new Ver(all[4], { loose: 1 }) === all[4]);
+try { new Ver(5) } catch (e) { console.log(e.message) }
+const cache = new Map(); class One { constructor(k) { const x = cache.get(k); if (x) return x; this.k = k; cache.set(k, this) } } let same = 0; for (let i = 0; i < 1000; i++) if (new One(i % 10) === new One(i % 10)) same++; console.log(same, cache.size, new One(3).k);
+class Prim { constructor(x) { this.x = x; if (x > 5) return x; if (x > 3) return null; if (x > 2) return 'text' } } console.log([1, 3, 4, 6].map(x => new Prim(x)).map(p => p instanceof Prim && p.x).join());
+class Plain { constructor(x) { this.y = 1; return { x, is: 'plain' } } } let t = 0; for (let i = 0; i < 100; i++) t += new Plain(i).x; console.log(t, new Plain(1) instanceof Plain, JSON.stringify(new Plain(2)), new Plain(3).y);
+class Kind { constructor(k) { if (k === 'a') return [1, 2]; if (k === 'f') return () => 7; if (k === 'm') return new Map([[1, 2]]); if (k === 'd') return new Date(0); this.k = k } } console.log(['a', 'f', 'm', 'd', 'z'].map(k => { const o = new Kind(k); return Object.prototype.toString.call(o) + (o instanceof Kind) }).join());
+class Sub extends Ver { constructor(v) { super(v); this.sub = true } } const s = new Sub(all[3]); console.log(s === all[3], s.sub, s instanceof Sub, all[3].sub, new Sub('3.0.0').sub, new Sub('3.0.0') instanceof Sub);
+class Prox { constructor() { return new Proxy(this, { get: (o, k) => k === 'x' ? 42 : o[k] }) } y = 2 } const p = new Prox(); console.log(p.x, p.y, p instanceof Prox);
+let kept = []; for (let i = 0; i < 30000; i++) { const v = new Ver(i % 2 ? '1.2.' + i : kept.length ? kept[i % kept.length] : '0.0.1'); if (i % 100 === 0) kept.push(v); if (kept.length > 50) kept = kept.slice(25) } console.log(kept.length, kept[7].text, kept.reduce((a, v) => a + v.parts[2], 0));
+function Old(x) { if (x instanceof Old) return x; this.x = x } const o1 = new Old(1); console.log(new Old(o1) === o1, new Old(2).x);

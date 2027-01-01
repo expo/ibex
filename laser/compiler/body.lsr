@@ -1,0 +1,789 @@
+// One copy of a function, block by block.
+use builtins
+use say
+use both
+use say_fits
+use runs
+use work
+use calls
+use grid
+use map
+use bits
+use sort
+use text
+use ir
+use names
+use number
+use value
+use sets
+use found
+use an
+use asked
+use laid
+use flow
+use code
+use live
+use em
+use plans
+use conv
+use fields
+use fits
+use hand
+use gc
+use facts
+use viewing
+use chain
+use carry
+use sure
+use single
+use turning
+use calling
+use lent
+use again
+use loops
+use ops
+
+sum Which:
+	All,
+	Brief,                                          // there is too much of it: the interpreter does everything
+	Begins                                          // only what an asynchronous function does before it becomes a generator, up to its first stop
+
+// ---- values
+
+fn raw_ex(s: Em, v: V) -> Ex:                           // a value, with the sign that a variable is not set yet if it can be that
+	if v == s.listed: return s.list
+	var is = s.in_use(v)
+	for x in s.over:
+		if x.v == v: is = x.is
+	return Ex(e: Text.Var(v), rep: s.reps[v], is:)
+fn ex(s: Em, v: V) -> Ex:                         // the same after everything has made sure that it is set
+	let x = s.raw_ex(v)
+	return Ex(e: x.e, rep: x.rep, is: x.is.without(UNSET)) if x.is.may(UNSET) else x
+fn put_val(edit s: Em, v: V, x: Ex):
+	if s.reps[v] == Rep.Z: return
+	s.w([n(v), s.conv(x, s.reps[v])], "v$ = $;")
+fn unused(s: Em, p: Program, v: V) -> bool: return v == s.cur and not s.in_use(v).is_none() and p.funcs[s.f].vals[v].op == Op.Call and not s.live.used[v] // does nothing ever look at what the operation at hand gives, so that it can be anything?
+fn all_within(s: Em, a, b: Value) -> bool:              // is every object of a one of b?
+	if a.objs == 0 or a.objs == b.objs: return true
+	for i in 0..<s.an.many(a):
+		if not s.an.holds(b, s.an.at(a, i)): return false
+	return true
+sum Sort1:                                              // how a value can be told from others at a glance, by its sort alone
+	Direct,                                         // it is a number or a boolean, and not something in the heap
+	Number, Boolean,
+	NoNumber, NoBoolean, NoText
+fn sorts(s: Em, x, is: Value) -> Sort1[+]:              // the tests for whether one of x is one of `is`, if they are all that it takes. Else none
+	let gone = x.bits & ~is.bits
+	if is.text != NONE or is.may(NUM) and either(is.num, x.num) != is.num: return []
+	if gone & (NULLISH | UNSET) != 0 or gone & BOOL != 0 and gone & BOOL != x.bits & BOOL or is.objs != 0 and not s.all_within(x, is): return []
+	if is.objs == 0 and x.objs != 0:
+		if is.bits & (NULLISH | STR) != 0: return []
+		return [Sort1.Boolean if not is.may(NUM) else Sort1.Direct if is.may(BOOL) else Sort1.Number]
+	var l: Sort1[+]
+	if gone & NUM != 0: l.add(Sort1.NoNumber)
+	if gone & BOOL != 0: l.add(Sort1.NoBoolean)
+	if gone & STR != 0: l.add(Sort1.NoText)
+	return l
+fn sort_test(edit s: Em, t: Text, x, is: Value) -> Text: // whether a value is of the sorts in `is`, if that is all that sets it apart from what it can be. Else nothing
+	var l: Text[+]
+	for how in s.sorts(x, is):
+		match how:
+			Direct: l.add(s.e([t], "($ - TAGR >= TAGB - TAGR)"))
+			Number: l.add(s.e([t], "isnum($)"))
+			Boolean: l.add(s.e([t], "$ >= TAGB"))
+			NoNumber: l.add(s.e([t], "$ >= TAGR"))
+			NoBoolean: l.add(s.e([t], "$ - TAGB >= HOLE - TAGB"))
+			NoText: l.add(s.e([t, t, t], "($ - TAGR >= TAGB - TAGR || (u32)$ < 2 || HDR((u32)$) > 1)"))
+	return Text.None if l.len == 0 else s.e([s.listed(l, " && ")], "($)")
+fn far_from(edit s: Em, t: Text, x, is: Num) -> Text:   // the rest of a test: is an integer t, which is one of x, outside of `is`?
+	if x.lo >= is.lo and x.hi <= is.hi: return Text.None
+	return s.e([t, s.whole(is.lo), t, s.whole(is.hi)], " || $ < $ll || $ > $ll")
+// What only has a use in an operation that nobody needs still gets a value: clang does as it likes with C that reads what was never set.
+fn set_if_used(edit s: Em, v: V, x: Ex, p: Program):
+	if s.live.used[v]: s.set_val(v, x, p)
+	else if s.reps[v] != Rep.Z: s.w([n(v)], "v$ = 0;")
+fn is_plain_whole(is: Value) -> bool: return is.is_whole_number() and not is.num.nz
+fn never_seen(s: Em, x, is: Value) -> bool: return is.is_none() or x.only(NULLISH) and is.bits & x.bits == 0 and not s.an.is_any(is) and not s.an.is_open(is) // is no x what is expected here?
+fn set_val(edit s: Em, v: V, x: Ex, p: Program):
+	if s.say.speaks:
+		match s.say_set_val(v, x, p):
+			Fine: pass
+			Failed: s.say.stuck = true
+		return
+	if s.unused(p, v):
+		if x.e != Text.None: s.w([x.e], "(void)($);")
+		if s.reps[v] != Rep.Z: s.w([n(v)], "v$ = 0;")
+		return
+	let is = s.in_use(v)
+	if v != s.cur or not s.an.trusts.has(s.here()) or x.is == is: return s.put_val(v, x)
+	// What the heap holds is as expected, but for what is not there.
+	let gone = x.is.bits & ~is.bits
+	if x.rep == Rep.R and gone != 0 and gone & ~NULLISH == 0 and is.text == NONE and is.objs != 0 and s.all_within(x.is, is):
+		let t = s.tmp()
+		s.w([t, x.e, t, s.t("< 2" if is.bits & NULLISH == 0 else "== 0" if gone == UNDEF else "== 1")], "u32 $ = $; if (UNLIKELY($ $)) {")
+		s.hand_over(s.e([t], "(TAGR | (u64)$)"), p)
+		s.line("}")
+		s.leaves = true
+		return s.put_val(v, Ex(e: t, rep: Rep.R, is:))
+	if is_plain_whole(is):
+		if s.set_whole(v, x, is, p): return
+	// Nothing that a training run has seen: the interpreter does the rest, so that compiled code does not come back from here. The same if it never came back from here with anything: no
+	// test can say yes to that.
+	if s.never_seen(x.is, is):
+		let e = s.conv(x, Rep.V)
+		s.hand_over(e, p)
+		s.leaves = true
+		return
+	let t = s.tmp()
+	let e = s.conv(x, Rep.V)
+	var test = s.sort_test(t, x.is, is)
+	if test == Text.None:
+		let fit = s.fit(is)
+		test = s.fits(t, v, fit)
+	s.w([t, e, test], "u64 $ = $; if (UNLIKELY(!$)) {")
+	s.hand_over(t, p)
+	s.line("}")
+	s.leaves = true
+	s.put_val(v, Ex(e: t, rep: Rep.V, is:))
+fn set_whole(edit s: Em, v: V, x: Ex, is: Value, p: Program) -> bool: // for what has to be an integer. False if this has no way to look for that
+	if x.rep == Rep.O or x.rep == Rep.U:
+		let t = s.tmp()
+		s.w([t, x.e, t, s.far_from(t, x.is.num, is.num)], "i64 $ = $; if (UNLIKELY($ == NO_INT$)) {")
+		s.hand_over(s.conv(Ex(e: t, rep: x.rep, is: x.is), Rep.V), p)
+		s.line("}")
+		s.leaves = true
+		s.put_val(v, int(t, is.num))
+		return true
+	if not x.is.only(NUM | NULLISH) or x.rep != Rep.D and x.rep != Rep.N and x.rep != Rep.V: return false
+	// The same bits again say that it is an integer, and neither missing, null, nor a negative zero.
+	let d = s.tmp()
+	let t = s.tmp()
+	let far = s.far_from(t, x.is.num, is.num)
+	if x.rep == Rep.V:
+		s.w([d, x.e, t, d, t, d, far], "u64 $ = $; i64 $ = sat(dbl($)); if (UNLIKELY(bits((f64)$) != $$)) {")
+		s.hand_over(d, p)
+	else:
+		s.w([d, x.e, t, d, t, d, far], "f64 $ = $; i64 $ = sat($); if (UNLIKELY(bits((f64)$) != bits($)$)) {")
+		s.hand_over(s.conv(Ex(e: d, rep: x.rep, is: x.is), Rep.V), p)
+	s.line("}")
+	s.leaves = true
+	s.put_val(v, int(t, is.num))
+	return true
+fn has_to_look(edit s: Em, v: V, a: Value) -> bool: return s.an.trusts.has(s.an.copies[s.c].at + v) and s.an.join(a, s.in_use(v)) != s.in_use(v) // can the argument v, which is given as a, be something else than what it is taken to be?
+fn look_at_given(edit s: Em, p: Program):               // before the first thing that a function does: are its arguments what they are taken to be?
+	var tests, took: Text[+]
+	let all = copy(s.taken)
+	for x in all.entries:
+		let e = s.conv(x.value, Rep.V)
+		let t = s.tmp()
+		s.w([t, e], "u64 $ = $;")
+		let fit = s.fit(s.in_use(x.key))
+		tests.add(s.fits(t, x.key, fit))
+		took.add(s.e([n(s.f), n(x.key), t, n(fit)], " TOOK($, $, $, $)"))
+	s.w([s.listed(tests, " && "), s.listed(took, "")], "if (UNLIKELY(!($))) {$")
+	s.hand_over(Text.None, p)
+	s.line("}")
+	s.leaves = true
+	s.taken = Map()
+	for x in all.entries:
+		let e = s.conv(x.value, Rep.V)
+		s.put_val(x.key, Ex(e:, rep: Rep.V, is: s.in_use(x.key)))
+		s.keep_root(x.key)
+		s.view_at(x.key)
+		if s.is_shut(x.key): s.w([n(x.key)], "SHUT(v$)")
+fn is_shut(edit s: Em, v: V) -> bool:                   // can something else see this text from here on, so that nothing may be put behind it where it is any more? An argument that is still to be looked at has no value yet
+	return s.flows[s.f].of[v].shut and not s.taken.has(v) and s.in_use(v).may(STR) and (s.reps[v] == Rep.R or s.reps[v] == Rep.V)
+fn keep_root(edit s: Em, v: V):                         // for the collector, if it needs to know the value
+	if s.roots.len == 0 or s.roots[v] == NONE: return
+	let x = s.ex(v)
+	s.keep_in(s.roots[v], x)
+
+// ---- which values are only ever used as numbers, so that undefined can be NaN, and which never show the sign of a zero
+
+record Usage:
+	num, zero: bool[+]
+	passes: Passes[+]
+record Passes: to, from: V, num, zero: bool             // what is shown of the one is shown of the other
+fn maybe_signed(s: Em, p: Program, v: V) -> bool: return s.an.trusts.has(s.an.copies[s.c].at + v) and p.funcs[s.f].vals[v].op == Op.Bin(Bin.Mul) // is this a product that is only taken not to be -0?
+fn usage(edit s: Em, p: Program) -> Usage:
+	read f = p.funcs[s.f]
+	var u = Usage(num: table(f.vals.len, true), zero: table(f.vals.len, true))
+	for b in f.order:
+		let runs = runs(s.an, s.c, b)
+		for v in f.blocks[b].ins:
+			// The interpreter can get to places that compiled code does not, and it can do anything there.
+			let l = runs and not s.is_asked(v) and s.tests_of(p, s.c, v).tests.len == 0
+			if not l or not s.use_in(p, edit u, v): show_all(edit u, f, v)
+		match f.blocks[b].term:
+			Ret(x): u.show(x)
+			Throw(x): u.show(x)
+			_: pass
+	var more = true
+	while more:
+		more = false
+		for x in u.passes:
+			if x.num and not u.num[x.to] and u.num[x.from]:
+				u.num[x.from] = false
+				more = true
+			if x.zero and not u.zero[x.to] and u.zero[x.from]:
+				u.zero[x.from] = false
+				more = true
+	return u
+fn show(edit u: Usage, v: V):
+	u.num[v] = false
+	u.zero[v] = false
+fn show_all(edit u: Usage, f: Func, v: V):
+	for a in f.args[f.vals[v].from..+f.vals[v].many]: u.show(a.v)
+fn use_in(edit s: Em, p: Program, edit u: Usage, v: V) -> bool: // what one operation shows of its operands. False if that is everything
+	read f = p.funcs[s.f]
+	read x = f.vals[v]
+	read l = f.args[x.from..+x.many]
+	match x.op:
+		Phi:
+			for a in l: u.passes.add(Passes(to: v, from: a.v, num: true, zero: true))
+		Is: u.passes.add(Passes(to: v, from: l[0].v, num: true, zero: true))
+		Bin(how): return s.use_in_binary(p, edit u, v, how, l[0].v, l[1].v)
+		Un(how):
+			match how:
+				Neg, Plus, Numeric: u.passes.add(Passes(to: v, from: l[0].v, num: false, zero: true))
+				BitNot, Not: pass
+				Str, Typeof: u.num[l[0].v] = false
+		Cat:
+			for a in l: u.num[a.v] = false
+		GetI:
+			u.show(l[0].v)
+			// A key that is turned into text can tell undefined from NaN.
+			if s.an.some_is(s.in_use(l[0].v), LITS): u.num[l[1].v] = false
+		SetI:
+			let o = s.in_use(l[0].v)
+			u.num[l[0].v] = false
+			if s.an.some_is(o, LITS): u.num[l[1].v] = false
+			if not s.an.all_are(o, TAS): u.show(l[2].v)
+			else:
+				for i in 0..<s.an.many(o):
+					if s.an.kind(s.an.at(o, i)).n > 6: u.zero[l[2].v] = false
+		Call: return s.use_in_math(edit u, v, l)
+		_: return false
+	return true
+fn use_in_binary(edit s: Em, p: Program, edit u: Usage, v: V, how: Bin, a, b: V) -> bool:
+	match how:
+		// What is not there is the same as what is not there, which two NaN are not.
+		SEq, SNe:
+			let x = s.in_use(a)
+			let y = s.in_use(b)
+			if y.may(UNDEF) or y.num.nan: u.num[a] = false
+			if x.may(UNDEF) or x.num.nan: u.num[b] = false
+			return true
+		Eq, Ne:
+			u.num[a] = false
+			u.num[b] = false
+			return true
+		In, InstOf: return false
+		_: pass
+	if not is_primitive(s.in_use(a)) or not is_primitive(s.in_use(b)): return false
+	// A product that is taken to be a whole number may have been -0.
+	let nz_a = s.in_use(a).to_num().nz or s.maybe_signed(p, a)
+	let nz_b = s.in_use(b).to_num().nz or s.maybe_signed(p, b)
+	match how:
+		Add:
+			if nz_b: u.passes.add(Passes(to: v, from: a, num: false, zero: true))
+			if nz_a: u.passes.add(Passes(to: v, from: b, num: false, zero: true))
+		Sub:
+			u.passes.add(Passes(to: v, from: a, num: false, zero: true))
+			if nz_a: u.passes.add(Passes(to: v, from: b, num: false, zero: true))
+		Mul:
+			u.passes.add(Passes(to: v, from: a, num: false, zero: true))
+			u.passes.add(Passes(to: v, from: b, num: false, zero: true))
+		Div:
+			u.passes.add(Passes(to: v, from: a, num: false, zero: true))
+			u.zero[b] = false
+		Mod: u.passes.add(Passes(to: v, from: a, num: false, zero: true))
+		Pow:
+			u.zero[a] = false
+			u.zero[b] = false
+		_: pass
+	return true
+fn use_in_math(s: Em, edit u: Usage, v: V, l: Arg[]) -> bool:
+	let i = s.an.copies[s.c].calls.find(v) else: return false
+	read k = s.an.copies[s.c].calls.entries[i].value
+	if k.targets.len > 0 or k.natives.len != 1: return false
+	read name = s.an.names.texts.entries[k.natives[0].name].key
+	if not starts_with(name, "Math."): return false
+	read what = name[5..<name.len]
+	let blind = is_word("abs imul cos exp log hypot", what)
+	let passes = is_word("floor ceil trunc round sqrt sign max min", what)
+	for a in l[2..<l.len]:
+		if a.how == How.Spread: u.num[a.v] = false
+		if passes: u.passes.add(Passes(to: v, from: a.v, num: false, zero: true))
+		else if not blind: u.zero[a.v] = false
+	return true
+
+// ---- the whole
+
+const LARGE = 4 << 20                                   // so much C for one function is too much
+record Mould:                                           // of the function: a generator starts anywhere
+	part: Which
+	gen: Begin
+	stops: bool                                     // it is a generator
+	places: u32[+]                                  // by block: where it stands in the order
+fn start_body(edit s: Em, p: Program, c: C, part: Which) -> Mould:
+	s.c = c
+	s.f = s.an.copies[c].f
+	read f = p.funcs[s.f]
+	s.texts.cut(0)
+	s.out.cut(0)
+	s.vars.cut(0)
+	s.decl.cut(0)
+	s.temps = 0
+	s.leaves = false
+	s.handed = false
+	s.quick = NONE
+	s.quicks.cut(0)
+	s.over.cut(0)
+	s.listed = NONE
+	s.goes_on.cut(0)
+	if s.live_of != s.f:
+		s.live_of = s.f
+		s.live = live_in(f, s.flows[s.f])
+	s.params = f.params
+	s.handed_rest = s.find_handed_on(p, c)
+	s.find_reps(p)
+	var gen = begin_of(f)
+	let all = part == Which.All and not s.looping
+	let whole = all and gen.b == NONE
+	s.late = Map()
+	s.taken = Map()
+	s.carries = Map()
+	s.views.cut(0)
+	s.roots.cut(0)
+	s.slots = 0
+	s.eps = Map()
+	s.begun = Map()
+	s.tabs = Bits()
+	s.facts = Facts(lists: Map(), skip: Map(), again: Map(), ahead: Map())
+	if whole: s.facts = s.facts(p)
+	if all: s.find_chains(p)
+	if whole: s.find_views(p)
+	if part == Which.All: s.find_carried(p)
+	s.sets_list(p)
+	if part != Which.Begins: s.find_roots(p)
+	s.forget_tails(f)
+	for r, v in s.views:
+		if r == v: add_c(edit s.decl, s.texts, [n(v), n(v)], "  u32 vl$ = 0; u8 *vd$ = 0;\n")
+	if whole and not s.stress: s.find_quicks(p)
+	let stops = gen.b != NONE
+	return Mould(part:, gen: take(edit gen), stops:, places: places_of(f))
+fn find_reps(edit s: Em, p: Program):
+	s.reps.cut(0)
+	let many = p.funcs[s.f].vals.len
+	for v in 0..<many: s.reps.add(s.rep(s.in_use(v)))
+	let u = s.usage(p)
+	s.num_only = copy(u.num)
+	s.signless.cut(0)
+	for v in 0..<many:
+		s.signless.add(u.zero[v] and s.maybe_signed(p, v))
+		let a = s.in_use(v)
+		if a.is_num() and a.num.int and not a.num.nan and a.num.nz and u.zero[v]: s.reps[v] = Rep.I
+fn forget_tails(edit s: Em, f: Func):
+	s.tails.texts = Map()
+	s.tails.chains = Map()
+	s.tails.labels.cut(0)
+	s.tails.saves.cut(0)
+	s.tails.saves.add_many(f.vals.len, Save(e: Text.None, id: NONE, own: false))
+fn body(edit s: Em, p: Program, c: C, part: Which) -> bool: // adds it to `text`. False if there is too much of it
+	let m = s.start_body(p, c, part)
+	read f = p.funcs[s.f]
+	let node = s.node()
+	let signature = s.again_signature() if s.looping else s.go_signature() if m.stops and part != Which.Begins else s.signature(p, c)
+	if is_crowded(f): s.protos.add_all("__attribute__((optnone, noinline)) ")
+	add_c(edit s.protos, s.texts, [signature], "$;\n")
+	for b in f.order:
+		if not s.block(p, m, b): return false
+	for q in 0..<s.quicks.len:
+		s.quicks[q].start = s.out.len
+		s.quick = q
+		for b in f.order:
+			if s.quicks[q].all.has(b) and not s.block(p, m, b): return false
+		s.quick = NONE
+	s.settle_quicks()
+	s.finish(p, m, node, signature)
+	return true
+fn is_crowded(f: Func) -> bool:                         // the C compiler takes forever over a function with an operation that has that many operands
+	for x in f.vals:
+		if x.many <= 1000 or x.op == Op.Phi: continue
+		var many = 0
+		for a in f.args[x.from..+x.many]: many += 0 if is_written(f.vals[a.v].op) else 1
+		if many > 1000: return true
+	return false
+fn is_written(op: Op) -> bool:
+	match op:
+		Undef, Null, Bool, Num, Str: return true
+		_: return false
+fn declare(edit s: Em, v: V, zero: bool):               // its variables
+	if s.quick != NONE: return
+	if s.reps[v] != Rep.Z: s.vars([s.ctype(s.reps[v]), n(v), s.t(" = 0" if zero else "")], "  $ v$$;\n")
+fn declare_grown(edit s: Em, v: V):
+	if s.quick == NONE and s.peeks(v): add_c(edit s.vars, s.texts, [n(v)], "  u32 jl$ = 0;\n")
+fn block(edit s: Em, p: Program, m: Mould, b: B) -> bool: // false if there is too much of the function
+	read f = p.funcs[s.f]
+	let brief = m.part == Which.Brief
+	let begins = m.part == Which.Begins
+	if not runs(s.an, s.c, b) or brief and s.handed: return true
+	if s.looping and not s.within[b] or m.stops and not m.gen.within[b] and not begins:
+		// The variables of a block that only comes before the function becomes a generator, or before the loop. What nobody needs is not handed in, but something else that nobody needs can still read it.
+		for v in f.blocks[b].ins:
+			s.declare(v, true)
+			s.declare_grown(v)
+		return true
+	if m.stops and begins and m.gen.within[b] and m.gen.b != b: return true
+	s.w([n(b)], "L$:;" if s.quick == NONE else "F$:;")
+	if s.quick == NONE and not brief:
+		s.take_runs(p, b)
+		s.rows_of_grid(p, b)
+	let from = s.out.len
+	var early = m.stops and m.gen.b == b and not begins
+	for v, i in f.blocks[b].ins:
+		s.line = line_at(p, f.vals[v].pos)
+		s.cur = v
+		if s.out.len > LARGE: return false
+		if brief and not is_entry(f.vals[v].op): s.fail("function with too many values at once")
+		s.declare(v, false)
+		s.declare_grown(v)
+		if is_phi(f, v) or s.quick != NONE and s.sure_op(p, v): continue
+		if s.quick == NONE and s.gap_at(v): s.w([n(v)], "R$:;")
+		var kind = NONE
+		match f.vals[v].op:
+			Gen(is): kind = is
+			_: pass
+		if early:
+			if kind != NONE:
+				early = false
+				s.goes_on(p)
+			continue
+		if begins and kind != NONE:
+			s.begin_waiting(p)
+			s.guard(p, b, from)
+			return true
+		if m.part == Which.All and not s.stress: s.wait_shortly(p, f.blocks[b].ins[i..<f.blocks[b].ins.len])
+		if s.operation(p, m, v): continue
+		// Other blocks can still mention what comes after this.
+		for x in f.blocks[b].ins[i + 1..<f.blocks[b].ins.len]:
+			if s.reps[x] != Rep.Z: s.vars([s.ctype(s.reps[x]), n(x)], "  $ v$ = 0;\n")
+		s.guard(p, b, from)
+		return true
+	s.leave_block(p, m, b)
+	s.guard(p, b, from)
+	return true
+fn wait_shortly(edit s: Em, p: Program, rest: V[]):     // an `await Promise.resolve(x)` that comes next can stop at once, if promises are as they were
+	let r = s.resolved(p, rest)
+	if r.v == NONE: return
+	if s.taken.entries.len > 0 and s.say.speaks:
+		match s.say_given(p):
+			Fine: pass
+			Failed: s.say.stuck = true
+	else if s.taken.entries.len > 0: s.look_at_given(p)
+	let v = s.cur
+	s.cur = r.v
+	if s.say.speaks:
+		let e = s.say_held(Rep.V, r.e)
+		s.say.out.add(Say.If(s.t("guess(rt_plain(m))") if r.simple else s.e([e], "guess(rt_plain_val(m, $))")))
+		s.stop_with(p, 2, e)
+		s.done()
+		s.cur = v
+		return
+	if r.simple:
+		s.line("if (LIKELY(pr_plain()))")
+		s.stop_with(p, 2, r.e)
+	else:
+		s.w([r.e], "{ u64 pr_ = $; if (LIKELY(pr_plain_val(pr_)))")
+		let x = s.t("pr_")
+		s.stop_with(p, 2, x)
+		s.line("}")
+	s.cur = v
+fn has_failed(s: Em, v: V) -> bool: return s.an.said[s.an.copies[s.c].at + v].error != 0
+fn operation(edit s: Em, p: Program, m: Mould, v: V) -> bool: // false if nothing comes after it
+	read f = p.funcs[s.f]
+	let at = s.an.copies[s.c].at + v
+	let out = s.in_use(v)
+	let brief = m.part == Which.Brief
+	let entry = is_entry(f.vals[v].op)
+	s.again = false
+	s.called = false
+	s.given = s.t("X.result")
+	s.w([n(s.line)], "{ // $")
+	if s.taken.entries.len > 0 and not entry: s.look_at_given(p)
+	if s.stress and not entry:
+		s.line("if (leave_now())")
+		s.leave_for("")
+	let alone = s.hand.alone.has(at)
+	let calm = s.views.len == 0 or s.is_calm(f, v) and not alone and not s.is_asked(v)
+	let small = not calm and not alone and (s.is_asked(v) or s.views_calm(p, v))
+	let start = s.out.len
+	if not out.is_none() and not brief and is_turn(f, v):
+		s.an.said[at].error = 0                 // it can be written more than once
+		s.turn(p, out)
+	else if not s.has_failed(v) and not alone: s.guarded(p, v, out)
+	if (s.has_failed(v) or s.hand.alone.has(at)) and not out.is_none() and not brief and s.left_alone(p, s.c, v):
+		s.an.said[at].error = 0
+		s.hand.alone.set(at, true)
+		s.out.cut(start)
+		// For tests it can also be left before the operation.
+		s.again = s.stress and not entry
+		s.called = false
+		s.unwound = Text.None
+		s.given = s.t("X.result")
+		s.over.cut(0)
+		let x = s.single(p, out)
+		if s.hand.sites.len > 1: s.hand.sites[s.hand.sites.len - 2].nogc = true
+		s.set_if_used(v, x, p)
+		s.crack_test(p, v)
+		s.look_again(p, v, false)
+	else if s.solid and not out.is_none() and not s.has_failed(v) and not s.is_calm(f, v) and not s.only_calls(v): s.crack_test(p, v)
+	if not out.is_none() and not s.has_failed(v):
+		s.look_again(p, v, true)
+		s.has_read(p, v)
+	let failed = s.has_failed(v)
+	if failed:
+		// What has been written up to where that turned out is of no use.
+		s.out.cut(start)
+		s.called = false
+		s.unwound = Text.None
+		let why = copy(s.an.says.entries[s.an.said[at].error].key)
+		s.leave_for(why)
+	else if not s.late.has(v) and not s.taken.has(v): s.keep_root(v)
+	if not failed and s.is_shut(v): s.w([n(v)], "SHUT(v$)")
+	if out.is_none() and not failed:
+		if s.called and not s.again: s.line("__builtin_trap();")
+		else: s.leave_for("place that was not expected to be reached")
+	if s.again:
+		s.w([n(v)], "if (0) { h$:")
+		s.hand_over(Text.None, p)
+		s.line("}")
+	if s.called: s.come_back(p, v)
+	if not out.is_none() and not failed:
+		if not s.late.has(v) and not s.taken.has(v): s.view_at(v)
+		if not calm: s.views_again(v, small)
+	s.line("}")
+	return not out.is_none() and not failed
+fn come_back(edit s: Em, p: Program, v: V):             // where a call goes that comes back unwinding
+	s.w([n(v)], "if (0) { a$: if (X.unwind != 3) goto out; X.unwind = 0;")
+	if s.unused(p, v): s.w([n(v)], "if (LIKELY(!(X.broken | X.cracked))) goto u$;")
+	s.w([n(v)], "a$x:")
+	let given = s.given
+	s.given = Text.None
+	s.hand_over(given, p)
+	s.w([n(v)], "} u$:;")
+fn crack_test(edit s: Em, p: Program, v: V):            // hands over after an operation if that has ended the use of this copy
+	if not s.solid: return
+	let e = s.result_of(v)
+	s.line("if (UNLIKELY(X.cracked)) {")
+	s.hand_over(e, p)
+	s.line("}")
+	s.leaves = true
+fn result_of(edit s: Em, v: V) -> Text:                 // as the interpreter needs it
+	if not s.live.used[v]: return s.t("0")
+	let x = s.raw_ex(v)
+	return s.conv(x, Rep.V)
+fn only_calls(s: Em, v: V) -> bool:                     // does an operation do nothing but to call functions of the program? The copies that this one calls tell by themselves
+	let i = s.an.copies[s.c].calls.find(v) else: return false
+	read k = s.an.copies[s.c].calls.entries[i].value
+	return not s.is_asked(v) and k.natives.len == 0 and k.targets.len > 0 and not k.apply
+fn look_again(edit s: Em, p: Program, v: V, ahead: bool): // hands over after an operation that the interpreter did if something is not any more what later parts rely on
+	let t = s.still_so(v, ahead)
+	if t == Text.None: return
+	let e = s.result_of(v)
+	s.w([t, n(s.line), n(s.f), n(v)], "if (UNLIKELY(!($))) { NOT_AGAIN($, $, $)")
+	s.hand_over(e, p)
+	s.line("}")
+	s.leaves = true
+
+// ---- from block to block
+
+fn leave_block(edit s: Em, p: Program, m: Mould, b: B):
+	read f = p.funcs[s.f]
+	match f.blocks[b].term:
+		None: assert false
+		Jump(to): s.edge(p, m, b, to)
+		Br(on, yes, no):
+			let there = can_go(s.an, f, s.c, b, yes)
+			if there and can_go(s.an, f, s.c, b, no):
+				let x = s.ex(on)
+				s.w([s.truthy_of(x)], "if ($) {")
+				s.edge(p, m, b, yes)
+				s.line("} else {")
+				s.edge(p, m, b, no)
+				s.line("}")
+			else: s.edge(p, m, b, yes if there else no)
+		Ret(on):
+			let r = Rep.V if m.stops or s.looping else s.rep(s.an.copies[s.c].gives)
+			let x = s.ex(on)
+			if r == Rep.Z: s.line("CALM RETURN;")
+			else: s.w([s.conv(x, r)], "CALM RETURN $;")
+		Throw(on):
+			let x = s.ex(on)
+			s.leaves = true
+			s.w([n(s.line), s.conv(x, Rep.V)], "X.unwind = 1; X.line = $; X.what = NULL; X.exc = $; goto out;")
+record Moved: v: V, e: Text
+fn edge(edit s: Em, p: Program, m: Mould, from, to: B):
+	read f = p.funcs[s.f]
+	let back = m.places[to] <= m.places[from]
+	let inside = s.quick != NONE and s.quicks[s.quick].all.has(to)
+	if s.quick != NONE and not inside: s.leave_quick()
+	var moves: Moved[+]
+	for v in f.blocks[to].ins:
+		if not is_phi(f, v): break
+		let x = from_block(f, v, from)
+		if x == NONE or x == v or s.reps[v] == Rep.Z: continue
+		let y = s.raw_ex(x)
+		moves.add(Moved(v:, e: s.conv(y, s.reps[v])))
+	if moves.len == 1: s.w([n(moves[0].v), moves[0].e], "v$ = $;")
+	else if moves.len > 1:
+		s.line("{")
+		for x in moves: s.w([s.ctype(s.reps[x.v]), n(x.v), x.e], "$ m$ = $;")
+		for x in moves: s.w([n(x.v), n(x.v)], "v$ = m$;")
+		s.line("}")
+	for v in f.blocks[to].ins:
+		if not is_phi(f, v): break
+		// One that goes round and stays the same object is still where the collector finds it, and its data is where it was.
+		let x = from_block(f, v, from) if back else NONE
+		if x != NONE and (x == v or s.flows[s.f].root(x) == v): continue
+		s.keep_root(v)
+		s.view_at(v)
+	let polls = s.is_poll(from, to)
+	if back and not (inside and s.quicks[s.quick].counted):
+		s.leaves = true
+		s.w([n(s.line)], "TICKPOLL($)" if polls else "TICK($)")
+	else if polls: s.line("POLL")
+	let ahead = s.facts.lists.find(Edge(from:, to:)) else: NONE
+	if ahead != NONE:
+		for v in copy(s.facts.lists.entries[ahead].value):
+			if s.late.has(v) or s.taken.has(v): continue
+			let x = s.raw_ex(v)
+			if x.rep == Rep.R: s.w([x.e], "AHEAD($)")
+	if inside: return s.w([n(to)], "goto F$;")
+	if s.quick == NONE:
+		for q in s.quicks:
+			if q.from == from and q.head == to: s.w([n(to)], "/*Q$*/")
+	s.w([n(to)], "goto L$;")
+fn is_poll(s: Em, from, to: B) -> bool:
+	for e in s.gc.polls[s.c]:
+		if e.from == from and e.to == to: return true
+	return false
+// What comes up in a block of a `try` goes to the interpreter, which is the one that catches. `from`: where the C of the block starts.
+fn guard(edit s: Em, p: Program, b: B, from: u32):
+	let h = p.funcs[s.f].blocks[b].exc
+	if h == NONE: return
+	let first = index_of(s.out[from..<s.out.len], "goto out;") else: return
+	let old = copy(s.out[from + first..<s.out.len])
+	s.out.cut(from + first)
+	var at = 0
+	while at < old.len:
+		let next = index_of(old[at..<old.len], "goto out;") else: old.len - at
+		s.out.add_all(old[at..+next])
+		at += next
+		if at == old.len: break
+		s.out.add_all("goto x")
+		s.out.add_small(b)
+		s.out.add(';')
+		at += 9
+	s.w([n(b)], "if (0) { x$: if (X.unwind != 1) goto out;")
+	s.hand_caught(p, b, h)
+	s.line("}")
+
+// ---- around it
+
+fn finish(edit s: Em, p: Program, m: Mould, node: u32, signature: Text):
+	read f = p.funcs[s.f]
+	let c = s.c
+	let begins = m.part == Which.Begins
+	let goes = m.stops and not begins               // it starts where the generator has stopped
+	let swerve = Text.None if s.solid or m.part != Which.All or m.stops or s.looping else s.swerve(p, c)
+	s.leaving[node] = s.leaves or m.stops
+	s.written[node] = true
+	let ret = s.an.copies[c].gives
+	let r = Rep.V if goes or s.looping else s.rep(ret)
+	var enter = Text.None
+	if s.looping:
+		s.line("goto out;")
+		enter = s.enter_loop(p)
+	let end = s.hand_end(r, ret, goes, swerve != Text.None)
+	var head: Text[+]
+	let line = n(line_at(p, f.vals[0].pos if f.vals.len > 0 else 0))
+	if s.gc.cyclic[c]:
+		s.leaving[node] = true
+		head.add(s.e([line, line], "  TICK($) DEEP($)\n"))
+	if s.gc.entry[c] and not m.stops and not s.looping: s.keep_given(edit head)
+	if enter != Text.None: head.add(enter)
+	if goes: head.add(s.go_head())
+	if begins and head.len == 0: head.add(s.e([line], "  TICK($)\n"))
+	let before = s.listed(head, "")
+	s.text.add_all("// ")
+	s.text.add_name(p.names.entries[f.name].key)
+	s.text.add(' ')
+	var key: u8[+]
+	key.add_name_of(s, c)
+	s.text.add_all(key)
+	s.text.add_all("\n#define RETURN UNFRAME return\n" if s.slots > 0 else "\n#define RETURN return\n")
+	s.put([signature, swerve], "$ {\n$")
+	s.text.add_all(s.vars)
+	s.text.add_all(s.decl)
+	if s.minds: s.text.add_all("  u32 moved_ = MOVED;\n")
+	s.minds = false
+	if s.slots > 0: s.put([n(s.slots)], "  FRAME($)\n")
+	put_text(edit s.text, s.texts, before)
+	s.text.add_all(s.out)
+	put_text(edit s.text, s.texts, end)
+	s.text.add_all("\n}\n#undef RETURN\n")
+fn hand_end(edit s: Em, r: Rep, ret: Value, goes, swerves: bool) -> Text: // where everything goes that hands over, and what leaves
+	let out = s.t("out: RETURN;" if r == Rep.Z else "out: RETURN 0;")
+	if not s.handed: return out
+	if s.looping: return s.e([out], "goto out;\nhand: LEFT X.back = 1; RETURN 0;\n$")
+	if goes: return s.e([out], "goto out;\nhand: LEFT { u64 r = resume_in(gs); RETURN r; }\n$")
+	let resume = s.e([n(s.c)], "resume_for(&sp$)") if swerves else s.t("resume()")
+	if r == Rep.Z:
+		if s.solid: return s.e([resume, out], "goto out;\nhand: LEFT { u64 r = $; if (X.cracked && !X.unwind) { X.result = r; X.unwind = 3; } }\n$")
+		return s.e([resume, out], "goto out;\nhand: LEFT $;\n$")
+	let e = s.conv(Ex(e: s.t("r"), rep: Rep.V, is: ret), r)
+	if s.solid: return s.e([resume, e, out], "goto out;\nhand: LEFT { u64 r = $; if (!X.unwind) { if (LIKELY(!X.cracked)) { RETURN $; } X.result = r; X.unwind = 3; } }\n$")
+	return s.e([resume, e, out], "goto out;\nhand: LEFT { u64 r = $; if (!X.unwind) { RETURN $; } }\n$")
+fn keep_given(edit s: Em, edit head: Text[+]):          // the arguments are kept as well: they may be the only way to reach what they refer to
+	let c = s.c
+	let env = Ex(e: s.t("env"), rep: Rep.R, is: none())
+	if s.laid.env[s.f]: s.keep_one(edit head, env)
+	for x in s.taken_by(c): s.keep_one(edit head, x)
+	let rest = s.an.copies[c].rest
+	let list = Ex(e: s.t("rest"), rep: s.rep(rest), is: rest)
+	if not takes_rest(s.an.copies[c]): s.keep_one(edit head, list)
+	head.add(s.t("  POLL\n"))
+fn keep_one(edit s: Em, edit head: Text[+], x: Ex):
+	if x.rep != Rep.R and x.rep != Rep.V: return
+	head.add(s.e([n(s.slot()), x.e], "  ROOT($, $);\n" if x.rep == Rep.R else "  ROOT($, ref_of($));\n"))
+fn add_name(edit to: u8[+], name: u8[]):                 // in a comment. A name can have a line break in it, and what comes after that would be C
+	var at = 0
+	while at < name.len:
+		let two = name[at] == 0xc2 and at + 1 < name.len and name[at + 1] < 0xa0        // from U+0080 on there are some more of these
+		if not two and name[at] >= ' ' and name[at] != 0x7f: to.add(name[at])
+		at += 2 if two else 1
+fn add_name_of(edit to: u8[+], s: Em, c: C):                // which copy it is, as Rust writes a list
+	to.add('[')
+	for k, i in s.an.copies[c].key:
+		if i > 0: to.add_all(", ")
+		match k:
+			U: to.add('U')
+			I: to.add('I')
+			D: to.add('D')
+			N: to.add('N')
+			B: to.add('B')
+			F(o):
+				to.add_all("F(")
+				to.add_small(o)
+				to.add(')')
+			T(text):
+				to.add_all("T(")
+				to.add_small(text)
+				to.add(')')
+			O: to.add('O')
+			A: to.add('A')
+			G: to.add('G')
+			Each: to.add_all("Each")
+	to.add(']')

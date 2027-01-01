@@ -1,0 +1,379 @@
+// What is there when a program starts: the built-in objects, what they have, and which of it can never change.
+//
+// Every program pays for this, also one that prints a single line: 900 functions, each an object with a name. So a word that is a name already is found without a text being made for it,
+// and a dictionary gets the room for all that comes at once. What each part of the library has stands in tables of C (`Def`), as only C can point to its functions. `library` is how
+// those parts are called.
+//
+// Whatever is made between `walls_from` and `walls_to` lies in one piece of the heap that is never used for anything else. That is how a built-in object is known.
+use cage
+use kept
+use heap
+use dict
+use props
+use loop
+use maps
+use forms
+use layouts
+use rows
+use loosen
+use objects
+use defining
+use names
+use names_of
+use elements
+use methods
+use world as realm
+use runtime
+
+extern fn library(edit m: Cage): quiet                  // each part puts what it has on the objects that `s_realm` has made: init_… in C
+
+record Def:                                             // struct Def in vm.h: a function of C that programs can call
+	name: u8[32]                                        // zeros behind it. "@@iterator" stands for a symbol
+	run: u64                                            // where it is
+	length, sort, calls, plain fast: u8                 // `sort`: DEF_…
+	_: u32
+const DEF_FN: u8 = 0                                    // D_FN and so on in vm.h
+const DEF_GET: u8 = 1
+const DEF_SET: u8 = 2
+record Native: hdr, props: u32, plain def, x: u64, plain fast, plain by: u32       // struct Nat: what a program has of it. def: the address of the `Def`
+record Asked: name: u8[60], plain cell: u32             // struct Asked in hand.h: something built in that compiled code has a reference to, by its full name, in the order of these names
+
+const SYMBOL_NAMES: u8[20][15] = ["iterator\0\0\0\0\0\0\0\0\0\0\0\0", "asyncIterator\0\0\0\0\0\0\0", "hasInstance\0\0\0\0\0\0\0\0\0", "toPrimitive\0\0\0\0\0\0\0\0\0", "toStringTag\0\0\0\0\0\0\0\0\0", "species\0\0\0\0\0\0\0\0\0\0\0\0\0", "unscopables\0\0\0\0\0\0\0\0\0", "isConcatSpreadable\0\0", "match\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0", "matchAll\0\0\0\0\0\0\0\0\0\0\0\0", "replace\0\0\0\0\0\0\0\0\0\0\0\0\0", "search\0\0\0\0\0\0\0\0\0\0\0\0\0\0", "split\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0", "dispose\0\0\0\0\0\0\0\0\0\0\0\0\0", "asyncDispose\0\0\0\0\0\0\0\0"]
+
+// ---- names
+
+inline fn until_0(name: u8[], most: u32) -> u32:        // how long it is
+	needs most <= name.len
+	gives result <= most
+	var n: u32 = 0
+	while n < most and name[n] != 0: n += 1
+	return n
+pub fn s_word(edit m: Cage, text: u8[]) -> u32: return word_for(edit m, text)
+inline fn key_of_word(edit m: Cage, text: u8[]) -> u64: return text_at(word_for(edit m, text))
+fn key_named(edit m: Cage, name: u8[]) -> u64:          // the key for a name of the library
+	if name.len > 2 and name[0] == '@' and name[1] == '@':
+		for of, i in SYMBOL_NAMES:
+			if name.len - 2 <= 20 and name[2..<name.len] == of[0..<until_0(of, 20)]: return symbol_key(m, i)
+	return key_of_word(edit m, name)
+// What a function is called: "get size", "[Symbol.iterator]".
+pub fn s_nat_name(edit m: Cage, d: Def) -> u32:
+	let n = until_0(d.name, 32)
+	var t: u8[+]
+	if d.sort == DEF_GET: t.add_all("get ")
+	if d.sort == DEF_SET: t.add_all("set ")
+	if n > 2 and d.name[0] == '@' and d.name[1] == '@':
+		t.add_all("[Symbol.")
+		t.add_all(d.name[2..<n])
+		t.add(']')
+	else: t.add_all(d.name[0..<n])
+	return word_for(edit m, t)
+
+// ---- what compiled code knows by its full name
+
+inline fn is_called(k: Asked, path, name: u8[]) -> bool:       // path and name, with a dot between them if there is a path
+	let from = path.len + 1 if path.len > 0 else 0
+	if from + name.len >= 60 or k.name[from + name.len] != 0: return false
+	return (path.len == 0 or k.name[0..<path.len] == path and k.name[path.len] == '.') and k.name[from..+name.len] == name
+// The reference that everyone has for something built in: its place in compiled code if that knows it.
+fn placed(edit m: Cage, known: Asked[], path, name: u8[], r: u32) -> u32:
+	for k in known:
+		if is_called(k, path, name):
+			s_leads_to(edit m, k.cell, r)
+			return k.cell
+	return r
+pub fn s_placed(edit m: Cage, known: Asked[], path, name: u8[], r: u32) -> u32: return placed(edit m, known, path, name, r)
+// The full name of an object that has functions which compiled code may know.
+fn path_is(edit m: Cage, known: Asked[], object: u32, name, more: u8[]):
+	if known.len == 0 or m.kept.realm.n_paths >= 128 or name.len + more.len > 44: return
+	edit p = m.kept.realm.paths[m.kept.realm.n_paths]
+	p.object = object
+	p.n = name.len + more.len
+	p.name[0..<name.len] = name
+	p.name[name.len..+more.len] = more
+	m.kept.realm.n_paths += 1
+
+// ---- what the library calls for each of its tables
+
+pub fn s_sym_new(edit m: Cage, text: u32) -> u32:
+	let r = room(edit m, 8)
+	m.h.b[r..+8] as u32[2] = [G_SYM, text]
+	return r
+pub fn s_nat(edit m: Cage, plain def: u64, plain fast: u32, x: u64) -> u32:
+	let r = room(edit m, 32)
+	m.h.b[r..+32] as Native = Native(hdr: G_NATIVE, props: 0, def:, x:, fast:, by: 0)
+	return r
+inline fn beside(edit m: Cage, object: u32) -> u32: return extras(edit m, led_if(edit m, object))      // the dictionary with its properties
+pub fn s_constant(edit m: Cage, object: u32, name: u8[], x: u64, plain flags_: u32):
+	let d = beside(edit m, object)
+	s_d_put(edit m, d, key_named(edit m, name) | flags(flags_), x)
+pub fn s_global(edit m: Cage, name: u8[], x: u64): s_d_put(edit m, built(m.h, I_GLOBAL), key_of_word(edit m, name) | flags(F_HID), x)
+// Puts all functions of a table on an object. at: where the table is
+pub fn s_defs(edit m: Cage, object: u32, table: Def[], plain at: u64, known: Asked[]):
+	let d = beside(edit m, object)
+	let o = dict(m.h, Table(at: d))
+	if u64(o.len) + table.len > o.cap: grown_to(edit m, d, cap_for(u64(o.len) + table.len))
+	var path: u8[44] = unset
+	var n: u32 = 0
+	if known.len > 0:
+		for p in m.kept.realm.paths[0..<m.kept.realm.n_paths]:
+			if p.object != object: continue
+			path = p.name
+			n = p.n
+	for t, i in table:
+		let length = until(t.name, 0)
+		if length == 0 or length >= 32: continue        // its table is wrong
+		read name_ = t.name[0..<length]
+		let key = key_named(edit m, name_) if t.name[0] == '@' else text_at(word_in(edit m, t.name, length))
+		let f = s_nat(edit m, at + u64(i) * 48, t.fast, UNDEFINED)
+		if t.sort != DEF_GET and t.sort != DEF_SET:
+			s_d_put(edit m, d, key | flags(F_HID), text_at(placed(edit m, known, path[0..<n], name_, f)))
+			continue
+		let j = prop_find(m, d, key)                    // the other half can be there already
+		let had = at_of(ent_at(m.h, dict(m.h, Table(at: d)).data, u32(j)).val) if j >= 0 else 0
+		var g = low(m.h, had, 1) if had != 0 else 0
+		var s = high_of(m.h, had, 1) if had != 0 else 0
+		if t.sort == DEF_GET: g = f
+		else: s = f
+		s_d_put(edit m, d, key | flags(F_HID | F_ACC), text_at(s_pair_new(edit m, text_at(g) if g != 0 else UNDEFINED, text_at(s) if s != 0 else UNDEFINED)))
+// A constructor and its prototype, if it has one: 0 if not. Gives the reference that everyone has for it.
+pub fn s_ctor(edit m: Cage, d: Def, plain at: u64, proto: u32, known: Asked[]) -> u32:
+	read name = d.name[0..<until_0(d.name, 32)]
+	let r = s_nat(edit m, at, d.fast, UNDEFINED)
+	let x = extras(edit m, r)
+	let c = placed(edit m, known, "", name, r)
+	if proto != 0:
+		s_d_put(edit m, x, text_at(T_prototype) | flags(F_RO | F_HID | F_FIX), text_at(proto))
+		let p = beside(edit m, proto)
+		s_d_put(edit m, p, text_at(T_constructor) | flags(F_HID), text_at(c))
+		path_is(edit m, known, proto, name, ".prototype")
+	watched(edit m, x, F_REALM)
+	path_is(edit m, known, c, name, "")
+	s_global(edit m, name, text_at(c))
+	return c
+// An object that is only there to hold functions, such as Math.
+pub fn s_space(edit m: Cage, name: u8[], tag: bool, known: Asked[]) -> u32:
+	let r = s_obj_new(edit m, G_OBJ, built(m.h, I_OBJECT), 16)
+	let c = placed(edit m, known, "", name, r)
+	if tag: s_d_add(edit m, r, symbol_key(m, SY_TOSTRINGTAG) | flags(F_RO | F_HID), key_of_word(edit m, name))
+	watched(edit m, r, F_REALM)
+	path_is(edit m, known, c, name, "")
+	s_global(edit m, name, text_at(c))
+	return c
+inline fn watched(edit m: Cage, d, plain how: u32):     // compiled code counts on it, or it is a prototype: F_REALM, F_PROTO
+	edit o = m.h.b[d..+32] as Dict
+	o.proto |= how
+
+// ---- all of it
+
+inline fn put_built(edit m: Cage, plain i, r: u32): m.h.b[WORLD +% 56 +% i *% 4..+4] as u32 = r
+fn up_of(i: u32) -> u32:                                // which prototype another one has
+	if i > I_ERROR and i <= I_AGGREGATEERROR: return I_ERROR
+	if i > I_ITERATOR and i <= I_GENERATOR: return I_ITERATOR
+	if i == I_ASYNCGENERATOR or i == I_ASYNCFROMSYNC: return I_ASYNCITERATOR
+	if i >= I_GENFUNCTION and i <= I_ASYNCGENFUNCTION: return I_FUNCTION
+	return I_TYPED if i >= I_TA0 else I_OBJECT
+// nothing, refuses, next: the `Def` of a function that does nothing, of the one that throws for `caller` and `callee`, and of the `next` of all iterators over lists.
+// lexical: for each variable of the program whether nobody may read it before it is set. shared: symbols that `Symbol.for` gives, which compiled code has already.
+pub fn s_realm(edit m: Cage, known: Asked[], lexical: u8[], shared: u32[], plain n_templates, plain n_caches: u32, plain nothing_, plain refuses, plain next: u64):
+	m.h.b[WORLD + 16..+4] as u32 = 1                    // the epoch
+	m.h.b[WORLD + 48..+8] as u64 = UNDEFINED
+	s_names_room(edit m, 1000)
+	walls_from(edit m)
+	m.kept.realm.n_globals = lexical.len
+	m.kept.realm.n_templates = n_templates
+	m.kept.realm.grown = lasting(edit m, (u64(lexical.len) + 1) * 8)
+	m.kept.realm.templates = lasting(edit m, (u64(n_templates) + 1) * 8)
+	if m.kept.realm.grown == 0 or m.kept.realm.templates == 0:
+		let _ = no_memory()
+		return
+	for i in 0..<n_templates: m.h.b[u64(m.kept.realm.templates) + u64(i) * 8..+8] as u64 = UNDEFINED
+	for x, i in lexical: m.h.b[u64(GLOBALS) + u64(i) * 8..+8] as u64 = HOLE if x != 0 else UNDEFINED
+	// Caches must not take something for what they know before they know anything.
+	for i in 0..<n_caches + 1: m.h.b[u64(CACHES_AT) + u64(i) * 24..+8] as u32[2] = [NONE, NONE]
+	for of, i in SYMBOL_NAMES:
+		var t: u8[28]
+		let n = until_0(of, 20)
+		t[0..+7] = "Symbol."
+		t[7..+n] = of[0..<n]
+		let text = word_for(edit m, t[0..<7 + n])
+		m.h.b[realm_SYMBOLS + i * 4..+4] as u32 = s_sym_new(edit m, text)
+	let function = s_nat(edit m, nothing_, 0, UNDEFINED)
+	for i in 0..<I_TA0 + 12:
+		if i == I_FUNCTION:
+			put_built(edit m, i, function)
+			continue
+		let boxed = i == I_STRING or i == I_NUMBER or i == I_BOOLEAN
+		let r = s_obj_new(edit m, G_BOX if boxed else G_OBJ, built(m.h, up_of(i)) if i != I_OBJECT else 0, 8)
+		if boxed: m.h.b[r +% 24..+4] as u32 = s_cell_new(edit m, text_at(EMPTY) if i == I_STRING else 0 if i == I_NUMBER else TAGB)
+		put_built(edit m, i, placed(edit m, known, "Object", "prototype", r) if i == I_OBJECT else r)
+	let list = s_list_new(edit m, 0)
+	put_built(edit m, I_ARRAY, list)
+	for r in [list, function]:
+		let d = extras(edit m, r)
+		edit o = m.h.b[d..+32] as Dict
+		o.proto = built(m.h, I_OBJECT)
+	for i in 0..<I_TA0 + 12:                            // Object.prototype can be a place that the program itself names
+		let d = beside(edit m, built(m.h, i))
+		watched(edit m, d, F_PROTO | F_REALM)
+	put_built(edit m, I_GLOBAL, s_obj_new(edit m, G_OBJ, built(m.h, I_OBJECT), 128))
+	watched(edit m, built(m.h, I_GLOBAL), F_REALM)
+	let registry = map_new(edit m, G_MAP, 4)
+	put_built(edit m, I_REGISTRY, registry.at)
+	for r in shared: map_set(edit m, registry, text_at(high_of(m.h, r, 0)), text_at(r))
+	put_built(edit m, I_FTHROWER, s_nat(edit m, refuses, 0, UNDEFINED))
+	library(edit m)
+	let g = built(m.h, I_GLOBAL)
+	s_constant(edit m, g, "globalThis", text_at(g), F_HID)
+	s_constant(edit m, g, "undefined", UNDEFINED, F_RO | F_HID | F_FIX)
+	s_constant(edit m, g, "NaN", NOT_A_NUMBER, F_RO | F_HID | F_FIX)
+	s_constant(edit m, g, "Infinity", bits(inf), F_RO | F_HID | F_FIX)
+	if known.len > 0:
+		let all = s_nat(edit m, next, 0, UNDEFINED)
+		let _ = placed(edit m, known, "Iterator.prototype", "next", all)
+		for k in known:
+			if high_of(m.h, k.cell, 0) == 0: elsewhere(edit m, k)
+	walls_to(edit m)
+	m.h.b[realm_HAS_BEGUN] = 1
+	raise(edit m)
+// Some names lead to something that stands elsewhere, like Int32Array.from.
+fn elsewhere(edit m: Cage, k: Asked):
+	let n = until_0(k.name, 60)
+	var from: u32 = 0
+	var x = text_at(built(m.h, I_GLOBAL))
+	if n > 11 and k.name[0..+11] == "TypedArray.":      // which no global leads to: its toString is that of all arrays
+		x = text_at(built(m.h, I_CTYPED))
+		from = 11
+	while from < n and is_object(edit m, x):
+		var to = from
+		while to < n and k.name[to] != '.': to += 1
+		x = get(edit m, x, key_of_word(edit m, k.name[from..<to])) else: return
+		from = to + 1
+	if is_object(edit m, x): s_leads_to(edit m, k.cell, body(edit m, x))
+
+// ---- what can't be changed
+
+fn walls_from(edit m: Cage):
+	edit x = m.h.b[RUN..+248] as Run
+	x.top = 0
+	x.end = 0
+	x.at = x.hw >> 7
+	x.first = u32(x.hw)
+inline fn is_built_in(m: Cage, r: u32) -> bool:
+	read x = m.h.b[RUN..+248] as Run
+	return r -% x.first < x.walled
+// A program can still put anything into the global object, but not in place of what is there, and its own objects can have properties with the names of built-in ones.
+fn walls_to(edit m: Cage):
+	edit x = m.h.b[RUN..+248] as Run
+	let end = x.top + 127 & ~127
+	x.top = end
+	if x.total != 0: x.at = 0
+	if x.lock == 0:
+		x.first = 0
+		return
+	x.walled = end - x.first
+	let exit_code = text_at(T_exitCode)
+	for i in 0..<(realm_SYMBOLS - WORLD - 56) / 4:
+		if i != I_REGISTRY: close(edit m, built(m.h, i), exit_code)
+	let g = Table(at: built(m.h, I_GLOBAL))
+	for i in 0..<dict(m.h, g).len:
+		edit e = m.h.b[u64(dict(m.h, g).data.at) + u64(i) * 16..+16] as Ent
+		if e.key == HOLE: continue
+		e.key |= flags(F_RO | F_FIX)
+		let x_ = e.val
+		if is_object(edit m, x_): close(edit m, at_of(x_), exit_code)
+// This object and all that it leads to. exit_code: the one name that is meant to be set.
+fn close(edit m: Cage, r0: u32, exit_code: u64):
+	if r0 == 0: return
+	let r = led_if(edit m, r0)
+	if not is_built_in(m, r) or r == built(m.h, I_GLOBAL): return
+	var d = r
+	if not general(m, r):                               // a function gets its dictionary when someone asks, and then it is a fixed one
+		let at = extras_seen(edit m, r)
+		d = low(m.h, at, 0) if at != 0 else 0
+		if d == 0 and low(m.h, r, 0) == G_NATIVE: return
+		if d == 0: d = extras(edit m, r)
+		if d == 0: return
+	edit o = m.h.b[d..+32] as Dict
+	if o.proto & F_NOEXT != 0: return
+	o.proto |= F_NOEXT
+	if what_at(m, r) == K_ARR: o.inner |= X_SEALED | X_FROZEN | X_LENRO
+	for i in 0..<dict(m.h, Table(at: d)).len:
+		edit e = m.h.b[u64(dict(m.h, Table(at: d)).data.at) + u64(i) * 16..+16] as Ent
+		if e.key == HOLE: continue
+		if e.key & ~FLAGS == exit_code:
+			e.key |= flags(F_FIX)
+			continue
+		let x = e.val
+		if e.key & flags(F_ACC) != 0:
+			e.key |= flags(F_FIX)
+			close(edit m, low(m.h, at_of(x), 1), exit_code)
+			close(edit m, high_of(m.h, at_of(x), 1), exit_code)
+		else:
+			e.key |= flags(F_FIX | F_RO)
+			if is_object(edit m, x): close(edit m, at_of(x), exit_code)
+	close(edit m, proto_word(m.h, d) & 0xfffffff8, exit_code)
+
+// ---- what each header stands for. This comes before anything is made
+
+const WHATS: u8[64] = [K_TEXT, K_TEXT, K_FWD, K_FWD, K_DICT, K_DICT, K_DICT, K_DICT, K_DICT, K_DICT, K_DICT, K_DICT, K_DICT, K_ARR, K_ARR, K_FUNC, K_NATIVE, K_BOUND, K_CELL, K_MAP, K_SET, K_MAP, K_SET, K_IT, K_IT, K_IT, K_AIT, K_SYM, K_RE, K_BIG, K_PROXY,
+	K_INNER, K_INNER, K_INNER, K_INNER, K_BUF, K_VIEW, K_TA, K_TA, K_TA, K_TA, K_TA, K_TA, K_TA, K_TA, K_TA, K_TA, K_TA, K_TA, K_CELL, K_IT, K_IT, K_IT, K_AIT, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]       // for G_TEXT8 to G_AITX in hand.h
+pub fn s_kinds(edit m: Cage):                           // those that every program has, and what the loop knows by name
+	for w, i in WHATS: m.kinds[i].what = w
+	for h in [G_ARR, G_ARRX, G_CELL, G_GROW]: m.kinds[h].mem = M_V
+	m.kinds[G_ARR].form = PLAIN
+	m.kinds[G_ARRX].form = EXTRA
+	for i in 0..<3:
+		m.kinds[G_IT0 + i].sub = u8(i)
+		m.kinds[G_ITX0 + i].sub = u8(i)
+	for i in 0..<12: m.kinds[G_TA0 + i].sub = u8(i)
+	m.h.b[TEXTS..+44] as u32[11] = [m.gc.low, T_number, T_string, T_boolean, T_undefined, T_object, T_function, T_length, T_name, T_prototype, T_lastIndex]
+// Those of a compiled program: n, which stand behind the first 64 as the compiler has written them. Three more follow for each, for an object that has taken on another form: where it stands
+// for something else, where it has more than its fields, and where it is frozen. dictionaries: for each header whether it is one, for compiled code.
+pub fn s_kinds_of_program(edit m: Cage, plain n: u32, edit dictionaries: u8[]):
+	if not (n <= 0x3fff0 and dictionaries.len > KIND0 + 4 * n): return
+	dictionaries[G_OBJ] = 1
+	for i in 0..<n:
+		let k = m.kinds[KIND0 + i]
+		let first = KIND0 + n + i
+		match k.what:
+			K_MAP, K_SET: m.kinds[first] = Kind(what: k.what, mem: M_V, form: TABLE, sub: 0, mine: 0, n: 0, slots: 0, fit: 0, key: 0, size: 0, id: 0, known: 0, flat: 0, row: 0)
+			K_CELL, K_ARR:
+				m.kinds[first].what = k.what
+				m.kinds[first].mem = M_V
+			_:
+				m.kinds[first].what = K_FWD
+				m.kinds[first].id = G_FWDT if k.what == K_TA else G_FWD
+				m.kinds[first].sub = k.sub
+		if k.what == K_ARR:
+			m.kinds[first].form = PLAIN
+			m.kinds[first + n].what = K_ARR
+			m.kinds[first + n].mem = M_V
+			m.kinds[first + n].form = EXTRA
+			if k.mine >= LOOKED_AT:
+				m.kinds[first + 2 * n] = k held by m
+				m.kinds[first + 2 * n].what = realm_K_ICE
+				m.kinds[first + 2 * n].row = 3
+		if (k.what == K_REC or k.what == K_DICT) and s_can_ice(m, k):
+			m.kinds[first + n] = k held by m
+			m.kinds[first + n].what = realm_K_ICE
+			m.kinds[first + n].row = 2
+			if k.what == K_DICT: dictionaries[first + n] = 1
+		if k.what == K_DICT: dictionaries[KIND0 + i] = 1
+		if k.what == K_TA: m.h.b[realm_KINDS_OF + u32(k.sub) * 4..+4] as u32 = KIND0 + i
+		if k.what == K_REC and k.id == P_ERR: m.kept.layouts.errors = KIND0 + i
+	for i in 0..<KIND0 + n * 4: how_flat(edit m, i)
+// `flat` and `row` in struct Kind: whether all elements lie one behind the other, each in the same way.
+fn how_flat(edit m: Cage, plain i: u32):
+	let k = m.kinds[i & 0xfffff]
+	if (k.what == K_ARR or k.what == realm_K_ICE and k.row == 3) and k.mem != 0 and k.form <= PLAIN: m.kinds[i & 0xfffff].flat = 1 + k.mem
+	if k.what != realm_K_ROW or k.mine == 0 or k.n == 0: return
+	let first = nth_slot(m.h, k.slots, 0)
+	var same = first.mem != 0 and first.off < 65536
+	var whole = true                                    // nothing can be missing
+	for j in 0..<k.n:
+		let s = nth_slot(m.h, k.slots, j)
+		if s.absent != 0 or s.rank != 0: whole = false
+		if s.mem != first.mem or s.off != first.off + (j << SHIFTS[first.mem & 15]): same = false
+	if not whole: return
+	m.kinds[i & 0xfffff].flat = 33 + first.mem if same else 33
+	if same: m.kinds[i & 0xfffff].row = u16(first.off)

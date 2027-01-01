@@ -1,0 +1,628 @@
+// What each operation gives, from what is known by now about the values that it uses.
+use map
+use ir
+use number
+use value
+use sets
+use names
+use found
+use look
+use overlooked
+use notes
+use an
+use classes
+use calls
+use builtin
+use noted
+use native
+use props
+use apply
+use operators
+
+fn arguments(s: An, f: Func, v: V, from: u32) -> Given[+]:
+	var l: Given[+]
+	read x = f.vals[v]
+	read k = s.copies[s.cur]
+	for a, i in f.args[x.from..+x.many]:
+		if i < from: continue
+		// What `...rest` would hold, if the copy gets that as arguments of its own.
+		if i + 1 == x.many and a.how == How.Spread and f.passed == a.v and takes_rest(k): l.add_extra(f, k)
+		else: l.add(Given(is: s.val(a.v), spread: a.how == How.Spread))
+	return l
+fn add_extra(edit l: Given[+], f: Func, k: Copy):
+	for a in k.params[f.params..<k.params.len]: l.add(Given(is: a, spread: false))
+fn is_list(f: Func, v: V) -> bool:                      // the list that stands for `arguments`
+	if not f.listed: return false
+	var x = v
+	while true:
+		match f.vals[x].op:
+			Check: x = f.arg(x, 0)
+			Rest: return true
+			_: return false
+fn came(s: An, f: Func, from, to: B) -> bool:           // can the program get from this block to that one?
+	let next = after(f.blocks[from])
+	let went = s.went[s.copies[s.cur].blocks + from]
+	for t, i in next.to[0..<next.many]:
+		if t == to and went & LEFT << i != 0: return true
+	return false
+
+fn eval(p: Program, edit s: An, b: B, v: V) -> Value:   // operation v, which stands in block b
+	read f = p.funcs[s.f]
+	read x = f.vals[v]
+	let a = f.args[x.from].v if x.many > 0 else NONE // the first two that it uses
+	let a2 = f.args[x.from + 1].v if x.many > 1 else NONE
+	match x.op:
+		Undef(hole): return prim(UNSET if hole else UNDEF)
+		Active, Home, Newt: return prim(UNDEF)
+		Null: return prim(NULL)
+		Bool(is): return boolean(sure(is))
+		Num(n): return num(just(n))
+		Str(n): return string(n)
+		Param(i): return s.copies[s.cur].params[i]
+		Rest: return s.copies[s.cur].rest
+		This: return s.copies[s.cur].this
+		Callee: return function(p, edit s, s.f)
+		Cap(i):
+			let o = s.obj(made(Sort.Func, s.f, 0))
+			s.reads(o)
+			return s.objs[o].caps[i] if i < s.objs[o].caps.len else none()
+		Native(n):
+			if s.dynamic.has(n): return s.error(v, "global variable that the program sets as a property")
+			return s.method("", n, v)
+		Fun(g): return function(p, edit s, g) if old_class(p, s, g) != NONE else s.closure(f, g, v)
+		Class(c, heir): return class(p, edit s, f, c, heir, v)
+		SuperCall(c, own, all): return super_call(p, edit s, f, c, all, v)
+		SuperFixed(c, n):
+			let o = s.class_obj(c)
+			if o != NONE and fine(s.of_parents(o, n)): return s.error(v, "static property of a parent")
+			return super_method(p, edit s, c, n, true, v)
+		Super(c, n):
+			let up = s.parent_class(c)
+			if up != NONE and comes_later(p, s, up, n, false): return s.ask(v, "method of a parent that the program replaces later", none())
+			return super_method(p, edit s, c, n, false, v)
+		Phi:
+			var r = none()
+			for y in f.args[x.from..+x.many]:
+				if came(s, f, y.with, b): r = s.join(r, s.raw(y.v))
+			return r
+		Is(fact): return s.fact(f, fact, v)
+		Check: return s.val(a).without(NULLISH)
+		Early:
+			let y = s.raw(a)
+			if y.only(UNSET): return s.error(v, "variable that is not set yet")
+			return y if y.is_none() else prim(UNDEF)
+		Take(n):
+			if n != 0xffffffff and told_of_end(s): return s.error(v, TOLD)
+			return s.pick(s.val(a), v, APART, ARRS | TAS)
+		Bin(how): return s.operator(how, a, a2, v)
+		Un(how): return s.unary(how, a, v)
+		Cat: return s.concat(f, v)
+		GGet, GSet, NewCell, CGet, CSet: return variable(p, edit s, f, v)
+		Get(n): return get_from(p, edit s, f, a, n, v)
+		Set(n): return set_on(p, edit s, a, n, a2, v, false)
+		Def(n): return set_on(p, edit s, a, n, a2, v, true)
+		Del(n): return s.delete(s.val(a), n, v)
+		GetI: return get_at(p, edit s, a, a2, v)
+		SetI: return set_at(p, edit s, a, a2, f.arg(v, 2), v)
+		Obj: return object(p, edit s, f, v)
+		Arr: return s.array(f, v)
+		Regex(text, flags):
+			var k = made(Sort.Re, s.f, v)
+			k.a = text
+			k.b = flags
+			return s.value_of(k)
+		Call: return call_of(p, edit s, f, v)
+		New:
+			let args = arguments(s, f, v, 1)
+			let g = s.val(a)
+			return construct(p, edit s, g, args, v)
+		IterOpen: return iterate(p, edit s, x.op, s.val(a), none(), v, true, false)
+		IterStep, IterMore, IterAt, IterNext:
+			let opened = f.vals[a].op == Op.IterOpen
+			let ob = x.op == Op.IterAt and s.marks[s.site(s.f, v)] & OBSERVED != 0
+			return iterate(p, edit s, x.op, s.val(a), s.val(a2), v, opened, ob)
+		IterClose:
+			let y = s.val(a)
+			let n = s.names.name("return")
+			let told = told_of_end(s)
+			if told and y.may(STR): return s.error(v, TOLD)
+			for i in 0..<s.many(y):
+				let o = s.at(y, i)
+				let k = s.kind(o)
+				if told and k.sort != Sort.Inst: return s.error(v, TOLD)
+				if k.sort != Sort.Inst: continue
+				s.reads(o)
+				if s.prop(o, n) != NONE or in_class(p, s, k.n, n, false).f != NONE or has_held(p, s, k.n, n) or comes_later(p, s, k.n, n, false): return s.error(v, "leaving a loop over an iterator that has return()")
+			return prim(UNDEF)
+		Unsup(why): return s.error(v, p.names.entries[why].key)
+		_: return special(p, edit s, f, v)
+
+const APART = "taking this kind of object apart"
+const TOLD = "leaving something built in before its end, where the program has put return() there"
+fn told_of_end(s: An) -> bool: return s.notes.added.has("return") // iterators of lists, texts and maps can want to hear that somebody leaves them early then, and compiled code doesn't tell them
+
+// ---- functions and classes
+
+fn function(p: Program, edit s: An, g: F) -> Value:
+	let c = old_class(p, s, g)
+	if c == NONE: return s.func(g)
+	let o = s.old_obj(c)
+	return s.of(o)
+fn closure(edit s: An, f: Func, g: F, v: V) -> Value:   // the function that is made there, with what it captures
+	let o = s.obj(made(Sort.Func, g, 0))
+	let old = copy(s.objs[o].caps)
+	var new: Value[+]
+	read x = f.vals[v]
+	for a, i in f.args[x.from..+x.many]:
+		var is = s.raw(a.v)
+		if i < old.len:
+			is = s.join(old[i], is)
+			if is != old[i]: is = grown(edit s.prop_times, PropOf(obj: o, name: i), is, old[i])
+		new.add(is)
+	if new != old:
+		if old.len > 0 and s.keeps(o): return none()
+		s.objs[o].caps = take(edit new)
+		s.changed(o)
+	return s.of(o)
+fn class(p: Program, edit s: An, f: Func, c: u32, heir: bool, v: V) -> Value:
+	if s.notes.hung.len > 0 and s.notes.hung[c]: return s.error(v, "class whose prototype the program changes")
+	if not p.classes[c].simple: return s.error(v, "class that uses variables of the function around it")
+	if heir and s.late[c]: return s.error(v, "constructor that does not simply start with super()")
+	var up = NONE
+	if heir:                                        // compiled code sees to it that it is this one
+		let from = s.val(f.arg(v, 0))
+		let good = s.picked(from, CLASSES)
+		up = s.one(good)
+	if heir and up == NONE: return s.error(v, "class that extends something other than a class of the program")
+	let o = s.obj(made(Sort.Class, c, 0))
+	if heir and s.objs[o].parent != up:
+		if s.keeps(o): return none()
+		s.objs[o].parent = up
+	return s.of(o)
+fn super_call(p: Program, edit s: An, f: Func, c: u32, all: bool, v: V) -> Value:
+	let up = s.parent_class(c)
+	if up == NONE: return s.error(v, "constructor of a parent that is not known")
+	if not all and can_tell(p, s, up): return s.error(v, "constructor of a parent that knows how many arguments it got")
+	let g = s.obj(made(Sort.Func, p.classes[up].ctor, 0))
+	let args = arguments(s, f, v, 3)
+	let this = s.val(f.arg(v, 0))
+	let a = invoke(p, edit s, g, this, args, v, false)
+	var k = Call()
+	k.targets.add(a.to)
+	s.set_call(v, edit k)
+	if a.is.objs != 0: return s.error(v, "constructor of a parent that returns an object")
+	return a.is if a.is.is_none() else this
+fn super_method(p: Program, edit s: An, c: u32, n: Name, fixed: bool, v: V) -> Value:
+	let up = s.parent_class(c)
+	if up != NONE:
+		let m = in_class(p, s, up, n, fixed)
+		if m.f != NONE and m.kind == MKind.Method: return s.func(m.f)
+	return s.error(v, "super property that is not a method")
+fn call_of(p: Program, edit s: An, f: Func, v: V) -> Value:
+	let g = s.val(f.arg(v, 0))
+	let this = s.val(f.arg(v, 1))
+	var args = arguments(s, f, v, 2)
+	let two = f.vals[v].many == 4                   // `f.apply(x, y)`
+	let list = two and f.is_list(f.arg(v, 3))
+	let o = s.one(g)
+	let applies = g.bits & ~NULLISH == 0 and o != NONE and s.is_named(o, "Function.prototype.apply")
+	// With the arguments one by one this is the same as `call`.
+	if applies and two and f.passed == f.arg(v, 3) and f.args[f.vals[v].from + 3].how != How.Spread and takes_rest(s.copies[s.cur]):
+		args.cut(1)
+		args.add_extra(f, s.copies[s.cur])
+		s.each = true
+	if list and not g.is_none() and not applies: return s.error(v, "arguments for something other than apply()")
+	// Nothing of what the training run has noted says anything about a function that never ran. Its general copy does that, and gives what the function itself says.
+	if s.hoped.entries.len > 0 and not list and not applies and not s.copies[s.cur].general and s.never(s.f, v) and g.bits & ~NULLISH == 0 and g.objs != 0 and s.all_are(g, FUNCS):
+		var r = none()
+		var all = true
+		for i in 0..<s.many(g):
+			let h = s.hoped.find(s.kind(s.at(g, i)).n) else: NONE
+			if h == NONE: all = false
+			else:
+				let gives = s.hoped.entries[h].value
+				r = s.join(r, gives)
+		if all:
+			s.copies[s.cur].calls.remove_unordered(v)
+			s.flags[s.here + v] |= HOPING
+			return s.ask(v, "call of a function that never ran", r)
+	return call(p, edit s, g, this, args, v)
+
+// ---- what a branch has established
+
+fn fact(edit s: An, f: Func, fact: Fact, v: V) -> Value:
+	let a = s.val(f.arg(v, 0))
+	match fact:
+		Cmp(how, sure):
+			let o = f.arg(v, 1)
+			let y = s.val(o)
+			let same = o == f.arg(v, 0)
+			let r = s.sets.holding(a, how, y, sure, same)
+			if how != Bin.SEq or same or a.objs == 0 or y.objs == 0: return r
+			if not s.is_any(a) and not s.is_any(y): return r
+			// An object that nothing is known about can be the other one.
+			let both = s.sets.union(a.objs, y.objs)
+			return r.with_objs(both if s.is_any(a) and s.is_any(y) else y.objs if s.is_any(a) else a.objs)
+		Truthy: return a.truthy()
+		Falsy: return a.falsy().with_objs(a.objs) if s.bigs and s.is_any(a) else a.falsy() // a big integer can be zero
+		Nullish: return a.without(~NULLISH).no_objs()
+		NotNullish: return a.without(NULLISH)
+		InstIs: return s.instance(f, a, true, v)
+		InstNot: return s.instance(f, a, false, v)
+		TypeIs(n): return s.of_type(a, n, true)
+		TypeNot(n): return s.of_type(a, n, false)
+fn instance(edit s: An, f: Func, a: Value, is: bool, v: V) -> Value: // the same as for the operator itself, so that both agree about what is one
+	let o = s.one(s.val(f.arg(v, 1)))
+	if o == NONE or s.sort_of(o) != Sort.Class: return a
+	var l: O[+]
+	var soft = false
+	for i in 0..<s.many(a):
+		let x = s.at(a, i)
+		if s.unseen(x) or s.is_a(x, s.kind(o).n) == is: l.add(x)
+		soft = soft or s.soft(x)
+	// An object that was given another prototype is not in the form of the others, so that has to be looked at. If there are many that would take longer than what it is good for.
+	if l.len > u32(8 if is else 2) or l.len == s.many(a) and not is: return a
+	let kept = s.these(l).objs
+	let r = objects(kept) if is else a.with_objs(kept)
+	if soft: s.quick(v, [Took(v: f.arg(v, 0), is: r)])
+	return r
+fn of_type(edit s: An, a: Value, name: Name, is: bool) -> Value: // after `typeof x === name`, or if that is not so
+	read t = s.names.texts.entries[name].key
+	var bits: u8 = 0
+	if t == "undefined": bits = UNDEF
+	if t == "number": bits = NUM
+	if t == "string": bits = STR
+	if t == "boolean": bits = BOOL
+	let plain = bits != 0
+	let object = t == "object"
+	if object: bits = NULL
+	var l: O[+]
+	for i in 0..<s.many(a):
+		let o = s.at(a, i)
+		let fits = not plain or not is if s.unseen(o) else (word(s.typeof_obj(o)) == t) == is
+		if fits: l.add(o)
+	return a.without(~bits if is else bits).with_objs(s.these(l).objs)
+
+// ---- operators
+
+fn operator(edit s: An, how: Bin, x, y: V, v: V) -> Value:
+	let a = s.val(x)
+	let b = s.val(y)
+	let r = s.binary(how, a, b, v)
+	if not s.is_any(a) and not s.is_any(b) or compares(how) and how != Bin.Lt and how != Bin.Le and how != Bin.Gt and how != Bin.Ge or not a.may(NUM) or not b.may(NUM): return r
+	s.said[s.here + v].ask = 0
+	var l: Took[+]
+	if not a.is_num(): l.add(Took(v: x, is: num(a.num)))
+	if not b.is_num(): l.add(Took(v: y, is: num(b.num)))
+	s.quick(v, l)
+	return r
+fn concat(edit s: An, f: Func, v: V) -> Value:
+	read x = f.vals[v]
+	var l: Took[+]
+	var some = false                                // one of them has nothing that compiled code can use
+	var any = false
+	for a in f.args[x.from..+x.many]:
+		let is = s.val(a.v)
+		let known = is.no_objs()
+		if s.is_any(is):
+			any = true
+			some = some or known.is_none()
+			l.add(Took(v: a.v, is: known))
+	if any and some: return s.ask(v, "something unknown as text", prim(STR))
+	if any:
+		s.quick(v, l)
+		return prim(STR)
+	for a in f.args[x.from..+x.many]:
+		if s.val(a.v).no_objs().is_none(): return none()
+	return prim(STR)
+
+// ---- variables
+
+fn variable(p: Program, edit s: An, f: Func, v: V) -> Value:
+	match f.vals[v].op:
+		GGet(g):
+			if s.tight() and s.vague[g] and not s.globals[g].unset: return s.any()
+			s.of_global.note(g, s.cur)
+			let a = s.globals[g].is.without(UNSET)
+			return a.with(UNDEF) if s.globals[g].unset and not p.globals[g].lexical else a
+		GSet(g, unset):
+			var a = s.raw(f.arg(v, 0))
+			let u = s.unseen_globals.find(g) else: NONE
+			if u != NONE: a = s.with_unseen(copy(s.unseen_globals.entries[u].value), a)
+			let old = s.globals[g].is
+			var new = s.join(old, a)
+			if new == old: return prim(UNDEF)
+			if s.tight() and s.settled[g]: return s.refuse()
+			if s.global_times[g] < 255: s.global_times[g] += 1
+			if s.global_times[g] > 3: new = new.widened(old)
+			s.globals[g].is = new
+			s.work.add_readers(s.of_global, g)
+		NewCell:
+			let o = s.made_here(Sort.Cell, v)
+			s.add_elem(o, s.raw(f.arg(v, 0)))
+			return s.of(o)
+		CGet(unset):
+			let l = s.val(f.arg(v, 0))
+			var r = none()
+			if s.tight():
+				for i in 0..<s.many(l):
+					let o = s.at(l, i)
+					if o < s.vague_cells.len and s.vague_cells[o]: return s.any()
+			for i in 0..<s.many(l):
+				let e = s.read_elem(s.at(l, i))
+				r = s.join(r, e)
+			s.same_cells(l)
+			return s.error(v, "variable that is not set yet") if unset != SURE and r.only(UNSET) else r.without(UNSET)
+		CSet:
+			let l = s.val(f.arg(v, 0))
+			let a = s.raw(f.arg(v, 1))
+			for i in 0..<s.many(l): s.add_elem(s.at(l, i), a)
+			s.same_cells(l)
+		_: assert false
+	return prim(UNDEF)
+
+// ---- properties and elements
+
+// The objects with a property of this name, or a method: what has to do with it if nothing else is known.
+fn likely(p: Program, edit s: An, n: Name, a: Value) -> Value:
+	s.of_name.note(n, s.cur)
+	s.of_classes.note(0, s.cur)
+	let seen = s.seen_ones(a).objs
+	var l = s.sets.list(seen)
+	let i = s.named.find(n) else: NONE
+	if i != NONE:
+		for o in s.named.entries[i].value:
+			if s.prop(o, n) != NONE: include(edit l, o)
+	for o in s.of_class:
+		if s.frozen > 0 and o >= s.frozen: break
+		let k = s.kind(o)
+		if in_class(p, s, k.n, n, k.sort == Sort.Class).f != NONE: include(edit l, o)
+	if s.tables.entries.len == 0: return s.these(l)
+	var real: O[+]
+	for o in l:
+		if not s.is_table(o): real.add(o)
+	return s.these(real)
+fn get_from(p: Program, edit s: An, f: Func, x: V, n: Name, v: V) -> Value:
+	let a = s.val(x)
+	if s.is_any(a) and s.is_added(n): return s.ask(v, "name that the program puts on something built in", none())
+	let c = NONE if a.is_none() else s.proto_at(f, x) // a method that is taken from the prototype itself
+	if c != NONE:
+		let h = held(p, s, c, n)
+		match h.is:
+			Fun(g):
+				if h.late: s.late(v, h.number)
+				s.flags[s.here + v] |= ASIDE
+				s.direct.set(s.here + v, c)
+				return s.func(g)
+			_: pass
+	if not s.is_any(a):
+		let r = get(p, edit s, a, n, v)
+		if s.tables.entries.len == 0 or not r.only(UNDEF) or a.objs == 0 or not s.all_are(a, LITS): return r
+		let y = behind_name(p, edit s, n)               // a bundler can have put it there
+		return r if y.is_none() else s.ask(v, "property of something unknown", y.with(UNDEF))
+	if s.tight(): return s.refuse()
+	// What a training run has noted is better than a guess.
+	let noted = not s.copies[s.cur].general and s.notes.has_note(s.site(s.f, v))
+	let exported = behind_name(p, edit s, n)
+	if not exported.is_none(): return s.ask(v, "property of something unknown", exported.with(UNDEF))
+	var l = none()
+	if noted:
+		s.of_name.note(n, s.cur)
+		l = s.seen_ones(a)
+	else: l = likely(p, edit s, n, a)
+	if not noted and s.name_is(n, "length"): l = l.with(STR)
+	if l.is_none(): return s.error(v, "property of something unknown")
+	let r = get(p, edit s, l, n, v)
+	s.quick(v, [Took(v: x, is: l)])
+	return r.with(UNDEF)
+fn set_on(p: Program, edit s: An, o: V, n: Name, y: V, v: V, own: bool) -> Value:
+	let a = s.val(o)
+	if not own and s.is_any(a):
+		if s.tight(): return s.refuse()
+		let x = s.val(y)
+		// Those that can hold it anyway. What else gets the property is not foreseen.
+		let all = likely(p, edit s, n, none())
+		let seen = s.seen_ones(a).objs
+		var l = s.sets.list(seen)
+		for i in 0..<s.many(all):
+			let q = s.at(all, i)
+			s.reads(q)
+			let k = s.kind(q)
+			let at = s.prop(q, n)
+			if k.sort != Sort.Lit and k.sort != Sort.Inst or at == NONE or k.sort == Sort.Inst and in_class(p, s, k.n, n, false).f != NONE: continue
+			let its = s.prop_is(q, at).is
+			if s.covers(its, x): include(edit l, q)
+		if l.len == 0: return set(p, edit s, a, n, x, v, false)
+		let good = s.these(l)
+		let r = set(p, edit s, good, n, x, v, false)
+		s.quick(v, [Took(v: o, is: good)])
+		return r
+	let x = none() if s.sites[s.site(s.f, v)] & HIDES != 0 else s.val(y)
+	if not own and not s.tight():                   // only the interpreter puts a property on an array or a function, but what else this can be has a place for it
+		var l: O[+]
+		for i in 0..<s.many(a):
+			if s.can_put(s.at(a, i), n): l.add(s.at(a, i))
+		if l.len > 0 and l.len < s.many(a):
+			let good = s.these(l)
+			let r = set(p, edit s, good, n, x, v, false)
+			s.quick(v, [Took(v: o, is: good)])
+			return r
+	return set(p, edit s, a, n, x, v, own)
+fn delete(edit s: An, a: Value, n: Name, v: V) -> Value:
+	for i in 0..<s.many(a):
+		let o = s.at(a, i)
+		if s.sort_of(o) != Sort.Inst and s.sort_of(o) != Sort.Lit: return s.error(v, "delete on this kind of object")
+		if s.objs[o].paired(n): return s.ask(v, "delete of a getter that an object put on itself", prim(BOOL))
+		let at = NONE if s.objs[o].general else s.prop(o, n)
+		if at != NONE and not s.prop_is(o, at).absent: s.add_prop(o, n, s.prop_is(o, at).is, true)
+	s.same_props(a, n)
+	return prim(TRUE)
+fn get_at(p: Program, edit s: An, x, y: V, v: V) -> Value:
+	let a = s.val(x)
+	let key = s.val(y)
+	// Many a loop reads a text up to one after its end. A training run that never did says little about that.
+	let m = s.marks[s.site(s.f, v)]
+	let ob = m & (OBSERVED | GAP) != 0 or s.copies[s.cur].general or a.only(STR) and m & EASED != 0
+	let good = s.indexed(a, key) else: return read_index(p, edit s, a, key, v, ob)
+	let r = read_index(p, edit s, good.a, good.key, v, ob)
+	if s.is_fine(v): s.quick(v, differing([x, y], [good.a, good.key], [a, key]))
+	return r
+fn differing(vs: V[], good, all: Value[]) -> Took[+]:   // of these values compiled code takes only a part
+	var l: Took[+]
+	for v, i in vs:
+		if good[i] != all[i]: l.add(Took(v:, is: good[i]))
+	return l
+fn set_at(p: Program, edit s: An, x, y, z: V, v: V) -> Value:
+	let a = s.val(x)
+	let key = s.val(y)
+	let is = s.val(z)
+	var good = OnKey(a:, key:)
+	var some = false
+	match s.indexed(a, key):
+		Fine(l):
+			good = l
+			some = true
+		Failed: pass
+	var part = is
+	match as_noted(p, edit s, good.a, is):
+		Fine(n):
+			part = n
+			some = true
+		Failed: pass
+	let r = set_index(p, edit s, good.a, good.key, part, v)
+	if some and s.is_fine(v): s.quick(v, differing([x, y, z], [good.a, good.key, part], [a, key, is]))
+	return r
+
+// ---- what is written down
+
+fn object(p: Program, edit s: An, f: Func, v: V) -> Value:
+	if s.marks[s.site(s.f, v)] & STRANGE != 0:
+		let odd = s.odd()
+		return s.ask(v, "object that only the interpreter has a form for", odd)
+	let o = s.made_here(Sort.Lit, v)
+	read x = f.vals[v]
+	var parts: Piece[+]
+	var key = none()
+	var naming = false
+	for a in f.args[x.from..+x.many]:
+		let is = s.val(a.v)
+		if a.how == How.Key or a.how == How.Naming:
+			key = is
+			naming = a.how == How.Naming
+			continue
+		if naming:                              // the function gets the name of the property, which has to be the same every time
+			let g = s.one(is)
+			if g == NONE or key.text == NONE or not key.only(STR): return none() if is.is_none() or key.is_none() else s.error(v, "function whose name is computed")
+			if s.sort_of(g) != Sort.Func: return s.error(v, "class whose name is computed")
+			let i = s.given.find(s.kind(g).n) else: NONE
+			if i == NONE: s.given.set(s.kind(g).n, key.text)
+			else if s.given.entries[i].value != key.text: return s.error(v, "function whose name is computed")
+			naming = false
+		let computed = From.Named(key.text) if key.text != NONE and key.only(STR) else From.Computed
+		parts.add(Piece(from: From.All if a.how == How.Spread else From.Named(a.with) if a.with != NONE else computed, is:))
+	return s.literal(o, parts, v)
+fn array(edit s: An, f: Func, v: V) -> Value:
+	if s.marks[s.site(s.f, v)] & STRANGE != 0:
+		let odd = s.odd()
+		return s.ask(v, "array with properties", odd)
+	let o = s.made_here(Sort.Arr, v)
+	read x = f.vals[v]
+	if x.many > 24 or not f.all_plain(v): s.generalize(o)
+	for a, i in f.args[x.from..+x.many]:
+		let is = s.val(a.v)
+		if not s.objs[o].general:
+			let n = s.names.number_name(i)
+			s.add_prop(o, n, is, false)
+		else if a.how == How.Spread:
+			let e = s.elems_of(is, v)
+			s.alike_elems(s.of(o), is)
+			s.add_elem(o, e)
+		else: s.add_elem(o, is)
+	return s.of(o)
+
+// ---- what compiled code mostly leaves to the interpreter
+
+fn special(p: Program, edit s: An, f: Func, v: V) -> Value:
+	read x = f.vals[v]
+	let a = s.val(f.args[x.from].v) if x.many > 0 else none()
+	let b = s.val(f.args[x.from + 1].v) if x.many > 1 else none()
+	match x.op:
+		Try, Brand, Gen, IterRes: return prim(UNDEF)
+		Resumed, Missing, IsFn: return prim(BOOL)
+		Argc: return num(lengths())
+		Key: return a if a.only(STR) or a.is_num() else s.error(v, "name of a property that is neither a number nor text")
+		Pairs: return s.ask(v, "going over entries()", prim(BOOL))
+		Still, CopyIn: return s.ask(v, "for (… in …)", prim(BOOL))
+		DelAt, HasPrivate: return s.ask(v, "delete or `in` with a computed name", prim(BOOL))
+		DefAt, SuperSet, SetGlobal: return s.ask(v, "setting a property with a computed name", prim(UNDEF))
+		TypeofGlobal(n):
+			if s.dynamic.has(n): return s.ask(v, "global variable that the program sets as a property", prim(STR))
+			let t = word(typeof_global(s.names.texts.entries[n].key))
+			let is = s.names.name(t)
+			return string(is)
+		StepOver: return s.error(v, TOLD) if told_of_end(s) else s.pick(a, v, APART, ARRS | TAS)
+		Step(i): return prim(UNDEF) if i & SKIP != 0 else read_index(p, edit s, a, num(just(f64(i))), v, true)
+		Omit: return s.omit(f, a, v)
+		ArgCut(from):
+			let o = s.made_here(Sort.Arr, v)
+			let cut = s.val(f.arg(v, 2)).constant() else: 0
+			let n = u32(floor(cut)) if from and cut >= 0 and cut <= 64 else 0
+			var r = s.elems_of(s.val(f.arg(v, x.many - 1)), v)
+			for i in 4 + n..<max(4 + n, x.many - 1): r = s.join(r, s.val(f.arg(v, i)))
+			if not r.is_none(): s.add_elem(o, r)
+			return s.ask(v, "a part of `arguments`", s.of(o))
+		ArgAt:
+			if not a.is_num(): return s.error(v, "arguments by something that is not a number")
+			let n = x.many - 2
+			let c = a.constant() else: -1
+			if c >= 0 and c < f64(n) and is_int(c): return s.val(f.arg(v, 1 + u32(c)))
+			var r = prim(UNDEF)
+			for i in 0..<n:
+				if a.num.lo <= f64(i) and f64(i) <= a.num.hi: r = s.join(r, s.val(f.arg(v, 1 + i)))
+			if a.num.hi < f64(n): return r
+			let e = s.elems_of(s.val(f.arg(v, n + 1)), v)
+			return s.join(r, e)
+		BigInt:
+			let any = s.any()
+			return s.ask(v, "big integer", any)
+		ForIn:                                  // an array of texts that nothing else ever sees
+			let o = s.array_here(v)
+			s.add_elem(o, prim(STR))
+			return s.ask(v, "for (… in …)", s.of(o))
+		IterCall(what):
+			if what == 0 or not s.notes.some: return s.error(v, WAITING)
+			// This can also give that there is no such method, which only the next operation looks at.
+			let any = s.any()
+			return s.ask(v, "return() or throw() of an iterator", any)
+		Yield, Await, Settled, AsyncIter, IterRec: return s.error(v, WAITING)
+		Steps: return s.error(v, "...rest in an array pattern")
+		Caught: return s.error(v, "catching an exception")
+		Args: return s.error(v, "arguments")
+		Template: return s.error(v, "tagged template")
+		Const: return s.error(v, "assignment to a constant")
+		Lit: return s.error(v, "object literal with accessors, methods or a prototype")
+		Holey: return s.error(v, "array with gaps")
+		SuperGet: return s.error(v, "super with a computed name")
+		SetThis: return s.error(v, "super() in an arrow function or behind a branch")
+		_: assert false
+const WAITING = "something that comes from outside of a function that waits"
+const SKIP = 0x80000000                                 // in a Step: nobody looks at the value itself
+fn omit(edit s: An, f: Func, a: Value, v: V) -> Value:  // `...rest` in an object pattern
+	var all = a.objs != 0 and not s.is_any(a)
+	for i in 0..<s.many(a): all = all and s.can_list(s.at(a, i))
+	if not all: return s.error(v, "...rest in an object pattern")
+	var not_these: Name[+]
+	for i in 1..<f.vals[v].many:
+		let k = s.val(f.arg(v, i))
+		if k.text != NONE: not_these.add(k.text)
+	let o = s.made_here(Sort.Lit, v)
+	s.generalize(o)
+	for i in 0..<s.many(a):
+		let x = s.at(a, i)
+		s.listed(x, v)
+		var e = s.objs[x].elem if s.objs[x].general else none()
+		for j in 0..<s.objs[x].props.entries.len:
+			let its = s.prop_is(x, j).is
+			if not has(not_these, s.objs[x].props.entries[j].key): e = s.join(e, its)
+		if not e.is_none(): s.add_elem(o, e)
+	return s.ask(v, "...rest in an object pattern", s.of(o))

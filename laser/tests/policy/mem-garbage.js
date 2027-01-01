@@ -1,0 +1,1 @@
+let n = 0; for (let i = 0; i < 3e6; i++) { const o = { i, a: [i, i + 1] }; n += o.a[1]; } let t = ""; for (let i = 0; i < 200000; i++) t += "abc"; let k = []; for (let r = 0; r < 60; r++) { k = []; for (let i = 0; i < 40000; i++) k.push({ i }); } console.log(n, t.length, k.length);
