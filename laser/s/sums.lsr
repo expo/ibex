@@ -1,0 +1,170 @@
+// Texts that are views of others, and texts with room behind them. Whoever only reads a text needs to know of a view that its characters begin at `chars_at`.
+// Two ways to put something behind a text without a copy of it:
+//   Nobody else has it. Then what is new goes behind it, and it only gets longer: `str_grow` in rt.h, which compiled programs have in line.
+//   Somebody else may have it, as in `o.text += more`. Whoever has the long one keeps it as it is, and the new one is no copy: both are views of a third text that nobody else sees, with
+//   room at its end. That is `s_str_over`, and it begins when something comes behind what is itself such a sum. Only programs that cut long texts again and again have views at all: `SLICES` in rt.h.
+// `room` says for some texts at once how much is free behind them, until the next collection. If a text isn't in there, that only costs a copy.
+use cage
+use kept
+use heap
+use loop
+use props
+use runtime
+use strings
+
+const OVER: u32 = 0xffffffff                            // as `own`: the one with the room is a text that only views lead to
+record Slice: hdr, len: u32, first: u64, plain data, of: u32, _: u64        // struct Slice in rt.h. `data`: where the characters lie, `of`: the text that they belong to, which is no view
+
+inline fn is_view(s: u32) -> bool: return s -% SLICES_AT < SLICES_SIZE
+inline fn room_of(r: u32) -> u32: return (r >> 7 ^ r >> 17) & 1023     // ROOM_OF in rt.h
+
+// Something else can see this text from now on, so it has to stay as it is. If only the lower half of something else looks like such a text, that costs a copy later.
+inline fn seen_now(edit m: Cage, r: u32):
+	edit g = m.kept.sums.room[room_of(r)]
+	if g.r == r: g.own = 0
+// Nothing goes behind it any more, whoever has it.
+inline fn grows_no_more(edit m: Cage, r: u32):
+	edit g = m.kept.sums.room[room_of(r)]
+	if g.r == r: g.r = 0
+inline fn has_room(m: Cage, r: u32) -> bool: return m.kept.sums.room[room_of(r)].r == r
+fn no_room_at_all(edit m: Cage):                        // from now on, and for whatever comes
+	m.kept.sums.stopped = 1
+	clear(edit m.kept.sums.room)
+
+// n characters from `at` on, which lie in the text s, as a view of it, or 0 if it can't be one. `every`: also if it would keep far more memory than it needs, for the tests.
+pub fn s_slice_new(edit m: Cage, s, plain at, plain n, plain w: u32, every: bool) -> u32:
+	let of = high_of(m.h, s, 2) if is_view(s) else s
+	if not every and n < count_of(m, of) / 2: return 0
+	// One that somebody still has bears its mark from the last collection. All that are made since then lie before `next`.
+	var next = m.kept.sums.next
+	while next < SLICES_SIZE and m.gc.marks[(SLICES_AT + next) >> 9] >> (next >> 3 & 63) & 1 != 0: next += 32
+	if next >= SLICES_SIZE:
+		m.kept.sums.next = next
+		return 0
+	m.kept.sums.next = next + 32
+	m.kept.sums.top = max(m.kept.sums.top, next + 32)
+	let r = SLICES_AT + next
+	m.h.b[r..+32] as Slice = Slice(hdr: w, len: n, first: overread(m.h.b[at..+8] as u64), data: at, of:)
+	return r
+// Before a collection: the marks of all views go, even if there is no new one, as the old ones lead to other texts.
+fn views_again(edit m: Cage):
+	clear(edit m.gc.marks[SLICES_AT >> 9..+((m.kept.sums.top + 511) >> 9)])
+	m.kept.sums.next = 0
+
+// A new text for n characters with `size` bytes in all. What is long isn't cleared first, but for what follows the last character in its word.
+fn roomy(edit m: Cage, n, w: u32, size: u64) -> u32:
+	let r = room(edit m, size) if size <= 8192 else s_more(edit m, size, false)
+	m.h.b[u64(r) + (7 + (u64(n) << w) & ~7)..+8] as u64 = 0
+	m.h.b[r..+8] as Hdr = Hdr(hdr: w, len: n)
+	return r
+fn put_all(edit m: Cage, r, from, w: u32, more: u32[]):      // one behind the other, from character `from` on
+	var at = from
+	for t in more:
+		write_part(edit m, r, at, w, t, 0, count_of(m, t))
+		at += count_of(m, t)
+// The same from byte `from` on, where 8 bytes behind the end are free, too, and become empty. So most pieces are a word or two.
+inline fn put_behind(edit m: Cage, r, plain from, w: u32, more: u32[]):
+	var to = from
+	for t in more:
+		let n = count_of(m, t) << w
+		if width(m, t) != w: spread(edit m.h, u64(r) + u64(to), t)
+		else if n > 64: m.h.b[u64(r) + u64(to)..+n] = m.h.b[u64(chars_at(m.h, t))..+n]
+		else:
+			let p = chars_at(m.h, t)
+			var i: u32 = 0
+			while true:
+				m.h.b[u64(r) + u64(to) + u64(i)..+8] as u64 = overread(m.h.b[u64(p) + u64(i)..+8] as u64)
+				i +%= 8
+				if i >= n: break
+		to += n
+	m.h.b[u64(r) + u64(to)..+8] as u64 = 0
+fn spread(edit heap: Heap, to: u64, t: u32):            // characters of a byte among those of two
+	let p = u64(chars_at(heap, t))
+	for i in 0..<high_of(heap, t, 0): heap.b[to + u64(i) * 2..+2] as u16 = u16(heap.b[p + i])
+
+// The texts one behind the other, or 0 if the first one doesn't stay where it is. That is for whoever calls to do. `texts` lies outside of the cage.
+pub fn s_str_over(edit m: Cage, texts: u32[], every: bool) -> u32: return put_over(edit m, texts[0], texts[1..<texts.len], every) if texts.len > 1 else 0
+pub fn s_over_two(edit m: Cage, s, t: u32, every: bool) -> u32: return put_over(edit m, s, [t], every)       // the same for two. That is nearly all of them
+inline fn put_over(edit m: Cage, s: u32, after: u32[], every: bool) -> u32:
+	let w = width(m, s) & 1
+	let len = count_of(m, s)
+	var more: u64 = 0
+	for t in after:
+		if width(m, t) > w: return 0                    // then all of it takes 16 bits
+		more += count_of(m, t)
+	if more == 0 or more > len or len + more > 1 << 28: return 0
+	let all = u32(len + more)
+	if not is_view(s): return over_first(edit m, s, after, all, every)
+	let v = m.h.b[s..+32] as Slice
+	let g = m.kept.sums.room[room_of(v.of)]
+	let had = count_of(m, v.of)
+	let end = u64(v.of) + 8 + (u64(had) << w)           // of all that is in there so far. Only behind its last character is room
+	if not (g.r == v.of and g.own == OVER and width(m, v.of) == w and u64(v.data) + (u64(len) << w) == end and end + (more << w) + 8 <= g.end): return over_anew(edit m, s, after, all, every)
+	let r = s_slice_new(edit m, s, v.data, all, w, every)
+	if r == 0: return 0
+	m.h.b[v.of..+8] as Hdr = Hdr(hdr: w, len: had + u32(more))
+	put_behind(edit m, v.of, 8 + (had << w), w, after)
+	return r
+fn over_first(edit m: Cage, s: u32, after: u32[], plain all: u32, every: bool) -> u32:        // the first time. Only what follows shows whether there is more to come
+	ships
+	if m.kept.sums.lately[(s >> 3 ^ s >> 9) & 63] == s: return over_anew(edit m, s, after, all, every)
+	let w = width(m, s) & 1
+	let r = blank(edit m, all, w)
+	write_part(edit m, r, 0, w, s, 0, count_of(m, s))
+	put_all(edit m, r, count_of(m, s), w, after)
+	m.kept.sums.lately[(r >> 3 ^ r >> 9) & 63] = r
+	return r
+fn over_anew(edit m: Cage, s: u32, after: u32[], plain all: u32, every: bool) -> u32:         // a text with as much room again behind it, and a view of that
+	ships
+	let w = width(m, s) & 1
+	let len = count_of(m, s)
+	let size = up8(8 + (u64(all) << w)) * 2
+	let r = roomy(edit m, all, w, size)
+	m.h.b[u64(r) + 8..+u64(len) << w] = m.h.b[u64(chars_at(m.h, s))..+u64(len) << w]
+	put_behind(edit m, r, 8 + (len << w), w, after)
+	if m.kept.sums.stopped == 0: m.kept.sums.room[room_of(r)] = Grow(r:, end: r + u32(size), own: OVER, big: 1)
+	let view = s_slice_new(edit m, r, r + 8, all, w, every)
+	return view if view != 0 else r
+
+// ---- laws
+
+// Whatever is put behind whichever of the texts so far: all of them say what they said before. steps: which text, and how much comes behind it.
+law all_stay_as_they_were(edit m: Cage, steps: u8[], wide: bool):
+	if steps.len > 12: return
+	clear(edit m.h.b[32768..+65536])
+	edit run = m.h.b[RUN..+248] as Run
+	run.top = 32768
+	run.end = 98304
+	m.gc.low = 8192
+	clear(edit m.kept.sums.room)
+	clear(edit m.kept.sums.lately)
+	m.kept.sums.next = 0
+	m.kept.sums.stopped = 0
+	clear(edit m.gc.marks[SLICES_AT >> 9..+16])
+	let first = blank(edit m, 16, u32(wide))
+	for i in 0..<16:
+		if wide: m.h.b[first + 8 + i * 2..+2] as u16 = u16(300 + i)
+		else: m.h.b[first + 8 + i] = u8(65 + i)
+	var texts: u32[+]
+	var said: u32[+]                                    // what each of them says, 80 places for each
+	texts.add(first)
+	for i in 0..<80: said.add(text_unit(m, first, i) if i < 16 else 0)
+	for x, i in steps:
+		let of = u32(x >> 4) % texts.len
+		let n = 1 + u32(x & 7)
+		let had = count_of(m, texts[of])
+		if had + n > 80: continue
+		let piece = blank(edit m, n, 0)
+		for j in 0..<n: m.h.b[piece + 8 + j] = u8(97 + i)
+		let sum_ = s_str_over(edit m, [texts[of], piece], true)
+		assert sum_ != 0
+		texts.add(sum_)
+		for j in 0..<80:
+			let was = said[of * 80 + j]
+			said.add(was if j < had else 97 + i if j < had + n else 0)
+	for t, i in texts:
+		var n: u32 = 0
+		while n < 80 and said[i * 80 + n] != 0: n += 1
+		assert count_of(m, t) == n and width(m, t) == u32(wide)
+		for j in 0..<n: assert text_unit(m, t, j) == said[i * 80 + j]
+		assert word(m.h, t, 1) == m.h.b[chars_at(m.h, t)..+8] as u64      // a view has its first word twice

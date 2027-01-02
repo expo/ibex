@@ -1,0 +1,18 @@
+// Fields and variables that held one built-in function, symbol, expression or error in training. With LATE they hold others
+const late = !!process.env.LATE, pick = (a, b) => late ? b : a; const S = Symbol("s"), Z = Symbol("z"), out = []; const say = (f) => { try { const x = f(); return typeof x === "symbol" ? x.toString() : Object.is(x, -0) ? "-0" : String(x); } catch (e) { return e.constructor.name; } };
+class Type { constructor(o) { this.identify = o.identify; this.sign = o.sign; this.re = o.re; this.err = o.err ?? null; this.max = o.max; this.make = o.make; } }
+const ident = (t, x) => t.identify(x), same = (t) => t.sign === S, desc = (t) => t.sign.description, test = (t, x) => t.re.test(x), exec = (t, x) => t.re.exec(x)?.[0], src = (t) => t.re.source, msg = (t) => t.err ? t.err.message : "none", cause = (t) => t.err instanceof TypeError, max = (t, a, b) => t.max(a, b), make = (t, x) => t.make(x), keyed = (t) => ({ [t.sign]: 1 })[S], name = (t) => t.identify.name, repl = (t, x) => x.replace(t.re, "-");
+const good = () => new Type({ identify: Array.isArray, sign: S, re: /b+/, err: new Error("e"), max: Math.max, make: String });
+class Own extends Error { get message() { return "own"; } }
+const others = [
+  { identify: Number.isNaN, sign: Z, re: /c/g, err: new TypeError("t"), max: Math.min, make: Number }, { identify: (x) => x, sign: "text", re: { test: () => "mine", exec: () => ["me"], source: "s" }, err: { message: 5 }, max: (a, b) => a - b, make: Symbol },
+  { identify: Array.isArray.bind(null), sign: Symbol.iterator, re: new RegExp("B", "iy"), err: new Own("x"), max: Math.atan2, make: Boolean }, { identify: Object.is, sign: undefined, re: null, err: undefined, max: undefined, make: class {} }, { identify: new Proxy(Array.isArray, {}), sign: S, re: /b+/u, err: new Error("z"), max: Math.hypot, make: BigInt },
+];
+const list = [good(), good()]; if (late) for (const o of others) list.push(new Type(o)); let sum = 0;
+for (let r = 0; r < 200; r++) for (const t of late && r > 100 ? list : [list[0], list[1]]) { if (t === list[0] || t === list[1]) sum += (ident(t, [r]) ? 1 : 0) + (same(t) ? 1 : 0) + desc(t).length + (test(t, "abbc") ? 1 : 0) + exec(t, "abbc").length + src(t).length + msg(t).length + (cause(t) ? 1 : 0) + max(t, r, 5) + make(t, r).length + keyed(t) + name(t).length + repl(t, "abbc").length; }
+for (const t of list) for (const f of [() => ident(t, [1]), () => ident(t, NaN), () => same(t), () => desc(t), () => test(t, "abbc"), () => test(t, "abbc"), () => exec(t, "abbc"), () => src(t), () => msg(t), () => cause(t), () => max(t, 1, 2), () => make(t, 65), () => keyed(t), () => name(t), () => repl(t, "abbc")]) out.push(say(f));
+// A call that has a function of the program and a built-in one, and a variable that is only ever a built-in
+const readers = [{ exec: () => null }, /x(y)/, { exec: (s) => [s] }]; let hits = 0; for (let r = 0; r < 90; r++) hits += readers[r % 3].exec("axyz")?.length ?? 0; let fn = pick(parseInt, parseFloat); const now = (x) => fn(x); for (let i = 0; i < 60; i++) hits += now("1.5"); if (late) { fn = (x) => x.length; hits += now("1.5"); }
+const table = new Map([["int", Number.isInteger], ["nan", Number.isNaN], ["arr", Array.isArray]]); for (let i = 0; i < 60; i++) for (const [k, g] of table) hits += g(i) ? k.length : 0; const was = Array.isArray; if (late) Array.isArray = () => "patched"; out.push(say(() => Array.isArray([])), say(() => ident(list[0], [])), was === list[0].identify); Array.isArray = was;
+if (late) { RegExp.prototype.test = () => "patched"; out.push(say(() => test(list[0], "abbc"))); Error.prototype.extra = 1; out.push(list[0].err.extra, say(() => { list[0].err.message = 7; return msg(list[0]); })); }
+console.log(sum, hits, out.join());

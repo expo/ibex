@@ -1,0 +1,941 @@
+// Map, Set, WeakMap, WeakSet, WeakRef and FinalizationRegistry, and the table behind them and behind objects that compiled programs use as dictionaries.
+//
+// **The table** is struct Map in maps.h and `Dict` here: entries in the order in which their keys came, with holes where some were taken out. With room for more than 8, a table of places by
+// hash follows the entries. They are in the object itself at first and later in a store of their own, with a head of 16 bytes. Compiled programs look into all of that themselves, so
+// maps.h has to say the same.
+//
+// **Whatever goes over a table** remembers which entries it is in, and the 8 bytes in front of those are the link: where they went (`slot` in the object, with the lowest bit set if all were
+// taken out), and how much room was here (`inner`), or, before they went, whether something may be going over them. So an entry never moves while it stays where it is, and only `resize`
+// leaves the holes out.
+//
+// **Who holds what.** What a program calls finds `self` and its arguments held. Making things, looking for a key, adding and growing never collect. So only the functions marked "runs the
+// program" hold anything.
+// What C holds is said in each function, and not up here: compiled programs call those that never collect, such as `get`, with values that nobody holds (Q_ANY in maps_doors.c).
+use cage
+use heap
+use dict
+use props
+use loop
+use names
+use runtime
+use iter as i
+use console
+use big
+
+const TRUE: u64 = TAGB | 1
+const FALSE: u64 = TAGB
+const HEAD: u32 = 16                                    // of a store: `Apart`
+const MOST: u32 = 1 << 27                               // entries
+
+// **What leads to what.** A `Table` leads to a `Dict`, `Entries` to one `Ent` behind the other, a `Str` to `Letters`, a `BigInt` to a `Big`, an `i_Iter` to an `i_Over`. Each of them is made where
+// something was asked what it is, where it was just made, or where C or a compiled program hands over what is known to be one. All zeros is none. Counts, hashes and places in a table are numbers.
+inline fn dict(heap: Heap, t: Table) -> Dict: return heap.b[t.at..+32] as Dict
+// at: what `find` or a step gave, so there is one. (With an end, `Ent[]`, each `get` takes 12 instructions more.)
+inline fn entry_in(heap: Heap, t: Table, at: u32) -> Ent: return ent_at(heap, dict(heap, t).data, at)
+// And one that whoever asks has counted. It can't be a list with an end where a table can be the largest there is: a piece has less than 2^31 bytes, and that one has `MOST` * 16.
+inline fn ent_at(heap: Heap, data: Entries, at: u32) -> Ent: return heap.b[data.at +% at *% 16..+16] as Ent
+inline fn set_val(edit heap: Heap, t: Table, at: u32, x: u64):
+	edit e = heap.b[dict(heap, t).data.at +% at *% 16..+16] as Ent
+	e.val = x
+inline fn key_at(heap: Heap, data: Entries, at: u32) -> u64:
+	read e = heap.b[data.at +% at *% 16..+16] as Ent
+	return e.key
+inline fn its_link(heap: Heap, data: Entries) -> Link: return heap.b[data.at -% 8..+8] as Link
+inline fn set_link(edit heap: Heap, data: Entries, l: Link):
+	edit was = heap.b[data.at -% 8..+8] as Link
+	was = l
+
+// ---- keys
+
+inline fn normal(key: u64) -> u64: return 0 if key == 0x8000000000000000 else key       // -0 is 0. All NaN are one already
+sum What: Word(s: Str), Large(b: BigInt), Itself        // what a key is: a text, a big integer, or something that is only equal to itself
+inline fn what_is(heap: Heap, key: u64) -> What:
+	if is_obj(key):
+		let hdr = header(heap, at_of(key))
+		if guess(hdr < 2): return What.Word(s: Str(at: at_of(key)))       // `guess`, or Clang asks for 0, 1 and 29 at once, with 8 instructions
+		if hdr == G_BIG: return What.Large(b: BigInt(at: at_of(key)))
+	return What.Itself
+inline fn letters(heap: Heap, s: Str) -> Letters: return overread(heap.b[s.at..+24] as Letters)
+inline fn bytes_of(h: Hdr) -> u32: return h.len <<% h.hdr    // of a text
+
+// The hash of a text is that of its words, and what is left of the last one is 0. A text that is no view has zeros there anyway.
+pub fn s_text_hash(edit m: Cage, s: u32) -> u32:        // for compiled code
+	took(edit m, count_of(m, s))
+	return long_hash(m.h, Str(at: s))
+fn long_hash(heap: Heap, s: Str) -> u32:
+	var left = bytes_of(letters(heap, s).h)
+	var at = chars_at(heap, s.at)
+	var h: u32 = 0
+	while left >= 8:
+		h = crc32c(h, heap.b[at..+8] as u64)
+		at +%= 8
+		left -= 8
+	return crc32c(h, overread(heap.b[at..+8] as u64) & (u64(1) <<% (left * 8)) -% 1) if left > 0 else h
+inline fn text_hash(heap: Heap, s: Str) -> u32:         // most are short. Both words are read, as nobody can guess which of two lengths it is
+	let l = letters(heap, s)
+	let n = bytes_of(l.h)
+	if n > 16 or s.at -% SLICES_AT < SLICES_SIZE: return long_hash(heap, s)
+	let one = crc32c(0, l.first)
+	let two = crc32c(one, l.second)
+	return two if n > 8 else one if n > 0 else 0
+pub fn s_big_hash(heap: Heap, r: u32) -> u32: return big_hash(heap, BigInt(at: r))
+fn big_hash(heap: Heap, b: BigInt) -> u32:
+	let o = heap.b[b.at..+16] as Big
+	var h = crc32c(1, u32(o.neg != 0))
+	for j in 0..<o.len: h = crc32c(h, big_at(heap, b.at, j))
+	return h
+inline fn key_hash(heap: Heap, key: u64) -> u32:
+	match what_is(heap, key):
+		Word(s): return text_hash(heap, s)
+		Large(b): return big_hash(heap, b)
+		Itself: return hash_of(key)
+
+// Whether two texts of `n` bytes that begin with the same 8 are the same.
+inline fn same_rest(heap: Heap, a, b: Str, n: u32) -> bool:
+	let p = u64(chars_at(heap, a.at))
+	let q = u64(chars_at(heap, b.at))
+	if n <= 16: return heap.b[p + n - 8..+8] as u64 == heap.b[q + n - 8..+8] as u64
+	return heap.b[p + 8..+n - 8] == heap.b[q + 8..+n - 8]
+record Sought: head, first: u64, n: u32                 // of a text that is looked for: both halves of its `Hdr` at once, what comes after that, which nearly always tells, and how many bytes it has
+inline fn sought(heap: Heap, s: Str) -> Sought:
+	let l = letters(heap, s)
+	read head = l.h as u64
+	return Sought(head:, first: l.first, n: bytes_of(l.h))
+inline fn is_same_text(heap: Heap, key: u64, s: Str, own: Sought) -> bool:        // own: `sought` of s
+	if not is_obj(key): return false
+	let k = overread(heap.b[at_of(key)..+24] as Letters)       // or of something else, but nothing else begins as a text does
+	read head = k.h as u64
+	return head == own.head and k.first == own.first and (own.n <= 8 or same_rest(heap, Str(at: at_of(key)), s, own.n))
+inline fn same_str(heap: Heap, key: u64, s: Str) -> bool: return is_same_text(heap, key, s, sought(heap, s))
+inline fn is_same_big(m: Cage, key: u64, b: BigInt) -> bool:
+	match what_is(m.h, key):
+		Large(k): return s_big_eq(m, k.at, b.at)
+		_: return false
+
+// ---- finding
+
+inline fn places(data: Entries, cap: u32) -> Places: return Places(at: data.at +% cap *% 16, mask: cap *% 2 -% 1)
+inline fn there(heap: Heap, p: Places, place: u32) -> u32: return heap.b[p.at +% place *% 4..+4] as u32 -% 1        // the number of the entry, or NONE
+
+// The number of the entry with this key, or NONE. `h` becomes the hash if there is a table of places: `append` wants it.
+inline fn locate(m: Cage, t: Table, key: u64, edit h: u32) -> u32:
+	match what_is(m.h, key):
+		Word(s): return locate_text(m.h, t, s, edit h)
+		Large(b): return locate_big(m, t, b, edit h)
+		Itself: return locate_same(m.h, t, key, edit h)
+inline fn locate_same(heap: Heap, t: Table, key: u64, edit h: u32) -> u32:     // for what is only equal to itself
+	read o = heap.b[t.at..+32] as Dict
+	if o.cap <= 8:
+		read es = heap.b[o.data.at..+128] as Ent[8]
+		for e, at in es[0..<o.len]:
+			if e.key == key: return at
+		return NONE
+	h = hash_of(key)
+	let table = places(o.data, o.cap)
+	var place = h & table.mask
+	while true:
+		let at = there(heap, table, place)
+		if at == NONE: return NONE
+		if key_at(heap, o.data, at) == key: return at
+		place = place +% 1 & table.mask
+fn locate_text(heap: Heap, t: Table, s: Str, edit h: u32) -> u32:
+	read o = heap.b[t.at..+32] as Dict
+	if o.cap <= 8:
+		read es = heap.b[o.data.at..+128] as Ent[8]
+		for e, at in es[0..<o.len]:
+			if e.key == TAGR | u64(s.at): return at
+		return text_from(heap, t, s, 0)
+	h = text_hash(heap, s)
+	return text_from(heap, t, s, h & o.cap *% 2 -% 1)
+inline fn text_from(heap: Heap, t: Table, s: Str, from: u32) -> u32:   // from: which entry comes first, or with a table of places which place
+	read o = heap.b[t.at..+32] as Dict
+	let key = TAGR | u64(s.at)
+	let own = sought(heap, s)
+	if o.cap <= 8:
+		read es = heap.b[o.data.at..+128] as Ent[8]
+		for e, i in es[from..<o.len]:
+			if is_same_text(heap, e.key, s, own): return from + i
+		return NONE
+	let table = places(o.data, o.cap)
+	var place = from
+	while true:
+		let at = there(heap, table, place)
+		if at == NONE: return NONE
+		let k = key_at(heap, o.data, at)
+		if k == key or is_same_text(heap, k, s, own): return at
+		place = place +% 1 & table.mask
+pub fn s_find_text(edit m: Cage, t, s, from: u32) -> i64:
+	took(edit m, count_of(m, s))
+	return number_or(text_from(m.h, Table(at: t), Str(at: s), from))
+inline fn number_or(at: u32) -> i64: return i64(at) if at != NONE else -1      // as C has it
+fn locate_big(m: Cage, t: Table, b: BigInt, edit h: u32) -> u32:
+	read o = m.h.b[t.at..+32] as Dict
+	if o.cap <= 8:
+		read es = m.h.b[o.data.at..+128] as Ent[8]
+		for e, at in es[0..<o.len]:
+			if is_same_big(m, e.key, b): return at
+		return NONE
+	h = big_hash(m.h, b)
+	let table = places(o.data, o.cap)
+	var place = h & table.mask
+	while true:
+		let at = there(m.h, table, place)
+		if at == NONE or is_same_big(m, key_at(m.h, o.data, at), b): return at
+		place = place +% 1 & table.mask
+inline fn find(m: Cage, t: Table, key: u64) -> u32:     // key: as a program has it, also -0
+	var h: u32
+	return locate(m, t, normal(key), edit h)
+pub fn s_find_big(m: Cage, t, r: u32) -> i64:
+	var h: u32
+	return number_or(locate_big(m, Table(at: t), BigInt(at: r), edit h))
+
+// ---- making and growing
+
+inline fn cap_for(n: u64) -> u32:                       // the least power of two that has room for n, from 4 on
+	var cap: u32 = 4
+	while cap < n and cap < 0x80000000: cap *%= 2
+	return cap
+// Room for a table behind `head` bytes. Of a large one only the places are cleared: an entry is written before it counts, and nobody looks at those that don't.
+inline fn area(edit m: Cage, head, cap: u32) -> u32:
+	let size = head + map_bytes(cap)
+	return room(edit m, size) if size <= 8192 else large_area(edit m, head, cap, size)
+fn large_area(edit m: Cage, head, cap: u32, size: u64) -> u32:
+	ships
+	read run = m.h.b[RUN..+248] as Run
+	let ever = run.hw
+	let p = u64(s_more(edit m, size, false))
+	if p < ever:                                        // nothing was ever behind that, and there it is all zeros
+		clear(edit m.h.b[p..+u64(head)])
+		clear(edit m.h.b[p + head + u64(cap) * 16..+u64(cap) * 8])
+	return u32(p)
+pub fn s_map_new(edit m: Cage, hdr, cap: u32) -> u32: return map_new(edit m, hdr, cap).at
+fn map_new(edit m: Cage, hdr, cap: u32) -> Table:
+	let t = area(edit m, 32, cap)
+	edit o = m.h.b[t..+32] as Dict
+	o = Dict(hdr:, len: 0, cap:, data: Entries(at: t +% 32), live: 0, proto: 0, slot: 0, inner: 0)
+	return Table(at: t)
+fn store_new(edit m: Cage, cap: u32) -> Entries:        // a store, or rather where its entries begin
+	let p = area(edit m, HEAD, cap)
+	edit s = m.h.b[p..+16] as Apart
+	s.hdr = STORE
+	s.cap = cap
+	return Entries(at: p +% HEAD)
+
+inline fn link(edit heap: Heap, table: Places, h, at: u32):     // the entry can be found there from now on
+	var place = h & table.mask
+	while there(heap, table, place) != NONE: place = place +% 1 & table.mask
+	edit x = heap.b[table.at +% place *% 4..+4] as u32
+	x = at +% 1
+// Lays n entries out anew, without the holes, and says how many there are.
+fn relay(edit heap: Heap, from: Entries, n: u32, to: Entries, cap: u32) -> u32:
+	let table = places(to, cap)
+	edit new = heap.b[to.at..+u64(min(n, cap)) * 16] as Ent[]        // memory has no room for two of the largest, so this is a piece
+	var all: u32 = 0
+	for at in 0..<n:
+		let e = ent_at(heap, from, at)
+		if e.key == HOLE: continue
+		new[all] = e
+		if cap > 8: link(edit heap, table, key_hash(heap, e.key), all)
+		all +%= 1
+	return all
+fn resize(edit m: Cage, t: Table, cap: u32):
+	ships
+	if cap > MOST:
+		let _ = no_memory()
+		return
+	let o = dict(m.h, t)
+	let to = store_new(edit m, cap)
+	let n = relay(edit m.h, o.data, o.len, to, cap)
+	// What goes over the old ones will come here, and that has to be known when all are taken out.
+	set_link(edit m.h, to, Link(to: 0, cap: u32(its_link(m.h, o.data).cap != 0)))
+	set_link(edit m.h, o.data, Link(to: to.at, cap: o.cap))
+	edit x = m.h.b[t.at..+32] as Dict
+	x.len = n
+	x.cap = cap
+	x.data = to
+// Room for more. After it there is room for at least as many as there are now, so each entry is laid out anew once for each that comes, however many come and go. A table that is mostly holes gets smaller.
+pub fn s_map_room(edit m: Cage, t: u32): map_room(edit m, Table(at: t))
+fn map_room(edit m: Cage, t: Table):
+	let cap = dict(m.h, t).cap
+	let n = dict(m.h, t).live
+	if cap <= 8: resize(edit m, t, max(cap * 2, 4) if n * 4 > cap * 3 else cap)
+	else:
+		var to = max(cap_for(u64(n) * 2), 16)
+		// One that takes much of the memory there is only gets larger when a quarter of it wouldn't be free. A weak one is full of what has gone by the next collection.
+		if to > cap and u64(n) * 4 <= u64(cap) * 3 and is_much(m, to): to = cap
+		if to > cap: to = likely(edit m, t, cap)
+		resize(edit m, t, to if to <= cap * 2 or not is_much(m, to) else cap * 2)
+inline fn is_much(m: Cage, cap: u32) -> bool:          // does a table for so many take a large part of all memory?
+	read run = m.h.b[RUN..+248] as Run
+	return map_bytes(cap) > run.cap / 16
+// Maps of one kind mostly come from the same place in the program and get about as large as each other. So one that grows gets what the last one that grew has needed until now, as `known` of the kind
+// says, which has no other use there. That one says itself how large it has become. If it is gone, nothing is lost: at worst another object lies there. At most 128 times as much is given at once, and
+// then the last one still counts for the same table, but no more for the next: for that one it is this one. So a large one makes a single small one large, and not all that come after it.
+fn likely(edit m: Cage, t: Table, cap: u32) -> u32:
+	let h = dict(m.h, t).hdr
+	edit k = m.kinds[h & 0xfffff]
+	if k.what != K_MAP and k.what != K_SET: return cap * 2
+	let other = u32(k.known >> 32)                      // which one was given 128 times as much, or 0
+	let last = other if other != 0 and other != t.at else u32(k.known & LOW)     // a number and no `Table`: whatever lies there by now, or nothing yet
+	k.known = u64(t.at)
+	let o = overread(m.h.b[last..+32] as Dict)
+	if last == t.at or o.hdr != h or o.len > o.cap: return cap * 2
+	let most = u64(cap) * 128
+	if o.len > most: k.known = u64(t.at) << 32 | u64(last)
+	return cap_for(max(u64(cap) * 2, min(u64(o.len), most)))
+
+// Adds a key that isn't there. h: what `locate` made of it.
+inline fn append(edit m: Cage, t: Table, key, x: u64, h: u32):
+	var sum = h
+	if guess(dict(m.h, t).len == dict(m.h, t).cap):
+		map_room(edit m, t)
+		sum = key_hash(m.h, key)
+	edit o = m.h.b[t.at..+32] as Dict
+	let at = o.len
+	let cap = o.cap
+	let data = o.data
+	o.len = at +% 1
+	o.live +%= 1
+	edit e = m.h.b[data.at +% at *% 16..+16] as Ent
+	e = Ent(key:, val: x)
+	if cap > 8: link(edit m.h, places(data, cap), sum, at)
+fn add(edit m: Cage, t: Table, key, x: u64): append(edit m, t, key, x, key_hash(m.h, key))
+fn map_set(edit m: Cage, table: Table, key, x: u64):    // what `set` does, for a key of any kind
+	let t = table                                       // C gets the place of a record, and would ask it again for its number after each write to the heap: 4 instructions in each `set`
+	let k = normal(key)
+	var h: u32
+	let at = locate(m, t, k, edit h)
+	if at == NONE: append(edit m, t, k, x, h)
+	else: set_val(edit m.h, t, at, x)
+fn set_add(edit m: Cage, table: Table, key: u64):       // and what `add` does
+	let t = table
+	let k = normal(key)
+	var h: u32
+	if locate(m, t, k, edit h) == NONE: append(edit m, t, k, k, h)
+
+fn take_out(edit m: Cage, t: Table, at: u32) -> bool:   // at: what `find` gave
+	if at == NONE: return false
+	edit e = m.h.b[dict(m.h, t).data.at +% at *% 16..+16] as Ent
+	e = Ent(key: HOLE, val: UNDEFINED)
+	edit o = m.h.b[t.at..+32] as Dict
+	o.live -%= 1
+	return true
+pub fn s_map_clear(edit m: Cage, t: u32): map_clear(edit m, Table(at: t))
+fn map_clear(edit m: Cage, t: Table):
+	let o = dict(m.h, t)
+	if o.len == 0: return
+	took(edit m, o.cap)
+	var data = o.data
+	if its_link(m.h, o.data).cap != 0:                   // something may be going over it
+		data = store_new(edit m, o.cap)
+		set_link(edit m.h, data, Link(to: 0, cap: 1))
+		set_link(edit m.h, o.data, Link(to: data.at | 1, cap: o.cap))
+	else if o.cap > 8: clear(edit m.h.b[u64(data.at) + u64(o.cap) * 16..+u64(o.cap) * 8])
+	edit x = m.h.b[t.at..+32] as Dict
+	x.len = 0
+	x.live = 0
+	x.data = data
+// All that another table has, for one that has nothing yet.
+fn take_all(edit m: Cage, t, from: Table):
+	ships
+	let o = dict(m.h, from)
+	took(edit m, o.len)
+	if dict(m.h, t).cap < o.live: resize(edit m, t, cap_for(u64(o.live)))
+	let to = dict(m.h, t).data
+	let cap = dict(m.h, t).cap
+	if o.live == o.len and o.cap == cap:                // then it is the same table
+		copy_pairs(edit m.h, o.data.at, to.at, o.len)
+		if cap > 8: copy_pairs(edit m.h, places(o.data, cap).at, places(to, cap).at, cap / 2)
+	else:
+		let _ = relay(edit m.h, o.data, o.len, to, cap)
+	edit x = m.h.b[t.at..+32] as Dict
+	x.len = o.live
+	x.live = o.live
+fn copy_pairs(edit heap: Heap, from, to, n: u32):       // of words: entries, or four places each
+	for j in 0..<n:
+		let two = heap.b[from +% j *% 16..+16] as u64[2]
+		edit x = heap.b[to +% j *% 16..+16] as u64[2]
+		x = two
+fn copy_of(edit m: Cage, from: Table, more: u32) -> Table:     // as a new Set, with room for `more`
+	let t = map_new(edit m, G_SET, cap_for(u64(dict(m.h, from).live) + more))
+	take_all(edit m, t, from)
+	return t
+
+// ---- dictionaries of compiled programs: tables whose keys are names. Those that are whole numbers come first, in order
+
+pub fn s_dict_add(edit m: Cage, d, s: u32, x: u64):     // a name that isn't there
+	let t = Table(at: d)
+	if dict(m.h, t).len == dict(m.h, t).cap: map_room(edit m, t)
+	let n = name_key(m, s)
+	let o = dict(m.h, t)
+	var at = o.len
+	if n != text_at(s):                                 // a number. Its place is behind the last one that is less, which mostly is the last of all
+		var from = 0
+		var half = at -% 1
+		while from < at:
+			var i = half
+			while i < at and key_at(m.h, o.data, i) == HOLE: i += 1
+			if i < at and is_less(m, key_at(m.h, o.data, i), n): from = i + 1
+			else: at = half
+			half = (from + at) / 2
+		while at < o.len and key_at(m.h, o.data, at) == HOLE: at += 1
+	edit w = m.h.b[t.at..+32] as Dict
+	w.proto |= u32(1) << (s >> 3 & 31) if s < m.gc.low else NONE        // which names were ever put in: `never_had` in maps.h
+	if at == o.len: return add(edit m, t, text_at(s), x)
+	put_between(edit m.h, t, at, text_at(s), x)
+inline fn is_less(m: Cage, k, n: u64) -> bool:          // whether the name k is a number, and less than n
+	let y = name_key(m, at_of(k))
+	return y != k and y < n
+// Puts an entry in front of entry `at`. There is room for it. All behind it move by one, and so do their numbers in the table of places.
+fn put_between(edit heap: Heap, t: Table, at: u32, key, x: u64):
+	edit o = heap.b[t.at..+32] as Dict
+	let end = o.len
+	let cap = o.cap
+	let data = o.data
+	o.len +%= 1
+	o.live +%= 1
+	edit es = heap.b[data.at..+u64(cap) * 16] as Ent[]  // a dictionary only grows to twice its size, and so never to `MOST`
+	for i in 0..<end - at: es[end - i] = es[end - 1 - i]
+	es[at] = Ent(key:, val: x)
+	if cap <= 8: return
+	for edit p in heap.b[u64(data.at) + u64(cap) * 16..+u64(cap) * 8] as u32[]: p +%= u32(p > at)
+	link(edit heap, places(data, cap), key_hash(heap, key), at)
+law all_found_behind_it(edit h: Heap, keys: u8[], plain at: u32, big: bool):   // no two alike. A key of 13 modulo 16 has been taken out
+	let cap: u32 = 16 if big else 8
+	if keys.len >= cap or at > keys.len: return
+	let t = Table(at: 4096)
+	h.b[4096..+32] as Dict = Dict(hdr: 0, len: keys.len, cap:, data: Entries(at: 4128), live: keys.len, proto: 0, slot: 0, inner: 0)
+	clear(edit h.b[4128 + u64(cap) * 16..+u64(cap) * 8])
+	for k, i in keys:
+		let key = bits(f64(u32(k) * 16 + i))
+		h.b[4128 + i * 16..+16] as Ent = Ent(key:, val: bits(f64(i)))
+		if big: link(edit h, places(Entries(at: 4128), cap), key_hash(h, key), i)
+		if k & 15 == 13: h.b[4128 + i * 16..+8] as u64 = HOLE
+	let end = 4128 + u64(cap) * (24 if big else 16)
+	h.b[end..+8] as u64 = NULL                          // whatever lies behind it stays
+	put_between(edit h, t, at, bits(-1.0), UNDEFINED)
+	assert h.b[end..+8] as u64 == NULL and dict(h, t).len == keys.len + 1 and dict(h, t).live == keys.len + 1
+	var hash: u32
+	assert locate_same(h, t, bits(-1.0), edit hash) == at and ent_at(h, Entries(at: 4128), at).val == UNDEFINED
+	assert locate_same(h, t, bits(-2.0), edit hash) == NONE
+	for k, i in keys:
+		let now = locate_same(h, t, bits(f64(u32(k) * 16 + i)), edit hash)
+		assert now == (NONE if k & 15 == 13 else i + u32(i >= at))
+		assert ent_at(h, Entries(at: 4128), i + u32(i >= at)).val == bits(f64(i))
+// All that another dictionary has, for one that has nothing yet. False if there is something, or nothing to copy.
+pub fn s_dict_all(edit m: Cage, d, from: u32) -> bool:
+	let t = Table(at: d)
+	let all = Table(at: from)
+	if dict(m.h, t).len != 0 or dict(m.h, all).live == 0: return false
+	take_all(edit m, t, all)
+	edit o = m.h.b[t.at..+32] as Dict
+	o.proto = dict(m.h, all).proto
+	return true
+
+// ---- going over a table that changes
+
+// Where the holes end that begin at `from`. The first of them remembers that: no hole is ever filled, so it stays right until the entries are laid out anew. Else a cache whose oldest entry goes
+// first would be asked for that one through all holes in front of it, each time.
+fn past_holes(edit heap: Heap, data: Entries, n, from: u32) -> u32:
+	ships
+	var at = from
+	while at < n and key_at(heap, data, at) == HOLE:
+		let x = ent_at(heap, data, at).val
+		at = max(at_of(x), at +% 1) if number(x) else at +% 1
+	if at != from:
+		edit first = heap.b[data.at +% from *% 16..+16] as Ent
+		first.val = u64(at)                             // for the collector this is a number, too
+	return at
+pub fn s_past_holes(edit m: Cage, data, n, from: u32) -> u32: return past_holes(edit m.h, Entries(at: data), n, from)
+// The place among the entries of today for place `at` in entries that have moved: behind those that were before it and are still there.
+pub fn s_map_moved(edit m: Cage, t, data: u32, at: i64) -> i64: return moved(edit m, Table(at: t), Entries(at: data), at)
+fn moved(edit m: Cage, t: Table, data: Entries, at: i64) -> i64:
+	let now = dict(m.h, t).data
+	var d = data
+	var place = at
+	while d != now:
+		let l = its_link(m.h, d)
+		var all: i64 = 0
+		if l.to & 1 == 0:
+			for i in 0..<u32(place): all += i64(key_at(m.h, d, i) != HOLE)
+		place = all
+		d = Entries(at: l.to & 0xfffffffe)
+	edit here = m.h.b[now.at -% 8..+8] as Link
+	here.cap = 1
+	return place
+// The same for an iterator: afterwards it is where the entries lie today, and at none that was taken out.
+pub fn s_it_find(edit m: Cage, t: u32):
+	ships                                               // this is rare, and whoever takes a step stays short
+	let it = m.h.b[t..+16] as i_Over
+	let map = dict(m.h, it.map)
+	var at = it.pos
+	if at != NONE:
+		if map.data != it.data: at = u32(moved(edit m, it.map, it.data, i64(at)))
+		at = past_holes(edit m.h, map.data, map.len, at)
+	edit now = m.h.b[t..+16] as i_Over
+	now.pos = at
+	now.data = map.data
+
+// ---- who is asked
+
+// Whether something is a Map, a Set or one of the weak ones, as hdr says: G_MAP, G_SET, G_WMAP or G_WSET. Only here a number becomes a `Table` because of what lies there.
+// The plain ones have that number themselves. A compiled program has kinds of its own for a Map and a Set, from KIND0 on. 0, no object, is none of them.
+fn table_of(m: Cage, r, hdr: u32) -> Table or No:
+	let h = header(m.h, r)
+	return Table(at: r) if h == hdr or hdr <= G_SET and h >= KIND0 and h != STORE and layout(m, h).what == (K_MAP if hdr == G_MAP else K_SET) else No.No
+inline fn plain_table(heap: Heap, x: u64, hdr: u32) -> Table or No: return Table(at: at_of(x)) if is_obj(x) and header(heap, at_of(x)) == hdr else No.No     // only for the quick way of a value: who gets a no asks the one above
+inline fn is_set(m: Cage, t: Table) -> bool: return layout(m, dict(m.h, t).hdr).what == K_SET
+inline fn receiver(edit m: Cage, self: u64, hdr: u32, name: u8[]) -> Table or Thrown:
+	let t = plain_table(m.h, self, hdr) else: return receiver_far(edit m, self, hdr, name)
+	return t
+fn receiver_far(edit m: Cage, self: u64, hdr: u32, name: u8[]) -> Table or Thrown:
+	ships
+	let r = body(edit m, self)
+	let t = table_of(m, r, hdr) else: return wrong(edit m, name, self)
+	return t
+fn wrong(edit m: Cage, name: u8[], self: u64) -> Thrown:
+	return fail_at(edit m, said("TypeError: Method ", name, " called on incompatible receiver "), self, "")
+fn said(a, b, c: u8[]) -> u8[+]:
+	var text: u8[+]
+	text.add_all(a)
+	text.add_all(b)
+	text.add_all(c)
+	return text
+inline fn finished(edit m: Cage, r: u32, made: u64) -> u64: return text_at(r) if made == 0 else as_made(edit m, text_at(r), made)
+
+// ---- Map and Set
+
+pub fn s_m_get(edit m: Cage, self, key: u64) -> u64 or Thrown:
+	let t = try receiver(edit m, self, G_MAP, "Map.prototype.get")
+	let at = find(m, t, key)
+	return entry_in(m.h, t, at).val if at != NONE else UNDEFINED
+pub fn s_m_has(edit m: Cage, self, key: u64) -> u64 or Thrown:
+	let t = try receiver(edit m, self, G_MAP, "Map.prototype.has")
+	return truth(find(m, t, key) != NONE)
+pub fn s_m_set(edit m: Cage, self, key, x: u64) -> u64 or Thrown:
+	let t = try receiver(edit m, self, G_MAP, "Map.prototype.set")
+	if dict(m.h, t).hdr >= KIND0: widen(edit m, t.at, normal(key), x)
+	map_set(edit m, t, key, x)
+	return self
+pub fn s_m_delete(edit m: Cage, self, key: u64) -> u64 or Thrown:
+	let t = try receiver(edit m, self, G_MAP, "Map.prototype.delete")
+	return truth(take_out(edit m, t, find(m, t, key)))
+pub fn s_s_has(edit m: Cage, self, key: u64) -> u64 or Thrown:
+	let t = try receiver(edit m, self, G_SET, "Set.prototype.has")
+	return truth(find(m, t, key) != NONE)
+pub fn s_s_add(edit m: Cage, self, key: u64) -> u64 or Thrown:
+	let t = try receiver(edit m, self, G_SET, "Set.prototype.add")
+	if dict(m.h, t).hdr >= KIND0: widen(edit m, t.at, normal(key), normal(key))
+	set_add(edit m, t, key)
+	return self
+pub fn s_s_delete(edit m: Cage, self, key: u64) -> u64 or Thrown:
+	let t = try receiver(edit m, self, G_SET, "Set.prototype.delete")
+	return truth(take_out(edit m, t, find(m, t, key)))
+// The next three are for both. set: whether a Set is asked.
+pub fn s_table_clear(edit m: Cage, self: u64, set: bool) -> u64 or Thrown:
+	let t = try either(edit m, self, set, "Map.prototype.clear", "Set.prototype.clear")
+	map_clear(edit m, t)
+	return UNDEFINED
+pub fn s_table_size(edit m: Cage, self: u64, set: bool) -> u64 or Thrown:
+	let t = try either(edit m, self, set, "get Map.prototype.size", "get Set.prototype.size")
+	return bits(f64(dict(m.h, t).live))
+pub fn s_walk(edit m: Cage, self: u64, set: bool, how: u32, made: u64) -> u64 or Thrown:         // how: 0 keys, 1 values, 2 both
+	let t = try either(edit m, self, set, "Map.prototype.entries" if how == 2 else "Map.prototype.values" if how == 1 else "Map.prototype.keys", "Set.prototype.entries" if how == 2 else "Set.prototype.values")
+	return finished(edit m, i_over_map(edit m, t.at, how), made)
+inline fn either(edit m: Cage, self: u64, set: bool, of_map, of_set: u8[]) -> Table or Thrown:
+	return receiver(edit m, self, G_SET, of_set) if set else receiver(edit m, self, G_MAP, of_map)
+
+pub fn s_for_all(edit m: Cage, self: u64, set: bool, f, to: u64) -> u64 or Thrown:       // forEach
+	held self, f, to
+	let t = try either(edit m, self, set, "Map.prototype.forEach", "Set.prototype.forEach")
+	return s_each_in(edit m, self, f, to, text_at(i_over_map(edit m, t.at, 2)))
+// The rest of it, from where an iterator over the entries is. Compiled programs call this, too.
+pub fn s_each_in(edit m: Cage, self, f, to, it: u64) -> u64 or Thrown:
+	held self, f, to                                    // a compiled program has all three among its roots, also a function that it makes in the call
+	try each_in(edit m, self, f, to, i_Iter(at: ref(it)))
+	return UNDEFINED
+fn each_in(edit m: Cage, self, f, to: u64, it: i_Iter) -> bool or Thrown:         // runs the program
+	if not callable(m, f): return fail_kind(edit m, "TypeError: ", f, " is not a function")
+	let table = (m.h.b[it.at..+16] as i_Over).map
+	let set = is_set(m, table)
+	var g: Caller                                      // the compiled copy of f, which is asked for once
+	with m.hold(text_at(it.at)):                        // and that leads to the table
+		let at = at_of(m.held())                        // here lies what f is given
+		with m.hold(UNDEFINED), m.hold(UNDEFINED), m.hold(UNDEFINED):
+			while true:
+				let n = i_s_it_step(edit m, it.at)
+				let t = table held by it                // the step writes into `it`, but an iterator never gets another table
+				if n >= dict(m.h, t).len: return true
+				let e = entry_in(m.h, t, n)
+				edit args = m.h.b[at..+24] as u64[3]
+				args = [e.key if set else e.val, e.key, self]
+				if to == UNDEFINED:
+					let _ = call_there(edit m, edit g, f, UNDEFINED, 3, at)
+				else:
+					let _ = try call(edit m, f, to, [e.key if set else e.val, e.key, self])
+				if threw(m): return Thrown.Thrown
+
+// ---- new ones
+
+// hdr: G_MAP, G_SET, G_WMAP or G_WSET.
+pub fn s_new_table(edit m: Cage, plain hdr: u32, from, plain made: u64) -> u64 or Thrown:         // made: where the program's tables say what is expected here
+	held from
+	if nothing(from) and usual(edit m, new_target(m)): return finished(edit m, map_new(edit m, hdr, 4).at, made)        // most begin with nothing
+	let t = try new_table(edit m, hdr, from)
+	return finished(edit m, t.at, made)
+// Whether this is `new Map` itself, and no class that extends it: what that has as its prototype never changes.
+inline fn usual(edit m: Cage, newt: u64) -> bool:
+	read w = m.h.b[WORLD..+48] as World
+	let f = w.fn                                        // the function that runs. Compiled programs can say its name by a place that leads to it
+	return header(m.h, f) == G_NATIVE and (newt == text_at(f) or body(edit m, newt) == f)
+fn new_table(edit m: Cage, hdr: u32, from: u64) -> Table or Thrown:       // runs the program
+	let pairs = hdr == G_MAP or hdr == G_WMAP
+	let newt = new_target(m)
+	if newt == UNDEFINED: return fail(edit m, said("TypeError: Constructor ", "Map" if hdr == G_MAP else "Set" if hdr == G_SET else "WeakMap" if hdr == G_WMAP else "WeakSet", " requires 'new'"))
+	let kind = I_MAP + (hdr - G_MAP)                    // I_MAP, I_SET, I_WEAKMAP, I_WEAKSET
+	let same = usual(edit m, newt)
+	let proto = built(m.h, kind) if same else try prototype_for(edit m, newt, kind)
+	let t = map_new(edit m, hdr, cap_for(u64(guessed(edit m, from))))
+	if proto != built(m.h, kind): give_proto(edit m, t.at, proto)
+	if nothing(from): return t
+	let adder = T_set if pairs else T_add
+	with m.hold(text_at(t.at)):
+		var how = data_field(edit m, text_at(proto), adder) if same else HOLE        // the method counts, if the program has changed it
+		if how == HOLE: how = try field(edit m, text_at(t.at), adder)
+		if not callable(m, how):
+			return fail_at(edit m, "TypeError: '", how, said("' returned for property 'set' of object '" if pairs else "' returned for property 'add' of object '", short_name(edit m, text_at(t.at)), "' is not a function"))
+		let ours = hdr <= G_SET and how == text_at(built(m.h, I_FMSET if pairs else I_FSADD))
+		with m.hold(how):
+			try fill(edit m, t, from, how, pairs, ours)
+	return t
+// How much room something needs that is filled from x. Of what can have the same thing twice this is only a guess, and small: `more_for` sees how it goes.
+fn guessed(edit m: Cage, x: u64) -> u32:
+	if nothing(x): return 4
+	if is_text(m, x): return min(count_of(m, at_of(x)), 64)
+	let r = body(edit m, x)
+	if r == 0: return 4
+	let map = table_of(m, r, G_MAP) else: Table()
+	let its = table_of(m, r, G_SET) else: map
+	if its != Table(): return dict(m.h, its).live
+	let n = i_places_of(m, r)
+	return min(n, 64) if n != NONE else 4
+fn fill(edit m: Cage, t: Table, from, how: u64, pairs, ours: bool) or Thrown:       // runs the program. ours: nobody has changed the method, so nobody has to call it
+	let over = i_opened(edit m, from, true) else: return Thrown.Thrown
+	let r = at_of(over)
+	let walk = header(m.h, r) -% G_IT0                  // 0 to 2 for an iterator over a Map or Set
+	if ours and walk <= 2 and (walk == 2) == pairs:
+		let it = m.h.b[r..+16] as i_Over
+		if it.pos == 0 and is_set(m, it.map) != pairs and dict(m.h, t).len == 0:     // a getter for `set` can have put something in
+			take_all(edit m, t, it.map)
+			edit now = m.h.b[r..+16] as i_Over          // it can be the program's own, and is at its end now
+			now.pos = NONE
+			return
+	let all = i_places_of(m, r) if walk > 2 else NONE
+	var plain at: u32 = 0
+	with m.hold(over):
+		while true:
+			let x = i_follow(edit m, over, edit at) else: return Thrown.Thrown
+			if x == HOLE: return
+			if ours and not pairs: put_in(edit m, t, x, x, at, all)
+			else:
+				one(edit m, t, x, how, pairs, ours, at, all) else:
+					let _ = i_fail(edit m, over, at)
+					return Thrown.Thrown
+fn one(edit m: Cage, t: Table, x, how: u64, pairs, ours: bool, at, all: u32) or Thrown:     // runs the program
+	if not pairs:
+		let _ = try call(edit m, how, text_at(t.at), [x])
+		return
+	var e: Ent
+	if not is_entry(edit m, x, edit e):
+		if body(edit m, x) == 0: return fail_at(edit m, "TypeError: Iterator value ", x, " is not an entry object")
+		e.key = try element_at(edit m, x, 0)
+		with m.hold(e.key):
+			e.val = try element_at(edit m, x, 1)
+	if ours: put_in(edit m, t, e.key, e.val, at, all)
+	else:
+		let _ = try call(edit m, how, text_at(t.at), [e.key, e.val])
+fn is_entry(edit m: Cage, x: u64, edit e: Ent) -> bool: // a list with both of them lying there, as nearly all entries are
+	read l = m.h.b[at_of(x)..+16] as Obj                // `b` is where the elements of a list lie
+	if is_obj(x) and l.hdr == G_ARR and l.n > 1: e = m.h.b[l.b..+16] as Ent
+	else:
+		let r = body(edit m, x)
+		if r == 0: return false
+		let k = layout(m, header(m.h, r)).what
+		if k != K_ARR and k != K_ROW or i_places_of(m, r) < 2: return false
+		e.key = item(edit m, r, 0)                      // also of a compiled program, which may write only one of the two down, as the other is always the same
+		e.val = item(edit m, r, 1)
+	return e.key != HOLE and e.val != HOLE
+fn put_in(edit m: Cage, t: Table, key, x: u64, done, all: u32):   // done: how many of `all` have come by now. all: NONE if nobody knows
+	let k = normal(key)
+	var h: u32
+	let at = locate(m, t, k, edit h)
+	if at != NONE:
+		if dict(m.h, t).hdr == G_MAP: set_val(edit m.h, t, at, x)
+		return
+	if guess(dict(m.h, t).len == dict(m.h, t).cap):
+		if all != NONE:
+			resize(edit m, t, more_for(dict(m.h, t).live, done, all))
+			h = key_hash(m.h, k)
+	append(edit m, t, k, x if dict(m.h, t).hdr == G_MAP else k, h)
+// How much room is likely to be enough if n different ones were among the first `done`. At most eight times as much at once, as the rest can be nothing but repetitions.
+fn more_for(n, done, all: u32) -> u32:
+	let left = u64(all - done if all > done else 0) + 1
+	let likely = u64(n) * all / max(done, 1)
+	return cap_for(max(min(min(likely, n + left), u64(n) * 8), u64(n) + 1))
+
+pub fn s_group(edit m: Cage, from, f, plain made: u64) -> u64 or Thrown:       // Map.groupBy
+	held f
+	let t = try group(edit m, from, f)
+	return finished(edit m, t.at, made)
+fn group(edit m: Cage, from, f: u64) -> Table or Thrown:  // runs the program
+	if nothing(from): return fail(edit m, "TypeError: Map.groupBy called on null or undefined")
+	if not callable(m, f): return fail_at(edit m, "TypeError: ", f, " is not a function")
+	let t = map_new(edit m, G_MAP, 4)
+	var g: Caller
+	var plain at: u32 = 0
+	var i: f64 = 0
+	with m.hold(text_at(t.at)):
+		let over = i_opened(edit m, from, true) else: return Thrown.Thrown
+		with m.hold(over):
+			let args = at_of(m.held())                  // here lies what f is given
+			with m.hold(UNDEFINED), m.hold(UNDEFINED):
+				while true:
+					let x = i_follow(edit m, over, edit at) else: return Thrown.Thrown
+					if x == HOLE: return t
+					edit given = m.h.b[args..+16] as u64[2]
+					given = [x, bits(i)]
+					let key = normal(call_there(edit m, edit g, f, UNDEFINED, 2, args))
+					if threw(m):
+						let _ = i_fail(edit m, over, at)
+						return Thrown.Thrown
+					i += 1
+					var h: u32
+					let e = locate(m, t, key, edit h)
+					var l: u32
+					if e != NONE: l = at_of(entry_in(m.h, t, e).val)
+					else:
+						l = i_list(edit m, 4)
+						append(edit m, t, key, text_at(l), h)
+					i_add(edit m, l, m.h.b[args..+8] as u64)
+
+// ---- sets with sets
+
+const UNION = 0
+const COMMON = 1                                        // intersection
+const WITHOUT = 2                                       // difference
+const EITHER = 3                                        // symmetricDifference
+const INSIDE = 4                                        // isSubsetOf
+const AROUND = 5                                        // isSupersetOf
+const APART = 6                                         // isDisjointFrom
+record Other:                                           // what such a method takes: anything with a size, has() and keys()
+	x, has, keys: u64
+	size: f64
+	asked, gone_over: Table                             // the table itself, if nobody has changed `has`, and what goes over its keys. Then nothing of the program runs. Else none
+fn method_name(what: u32) -> u8[+]:
+	return said("Set.prototype.", "union" if what == UNION else "intersection" if what == COMMON else "difference" if what == WITHOUT else "symmetricDifference" if what == EITHER else "isSubsetOf" if what == INSIDE else "isSupersetOf" if what == AROUND else "isDisjointFrom", "")
+pub fn s_set_with(edit m: Cage, self, x: u64, what: u32) -> u64 or Thrown:
+	held self, x
+	let y = try set_with(edit m, self, x, what)
+	return y
+fn set_with(edit m: Cage, self, x: u64, what: u32) -> u64 or Thrown:   // runs the program
+	let r = body(edit m, self) held by self             // a Set of a compiled program that becomes an ordinary one stays where it is
+	let t = table_of(m, r, G_SET) else: return wrong(edit m, method_name(what), self)
+	if body(edit m, x) == 0: return fail(edit m, said("TypeError: ", method_name(what), " argument must be an object"))
+	let size = try number_of(edit m, try field(edit m, x, T_size))
+	if size != size: return fail(edit m, "TypeError: The .size property is NaN")
+	if trunc(size) < 0: return fail_at(edit m, "RangeError: '", number_value(trunc(size)), "' is an invalid size")
+	let has = try field(edit m, x, T_has)
+	if not callable(m, has): return fail(edit m, "TypeError: string \"has\" is not a function")
+	var keys: u64
+	with m.hold(has):
+		keys = try field(edit m, x, T_keys)
+	if not callable(m, keys): return fail(edit m, "TypeError: string \"keys\" is not a function")
+	let q = body(edit m, x) held by x
+	let set = table_of(m, q, G_SET) else: Table()
+	let map = table_of(m, q, G_MAP) else: Table()
+	let asked = set if has == text_at(built(m.h, I_FSHAS)) else map if has == text_at(built(m.h, I_FMHAS)) else Table()
+	let plain_walk = set != Table() and keys == text_at(built(m.h, I_FSETVALUES)) and i_calm(edit m) and i_intact(m, i_SETS)
+	let o = Other(x:, has:, keys:, size: trunc(size), asked:, gone_over: set if plain_walk else Table())        // whoever calls holds x, and `call` holds the function as long as it runs
+	let few = f64(dict(m.h, t).live) <= o.size
+	match what:
+		INSIDE: return try by_has(edit m, t, o, what) if few else FALSE
+		AROUND: return try by_keys(edit m, t, o, what) if f64(dict(m.h, t).live) >= o.size else FALSE
+		UNION, EITHER: return by_keys(edit m, t, o, what)
+		_: return try by_has(edit m, t, o, what) if few else try by_keys(edit m, t, o, what)
+
+// The other one is asked for each thing in the set.
+fn by_has(edit m: Cage, r: Table, o: Other, what: u32) -> u64 or Thrown:         // runs the program
+	let out = copy_of(edit m, r, 0) if what == WITHOUT else map_new(edit m, G_SET, cap_for(u64(dict(m.h, r).live)) if what == COMMON else 4)
+	let over = out if what == WITHOUT else r
+	took(edit m, u64(dict(m.h, over).len) * 8)
+	let it = i_over_map(edit m, over.at, 0)                // has() can change the set, and then its entries lie somewhere else. An iterator hears of that
+	with m.hold(text_at(out.at)), m.hold(text_at(it)):
+		while true:
+			let plain at = i_s_it_step(edit m, it)
+			if at >= dict(m.h, over).len: break
+			let key = entry_in(m.h, over, at).key
+			var there = false
+			if o.asked != Table(): there = find(m, o.asked, key) != NONE
+			else:
+				let y = try call(edit m, o.has, o.x, [key])
+				there = counts(m, y)
+			match what:
+				WITHOUT:
+					if there:
+						let _ = take_out(edit m, out, at)
+				COMMON:
+					if there: set_add(edit m, out, key)
+				INSIDE:
+					if not there: return FALSE
+				_:
+					if there: return FALSE
+	return text_at(out.at) if what == WITHOUT or what == COMMON else TRUE
+// The set is asked for each key of the other one.
+fn by_keys(edit m: Cage, r: Table, o: Other, what: u32) -> u64 or Thrown:        // runs the program
+	let copied = what == UNION or what == EITHER or what == WITHOUT
+	let early = copy_of(edit m, r, 0) if what == WITHOUT else Table()   // JavaScript says so: here it is what the set had before keys() was called, and elsewhere what it has then
+	let asks = o.gone_over == Table()
+	if not asks: took(edit m, u64(dict(m.h, o.gone_over).len) * 8)
+	var it: i_Asked                                     // none
+	with m.hold(text_at(early.at)):
+		if asks: it = try keys_of(edit m, o)
+	let out = early if what == WITHOUT else copy_of(edit m, r, dict(m.h, o.gone_over).live if not asks and what == UNION else 0) if copied else map_new(edit m, G_SET, 4)
+	var at: u32 = 0
+	with m.hold(text_at(it.at)), m.hold(text_at(out.at)):
+		while true:
+			var key = HOLE
+			if not asks: key = key_from(m, o.gone_over, edit at)
+			else: key = i_pull(edit m, it.at, false) else: return Thrown.Thrown
+			if key == HOLE: break
+			key = normal(key)
+			match what:
+				UNION: set_add(edit m, out, key)
+				WITHOUT:
+					let _ = take_out(edit m, out, find(m, out, key))
+				EITHER:
+					if find(m, r, key) == NONE: set_add(edit m, out, key)
+					else:
+						let _ = take_out(edit m, out, find(m, out, key))
+				COMMON:
+					if find(m, r, key) != NONE: set_add(edit m, out, key)
+				_:
+					if (find(m, r, key) == NONE) == (what == AROUND):
+						if asks:
+							let _ = i_shut(edit m, text_at(it.at), 0) else: return Thrown.Thrown
+						return FALSE
+	return text_at(out.at) if copied or what == COMMON else TRUE
+inline fn key_from(m: Cage, t: Table, edit at: u32) -> u64:
+	while at < dict(m.h, t).len:
+		let key = entry_in(m.h, t, at).key
+		at +%= 1
+		if key != HOLE: return key
+	return HOLE
+fn keys_of(edit m: Cage, o: Other) -> i_Asked or Thrown:    // runs the program
+	let it = try call(edit m, o.keys, o.x, [])
+	if body(edit m, it) == 0: return fail(edit m, "TypeError: Result of the keys method is not an object")
+	let t = i_record_of(edit m, it) else: return Thrown.Thrown
+	return i_Asked(at: t) if callable(m, text_at((m.h.b[t..+24] as i_Record).next)) else fail(edit m, "TypeError: string \"next\" is not a function")
+
+// ---- the weak ones. What nothing else leads to goes when memory is collected: heap.lsr and `after_mark`
+
+// What can be a key: objects, and symbols that aren't in the registry. The key is the object itself. 0: it can't.
+fn weak_key(m: Cage, x: u64) -> u64:
+	if not thing(x): return 0
+	let r = at_of(x)
+	let what = layout(m, header(m.h, r)).what
+	if what == K_TEXT or what == K_BIG: return 0
+	read s = m.h.b[r..+8] as Symbol
+	if what == K_SYM and s.text != 0:                   // the registry has it by its text
+		let t = Table(at: built(m.h, I_REGISTRY))
+		let at = find(m, t, text_at(s.text))
+		if at != NONE and entry_in(m.h, t, at).val == x: return 0
+	return x
+inline fn weak_find(m: Cage, t: Table, x: u64) -> u32:
+	let key = weak_key(m, x)
+	var h: u32
+	return locate_same(m.h, t, key, edit h) if key != 0 else NONE
+// Most of what is in there can be gone already, but only a collection finds that out. So one is asked for before a large one gets larger.
+fn weak_set(edit m: Cage, t: Table, key, x: u64):
+	edit run = m.h.b[RUN..+248] as Run
+	let o = dict(m.h, t)
+	if guess(o.len == o.cap):
+		if u64(o.cap) * 128 >= run.limit:
+			due(edit run)
+	map_set(edit m, t, key, x)
+pub fn s_w_get(edit m: Cage, self, key: u64) -> u64 or Thrown:
+	let t = try receiver(edit m, self, G_WMAP, "WeakMap.prototype.get")
+	let at = weak_find(m, t, key)
+	return entry_in(m.h, t, at).val if at != NONE else UNDEFINED
+pub fn s_w_set(edit m: Cage, self, key, x: u64) -> u64 or Thrown:
+	let t = try receiver(edit m, self, G_WMAP, "WeakMap.prototype.set")
+	if weak_key(m, key) == 0:
+		let wrong = fail(edit m, "TypeError: Invalid value used as weak map key")
+	else: weak_set(edit m, t, key, x)
+	return self
+pub fn s_v_add(edit m: Cage, self, key: u64) -> u64 or Thrown:
+	let t = try receiver(edit m, self, G_WSET, "WeakSet.prototype.add")
+	if weak_key(m, key) == 0:
+		let wrong = fail(edit m, "TypeError: Invalid value used in weak set")
+	else: weak_set(edit m, t, key, TRUE)
+	return self
+// Both of them. set: whether a WeakSet is asked.
+pub fn s_weak_has(edit m: Cage, self: u64, set: bool, key: u64) -> u64 or Thrown:
+	let t = try weak_one(edit m, self, set, "WeakMap.prototype.has", "WeakSet.prototype.has")
+	return truth(weak_find(m, t, key) != NONE)
+pub fn s_weak_delete(edit m: Cage, self: u64, set: bool, key: u64) -> u64 or Thrown:
+	let t = try weak_one(edit m, self, set, "WeakMap.prototype.delete", "WeakSet.prototype.delete")
+	return truth(take_out(edit m, t, weak_find(m, t, key)))
+inline fn weak_one(edit m: Cage, self: u64, set: bool, of_map, of_set: u8[]) -> Table or Thrown:
+	return receiver(edit m, self, G_WSET, of_set) if set else receiver(edit m, self, G_WMAP, of_map)
+
+// A WeakRef keeps what it refers to, which programs can't tell from a collector that hasn't got to it yet.
+pub fn s_new_weak_ref(edit m: Cage, x: u64) -> u64 or Thrown:
+	held x
+	let r = try new_weak_ref(edit m, x)
+	return text_at(r)
+fn new_weak_ref(edit m: Cage, x: u64) -> u32 or Thrown: // runs the program
+	if new_target(m) == UNDEFINED: return fail(edit m, "TypeError: Constructor WeakRef requires 'new'")
+	if weak_key(m, x) == 0: return fail(edit m, "TypeError: WeakRef: invalid target")
+	let proto = try prototype_for(edit m, new_target(m), I_WEAKREF)
+	let cell = i_fresh(edit m, G_CELL, 16)
+	edit c = m.h.b[cell..+16] as Cell
+	c.val = x
+	return i_plain_object(edit m, G_OTHER, proto, cell)
+fn slot_of(edit m: Cage, self: u64) -> u32:              // what an object of ours has in its slot, whatever that is, or 0 if it is another one. At 0 lies nothing that has a kind
+	let r = body(edit m, self)
+	read o = m.h.b[r..+32] as Dict
+	return o.slot if r != 0 and o.hdr == G_OTHER else 0
+fn tokens_of(edit m: Cage, self: u64) -> Table or No:   // of a FinalizationRegistry
+	let r = slot_of(edit m, self)
+	return table_of(m, r, G_WMAP)
+pub fn s_wr_deref(edit m: Cage, self: u64) -> u64 or Thrown:
+	let c = m.h.b[slot_of(edit m, self)..+16] as Cell
+	if c.hdr == G_CELL: return c.val
+	return wrong(edit m, "WeakRef.prototype.deref", self)
+
+// Of a FinalizationRegistry nothing is ever reported, as if the program ended before. What it keeps are the tokens.
+pub fn s_new_registry(edit m: Cage, f: u64) -> u64 or Thrown:
+	let r = try new_registry(edit m, f)
+	return text_at(r)
+fn new_registry(edit m: Cage, f: u64) -> u32 or Thrown: // runs the program
+	if new_target(m) == UNDEFINED: return fail(edit m, "TypeError: Constructor FinalizationRegistry requires 'new'")
+	if not callable(m, f): return fail(edit m, "TypeError: FinalizationRegistry: cleanup must be callable")
+	let proto = try prototype_for(edit m, new_target(m), I_FINALIZATION)
+	let tokens = map_new(edit m, G_WMAP, 8)
+	return i_plain_object(edit m, G_OTHER, proto, tokens.at)
+pub fn s_fr_register(edit m: Cage, self, x, holdings, token: u64) -> u64 or Thrown:
+	try register(edit m, self, x, holdings, token)
+	return UNDEFINED
+fn register(edit m: Cage, self, x, holdings, token: u64) -> bool or Thrown:
+	let t = tokens_of(edit m, self) else: return wrong(edit m, "FinalizationRegistry.prototype.register", self)
+	if weak_key(m, x) == 0: return fail(edit m, "TypeError: FinalizationRegistry.prototype.register: invalid target")
+	if x == holdings: return fail(edit m, "TypeError: FinalizationRegistry.prototype.register: target and holdings must not be same")
+	if weak_key(m, token) != 0: weak_set(edit m, t, token, TRUE)
+	else if token != UNDEFINED: return bad_token(edit m, token)
+	return true
+fn bad_token(edit m: Cage, token: u64) -> Thrown: return fail_at(edit m, "TypeError: Invalid unregisterToken ('", token, "')")
+pub fn s_fr_unregister(edit m: Cage, self, token: u64) -> u64 or Thrown:
+	let t = tokens_of(edit m, self) else:
+		return wrong(edit m, "FinalizationRegistry.prototype.unregister", self)
+	if weak_key(m, token) != 0: return truth(take_out(edit m, t, weak_find(m, t, token)))
+	return bad_token(edit m, token)

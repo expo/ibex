@@ -1,0 +1,499 @@
+// Proxy with its thirteen traps, Proxy.revocable, and calling and constructing through one.
+//
+// A proxy is a `Proxied` (objects.lsr): what it can do, its target, its handler, which is 0 once it is revoked, and a dictionary with its private names.
+//
+// **Who comes here.** objects.lsr, defining.lsr, methods.lsr and calls.lsr do whatever a program does with an object, and lead here when that is a proxy: one `proxy_…` for each trap.
+// Where the handler has no trap, that function does the same with the target. A proxy among prototypes can close a circle, and only the stack ends a walk that goes round.
+// So `trap` looks how much of it is left, and what is held around each way back to the target keeps that from becoming a jump.
+//
+// **Who holds what.** Whoever calls holds the receiver, a value to set, a new prototype, `new.target`, `this` and the arguments. Nobody holds the proxy, as it can stand among
+// prototypes that change meanwhile, nor a key, which can be a text that nothing else has. So both are held here.
+// All that a trap is called with lies on the stack of values in one piece, see `frame`, until its answer has been checked. So it outlives what the trap does,
+// also to the proxy, and what comes after goes on with the target and the handler from before.
+//
+// What a trap answers is checked in the order of the standard: if the target is a proxy as well, a program sees that order. The messages are those of V8.
+use cage
+use heap
+use dict
+use props
+use forms
+use loop
+use names
+use runtime
+use objects
+use defining
+use methods
+use values
+use calls
+use places
+use asks
+use console
+
+const CALLS: u32 = 1                                    // what a proxy can do: be called, and be constructed
+const MAKES: u32 = 2
+
+inline fn target_in(m: Cage, r: u32) -> u64: return text_at(low(m.h, r, 1)) held by r      // a proxy never gets another one
+inline fn handler_in(m: Cage, r: u32) -> u32: return high_of(m.h, r, 1)                    // held by nobody: the proxy can be revoked
+inline fn is_proxy(m: Cage, x: u64) -> bool: return thing(x) and low(m.h, at_of(x), 0) == G_PROXY
+// Which trap was the last to say no, or 0 if it was no trap: what an operation that failed is called depends on that. Each that can be refused says so on its way out.
+inline fn note_refusal(edit m: Cage, plain name: u32):
+	edit w = m.h.b[WORLD..+48] as World
+	w.refused = name
+
+// ---- What goes wrong
+
+fn add_name(edit m: Cage, edit to: u8[+], x: u64):      // a value as V8 names it, in quotes
+	quiet                                               // a name for a message runs nothing of the program
+	to.add('\'')
+	to.add_all(short_name(edit m, x))
+	to.add('\'')
+fn fail_named(edit m: Cage, before: u8[], x: u64, after: u8[]) -> Thrown:  // without quotes, and of any length
+	ships
+	quiet
+	var t: u8[+]
+	t.add_all("TypeError: ")
+	t.add_all(before)
+	t.add_all(short_name(edit m, x))
+	t.add_all(after)
+	return fail(edit m, t)
+// 'get' on proxy: BEFORE 'key' AFTER. `x` is what has the quotes, or HOLE for nothing
+fn breach(edit m: Cage, name: u32, before: u8[], x: u64, after: u8[]) -> Thrown:
+	ships
+	quiet
+	var t: u8[+]
+	t.add_all("TypeError: ")
+	add_name(edit m, edit t, text_at(name))
+	t.add_all(" on proxy: ")
+	t.add_all(before)
+	if x != HOLE: add_name(edit m, edit t, key_value(edit m, x) if is_index(x) else x)     // the number of an element isn't a value
+	t.add_all(after)
+	return fail(edit m, t)
+fn no_function(edit m: Cage, f: u64, name, h: u32) -> Thrown:
+	ships
+	quiet
+	var t: u8[+]
+	t.add_all("TypeError: ")
+	add_name(edit m, edit t, f)
+	t.add_all(" returned for property ")
+	add_name(edit m, edit t, text_at(name))
+	t.add_all(" of object ")
+	add_name(edit m, edit t, text_at(h))
+	t.add_all(" is not a function")
+	return fail(edit m, t)
+fn revoked(edit m: Cage, name: u32) -> Thrown:
+	ships
+	quiet
+	var t: u8[+]
+	t.add_all("TypeError: Cannot perform ")
+	add_name(edit m, edit t, text_at(name))
+	t.add_all(" on a proxy that has been revoked")
+	return fail(edit m, t)
+// After an operation on a proxy gave false where that is an error: throws if it was a trap that said no. Otherwise it was what stands behind the proxy, and the
+// message is the usual one. `key`: the property that it was about, or HOLE.
+fn trap_refused(edit m: Cage, key: u64) -> bool:
+	let plain name = (m.h.b[WORLD..+48] as World).refused
+	if name == 0: return false
+	let _ = breach(edit m, name, "trap returned falsish" if key == HOLE else "trap returned falsish for property ", key, "")
+	return true
+inline fn behind_all(m: Cage, r0: u32) -> u32:          // what a proxy stands for, also if that is one: what the message is about then
+	var r = r0
+	while low(m.h, r, 0) == G_PROXY: r = low(m.h, r, 1) held by r0
+	return r held by r0
+
+// ---- The function that a handler has for something, or undefined
+
+inline fn trap_seen(m: Cage, h, name: u32) -> u64:      // if all handlers of its kind have a function there, or HOLE. To call that looks for itself how much stack is left
+	if h == 0: return HOLE
+	let f = known_there(m, h, head(m, h), name)
+	if thing(f) and what_at(m, at_of(f)) == K_FUNC: return f held by h
+	return HOLE
+fn trap(edit m: Cage, r, h, name: u32, key: u64) -> u64 or Thrown:      // a dictionary, a getter, a handler that is a proxy itself, or none
+	ships
+	if h == 0: return revoked(edit m, name)
+	try deeper(edit m)
+	var f = s_named(edit m, text_at(h), name)
+	if f == HOLE:
+		with m.hold_two(text_at(r), key): f = try get(edit m, text_at(h), text_at(name))
+	if nothing(f): return UNDEFINED
+	if not callable(m, f): return fail_kind(edit m, "TypeError: ", f, " is not a function") if name == T_apply or name == T_construct else no_function(edit m, f, name, h)
+	return f
+
+// What a trap is called with: the function, its handler as `this`, the target, and three more
+inline fn frame(edit m: Cage, f: u64, h: u32, t, a, b, c: u64):
+	undone by drop(held)
+	holds f, h, t, a, b, c
+	edit run = m.h.b[RUN..+248] as Run
+	let to = ref(run.vsp)
+	run.vsp +%= 48
+	edit w = m.h.b[to..+48] as u64[6]
+	w = [f, text_at(h), t, a, b, c]
+fn answer_of(edit m: Cage, f: u64, h: u32, plain n: u32) -> u64 or Thrown:           // right after `frame`: calls that function with the target and so many more
+	let x = call_it(edit m, f, text_at(h), HEAP | (ref(m.held()) -% 32), n, 0)
+	return asked(m, x)
+
+// Whether a target can't have anything to say about this property: it isn't a proxy, and what it has there, if anything, can be changed
+fn free_there(edit m: Cage, t, key: u64) -> bool:
+	let r = led_if(edit m, ref(t))
+	let h = low(m.h, r, 0)
+	if h == G_OBJ:
+		let i = prop_find(m, r, key)
+		return i < 0 or entry(m.h, r, u32(i)).key & flag(F_FIX) == 0
+	read k = m.kinds[h & 0xfffff]
+	if k.mine != 0 and (k.what == K_DICT or k.what == K_REC and (k.key == 0 or k.form == FORMED)): return true
+	return (k.what == K_ROW or k.what == K_ARR and k.form != EXTRA) and key != LENGTH
+
+// ---- Reading and writing
+
+fn proxy_get(edit m: Cage, r: u32, name, recv: u64) -> u64 or Thrown:
+	let t = target_in(m, r)
+	let h = handler_in(m, r)
+	let seen = trap_seen(m, h, T_get)
+	let f = seen if seen != HOLE else try trap(edit m, r, h, T_get, name)
+	if f == UNDEFINED:
+		with m.hold_two(text_at(r), name): return try read_key(edit m, t, name, recv, 0)
+	let k = key_value(edit m, name)
+	let key = name held by k
+	with m.frame(f, h, t, k, recv, UNDEFINED):
+		let x = try answer_of(edit m, f, h, 3)
+		if guess(free_there(edit m, t, key)): return x
+		with m.hold(x):
+			var p: Own
+			if not try look_own_v(edit m, t, key, edit p) or p.flags & F_FIX == 0: return x
+			if p.flags & (F_ACC | F_RO) == F_RO and not s_same_value(m, x, p.val):
+				var after: u8[+]
+				after.add_all(" is a read-only and non-configurable data property on the proxy target but the proxy did not return its actual value (expected ")
+				add_name(edit m, edit after, p.val)
+				after.add_all(" but got ")
+				add_name(edit m, edit after, x)
+				after.add(')')
+				return breach(edit m, T_get, "property ", key, after)
+			if p.flags & F_ACC != 0 and p.get == 0 and x != UNDEFINED:
+				var after: u8[+]
+				after.add_all(" is a non-configurable accessor property on the proxy target and does not have a getter function, but the trap did not return 'undefined' (got ")
+				add_name(edit m, edit after, x)
+				after.add(')')
+				return breach(edit m, T_get, "property ", key, after)
+			return x
+
+fn proxy_set(edit m: Cage, r: u32, name, x, recv: u64) -> bool or Thrown:  // false: it can't be written
+	let t = target_in(m, r)
+	let h = handler_in(m, r)
+	let seen = trap_seen(m, h, T_set)
+	let f = seen if seen != HOLE else try trap(edit m, r, h, T_set, name)
+	if f == UNDEFINED:
+		note_refusal(edit m, 0)
+		with m.hold_two(text_at(r), name): return try write_key(edit m, t, name, x, recv, 0)
+	let k = key_value(edit m, name)
+	let key = name held by k
+	with m.frame(f, h, t, k, x, recv):
+		let y = try answer_of(edit m, f, h, 4)
+		if not counts(m, y):
+			note_refusal(edit m, T_set)
+			return false
+		if guess(free_there(edit m, t, key)): return true
+		var p: Own
+		if not try look_own_v(edit m, t, key, edit p) or p.flags & F_FIX == 0: return true
+		if p.flags & (F_ACC | F_RO) == F_RO and not s_same_value(m, x, p.val): return breach(edit m, T_set, "trap returned truish for property ", key, " which exists in the proxy target as a non-configurable and non-writable data property with a different value")
+		if p.flags & F_ACC != 0 and p.set == 0: return breach(edit m, T_set, "trap returned truish for property ", key, " which exists in the proxy target as a non-configurable and non-writable accessor property without a setter")
+		return true
+
+// ---- One property
+
+fn proxy_has(edit m: Cage, r: u32, name: u64) -> bool or Thrown:
+	let t = target_in(m, r)
+	let h = handler_in(m, r)
+	let seen = trap_seen(m, h, T_has)
+	let f = seen if seen != HOLE else try trap(edit m, r, h, T_has, name)
+	if f == UNDEFINED:
+		with m.hold_two(text_at(r), name): return try has_anywhere(edit m, t, name)
+	let k = key_value(edit m, name)
+	let key = name held by k
+	with m.frame(f, h, t, k, UNDEFINED, UNDEFINED):
+		let y = try answer_of(edit m, f, h, 2)
+		if counts(m, y): return true
+		var p: Own
+		if not try look_own_v(edit m, t, key, edit p): return false
+		if p.flags & F_FIX != 0: return breach(edit m, T_has, "trap returned falsish for property ", key, " which exists in the proxy target as non-configurable")
+		if not try extensible(edit m, t): return breach(edit m, T_has, "trap returned falsish for property ", key, " but the proxy target is not extensible")
+		return false
+
+fn proxy_delete(edit m: Cage, r: u32, name: u64) -> bool or Thrown:        // false: it has to stay
+	let t = target_in(m, r)
+	let h = handler_in(m, r)
+	let seen = trap_seen(m, h, T_deleteProperty)
+	let f = seen if seen != HOLE else try trap(edit m, r, h, T_deleteProperty, name)
+	if f == UNDEFINED:
+		note_refusal(edit m, 0)
+		with m.hold_two(text_at(r), name): return try delete_key(edit m, t, name)
+	let k = key_value(edit m, name)
+	let key = name held by k
+	with m.frame(f, h, t, k, UNDEFINED, UNDEFINED):
+		let y = try answer_of(edit m, f, h, 2)
+		if not counts(m, y):
+			note_refusal(edit m, T_deleteProperty)
+			return false
+		var p: Own
+		if not try look_own_v(edit m, t, key, edit p): return true
+		if p.flags & F_FIX != 0: return breach(edit m, T_deleteProperty, "trap returned truish for property ", key, " which is non-configurable in the proxy target")
+		if not try extensible(edit m, t): return breach(edit m, T_deleteProperty, "trap returned truish for property ", key, " but the proxy target is non-extensible")
+		return true
+
+fn proxy_own(edit m: Cage, r: u32, name: u64, edit to: Own) -> bool or Thrown:
+	let had = try own_through(edit m, r, name, edit to)
+	note_refusal(edit m, 0)                             // whatever ran for that, it isn't what a write that asks for this fails for
+	return had
+fn own_through(edit m: Cage, r: u32, name: u64, edit to: Own) -> bool or Thrown:
+	let t = target_in(m, r)
+	let h = handler_in(m, r)
+	let seen = trap_seen(m, h, T_getOwnPropertyDescriptor)
+	let f = seen if seen != HOLE else try trap(edit m, r, h, T_getOwnPropertyDescriptor, name)
+	if f == UNDEFINED:
+		with m.hold_two(text_at(r), name): return try look_own_v(edit m, t, name, edit to)
+	let k = key_value(edit m, name)
+	let key = name held by k
+	with m.frame(f, h, t, k, UNDEFINED, UNDEFINED):
+		let o = try answer_of(edit m, f, h, 2)
+		if o != UNDEFINED and not is_object(edit m, o): return breach(edit m, T_getOwnPropertyDescriptor, "trap returned neither object nor undefined for property ", key, "")
+		var p: Own
+		with m.hold(o):
+			let had = try look_own_v(edit m, t, key, edit p)
+			if o == UNDEFINED:
+				if not had: return false
+				if p.flags & F_FIX != 0: return breach(edit m, T_getOwnPropertyDescriptor, "trap returned undefined for property ", key, " which is non-configurable in the proxy target")
+				if not try extensible(edit m, t): return breach(edit m, T_getOwnPropertyDescriptor, "trap returned undefined for property ", key, " which exists in the non-extensible proxy target")
+				return false
+			with m.hold_two(p.val, text_at(p.get)), m.hold(text_at(p.set)):
+				let open = try extensible(edit m, t)
+				var d = try describe(edit m, o)
+				// What isn't said is false or undefined
+				let acc = said(d, HAS_GET | HAS_SET)
+				let flags_ = u32(d.flags | ~d.has & 7) & (F_HID | F_FIX if acc else F_HID | F_FIX | F_RO)
+				d.flags = u8(flags_)
+				d.has = HAS_HID | HAS_FIX | HAS_GET | HAS_SET if acc else HAS_HID | HAS_FIX | HAS_RO | HAS_VAL
+				if not open if not had else not s_agrees(m, p, d): return breach(edit m, T_getOwnPropertyDescriptor, "trap returned descriptor for property ", key, " that is incompatible with the existing property in the proxy target")
+				if flags_ & F_FIX != 0:
+					if not had or p.flags & F_FIX == 0: return breach(edit m, T_getOwnPropertyDescriptor, "trap reported non-configurability for property ", key, " which is either non-existent or configurable in the proxy target")
+					if flags_ & F_RO != 0 and p.flags & (F_RO | F_ACC) == 0: return breach(edit m, T_getOwnPropertyDescriptor, "trap reported non-configurable and non-writable for property ", key, " which is non-configurable, writable in the proxy target")
+				to = Own(val: d.val, get: function_in(d.get), set: function_in(d.set), flags: flags_ | F_ACC if acc else flags_)
+				return true
+
+fn as_given(edit m: Cage, d: Desc) -> u32:              // FromPropertyDescriptor
+	let o = new_object(edit m, 4)
+	if said(d, HAS_VAL): prop_add(edit m, o, text_at(T_value), d.val)
+	if said(d, HAS_RO): prop_add(edit m, o, text_at(T_writable), truth(d.flags & F_RO == 0))
+	if said(d, HAS_GET): prop_add(edit m, o, text_at(T_get), d.get)
+	if said(d, HAS_SET): prop_add(edit m, o, text_at(T_set), d.set)
+	if said(d, HAS_HID): prop_add(edit m, o, text_at(T_enumerable), truth(d.flags & F_HID == 0))
+	if said(d, HAS_FIX): prop_add(edit m, o, text_at(T_configurable), truth(d.flags & F_FIX == 0))
+	return o
+fn proxy_define(edit m: Cage, r: u32, name: u64, d: Desc) -> bool or Thrown:        // false: it isn't allowed
+	let t = target_in(m, r)
+	let h = handler_in(m, r)
+	let seen = trap_seen(m, h, T_defineProperty)
+	let f = seen if seen != HOLE else try trap(edit m, r, h, T_defineProperty, name)
+	if f == UNDEFINED:
+		note_refusal(edit m, 0)
+		with m.hold_two(text_at(r), name): return try define(edit m, t, name, d)
+	let k = key_value(edit m, name)
+	let key = name held by k
+	with m.frame(f, h, t, k, text_at(as_given(edit m, d)), UNDEFINED):
+		let y = try answer_of(edit m, f, h, 3)
+		if not counts(m, y):
+			note_refusal(edit m, T_defineProperty)
+			return false
+		var p: Own
+		let had = try look_own_v(edit m, t, key, edit p)
+		with m.hold_two(p.val, text_at(p.get)), m.hold(text_at(p.set)):
+			let open = try extensible(edit m, t)
+			let fix = said(d, HAS_FIX) and d.flags & F_FIX != 0
+			if not had and not open: return breach(edit m, T_defineProperty, "trap returned truish for adding property ", key, "  to the non-extensible proxy target")
+			if had and not s_agrees(m, p, d): return breach(edit m, T_defineProperty, "trap returned truish for adding property ", key, "  that is incompatible with the existing property in the proxy target")
+			if fix and (not had or p.flags & F_FIX == 0): return breach(edit m, T_defineProperty, "trap returned truish for defining non-configurable property ", key, " which is either non-existent or configurable in the proxy target")
+			if had and p.flags & (F_FIX | F_ACC | F_RO) == F_FIX and said(d, HAS_RO) and d.flags & F_RO != 0: return breach(edit m, T_defineProperty, "trap returned truish for defining non-configurable property ", key, " which cannot be non-writable, unless there exists a corresponding non-configurable, non-writable own property of the target object.")
+			return true
+
+// ---- All of them
+
+// What the trap gave, in order: a dictionary from each key to the text or symbol, so that each is found at once
+fn names_given(edit m: Cage, l: u64) -> u32 or Thrown:
+	if not is_object(edit m, l): return fail(edit m, "TypeError: CreateListFromArrayLike called on non-object")
+	let n = try length_of(edit m, l)
+	let all = new_object(edit m, u32(min(n, 64)))
+	var twice = false
+	with m.hold(text_at(all)):
+		for i in 0..<u64(max(n, 0)):
+			var x = HOLE
+			let r = ref(l)
+			if low(m.h, r, 0) == G_ARR and i < count_of(m, r): x = word(m.h, high_of(m.h, r, 1), u32(i)) held by l
+			if x == HOLE:
+				try turn(edit m)
+				x = try element_at(edit m, l, i64(i))
+			if not is_text(m, x) and not is_symbol(m, x): return fail_named(edit m, "", x, " is not a valid property name")
+			let key = key_for(edit m, x)
+			if prop_find(m, all, key) >= 0: twice = true
+			else: prop_add(edit m, all, key, x if is_index(key) else key)
+	if twice: return breach(edit m, T_ownKeys, "trap returned duplicate entries", HOLE, "")
+	return all
+fn proxy_keys(edit m: Cage, r, plain which: u32) -> u32 or Thrown:         // a list, as s_own_keys gives it. It doesn't look which ones are shown: whoever wants to know asks for each
+	let t = target_in(m, r)
+	let h = handler_in(m, r)
+	let seen = trap_seen(m, h, T_ownKeys)
+	let f = seen if seen != HOLE else try trap(edit m, r, h, T_ownKeys, UNDEFINED)
+	if f == UNDEFINED:
+		with m.hold(text_at(r)): return try keys_there(edit m, t, which & ~u32(KEYS_SHOWN))
+	with m.frame(f, h, t, UNDEFINED, UNDEFINED, UNDEFINED):
+		let l = try answer_of(edit m, f, h, 1)
+		with m.hold(l):
+			let all = try names_given(edit m, l)
+			with m.hold(text_at(all)):
+				// What has to stay can't be left out, and nothing can be added to a target that isn't extensible
+				let open = try extensible(edit m, t)
+				let its = try keys_there(edit m, t, KEYS_STR | KEYS_SYM)
+				let plain given = count_of(m, all)
+				let through = is_proxy(m, t)            // then it sees that each of them is asked for
+				var plain found: u32 = 0
+				var plain lost, plain lost_fixed: u32 = NONE     // which of its keys
+				with m.hold(text_at(its)):
+					for i in 0..<count_of(m, its):
+						let known = key_for(edit m, word(m.h, high_of(m.h, its, 1), i))
+						m.h.b[u64(high_of(m.h, its, 1)) + u64(i) * 8..+8] as u64 = known        // a compiled dictionary gives texts that aren't the names themselves
+						let key = known held by its
+						let there = i < given and entry(m.h, all, i).key == key or prop_find(m, all, key) >= 0
+						if there: found += 1
+						if there and not through: continue
+						var p: Own
+						let fixed = try look_own_v(edit m, t, key, edit p) and p.flags & F_FIX != 0
+						if there: continue
+						if fixed and lost_fixed == NONE: lost_fixed = i
+						if lost == NONE: lost = i
+					if lost_fixed != NONE: return breach(edit m, T_ownKeys, "trap result did not include ", word(m.h, high_of(m.h, its, 1), lost_fixed), "")
+					if not open:
+						if lost != NONE: return breach(edit m, T_ownKeys, "trap result did not include ", word(m.h, high_of(m.h, its, 1), lost), "")
+						if found != given: return breach(edit m, T_ownKeys, "trap returned extra keys but proxy target is non-extensible", HOLE, "")
+				let out = new_list(edit m, given)
+				for i in 0..<given:
+					let x = entry(m.h, all, i).val
+					if which & (KEYS_SYM if is_symbol(m, x) else KEYS_STR) != 0: push(edit m, out, x)
+				return out
+
+// ---- The prototype, and whether anything can be added
+
+fn proxy_above(edit m: Cage, r: u32) -> u64 or Thrown:  // an object or null
+	let t = target_in(m, r)
+	let h = handler_in(m, r)
+	let seen = trap_seen(m, h, T_getPrototypeOf)
+	let f = seen if seen != HOLE else try trap(edit m, r, h, T_getPrototypeOf, UNDEFINED)
+	if f == UNDEFINED:
+		with m.hold(text_at(r)): return try s_proto_val(edit m, t)
+	with m.frame(f, h, t, UNDEFINED, UNDEFINED, UNDEFINED):
+		let p = try answer_of(edit m, f, h, 1)
+		if p != NULL and not is_object(edit m, p): return breach(edit m, T_getPrototypeOf, "trap returned neither object nor null", HOLE, "")
+		with m.hold(p):
+			if not try extensible(edit m, t):
+				let its = try s_proto_val(edit m, t)
+				if not s_same_value(m, p, its): return breach(edit m, T_getPrototypeOf, "proxy target is non-extensible but the trap did not return its actual prototype", HOLE, "")
+			return p
+// The same for whoever goes up all of them: it can lead back to where it came from, and Node goes round as often as this. met: how many proxies there were
+fn above_proxy(edit m: Cage, r: u32, edit met: u32) -> u64 or Thrown:
+	met += 1
+	if met > 100 * 1024: return full_stack(edit m)
+	return try proxy_above(edit m, r)
+fn proxy_give(edit m: Cage, r, p: u32, calm: bool) -> bool or Thrown:      // p, calm: as for give_above
+	let t = target_in(m, r)
+	let h = handler_in(m, r)
+	let x = text_at(p) if p != 0 else NULL
+	let seen = trap_seen(m, h, T_setPrototypeOf)
+	let f = seen if seen != HOLE else try trap(edit m, r, h, T_setPrototypeOf, UNDEFINED)
+	if f == UNDEFINED:
+		note_refusal(edit m, 0)
+		with m.hold(text_at(r)): return try give_above(edit m, t, p, calm)
+	with m.frame(f, h, t, x, UNDEFINED, UNDEFINED):
+		let y = try answer_of(edit m, f, h, 2)
+		if not counts(m, y):
+			note_refusal(edit m, T_setPrototypeOf)
+			return false
+		if not try extensible(edit m, t):
+			let its = try s_proto_val(edit m, t)
+			if not s_same_value(m, x, its): return breach(edit m, T_setPrototypeOf, "trap returned truish for setting a new prototype on the non-extensible proxy target", HOLE, "")
+		return true
+fn proxy_extensible(edit m: Cage, r: u32) -> bool or Thrown:
+	let t = target_in(m, r)
+	let h = handler_in(m, r)
+	let seen = trap_seen(m, h, T_isExtensible)
+	let f = seen if seen != HOLE else try trap(edit m, r, h, T_isExtensible, UNDEFINED)
+	if f == UNDEFINED:
+		with m.hold(text_at(r)): return try extensible(edit m, t)
+	with m.frame(f, h, t, UNDEFINED, UNDEFINED, UNDEFINED):
+		let y = try answer_of(edit m, f, h, 1)
+		let yes = counts(m, y)
+		if yes != try extensible(edit m, t): return breach(edit m, T_isExtensible, "trap result does not reflect extensibility of proxy target (which is ", truth(not yes), ")")
+		return yes
+fn proxy_prevent(edit m: Cage, r: u32) -> bool or Thrown:
+	let t = target_in(m, r)
+	let h = handler_in(m, r)
+	let seen = trap_seen(m, h, T_preventExtensions)
+	let f = seen if seen != HOLE else try trap(edit m, r, h, T_preventExtensions, UNDEFINED)
+	if f == UNDEFINED:
+		note_refusal(edit m, 0)
+		with m.hold(text_at(r)): return try prevent(edit m, t)
+	with m.frame(f, h, t, UNDEFINED, UNDEFINED, UNDEFINED):
+		let y = try answer_of(edit m, f, h, 1)
+		if not counts(m, y):
+			note_refusal(edit m, T_preventExtensions)
+			return false
+		if try extensible(edit m, t): return breach(edit m, T_preventExtensions, "trap returned truish but the proxy target is extensible", HOLE, "")
+		return true
+
+// ---- Calling. Whoever does that holds what it calls, `this`, `new.target` and the arguments. `args` is an address, as in calls.lsr: those of a compiled program can lie outside of the heap
+
+fn list_of_args(edit m: Cage, plain args: u64, plain n: u32) -> u32:
+	let l = new_list(edit m, n)
+	copied(edit m, high_of(m.h, l, 1), args, n)
+	m.h.b[l +% 4..+4] as u32 = n
+	return l
+fn proxy_call(edit m: Cage, r: u32, self: u64, plain args: u64, plain n: u32, plain made: u64) -> u64 or Thrown:
+	let t = target_in(m, r)
+	let h = handler_in(m, r)
+	let seen = trap_seen(m, h, T_apply)
+	let f = seen if seen != HOLE else try trap(edit m, r, h, T_apply, UNDEFINED)
+	if f == UNDEFINED:
+		with m.hold(t):                                 // a getter that is a proxy, or a parent behind `super`: to look for the trap can have taken it away, and then nobody else has the target
+			let x = call_it(edit m, t, self, args, n, made)
+			return asked(m, x)
+	with m.frame(f, h, t, self, text_at(list_of_args(edit m, args, n)), UNDEFINED): return try answer_of(edit m, f, h, 3)
+fn proxy_make(edit m: Cage, r: u32, newt: u64, plain args: u64, plain n: u32, plain made: u64) -> u64 or Thrown:
+	let t = target_in(m, r)
+	let h = handler_in(m, r)
+	let seen = trap_seen(m, h, T_construct)
+	let f = seen if seen != HOLE else try trap(edit m, r, h, T_construct, UNDEFINED)
+	if f == UNDEFINED:
+		with m.hold(t): return try make(edit m, t, newt, args, n, made)
+	with m.frame(f, h, t, text_at(list_of_args(edit m, args, n)), newt, UNDEFINED):
+		let x = try answer_of(edit m, f, h, 3)
+		return x if is_object(edit m, x) else breach(edit m, T_construct, "trap returned non-object (", x, ")")
+
+// ---- Making them
+
+extern fn ask_revoker(edit m: Cage, proxy: u64) -> u32: quiet      // a function of C with its description, which Laser S can't point to
+fn new_proxy(edit m: Cage, t, h: u64) -> u32 or Thrown:
+	if not is_object(edit m, t) or not is_object(edit m, h): return fail(edit m, "TypeError: Cannot create proxy with a non-object as target or handler")
+	let r = room(edit m, 24)
+	m.h.b[r..+24] as Proxied = Proxied(hdr: G_PROXY, what: (CALLS if callable(m, t) else 0) | (MAKES if constructor(edit m, t) else 0), target: ref(t), handler: ref(h), props: 0)
+	return r
+pub fn s_c_proxy(edit m: Cage, t, h: u64) -> u64 or Thrown:
+	held t, h
+	if new_target(m) == UNDEFINED: return fail(edit m, "TypeError: Constructor Proxy requires 'new'")
+	return text_at(try new_proxy(edit m, t, h))
+pub fn s_revocable(edit m: Cage, t, h, plain made: u64) -> u64 or Thrown:
+	held t, h
+	let r = try new_proxy(edit m, t, h)
+	let o = new_object(edit m, 2)
+	prop_add(edit m, o, text_at(T_proxy), text_at(r))
+	prop_add(edit m, o, text_at(T_revoke), text_at(ask_revoker(edit m, text_at(r))))
+	return as_made(edit m, text_at(o), made)
+pub fn s_revoke(edit m: Cage, f: u32):                  // `f`: the function that it was called by, with its proxy as word 2, or null after the first time
+	let x = word(m.h, f, 2)
+	if x == NULL: return
+	set(edit m.h, f +% 16, NULL)
+	edit p = m.h.b[at_of(x)..+24] as Proxied
+	p.handler = 0

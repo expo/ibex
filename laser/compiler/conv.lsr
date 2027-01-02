@@ -1,0 +1,408 @@
+// Values in other forms, and the operators.
+use say_conv
+use say
+use both
+use calling
+use sets
+use hand
+use sure
+use work
+use plans
+use text
+use ir
+use names
+use number
+use value
+use found
+use an
+use operators
+use laid
+use em
+use classes
+
+fn lies_at(edit s: Em, a: Value) -> u32:                // where a value that is known lies in the heap, or NONE for a number or a boolean
+	assert a.objs == 0 or a.bits == 0 and s.an.many(a) == 1 // nothing may turn several values into one of them
+	match a.bits:
+		UNDEF: return 0
+		NULL: return 1
+		STR: return s.str_const(a.text)
+		0: return s.obj_const(s.an.at(a, 0))
+		_: return NONE
+fn const_as(edit s: Em, a: Value, to: Rep) -> Text:     // a value that is known, as C
+	if s.say.speaks: return s.say_const(a, to)
+	if a.is_none(): return s.t("0")
+	if a.bits == UNSET: return s.t("HOLE" if to == Rep.V else "0")
+	let at = s.lies_at(a)
+	match to:
+		Z: return Text.None
+		B: return s.t("1" if a.bits == TRUE else "0")
+		R:
+			if at != NONE: return s.e([n(at)], "$u")
+		V:
+			if at != NONE: return s.e([n(at)], "(TAGR | $)")
+			if a.only(BOOL): return s.t("(TAGB | 1)" if a.bits == TRUE else "(TAGB | 0)")
+		N:
+			if at == 0: return s.t("dbl(UNDEFV)")
+		O, U:
+			if at != NONE: return s.t("NO_INT")
+		I, D: pass
+	let c = a.constant() else:
+		s.refuse("a constant that has no such form")
+		return Text.None
+	match to:
+		I, O, U: return s.e([s.long(cast(c))], "($ll)" if c < 0 else "$ll")
+		V: return s.e([s.as_double(c)], "bits($)")
+		_: return s.as_double(c)
+fn conv(edit s: Em, x: Ex, to: Rep) -> Text:            // whether it fits is up to the caller to know
+	if s.say.speaks:
+		let said = s.say_conv(x, to) else: s.no_text()
+		return said
+	if to == Rep.Z: return Text.None
+	if x.rep == Rep.Z: return s.const_as(x.is, to)
+	if x.rep == to: return x.e
+	let e = x.e
+	match to:
+		I:
+			match x.rep:
+				O, U: return e
+				D, N: return s.e([e], "(i64)($)")
+				V: return s.e([e], "(i64)dbl($)")
+				_: pass
+		D:
+			match x.rep:
+				O, U: return s.e([e], "none_d($)")
+				I: return s.e([e], "(f64)($)")
+				N: return e
+				V: return s.e([s.anyway(e)], "dbl($)")
+				_: pass
+		N:
+			match x.rep:
+				O, U: return s.e([e], "none_d($)")
+				I: return s.e([e], "(f64)($)")
+				D: return s.e([e], "canon($)") if x.is.num.nan else e
+				V: return s.e([e], "dbl($)")
+				_: pass
+		B:
+			match x.rep:
+				O, U: return s.no_number_or_nothing()
+				V: return s.e([e], "(bool)(u32)($)")
+				_: pass
+		R:
+			match x.rep:
+				O: return s.t("1u")
+				U: return s.t("0u")
+				V: return s.e([e], "(u32)($)")
+				_:                      // an operation on an object, with something that never is one. The interpreter knows what comes of it
+					s.fail("operation on an object with something else")
+					return s.t("0")
+		V:
+			match x.rep:
+				O: return s.e([e], "none_v($, NULLV)")
+				U: return s.e([e], "none_v($, UNDEFV)")
+				I: return s.e([e], "bits((f64)($))")
+				D: return s.e([e], "bits(canon($))" if x.is.num.nan else "bits($)")
+				N: return s.e([e], "bits($)")
+				B: return s.e([e], "(TAGB | (u64)($))")
+				_: return s.e([e], "(TAGR | (u64)($))")
+		O, U:
+			match x.rep:
+				I, O, U: return e
+				D: return s.e([e], "(i64)($)")
+				N: return s.e([e], "v_none(bits($))")
+				V: return s.e([e], "v_none($)")
+				B: return s.no_number_or_nothing()
+				_: return s.t("NO_INT")
+		Z: pass
+	s.refuse("a value that can't get into the form it is wanted in")
+	return Text.None
+fn no_number_or_nothing(edit s: Em) -> Text:
+	s.fail("operation on a number or nothing with something else")
+	return s.t("0")
+fn anyway(edit s: Em, e: Text) -> Text:                 // `there(x)` without the test: as a number, an element that was never set is NaN like undefined
+	let Piece(from, to) = e else: return e
+	read t = s.texts[from..<to]
+	if not starts_with(t, "there("): return e
+	var deep = 0                                    // does the parenthesis end at the end?
+	for c, i in t[5..<t.len]:
+		if c == '(': deep += 1
+		if c == ')': deep -= 1
+		if deep == 0 and i + 6 < t.len: return e
+	return Text.Piece(from: from + 5, to:)
+fn fail(edit s: Em, what: u8[]):                        // compiled code cannot do this, which can turn out in the middle of writing it
+	let c = s.c
+	let v = s.cur
+	s.an.go_to(c)
+	s.an.error(v, what)
+
+// ---- as a number, a text, or true or false
+
+fn num_of(edit s: Em, given: Ex) -> Ex:                 // ToNumber, as an integer or a double
+	if s.say.speaks:
+		let said = s.say_num_of(given) else: s.no_ex()
+		return said
+	let x = s.prims(given)
+	let n = x.is.to_num()
+	match n.one():
+		Fine(c): return known(num(just(c)))
+		Failed: pass
+	match x.rep:
+		I, D: return x
+		N: return dbl(x.e, n)
+		O:
+			if x.is.may(NULLISH): return int(s.e([x.e], "none_0($)"), n)
+			return int(x.e, n)
+		U:
+			if x.is.may(NULLISH): return dbl(s.e([x.e], "none_d($)"), n)
+			return int(x.e, n)
+		B: return int(s.e([x.e], "(i64)($)"), n)
+		R:
+			if not x.is.may(STR): return dbl(s.e([x.e], "($ == 1 ? 0.0 : (f64)NAN)"), n)
+		Z, V: pass
+	return dbl(s.e([s.conv(x, Rep.V)], "num_v($)"), n)
+fn d(edit s: Em, x: Ex) -> Text:
+	if s.say.speaks:
+		let said = s.say_d(x) else: s.no_text()
+		return said
+	let n = s.num_of(x)
+	return s.conv(n, Rep.D)
+fn low32(x: f64) -> i64:                                // of an integer, its last 32 bits with their sign
+	let rest = x - floor(x / 4294967296) * 4294967296
+	return i64(rest) if rest < 2147483648 else i64(rest) - 4294967296
+fn int32_of(edit s: Em, x: Ex) -> Text:                 // ToInt32, as a C int
+	if s.say.speaks:
+		let said = s.say_int32(x) else: s.no_text()
+		return said
+	let n = s.num_of(x)
+	match n.is.constant():
+		Fine(c):
+			let from = s.texts.len
+			s.texts.add('(')
+			s.texts.add_number(low32(trunc(c)) if abs(c) < inf else 0)
+			s.texts.add(')')
+			return Text.Piece(from:, to: s.texts.len)
+		Failed: return s.e([n.e], "(i32)($)" if n.rep == Rep.I else "toi32($)")
+fn truthy_of(edit s: Em, x: Ex) -> Text:
+	if s.say.speaks:
+		let said = s.say_truthy(x) else: s.no_text()
+		return said
+	if x.is.only(STR) and x.is.text != NONE: return s.t("0" if s.an.name_is(x.is.text, "") else "1")
+	if not x.is.can_be_true(): return s.t("0")
+	if not s.an.could_be_false(x.is): return s.t("1")
+	// A big integer can be zero.
+	if s.an.bigs and (x.rep == Rep.R or x.rep == Rep.V) and s.an.is_any(x.is): return s.e([s.conv(x, Rep.V)], "truthy($)")
+	match x.rep:
+		I: return s.e([x.e], "($ != 0)")
+		O, U: return s.e([x.e], "(none_0($) != 0)")
+		D, N: return s.e([x.e], "true_d($)" if x.is.num.nan or x.is.may(UNDEF) else "($ != 0)")
+		B: return x.e
+		R: return s.e([x.e], "true_r($)" if x.is.may(STR) else "($ > 1)")
+		Z, V: return s.e([s.conv(x, Rep.V)], "true_v($)")
+fn prims(edit s: Em, x: Ex) -> Ex:                      // the value once it is sure not to be an object, which would need toString or valueOf
+	if s.say.speaks:
+		let said = s.say_prims(x) else: s.no_ex()
+		return said
+	if x.is.objs == 0: return x
+	if x.is.bits == 0:
+		s.leave_for("object used as a number or text")
+		return undef()
+	s.w([s.conv(x, Rep.V)], "if (is_obj($))")
+	s.leave_for("object used as a number or text")
+	return Ex(e: x.e, rep: x.rep, is: x.is.no_objs())
+fn as_text(edit s: Em, given: Ex) -> Ex:
+	if s.say.speaks:
+		let said = s.say_text(given) else: s.no_ex()
+		return said
+	let x = s.prims(given)
+	if x.is.only(STR): return x
+	match x.rep:
+		I: return str(s.e([x.e], "num_str((f64)($))"))
+		D: return str(s.e([x.e], "num_str($)"))
+		B: return str(s.e([x.e], "bool_str($)"))
+		Z:
+			if not x.is.may(NUM): return known(string(s.name_of_plain(x.is)))
+		_: pass
+	return str(s.e([s.conv(x, Rep.V)], "str_v($)"))
+
+fn name_of_plain(edit s: Em, a: Value) -> Name: return s.an.names.name("undefined" if a.bits == UNDEF else "null" if a.bits == NULL else "true" if a.bits == TRUE else "false")
+
+// ---- operators
+
+fn is_single(x: Ex) -> bool:                            // undefined, null, true or false, and known
+	if x.rep != Rep.Z or x.is.objs != 0: return false
+	match x.is.bits:
+		UNDEF, NULL, TRUE, FALSE: return true
+		_: return false
+fn is_that(edit s: Em, x: Ex, bits: u8) -> Text:        // is x this one? As a condition in C, like all of these
+	if x.rep == Rep.Z: return s.t("1" if x.is.bits == bits and x.is.objs == 0 else "0")
+	if x.is.bits & bits == 0: return s.t("0")
+	let k = s.t("UNDEFV" if bits == UNDEF else "NULLV" if bits == NULL else "(TAGB | 1)" if bits == TRUE else "TAGB")
+	match x.rep:
+		O, U: return s.e([x.e], "($ == NO_INT)")
+		N: return s.e([x.e, k], "(bits($) == $)")
+		R: return s.e([x.e], "($ == 1)" if bits == NULL else "($ == 0)")
+		V: return s.e([x.e, k], "($ == $)")
+		B: return x.e if bits == TRUE else s.e([x.e], "!$")
+		_: return s.t("0")
+fn is_text(edit s: Em, x, y: Ex) -> Text:               // is x the text y, which is known? There is only one of each text that is there from the start
+	let c = s.conv(y, Rep.R)
+	if x.is.may(NUM | BOOL) or x.rep == Rep.V: return s.e([s.conv(x, Rep.V), c], "val_is($, $)")
+	return s.e([s.conv(x, Rep.R), c], "text_is($, $)" if x.is.only(STR) else "ref_is($, $)")
+fn is_known_text(y, x: Ex) -> bool: return y.rep == Rep.Z and y.is.only(STR) and x.rep != Rep.Z and x.is.may(STR)
+fn is_some(x: Ex) -> bool: return x.is_integer() and x.is.num.lo > LOW32 // an integer that is not the one which says that there is none
+fn or_none(x: Ex) -> bool: return x.rep == Rep.O or x.rep == Rep.U
+fn both(edit s: Em, a, b: Ex, r: Rep, t: u8[]) -> Text:
+	let p = s.conv(a, r)
+	let q = s.conv(b, r)
+	return s.e([p, q], t)
+fn same(edit s: Em, a, b: Ex) -> Text:                  // strict equality
+	if s.say.speaks:
+		let said = s.say_same(a, b) else: s.no_text()
+		return said
+	if b.is_single(): return s.is_that(a, b.is.bits)
+	if a.is_single(): return s.is_that(b, a.is.bits)
+	if or_none(a) and (is_some(b) or a.rep == b.rep) or or_none(b) and is_some(a): return s.both(a, b, Rep.I, "($ == $)")
+	if a.is.only(NUM | UNDEF) and b.is.only(NUM | UNDEF):
+		if a.is_integer() and b.is_integer(): return s.both(a, b, Rep.I, "($ == $)")
+		let p = s.conv(a, Rep.D)
+		let q = s.conv(b, Rep.D)
+		if a.is.may(UNDEF) and b.is.may(UNDEF): return s.e([p, q, p, q], "($ == $ || (bits($) == UNDEFV && bits($) == UNDEFV))")
+		return s.e([p, q], "($ == $)")
+	if is_known_text(b, a): return s.is_text(a, b)
+	if is_known_text(a, b): return s.is_text(b, a)
+	// Big integers, which only the interpreter makes, are the same if they are the same number.
+	let bigs = s.an.is_any(a.is) and s.an.is_any(b.is)
+	if not a.is.may(NUM | BOOL) and not b.is.may(NUM | BOOL):
+		let texts = a.is.may(STR) and b.is.may(STR)
+		if bigs: return s.both(a, b, Rep.R, "any_eq($, $)" if texts else "obj_eq($, $)")
+		if not texts: return s.both(a, b, Rep.R, "($ == $)")
+		return s.both(a, b, Rep.R, "str_eq($, $)" if a.is.only(STR) and b.is.only(STR) else "ref_eq($, $)")
+	if a.rep == Rep.B and b.rep == Rep.B: return s.e([a.e, b.e], "($ == $)")
+	return s.both(a, b, Rep.V, "val_eq($, $)" if bigs else "eq_vv($, $)")
+fn is_nothing(edit s: Em, x: Ex) -> Text:               // undefined or null
+	if x.is.only(NULLISH): return s.t("1")
+	if not x.is.may(NULLISH): return s.t("0")
+	match x.rep:
+		O, U: return s.e([x.e], "($ == NO_INT)")
+		N: return s.e([x.e], "(bits($) == UNDEFV)")
+		R: return s.e([x.e], "($ <= 1)")
+		_: return s.e([x.e], "(($ | 1) == NULLV)")
+fn is_strict(a, b: Value) -> bool: return a.is_num() and b.is_num() or a.only(STR) and b.only(STR) or a.bits == 0 and b.bits == 0 // is == the same as === for these?
+fn loose(edit s: Em, a, b: Ex) -> Text:
+	if b.is.only(NULLISH): return s.is_nothing(a)
+	if a.is.only(NULLISH): return s.is_nothing(b)
+	if is_strict(a.is, b.is): return s.same(a, b)
+	return s.both(a, b, Rep.V, "loose_vv($, $)")
+fn sign_of(edit s: Em, how: Bin) -> Text:
+	match how:
+		Add: return s.t("+")
+		Sub: return s.t("-")
+		Mul: return s.t("*")
+		Div: return s.t("/")
+		Mod: return s.t("%")
+		And: return s.t("&")
+		Or: return s.t("|")
+		Xor: return s.t("^")
+		Lt: return s.t("<")
+		Le: return s.t("<=")
+		Gt: return s.t(">")
+		Ge: return s.t(">=")
+		_: return Text.None
+fn binary_of(edit s: Em, p: Program, how: Bin, a, b: Ex, out: Value) -> Ex:
+	if s.say.speaks:
+		let said = s.say_binary(p, how, a, b, out) else: s.no_ex()
+		return said
+	match how:
+		SEq: return bool_of(s.same(a, b))
+		SNe: return bool_of(s.e([s.same(a, b)], "!$"))
+		Eq: return bool_of(s.loose(a, b))
+		Ne: return bool_of(s.e([s.loose(a, b)], "!$"))
+		InstOf: return s.is_instance(a, b)
+		_: pass
+	let x = s.prims(a)
+	let y = s.prims(b)
+	match how:
+		Add, Sub, Mul, Div, Mod, Pow: return s.arithmetic(p, how, x, y, out)
+		Lt, Le, Gt, Ge: return s.less_of(how, x, y)
+		_: pass
+	let i = s.int32_of(x)
+	let j = s.int32_of(y)
+	match how:
+		Shl: return int(s.e([i, j], "(i64)(i32)((u32)$ << ($ & 31))"), out.num)
+		Shr: return int(s.e([i, j], "(i64)($ >> ($ & 31))"), out.num)
+		Ushr: return int(s.e([i, j], "(i64)((u32)$ >> ($ & 31))"), out.num)
+		_: return int(s.e([i, s.sign_of(how), j], "(i64)($ $ $)"), out.num)
+fn no_minus_zero(n: Num) -> Num: return number(n.lo, n.hi, n.int, n.nan, false)
+fn is_too_far(how: Bin, p, q: Num) -> bool:             // whether a sum of integers can get so large that it is not exact, which the analysis takes for an integer all the same
+	if p.lo > p.hi or q.lo > q.hi or not p.int or not q.int or p.nan or q.nan: return false
+	let sum = p.plus(q) if how == Bin.Add else p.less(q)
+	return (how == Bin.Add or how == Bin.Sub) and not sum.int and not sum.nan
+fn is_exact(s: Em, how: Bin, p, q: Ex, out: Value) -> bool: // can this be done with integers?
+	// -0 comes from a product or remainder of integers only when the result can show it.
+	let sum = how == Bin.Add or how == Bin.Sub
+	let exact = (sum or how == Bin.Mul or how == Bin.Mod) and (not out.num.nz or sum or s.reps[s.cur] == Rep.I)
+	return exact and p.is_integer() and q.is_integer() and out.num.int and not out.num.nan
+fn arithmetic(edit s: Em, prog: Program, how: Bin, a, b: Ex, out: Value) -> Ex:
+	if how == Bin.Add and (a.is.may(STR) or b.is.may(STR) or a.is.objs != 0 or b.is.objs != 0):
+		if a.is.only(STR) or b.is.only(STR): return s.cat([a, b])
+		return Ex(e: s.both(a, b, Rep.V, "add_v($, $)"), rep: Rep.V, is: out)
+	let p = s.num_of(a)
+	let q = s.num_of(b)
+	if s.is_exact(how, p, q, out):
+		let x = s.conv(p, Rep.I)
+		let y = s.conv(q, Rep.I)
+		if not is_too_far(how, p.is.num, q.is.num) or s.fits_anyway(): return int(s.e([x, s.sign_of(how), y], "($ $ $)"), no_minus_zero(out.num))
+		let t = s.tmp()
+		s.w([t, x, s.sign_of(how), y, t], "i64 $ = $ $ $; if (UNLIKELY((u64)($ + 4503599627370496ll) > 9007199254740992ull)) {")
+		s.hand_over(s.e([t], "bits((f64)$)"), prog)
+		s.line("}")
+		s.leaves = true
+		return int(t, no_minus_zero(out.num))
+	let two = q.is.is_constant(2)
+	let x = s.conv(p, Rep.D)
+	let y = s.conv(q, Rep.D)
+	if how == Bin.Mod: return dbl(s.e([x, y], "mod_d($, $)"), out.num)
+	if how == Bin.Pow: return dbl(s.e([x, x], "($ * $)") if two else s.e([x, y], "js_pow($, $)"), out.num)
+	return dbl(s.e([x, s.sign_of(how), y], "($ $ $)"), out.num)
+fn less_of(edit s: Em, how: Bin, a, b: Ex) -> Ex:
+	if not a.is.may(STR) and not b.is.may(STR) and a.is.objs == 0 and b.is.objs == 0:
+		let p = s.num_of(a)
+		let q = s.num_of(b)
+		let r = Rep.I if p.is_integer() and q.is_integer() else Rep.D
+		let x = s.conv(p, r)
+		let y = s.conv(q, r)
+		return bool_of(s.e([x, s.sign_of(how), y], "($ $ $)"))
+	if a.is.only(STR) and b.is.only(STR):
+		let x = s.conv(a, Rep.R)
+		let y = s.conv(b, Rep.R)
+		return bool_of(s.e([x, y, s.sign_of(how)], "(str_cmp($, $) $ 0)"))
+	let x = s.conv(a, Rep.V)
+	let y = s.conv(b, Rep.V)
+	match how:
+		Lt: return bool_of(s.e([x, y], "(less_v($, $) == 1)"))
+		Gt: return bool_of(s.e([y, x], "(less_v($, $) == 1)"))
+		Le: return bool_of(s.e([y, x], "(less_v($, $) == 0)"))
+		_: return bool_of(s.e([x, y], "(less_v($, $) == 0)"))
+fn is_instance(edit s: Em, a, b: Ex) -> Ex:             // of the class b?
+	let class = s.an.kind(s.an.at(b.is, 0)).n
+	var yes: O[+]
+	for i in 0..<s.an.many(a.is):
+		if is_a(s.an, s.an.at(a.is, i), class): yes.add(s.an.at(a.is, i))
+	if yes.len == 0 or a.rep == Rep.Z: return bool_of(s.t("0"))
+	let r = s.conv(a, Rep.R)
+	var tests: Text[+]
+	for o in yes: tests.add(s.e([r, n(o + KIND0)], "HDR($) == $"))
+	let any = s.t("1") if tests.len == s.an.many(a.is) and not a.is.may(STR) else s.listed(tests, " || ")
+	if a.is.bits & ~NULLISH != 0: return bool_of(s.e([s.conv(a, Rep.V), r, any], "(($ - TAGR < (1ull << 32) && $ > 1) && ($))"))
+	return bool_of(s.e([r, any], "($ > 1 && ($))") if a.is.bits != 0 else s.e([any], "(($))"))
+fn cat(edit s: Em, parts: Ex[]) -> Ex:
+	if s.say.speaks:
+		let said = s.say_cat(parts) else: s.no_ex()
+		return said
+	var l: Text[+]
+	for x in parts:
+		let t = s.as_text(x)
+		l.add(s.conv(t, Rep.R))
+	match l.len:
+		2: return str(s.e([l[0], l[1]], "str_cat2($, $)"))
+		3: return str(s.e([l[0], l[1], l[2]], "str_cat3($, $, $)"))
+		_: return str(s.e([n(l.len), s.listed(l, ", ")], "str_cat($, (u32[]){ $ })"))

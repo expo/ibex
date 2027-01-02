@@ -1,0 +1,542 @@
+// What a call of each built-in function gives, and what it does to the objects that it gets.
+use map
+use text
+use ir
+use number
+use value
+use sets
+use names
+use found
+use look
+use notes
+use an
+use classes
+use calls
+use builtin
+use noted
+
+fn native(p: Program, edit s: An, t: u8[], this: Value, args: Given[], v: V, edit k: Built) -> Value: // t: `Array.prototype.push`, `new Map`
+	var spread, own = false                         // own: it adds an array to itself
+	for a in args:
+		spread = spread or a.spread
+		if a.spread:
+			for i in 0..<s.many(a.is): own = own or s.holds(this, s.at(a.is, i))
+	if spread and t != "Array.prototype.push" and t != "Math.max" and t != "Math.min": return s.error(v, "spread in a call to a built-in function")
+	// What is spread is all taken before anything is added.
+	if own and args.len > 1 and t == "Array.prototype.push": return s.error(v, "an array added to itself after something else")
+	if starts_with(t, "Math."): return s.math(t[5..<t.len], args, spread, v)
+	if starts_with(t, "Array.prototype."): return on_array(p, edit s, t, this, args, v, edit k)
+	if starts_with(t, "TypedArray.prototype."): return on_typed(p, edit s, t[21..<t.len], this, args, v, edit k)
+	if starts_with(t, "Map.prototype.") or starts_with(t, "Set.prototype."): return on_map(p, edit s, t[14..<t.len], this, args, v, edit k)
+	if t == "Iterator.prototype.next": return on_map(p, edit s, "next", this, args, v, edit k)
+	if starts_with(t, "String.prototype."): return s.on_string(t, this, args, v)
+	if starts_with(t, "new "):
+		let kind = typed_kind(t[4..<t.len])
+		if kind != NONE: return s.new_typed(kind, args, v)
+	else if ends_with(t, ".from"):
+		let kind = typed_kind(t[0..<t.len - 5])
+		if kind != NONE: return typed_from(p, edit s, kind, args, v, edit k)
+	if starts_with(t, "Object.") or t == "Reflect.deleteProperty": return on_object(p, edit s, t, this, args, v)
+	return other(p, edit s, t, args, v, edit k)
+
+fn are_numbers(args: Given[]) -> bool:                  // or can at least be turned into numbers without asking anybody
+	for a in args:
+		if a.is.objs != 0 or a.is.may(STR): return false
+	return true
+fn callback(p: Program, edit s: An, f, this: Value, args: Value[], v: V, edit k: Built) -> Value:
+	var r = none()
+	var l: Given[+]
+	for a in args: l.add(Given(is: a, spread: false))
+	for i in 0..<s.many(f):
+		let o = s.at(f, i)
+		if s.sort_of(o) != Sort.Func: return s.error(v, "a built-in function as a callback")
+		if s.about[s.kind(o).n].argc: return s.error(v, "callback that uses arguments")
+		if p.funcs[s.kind(o).n].sort & GEN != 0: return s.error(v, "callback that is a generator")
+		let a = invoke(p, edit s, o, this, l, v, false)
+		r = s.join(r, a.is)
+		k.calls.add(a.to)
+	if f.bits != 0: return s.error(v, "callback that may not be a function")
+	return r
+fn is_function(s: An, a: Value) -> bool: return a.bits == 0 and s.all_are(a, FUNCS)
+fn lengths_from(lo: f64) -> Value: return num(ints(lo, HIGH32))
+fn maybe() -> Value: return prim(BOOL)
+
+// ---- Math
+
+fn math(edit s: An, m: u8[], args: Given[], spread: bool, v: V) -> Value:
+	if not spread and not are_numbers(args): return s.error(v, "Math on something that is not a number")
+	if m == "max" or m == "min": return num(s.largest(m == "max", args, v))
+	let x = value_at(args, 0).to_num()
+	return num(power(x, value_at(args, 1).to_num()) if m == "pow" else range_of(m, x))
+fn range_of(m: u8[], x: Num) -> Num:                    // what a function of one number gives
+	let one = x.one() else: nan
+	let some = fine(x.one())
+	if m == "abs": return just(abs(one)) if some else unsigned(x)
+	if m == "floor": return rounded_by(x, down)
+	if m == "ceil": return rounded_by(x, up)
+	if m == "trunc": return rounded_by(x, cut)
+	if m == "round": return rounded_by(x, half_up)
+	if m == "sqrt": return just(sqrt(one)) if some else number(sqrt(max_number(x.lo, 0)), sqrt(max_number(x.hi, 0)), false, x.nan or x.lo < 0, x.nz)
+	if m == "exp" or m == "cosh" or m == "hypot": return number(0, inf, false, true, false)
+	if m == "sin" or m == "cos": return number(-1, 1, false, true, true)
+	if m == "sign": return number(-1.0 if x.lo < 0 else 0.0, 1.0 if x.hi > 0 else 0.0, true, x.nan, x.nz)
+	if m == "imul": return int32()
+	if m == "clz32": return ints(0, 32)
+	if m == "random": return number(0, 1, false, false, false)
+	return any_number()
+law math_is_held(a: Num, x: f64):
+	if not a.holds(x): return
+	assert range_of("abs", a).holds(abs(x))
+	assert range_of("trunc", a).holds(trunc(x))
+	assert range_of("sqrt", a).holds(sqrt(x))
+	assert range_of("sign", a).holds(1 if x > 0 else -1 if x < 0 else x)
+fn unsigned(x: Num) -> Num:                                 // without its sign
+	let low = 0.0 if x.spans(0) or x.lo < 0 and x.hi > 0 else min_number(abs(x.lo), abs(x.hi))
+	return number(low, max_number(abs(x.lo), abs(x.hi)), x.int, x.nan, false)
+fn largest(edit s: An, max: bool, args: Given[], v: V) -> Num: // or the smallest
+	let least = -inf if max else inf
+	var r = just(least)
+	for a, i in args:
+		var n = a.is.to_num()
+		if a.spread:
+			let e = s.elems_of(a.is, v)
+			n = either(e.to_num(), just(least))
+		if i == 0: r = n
+		else if max: r = number(max_number(n.lo, r.lo), max_number(n.hi, r.hi), n.int and r.int, n.nan or r.nan, n.nz or r.nz)
+		else: r = number(min_number(n.lo, r.lo), min_number(n.hi, r.hi), n.int and r.int, n.nan or r.nan, n.nz or r.nz)
+	return r
+
+// ---- arrays
+
+fn arrays(edit s: An, a: Value, v: V) -> Value:         // those among some objects. Anything else is an error
+	let l = s.picked(a, ARRS)
+	if l.objs != a.objs or a.bits & ~NULLISH != 0: s.error(v, "array method on something else")
+	for i in 0..<s.many(l): s.generalize(s.at(l, i))
+	s.same_elems(l)
+	return l
+fn read_elems(edit s: An, l: Value) -> Value:
+	var r = none()
+	for i in 0..<s.many(l):
+		let e = s.read_elem(s.at(l, i))
+		r = s.join(r, e)
+	return r
+fn add_elems(edit s: An, l, a: Value):
+	for i in 0..<s.many(l): s.add_elem(s.at(l, i), a)
+fn alike_elems(edit s: An, a, b: Value):                // the elements of all of them are stored alike
+	let all = s.join(objects(a.objs), objects(b.objs))
+	s.same_elems(all)
+fn copied(edit s: An, l, elem: Value, v: V) -> Value:   // a new array made from some of these
+	let o = s.array_here(v)
+	s.add_elem(o, elem)
+	let r = s.of(o)
+	s.alike_elems(l, r)
+	return r
+const CALLING = "map filter forEach reduce some every find findIndex flatMap"
+fn on_array(p: Program, edit s: An, t: u8[], this: Value, args: Given[], v: V, edit k: Built) -> Value:
+	read m = t[16..<t.len]
+	let list = s.arrays(this, v)
+	var elem = s.read_elems(list)
+	let f = value_at(args, 0)
+	let index = num(lengths())
+	// These throw without a function, even if there is nothing to call it with.
+	if is_word(CALLING, m) and not s.is_function(f): return s.error(v, "callback that may not be a function")
+	if m == "push" or m == "unshift":
+		for a in args:
+			var x = a.is
+			if a.spread:
+				x = s.elems_of(a.is, v)
+				s.alike_elems(list, a.is)
+			s.add_elems(list, x)
+		return index
+	if m == "pop" or m == "shift": return elem.with(UNDEF) if s.marks[s.site(s.f, v)] & OBSERVED != 0 else elem
+	if m == "slice" or m == "filter" or m == "concat" or m == "splice":
+		if m == "filter": callback(p, edit s, f, value_at(args, 1), [elem, index, this], v, edit k)
+		else:                                   // the others copy places where nothing was ever set as they are
+			for i in 0..<s.many(list):
+				let e = s.objs[s.at(list, i)].elem
+				elem = s.join(elem, e)
+		if m == "splice":
+			for a, i in args:
+				if i < 2: continue
+				s.add_elems(list, a.is)
+				elem = s.join(elem, a.is)
+		if m == "concat":
+			for a in args:
+				if a.is.bits != 0: return s.error(v, "concat with something that is not an array")
+				let from = s.arrays(a.is, v)
+				let e = s.read_elems(from)
+				elem = s.join(elem, e)
+				s.alike_elems(list, from)
+		return s.copied(list, elem, v)
+	if m == "sort":
+		if args.len == 0:
+			if not elem.is_none() and not elem.only(STR): return s.error(v, "sort without a function on something other than strings")
+		else:
+			let r = callback(p, edit s, f, prim(UNDEF), [elem, elem], v, edit k)
+			if r.objs != 0: return s.error(v, "sort function that returns an object")
+		return this
+	if m == "reverse": return this
+	if m == "fill":
+		if args.len > 1: return s.error(v, "fill of part of an array")
+		s.add_elems(list, f)
+		return this
+	if m == "indexOf": return lengths_from(-1)
+	if m == "includes": return maybe()
+	if m == "join": return prim(STR) if elem.objs == 0 or elem.bits != 0 else s.error(v, "join of objects")
+	if m == "flatMap": return flat_map(p, edit s, f, this, elem, args, v, edit k)
+	if m == "reduce":
+		var sum = value_at(args, 1) if args.len > 1 else elem
+		sum = s.join(sum, k.out)
+		let was = s.vals[s.here + v]
+		sum = s.join(sum, was)
+		if elem.is_none(): return sum
+		let r = callback(p, edit s, f, prim(UNDEF), [sum, elem, index, this], v, edit k)
+		return s.join(sum, r)
+	if not is_word(CALLING, m): return s.built_in_error(t, v)
+	if elem.is_none() and list.objs != 0:
+		if m == "map":
+			let o = s.array_here(v)
+			return s.of(o)
+		return maybe() if m == "some" or m == "every" else num(ints(-1, -1)) if m == "findIndex" else prim(UNDEF)
+	let r = callback(p, edit s, f, value_at(args, 1), [elem, index, this], v, edit k)
+	if m == "map":
+		let o = s.array_here(v)
+		if not r.is_none(): s.add_elem(o, r)
+		return s.of(o)
+	return prim(UNDEF) if m == "forEach" else elem.with(UNDEF) if m == "find" else lengths_from(-1) if m == "findIndex" else maybe()
+fn flat_map(p: Program, edit s: An, f, this, elem: Value, args: Given[], v: V, edit k: Built) -> Value:
+	let o = s.array_here(v)
+	if elem.is_none(): return s.of(o)
+	let r = callback(p, edit s, f, value_at(args, 1), [elem, num(lengths()), this], v, edit k)
+	let from = s.picked(r, ARRS)
+	for i in 0..<s.many(from):
+		s.generalize(s.at(from, i))
+		let e = s.read_elem(s.at(from, i))
+		s.add_elem(o, e)
+	for i in 0..<s.many(from):
+		if s.objs[s.at(from, i)].elem.may(UNSET): return s.error(v, "flatMap with elements that were never set")
+	let alone = r.with_objs(s.picked(r, ~ARRS).objs)
+	if not alone.is_none(): s.add_elem(o, alone)
+	return s.of(o)
+fn built_in_error(edit s: An, t: u8[], v: V) -> Value: return s.error(v, glued("built-in ", t))
+
+// ---- typed arrays
+
+fn on_typed(p: Program, edit s: An, m: u8[], this: Value, args: Given[], v: V, edit k: Built) -> Value:
+	let a = value_at(args, 0)
+	var elem = none()
+	for i in 0..<s.many(this):
+		let kind = s.kind(s.at(this, i))
+		if kind.sort != Sort.Ta: return s.error(v, "typed array method on something else")
+		elem = s.join(elem, num(elem_of(kind.n)))
+	if m == "subarray" or m == "slice": return this
+	if m == "fill": return this if a.objs == 0 and not a.may(STR) else s.error(v, "typed array filled with something that is not a number")
+	if m == "sort":
+		if args.len > 0: callback(p, edit s, a, prim(UNDEF), [elem, elem], v, edit k)
+		else if s.many(this) != 1: return s.error(v, "sort of one of several typed arrays")
+		return this
+	if m == "indexOf": return lengths_from(-1)
+	if m == "set": return prim(UNDEF) if a.bits == 0 and s.all_are(a, TAS) else s.error(v, "set() from something that is not a typed array")
+	return s.error(v, on_type("TypedArray", m))
+fn is_numbers(a: Value) -> bool: return a.objs == 0 and not a.may(STR)
+fn typed_from(p: Program, edit s: An, kind: u32, args: Given[], v: V, edit k: Built) -> Value:
+	let r = s.value_of(made(Sort.Ta, kind, 0))
+	var e = s.source(value_at(args, 0), v)
+	if args.len > 1: e = callback(p, edit s, value_at(args, 1), value_at(args, 2), [e, num(lengths())], v, edit k)
+	return r if is_numbers(e) else s.error(v, "typed array from something that is not a number")
+fn new_typed(edit s: An, kind: u32, args: Given[], v: V) -> Value: // whatever it is made of, this gives a typed array or nothing at all
+	let r = s.value_of(made(Sort.Ta, kind, 0))
+	let a = value_at(args, 0)
+	if a.objs == 0: return s.ask(v, "typed array from a string", r) if a.may(STR) else r
+	if args.len > 1 or a.bits != 0 or s.is_any(a): return s.ask(v, "typed array over a buffer", r)
+	if not s.all_are(a, ITERABLE): return s.ask(v, "typed array from something that may have no elements", r)
+	let e = s.elems_of(a, v)
+	return r if is_numbers(e) else s.ask(v, "typed array from something that is not a number", r)
+fn source(edit s: An, a: Value, v: V) -> Value:         // what Array.from sees in something with elements or with only a length
+	let o = s.only_length(a)
+	if o != NONE:
+		s.reads(o)
+		s.prop_node(o, s.names.name("length"))
+		return prim(UNDEF)
+	if a.objs == 0 and not a.is_none() and not a.may(STR): return s.error(v, "making a list from something that has no elements")
+	return s.elems_of(a, v)
+
+// ---- Map, Set and iterators
+
+fn on_map(p: Program, edit s: An, m: u8[], this: Value, args: Given[], v: V, edit k: Built) -> Value:
+	let a = value_at(args, 0)
+	if this.objs == 0: return s.error(v, "method of a Map or Set on something else")
+	var key = none()
+	var elem = none()
+	for i in 0..<s.many(this):
+		let o = s.at(this, i)
+		let x = s.read_key(o)
+		let y = s.read_elem(o)
+		key = s.join(key, x)
+		elem = s.join(elem, x if s.sort_of(o) == Sort.Set else y)
+	if m == "get": return elem.with(UNDEF)
+	if m == "set" or m == "add":
+		for i in 0..<s.many(this):
+			let o = s.at(this, i)
+			s.add_key(o, a)
+			if m == "set": s.add_elem(o, value_at(args, 1))
+		return this
+	if m == "has" or m == "delete": return maybe()
+	if m == "clear": return prim(UNDEF)
+	if m == "forEach":
+		if not s.is_function(a): return s.error(v, "callback that may not be a function")
+		if not key.is_none(): callback(p, edit s, a, value_at(args, 1), [elem, key, this], v, edit k)
+		return prim(UNDEF)
+	if m == "keys" or m == "values" or m == "entries":
+		var kind = made(Sort.It, s.f, v)
+		kind.a = 0 if m == "keys" else 1 if m == "values" else 2
+		let o = s.obj(kind)
+		var e = key if m == "keys" else elem
+		if m == "entries":
+			e = none()
+			for i in 0..<s.many(this):
+				let x = s.pair(s.at(this, i), v)
+				e = s.join(e, x)
+		if not e.is_none(): s.add_elem(o, e)
+		return s.of(o)
+	let o = s.made_here(Sort.Lit, v)                // what `next` gives
+	let value = s.names.name("value")
+	let done = s.names.name("done")
+	s.add_prop(o, value, elem.with(UNDEF), false)
+	s.add_prop(o, done, maybe(), false)
+	return s.of(o)
+
+// ---- texts
+
+fn is_ascii(t: u8[]) -> bool:
+	for c in t:
+		if c >= 128: return false
+	return true
+fn on_string(edit s: An, t: u8[], this: Value, args: Given[], v: V) -> Value:
+	read m = t[17..<t.len]
+	if not are_numbers(args):
+		let a = value_at(args, 0)
+		// Whatever is replaced by whatever text, this gives a text, unless the program has changed what regular expressions do.
+		let replaces = (m == "replace" or m == "replaceAll") and args.len == 2 and this.only(STR) and value_at(args, 1).only(STR)
+		if replaces and not a.is_none() and a.bits & ~STR == 0 and s.all_are(a, RES): return s.ask(v, t, prim(STR))
+		if not is_word("indexOf startsWith endsWith includes split padStart padEnd", m): return s.error(v, t)
+	if this.text != NONE and (m == "toLowerCase" or m == "toUpperCase") and is_ascii(s.names.texts.entries[this.text].key):
+		var x = s.names.text_of(this.text)
+		for edit c in x:
+			if m == "toLowerCase" and c >= 'A' and c <= 'Z': c += 32
+			if m == "toUpperCase" and c >= 'a' and c <= 'z': c -= 32
+		return string(s.names.name(x))
+	if m == "charCodeAt": return num(number(0, 65535, true, true, false))
+	if m == "indexOf": return lengths_from(-1)
+	if m == "startsWith" or m == "endsWith" or m == "includes": return maybe()
+	if m == "split":
+		let o = s.array_here(v)
+		s.add_elem(o, prim(STR))
+		return s.of(o)
+	return prim(STR)
+
+// ---- Object
+
+fn on_object(p: Program, edit s: An, t: u8[], this: Value, args: Given[], v: V) -> Value:
+	let a = value_at(args, 0)
+	if t == "Object.is": return maybe()
+	if t == "Object.keys" or t == "Object.values" or t == "Object.entries":
+		let r = s.array_here(v)
+		let from = s.pick_listed(a, v, "listing the properties of this kind of object")
+		for i in 0..<s.many(from):
+			let o = s.at(from, i)
+			s.listed(o, v)
+			let e = s.all_in(o)
+			if s.objs[o].props.entries.len == 0 and not s.objs[o].general: continue
+			if t == "Object.keys": s.add_elem(r, prim(STR))
+			else if t == "Object.values": s.add_elem(r, e)
+			else if not e.is_none():
+				let x = s.made_here(Sort.Arr, v | PAIR)
+				s.fill_pair(x, prim(STR), e, e.with(STR))
+				s.add_elem(r, s.of(x))
+		return s.of(r)
+	if t == "Object.assign": return s.assign(args, v)
+	if t == "Object.create":
+		if a.only(NULL) and args.len <= 1:
+			let o = s.made_here(Sort.Lit, v)
+			s.objs[o].bare = true
+			return s.of(o)
+		let o = created(p, edit s, v) if args.len == 1 else NONE // the training run knows whose prototype it is
+		if o != NONE: s.make_raw(o)
+		return s.error(v, "Object.create with a prototype")
+	if t == "Reflect.deleteProperty":
+		let l = s.pick(a, v, "delete on this kind of object", LITS)
+		for i in 0..<s.many(l): s.generalize(s.at(l, i))
+		return prim(TRUE)
+	if t == "Object.hasOwn": return s.has_own_property(a, value_at(args, 1), v)
+	if t == "Object.prototype.hasOwnProperty": return s.has_own_property(this, a, v)
+	return s.built_in_error(t, v)
+fn assign(edit s: An, args: Given[], v: V) -> Value:
+	let to = s.pick(value_at(args, 0), v, "Object.assign to something other than a plain object", LITS)
+	for a, n in args:
+		if n == 0 or a.is.only(NULLISH): continue
+		let from = s.pick_listed(a.is, v, "Object.assign from this kind of object")
+		for i in 0..<s.many(from):
+			let x = s.at(from, i)
+			s.listed(x, v)
+			for j in 0..<s.many(to):
+				let o = s.at(to, j)
+				if s.objs[x].general: s.generalize(o)
+				if s.objs[o].general:
+					let e = s.all_in(x)
+					s.add_elem(o, e)
+					continue
+				for e in copy(s.objs[x].props.entries):
+					let at = s.prop(o, e.key)
+					s.add_prop(o, e.key, e.value.is, at == NONE or s.prop_is(o, at).absent)
+	return to
+fn has_own_property(edit s: An, a, name: Value, v: V) -> Value:
+	let l = s.pick_listed(a, v, "hasOwnProperty on this kind of object")
+	var all = Sure.Maybe
+	for i in 0..<s.many(l):
+		let o = s.at(l, i)
+		s.reads(o)
+		if s.objs[o].unsure(): s.listed(o, v)
+		var is = Sure.Maybe
+		if not s.objs[o].general:
+			let at = s.prop(o, name.text) if name.text != NONE else NONE
+			if s.objs[o].props.entries.len == 0 or name.text != NONE and at == NONE: is = Sure.No
+			else if at != NONE and not s.prop_is(o, at).absent: is = Sure.Yes
+		if i > 0 and is != all: return maybe()
+		all = is
+	return boolean(all)
+
+// ---- others
+
+fn other(p: Program, edit s: An, t: u8[], args: Given[], v: V, edit k: Built) -> Value:
+	let a = value_at(args, 0)
+	if t == "Date.now": return num(ints(0, 8.64e15))
+	if t == "performance.now": return num(number(0, inf, false, false, false))
+	if starts_with(t, "console.") and is_word("log error warn info debug", t[8..<t.len]):
+		for x in args:
+			if x.is.no_objs().is_none(): return none()
+		return prim(UNDEF)
+	if t == "JSON.stringify": return stringify(p, edit s, args, v)
+	if t == "JSON.parse":
+		let d = s.made_here(Sort.Lit, v)
+		let l = s.array_here(v)
+		s.generalize(d)
+		var any = Value(num: number(-inf, inf, false, false, true), objs: 0, text: NONE, bits: NULL | BOOL | NUM | STR)
+		any = s.join(any, s.of(d))
+		any = s.join(any, s.of(l))
+		s.add_elem(d, any)
+		s.add_elem(l, any)
+		return any if a.only(STR) and args.len == 1 else s.error(v, "JSON.parse of something that is not a string, or with a function")
+	if t == "Symbol":
+		if args.len > 1 or a.objs != 0 or a.may(UNDEF) and not a.only(UNDEF): return s.error(v, "symbol with this kind of description")
+		return s.value_of(made(Sort.Sym, s.f, v))
+	if t == "Symbol.for":                           // the same one for all places that ask for it by this name, and there from the start
+		read f = p.funcs[s.f]
+		match f.vals[v].op:
+			Call:
+				if f.vals[v].many == 3 and f.all_plain(v):
+					match f.vals[f.arg(v, 2)].op:
+						Str(n):
+							let at = s.shared.find(n) else: NONE
+							let kind = made(Sort.Sym, s.f, v) if at == NONE else s.shared.entries[at].value
+							s.shared.set(n, kind)
+							return s.value_of(kind)
+						_: pass
+			_: pass
+	if t == "new Map": return s.new_map(a, v)
+	if t == "new Set":
+		let o = s.made_here(Sort.Set, v)
+		let e = s.elems_of(a, v)
+		if not e.is_none(): s.add_key(o, e)
+		return s.of(o)
+	if t == "Array.isArray":
+		if s.is_any(a) or s.some_is(a, ARRS) and (a.bits != 0 or not s.all_are(a, ARRS)): return maybe()
+		return boolean(sure(s.some_is(a, ARRS)))
+	if t == "Array.from":
+		var e = s.source(a, v)
+		if args.len > 1: e = callback(p, edit s, value_at(args, 1), value_at(args, 2), [e, num(lengths())], v, edit k)
+		let o = s.array_here(v)
+		if not e.is_none(): s.add_elem(o, e)
+		if args.len == 1: s.alike_elems(a, s.of(o))
+		return s.of(o)
+	if t == "new Array" or t == "Array":
+		let o = s.array_here(v)
+		if args.len == 1:
+			if not a.may(NUM): return s.error(v, "new Array with one argument that is not a number")
+			if not a.is_constant(0) and not s.fills(p.funcs[s.f], v): s.add_elem(o, prim(UNSET))
+		else:
+			for x in args: s.add_elem(o, x.is)
+		return s.of(o)
+	if t == "new Error" or t == "Error":            // the interpreter makes the other kinds, and those with a cause or without a message
+		if args.len != 1 or a.may(UNDEF): return s.error(v, "error without a message, or with more than that")
+		let o = s.obj(made(Sort.Err, 0, 0))
+		let n = s.names.name("message")
+		if a.objs != 0: return s.error(v, "error made from an object")
+		s.add_prop(o, n, prim(STR), false)
+		return s.of(o)
+	let numbers = are_numbers(args)
+	if t == "Number":
+		if not numbers and not a.only(STR): return s.error(v, "Number() of an object")
+		return num(just(0) if args.len == 0 else a.to_num())
+	if t == "String" or t == "Number.prototype.toString" or t == "Number.prototype.toFixed" or t == "Boolean.prototype.toString":
+		return none() if args.len > 0 and a.no_objs().is_none() else prim(STR)
+	if t == "String.fromCharCode": return prim(STR) if args.len == 1 and numbers else s.error(v, t)
+	if is_word("Boolean isNaN isFinite Number.isInteger Number.isFinite Number.isNaN", t): return maybe() if numbers or t == "Boolean" else s.error(v, t)
+	return s.built_in_error(t, v)
+fn stringify(p: Program, edit s: An, args: Given[], v: V) -> Value:
+	if args.len > 1: return s.error(v, "JSON.stringify with more than one argument")
+	let a = value_at(args, 0)
+	let own = s.names.name("toJSON")
+	var seen = table(s.objs.len, false)
+	var todo = s.sets.list(a.objs)
+	while todo.len > 0:
+		let o = todo.pop()
+		if seen[o]: continue
+		seen[o] = true
+		let k = s.kind(o)
+		if k.sort == Sort.Lit or k.sort == Sort.Inst: s.listed(o, v)
+		if k.sort == Sort.Ta: return s.error(v, "JSON of a typed array")
+		if s.objs[o].pairs.len > 0: return s.error(v, "JSON of an object with getters")
+		let e = s.read_elem(o)
+		let of_class = k.sort == Sort.Inst and (in_class(p, s, k.n, own, false).f != NONE or has_held(p, s, k.n, own))
+		if s.prop(o, own) != NONE or of_class or s.objs[o].is_dict() and not s.all_in_json(e): return s.error(v, "JSON of an object that may have toJSON()")
+		for i in 0..<s.many(e): todo.add(s.at(e, i))
+		for x in s.objs[o].props.entries:
+			for i in 0..<s.many(x.value.is): todo.add(s.at(x.value.is, i))
+	var text = a.bits & ~UNDEF != 0
+	for i in 0..<s.many(a):
+		let t = s.typeof_obj(s.at(a, i))
+		text = text or t != Typed.Function and t != Typed.Symbol
+	return prim(u8(STR if text else 0) | u8(UNDEF if a.may(UNDEF) or not s.all_in_json(a) else 0))
+fn new_map(edit s: An, a: Value, v: V) -> Value:
+	let o = s.made_here(Sort.Map, v)
+	let e = s.elems_of(a, v)
+	if e.bits != 0: return s.error(v, "Map made from something other than pairs")
+	for i in 0..<s.many(e):
+		let pair = s.at(e, i)
+		if not s.objs[pair].is_row(): return s.error(v, "Map made from something other than pairs")
+		s.reads(pair)
+		for j in 0..<2:
+			let n = s.names.number_name(j)
+			let at = s.prop(pair, n)
+			let x = prim(UNDEF) if at == NONE else s.prop_is(pair, at).is
+			if j == 0: s.add_key(o, x)
+			else: s.add_elem(o, x)
+	return s.of(o)
+fn fills(s: An, f: Func, v: V) -> bool:                 // whether a new array is only made to be filled at once: `new Array(n).fill(x)`
+	var users = 0
+	var reads, calls = false
+	for x, u in f.vals:
+		var uses = false
+		for a in f.args[x.from..+x.many]: uses = uses or a.v == v
+		if not uses: continue
+		users += 1
+		match x.op:
+			Get(n): reads = reads or s.name_is(n, "fill")
+			Call:
+				if x.many != 3 or not f.all_plain(u) or f.arg(u, 1) != v or f.arg(u, 2) == v: continue
+				match f.vals[f.arg(u, 0)].op:
+					Get: calls = calls or f.arg(f.arg(u, 0), 0) == v
+					_: pass
+			_: pass
+	return users == 2 and reads and calls

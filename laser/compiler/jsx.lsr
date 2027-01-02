@@ -1,0 +1,128 @@
+// The parser for tags. Between two of them are no tokens, so it looks at the text itself there.
+use expressions
+use ir
+use lexer
+use tree
+use types
+use words
+
+fn element(edit p: Parser) -> N:                        // starts at its <
+	let from = p.now.from
+	let base = p.stack.len
+	tag(edit p)
+	next(edit p)
+	return node(edit p, from, What.Jsx(list(edit p, base)))
+fn tag_name(edit p: Parser, dots: bool) -> u32:         // a, a-b, a:b or, if there can be dots, A.b.c. Gives where it ends
+	let atom = p.now.atom
+	let from = p.now.from
+	let start = p.now.tok
+	var plain = true                                // a - or : makes it a name that is no variable
+	var dotted, colon = false
+	if not is_word(p.now.tok): unexpected(edit p)
+	while true:
+		if p.text[p.now.to] == '-' and not dotted:
+			var to = p.now.to
+			while sign(p.text[to]) != Sign.Other or p.text[to] == '-': to += 1
+			p.now.to = to
+			plain = false
+		let end = p.now.to
+		next(edit p)
+		if colon or p.now.tok != Tok.Colon and p.now.tok != Tok.Dot or p.now.tok == Tok.Colon and dotted or p.now.tok == Tok.Dot and not dots:
+			let first = p.text[from]
+			if start == Tok.This: p.stack.add(node(edit p, from, What.This))
+			else if plain and (first < 'a' or first > 'z' or dotted):
+				if not is_name(start): fail(edit p, from, "This word can't be a variable")
+				p.stack.add(node(edit p, from, What.Name(atom)))
+			return end
+		colon = p.now.tok == Tok.Colon
+		dotted = not colon
+		plain = plain and dotted
+		next(edit p)
+		if not is_word(p.now.tok):
+			unexpected(edit p)
+			return end
+fn same_name(p: Parser, at, end, from, to: u32) -> bool: // there can be spaces in it
+	var a = at
+	var b = from
+	while true:
+		while a < end and p.text[a] <= ' ': a += 1
+		while b < to and p.text[b] <= ' ': b += 1
+		if a == end or b == to: return a == end and b == to
+		if p.text[a] != p.text[b]: return false
+		a += 1
+		b += 1
+fn value(edit p: Parser) -> N:                          // between { and }
+	let from = p.now.from
+	let n = inside(edit p)
+	match p.tree.nodes[n].what:
+		Sequence: fail(edit p, from, "This needs parentheses")
+		_: pass
+	return n
+fn closes(edit p: Parser) -> bool:                      // does the > of a tag come next? It can stand directly before another one, or a =
+	one_angle(edit p)
+	return p.now.tok == Tok.Gt
+fn tag(edit p: Parser):                                 // all of an element up to its last >, behind which nothing is read yet. What is in it goes onto the stack
+	next(edit p)
+	let from = p.now.from
+	var to = from
+	if not closes(edit p):
+		to = tag_name(edit p, true)
+		if p.typed and p.now.tok == Tok.Lt: angles(edit p)
+		while not closes(edit p) and p.now.tok != Tok.Div and p.why.len == 0: attribute(edit p)
+		if p.now.tok == Tok.Div:
+			next(edit p)
+			if not closes(edit p): unexpected(edit p)
+			return
+	while p.why.len == 0:
+		let at = p.now.to
+		match p.text[at]:
+			'{':
+				p.now.to = at + 1
+				next(edit p)
+				if p.now.tok == Tok.Dots:
+					next(edit p)
+					p.stack.add(one_inside(edit p))
+				else if p.now.tok != Tok.RBrace: p.stack.add(value(edit p))
+				if p.now.tok != Tok.RBrace: unexpected(edit p)
+			'<':
+				p.now.to = at + 1
+				if peek(edit p).tok != Tok.Div: tag(edit p)
+				else:
+					next(edit p)
+					next(edit p)
+					let start = p.now.from
+					let base = p.stack.len
+					let end = tag_name(edit p, true) if not closes(edit p) else start
+					p.stack.cut(base)
+					if not same_name(p, start, end, from, to): fail(edit p, start, "This closes another tag than the one that is open")
+					if not closes(edit p): unexpected(edit p)
+					return
+			'>', '}': fail(edit p, at, "This has to be written as {'>'} or {'}'} here")
+			_:
+				if at >= p.end: fail(edit p, from, "This tag is never closed")
+				else: p.now.to = at + 1
+fn attribute(edit p: Parser):
+	if eat(edit p, Tok.LBrace):
+		expect(edit p, Tok.Dots)
+		p.stack.add(one_inside(edit p))
+		return expect(edit p, Tok.RBrace)
+	let base = p.stack.len
+	tag_name(edit p, false)
+	p.stack.cut(base)
+	if p.now.tok != Tok.Assign: return
+	var at = p.now.to
+	while p.text[at] == ' ' or p.text[at] == '\t' or p.text[at] == '\n' or p.text[at] == '\r': at += 1
+	let quote = p.text[at]
+	if quote == '"' or quote == '\'':               // without escapes, and it can go over several lines
+		let from = at
+		at += 1
+		while p.text[at] != quote and at < p.end: at += 1
+		if at >= p.end: return fail(edit p, from, "This string has no end")
+		p.now.to = at + 1
+		return next(edit p)
+	next(edit p)
+	if p.now.tok == Tok.Lt: p.stack.add(element(edit p))
+	else:
+		expect(edit p, Tok.LBrace)
+		p.stack.add(value(edit p))
+		expect(edit p, Tok.RBrace)

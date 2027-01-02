@@ -1,0 +1,20 @@
+// Reading what is not there, and what comes to be there later; typeof; calls of built-in functions by way of others.
+const get = (o, w) => w === 0 ? o.ref : w === 1 ? o.toString : w === 2 ? o.zz : o.prototype;
+const objs = [{ a: 1 }, { ref: 5 }, "text", 7, true, x => x, function f() {}, class K {}, [1], new Map, Symbol("s"), 3n, /r/, new Error("e"), Object.create(null), Object.create({ ref: "up" }), Math, JSON.stringify, new Date(0)];
+const show = v => typeof v === "function" ? "fn " + v.name : typeof v === "object" && v ? "obj" : String(v);
+const all = () => objs.map(o => [0, 1, 2, 3].map(w => show(get(o, w))).join()).join(" | ");
+for (let i = 0; i < 50; i++) all(); console.log(all());
+Object.prototype.ref = "from object"; console.log(all()); String.prototype.zz = "from string"; Function.prototype.zz = "from function"; console.log(all());
+delete Object.prototype.ref; delete String.prototype.zz; delete Function.prototype.zz; console.log(all());
+const fs = [() => 1, function () {}, class {}]; const dn = f => f.displayName || f.name || "none"; for (let i = 0; i < 40; i++) fs.map(dn);
+fs[0].displayName = "zero"; fs[2].other = 1; console.log(fs.map(dn).join()); fs[1].displayName = "one"; console.log(fs.map(dn).join()); delete fs[0].displayName; console.log(fs.map(dn).join());
+Object.defineProperty(fs[1], "displayName", { get() { return "got" }, configurable: true }); console.log(fs.map(dn).join());
+const child = Object.create({ base: 1 }), rd = o => o.late; for (let i = 0; i < 20; i++) rd(child); Object.getPrototypeOf(child).late = "now"; console.log(rd(child)); child.late = "own"; console.log(rd(child));
+const types = v => { let s = typeof v; if (typeof v === "object" && v !== null) s += "O"; if (typeof v == "function") s += "F"; if (typeof v !== "string") s += "-"; switch (typeof v) { case "number": return s + 1; case "undefined": return s + 2; case "symbol": return s + 3; case "bigint": return s + 4 } return s };
+for (let i = 0; i < 30; i++) objs.map(types); console.log(objs.concat([null, undefined, new Proxy({}, {}), new Proxy(() => 1, {}), new Proxy(class {}, {})]).map(types).join(" "), typeof nope, typeof document);
+const has = Object.prototype.hasOwnProperty, own = (o, k) => has.call(o, k) + "" + (o.hasOwnProperty ? o.hasOwnProperty(k) : "?");
+const dict = {}; for (const k of ["x", "toString", "9"]) dict[k + ""] = k; const px = new Proxy({ x: 1 }, { getOwnPropertyDescriptor(t, k) { console.log("trap", k); return Reflect.getOwnPropertyDescriptor(t, k) } });
+for (let i = 0; i < 30; i++) own(dict, "x"); console.log(own(dict, "x"), own(dict, "9"), own(dict, "valueOf"), own({ x: undefined }, "x"), own([5], "0"), own([5], "length"), own("abc", "1"), own(new Error("m"), "message"), own(new Error, "message"), own(px, "x"), own(fs[1], "displayName"));
+const re = /[<>&]/, ex = s => re.exec(s), sticky = /a/g; for (let i = 0; i < 20; i++) ex("abc"); console.log(ex("a<b"), ex("none"), sticky.exec("aba").index, sticky.lastIndex, sticky.exec("aba").index, sticky.exec("aba"), re.exec(12));
+let g; const setg = v => { g = v; return g }; for (let i = 0; i < 20; i++) setg({ i }); console.log(setg(null), setg("t"), setg([1]).length, setg(undefined));
+console.log(Array.prototype.slice.call({ 0: "a", 1: "b", length: 2 }).join(), Object.prototype.toString.call([]), Math.max.call(null, 1, 5), String.prototype.trim.call(" t "), (function () { return this.v }).call({ v: 8 }));

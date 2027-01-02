@@ -1,0 +1,248 @@
+// What a call can reach: functions of the program, those that are used as classes, and built-in functions, also through `call` and `apply`.
+use map
+use text
+use ir
+use number
+use value
+use sets
+use names
+use found
+use look
+use notes
+use an
+use classes
+use calls
+use builtin
+use native
+use props
+
+fn is_named(s: An, o: O, t: u8[]) -> bool: return s.sort_of(o) == Sort.Native and s.name_is(s.kind(o).n, t) // is it this built-in function?
+fn is_ours(s: An, o: O) -> bool:                        // is it a function of the program that can be called?
+	let k = s.kind(o)
+	return k.sort == Sort.Func or k.sort == Sort.Class and s.is_old(k.n)
+fn invoke_any(p: Program, edit s: An, o: O, this: Value, args: Given[], v: V, guess: bool, edit k: Call) -> Value: // one of those
+	let kind = s.kind(o)
+	if kind.sort == Sort.Func:
+		let a = invoke(p, edit s, o, this, args, v, guess)
+		k.targets.add(a.to)
+		return a.is
+	let f = s.obj(made(Sort.Func, p.classes[kind.n].ctor, 0))
+	let a = invoke(p, edit s, f, this, args, v, false)
+	k.targets.add(Target(obj: o, copy: a.to.copy, fast: a.to.fast))
+	return a.is
+fn narrow(edit s: An, t: u8[], this: Value) -> Value:   // what `this` can be when a method of one of the built-in types is called: the method came from there
+	if starts_with(t, "Array.prototype."): return s.picked(this, ARRS)
+	if starts_with(t, "TypedArray.prototype."): return s.picked(this, TAS)
+	if starts_with(t, "Map.prototype."): return s.picked(this, MAPS)
+	if starts_with(t, "Set.prototype."): return s.picked(this, SETS)
+	if starts_with(t, "Iterator.prototype."): return s.picked(this, ITS)
+	if starts_with(t, "String.prototype."): return this.without(~STR).no_objs()
+	if starts_with(t, "Number.prototype."): return this.without(~NUM).no_objs()
+	if starts_with(t, "Boolean.prototype."): return this.without(~BOOL).no_objs()
+	return this
+// A call of a built-in function. What it cannot do is an error only if nothing else can be called here.
+fn invoke_native(p: Program, edit s: An, o: O, this: Value, args: Given[], v: V, edit k: Call, callee: Value) -> Value:
+	let n = s.kind(o).n
+	let t = s.names.text_of(n)
+	var b = Built(name: n, this: s.narrow(t, this), out: none(), bad: 0)
+	if b.this.is_none() and not this.is_none(): b.out = s.error(v, "built-in method on a value of another type")
+	else:
+		let its = b.this
+		let r = native(p, edit s, t, its, args, v, edit b)
+		b.out = r
+	let error = s.said[s.here + v].error
+	if error != 0 and (s.many(callee) > 1 or callee.bits & ~NULLISH != 0):
+		s.said[s.here + v].error = 0
+		b.bad = error
+		b.out = none()
+	let r = b.out
+	k.natives.add(take(edit b))
+	return r
+fn call(p: Program, edit s: An, callee, this: Value, args: Given[], v: V) -> Value:
+	let each = s.each
+	s.each = false
+	var k = Call()
+	var r = s.error(v, "call of something unknown") if s.is_any(callee) else none()
+	for i in 0..<s.many(callee):
+		let o = s.at(callee, i)
+		if s.is_ours(o):
+			let its = receivers(p, edit s, this, o, v) if s.many(callee) > 1 and s.sort_of(o) == Sort.Func else this
+			let a = invoke_any(p, edit s, o, its, args, v, true, edit k)
+			r = s.join(r, a)
+			continue
+		if s.sort_of(o) != Sort.Native: continue
+		let calls = each or s.is_named(o, "Function.prototype.call")
+		let applies = not calls and s.many(callee) == 1 and s.is_named(o, "Function.prototype.apply") and s.can_apply(this, args)
+		if not calls and not applies:
+			let a = invoke_native(p, edit s, o, this, args, v, edit k, callee)
+			r = s.join(r, a)
+			continue
+		if s.many(callee) > 1: return s.error(v, "call() that may be something else")
+		if s.is_any(this): return s.error(v, "call of something unknown")
+		var rest: Given[+]
+		for a, j in args:
+			if j > 0: rest.add(Given(is: a.is, spread: a.spread or applies))
+		for j in 0..<s.many(this):
+			let g = s.at(this, j)
+			let first = value_at(args, 0)
+			let ours = s.is_ours(g)
+			if not ours and s.sort_of(g) != Sort.Native: continue
+			let a = invoke_any(p, edit s, g, first, rest, v, false, edit k) if ours else invoke_native(p, edit s, g, first, rest, v, edit k, this)
+			r = s.join(r, a)
+		k.shift = true
+		k.apply = applies
+		k.each = each
+	var bad = 0                                     // what a built-in function cannot do, if there is nothing but that, or the training run has seen one here
+	if s.notes.some:
+		read f = p.funcs[s.f]
+		var only = r.is_none() and k.targets.len == 0
+		for b in k.natives:
+			only = only and b.bad != 0
+			if bad == 0: bad = b.bad
+		let saw = f.vals[v].op == Op.Call and s.notes.was_built_in(s.site(s.f, f.arg(v, 0)))
+		if not only and not saw: bad = 0
+	s.set_call(v, edit k)
+	if bad != 0: return s.fails(v, bad)
+	if s.is_any(callee) and s.is_fine(v):           // one of the built-in functions can have taken that back
+		let a = s.error(v, "call of something unknown")
+		r = s.join(r, a)
+	return r
+fn can_apply(s: An, this: Value, args: Given[]) -> bool: // is there no doubt that it is `f.apply(x, list)` with an array?
+	if s.tight() or args.len != 2 or args[0].spread or args[1].spread: return false
+	let l = args[1].is
+	if not l.is_none() and (l.bits != 0 or not s.all_are(l, ARRS)): return false
+	for i in 0..<s.many(this):
+		if s.is_ours(s.at(this, i)): return true
+	return false
+// Which of the objects that a method is called on lead to this function by its name.
+fn receivers(p: Program, edit s: An, this: Value, g: O, v: V) -> Value:
+	read f = p.funcs[s.f]
+	if f.vals[v].op != Op.Call or s.many(this) < 2: return this
+	var n = NONE
+	match f.vals[f.arg(v, 0)].op:
+		Get(name): n = name
+		_: return this
+	if f.first_value(f.arg(f.arg(v, 0), 0)) != f.first_value(f.arg(v, 1)): return this
+	var l: O[+]
+	for i in 0..<s.many(this):
+		let o = s.at(this, i)
+		if leads(p, s, o, n, s.kind(g).n): l.add(o)
+	return this if l.len == 0 else this.with_objs(s.these(l).objs)
+fn leads(p: Program, s: An, o: O, n: Name, g: F) -> bool:
+	let k = s.kind(o)
+	if k.sort != Sort.Inst or s.prop(o, n) != NONE: return true
+	let h = held(p, s, k.n, n)
+	if h.number != NONE:
+		match h.is:
+			Fun(f): return h.late or f == g
+			_: return true
+	let m = in_class(p, s, k.n, n, false)
+	return m.f == NONE or m.kind != MKind.Method or m.f == g
+fn construct(p: Program, edit s: An, callee: Value, args: Given[], v: V) -> Value:
+	if s.is_any(callee): return s.error(v, "new on something unknown")
+	if s.tight() and s.old.len > 0: s.of_classes.note(0, s.cur)
+	var r = none()
+	var k = Call()
+	for i in 0..<s.many(callee):
+		let o = s.at(callee, i)
+		let kind = s.kind(o)
+		if kind.sort == Sort.Func: return s.error(v, "new on a plain function")
+		if kind.sort == Sort.Native:
+			if args.len == 0 and s.many(callee) == 1 and callee.bits & ~NULLISH == 0 and s.name_is(kind.n, "Object"): return s.value_of(made(Sort.Lit, s.f, v))
+			let t = glued("new ", s.names.texts.entries[kind.n].key)
+			var b = Built(name: kind.n, this: none(), out: none(), bad: 0)
+			let a = native(p, edit s, t, none(), args, v, edit b)
+			b.out = a
+			r = s.join(r, a)
+			k.natives.add(take(edit b))
+		if kind.sort != Sort.Class: continue
+		let c = kind.n
+		let ctor = p.classes[c].ctor
+		let up = s.parent_class(c)
+		let old = s.is_old(c)
+		if can_tell(p, s, c): return s.error(v, "constructor of a parent that knows how many arguments it got")
+		if s.tight() and (p.funcs[ctor].sort & DERIVED != 0 and up == NONE or s.raw_old[c]): return s.refuse()
+		let new = s.value_of(made(Sort.Inst, c, 0))
+		let f = s.obj(made(Sort.Func, ctor, 0))
+		let a = invoke(p, edit s, f, new, args, v, false)
+		// A class of its own can give another object instead of the new one.
+		if (old or up != NONE) and a.is.objs != 0 or not old and up != NONE and a.is.bits & ~UNDEF != 0: return s.error(v, "constructor that returns something")
+		if not a.is.is_none():
+			r = s.join(r, new)
+			r = s.join(r, objects(a.is.objs))
+		k.targets.add(a.to)
+	if k.natives.len + k.targets.len > 1: s.error(v, "new on one of several classes")
+	s.set_call(v, edit k)
+	return r
+
+// ---- going over something
+
+const ITERATES = "iterating over something unknown"
+fn step(p: Program, edit s: An, o: O, name: u8[], v: V, edit k: Call) -> Value: // the method that `for (… of x)` calls on an instance of a class
+	let n = s.names.name(name)
+	let c = s.kind(o).n
+	s.reads(o)
+	if s.prop(o, n) != NONE: return s.error(v, "iterating over an object with an iterator of its own")
+	if comes_later(p, s, c, n, false) or held(p, s, c, n).late: return s.error(v, "iterating over an object whose iterator the program replaces later")
+	let m = in_class(p, s, c, n, false)
+	if m.f == NONE or m.kind != MKind.Method: return s.error(v, "iterating over an object that has no iterator")
+	return runs(p, edit s, m.f, o, [], v, edit k)
+// x: what it goes over. at: the place in there. opened: x comes from an IterOpen. ob: the program asks whether the element is undefined.
+fn iterate(p: Program, edit s: An, op: Op, from, at: Value, v: V, opened, ob: bool) -> Value:
+	if s.is_any(from) or s.is_any(at): return s.ask(v, ITERATES, prim(BOOL)) if op == Op.IterMore else s.error(v, ITERATES)
+	var x = from
+	if op == Op.IterOpen:
+		let text = x.may(STR)
+		x = none() if text and not s.some_is(x, ITERABLE) else s.pick(x, v, "iterating over something that cannot be", ITERABLE)
+		if text: x = x.with(STR)
+	else if not opened: x = objects(x.objs)
+	if opened:                                      // the training run can have said what this is, without a look at what begins it
+		for i in 0..<s.many(x):
+			if s.sort_of(s.at(x, i)) == Sort.Arr: s.generalize(s.at(x, i))
+	var r = none()
+	if x.may(STR):
+		match op:
+			IterOpen, IterAt: r = prim(STR)
+			IterStep: r = at.no_objs()
+			IterMore: r = prim(BOOL)
+			_: r = num(lengths())
+	var k = Call()
+	for i in 0..<s.many(x):
+		let o = s.at(x, i)
+		let y = iterate_one(p, edit s, op, x, o, at, v, ob, edit k)
+		r = s.join(r, y)
+	s.same_elems(x)
+	if k.targets.len > 0: s.set_call(v, edit k)
+	return r
+fn iterate_one(p: Program, edit s: An, op: Op, x: Value, o: O, at: Value, v: V, ob: bool, edit k: Call) -> Value:
+	let sort = s.sort_of(o)
+	let inst = sort == Sort.Inst
+	if bit(sort) & ITERABLE == 0 and op != Op.IterAt: return s.error(v, "iterating over this kind of object")
+	match op:
+		IterOpen:
+			if inst: return step(p, edit s, o, "@@iterator", v, edit k)
+			s.generalize(o)
+			return s.of(o)
+		IterStep:
+			if inst:
+				let y = step(p, edit s, o, "next", v, edit k)
+				return y if y.bits == 0 else s.error(v, "next() that may not return an object")
+			return at.no_objs() if sort == Sort.Arr or sort == Sort.Ta else num(lengths())
+		IterMore:
+			if not inst: return prim(BOOL)
+			let done = s.names.name("done")
+			let y = get(p, edit s, objects(at.objs), done, v)
+			return prim(u8(FALSE if y.can_be_true() else 0) | u8(TRUE if s.could_be_false(y) else 0))
+		IterNext: return num(just(0) if inst else plus(at.num, just(1)))
+		_: pass
+	if inst:
+		let value = s.names.name("value")
+		return get(p, edit s, objects(at.objs), value, v)
+	let i = at.constant() else: nan
+	if s.objs[o].is_row() and fine(at.constant()):
+		let n = s.names.number_name(place_of(i))
+		s.same_props(x, n)
+		return s.in_row(o, i)
+	let its = s.of(o)
+	let y = s.elems_of(its, v)
+	return y.with(UNDEF) if ob else y

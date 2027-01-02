@@ -1,0 +1,940 @@
+// Array, and the methods of arrays.
+//
+// Each method works on whatever has a length and places, one step after the other as the standard says. For a Row (rows.lsr) there is a quick way,
+// which nobody can tell from the slow one: nothing of the program runs in it. Whatever may run something of the program can change the list, so
+// after that everything is asked for again.
+//
+// Who holds what. C holds what a method is called on, `o`, which is always an object, and what it is given: each `pub fn` says so in its first line.
+// Held here is what a method makes, as soon as something of the program may run, and an element that is needed after a call.
+// `typed`: a typed array has called one of these for itself. Then its length is the real one, and it has no holes.
+use cage
+use heap
+use props
+use loop
+use forms
+use iter as i
+use runtime
+use rows
+use sorting
+use joining
+use names
+use build
+use elements as el
+
+extern fn arrays_usual(m: Cage) -> u32: quiet           // the two bits of `usual` in kept.lsr. Only C can say which of its functions a getter is
+
+const MOST: i64 = 4294967295                            // no list has more elements than this,
+const SAFE: i64 = 9007199254740991                      // and nothing that looks like one
+const SOON = 10                                         // what the memory is asked for in advance
+
+// ---- length, places, elements
+
+fn length_in(edit m: Cage, x: u64, typed: bool) -> i64 or Thrown:
+	let r = body(edit m, x)
+	if r != 0:
+		read k = m.kinds[low(m.h, r, 0) & 0xfffff]
+		if k.what == K_ARR or typed: return high_of(m.h, r, 0)
+		if k.what == K_ROW: return k.n
+	else if is_text(m, x): return count_of(m, ref(x))
+	let y = try field(edit m, x, T_length)
+	return whole(max(0.0, min(9007199254740991.0, try to_whole(edit m, y))))
+// Where an argument leads to, from 0 to len: from the end if it is negative.
+inline fn relative(edit m: Cage, x: u64, plain len, plain none: i64) -> plain i64 or Thrown:
+	if x == UNDEFINED: return none
+	let y = try to_whole(edit m, x)
+	return whole(max(0.0, y + f64(len)) if y < 0 else min(y, f64(len)))
+inline fn key_at_(edit m: Cage, plain i: i64) -> u64 or Thrown:
+	quiet                                               // a number is asked for no text of its own
+	return index(u32(i)) if i < MOST else try key_of(edit m, bits(f64(i)))
+// What is there at once, HOLE if one has to ask further, or GONE.
+fn lying(edit m: Cage, x: u64, plain i: i64) -> u64:
+	let r = body(edit m, x)
+	if r == 0: return HOLE
+	let what = m.kinds[low(m.h, r, 0) & 0xfffff].what
+	if what == K_ARR or what == K_ROW: return item(edit m, r, u32(i)) if i < list_length(m, r) else HOLE
+	if what != K_TA: return HOLE
+	return element_in(edit m, r, u32(i)) if i < high_of(m.h, r, 0) else GONE
+inline fn list_length(m: Cage, r: u32) -> u32:
+	read k = m.kinds[low(m.h, r, 0) & 0xfffff]
+	return k.n if k.what == K_ROW else high_of(m.h, r, 0)
+fn at_place(edit m: Cage, x: u64, plain i: i64) -> u64 or Thrown:      // x[i]
+	let y = lying(edit m, x, i)
+	if y == GONE: return UNDEFINED
+	return y if y != HOLE else try get(edit m, x, try key_at_(edit m, i))
+fn there(edit m: Cage, x: u64, plain i: i64) -> u64 or Thrown:   // the same, but HOLE if there is no such property
+	let y = lying(edit m, x, i)
+	if y == GONE: return HOLE
+	if y != HOLE: return y
+	let k = try key_at_(edit m, i)
+	return try get(edit m, x, k) if try has(edit m, x, k) else HOLE
+inline fn seen(edit m: Cage, x: u64, plain i: i64, all: bool) -> u64 or Thrown:       // all: also what isn't there counts, as undefined
+	return try at_place(edit m, x, i) if all else try there(edit m, x, i)
+// The same for a loop that asks for one after the other.
+inline fn next_one(edit m: Cage, x: u64, plain i: i64, all: bool) -> u64 or Thrown:
+	let w = row_of(edit m, x)
+	if w.mem != 0 and i < w.n:
+		let y = element_of(m, w, u32(i))
+		if i + SOON < w.n and is_obj(y):                // the next objects, and what JSON.parse made of their values is just before them
+			let p = at_of(element_of(m, w, u32(i) + SOON))
+			soon(m.h.b[u64(p)..+8], 0)
+			soon(m.h.b[u64(p -% 128)..+8], 0)
+		if y != HOLE: return y
+	try turn(edit m)
+	return try seen(edit m, x, i, all)
+
+fn put_at(edit m: Cage, o: u64, plain i: i64, x: u64) or Thrown: try put(edit m, o, try key_at_(edit m, i), x)
+fn drop_at(edit m: Cage, o: u64, plain i: i64) or Thrown:
+	if try remove(edit m, o, try key_at_(edit m, i)): return
+	return cannot(edit m, "TypeError: Cannot delete property '", f64(i), "' of [object Array]")
+fn cannot(edit m: Cage, before: u8[], x: f64, after: u8[]) -> Thrown:
+	ships
+	var b: Builder
+	b.bytes(before)
+	b.decimal(x)
+	b.bytes(after)
+	return fail(edit m, b.small)
+fn put_length(edit m: Cage, o: u64, plain n: i64) or Thrown: try put(edit m, o, text_at(T_length), bits(f64(n)))
+// Moves elements from one place to another, one after the other, and holes too. back: the last one first.
+fn moved(edit m: Cage, o: u64, plain from, plain to, plain n: i64, back: bool) or Thrown:
+	for j in 0..<n:
+		let i = n - 1 - j if back else j
+		try turn(edit m)
+		let x = try there(edit m, o, from + i)
+		if x != HOLE: try put_at(edit m, o, to + i, x)
+		else: try drop_at(edit m, o, to + i)
+
+// ---- what a method makes
+
+inline fn usual(edit m: Cage, bits: u32) -> bool:
+	if m.kept.arrays.seen != epoch(m.h) +% 1:
+		m.kept.arrays.usual = arrays_usual(m)
+		m.kept.arrays.seen = epoch(m.h) +% 1
+	return m.kept.arrays.usual & bits == bits
+inline fn short_enough(edit m: Cage, plain n: i64) or Thrown:
+	if n > MOST: return fail(edit m, "RangeError: Invalid array length")
+// ArraySpeciesCreate. HOLE: an ordinary list, which whoever asks makes as it likes.
+fn made_for(edit m: Cage, o: u64, plain n: i64) -> u64 or Thrown:
+	let r = body(edit m, o)
+	if r != 0:
+		read k = m.kinds[low(m.h, r, 0) & 0xfffff]
+		if (k.form == 1 or k.mine != 0 and (k.what == K_ARR or k.what == K_ROW)) and usual(edit m, 1):
+			try short_enough(edit m, n)
+			return HOLE
+	if try is_array(edit m, o):
+		let c = try field(edit m, o, T_constructor)
+		let s = try get(edit m, c, symbol_key(m, SY_SPECIES)) if is_object(edit m, c) else c
+		if s != UNDEFINED and s != text_at(built(m.h, I_CARRAY)) and (s != NULL or c == NULL):
+			if not is_constructor(edit m, s): return fail(edit m, "TypeError: object.constructor[Symbol.species] is not a constructor")
+			return try construct(edit m, s, [bits(f64(n))])
+	try short_enough(edit m, n)
+	return HOLE
+// With HOLE from above: a list of one's own, for about so many elements.
+inline fn own_list(edit m: Cage, made: u64, plain n: i64) -> u64: return made if made != HOLE else text_at(new_list(edit m, u32(max(0, min(n, 100000)))))
+// Puts something at a place of what a method makes. Nearly always that is the next one of an ordinary list.
+inline fn put_new(edit m: Cage, to: u64, plain i: i64, x: u64) or Thrown:
+	let l = at_of(to)
+	if low(m.h, l, 0) == G_ARR and i == high_of(m.h, l, 0) and i < low(m.h, l, 1):
+		set(edit m.h, high_of(m.h, l, 1) +% u32(i) *% 8, x)
+		m.h.b[u64(l) + 4..+4] as u32 = u32(i) +% 1
+		return
+	try put_far(edit m, to, i, x)
+fn put_far(edit m: Cage, to: u64, plain i: i64, x: u64) or Thrown:
+	ships
+	let r = body(edit m, to)
+	if r != 0 and m.kinds[low(m.h, r, 0) & 0xfffff].form == 1 and i >= high_of(m.h, r, 0) and i < MOST:
+		let l = r if i == high_of(m.h, r, 0) else list_long(edit m, r, i)
+		if m.kinds[low(m.h, l, 0) & 0xfffff].form == 1: return push(edit m, l, x)
+	try must_create(edit m, to, try key_at_(edit m, i), x)
+// ready: it has n places now.
+fn ready(edit m: Cage, own: bool, to: u64, plain n: i64, made: u64) -> u64 or Thrown:
+	if not own:
+		try put_length(edit m, to, n)
+		return to
+	if n > high_of(m.h, ref(to), 0): let _ = list_long(edit m, ref(to), n)
+	return as_made(edit m, to, made)
+// A row that is new as a value, in the form that is expected.
+inline fn given(edit m: Cage, w: Row, made: u64) -> u64: return as_made(edit m, text_at(w.r), made) if low(m.h, w.r, 0) == G_ARR else text_at(w.r)
+fn row_like(edit m: Cage, w: Row, from, n: u32, made: u64) -> Row:     // a piece of it
+	let l = new_row(edit m, head_like(m, w, made), n)
+	laid(edit m.h, l.data, l.mem, w, from, n)
+	return l
+// Whether all of these can lie in a list like w.
+fn all_fit(edit m: Cage, w: Row, at, n: u32) -> bool:
+	if w.mem == VALUES: return true
+	let plain fit = m.kinds[low(m.h, w.r, 0) & 0xfffff].fit
+	for i in 0..<n:
+		if not fits(edit m, word(m.h, at, i), fit): return false
+	return true
+fn put_all(edit m: Cage, w: Row, i, at, n: u32):
+	for j in 0..<n: lay(edit m.h, place(w, i + j), shift(w.mem), cell(w.mem, word(m.h, at, j)))
+
+// ---- Array and what it has itself
+
+pub fn s_new_array(edit m: Cage, at, plain n: u32, plain made: u64) -> u64:
+	held at
+	let l = new_array(edit m, at, n, made) else: UNDEFINED
+	return l
+fn new_array(edit m: Cage, at, plain n: u32, plain made: u64) -> u64 or Thrown:
+	let newt = new_target(m)
+	let proto = built(m.h, I_ARRAY) if newt == UNDEFINED or newt == text_at(high_of(m.h, WORLD, 4)) else try prototype_for(edit m, newt, I_ARRAY)
+	let x = arg(m, at, n, 0)
+	var l: u32
+	if n != 1 or not number(x): l = list_from(edit m, at, n)
+	else:
+		let k = of_bits(x)
+		if not (k >= 0 and k <= 4294967295.0) or k != trunc(k): return fail(edit m, "RangeError: Invalid array length")
+		if k > 50000000: l = list_long(edit m, new_list(edit m, 0), whole(k))
+		else:
+			let w = new_row(edit m, G_ARR, u32(k))
+			filled(edit m.h, w, 0, w.n, HOLE)
+			l = w.r
+	if proto == built(m.h, I_ARRAY): return as_made(edit m, text_at(l), made)
+	give_proto(edit m, l, proto)
+	return text_at(l)
+fn list_from(edit m: Cage, at, n: u32) -> u32:
+	let w = new_row(edit m, G_ARR, n)
+	m.h.b[u64(w.data)..+u64(n) * 8] = m.h.b[u64(at)..+u64(n) * 8]
+	return w.r
+
+pub fn s_is_list(edit m: Cage, x: u64) -> bool:         // also behind proxies
+	var r = at_of(x) if thing(x) else 0
+	while r != 0:
+		read k = m.kinds[low(m.h, r, 0) & 0xfffff]
+		if k.what == K_ARR or k.what == K_ROW: return true
+		if k.what == K_ICE: return k.row == 3           // `led_if` would thaw it
+		if k.what == K_PROXY:
+			if high_of(m.h, r, 1) == 0:
+				let _ = fail(edit m, "TypeError: Cannot perform 'IsArray' on a proxy that has been revoked")
+				return false
+			r = low(m.h, r, 1)
+		else if k.what < K_LAZY: return false
+		else: r = led_if(edit m, r)
+	return false
+
+inline fn is_usual(edit m: Cage, c: u64) -> bool: return c == text_at(built(m.h, I_CARRAY)) or not is_constructor(edit m, c)
+pub fn s_ar_of(edit m: Cage, self: u64, at, plain n: u32, plain made: u64) -> u64:
+	held self, at
+	let l = of(edit m, self, at, n, made) else: UNDEFINED
+	return l
+fn of(edit m: Cage, self: u64, at, plain n: u32, plain made: u64) -> u64 or Thrown:
+	if is_usual(edit m, self): return as_made(edit m, text_at(list_from(edit m, at, n)), made)
+	let to = try construct(edit m, self, [bits(f64(n))])
+	for i in 0..<n: try put_new(edit m, to, i, word(m.h, at, i))     // whoever puts something into it holds it for as long as that takes
+	return try ready(edit m, false, to, n, made)
+
+pub fn s_ar_from(edit m: Cage, self, x, f, t, plain made: u64) -> u64:
+	held self, x, f, t
+	let l = from(edit m, self, x, f, t, made) else: UNDEFINED
+	return l
+inline fn mapped(edit m: Cage, edit g: Caller, f, t, x: u64, plain i: i64, at: u32) -> u64 or Thrown:      // at: room for two arguments
+	if f == UNDEFINED: return x
+	edit a = m.h.b[at..+16] as u64[2]
+	a = [x, bits(f64(i))]
+	return try call_on(edit m, edit g, f, t, 2, at)
+fn from(edit m: Cage, self, x, f, t, plain made: u64) -> u64 or Thrown:
+	let own = is_usual(edit m, self)
+	if f != UNDEFINED and not callable(m, f): return fail_kind(edit m, "TypeError: ", f, " is not a function")
+	if nothing(x): return fail_at(edit m, "TypeError: ", x, " is not iterable")
+	let how = try method(edit m, x, symbol_key(m, SY_ITERATOR))
+	var g: Caller
+	var plain i: i64 = 0
+	if how == UNDEFINED:
+		let o = try object(edit m, x)
+		with m.hold(o):
+			let plain n = try length_in(edit m, o, false)
+			if own: try short_enough(edit m, n)
+			let to = own_list(edit m, HOLE if own else try construct(edit m, self, [bits(f64(n))]), n)
+			with m.hold(to):
+				let at = at_of(m.held())
+				with m.hold(UNDEFINED), m.hold(UNDEFINED):
+					for j in 0..<n:
+						try turn(edit m)
+						let y = try at_place(edit m, o, j)
+						try put_new(edit m, to, j, try mapped(edit m, edit g, f, t, y, j, at))
+				return try ready(edit m, own, to, n, made)
+	if own and f == UNDEFINED:
+		let l = i_all_by(edit m, x, how, made) else: return Thrown.Thrown
+		return as_made(edit m, text_at(l), made)
+	with m.hold(how):
+		let to = text_at(new_list(edit m, i_room_for(edit m, x))) if own else try construct(edit m, self, [])
+		with m.hold(to):
+			let over = i_begun_by(edit m, x, how) else: return Thrown.Thrown
+			with m.hold(over):
+				let at = at_of(m.held())
+				var plain p: u32 = 0
+				with m.hold(UNDEFINED), m.hold(UNDEFINED):
+					while true:
+						let y = i_follow(edit m, over, edit p) else: return Thrown.Thrown
+						if y == HOLE: break
+						let z = mapped(edit m, edit g, f, t, y, i, at) else:
+							let _ = i_fail(edit m, over, p)
+							return Thrown.Thrown
+						put_new(edit m, to, i, z) else:
+							let _ = i_fail(edit m, over, p)
+							return Thrown.Thrown
+						i += 1
+			return try ready(edit m, own, to, i, made)
+
+// ---- adding and taking away
+
+pub fn s_ar_push(edit m: Cage, o: u64, at, plain n: u32) -> u64:
+	held o, at
+	var r = body(edit m, o)
+	if r != 0 and extends(m, r):
+		for i in 0..<n: r = list_append(edit m, r, word(m.h, at, i))
+		return bits(f64(list_length(m, r)))
+	let k = push_on(edit m, o, at, n) else: UNDEFINED
+	return k
+// Whether something can be put behind the elements of a list without asking anybody.
+inline fn extends(m: Cage, r: u32) -> bool:
+	read k = m.kinds[low(m.h, r, 0) & 0xfffff]
+	return behind(m.h) == 0 and u64(high_of(m.h, r, 0)) + 0x10000 < 0xffffffff and (k.form == 1 or k.mine != 0 and (k.what == K_ARR or k.what == K_ROW))
+fn push_on(edit m: Cage, o: u64, at, plain n: u32) -> u64 or Thrown:
+	let plain len = try length_in(edit m, o, false)
+	if len + n > SAFE: return too_many(edit m, "TypeError: Pushing ", n, len)
+	for i in 0..<n: try put_at(edit m, o, len + i, word(m.h, at, i))
+	try put_length(edit m, o, len + n)
+	return bits(f64(len + n))
+fn too_many(edit m: Cage, what: u8[], n: u32, len: i64) -> Thrown:
+	ships
+	var b: Builder
+	b.bytes(what)
+	b.decimal(f64(n))
+	b.bytes(" elements on an array-like of length ")
+	b.decimal(f64(len))
+	b.bytes(" is disallowed by ECMA-262")
+	return fail(edit m, b.small)
+
+pub fn s_ar_pop(edit m: Cage, o: u64) -> u64:
+	held o
+	let w = row_of(edit m, o)
+	if w.mem != 0:
+		if w.n == 0: return UNDEFINED
+		let x = element_of(m, w, w.n - 1)
+		m.h.b[u64(w.r) + 4..+4] as u32 = w.n - 1
+		return x if x != HOLE else UNDEFINED
+	let x = end_off(edit m, o, false) else: UNDEFINED
+	return x
+pub fn s_ar_shift(edit m: Cage, o: u64) -> u64:
+	held o
+	let w = row_of(edit m, o)
+	if w.mem != 0:
+		if w.n == 0: return UNDEFINED
+		let x = element_of(m, w, 0)
+		let _ = gap(edit m, w, 0, 1, 0)
+		return x if x != HOLE else UNDEFINED
+	let x = end_off(edit m, o, true) else: UNDEFINED
+	return x
+fn end_off(edit m: Cage, o: u64, first: bool) -> u64 or Thrown:
+	let plain len = try length_in(edit m, o, false)
+	if len == 0:
+		try put_length(edit m, o, 0)
+		return UNDEFINED
+	let x = try at_place(edit m, o, 0 if first else len - 1)
+	with m.hold(x):
+		if first: try moved(edit m, o, 1, 0, len - 1, false)
+		try drop_at(edit m, o, len - 1)
+		try put_length(edit m, o, len - 1)
+		return x
+
+pub fn s_ar_unshift(edit m: Cage, o: u64, at, plain n: u32) -> u64:
+	held o, at
+	let w = row_of(edit m, o)
+	if w.mem != 0 and all_fit(edit m, w, at, n):
+		let l = gap(edit m, w, 0, 0, n)
+		put_all(edit m, l, 0, at, n)
+		return bits(f64(l.n))
+	let k = unshift_on(edit m, o, at, n) else: UNDEFINED
+	return k
+fn unshift_on(edit m: Cage, o: u64, at, plain n: u32) -> u64 or Thrown:
+	let plain len = try length_in(edit m, o, false)
+	if n > 0:
+		if len + n > SAFE: return too_many(edit m, "TypeError: Unshifting ", n, len)
+		try moved(edit m, o, 0, n, len, true)
+		for i in 0..<n: try put_at(edit m, o, i, word(m.h, at, i))
+	try put_length(edit m, o, len + n)
+	return bits(f64(len + n))
+
+pub fn s_ar_splice(edit m: Cage, o: u64, at, plain n: u32, plain made: u64) -> u64:
+	held o, at
+	let l = splice(edit m, o, at, n, made) else: UNDEFINED
+	return l
+// How many elements splice and toSpliced take out behind `from`.
+inline fn taken(edit m: Cage, at, plain n: u32, plain rest: i64) -> plain i64 or Thrown:
+	if n < 2: return rest if n == 1 else 0
+	return whole(max(0.0, min(f64(rest), try to_whole(edit m, word(m.h, at, 1)))))
+fn splice(edit m: Cage, o: u64, at, plain n: u32, plain made: u64) -> u64 or Thrown:
+	let plain len = try length_in(edit m, o, false)
+	let plain from = try relative(edit m, arg(m, at, n, 0), len, 0)
+	let plain out = try taken(edit m, at, n, len - from)
+	let plain more = max(n, 2) - 2
+	let plain rest = len - from - out
+	if len - out + more > SAFE: return fail(edit m, "TypeError: Splicing makes the array longer than allowed")
+	let to = try made_for(edit m, o, out)
+	if to == HOLE:
+		var w = row_of(edit m, o)
+		if w.mem != 0 and w.n == len:
+			let l = row_like(edit m, w, u32(from), u32(out), made)
+			if not all_fit(edit m, w, at +% 16, more):
+				let r = loosened(edit m, w.r)
+				w = as_row(m, r)
+			w = gap(edit m, w, u32(from), u32(out), more)
+			put_all(edit m, w, u32(from), at +% 16, more)
+			return given(edit m, l, made)
+	let l = own_list(edit m, to, out)
+	with m.hold(l):
+		try copied(edit m, o, from, from + out, l, 0)
+		if to != HOLE: try put_length(edit m, l, out)
+		if more != out:
+			try moved(edit m, o, from + out, from + more, rest, more > out)
+			for i in 0..<out - more: try drop_at(edit m, o, len - 1 - i)
+		for i in 0..<more: try put_at(edit m, o, from + i, word(m.h, at, i + 2))
+		try put_length(edit m, o, len - out + more)
+		return l if to != HOLE else try ready(edit m, true, l, out, made)
+// Elements of o from..<end, put from place i on into something new.
+fn copied(edit m: Cage, o: u64, plain from, plain end: i64, to: u64, plain i: i64) or Thrown:
+	for j in 0..<end - from:
+		let x = try next_one(edit m, o, from + j, false)
+		if x != HOLE: try put_new(edit m, to, i + j, x)
+
+pub fn s_ar_slice(edit m: Cage, o, x, y, plain made: u64) -> u64:
+	held o, x, y
+	let l = slice(edit m, o, x, y, made) else: UNDEFINED
+	return l
+fn slice(edit m: Cage, o, x, y, plain made: u64) -> u64 or Thrown:
+	let plain len = try length_in(edit m, o, false)
+	let plain from = try relative(edit m, x, len, 0)
+	let plain end = try relative(edit m, y, len, len)
+	let plain n = max(0, end - from)
+	let to = try made_for(edit m, o, n)
+	if to == HOLE:
+		let w = row_of(edit m, o)
+		if w.mem != 0 and (end <= w.n or n == 0): return given(edit m, row_like(edit m, w, u32(from) if n > 0 else 0, u32(n), made), made)
+	let l = own_list(edit m, to, n)
+	with m.hold(l):
+		try copied(edit m, o, from, max(from, end), l, 0)
+		return try ready(edit m, to == HOLE, l, n, made)
+
+pub fn s_ar_concat(edit m: Cage, o: u64, at, plain n: u32, plain made: u64) -> u64:
+	held o, at
+	let l = concat(edit m, o, at, n, made) else: UNDEFINED
+	return l
+// If all are rows or no objects at all, nobody has to be asked. Row() if not.
+fn concat_rows(edit m: Cage, o: u64, at, n: u32, made: u64) -> Row:
+	var total: u64 = 0
+	let first = row_of(edit m, o)
+	if first.mem == 0 or not usual(edit m, 3): return Row()
+	var h = head_like(m, first, made)
+	for i in 0..<n:
+		let x = word(m.h, at, i)
+		let w = row_of(edit m, x)
+		if w.mem != 0:
+			total += w.n
+			if h != G_ARR and head_like(m, w, made) != h: h = G_ARR
+		else if thing(x) and not is_text(m, x): return Row()
+		else:
+			total += 1
+			h = G_ARR
+	total += first.n
+	if total >= LONG: return Row()
+	let l = new_row(edit m, h, u32(total))
+	let s = shift(l.mem)
+	laid(edit m.h, l.data, l.mem, first, 0, first.n)
+	var k = first.n
+	for i in 0..<n:
+		let x = word(m.h, at, i)
+		let w = row_of(edit m, x)
+		if w.mem != 0: laid(edit m.h, u64(l.data) + (u64(k) << s), l.mem, w, 0, w.n)
+		else: set(edit m.h, l.data +% k *% 8, x)
+		k += w.n if w.mem != 0 else 1
+	return l
+fn concat(edit m: Cage, o: u64, at, plain n: u32, plain made: u64) -> u64 or Thrown:
+	let w = concat_rows(edit m, o, at, n, made)
+	if w.r != 0: return given(edit m, w, made)
+	let to = try made_for(edit m, o, 0)
+	let l = own_list(edit m, to, 8)
+	with m.hold(l):
+		var plain k: i64 = 0
+		for i in 0..<n + 1:
+			let x = o if i == 0 else word(m.h, at, i - 1) held by at
+			if try spreads(edit m, x):
+				let plain len = try length_in(edit m, x, false)
+				if k + len > SAFE: return fail(edit m, "TypeError: array is too long")
+				try copied(edit m, x, 0, len, l, k)
+				k += len
+			else:
+				if k >= SAFE: return fail(edit m, "TypeError: array is too long")
+				try put_new(edit m, l, k, x)
+				k += 1
+		if to == HOLE: try short_enough(edit m, k)
+		return try ready(edit m, to == HOLE, l, k, made)
+fn spreads(edit m: Cage, x: u64) -> bool or Thrown:     // IsConcatSpreadable
+	if not is_object(edit m, x): return false
+	let y = try get(edit m, x, symbol_key(m, SY_SPREADABLE))
+	return counts(m, y) if y != UNDEFINED else try is_array(edit m, x)
+
+pub fn s_ar_reverse(edit m: Cage, o: u64) -> u64:
+	held o
+	let w = row_of(edit m, o)
+	if w.mem != 0:
+		took(edit m, w.n)
+		reversed(edit m.h, w.data, shift(w.mem), w.n)
+		return o
+	turn_round(edit m, o) else: return UNDEFINED
+	return o
+fn turn_round(edit m: Cage, o: u64) or Thrown:
+	let plain len = try length_in(edit m, o, false)
+	for i in 0..<len / 2:
+		try turn(edit m)
+		let x = try there(edit m, o, i)
+		with m.hold(x):
+			let y = try there(edit m, o, len - 1 - i)
+			let plain gone = y == HOLE
+			if not gone: try put_at(edit m, o, i, y)
+			else if x != HOLE: try drop_at(edit m, o, i)
+			if x != HOLE: try put_at(edit m, o, len - 1 - i, x)
+			else if not gone: try drop_at(edit m, o, len - 1 - i)
+
+pub fn s_ar_fill(edit m: Cage, o, x, y, z: u64) -> u64:
+	held o, x, y, z
+	fill(edit m, o, x, y, z) else: return UNDEFINED
+	return o
+fn fill(edit m: Cage, o, x, y, z: u64) or Thrown:
+	let plain len = try length_in(edit m, o, false)
+	let plain from = try relative(edit m, y, len, 0)
+	let plain end = try relative(edit m, z, len, len)
+	let w = row_of(edit m, o)
+	if from < end and end <= w.n and w.mem != 0 and (w.mem == VALUES or fits(edit m, x, m.kinds[low(m.h, w.r, 0) & 0xfffff].fit)):
+		took(edit m, u64(end - from))
+		return filled(edit m.h, w, u32(from), u32(end), cell(w.mem, x))
+	for i in 0..<end - from:
+		try turn(edit m)
+		try put_at(edit m, o, from + i, x)
+
+pub fn s_ar_within(edit m: Cage, o, x, y, z: u64) -> u64:    // copyWithin
+	held o, x, y, z
+	within(edit m, o, x, y, z) else: return UNDEFINED
+	return o
+fn within(edit m: Cage, o, x, y, z: u64) or Thrown:
+	let plain len = try length_in(edit m, o, false)
+	let plain to = try relative(edit m, x, len, 0)
+	let plain from = try relative(edit m, y, len, 0)
+	let plain end = try relative(edit m, z, len, len)
+	let plain n = min(end - from, len - to)
+	if n <= 0: return
+	let w = row_of(edit m, o)
+	if w.mem == 0 or w.n != len: return try moved(edit m, o, from, to, n, from < to and to < from + n)
+	let s = shift(w.mem)
+	took(edit m, u64(n))
+	m.h.b[place(w, u32(to))..+u64(n) << s] = m.h.b[place(w, u32(from))..+u64(n) << s]
+
+// ---- looking for something
+
+const FIRST = 0
+const LAST = 1
+const ANY = 2                                           // includes
+pub fn s_ar_find(edit m: Cage, o, x, y: u64, how: u32, typed: bool) -> u64:      // y: HOLE if there is no second argument
+	held o, x, y
+	if y == HOLE:                                       // nobody is asked then, and most have no second one
+		let w = row_of(edit m, o)
+		if w.mem != 0: return answer(how, finds(edit m, w, 0, w.n, x, how))
+	let i = find(edit m, o, x, y, how, typed) else: return UNDEFINED
+	return answer(how, i)
+inline fn answer(how: u32, i: i64) -> u64: return truth(i >= 0) if how == ANY else bits(f64(i))
+fn finds(edit m: Cage, w: Row, from, n: u32, x: u64, how: u32) -> i64:
+	var i = sought_in(m, w, from, n, x, how == LAST)
+	if n >= LONG_WAY: took(edit m, n if i == NONE else n - i if how == LAST else i)
+	if i == NONE and how == ANY and (x == UNDEFINED or x == NOT_A_NUMBER):
+		for j in 0..<n:
+			let y = element_of(m, w, from + j)
+			if y == x or y == HOLE and x == UNDEFINED:
+				i = j
+				break
+	return -1 if i == NONE else i64(from) + i
+fn find(edit m: Cage, o, x, y: u64, how: u32, typed: bool) -> i64 or Thrown:
+	let plain len = try length_in(edit m, o, typed)
+	if len == 0: return -1
+	var plain from: i64 = 0
+	var plain end = len
+	if y != HOLE:
+		if how != LAST: from = try relative(edit m, y, len, 0)
+		else:
+			let z = try to_whole(edit m, y)
+			end = whole(max(0.0, f64(len) + z + 1) if z < 0 else min(f64(len), z + 1))
+	let w = row_of(edit m, o)
+	if from < end and w.mem != 0 and end <= w.n: return finds(edit m, w, u32(from), u32(end - from), x, how)
+	for j in 0..<end - from:
+		let i = end - 1 - j if how == LAST else from + j
+		try turn(edit m)
+		let z = try seen(edit m, o, i, how == ANY)
+		if same_as(m, z, x) or how == ANY and x == NOT_A_NUMBER and z == x: return i
+	return -1
+pub fn s_ar_at(edit m: Cage, o, x: u64, typed: bool) -> u64:
+	held o, x
+	let y = element_from_end(edit m, o, x, typed) else: UNDEFINED
+	return y
+fn element_from_end(edit m: Cage, o, x: u64, typed: bool) -> u64 or Thrown:
+	let plain len = try length_in(edit m, o, typed)
+	let y = try to_whole(edit m, x)
+	let i = y + f64(len) if y < 0 else y
+	return try at_place(edit m, o, whole(i)) if i >= 0 and i < f64(len) else UNDEFINED
+
+// ---- calling a function for each element
+
+const EACH_OF = 0
+const MAP_ALL = 1
+const FILTER_ALL = 2
+const SOME_OF = 3
+const EVERY_OF = 4
+const FIND_IT = 5                                       // from here on places with nothing count, too
+const FIND_AT = 6
+const FIND_LAST = 7
+const FIND_LAST_AT = 8
+pub fn s_ar_over(edit m: Cage, o, f, t: u64, plain how: u32, typed: bool, plain made: u64) -> u64:
+	held o, f, t
+	let x = over(edit m, o, f, t, how, typed, made) else: UNDEFINED
+	return x
+fn over(edit m: Cage, o, f, t: u64, plain how: u32, typed: bool, plain made: u64) -> u64 or Thrown:
+	let plain len = try length_in(edit m, o, typed)
+	if not callable(m, f): return fail_kind(edit m, "TypeError: ", f, " is not a function")
+	let back = how == FIND_LAST or how == FIND_LAST_AT
+	let makes = how == MAP_ALL or how == FILTER_ALL
+	let to = try made_for(edit m, o, len if how == MAP_ALL else 0) if makes else UNDEFINED
+	let l = own_list(edit m, to, len if how == MAP_ALL else 4)
+	var g: Caller
+	var plain k: i64 = 0                                // how many there are in what filter makes
+	with m.hold(l):
+		let at = at_of(m.held())
+		with m.hold(UNDEFINED), m.hold(UNDEFINED), m.hold(UNDEFINED):
+			for j in 0..<len:
+				let i = len - 1 - j if back else j
+				let x = try next_one(edit m, o, i, typed or how >= FIND_IT)
+				if x == HOLE: continue
+				edit a = m.h.b[at..+24] as u64[3]
+				a = [x, bits(f64(i)), o]
+				let y = try call_on(edit m, edit g, f, t, 3, at)
+				match how:
+					EACH_OF: continue
+					MAP_ALL: try put_new(edit m, l, i, y)
+					FILTER_ALL:
+						if counts(m, y):
+							try put_new(edit m, l, k, word(m.h, at, 0))     // x is still there: a function gets copies of what stands here, and nobody writes to it
+							k += 1
+					_:
+						if counts(m, y) == (how == EVERY_OF): continue
+						return TAGB | u64(how == SOME_OF) if how <= EVERY_OF else word(m.h, at, 0) if how == FIND_IT or how == FIND_LAST else bits(f64(i))
+		if to == HOLE: return try ready(edit m, true, l, len if how == MAP_ALL else k, made)
+		return l if makes or how == EACH_OF else TAGB | u64(how == EVERY_OF) if how <= EVERY_OF else UNDEFINED if how == FIND_IT or how == FIND_LAST else bits(-1.0)
+
+pub fn s_ar_reduce(edit m: Cage, o, f, x: u64, back, typed: bool) -> u64:   // x: HOLE if there is nothing to begin with
+	held o, f, x
+	let y = reduce(edit m, o, f, x, back, typed) else: UNDEFINED
+	return y
+fn reduce(edit m: Cage, o, f, x: u64, back, typed: bool) -> u64 or Thrown:
+	let plain len = try length_in(edit m, o, typed)
+	if not callable(m, f): return fail_kind(edit m, "TypeError: ", f, " is not a function")
+	var g: Caller
+	var sum = x
+	let at = at_of(m.held())
+	with m.hold(sum), m.hold(UNDEFINED), m.hold(UNDEFINED), m.hold(UNDEFINED):
+		for j in 0..<len:
+			let i = len - 1 - j if back else j
+			let y = try next_one(edit m, o, i, typed)
+			if y == HOLE: continue
+			if sum == HOLE: sum = y
+			else:
+				edit a = m.h.b[at..+32] as u64[4]
+				a = [sum, y, bits(f64(i)), o]
+				sum = try call_again(edit m, edit g, f, 4, at)
+			set(edit m.h, at, sum)
+	if sum == HOLE: return fail(edit m, "TypeError: Reduce of empty array with no initial value")
+	return sum
+
+pub fn s_ar_flat(edit m: Cage, o, x, plain made: u64) -> u64:
+	held o, x
+	let l = flat(edit m, o, x, made) else: UNDEFINED
+	return l
+fn flat(edit m: Cage, o, x, plain made: u64) -> u64 or Thrown:
+	let plain len = try length_in(edit m, o, false)
+	let depth = 1.0 if x == UNDEFINED else try to_whole(edit m, x)
+	return try flat_list(edit m, o, len, depth, UNDEFINED, UNDEFINED, made)
+pub fn s_ar_flatmap(edit m: Cage, o, f, t, plain made: u64) -> u64:
+	held o, f, t
+	let l = flat_map(edit m, o, f, t, made) else: UNDEFINED
+	return l
+fn flat_map(edit m: Cage, o, f, t, plain made: u64) -> u64 or Thrown:
+	let plain len = try length_in(edit m, o, false)
+	if not callable(m, f): return fail(edit m, "TypeError: flatMap mapper function is not callable")
+	return try flat_list(edit m, o, len, 1, f, t, made)
+fn flat_list(edit m: Cage, o: u64, plain len: i64, depth: f64, f, t, plain made: u64) -> u64 or Thrown:
+	let to = try made_for(edit m, o, 0)
+	let l = own_list(edit m, to, len)
+	var g: Caller
+	var plain k: i64 = 0
+	with m.hold(l):
+		let at = at_of(m.held())
+		with m.hold(UNDEFINED), m.hold(UNDEFINED), m.hold(UNDEFINED):
+			for i in 0..<len:
+				var x = try next_one(edit m, o, i, false)
+				if x == HOLE: continue
+				if f != UNDEFINED:
+					edit a = m.h.b[at..+24] as u64[3]
+					a = [x, bits(f64(i)), o]
+					x = try call_on(edit m, edit g, f, t, 3, at)
+				k = try spread(edit m, l, x, depth, k)
+		return as_made(edit m, l, made) if to == HOLE else l
+// Puts x into `to` at place k, or what is in it if it is a list, down to some depth. Gives the place behind that.
+fn spread(edit m: Cage, to, x: u64, depth: f64, plain k: i64) -> plain i64 or Thrown:
+	if number(x):
+		try put_new(edit m, to, k, x)
+		return k + 1
+	if depth > 0 and depth < 2:
+		let w = row_of(edit m, x)
+		let l = ref(to)
+		if w.n == 0 and w.r != 0: return k
+		if w.mem != 0 and low(m.h, l, 0) == G_ARR and high_of(m.h, l, 0) == k and k + w.n <= low(m.h, l, 1) and w.n <= 16:
+			let data = high_of(m.h, l, 1)
+			var plain n = u32(k)
+			for i in 0..<w.n:
+				let y = element_of(m, w, i)
+				set(edit m.h, data +% n *% 8, y)
+				n +%= u32(y != HOLE)
+			m.h.b[u64(l) + 4..+4] as u32 = n
+			return n
+	return try spread_far(edit m, to, x, depth, k)
+fn spread_far(edit m: Cage, to, x: u64, depth: f64, plain first: i64) -> plain i64 or Thrown:
+	ships
+	var plain k = first
+	if not (depth > 0) or not try is_array(edit m, x):
+		try put_new(edit m, to, k, x)
+		return k + 1
+	let w = row_of(edit m, x)
+	let l = ref(to)
+	if w.mem != 0 and depth < 2 and low(m.h, l, 0) == G_ARR and high_of(m.h, l, 0) == k and k + w.n < LONG and full(m.h, w):
+		if k + w.n > low(m.h, l, 1): list_room(edit m, l, u32(k) + w.n, 8)
+		laid(edit m.h, u64(high_of(m.h, l, 1)) + u64(k) * 8, VALUES, w, 0, w.n)
+		m.h.b[u64(l) + 4..+4] as u32 = u32(k) + w.n
+		return k + w.n
+	try deeper(edit m)
+	with m.hold(x):
+		let plain n = try length_in(edit m, x, false)
+		for i in 0..<n:
+			let y = try next_one(edit m, x, i, false)
+			if y != HOLE: k = try spread(edit m, to, y, depth - 1, k)
+	return k
+
+// ---- sorting
+
+pub fn s_ar_sort(edit m: Cage, o, f: u64) -> u64:
+	held o, f
+	if not orders(edit m, f): return UNDEFINED
+	sort_in_place(edit m, o, f) else: return UNDEFINED
+	return o
+fn orders(edit m: Cage, f: u64) -> bool:
+	if f == UNDEFINED or callable(m, f): return true
+	let _ = fail_at(edit m, "TypeError: The comparison function must be either a function or undefined: ", f, "")
+	return false
+// All that isn't undefined, as a new list of the general form. `none` becomes how many are undefined. holes: also those that aren't there.
+fn to_sort(edit m: Cage, o: u64, plain len: i64, holes: bool, edit plain none: i64) -> u32 or Thrown:
+	let w = row_of(edit m, o)
+	if w.mem != 0 and w.n == len:
+		let l = new_row(edit m, G_ARR, w.n)
+		laid(edit m.h, l.data, VALUES, w, 0, w.n)
+		var plain k: u32 = 0
+		for i in 0..<w.n:
+			let x = word(m.h, l.data, i)
+			set(edit m.h, l.data +% k *% 8, x)
+			none += i64(x == UNDEFINED or holes and x == HOLE)
+			k +%= u32(x != UNDEFINED and x != HOLE)
+		m.h.b[u64(l.r) + 4..+4] as u32 = k
+		return l.r
+	let l = new_list(edit m, u32(min(len, 100000)))
+	with m.hold(text_at(l)):
+		for i in 0..<len:
+			let x = try next_one(edit m, o, i, holes)
+			if x == UNDEFINED: none += 1
+			else if x != HOLE: push(edit m, l, x)
+	return l
+fn sort_in_place(edit m: Cage, o, f: u64) or Thrown:
+	let plain len = try length_in(edit m, o, false)
+	if len < 2: return
+	var plain none: i64 = 0
+	let r = body(edit m, o)
+	let plain before = low(m.h, r, 0)
+	let l = try to_sort(edit m, o, len, false, edit none)
+	with m.hold(text_at(l)):
+		try sorted(edit m, l, f)
+		let plain n = count_of(m, l)
+		let w = row_of(edit m, o)
+		let data = high_of(m.h, l, 1) held by l
+		if w.mem != 0 and w.n == len and (w.mem == VALUES or low(m.h, w.r, 0) == before):      // all of it came from a list like that, so it fits
+			let s = shift(w.mem)
+			for i in 0..<n: lay(edit m.h, place(w, i), s, cell(w.mem, word(m.h, data, i)))
+			if none > 0: filled(edit m.h, w, n, n + u32(none), cell(w.mem, UNDEFINED))
+			if n + none < len: filled(edit m.h, w, n + u32(none), w.n, cell(w.mem, HOLE))
+			return
+		for i in 0..<n: try put_at(edit m, o, i, word(m.h, data, i))
+		for i in 0..<none: try put_at(edit m, o, n + i, UNDEFINED)
+		for i in n + none..<len:
+			try turn(edit m)
+			try drop_at(edit m, o, i)
+pub fn s_ar_tosorted(edit m: Cage, o, f, plain made: u64) -> u64:
+	held o, f
+	if not orders(edit m, f): return UNDEFINED
+	let l = to_sorted(edit m, o, f, made) else: UNDEFINED
+	return l
+fn to_sorted(edit m: Cage, o, f, plain made: u64) -> u64 or Thrown:
+	let plain len = try length_in(edit m, o, false)
+	try short_enough(edit m, len)
+	var plain none: i64 = 0
+	let l = try to_sort(edit m, o, len, true, edit none)
+	with m.hold(text_at(l)): try sorted(edit m, l, f)
+	for i in 0..<none: push(edit m, l, UNDEFINED)
+	return as_made(edit m, text_at(l), made)
+// For C: a list that nobody else has.
+pub fn s_sort_list(edit m: Cage, l: u32, f: u64):
+	held l, f
+	let _ = sorted(edit m, l, f) else: return
+// Puts what compiled code has sorted into a list that isn't as it was before: the comparison changed it. n elements of the form `mem` lie at `data`, and there were `all`
+// places. The rest gets undefined.
+pub fn s_sorted_back(edit m: Cage, r, data: u32, mem: u8, plain n: u32, plain all: i64):
+	held r
+	let l = new_row(edit m, G_ARR, n)
+	laid(edit m.h, l.data, VALUES, Row(r:, data:, n:, mem:), 0, n)
+	let q = l.r
+	let values = l.data held by q
+	with m.hold(text_at(q)):                            // today's compiled code forbids collecting while it sorts, so nothing depends on this
+		for i in 0..<all: put_at(edit m, text_at(r), i, word(m.h, values, u32(i)) if i < n else UNDEFINED) else: return
+
+// ---- copies
+
+pub fn s_ar_toreversed(edit m: Cage, o, plain made: u64) -> u64:
+	held o
+	let l = to_reversed(edit m, o, made) else: UNDEFINED
+	return l
+fn to_reversed(edit m: Cage, o, plain made: u64) -> u64 or Thrown:
+	let plain len = try length_in(edit m, o, false)
+	try short_enough(edit m, len)
+	let w = row_of(edit m, o)
+	if w.mem != 0 and full(m.h, w):
+		let l = row_like(edit m, w, 0, w.n, made)
+		reversed(edit m.h, l.data, shift(l.mem), l.n)
+		return given(edit m, l, made)
+	let l = own_list(edit m, HOLE, len)
+	with m.hold(l):
+		for i in 0..<len: push(edit m, ref(l), try next_one(edit m, o, len - 1 - i, true))
+	return as_made(edit m, l, made)
+
+// `with` puts one other element at `from`, and toSpliced as many as it is given for `out` others.
+fn exchanged(edit m: Cage, o: u64, plain len, plain from, plain out: i64, at, plain more: u32, plain made: u64) -> u64 or Thrown:
+	let plain n = len - out + more
+	if n > SAFE: return fail(edit m, "TypeError: Splicing makes the array longer than allowed")
+	try short_enough(edit m, n)
+	let w = row_of(edit m, o)
+	if w.mem != 0 and w.n == len and n < LONG and full(m.h, w):
+		let l = new_row(edit m, head_like(m, w, made) if all_fit(edit m, w, at, more) else G_ARR, u32(n))
+		let s = shift(l.mem)
+		laid(edit m.h, l.data, l.mem, w, 0, u32(from))
+		put_all(edit m, l, u32(from), at, more)
+		laid(edit m.h, u64(l.data) + (u64(from + more) << s), l.mem, w, u32(from + out), u32(len - from - out))
+		return given(edit m, l, made)
+	let l = own_list(edit m, HOLE, n)
+	with m.hold(l):
+		for i in 0..<from: push(edit m, ref(l), try next_one(edit m, o, i, true))
+		for i in 0..<more: push(edit m, ref(l), word(m.h, at, i))
+		for i in 0..<len - from - out: push(edit m, ref(l), try next_one(edit m, o, from + out + i, true))
+	return as_made(edit m, l, made)
+pub fn s_ar_tospliced(edit m: Cage, o: u64, at, plain n: u32, plain made: u64) -> u64:
+	held o, at
+	let l = to_spliced(edit m, o, at, n, made) else: UNDEFINED
+	return l
+fn to_spliced(edit m: Cage, o: u64, at, plain n: u32, plain made: u64) -> u64 or Thrown:
+	let plain len = try length_in(edit m, o, false)
+	let plain from = try relative(edit m, arg(m, at, n, 0), len, 0)
+	let plain out = try taken(edit m, at, n, len - from)
+	return try exchanged(edit m, o, len, from, out, at +% 16, max(n, 2) - 2, made)
+pub fn s_ar_with(edit m: Cage, o: u64, at: u32, plain made: u64) -> u64:        // at: always two arguments
+	held o, at
+	let l = with_one(edit m, o, at, made) else: UNDEFINED
+	return l
+fn with_one(edit m: Cage, o: u64, at: u32, plain made: u64) -> u64 or Thrown:
+	let plain len = try length_in(edit m, o, false)
+	let y = try to_whole(edit m, word(m.h, at, 0))
+	let i = y + f64(len) if y < 0 else y
+	if not (i >= 0 and i < f64(len)): return cannot(edit m, "RangeError: Invalid index : ", i, "")
+	return try exchanged(edit m, o, len, whole(i), 1, at +% 8, 1, made)
+
+// ---- text, and going over the places
+
+pub fn s_ar_join(edit m: Cage, o, x: u64, typed: bool) -> u64:
+	held o, x
+	let t = join_on(edit m, o, x, typed) else: return UNDEFINED
+	return text_at(t)
+fn join_on(edit m: Cage, o, x: u64, typed: bool) -> u32 or Thrown:
+	let plain n = try length_in(edit m, o, typed)
+	let sep = CHARS +% 44 *% 16 if x == UNDEFINED else try to_text(edit m, x)
+	return try joined(edit m, o, n, sep, false)
+pub fn s_join(edit m: Cage, o: u64, plain n: i64, sep: u32) -> u32:     // for C. EMPTY if something was thrown
+	held o, sep
+	let t = joined(edit m, o, n, sep, false) else: EMPTY
+	return t
+pub fn s_ar_locale(edit m: Cage, o: u64, typed: bool) -> u64:
+	held o
+	let n = length_in(edit m, o, typed) else: return UNDEFINED
+	let t = joined(edit m, o, n, CHARS +% 44 *% 16, true) else: return UNDEFINED
+	return text_at(t)
+pub fn s_ar_string(edit m: Cage, o: u64) -> u64:
+	held o
+	let t = to_string(edit m, o) else: UNDEFINED
+	return t
+fn to_string(edit m: Cage, o: u64) -> u64 or Thrown:
+	let f = try field(edit m, o, T_join)
+	return try call(edit m, f, o, []) if callable(m, f) else try object_text(edit m, o)
+
+pub fn s_ar_walk(edit m: Cage, o: u64, plain how: u32) -> u64:      // how: 0 keys, 1 values, 2 both
+	held o
+	let r = room(edit m, 16)
+	m.h.b[u64(r)..+16] as u32[4] = [G_AIT, how, ref(o), 0]
+	return text_at(r)
+
+// ---- for C
+
+pub fn s_len_of(edit m: Cage, x: u64) -> i64:
+	held x
+	let n = length_in(edit m, x, false) else: 0
+	return n
+pub fn s_get_at(edit m: Cage, x: u64, plain i: i64) -> u64:
+	held x
+	let y = at_place(edit m, x, i) else: UNDEFINED
+	return y
+pub fn s_elem(edit m: Cage, x: u64, plain i: i64) -> u64:      // HOLE if there is none, or if something was thrown
+	held x
+	let y = there(edit m, x, i) else: HOLE
+	return y
+// `slice` of `arguments`: from one of `count` arguments on. The first n of them lie at `at`, and the others are in a list, whose place stands behind them.
+pub fn s_cut_at(edit m: Cage, plain from: i64, plain count: u32, at, plain n: u32) -> u32:
+	let l = new_list(edit m, count - u32(from) if from < count else 0)
+	let rest = body(edit m, word(m.h, at, n))
+	for i in u32(min(from, i64(count)))..<count: push(edit m, l, word(m.h, at, i) if i < n else item(edit m, rest, i - n))
+	return l
+// The same if `slice` isn't what it was: `call` is called with an `arguments` that is made for it.
+pub fn s_cut_slowly(edit m: Cage, call_, f, k: u64, plain count: u32, has: bool, at, plain n: u32) -> u64:
+	held call_, f, k, at
+	if not callable(m, call_):
+		let _ = fail_at(edit m, "TypeError: ", call_, " is not a function")
+		return UNDEFINED
+	let l = s_cut_at(edit m, 0, count, at, n)
+	let args: u64[2] = [text_at(arguments_of(edit m, high_of(m.h, l, 1), count)), k]
+	let y = call(edit m, call_, f, args[0..<(2 if has else 1)]) else: UNDEFINED
+	return y
+// Puts the rest of the list t from `from` on behind l: where nothing seems to be there can be a getter, which does as it likes with the list, or something above it. 0 after a throw.
+pub fn s_list_on(edit m: Cage, t: u64, l: u32, plain from: i64) -> u32:
+	var i = from
+	with m.hold_two(t, text_at(l)):
+		while true:
+			let r = body(edit m, t)                      // each time: it can be another one after a getter
+			if i >= el_list_long_as(m, r): break
+			let x = at_place(edit m, t, i) else: return 0
+			push(edit m, l, x)
+			i += 1
+	return l

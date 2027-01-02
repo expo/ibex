@@ -1,0 +1,640 @@
+// The methods of arrays and typed arrays.
+use say_sorting
+use say_conv
+use say_fields
+use say
+use both
+use calls
+use map
+use bits
+use text
+use ir
+use names
+use number
+use value
+use sets
+use found
+use an
+use laid
+use em
+use plans
+use conv
+use fields
+use fits
+use going
+use calling
+use gc
+use builtins
+use backs
+
+fn place_arg(edit s: Em, args: Ex[], i: u32, len, none: Text) -> Text: // a place in an array given as argument i, counted from the end if negative
+	if i >= args.len or args[i].is.only(UNDEF): return none
+	let d = s.conv(s.num_of(args[i]), Rep.D)
+	if args[i].is.may(UNDEF) and s.say.speaks: return s.e([none, s.same(args[i], undef()), d, len], "($ if $ else rel($, $))")
+	if args[i].is.may(UNDEF): return s.e([s.same(args[i], undef()), none, d, len], "($ ? $ : rel($, $))")
+	return s.e([d, len], "rel($, $)")
+
+record Array:                                           // what a method is called on
+	this: Ex
+	r: Text
+	o: O                                            // the first of its kinds
+	mem: Mem
+	tag, size: Text
+	is: Value                                       // what these arrays hold. They may share how they do that with others that hold more
+	made: u32                                       // the header of the array that comes out, if one does
+fn there(edit s: Em, a: Array, i: Text) -> Ex: return s.hold(s.elem(a.o + KIND0, a.r, i, a.is)) // element i
+fn length_of(edit s: Em, a: Array) -> Ex: return int(s.two([a.r], "(i64)LEN($)", "atu(m.h, $, 4)"), lengths())
+fn itself(a: Array, out: Value) -> Ex: return Ex(e: a.r, rep: Rep.R, is: out)
+fn array(edit s: Em, p: Program, name: u8[], this: Ex, args, spread: Ex[], b: Built, out: Value) -> Ex:
+	let r = s.conv(this, Rep.R)
+	let o = s.first_of(this.is)
+	let mem = s.laid.elems[o].mem
+	var raw = none()
+	// The layout may have gaps where the analysis saw none, since kinds that share a type of storage share it.
+	var gaps = mem == Mem.H or mem == Mem.G
+	for q in s.an.sets.list(this.is.objs):
+		let its = s.an.objs[q].elem
+		raw = s.an.join(raw, its)
+		gaps = gaps or s.laid.elems[q].is.may(UNSET)
+	if (gaps or raw.may(UNSET)) and is_word("map filter forEach reduce some every flatMap indexOf sort", name):
+		if s.say.speaks: s.leave_if([r], "", "rt_gaps(m, $)", "")
+		else: s.leave_if([s.holes(mem), r], "if (UNLIKELY($($)))", "", "array with elements that were never set")
+	let a = Array(this:, r:, o:, mem:, tag: s.tag(mem), size: n(size_of(mem)), is: raw.seen(), made: s.first_of(out) + KIND0 if out.bits == 0 and out.objs != 0 else 0)
+	if is_word("push unshift pop shift reverse fill", name): return s.change(p, name, a, args, spread, out)
+	if name == "slice" or name == "splice": return s.cut_out(name, a, args, out)
+	if name == "sort": return s.sort_array(p, a, args, b, out)
+	if is_word("indexOf includes findIndex find some every", name): return s.search(p, name, a, args, b, out)
+	if name == "flatMap": return s.flat_map(p, a, args, b, out)
+	if is_word("forEach map filter reduce", name): return s.go_through_all(p, name, a, args, b, out)
+	if name == "concat": return s.concat(p, a, args, out)
+	if name == "join": return s.join_all(a, args)
+	return s.fallback(name)
+fn change(edit s: Em, p: Program, name: u8[], a: Array, args, spread: Ex[], out: Value) -> Ex:
+	let r = a.r
+	if name == "push":
+		// Nothing may be added before it is sure that all of it can be.
+		var more: Ex[+]
+		for x in spread:
+			let good = s.an.picked(x.is, ITERABLE)
+			more.add(s.only_these(x, STR, good, "spread of something that cannot be iterated"))
+		for x in args: s.push(r, a.mem, x)
+		for x in more: s.push_all(p, r, a.mem, x, 0)
+		return s.length_of(a)
+	if name == "unshift":
+		if spread.len > 0: return s.fallback("unshift with spread")
+		s.does([r, n(args.len), a.size], "arr_open($, 0, $, $);", "rt_open(edit m, $, 0, $, $)")
+		for x, i in args:
+			if a.mem != Mem.Z: s.put_elem(a.mem, r, n(i), s.to_elem(a.mem, x))
+		return s.length_of(a)
+	if name == "pop" or name == "shift":
+		let many = s.tmp()
+		let rep = s.rep(out)
+		let t = s.tmp() if rep != Rep.Z else Text.None
+		if s.say.speaks:
+			s.say_def(many, Rep.I, s.e([r], "atu(m.h, $, 4)"))
+			s.say.out.add(Say.If(s.e([many], "guess($ > 0)")))
+		else:
+			if rep != Rep.Z: s.w([s.ctype(rep), t], "$ $ = 0;")
+			s.w([many, r, many], "u32 $ = LEN($); if (LIKELY($)) {")
+		if rep != Rep.Z:
+			let x = s.elem(a.o + KIND0, r, s.e([many], "$ - 1") if name == "pop" else n(0), out.without(UNDEF))
+			s.set_to(t, rep, s.conv(x, rep))
+		if name == "pop": s.does([r, many], "LEN($) = $ - 1;", "puti(edit m.h, $, 4, $ -% 1)")
+		else: s.does([r, a.size], "arr_cut($, 0, 1, $);", "rt_cut(edit m, $, 0, 1, $)")
+		s.or_else()
+		if not out.may(UNDEF): s.leave_for("element taken from an empty array")
+		else if rep != Rep.Z: s.set_to(t, rep, s.const_as(prim(UNDEF), rep))
+		s.done()
+		return known(out) if rep == Rep.Z else Ex(e: t, rep:, is: out)
+	if name == "reverse":
+		let i = s.tmp()
+		let j = s.tmp()
+		if a.mem != Mem.Z and s.say.speaks:
+			let last = s.tmp()
+			let x = s.tmp()
+			s.say_def(last, Rep.I, s.e([r], "(atu(m.h, $, 4) -% 1)"))
+			s.say.out.add(Say.For(i, s.e([last], "0..<($ + 1) / 2")))
+			s.say_def(j, Rep.I, s.e([last, i], "$ - $"))
+			let size = n(size_of(a.mem))
+			s.say_def(x, rep_in(a.mem), s.say_load(a.mem, s.e([r, i, size], "place(m.h, $, $, $)"), 0))
+			let y = s.say_held(rep_in(a.mem), s.say_load(a.mem, s.e([r, j, size], "place(m.h, $, $, $)"), 0))
+			s.put_elem(a.mem, r, i, y)
+			s.put_elem(a.mem, r, j, x)
+			s.done()
+			s.say_long(last)
+		else if a.mem != Mem.Z: s.w([i, j, r, i, j, i, j, s.mtype(a.mem), a.tag, r, i, a.tag, r, i, a.tag, r, j, a.tag, r, j, r], "for (i64 $ = 0, $ = (i64)LEN($) - 1; $ < $; $++, $--) { $ a = get_$(ARR($)->data, $); set_$(ARR($)->data, $, get_$(ARR($)->data, $)); set_$(ARR($)->data, $, a); } LONG_STEP(LEN($))")
+	if name == "fill" and a.mem != Mem.Z:
+		let e = s.to_elem(a.mem, nth(args, 0))
+		if s.say.speaks: s.say_fill(a.mem, r, n(0), s.e([r], "atu(m.h, $, 4)"), e)
+		else: s.w([a.tag, r, r, e], "fill_$(ARR($)->data, 0, LEN($), $);")
+	return itself(a, out)
+fn cut_out(edit s: Em, name: u8[], a: Array, args: Ex[], out: Value) -> Ex:
+	let r = a.r
+	let made = n(a.made)
+	let many = s.tmp()
+	let from = s.tmp()
+	let to = s.tmp()                                // or for `splice` how many
+	let t = s.tmp()
+	s.set_up(many, Rep.I, s.two([r], "LEN($)", "atu(m.h, $, 4)"))
+	let x = s.place_arg(args, 0, many, n(0))
+	if name == "slice":
+		let y = s.place_arg(args, 1, many, many)
+		if s.say.speaks:
+			s.say_def(t, Rep.R, s.e([made, r, x, y, a.size], "rt_cut_out(edit m, $, $, $, $, $)"))
+			return Ex(e: t, rep: Rep.R, is: out)
+		s.w([from, x, to, y, t, made, r, from, to, a.size], "i64 $ = $, $ = $; u32 $ = arr_copy($, $, $, $, $);")
+		return Ex(e: t, rep: Rep.R, is: out)
+	var less = n(0)
+	if args.len == 1: less = s.e([many, from], "$ - $")
+	if args.len > 1:
+		let d = s.d(args[1])
+		less = s.two([d, d, many, from], "rel($ > 0 ? $ : 0, $ - $)", "rel(($ if $ > 0 else 0), $ - $)")
+	if s.say.speaks:
+		s.say_def(from, Rep.I, x)
+		s.say_def(to, Rep.I, less)
+		s.say_def(t, Rep.R, s.e([made, r, from, from, to, a.size], "rt_cut_out(edit m, $, $, $, $ +% $, $)"))
+		let new = args.len - min(2, args.len)
+		if new > 0:
+			let more = s.say_if(s.e([to, n(new)], "($ < $)"))
+			s.say_line([r, from, to, n(new), to, a.size], "rt_open(edit m, $, $ +% $, $ -% $, $)")
+			s.say_end(more)
+		let fewer = s.say_if(s.e([to, n(new)], "($ > $)"))
+		s.say_line([r, from, n(new), to, n(new), a.size], "rt_cut(edit m, $, $ +% $, $ -% $, $)")
+		s.say_end(fewer)
+		for y, i in args:
+			if i >= 2: s.put_elem(a.mem, r, s.e([from, n(i - 2)], "$ + $"), s.to_elem(a.mem, y))
+		return Ex(e: t, rep: Rep.R, is: out)
+	s.w([from, x, to, less, t, made, r, from, from, to, a.size], "i64 $ = $; i64 $ = $; u32 $ = arr_copy($, $, $, $ + $, $);")
+	let more = n(args.len - min(2, args.len))
+	s.w([more, to, r, from, to, more, to, a.size, more, to, r, from, more, to, more, a.size], "if ($ > $) arr_open($, $ + $, $ - $, $); else if ($ < $) arr_cut($, $ + $, $ - $, $);")
+	for y, i in args:
+		if i >= 2 and a.mem != Mem.Z: s.w([a.tag, r, from, n(i - 2), s.to_elem(a.mem, y)], "set_$(ARR($)->data, $ + $, $);")
+	return Ex(e: t, rep: Rep.R, is: out)
+fn sort_array(edit s: Em, p: Program, a: Array, args: Ex[], b: Built, out: Value) -> Ex:
+	let r = a.r
+	if a.mem == Mem.H or a.mem == Mem.G: return s.fallback("sort of an array that can have gaps")
+	if a.mem == Mem.Z: return itself(a, out)
+	if s.say.speaks:
+		s.say_sort(p, a.o + KIND0, r, a.is, args, b)
+		return itself(a, out)
+	let many = s.tmp()
+	s.w([many, r], "i64 $ = LEN($);")
+	if s.watches(p, b): return s.sort_copy(p, a, args, b, out, many)
+	let type = s.mtype(a.mem)
+	let gone = a.is.may(UNDEF)
+	if gone:
+		let i = s.tmp()
+		let j = s.tmp()
+		s.w([j, i, i, many, i], "i64 $ = 0; for (i64 $ = 0; $ < $; $++) {")
+		let x = s.there(a, i)
+		s.w([s.same(x, undef()), a.tag, r, j, x.e], "if (!$) set_$(ARR($)->data, $++, $); }")
+		s.w([a.tag, r, j, many, s.const_as(prim(UNDEF), rep_in(a.mem)), many, j], "fill_$(ARR($)->data, $, $, $); $ = $;")
+	let g = s.greater(p, b, args, type, rep_in(a.mem), a.is.without(UNDEF))
+	s.w([a.tag, type, r, many, g.name, g.with], "X.nogc++; sort_$(($ *)(H + ARR($)->data), $, $, $); X.nogc--;")
+	s.after_sort(b, r)
+	return itself(a, out)
+fn sort_copy(edit s: Em, p: Program, a: Array, args: Ex[], b: Built, out: Value, many: Text) -> Ex: // the program sees what became of its array only when all is done
+	let r = a.r
+	let type = s.mtype(a.mem)
+	let gone = a.is.may(UNDEF)
+	let h = s.tmp()
+	let l = s.tmp()
+	let j = s.tmp()
+	s.w([h, r, j, many, type, l, l, many, l, many, type], "u32 $ = HDR($); i64 $ = $; $ $s[FEW], *$ = $ <= FEW ? $s : malloc($ * sizeof($));")
+	if gone:
+		let i = s.tmp()
+		s.w([j, i, i, many, i], "$ = 0; for (i64 $ = 0; $ < $; $++) {")
+		let x = s.there(a, i)
+		s.w([s.same(x, undef()), l, j, x.e], "if (!$) $[$++] = $; }")
+	else: s.w([l, r, many, type], "memcpy($, H + ARR($)->data, $ * sizeof($));")
+	let g = s.greater(p, b, args, type, rep_in(a.mem), a.is.without(UNDEF))
+	// The collector does not see that copy. If the comparison can collect, there is another one that keeps the elements.
+	let polls = s.may_collect(b)
+	if polls:
+		let q = s.tmp()
+		s.w([q, h, r, many, type], "u32 $ = arr_copy($, $, 0, $, sizeof($));")
+		s.keep_meanwhile(b, Ex(e: q, rep: Rep.R, is: none()))
+	s.w([s.t("" if polls else "X.nogc++; "), a.tag, l, j, g.name, g.with], "$sort_$($, $, $, $);")
+	s.w([r, h, r, many, r, l, j, type], "if (!X.unwind) { if (LIKELY(HDR($) == $ && LEN($) >= $)) { memcpy(H + ARR($)->data, $, $ * sizeof($));")
+	if gone: s.w([a.tag, r, j, many, s.const_as(prim(UNDEF), rep_in(a.mem))], "fill_$(ARR($)->data, $, $, $);")
+	s.w([r, h, l, j, many], "} else sorted_back($, $, $, $, $); }")
+	s.w([s.t("" if polls else "X.nogc--; "), l, l, l], "$if ($ != $s) free($);")
+	s.after_sort(b, r)
+	return itself(a, out)
+fn search(edit s: Em, p: Program, name: u8[], a: Array, args: Ex[], b: Built, out: Value) -> Ex:
+	let r = a.r
+	let place = name == "indexOf" or name == "findIndex"
+	let find = name == "find"
+	if a.is.is_none(): return known(num(just(-1)) if place else prim(UNDEF) if find else prim(TRUE if name == "every" else FALSE))
+	let t = s.tmp()
+	let i = s.tmp()
+	let from = s.place_arg(args, 1, s.two([r], "(i64)LEN($)", "atu(m.h, $, 4)"), n(0)) if name == "indexOf" or name == "includes" else n(0)
+	let rep = s.rep(out) if find else Rep.I
+	let none = s.const_as(prim(UNDEF), rep) if find else n(0)
+	let gives = find and rep != Rep.Z
+	let found = s.tmp() if s.say.speaks else Text.None
+	if gives and s.say.speaks: s.say_def(found, rep, none)
+	else if gives: s.w([s.ctype(rep), t, none], "$ f$ = $;")
+	let many = s.tmp()
+	if s.say.speaks:
+		s.say_def(t, Rep.I, s.t("-1"))
+		s.say_over(i, many, from, r, b.calls.len > 0)
+	else: s.w([t, i, from, many, r, i, many, i, r, i], "i64 $ = -1; for (i64 $ = $, $ = LEN($); $ < $ && $ < (i64)LEN($); $++) {")
+	let x = s.there(a, i)
+	let first = nth(args, 0)
+	var hit: Text
+	if name == "indexOf" or name == "includes":
+		hit = s.same(x, first)
+		if name == "includes" and x.is.may(NUM) and first.is.may(NUM) and x.is.num.nan and first.is.num.nan:
+			let e = s.conv(x, Rep.V)
+			hit = s.two([hit, e, s.conv(first, Rep.V)], "($ || ($ == $))", "($ or $ == $)")
+	else:
+		let what = s.t("SOME" if name == "some" else "EVERY" if name == "every" else "FIND" if find else "FINDINDEX")
+		let so_far = s.const_as(prim(FALSE) if name == "some" else prim(TRUE) if name == "every" else prim(UNDEF) if find else num(just(-1)), Rep.V) if s.say.speaks else s.t("TAGB" if name == "some" else "TAGB | 1" if name == "every" else "UNDEFV" if find else "bits(-1.0)")
+		let y = s.back_over(p, b, Over(what:, list: a.this, at: i, many:, so_far:, keeps: find, looks: find or place), args, x, [])
+		let e = s.truthy_of(y)
+		hit = (s.not_so(e) if s.say.speaks else s.e([e], "!$")) if name == "every" else e
+	if s.say.speaks:
+		let at = s.say_if(hit)
+		s.say_def(t, Rep.I, i)
+		if gives: s.say_def(found, rep, s.conv(x, rep))
+		s.say_line([], "break")
+		s.say_end(at)
+		s.done()
+		s.say_long(s.e([r, t, t], "atu(m.h, $, 4) if $ < 0 else $"))
+		if place: return int(t, out.num)
+		if find: return known(out) if rep == Rep.Z else Ex(e: found, rep:, is: out)
+		return bool_of(s.e([t], "($ < 0)" if name == "every" else "($ >= 0)"))
+	if gives: s.w([hit, t, i, t, s.conv(x, rep)], "if ($) { $ = $; f$ = $; break; } }")
+	else: s.w([hit, t, i], "if ($) { $ = $; break; } }")
+	if name == "some" or name == "every": s.w([r, t, r, t], "LONG_WENT(LEN($), $ < 0 ? LEN($) : $)") // these two don't need the place itself
+	else: s.w([t, r], "LONG_LOOK($, LEN($))")
+	if place: return int(t, out.num)
+	if find: return known(out) if rep == Rep.Z else Ex(e: s.e([t], "f$"), rep:, is: out)
+	return bool_of(s.e([t], "($ < 0)" if name == "every" else "($ >= 0)"))
+fn flat_map(edit s: Em, p: Program, a: Array, args: Ex[], b: Built, out: Value) -> Ex:
+	let r = a.r
+	let t = s.tmp()
+	let i = s.tmp()
+	let many = s.tmp()
+	let to = s.laid.elems[s.first_of(out)].mem
+	let made = Ex(e: t, rep: Rep.R, is: out)
+	s.set_up(t, Rep.R, s.two([n(a.made), n(size_of(to))], "arr_new($, 0, 4, $)", "rt_arr(edit m, $, 0, 4, $)"))
+	s.keep_meanwhile(b, Ex(e: t, rep: Rep.R, is: none()))
+	if a.is.is_none(): return made
+	if s.say.speaks: s.say_over(i, many, n(0), r, true)
+	else: s.w([i, many, r, i, many, i, r, i], "for (i64 $ = 0, $ = LEN($); $ < $ && $ < (i64)LEN($); $++) {")
+	let x = s.there(a, i)
+	let what = s.t("FLATMAP")
+	let so_far = s.two([t], "TAGR | $", "TAGR | $")
+	let y = s.back_over(p, b, Over(what:, list: a.this, at: i, many:, so_far:, keeps: false, looks: false), args, x, [])
+	let lists = s.an.picked(y.is, ARRS)
+	var alone = y.is.no_objs()                      // what it adds as one element
+	let all = s.an.sets.list(y.is.objs)
+	alone.objs = s.an.these(left(all, s.an.sets.list(lists.objs))).objs
+	if lists.objs == 0: s.push(t, to, y)
+	else:
+		if not alone.is_none():
+			let e = s.conv(y, Rep.V)
+			var l: Text[+]
+			for o in s.an.sets.list(lists.objs): l.add(s.two([e, n(o + KIND0)], "HDR((u32)$) == $", "hdr(m.h, ref($)) == $"))
+			s.if_so([e, s.listed(l, " or " if s.say.speaks else " || ")], "if (is_obj($) && ($)) {", "(refers($) and ($))")
+		let some = Ex(e: s.conv(y, Rep.R), rep: Rep.R, is: lists)
+		s.push_all(p, t, to, some, 0)
+		if not alone.is_none():
+			s.or_else()
+			s.push(t, to, Ex(e: y.e, rep: y.rep, is: alone))
+			s.done()
+	s.done_all(r)
+	return made
+fn go_through_all(edit s: Em, p: Program, name: u8[], a: Array, args: Ex[], b: Built, out: Value) -> Ex: // forEach, map, filter and reduce
+	let r = a.r
+	let t = s.tmp()
+	let i = s.tmp()
+	let many = s.tmp()
+	let rep = s.rep(out)
+	let sums = name == "reduce"
+	let maps = name == "map"
+	let makes = maps or name == "filter"
+	let held = known(out) if sums and rep == Rep.Z else Ex(e: t, rep:, is: out) // what there is so far
+	let to = s.laid.elems[a.made - KIND0].mem if makes else Mem.Z
+	if makes:
+		s.set_up(t, Rep.R, s.two([n(a.made), s.two([r], "LEN($)", "len(m.h, $)") if maps else n(4), n(size_of(to))], "arr_new($, 0, $, $)", "rt_arr(edit m, $, 0, $, $)"))
+		s.keep_meanwhile(b, Ex(e: t, rep: Rep.R, is: none()))
+	if sums and args.len < 2:
+		s.throw_if(p, [r], "if (!LEN($))", "(len(m.h, $) == 0)", "Reduce of empty array with no initial value")
+		if a.is.is_none(): return known(none())
+		let x = s.elem(a.o + KIND0, r, n(0), a.is)
+		if rep != Rep.Z: s.set_up(t, rep, s.conv(x, rep))
+	else if sums and rep != Rep.Z: s.set_up(t, rep, s.conv(args[1], rep))
+	let slot = s.slot()
+	if sums: s.keep_in(slot, Ex(e: t, rep:, is: out))
+	let given = undef() if name == "forEach" else held
+	if a.is.is_none(): return given
+	if s.say.speaks: s.say_over(i, many, n(u32(sums and args.len < 2)), r, true)
+	else: s.w([i, n(u32(sums and args.len < 2)), many, r, i, many, i, r, i], "for (i64 $ = $, $ = LEN($); $ < $ && $ < (i64)LEN($); $++) {")
+	let x = s.there(a, i)
+	let what = s.t("MAP" if maps else "FILTER" if makes else "REDUCE" if sums else "EACH")
+	let so_far = s.e([t], "TAGR | $") if makes else s.t("UNDEFV") if not s.say.speaks else s.const_as(prim(UNDEF), Rep.V)
+	let over = Over(what:, list: a.this, at: i, many:, so_far:, keeps: makes and not maps, looks: maps)
+	var sum: Ex[+]
+	if sums: sum.add(held)
+	let y = s.back_over(p, b, over, args, x, sum)
+	if maps: s.push(t, to, y)
+	else if makes:
+		s.if_so([s.truthy_of(y)], "if ($) {", "$")
+		s.push(t, to, x)
+		s.done()
+	else if sums and rep != Rep.Z:
+		s.set_to(t, rep, s.conv(y, rep))
+		s.keep_in(slot, held)
+	s.done_all(r)
+	return given
+fn concat(edit s: Em, p: Program, a: Array, args: Ex[], out: Value) -> Ex:
+	let t = s.tmp()
+	s.set_up(t, Rep.R, s.two([n(a.made), a.r, a.r, a.size], "arr_copy($, $, 0, LEN($), $)", "rt_cut_out(edit m, $, $, 0, atu(m.h, $, 4), $)"))
+	for x in args:
+		var gaps = false
+		for o in s.an.sets.list(x.is.objs): gaps = gaps or s.an.objs[o].is_array() and (s.an.objs[o].elem.may(UNSET) or s.laid.elems[o].is.may(UNSET))
+		if gaps:
+			let e = s.conv(x, Rep.R)
+			let l = s.kinds(x.is)
+			var keys: Mem[+]                // of those with gaps, or Z
+			for h in l: keys.add(s.laid.elems[h - KIND0].mem if h >= KIND0 and s.an.objs[h - KIND0].is_array() and s.laid.elems[h - KIND0].is.may(UNSET) else Mem.Z)
+			let g = s.cases(e, l, keys)
+			for h, i in l:
+				if not s.case(g, i): continue
+				if keys[i] != Mem.Z:
+					if s.say.speaks: s.leave_if([e], "", "rt_gaps(m, $)", "")
+					else: s.leave_if([s.holes(keys[i]), e], "if (UNLIKELY($($)))", "", "array with elements that were never set")
+				s.case_end(g)
+			s.cases_end(g)
+		s.push_all(p, t, a.mem, x, 0)
+	return Ex(e: t, rep: Rep.R, is: out)
+fn join_all(edit s: Em, a: Array, args: Ex[]) -> Ex:
+	let l = s.tmp()
+	let i = s.tmp()
+	let many = s.tmp()
+	let comma = s.an.names.name(",")
+	var between = s.const_as(string(comma), Rep.R)
+	if args.len > 0 and not args[0].is.only(UNDEF):
+		let text = s.conv(s.as_text(args[0]), Rep.R)
+		if args[0].is.may(UNDEF) and s.say.speaks: between = s.e([between, s.same(args[0], undef()), text], "($ if $ else $)")
+		else: between = s.e([s.same(args[0], undef()), between, text], "($ ? $ : $)") if args[0].is.may(UNDEF) else text
+	if s.say.speaks:
+		between = s.say_held(Rep.R, between)
+		s.say_line([a.r], "rt_joining(edit m, atu(m.h, $, 4) * 2)")
+		s.say_over(i, many, n(0), a.r, false)
+		let first = s.say_if(s.e([i], "($ > 0)"))
+		s.say_line([between], "rt_joins(edit m, $)")
+		s.say_end(first)
+	else: s.w([many, a.r, l, l, many, l, many, i, i, many, i], "i64 $ = LEN($); u32 few$[65], *$ = $ <= 32 ? few$ : malloc(($ * 2 + 1) * 4); for (i64 $ = 0; $ < $; $++) {")
+	let x = s.there(a, i)
+	let e = s.conv(s.as_text(Ex(e: x.e, rep: x.rep, is: x.is.without(NULLISH))), Rep.R)
+	var none = n(0)
+	if x.is.may(NULLISH):
+		let gone = s.same(x, undef())
+		none = s.e([gone, s.same(x, known(prim(NULL)))], "($ or $)" if s.say.speaks else "($ || $)")
+	if s.say.speaks:
+		if x.is.may(NULLISH): s.say.out.add(Say.If(s.not_so(none)))
+		s.say_line([e], "rt_joins(edit m, $)")
+		if x.is.may(NULLISH): s.done()
+		s.done()
+		return s.hold(str(s.t("rt_joined(edit m)")))
+	s.w([l, i, none, e, l, i, between], "$[$ * 2] = $ ? EMPTY : $; $[$ * 2 + 1] = $; }")
+	let t = s.tmp()
+	s.w([t, many, many, l, l, l, l], "u32 $ = str_cat($ ? $ * 2 - 1 : 0, $); if ($ != few$) free($);")
+	return str(t)
+fn new_array(edit s: Em, args: Ex[], out: Value) -> Ex:
+	let o = s.first_of(out)
+	let mem = s.laid.elems[o].mem
+	let r = s.tmp()
+	if args.len == 1:
+		let many = s.tmp()
+		if not args[0].is.is_num():
+			s.leave_if([s.conv(args[0], Rep.V)], "if (UNLIKELY(!isnum($)))", "(not number($))", "new Array with one argument that is not a number")
+		if s.say.speaks:
+			s.say_def(many, Rep.I, s.index_of_elem(args[0]))
+			s.leave_if([many, many], "", "($ < 0 or $ > 50000000)", "")
+			s.say_def(r, Rep.R, s.e([n(o + KIND0), many, many, n(size_of(mem))], "rt_arr(edit m, $, cut32($), cut32($), $)"))
+			if s.laid.elems[o].is.may(UNSET): s.say_fill(mem, r, n(0), many, s.say_gap(mem))
+			return Ex(e: r, rep: Rep.R, is: out)
+		s.w([many, s.index_of_elem(args[0]), many, many], "i64 $ = $; if ($ < 0 || $ > 50000000)")
+		s.leave_for("strange array length")
+		s.w([r, n(o + KIND0), many, many, n(size_of(mem))], "u32 $ = arr_new($, $, $, $);")
+		if s.laid.elems[o].is.may(UNSET): s.w([s.tag(mem), r, many, s.gap(mem)], "fill_$($ + 16, 0, $, $);")
+	else:
+		s.set_up(r, Rep.R, s.two([n(o + KIND0), n(args.len), n(size_of(mem))], "arr_new($, 0, $, $)", "rt_arr(edit m, $, 0, $, $)"))
+		for x in args: s.push(r, mem, x)
+	return Ex(e: r, rep: Rep.R, is: out)
+fn array_from(edit s: Em, p: Program, args: Ex[], b: Built, out: Value) -> Ex:
+	let o = s.first_of(out)
+	let mem = s.laid.elems[o].mem
+	let r = s.tmp()
+	let i = s.tmp()
+	let many = s.tmp()
+	let x = nth(args, 0)
+	let only_len = s.is_len_only(x)
+	var from = x
+	if not only_len:
+		let good = s.an.picked(x.is, ITERABLE)
+		from = s.only_these(x, STR, good, "Array.from something that is not iterable")
+	from = s.hold(from)
+	let a = s.conv(from, Rep.R)
+	// `all_elems` is true of nothing at all as well.
+	let len = s.source_len(from, a) if s.all_elems(from.is) else n(4)
+	if s.say.speaks:
+		s.say_def(many, Rep.I, len)
+		s.say_def(r, Rep.R, s.e([n(o + KIND0), many, n(size_of(mem))], "rt_arr(edit m, $, 0, cut32($), $)"))
+	else: s.w([many, len, r, n(o + KIND0), many, n(size_of(mem))], "i64 $ = $; u32 $ = arr_new($, 0, $, $);")
+	s.keep_meanwhile(b, Ex(e: r, rep: Rep.R, is: none()))
+	if only_len:
+		if s.say.speaks: s.say.out.add(Say.For(i, s.e([many], "0..<$")))
+		else: s.w([i, i, many, i], "for (i64 $ = 0; $ < $; $++) {")
+		s.left = s.two([many, i], "blanks($ - $ - 1)", "rt_blanks(edit m, $ -% $ -% 1)")
+		s.push_from(p, r, mem, undef(), args, b)
+		s.done()
+	else:
+		var g = s.going(p, from, 0)
+		g.live = args.len > 1
+		while s.next_elem(edit g): s.push_from(p, r, mem, g.e, args, b)
+	return Ex(e: r, rep: Rep.R, is: out)
+fn push_from(edit s: Em, p: Program, r: Text, mem: Mem, x: Ex, args: Ex[], b: Built): // an element of Array.from, or what its callback makes of that
+	if args.len < 2: return s.push(r, mem, x)
+	let f = s.conv(args[1], Rep.V)
+	let on = s.conv(nth(args, 2), Rep.V)
+	let len = int(s.two([r], "(i64)LEN($)", "atu(m.h, $, 4)"), lengths())
+	let rest = s.two([r, f, on, r, s.left], "from_on(TAGR | $, $, $, LEN($), $, X.result)", "rt_from_on(edit m, TAGR | $, $, $, atu(m.h, $, 4), $, result(m.h))")
+	let y = s.back(p, b, args[1], nth(args, 2), [x, len], rest)
+	s.push(r, mem, y)
+
+// ---- typed arrays
+
+fn typed(edit s: Em, p: Program, name: u8[], this: Ex, args: Ex[], b: Built, out: Value) -> Ex:
+	let kind = s.an.kind(s.first_of(this.is)).n
+	let r = s.conv(this, Rep.R)
+	let size = n(SIZES[kind])
+	let many = s.tmp()
+	s.set_up(many, Rep.I, s.two([r], "LEN($)", "atu(m.h, $, 4)"))
+	s.alive(this.is, r)
+	if name == "subarray" or name == "slice":
+		let from = s.tmp()
+		let to = s.tmp()
+		let t = s.tmp()
+		let x = s.place_arg(args, 0, many, n(0))
+		if s.say.speaks:
+			s.say_def(from, Rep.I, x)
+			s.say_def(to, Rep.I, s.place_arg(args, 1, many, many))
+			if name == "subarray": s.say_def(t, Rep.R, s.e([r, from, to, size], "rt_ta_part(edit m, $, $, $, $)"))
+			else: s.say_def(t, Rep.R, s.e([n(s.first_of(this.is) + KIND0), r, from, to, size], "rt_ta_slice(edit m, $, $, $, $, $)"))
+			return Ex(e: t, rep: Rep.R, is: out)
+		s.w([from, x, to, s.place_arg(args, 1, many, many)], "i64 $ = $, $ = $;")
+		if name == "subarray": s.w([t, r, from, to, size], "u32 $ = ta_sub($, $, $, $);")
+		else: s.w([to, from, to, from, t, n(s.first_of(this.is) + KIND0), to, from, size, t, r, from, size, to, from, size], "if ($ < $) $ = $; u32 $ = ta_new($, $ - $, $); memcpy(H + TA($)->data, H + TA($)->data + $ * $, ($ - $) * $);")
+		return Ex(e: t, rep: Rep.R, is: out)
+	if name == "fill":
+		let i = s.tmp()
+		if s.say.speaks:
+			let x = s.say_hold(s.num_of(nth(args, 0)))
+			let start = s.place_arg(args, 1, many, n(0))
+			let end = s.place_arg(args, 2, many, many)
+			s.say.out.add(Say.For(i, s.e([start, end], "$..<$")))
+			s.say_ta_set(s.first_of(this.is) + KIND0, r, i, x)
+			s.done()
+			s.say_long(s.e([end, start], "$ -% $"))
+			return Ex(e: r, rep: Rep.R, is: out)
+		let e = s.ta_store(kind, nth(args, 0))
+		let from = s.place_arg(args, 1, many, n(0))
+		let to = s.place_arg(args, 2, many, many)
+		s.w([i, from, to, i, i, n(kind), r, i, e, to, from], "for (i64 $ = $, e = $; $ < e; $++) set_ta$(TA($)->data, $, $); LONG_STEP(($) - ($))")
+		return Ex(e: r, rep: Rep.R, is: out)
+	if name == "sort": return s.sort_typed(p, kind, r, many, args, b, out)
+	if name == "indexOf":
+		let i = s.tmp()
+		let t = s.tmp()
+		if s.say.speaks:
+			s.say_def(t, Rep.I, s.t("-1"))
+			s.say.out.add(Say.For(i, s.e([s.place_arg(args, 1, many, n(0)), many], "$..<$")))
+		else: s.w([t, i, s.place_arg(args, 1, many, n(0)), i, many, i], "i64 $ = -1; for (i64 $ = $; $ < $; $++) {")
+		let x = s.elem(s.first_of(this.is) + KIND0, r, i, none())
+		if s.say.speaks:
+			let at = s.say_if(s.same(x, nth(args, 0)))
+			s.say_def(t, Rep.I, i)
+			s.say_line([], "break")
+			s.say_end(at)
+			s.done()
+			s.say_long(s.e([many, t, t], "$ if $ < 0 else $"))
+		else: s.w([s.same(x, nth(args, 0)), t, i, t, many], "if ($) { $ = $; break; } } LONG_LOOK($, $)")
+		return int(t, out.num)
+	if name == "set":
+		let from = s.conv(args[0], Rep.R)
+		let at = s.tmp()
+		let i = s.tmp()
+		let len = s.tmp()
+		s.alive(args[0].is, from)
+		if s.say.speaks:
+			s.say_def(at, Rep.I, s.index_of_elem(args[1]) if args.len > 1 else n(0))
+			s.say_def(len, Rep.I, s.e([from], "atu(m.h, $, 4)"))
+			s.leave_if([at, at, len, many], "", "($ < 0 or $ +% $ > $)", "")
+			if s.an.many(args[0].is) == 1 and s.first_of(args[0].is) == s.first_of(this.is):
+				s.say_line([r, at, from, len, size], "rt_ta_move(edit m, $, $, $, $, $)")
+				return undef()
+			// Over the same memory, an element would be read after it was written.
+			for j in 0..<s.an.many(args[0].is):
+				let o = s.an.at(args[0].is, j)
+				if s.an.sort_of(o) != Sort.Ta: continue
+				let ends = s.e([from, len, n(SIZES[s.an.kind(o).n])], "place_ta(m.h, $, $, $)")
+				s.leave_if([from, n(o + KIND0), from, r, at, len, size, r, at, size, ends], "", "(hdr(m.h, $) == $ and place_ta(m.h, $, 0, 1) < place_ta(m.h, $, $ +% $, $) and place_ta(m.h, $, $, $) < $)", "")
+			s.say.out.add(Say.For(i, s.e([len], "0..<$")))
+			var g = s.source(args[0], from, i)
+			while s.next_source(edit g): s.say_ta_set(s.first_of(this.is) + KIND0, r, s.e([at, i], "$ +% $"), g.x)
+			s.done()
+			s.say_long(len)
+			return undef()
+		s.w([at, s.index_of_elem(args[1]) if args.len > 1 else n(0), len, from, at, at, len, many], "i64 $ = $, $ = LEN($); if ($ < 0 || $ + $ > $)")
+		s.leave_for("set() past the end of a typed array")
+		if s.an.many(args[0].is) == 1 and s.first_of(args[0].is) == s.first_of(this.is):
+			s.w([r, at, size, from, len, size], "memmove(H + TA($)->data + $ * $, H + TA($)->data, $ * $);")
+			return undef()
+		// Over the same memory, an element would be read after it was written.
+		var near = Text.None
+		for j in 0..<s.an.many(args[0].is):
+			let o = s.an.at(args[0].is, j)
+			if s.an.sort_of(o) != Sort.Ta: continue
+			let end = s.e([r, at, len, size], "TA($)->data + ($ + $) * $")
+			let over = s.e([from, len, n(SIZES[s.an.kind(o).n])], "TA($)->data + $ * $")
+			let one = s.e([from, n(o + KIND0), from, end, r, at, size, over], "HDR($) == $ && TA($)->data < $ && TA($)->data + $ * $ < $")
+			near = one if near == Text.None else s.e([near, one], "$ || $")
+		if near != Text.None:
+			s.w([near], "if (UNLIKELY($))")
+			s.leave_for("set() from the same memory")
+		s.w([i, i, len, i], "for (i64 $ = 0; $ < $; $++) {")
+		var g = s.source(args[0], from, i)
+		while s.next_source(edit g): s.w([n(kind), r, at, i, s.ta_store(kind, g.x)], "set_ta$(TA($)->data, $ + $, $);")
+		s.w([len], "} LONG_STEP($)")
+		return undef()
+	return s.fallback(name)
+fn sort_typed(edit s: Em, p: Program, kind: u32, r, many: Text, args: Ex[], b: Built, out: Value) -> Ex:
+	if kind != 5 and kind != 6 and kind != 8: return s.fallback("sort of this kind of typed array")
+	if s.say.speaks:
+		s.say_sort(p, s.first_of(out) + KIND0, r, num(elem_of(kind)), args, b)
+		return Ex(e: r, rep: Rep.R, is: out)
+	let type = s.t("i32" if kind == 5 else "u32" if kind == 6 else "f64")
+	let g = s.greater(p, b, args, type, Rep.D if kind == 8 else Rep.I, num(elem_of(kind)))
+	let k = n(kind)
+	if not s.watches(p, b): s.w([k, type, r, many, g.name, g.with], "X.nogc++; sort_ta$(($ *)(H + TA($)->data), $, $, $); X.nogc--;")
+	else:
+		// A copy, as with arrays. The comparison can take the memory away.
+		let l = s.tmp()
+		s.w([type, l, l, many, l, many, type, l, r, many, type], "$ $s[FEW], *$ = $ <= FEW ? $s : malloc($ * sizeof($)); memcpy($, H + TA($)->data, $ * sizeof($));")
+		s.w([k, l, many, g.name, g.with], "sort_ta$($, $, $, $);" if s.may_collect(b) else "X.nogc++; sort_ta$($, $, $, $); X.nogc--;")
+		s.w([r, l, many, r, many, r, type, l, l, l], "if (!X.unwind) memcpy(H + TA($)->data, $, ($ < LEN($) ? $ : LEN($)) * sizeof($)); if ($ != $s) free($);")
+	s.after_sort(b, r)
+	return Ex(e: r, rep: Rep.R, is: out)
+fn new_typed(edit s: Em, p: Program, kind: u32, args: Ex[], b: Built, out: Value) -> Ex:
+	let h = n(s.first_of(out) + KIND0)
+	let size = n(SIZES[kind])
+	let r = s.tmp()
+	var x = args[0] if args.len > 0 else known(num(just(0)))
+	let most = n(4026531840 / SIZES[kind])          // elements. The interpreter has an error for more
+	let listed = x.is.objs != 0
+	if listed and not s.is_len_only(x):
+		x = s.hold(s.only_these(x, 0, s.an.picked(x.is, ITERABLE), "typed array from something that is not iterable"))
+		if x.is.objs == 0: return Ex(e: n(0), rep: Rep.R, is: out) // it has left
+	let many = s.tmp()
+	if not listed and s.say.speaks:
+		s.say_def(many, Rep.I, s.index_of_elem(x))
+		s.leave_if([many, most], "", "(un($) > $)", "")
+		return s.hold(Ex(e: s.e([h, many, size], "rt_ta(edit m, $, $, $)"), rep: Rep.R, is: out))
+	if not listed:
+		s.w([many, s.index_of_elem(x), many, most], "i64 $ = $; if (UNLIKELY((u64)$ > $))")
+		s.leave_for("strange length for a typed array")
+		s.w([r, h, many, size], "u32 $ = ta_new($, $, $);")
+		return Ex(e: r, rep: Rep.R, is: out)
+	let a = s.conv(x, Rep.R)
+	let i = s.tmp()
+	if s.say.speaks:
+		s.say_def(many, Rep.I, s.source_len(x, a))
+		s.leave_if([many, most], "", "(un($) > $)", "")
+		s.say_def(r, Rep.R, s.e([h, many, size], "rt_ta(edit m, $, $, $)"))
+	else:
+		s.w([many, s.source_len(x, a), many, most], "i64 $ = $; if (UNLIKELY((u64)$ > $))")
+		s.leave_for("strange length for a typed array")
+		s.w([r, h, many, size], "u32 $ = ta_new($, $, $);")
+	s.keep_meanwhile(b, Ex(e: r, rep: Rep.R, is: none()))
+	if s.say.speaks: s.say.out.add(Say.For(i, s.e([many], "0..<$")))
+	else: s.w([i, i, many, i], "for (i64 $ = 0; $ < $; $++) {")
+	var g = s.source(x, a, i)
+	while s.next_source(edit g):
+		var y = g.x
+		if args.len > 1:
+			let f = s.conv(args[1], Rep.V)
+			let on = s.conv(nth(args, 2), Rep.V)
+			let l = s.conv(x, Rep.V)
+			let left = s.two([many, i], "blanks($ - $ - 1)", "rt_blanks(edit m, $ -% $ -% 1)") if s.is_len_only(x) else s.two([l, i], "left_of($, $ + 1)", "rt_left_of(edit m, $, $ +% 1)")
+			let rest = s.two([r, f, on, i, left], "from_on(TAGR | $, $, $, $, $, X.result)", "rt_from_on(edit m, TAGR | $, $, $, $, $, result(m.h))")
+			y = s.back(p, b, args[1], nth(args, 2), [y, int(i, lengths())], rest)
+		if s.say.speaks: s.say_ta_set(s.first_of(out) + KIND0, r, i, y)
+		else: s.w([n(kind), r, i, s.ta_store(kind, y)], "set_ta$(TA($)->data, $, $);")
+	s.done()
+	return Ex(e: r, rep: Rep.R, is: out)

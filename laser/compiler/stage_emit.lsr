@@ -1,0 +1,68 @@
+// The stage of the compiler that writes a program in C, and what the interpreter in it reads.
+use text
+use ir
+use handed
+use found
+use analysis
+use program
+
+const SCRIPT = 1                                        // in `flags`. It changes nothing here
+const COUNTS = 2                                        // for the build that counts what gets lost
+const STRESS = 4                                        // for the build that tries hard
+const READY = 8                                         // only gets the program ready
+const ANALYSIS = 16                                     // and does the analysis, but writes nothing
+const TRIAL = 32                                        // there was a trial run, even if it lost nothing
+const SAY = 64                                          // functions are written in Laser S where that can be done
+
+sum Broken: TooShort
+record Input: program, notes, losses: u32               // where each of the three ends
+fn word(b: u8[], at: u32) -> u32 or Broken:
+	if at > b.len or b.len - at < 4: return Broken.TooShort
+	return u32(b[at]) | u32(b[at + 1]) << 8 | u32(b[at + 2]) << 16 | u32(b[at + 3]) << 24
+fn parts(b: u8[]) -> Input or Broken:                   // the program, two lengths, and texts that are so long
+	let words = u64(try word(b, 4))
+	let texts = u64(try word(b, 8))
+	let end = 12 + 4 * words + texts
+	if end + 8 > b.len: return Broken.TooShort
+	let notes = end + 8 + try word(b, u32(end))
+	let losses = notes + try word(b, u32(end) + 4)
+	if losses != b.len: return Broken.TooShort
+	return Input(program: u32(end), notes: u32(notes), losses: u32(losses))
+
+pub fn stage(input, name: u8[], flags, again: u32, edit out, edit why: u8[+]) -> bool:
+	out.cut(0)
+	why.cut(0)
+	let at = parts(input) else:
+		why.add_all("this is not what `--stages` writes")
+		return false
+	for _ in 0..<again:
+		let p = read_program(input[0..<at.program]) else:
+			why.add_all("this is not a program")
+			return false
+		if flags & READY != 0: continue
+		var an = analysis(p, input[at.program + 8..<at.notes], input[at.notes..<at.losses], flags & COUNTS != 0, false) else:
+			why.add_all("the notes of the training run are not what a training run writes")
+			return false
+		if flags & ANALYSIS != 0: continue
+		why.cut(0)
+		var w = Written(c: take(edit out), said: [], blob: [], report: [], views: false)
+		w.c.cut(0)
+		if not write_program(p, edit an, input[at.notes..<at.losses], flags & TRIAL != 0 or at.losses > at.notes, flags & STRESS != 0, flags & (SAY | COUNTS) == SAY, edit w, edit why): return false
+		out = take(edit w.c)
+		if w.said.len > 0:
+			out.add_all("\n// in Laser S ")
+			out.add_number(w.said.len)
+			out.add('\n')
+			out.add_all(w.said)
+		out.add_all("\n// views ")
+		out.add('1' if w.views else '0')
+		out.add_all(" blob ")
+		out.add_number(w.blob.len)
+		out.add('\n')
+		out.add_all(w.blob)
+	return true
+
+// ---- for stage.c, which can't look into a list
+pub fn length(list: u8[+]) -> u32: return list.len
+pub fn copy_out(list: u8[+], edit to: u8[]):
+	for x, i in list: to[i] = x

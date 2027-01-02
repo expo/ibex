@@ -1,0 +1,453 @@
+// Values of JavaScript: how one becomes a number, a text, an object or something that is none, and how two of them are compared, added and calculated with.
+//
+// First comes what is quiet: it takes what is no object, runs nothing of the program and collects nothing, so nobody holds anything for it.
+// Then comes what asks. An object says itself what it is as a number or a text, and that can be any program. `asked_for` holds the object while that runs.
+// a and b of an operator lie in registers of the frame that calculates, also if a compiled program has handed it over, and nothing the program runs can
+// change those. So `held` is all that is said of them. What a has given while b is asked is in no register, and that is held here.
+use cage
+use heap
+use props
+use loop
+use names
+use numbers
+use digits
+use strings as str
+use big
+use maps
+use methods
+use objects
+use runtime
+use text as t
+
+extern fn ask_grow(edit m: Cage, s, t: u32, own: bool) -> u32: quiet   // s with t behind it. own: nobody else has s, so t can go where s ends
+
+// ---- The number that a text stands for
+
+// Up to eight characters, all of them digits but for one point: nearly every number that a program reads. nan: something else.
+// All of them are done at once, in a word whose lowest byte is the first character.
+inline fn short_number(w: u64, n: u32) -> f64:          // w: the characters, and anything behind them. n: from 1 to 8
+	var x = w <<% (64 -% n *% 8) ^ 0x3030303030303030 <<% (64 -% n *% 8)      // the last one is on top now, digits are 0 to 9, and what was not there is 0
+	var ten: u32 = 0
+	let odd = (x +% 0x7676767676767676 | x) & 0x8080808080808080
+	if odd != 0:
+		let at = trailing(odd) -% 7                         // where the first one stands that is no digit
+		if x >> at & 0xff != '.' ^ '0' or odd & odd -% 1 != 0 or n == 1: return nan
+		ten = (56 -% at) / 8
+		let below = (u64(1) <<% at) -% 1
+		x = (x & below) <<% 8 | x & ~below <<% 8           // what stands before the point moves up to its place
+	x = x *% 10 +% (x >> 8) & 0x00ff00ff00ff00ff
+	x = x *% 100 +% (x >> 16) & 0x0000ffff0000ffff
+	x = x *% 10000 +% (x >> 32) & 0xffffffff
+	return f64(u32(x)) / t_EXACT[ten & 7]
+law short_as_any(digits: u32, n, point: u32):
+	let count = n % 8 + 1
+	var all: u8[8] = unset
+	var x = digits
+	for i in 0..<count:
+		all[i] = '0' + u8(x % 10)
+		x = x / 10
+	if point < count: all[point] = '.'
+	let there = t_to_f64(all[0..<count]) else: nan
+	assert alike(short_number(all as u64, count), there)
+law short_or_none(w: u64, n: u32):
+	let count = n % 8 + 1
+	read all = w as u8[8]
+	var plain_ = true
+	for c in all[0..<count]: plain_ = plain_ and (c -% '0' < 10 or c == '.')
+	let there = t_to_f64(all[0..<count]) else: nan
+	assert alike(short_number(w, count), there if plain_ else nan)
+
+// Without the white space around it.
+fn as_literal(text: u8[]) -> f64:
+	if text.len == 0: return 0
+	if text.len > 2 and text[0] == '0':
+		let c = text[1] | 32
+		if c == 'x': return by_bits(text[2..<text.len], 4)
+		if c == 'o': return by_bits(text[2..<text.len], 3)
+		if c == 'b': return by_bits(text[2..<text.len], 1)
+	let from = u32(text[0] == '-' or text[0] == '+')
+	if from == text.len: return nan
+	if text[from] == 'I': return nan if text[from..<text.len] != "Infinity" else -inf if text[0] == '-' else inf
+	if text[from] -% '0' > 9 and text[from] != '.': return nan   // `to_f64` knows more names
+	let x = t_to_f64(text) else: return nan
+	return x
+// Digits of k bits each. The first 64 bits count. Of the others it only matters whether one is set.
+fn by_bits(digits: u8[], k: u32) -> f64:
+	needs k > 0 and k <= 4
+	var x: u64 = 0
+	var more: u64 = 0
+	for c in digits:
+		let d = digit_val(c)
+		if d >> k != 0: return nan
+		if x >> (64 - k) == 0: x = x << k | d
+		else:
+			x |= u64(d != 0)
+			more += k
+	return inf if more > 1023 else rounded(x) * of_bits((1023 + more) << 52)
+law as_javascript():
+	assert as_literal("") == 0 and as_literal("5.") == 5 and as_literal(".5") == 0.5 and as_literal("+1e3") == 1000 and as_literal("1E-2") == 0.01 and as_literal("1e1000") == inf
+	assert alike(as_literal("-0"), -0.0) and as_literal("-Infinity") == -inf and as_literal("+Infinity") == inf and as_literal("0X1f") == 31 and as_literal("0b101") == 5 and as_literal("0O17") == 15
+	assert is_nan(as_literal(".")) and is_nan(as_literal("-")) and is_nan(as_literal("1e")) and is_nan(as_literal("1_0")) and is_nan(as_literal("inf")) and is_nan(as_literal("-nan")) and is_nan(as_literal("infinity"))
+	assert is_nan(as_literal("0x")) and is_nan(as_literal("0xg")) and is_nan(as_literal("-0x1")) and is_nan(as_literal("0b2")) and is_nan(as_literal("0o8")) and is_nan(as_literal("Infinity1")) and is_nan(as_literal("e1"))
+	assert as_literal("0x20000000000001") == 9007199254740992 and as_literal("0x20000000000003") == 9007199254740996 and as_literal("0x80000000000004000000000000000001") == 1.7014118346046927e38
+law bits_as_numbers(x: u64, k: u32):                    // the same digits with zeros behind them are so many times as much
+	var text: u8[+]
+	for i in 0..<16: text.add("0123456789abcdef"[x >> (60 - i * 4) & 15])
+	let there = by_bits(text, 4)
+	assert there == rounded(x)
+	for _ in 0..<k % 40: text.add('0')
+	assert by_bits(text, 4) == there * of_bits(u64(1023 + k % 40 * 4) << 52)
+
+fn text_number(m: Cage, s: u32) -> f64:                 // StringToNumber
+	let n = count_of(m, s)
+	if guess(low(m.h, s, 0) == 0 and n -% 1 < 8):
+		let x = short_number(overread(m.h.b[chars_at(m.h, s)..+8] as u64), n)
+		if x == x: return x
+	return any_text_number(m, s, n)
+fn any_text_number(m: Cage, s, n: u32) -> f64:
+	ships
+	if low(m.h, s, 0) != 0: return wide_number(m, s, n)
+	let p = u64(chars_at(m.h, s))
+	var from = 0
+	var to = n
+	while from < to and is_js_space(m.h.b[p + from]): from += 1
+	while from < to and is_js_space(m.h.b[p + to - 1]): to -= 1
+	let least = from < to and m.h.b[p + from] == '-'
+	let first = from + u32(least)
+	if to -% first -% 1 < 8 and (from != 0 or to != n or least):
+		let x = short_number(overread(m.h.b[p + first..+8] as u64), to - first)
+		if x == x: return -x if least else x
+	return as_literal(m.h.b[p + from..<p + to])
+fn wide_number(m: Cage, s, n: u32) -> f64:              // only white space around it can be so wide
+	var from = 0
+	var to = n
+	while from < to and is_js_space(text_unit(m, s, from)): from += 1
+	while from < to and is_js_space(text_unit(m, s, to - 1)): to -= 1
+	var all: u8[+]
+	for i in from..<to:
+		let c = text_unit(m, s, i)
+		if c > 127: return nan
+		all.add(u8(c))
+	return as_literal(all)
+pub fn s_text_number(edit m: Cage, s: u32) -> f64:
+	took(edit m, count_of(m, s))
+	return text_number(m, s)
+
+// ---- What is no object
+
+sum Simple: Plain, Text, Big, Other                     // Plain: a number, true, false, null or undefined. Other: a symbol or an object
+inline fn simple_kind(m: Cage, x: u64) -> Simple:
+	if not thing(x): return Simple.Plain
+	let h = header(m.h, at_of(x))
+	return Simple.Text if h < 2 else Simple.Big if h == G_BIG else Simple.Other
+inline fn both_texts(m: Cage, a, b: u64) -> bool: return is_text(m, a) and is_text(m, b)
+fn plain_number(m: Cage, x: u64) -> f64:                // of a number, a text, true, false, null or undefined
+	if number(x): return of_bits(x)
+	if boolean(x): return f64(u32(x & 1))
+	if at_of(x) <= 1: return 0 if x == NULL else nan
+	return text_number(m, at_of(x))
+fn same_texts(h: Heap, s, t: u32) -> bool:              // two texts with the same characters have the same width
+	if s == t: return true
+	if word(h, s, 0) != word(h, t, 0): return false
+	let bytes = u64(high_of(h, s, 0)) << low(h, s, 0)
+	let p = u64(chars_at(h, s))
+	let q = u64(chars_at(h, t))
+	return h.b[p..+bytes] == h.b[q..+bytes]
+fn text_order(h: Heap, s, t: u32) -> i32:               // by their units of 16 bits: below 0 if s comes first, and 0 if they are the same
+	let n = high_of(h, s, 0)
+	let k = high_of(h, t, 0)
+	let v = low(h, s, 0) & 1                             // 1: two bytes for each character
+	let w = low(h, t, 0) & 1
+	let p = u64(chars_at(h, s))
+	let q = u64(chars_at(h, t))
+	var i: u64 = 0
+	if v == w:
+		while i + (8 >> v) <= min(n, k):
+			let x = h.b[p + (i << v)..+8] as u64
+			let y = h.b[q + (i << v)..+8] as u64
+			if x != y:
+				let first = trailing(x ^ y) & (56 - v * 8)       // the lowest one comes first
+				let unit = u64(0xff) << v * 8 | 0xff
+				return -1 if x >> first & unit < y >> first & unit else 1
+			i += 8 >> v
+	while i < min(n, k):
+		let x = u32(h.b[p + i * 2..+2] as u16) if v != 0 else u32(h.b[p + i])
+		let y = u32(h.b[q + i * 2..+2] as u16) if w != 0 else u32(h.b[q + i])
+		if x != y: return -1 if x < y else 1
+		i += 1
+	return i32(n > k) - i32(n < k)
+
+fn lay_text(edit h: Heap, at: u32, units: u16[], wide: bool):       // for laws: a text
+	h.b[at..+8] as u32[2] = [u32(wide), units.len]
+	for c, i in units:
+		if wide: h.b[at + 8 + i * 2..+2] as u16 = c
+		else: h.b[at + 8 + i] = u8(c)
+	for i in 0..<16: h.b[at + 8 + (u64(units.len) << u32(wide)) + i] = 0xff      // nobody may look at what is behind it
+law texts_in_order(edit h: Heap, xs: u16[], n: u32, wide, other: bool):     // both begin with the same n of xs. Behind them the second one has others, or nothing
+	if xs.len > 40: return
+	var a: u16[+]
+	var b: u16[+]
+	for c, i in xs:
+		let x = c & 0x303 if wide and other else c & 3
+		a.add(x)
+		if i < n % 41: b.add(x)
+		else if c & 0x1000 != 0: b.add(x ^ (c >> 13 & 1) ^ (c >> 5 & 0x200 if other else 0))
+	lay_text(edit h, 8192, a, wide)
+	lay_text(edit h, 12288, b, other)
+	var want: i32 = 0
+	for i in 0..<min(a.len, b.len):
+		if want == 0 and a[i] != b[i]: want = -1 if a[i] < b[i] else 1
+	if want == 0: want = i32(a.len > b.len) - i32(a.len < b.len)
+	assert text_order(h, 8192, 12288) == want and text_order(h, 12288, 8192) == -want
+	assert same_texts(h, 8192, 12288) == (want == 0 and wide == other)
+
+// a === b
+fn strictly(m: Cage, a, b: u64) -> bool:
+	if number(a) or number(b): return number(a) and number(b) and of_bits(a) == of_bits(b)
+	if a == b: return true
+	if not thing(a) or not thing(b): return false
+	let h = header(m.h, at_of(a))
+	if h < 2: return same_texts(m.h, at_of(a), at_of(b))
+	return h == G_BIG and header(m.h, at_of(b)) == G_BIG and s_big_eq(m, at_of(a), at_of(b))
+pub fn s_strict(m: Cage, a, b: u64) -> bool: return strictly(m, a, b)
+pub fn s_big_same(m: Cage, a, b: u64) -> bool: return is_big(m, a) and is_big(m, b) and s_big_eq(m, at_of(a), at_of(b))
+pub fn s_same_value(m: Cage, a, b: u64) -> bool: return a == b or not number(a) and strictly(m, a, b)      // Object.is. There is one NaN, and 0 is not -0
+
+// a == b
+fn loosely_quiet(edit m: Cage, a, b: u64) -> bool:
+	if number(a) and number(b): return of_bits(a) == of_bits(b)
+	if nothing(a) or nothing(b): return nothing(a) and nothing(b)
+	if both_texts(m, a, b): return same_texts(m.h, at_of(a), at_of(b))
+	if is_symbol(m, a) or is_symbol(m, b): return a == b
+	let l = is_big(m, a)
+	if not l and not is_big(m, b): return plain_number(m, a) == plain_number(m, b)
+	let big = at_of(a if l else b)
+	let x = b if l else a
+	if is_big(m, x): return s_big_eq(m, big, at_of(x))
+	if is_text(m, x):
+		let y = s_big_parse(edit m, at_of(x))
+		return y != UNDEFINED and s_big_eq(m, big, at_of(y))
+	let y = plain_number(m, x)
+	return y == y and s_big_cmp_num(m, big, y) == 0
+
+// x % y, with the sign of x.
+fn rest_of(x, y: f64) -> f64:
+	let p = whole(x)
+	let q = whole(y)
+	if rounded(p) == x and rounded(q) == y and y != 0 and abs(x) <= 9007199254740992 and abs(y) <= 9007199254740992:
+		let r = rounded(p % q)
+		return r if r != 0 or bits(x) >> 63 == 0 else -0.0
+	return ask_math2(2, x, y)
+// x ** y. 1 to an infinite power is NaN here, and not in C.
+fn power(x, y: f64) -> f64:
+	if y == 2: return x * x
+	if y == 0.5 and x >= 0: return 0 if x == 0 else sqrt(x)
+	if y == 1: return x
+	if y == 0: return 1
+	if y == -1: return 1 / x
+	if y != y or abs(x) == 1 and not is_finite(y): return nan
+	return ask_math2(1, x, y)
+fn calculated(op: u32, x, y: f64) -> f64:
+	let p = plain(js_i32(x))
+	let q = plain(js_i32(y))
+	match op:
+		A_ADD: return x + y
+		A_SUB: return x - y
+		A_MUL: return x * y
+		A_DIV: return x / y
+		A_MOD: return rest_of(x, y)
+		A_POW: return power(x, y)
+		A_AND: return and_(p, q)
+		A_OR: return or_(p, q)
+		A_XOR: return xor_(p, q)
+		A_SHL: return left(p, q)
+		A_SHR: return right(p, q)
+		_: return right_(p, q)
+
+// These throw for a symbol, and the first one for a big integer.
+fn simple_number(edit m: Cage, x: u64) -> f64 or Thrown:
+	quiet
+	if is_symbol(m, x): return fail(edit m, "TypeError: Cannot convert a Symbol value to a number")
+	if is_big(m, x): return fail(edit m, "TypeError: Cannot convert a BigInt value to a number")
+	return plain_number(m, x)
+fn simple_text(edit m: Cage, x: u64) -> u32 or Thrown:
+	quiet
+	if is_text(m, x): return at_of(x)
+	if number(x): return num_text_ref(edit m, of_bits(x))
+	if boolean(x): return T_true if is_true(x) else T_false
+	if nothing(x): return T_null if x == NULL else T_undefined
+	if is_symbol(m, x): return fail(edit m, "TypeError: Cannot convert a Symbol value to a string")
+	let t = s_big_text(edit m, at_of(x), 10)
+	if threw(m): return Thrown.Thrown                   // a long one takes fuel
+	return t
+fn plain_text(edit m: Cage, x: u64) -> u32:             // the same for a message
+	if is_symbol(m, x): return s_sym_text(edit m, x)
+	let t = simple_text(edit m, x) else: return EMPTY
+	return t
+
+// How a stands to b: LESS, SAME or MORE, or nothing of that if one is NaN. So one answer does for `<`, `<=`, `>` and `>=`, and all of them ask a first.
+const LESS: u32 = 1
+const SAME: u32 = 2
+const MORE: u32 = 4
+inline fn of_two(x, y: f64) -> u32: return u32(x < y) * LESS | u32(x == y) * SAME | u32(x > y) * MORE
+fn way(c: i32) -> u32: return LESS if c < 0 else MORE if c > 0 else SAME
+fn compared_simply(edit m: Cage, a, b: u64) -> u32:     // neither is a symbol
+	let p = simple_kind(m, a)
+	let q = simple_kind(m, b)
+	if p == Simple.Text and q == Simple.Text: return way(text_order(m.h, at_of(a), at_of(b)))
+	if p != Simple.Big and q != Simple.Big: return of_two(plain_number(m, a), plain_number(m, b))
+	return big_compared(edit m, a, b)
+fn big_compared(edit m: Cage, a, b: u64) -> u32:
+	ships
+	if not is_big(m, a):
+		let c = big_compared(edit m, b, a)
+		return LESS if c == MORE else MORE if c == LESS else c
+	if is_big(m, b): return way(s_big_cmp(m, at_of(a), at_of(b)))
+	if is_text(m, b):
+		let y = s_big_parse(edit m, at_of(b))
+		return 0 if y == UNDEFINED else way(s_big_cmp(m, at_of(a), at_of(y)))
+	let y = plain_number(m, b)
+	return way(s_big_cmp_num(m, at_of(a), y)) if y == y else 0
+fn compared_quiet(edit m: Cage, a, b: u64) -> u32 or Thrown:
+	quiet
+	if is_symbol(m, a) or is_symbol(m, b): return fail(edit m, "TypeError: Cannot convert a Symbol value to a number")
+	return compared_simply(edit m, a, b)
+
+// a + b, or another operator. In the end both are numbers, or both are big integers.
+fn calculate_quiet(edit m: Cage, op: u32, a, b: u64) -> u64 or Thrown:
+	quiet
+	if is_symbol(m, a) or is_symbol(m, b): return fail(edit m, "TypeError: Cannot convert a Symbol value to a number")
+	let big = is_big(m, a)
+	if big != is_big(m, b): return fail(edit m, "TypeError: Cannot mix BigInt and other types, use explicit conversions")
+	if not big: return number_value(calculated(op, plain_number(m, a), plain_number(m, b)))
+	let x = s_big_op(edit m, op, a, b)
+	return asked(m, x)
+fn add_quiet(edit m: Cage, a, b: u64) -> u64 or Thrown:
+	quiet
+	if not is_text(m, a) and not is_text(m, b): return try calculate_quiet(edit m, A_ADD, a, b)
+	return text_at(try text_beside(edit m, a, b))
+fn text_beside(edit m: Cage, a, b: u64) -> u32 or Thrown:       // at least one of them is a text
+	quiet
+	if number(a) and low(m.h, at_of(b), 0) == 0: return with_number(edit m, of_bits(a), at_of(b), true)
+	if number(b) and low(m.h, at_of(a), 0) == 0: return with_number(edit m, of_bits(b), at_of(a), false)
+	let s = try simple_text(edit m, a)
+	let t = try simple_text(edit m, b)
+	return join(edit m, s, t)
+fn with_number(edit m: Cage, x: f64, t: u32, first: bool) -> u32:       // x before or behind a text with one byte for each character, without a text for x alone
+	let n = count_of(m, t)
+	if n == 0: return num_text_ref(edit m, x)
+	var d: u8[64] = unset
+	let k = s_num_text(x, edit d)
+	if not fits_text(u64(n) + k):
+		let y = num_text_ref(edit m, x)
+		return join(edit m, y, t) if first else join(edit m, t, y)
+	let r = room(edit m, up8(8 + u64(n) + k))
+	m.h.b[r..+8] as u64 = u64(n + k) << 32
+	let at = u64(r) + 8
+	m.h.b[(at if first else at + n)..+k] = d[0..<k]
+	str_move_bytes(edit m.h, at + (k if first else 0), u64(chars_at(m.h, t)), n)
+	return r
+
+// What `typeof` gives, as a word.
+pub fn s_type_of(m: Cage, x: u64) -> u32:
+	if number(x): return T_number
+	if x >= TAGB: return T_boolean
+	if at_of(x) <= 1: return T_object if x == NULL else T_undefined
+	match m.kinds[header(m.h, at_of(x)) & 0xfffff].what:
+		K_TEXT: return T_string
+		K_SYM: return T_symbol
+		K_BIG: return T_bigint
+		K_ICE: return T_object
+		_: return T_function if callable(m, x) else T_object
+
+// ---- What asks
+
+// ToPrimitive of an object. hint: H_ANY, H_NUM or H_STR.
+fn asked_for(edit m: Cage, x: u64, hint: u32) -> u64 or Thrown:
+	ships
+	with m.hold(x):
+		let own = try rarely(edit m, x, symbol(m, SY_TOPRIMITIVE))
+		if not nothing(own):
+			if not callable(m, own): return fail_kind(edit m, "TypeError: ", own, " is not a function")
+			let y = try call(edit m, own, x, [text_at(T_string if hint == H_STR else T_number if hint == H_NUM else T_default)])
+			if not is_object(edit m, y): return y
+		else:
+			for i in 0..<2:
+				let f = try rarely(edit m, x, text_at(T_toString if (i == 0) == (hint == H_STR) else T_valueOf))
+				if not callable(m, f): continue
+				let y = try call(edit m, f, x, [])
+				if not is_object(edit m, y): return y
+		return fail(edit m, "TypeError: Cannot convert object to primitive value")
+fn primitive_of(edit m: Cage, x: u64, hint: u32) -> u64 or Thrown:
+	if not is_object(edit m, x): return x
+	return try asked_for(edit m, x, hint)
+fn any_number(edit m: Cage, x: u64) -> f64 or Thrown:
+	ships
+	if is_text(m, x): return text_number(m, at_of(x))
+	return try simple_number(edit m, try primitive_of(edit m, x, H_NUM))
+fn any_text(edit m: Cage, x: u64) -> u32 or Thrown:
+	ships
+	return try simple_text(edit m, try primitive_of(edit m, x, H_STR))
+fn any_numeric(edit m: Cage, x: u64) -> u64 or Thrown:
+	if is_text(m, x): return number_value(text_number(m, at_of(x)))
+	let y = try primitive_of(edit m, x, H_NUM)
+	return y if is_big(m, y) else number_value(try simple_number(edit m, y))
+fn any_object(edit m: Cage, x: u64) -> u64 or Thrown:
+	if is_object(edit m, x): return x
+	if nothing(x): return fail(edit m, "TypeError: Cannot convert undefined or null to object")
+	let proto = I_NUMBER if number(x) else I_BOOLEAN if boolean(x) else I_STRING if is_text(m, x) else I_SYMBOL if is_symbol(m, x) else I_BIGINT
+	return text_at(new_box(edit m, built(m.h, proto), x))
+
+fn loosely(edit m: Cage, a, b: u64) -> bool or Thrown:
+	let l = is_object(edit m, a)
+	let r = is_object(edit m, b)
+	if l == r: return at_of(a) == at_of(b) if l else loosely_quiet(edit m, a, b)
+	if nothing(a) or nothing(b): return false
+	if l: return loosely_quiet(edit m, try asked_for(edit m, a, H_ANY), b)
+	return loosely_quiet(edit m, a, try asked_for(edit m, b, H_ANY))
+record Both: a, b: u64
+fn both(edit m: Cage, a, b: u64, hint: u32) -> Both or Thrown:       // as values that are no objects, and a is asked first
+	let x = try primitive_of(edit m, a, hint)
+	with m.hold(x): return Both(a: x, b: try primitive_of(edit m, b, hint))
+inline fn asks(edit m: Cage, a, b: u64) -> bool: return is_object(edit m, a) or is_object(edit m, b)
+fn compared(edit m: Cage, a, b: u64) -> u32 or Thrown:
+	if number(a) and number(b): return of_two(of_bits(a), of_bits(b))
+	if not asks(edit m, a, b): return try compared_quiet(edit m, a, b)
+	let l = try both(edit m, a, b, H_NUM)
+	return try compared_quiet(edit m, l.a, l.b)
+// Each one becomes a number right after it was asked, and that throws for a symbol before the other one is asked.
+fn calculate(edit m: Cage, op: u32, a, b: u64) -> u64 or Thrown:
+	if not asks(edit m, a, b): return try calculate_quiet(edit m, op, a, b)
+	let x = try numeric(edit m, a)
+	with m.hold(x): return try calculate_quiet(edit m, op, x, try numeric(edit m, b))
+fn added(edit m: Cage, a, b: u64) -> u64 or Thrown:     // a + b
+	if number(a) and number(b): return number_value(of_bits(a) + of_bits(b))
+	if both_texts(m, a, b): return text_at(join(edit m, at_of(a), at_of(b)))
+	if not asks(edit m, a, b): return try add_quiet(edit m, a, b)
+	let l = try both(edit m, a, b, H_ANY)
+	return try add_quiet(edit m, l.a, l.b)
+// ---- What C calls
+
+pub fn s_prim(edit m: Cage, x: u64, hint: u32) -> u64 or Thrown: return try primitive_of(edit m, x, hint)
+pub fn s_num(edit m: Cage, x: u64) -> u64 or Thrown: return number_value(try number_of(edit m, x))
+pub fn s_numeric(edit m: Cage, x: u64) -> u64 or Thrown: return try numeric(edit m, x)
+pub fn s_txt(edit m: Cage, x: u64) -> u32:
+	let t = to_text(edit m, x) else: return EMPTY
+	return t
+pub fn s_to_obj(edit m: Cage, x: u64) -> u64 or Thrown: return try any_object(edit m, x)
+pub fn s_truthy(m: Cage, x: u64) -> bool: return counts(m, x)
+pub fn s_loose(edit m: Cage, a, b: u64) -> bool:
+	held a, b
+	let yes = loosely(edit m, a, b) else: return false
+	return yes
+pub fn s_compared(edit m: Cage, a, b: u64) -> u32:
+	held b
+	let c = compared(edit m, a, b) else: return 0
+	return c
+pub fn s_plus(edit m: Cage, a, b: u64) -> u64 or Thrown:
+	held b
+	return try added(edit m, a, b)
+pub fn s_arith(edit m: Cage, op: u32, a, b: u64) -> u64 or Thrown:
+	held b
+	return try calculate(edit m, op, a, b)
+

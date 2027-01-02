@@ -1,0 +1,207 @@
+// The numbers of the instructions. tools/ops.py makes this from src/vm/ops.txt, where they are explained.
+use cage
+const O_K = 0
+const O_MOV = 1
+const O_MOVS = 2
+const O_PARAM = 3
+const O_REST = 4
+const O_ARGS = 5
+const O_ARGC = 6
+const O_ARGAT = 7
+const O_THIS = 8
+const O_ENTRY = 9
+const O_CALLEE = 10
+const O_CAP = 11
+const O_FUN = 12
+const O_CLASS = 13
+const O_SUPERCALL = 14
+const O_SUPERGET = 15
+const O_SUPERSET = 16
+const O_GLOBAL = 17
+const O_GTYPE = 18
+const O_GPUT = 19
+const O_CAT = 20
+const O_GGET = 21
+const O_GSET = 22
+const O_GSETT = 23
+const O_CELL = 24
+const O_CGET = 25
+const O_CGETT = 26
+const O_CSET = 27
+const O_CSETT = 28
+const O_SETTHIS = 29
+const O_EARLY = 30
+const O_RDONLY = 31
+const O_GET = 32
+const O_LEN = 33
+const O_SET = 34
+const O_GETP = 35
+const O_SETP = 36
+const O_BRAND = 37
+const O_DEF = 38
+const O_DEL = 39
+const O_DELI = 40
+const O_GETI = 41
+const O_SETI = 42
+const O_OBJ = 43
+const O_OBJN = 44
+const O_LIT = 45
+const O_OMIT = 46
+const O_ARR = 47
+const O_TEMPL = 48
+const O_REGEX = 49
+const O_CALL = 50
+const O_CALLU = 51
+const O_APPLY = 52
+const O_NEWA = 53
+const O_NEW = 54
+const O_CHECK = 55
+const O_CHECKN = 56
+const O_TAKE = 57
+const O_STEPOVER = 58
+const O_STEP = 59
+const O_STEPS = 60
+const O_ITOPEN = 61
+const O_ITREC = 62
+const O_ITSTEP = 63
+const O_ITMORE = 64
+const O_ITAT = 65
+const O_ITNEXT = 66
+const O_ITCLOSE = 67
+const O_AITER = 68
+const O_ITCALL = 69
+const O_MISSING = 70
+const O_ITRES = 71
+const O_FORIN = 72
+const O_STILL = 73
+const O_PAIRS = 74
+const O_COPYIN = 75
+const O_SETTLED = 76
+const O_ARGCUT = 77
+const O_CAUGHT = 78
+const O_GEN = 79
+const O_YIELD = 80
+const O_RESUMED = 81
+const O_AWAIT = 82
+const O_KEY = 83
+const O_HASP = 84
+const O_UNSUP = 85
+const O_LOOP = 86
+const O_JMP = 87
+const O_JT = 88
+const O_JF = 89
+const O_RET = 90
+const O_THROW = 91
+const O_NOP = 92
+const O_ADD = 93
+const O_GROW = 94
+const O_SHUT = 95
+const O_CPEEK = 96
+const O_CJOIN = 97
+const O_GPEEK = 98
+const O_GJOIN = 99
+const O_SUB = 100
+const O_MUL = 101
+const O_DIV = 102
+const O_MOD = 103
+const O_POW = 104
+const O_AND = 105
+const O_OR = 106
+const O_XOR = 107
+const O_SHL = 108
+const O_SHR = 109
+const O_USHR = 110
+const O_LT = 111
+const O_LE = 112
+const O_GT = 113
+const O_GE = 114
+const O_EQ = 115
+const O_NE = 116
+const O_SEQ = 117
+const O_SNE = 118
+const O_HAS = 119
+const O_INSTOF = 120
+const O_NEG = 121
+const O_PLUS = 122
+const O_NUMERIC = 123
+const O_NOT = 124
+const O_BITNOT = 125
+const O_TYPEOF = 126
+const O_STR = 127
+const O_INC = 128
+const O_ADDK = 129
+const O_SUBK = 130
+const O_MULK = 131
+const O_DIVK = 132
+const O_MODK = 133
+const O_ANDK = 134
+const O_ORK = 135
+const O_XORK = 136
+const O_SHLK = 137
+const O_SHRK = 138
+const O_USHRK = 139
+const O_JSEQ = 140
+const O_JSNE = 141
+const O_JSEQK = 142
+const O_JSNEK = 143
+const O_JLT = 144
+const O_JLTK = 145
+const O_JNLT = 146
+const O_JNLTK = 147
+const O_JLE = 148
+const O_JLEK = 149
+const O_JNLE = 150
+const O_JNLEK = 151
+const O_JGT = 152
+const O_JGTK = 153
+const O_JNGT = 154
+const O_JNGTK = 155
+const O_JGE = 156
+const O_JGEK = 157
+const O_JNGE = 158
+const O_JNGEK = 159
+const O_JNUL = 160
+const O_JNNUL = 161
+const O_RETK = 162
+const O_CALLS = 163
+const O_JTYPE = 164
+const O_JNTYPE = 165
+const O_ITFOR = 166
+const O_SWITCH = 167
+const O_JSEQG = 168
+const O_JSNEG = 169
+const O_CAPS = 170
+const O_JFN = 171
+const O_JNFN = 172
+const O_JGFN = 173
+const O_JNGFN = 174
+const O_LOOPL = 175
+const O_LOOPX = 176
+const O_NOTE = 177
+const O_NOTED = 178
+const O_NOTEF = 179
+// How many bytes the instruction at `pc` has.
+fn ins_len(heap: Heap, pc: u32) -> u32:
+	match heap.b[pc]:
+		O_RDONLY, O_NOP: return 2
+		O_ARGS, O_ARGC, O_THIS, O_CALLEE, O_CHECK, O_ITRES, O_CAUGHT, O_RESUMED, O_RET, O_THROW, O_SHUT: return 4
+		O_MOV, O_PARAM, O_ENTRY, O_CAP, O_GGET, O_GSET, O_GSETT, O_CGET, O_CSET, O_SETTHIS, O_LEN, O_STEPOVER, O_ITOPEN, O_ITREC, O_ITCLOSE, O_AITER, O_MISSING, O_PAIRS, O_AWAIT, O_KEY, O_UNSUP, O_LOOP, O_JMP, O_NEG, O_PLUS, O_NUMERIC, O_NOT, O_BITNOT, O_TYPEOF, O_STR, O_RETK, O_NOTE: return 6
+		O_K, O_GTYPE, O_GPUT, O_EARLY, O_DELI, O_GETI, O_SETI, O_TEMPL, O_CHECKN, O_ITSTEP, O_ITMORE, O_ITNEXT, O_STILL, O_YIELD, O_JT, O_JF, O_ADD, O_GROW, O_GPEEK, O_SUB, O_MUL, O_DIV, O_MOD, O_POW, O_AND, O_OR, O_XOR, O_SHL, O_SHR, O_USHR, O_LT, O_LE, O_GT, O_GE, O_EQ, O_NE, O_SEQ, O_SNE, O_HAS, O_INSTOF, O_INC, O_JNUL, O_JNNUL, O_ITFOR: return 8
+		O_REST, O_CELL, O_CGETT, O_CSETT, O_BRAND, O_DEL, O_STEP, O_STEPS, O_ITCALL, O_FORIN, O_GEN, O_CJOIN, O_GJOIN, O_ADDK, O_SUBK, O_MULK, O_DIVK, O_MODK, O_ANDK, O_ORK, O_XORK, O_SHLK, O_SHRK, O_USHRK, O_JSEQ, O_JSNE, O_JLT, O_JNLT, O_JLE, O_JNLE, O_JGT, O_JNGT, O_JGE, O_JNGE, O_JSEQG, O_JSNEG: return 10
+		O_GLOBAL, O_DEF, O_ITAT, O_SETTLED, O_CPEEK, O_JSEQK, O_JSNEK, O_JLTK, O_JNLTK, O_JLEK, O_JNLEK, O_JGTK, O_JNGTK, O_JGEK, O_JNGEK, O_JTYPE, O_JNTYPE, O_JFN, O_JNFN, O_JGFN, O_JNGFN, O_NOTED: return 12
+		O_SUPERGET, O_SUPERSET, O_GET, O_SET, O_SETP, O_TAKE, O_HASP: return 14
+		O_REGEX: return 16
+		O_GETP: return 18
+		O_MOVS, O_CAPS: return 4 +% u32(heap.b[pc +% 2..+2] as u16) *% 4
+		O_CAT: return 6 +% u32(heap.b[pc +% 4..+2] as u16) *% 2
+		O_LIT: return 6 +% u32(heap.b[pc +% 4..+2] as u16) *% 10
+		O_SWITCH: return 6 +% u32(heap.b[pc +% 4..+2] as u16) *% 16
+		O_LOOPL, O_LOOPX: return 8 +% u32(heap.b[pc +% 6]) *% 2
+		O_ARGAT: return 8 +% u32(heap.b[pc +% 6..+2] as u16) *% 2
+		O_FUN, O_CLASS, O_ARR, O_COPYIN, O_NOTEF: return 10 +% u32(heap.b[pc +% 8..+2] as u16) *% 2
+		O_OBJ: return 10 +% u32(heap.b[pc +% 8..+2] as u16) *% 8
+		O_OMIT, O_CALLU, O_NEWA, O_NEW: return 12 +% u32(heap.b[pc +% 10..+2] as u16) *% 2
+		O_CALL, O_APPLY, O_CALLS: return 14 +% u32(heap.b[pc +% 12..+2] as u16) *% 2
+		O_OBJN: return 14 +% u32(heap.b[pc +% 12..+2] as u16) *% 6
+		O_SUPERCALL, O_ARGCUT: return 20 +% u32(heap.b[pc +% 18..+2] as u16) *% 2
+		_: return 0

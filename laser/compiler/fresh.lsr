@@ -1,0 +1,77 @@
+// Functions are objects that a program can tell apart and write to. Compiled code has one that stands for all that the same place makes, which only shows if that place is
+// reached more than once.
+use map
+use ir
+use found
+use an
+use look
+use classes
+use text
+
+record Uses:                                            // where the values of a function go, in the blocks that can be reached
+	by: Rows[V]
+	ends: bool[+]                                   // it is returned or thrown
+fn uses_of(f: Func) -> Uses:
+	var all: Row[V][+]
+	var ends = table(f.vals.len, false)
+	for b in f.order:
+		match f.blocks[b].term:
+			Ret(x): ends[x] = true
+			Throw(x): ends[x] = true
+			_: pass
+		for v in f.blocks[b].ins:
+			read x = f.vals[v]
+			for a in f.args[x.from..+x.many]: all.add(Row(of: a.v, x: v))
+	return Uses(by: rows(f.vals.len, all), ends: take(edit ends))
+
+fn closures(p: Program, s: An) -> bool[+]:              // functions that need an object each time although they capture nothing
+	var is = table(p.funcs.len, false)
+	if s.softs:                                     // the interpreter gets to places that the analysis has not seen, and what is called there can be anything
+		for f, i in p.funcs:
+			var uses = Uses()
+			for b in f.order: find_closures(p, s, f, i, b, NONE, edit uses, edit is)
+		return is
+	for k, c in s.copies:
+		var uses = Uses()
+		for b in p.funcs[k.f].order:
+			if s.went[k.blocks + b] & EXEC != 0: find_closures(p, s, p.funcs[k.f], k.f, b, c, edit uses, edit is)
+	return is
+fn find_closures(p: Program, s: An, f: Func, i: F, b: B, c: C, edit uses: Uses, edit is: bool[]):
+	for v in f.blocks[b].ins:
+		let Fun(g) = f.vals[v].op else: continue
+		if old_class(p, s, g) != NONE or is[g] or s.sites[s.site(i, v)] & ONCE != 0: continue
+		if uses.ends.len == 0: uses = uses_of(f)
+		is[g] = not only_called(s, f, uses, c, v)
+fn only_called(s: An, f: Func, uses: Uses, c: C, v: V) -> bool: // does it only go where nobody can keep it?
+	var seen = table(f.vals.len, false)
+	seen[v] = true
+	var todo: V[+] = [v]
+	while todo.len > 0:
+		let x = todo.pop()
+		if uses.ends[x]: return false
+		for u in uses.by.items[uses.by.from[x]..<uses.by.from[x + 1]]:
+			match f.vals[u].op:
+				Phi, Is, Check:
+					if not seen[u]: todo.add(u)
+					seen[u] = true
+				Call:
+					if not just_calls(s, f, c, u, x): return false
+				_: return false
+	return true
+fn just_calls(s: An, f: Func, c: C, u, x: V) -> bool:   // calling it does not show which one it is, and neither does a built-in function that calls it. c: for this copy, or for whatever comes if that is NONE
+	read a = f.args[f.vals[u].from..+f.vals[u].many]
+	if a[1].v == x: return false
+	var many, at = 0
+	for y, i in a[2..<a.len]:
+		if y.v != x: continue
+		many += 1
+		at = i
+	if many == 0: return true
+	if many > 1 or c == NONE or not all_plain(f, u): return false
+	let i = s.copies[c].calls.find(u) else: return false
+	read k = s.copies[c].calls.entries[i].value
+	if k.targets.len > 0: return false
+	for n in k.natives:
+		read t = s.names.texts.entries[n.name].key
+		if n.calls.len == 0 or at != (1 if fine(index_of(t, ".replace")) or ends_with(t, ".from") else 0): return false
+	return true

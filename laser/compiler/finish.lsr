@@ -1,0 +1,121 @@
+// Puts a function in order once all of it is there: finds the blocks that can be reached, and drops phis that only ever hold one value.
+use ir
+use lower
+
+record Next: to: B[3], many: u32
+fn ways_on(f: Making, b: B) -> Next:                    // the side of a branch that leaves a loop comes first, so that in the end what is in the loop stays together
+	var n: Next
+	if f.blocks[b].exc != NONE and not f.blocks[b].calm:
+		n.to[0] = f.blocks[b].exc
+		n.many = 1
+	match f.blocks[b].term:
+		Jump(to):
+			n.to[n.many] = to
+			n.many += 1
+		Br(_, yes, no):
+			n.to[n.many] = no
+			n.to[n.many + 1] = yes
+			n.many += 2
+		None, Ret, Throw: pass
+	return n
+fn find_order(edit f: Making) -> B[+]:                  // reverse postorder. `seen` says what is in it
+	var order: B[+]
+	order.room(f.blocks.len)
+	f.seen.cut(0)
+	f.seen.add_many(f.blocks.len, false)
+	f.seen[0] = true
+	f.path.cut(0)
+	f.path.add(Turn(b: 0, seen: 0))
+	while f.path.len > 0:
+		let last = f.path[f.path.len - 1]
+		let next = ways_on(f, last.b)
+		if last.seen == next.many:
+			order.add(last.b)
+			f.path.pop()
+			continue
+		let to = next.to[last.seen]
+		f.path[f.path.len - 1].seen += 1
+		if f.seen[to]: continue
+		f.seen[to] = true
+		f.path.add(Turn(b: to, seen: 0))
+	for i in 0..<order.len / 2:
+		let was = order[i]
+		order[i] = order[order.len - 1 - i]
+		order[order.len - 1 - i] = was
+	return order
+fn still_leads(f: Making, from, to: B) -> bool: return f.seen[from] and not (f.blocks[from].calm and f.blocks[from].exc == to)
+fn drop_ways(edit f: Making):                           // takes from phis what comes from a block that doesn't lead there any more
+	for v in f.phis:
+		let x = f.vals[v]
+		var many: u32 = 0
+		for i in x.from..<x.from + x.many:
+			let a = f.args[i]
+			if not still_leads(f, a.with, f.where[v]): continue
+			f.args[x.from + many] = a
+			many += 1
+		f.vals[v].many = many
+fn same_as(edit to: V[], v: V) -> V:                    // what is in the place of v in the end
+	var x = v
+	while to[x] != x:
+		to[x] = to[to[x]]
+		x = to[x]
+	return x
+fn drop_phis(edit f: Making) -> bool:                   // puts into f.to what takes the place of each value. Did it find any?
+	f.to.cut(0)
+	for v in 0..<f.vals.len: f.to.add(v)
+	var found = false
+	var again = f.phis.len > 0
+	while again:
+		again = false
+		for v in f.phis:
+			if f.to[v] != v: continue
+			let x = f.vals[v]
+			var only = NONE
+			var several = false
+			for i in x.from..<x.from + x.many:
+				let a = same_as(edit f.to, f.args[i].v)
+				if a == v or a == only: continue
+				several = only != NONE
+				if several: break
+				only = a
+			if several or only == NONE: continue
+			f.to[v] = only
+			again = true
+			found = true
+	return found
+fn func_of(edit f: Making) -> Func:
+	// Blocks in which nothing can go wrong don't lead to where exceptions are caught
+	for edit b in f.blocks: b.calm = b.exc != NONE and not b.throws
+	var g = Func()
+	g.order = find_order(edit f)
+	drop_ways(edit f)
+	if drop_phis(edit f):
+		for edit a in f.args: a.v = same_as(edit f.to, a.v)
+		for edit b in f.blocks:
+			let x = asked(b.term)
+			if x != NONE: b.term = asking(b.term, same_as(edit f.to, x))
+	g.vals.room(f.vals.len)
+	g.vals.add_all(f.vals)
+	g.args.room(f.args.len)
+	g.args.add_all(f.args)
+	g.blocks.room(f.blocks.len)
+	for b, i in f.blocks:
+		var x = Block(term: b.term, exc: NONE if b.calm else b.exc)
+		if b.ins > 0: x.ins.room(b.ins)
+		if b.many > 0: x.preds.room(b.many)
+		var l = b.first
+		while l != NONE:
+			if still_leads(f, f.links[l].x, i): x.preds.add(f.links[l].x)
+			l = f.links[l].next
+		g.blocks.add(take(edit x))
+	// Phis come first in their block, whatever order they were found in, and then what a call hands over, so that nothing later has to know about the
+	// call. A generator goes on in a block with both
+	for v in f.phis:
+		if f.to[v] == v: g.blocks[f.where[v]].ins.add(v)
+		f.where[v] = NONE
+	for v in f.given:
+		g.blocks[f.where[v]].ins.add(v)
+		f.where[v] = NONE
+	for b, v in f.where:
+		if b != NONE: g.blocks[b].ins.add(v)
+	return g

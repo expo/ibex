@@ -1,0 +1,340 @@
+// What fits a place that expects certain things, and new objects in the form that compiled code knows.
+//
+// Compiled code counts on what stands at a place: numbers in a range, truth values, a text, objects of some kinds of the program (`Fit` in layouts.lsr). Whatever doesn't fit makes the object
+// that it goes into lose its form (loosen.lsr), unless it is the first such value: then those copies of functions that didn't look end instead, `cracked` says so, and the place is open from then on.
+use cage
+use heap
+use layouts
+use kept
+use names
+use props
+use loop
+use maps
+use dict
+use rows
+use forms
+use objects
+use runtime
+use classes
+use elements
+use world as realm
+
+extern fn ask_fitted(m: Cage, fit, h: u32): quiet       // tells compiled code, which has a bit of its own for each fit and each header, that this one always fits
+extern fn ask_made(m: Cage, made: u64, which: u32) -> plain u32: quiet  // a header from what the compiler says of a place that makes something (struct Made in hand.h), 0 if it expects nothing. `which` counts its fields
+const MADE_LIST: u32 = 0
+const MADE_PAIR: u32 = 1
+const MADE_RECORD: u32 = 2
+const MADE_MAP: u32 = 3
+const MADE_SET: u32 = 4
+const MADE_ITERATOR: u32 = 5                            // three of them, by what it gives
+const MADE_SYMBOL: u32 = 8
+const MADE_OVER: u32 = 10                               // which `Fit` it says what such an iterator goes over
+
+inline fn number_fits(f: Fit, x: f64) -> bool:          // all but -0 and NaN. Whole ones are at most 2^53: `tables_in` sees to that
+	return f.bits & FOR_NUMBER != 0 and x >= f.lo and x <= f.hi and (f.num & ONLY_WHOLE == 0 or x == trunc(x))
+const MINUS_0: u64 = 0x8000000000000000
+
+pub fn s_fits(edit m: Cage, x: u64, plain fit: u32) -> bool: return it_fits(edit m, x, fit)
+// The usual cases. What is known about a header is remembered, whether it fits or not.
+inline fn it_fits(edit m: Cage, x: u64, plain fit: u32) -> bool:
+	if fit == 0: return x != HOLE                       // anything that a program can have. If a list can also have holes, its `Fit` says so
+	if closed_fits(edit m, x, fit): return true
+	read run = m.h.b[RUN..+248] as Run
+	return run.cracked != 0 and fit_there(m.h, fit).num & (LATER_ALL | LATER_REFS | LATER_OBJECTS) != 0 and opens(edit m, x, fit)     // most places never open
+inline fn closed_fits(edit m: Cage, x: u64, plain fit: u32) -> bool:
+	read f = m.h.b[FITS_AT + u64(fit) * 32..+32] as Fit
+	if number(x):
+		if number_fits(f, of_bits(x)) and x != MINUS_0: return true
+		return f.bits & FOR_NUMBER != 0 and odd_fits(m, x, fit)
+	if x < TAGB:
+		if at_of(x) < 2: return f.bits >> at_of(x) & 1 != 0
+		let h = header(m.h, at_of(x))
+		let known = m.kept.layouts.fitted[(fit *% 37 +% h) & 8191] ^ (u64(fit) << 32 | u64(h) << 1)
+		return known == 1 if known < 2 else object_fits(edit m, x, h, fit)
+	if x == HOLE: return f.bits & FOR_HOLE != 0
+	return boolean(x) and f.bits & (FOR_TRUE if x & 1 != 0 else FOR_FALSE) != 0
+fn odd_fits(m: Cage, x: u64, plain fit: u32) -> bool:
+	ships
+	let f = fit_there(m.h, fit)
+	if x == MINUS_0: return f.num & ALSO_MINUS_0 != 0 and number_fits(f, 0.0)
+	return of_bits(x) != of_bits(x) and f.num & ALSO_NAN != 0
+fn object_fits(edit m: Cage, x: u64, plain h, plain fit: u32) -> bool:
+	ships
+	let f = fit_there(m.h, fit)
+	var yes = f.num & ALL_OBJECTS != 0
+	if h < 2:
+		yes = f.bits & FOR_TEXT != 0
+		if yes and f.text != 0: return same_str(m.h, x, Str(at: f.text))
+	else if not yes: yes = f.num & ALL_BUILT_IN != 0 if h < KIND0 else f.n != 0 and is_among(m.h, m.kept.layouts.fit_kinds + f.objs * 4, f.n, own_kind(m, h))
+	does_fit(edit m, h, fit, yes)
+	return yes
+// Whether one of n numbers from `at` on, which are in order, is h.
+fn is_among(heap: Heap, plain at, plain n: u32, plain h: u32) -> bool:
+	var a: u32 = 0
+	var b = n
+	while a < b:
+		let mid = a + (b - a) / 2
+		if nth(heap, at, mid) < h: a = mid + 1
+		else: b = mid
+	return a < n and nth(heap, at, a) == h
+law among_as_by_going_along(edit heap: Heap, steps: u8[], plain h: u32):
+	if steps.len > 40: return
+	var x: u32 = 0
+	var there = false
+	for s, i in steps:
+		x += u32(s) + 1
+		heap.b[4096 + i * 4..+4] as u32 = x
+		there = there or x == h
+	assert is_among(heap, 4096, steps.len, h) == there
+
+// The header that is expected of what is made at this place in the code, or 0.
+inline fn made_there(m: Cage, made: u64, which: u32) -> plain u32: return ask_made(m, made, which) if made != 0 and not is_broken(m) else 0
+
+// A place that opens takes any other object, any value or any reference, once only those copies of functions go on that check everything.
+fn is_open_for(edit m: Cage, x: u64, plain fit: u32) -> bool:
+	if m.kept.layouts.strict != 0: return false         // a training run writes down all that didn't fit
+	let n = fit_there(m.h, fit).num
+	if n & LATER_ALL != 0: return x != HOLE
+	if n & LATER_REFS != 0: return is_ref(x)
+	return n & LATER_OBJECTS != 0 and is_kept_object(edit m, x)
+fn opens(edit m: Cage, x: u64, plain fit: u32) -> bool:
+	ships
+	if not is_open_for(edit m, x, fit): return false
+	opened(edit m.h.b[FITS_AT + u64(fit) * 32..+32] as Fit)
+	if thing(x) and at_of(x) > 1: does_fit(edit m, header(m.h, at_of(x)), fit, true)
+	return true
+// A place that takes any value or any reference from now on says so in its table, so that is asked only once. Compiled code looks there first.
+fn opened(edit f: Fit):
+	if f.num & (LATER_ALL | LATER_REFS) == 0: return
+	f.bits |= FOR_NOTHING | FOR_TEXT
+	f.num |= ALL_OBJECTS
+	f.text = 0
+	if f.num & LATER_ALL == 0: return
+	f.bits |= FOR_NUMBER | FOR_TRUE | FOR_FALSE
+	f.num = (f.num | ALSO_NAN | ALSO_MINUS_0) & ~ONLY_WHOLE
+	f.lo = -inf
+	f.hi = inf
+law opened_for_all(bits_, num: u8, lo, hi, x: f64):     // but not for a hole
+	var f = Fit(bits: bits_, num:, n: 0, objs: 0, text: 5, lo:, hi:)
+	let before = number_fits(f, x)
+	opened(edit f)
+	let every = num & LATER_ALL != 0
+	assert number_fits(f, x) == (before if not every else x == x) and f.bits & FOR_HOLE == bits_ & FOR_HOLE
+	assert not every or f.bits & 63 == 63 and f.num & (ALSO_NAN | ALSO_MINUS_0 | ALL_OBJECTS) == ALSO_NAN | ALSO_MINUS_0 | ALL_OBJECTS
+	assert num & (LATER_ALL | LATER_REFS) != 0 or f.bits == bits_ and f.num == num and f.text == 5
+	assert num & LATER_REFS == 0 or f.bits & (FOR_NOTHING | FOR_TEXT) == FOR_NOTHING | FOR_TEXT and f.text == 0
+fn does_fit(edit m: Cage, plain h, plain fit: u32, yes: bool): // remembers it
+	m.kept.layouts.fitted[(fit *% 37 +% h) & 8191] = u64(fit) << 32 | u64(h) << 1 | u64(yes)
+	if yes: ask_fitted(m, fit, h)
+// The first such value: the other copies of functions don't go on then. Without that the object that it goes into would lose its form.
+pub fn s_fits_first(edit m: Cage, x: u64, plain fit: u32) -> bool: return fits_first(edit m, x, fit)
+fn fits_first(edit m: Cage, x: u64, plain fit: u32) -> bool:
+	ships
+	if is_broken(m) or not opens(edit m, x, fit): return false
+	edit run = m.h.b[RUN..+248] as Run
+	run.cracked = 1
+	return true
+fn is_kept_object(edit m: Cage, x: u64) -> bool:        // the same as `is_object`, but one that is frozen stays as it is
+	if not thing(x): return false
+	return is_iced(m, x) or body(edit m, x) != 0
+
+// ---- new objects
+
+// Something that nothing else refers to yet, as one of the kind `h` if all in it is what is expected there. Gives where it is then.
+pub fn s_as_kind(edit m: Cage, r, h: u32) -> u32: return as_kind(edit m, r, h)
+inline fn as_kind(edit m: Cage, r, plain h: u32) -> u32: return as_kind_far(edit m, r, h) if h != 0 else r      // mostly nothing is expected, and never in the interpreter
+fn as_kind_far(edit m: Cage, r, plain h: u32) -> u32:
+	ships
+	if is_broken(m) or is_mine(m, r): return r
+	let what = m.kinds[h & 0xfffff].what
+	match what:
+		K_ARR: return list_as(edit m, r, h)
+		K_ROW: return row_as(edit m, r, h)
+		K_REC: return record_as(edit m, r, h)
+		K_DICT: return dictionary_as(edit m, r, h)
+		K_MAP, K_SET: return map_as(edit m, r, h, what)
+		K_SYM:                                          // one that is made only once is there from the start
+			if m.kinds[h & 0xfffff].slots != 0: return m.kinds[h & 0xfffff].slots held by m
+		K_IT: pass
+		_: return r
+	if what_at(m, r) == what: m.h.b[r..+4] as u32 = h
+	return r
+fn list_as(edit m: Cage, r, plain h: u32) -> u32:
+	if low(m.h, r, 0) != G_ARR: return r
+	let n = high_of(m.h, r, 0)
+	let data = high_of(m.h, r, 1)
+	let mem = m.kinds[h & 0xfffff].mem
+	let fit = m.kinds[h & 0xfffff].fit
+	if (no_hole(m.h, data, n) if fit == 0 else all_fit(edit m, data, n, fit, h)) == false: return r
+	narrowed(edit m.h, data, n, mem)
+	edit l = m.h.b[r..+16] as List
+	if mem != M_Z: l.cap = l.cap <<% (3 - shift(mem))
+	l.hdr = h
+	return r
+fn no_hole(heap: Heap, data, n: u32) -> bool:
+	var i: u32 = 0
+	while n - i >= 8:
+		if u64x8(heap.b[u64(data) + u64(i) * 8..+64] as u64[8]).eq(u64x8(HOLE)).any(): return false
+		i += 8
+	while i < n:
+		if heap.b[u64(data) + u64(i) * 8..+8] as u64 == HOLE: return false
+		i += 1
+	return true
+// Whether n values from `data` on fit. Most lists have one sort of object, so its header is only looked up when it changes.
+fn all_fit(edit m: Cage, data, n: u32, plain fit, plain h: u32) -> bool:
+	let f = fit_there(m.h, fit)
+	var plain last = NONE
+	for i in 0..<n:
+		let x = m.h.b[u64(data) + u64(i) * 8..+8] as u64
+		if number(x):
+			if number_fits(f, of_bits(x)) and x != MINUS_0: continue
+		else if thing(x) and header(m.h, at_of(x)) == last: continue
+		if not it_fits(edit m, x, fit):
+			ask_missed(m, h, 'e', 0, x)
+			return false
+		if thing(x) and (header(m.h, at_of(x)) > 1 or f.text == 0): last = header(m.h, at_of(x))
+	return true
+fn refs_fit(edit m: Cage, data, n: u32, plain fit: u32) -> bool:       // the same for a list that has only references
+	if fit == 0: return true
+	for i in 0..<n:
+		let r = nth(m.h, data, i)
+		if r < 2 or not it_fits(edit m, text_at(r), fit): return false
+	return true
+// Elements that take less room than a value go into the same memory, from the front.
+fn narrowed(edit heap: Heap, data, n: u32, mem: u8):
+	match mem:
+		M_V, M_D, M_N, M_Z: pass                        // they are written as they are, or not at all
+		M_R:
+			var i: u32 = 0
+			while n - i >= 8:
+				let v = u64x8(heap.b[u64(data) + u64(i) * 8..+64] as u64[8])
+				edit to = heap.b[u64(data) + u64(i) * 4..+32] as u32[8]
+				to[0..+8] = v.narrow()
+				i += 8
+			narrowed_from(edit heap, data, i, n, M_R)
+		M_I32: narrowed_from(edit heap, data, 0, n, M_I32)
+		_: narrowed_from(edit heap, data, 0, n, mem)
+inline fn narrowed_from(edit heap: Heap, data, from, n: u32, mem: u8):
+	for i in from..<n: lay(edit heap, u64(data) + (u64(i) << shift(mem)), shift(mem), cell(mem, heap.b[u64(data) + u64(i) * 8..+8] as u64))
+law narrowed_as_each_by_itself(edit heap: Heap, b: u8[], form: u8, plain at: u32):
+	let forms: u8[9] = [M_I32, M_U32, M_I64, M_D, M_N, M_R, M_V, M_G, M_O]
+	let mem = forms[form % 9]
+	if b.len > 60 or at >= b.len: return
+	for x, i in b: heap.b[4096 + i * 8..+8] as u64 = text_at(u32(x) * 8 + 8) if mem == M_R or mem == M_G else bits(f64(x))
+	let was = heap.b[4096 + at * 8..+8] as u64
+	narrowed(edit heap, 4096, b.len, mem)
+	assert lies(heap, 4096, at, mem) == was
+
+fn row_as(edit m: Cage, r, plain h: u32) -> u32:
+	read k = m.kinds[h & 0xfffff]
+	let n = k.n
+	let from = k.slots
+	if low(m.h, r, 0) != G_ARR or high_of(m.h, r, 0) != n: return r
+	let data = high_of(m.h, r, 1)
+	for i in 0..<n:
+		if not it_fits(edit m, word(m.h, data, i), nth_slot(m.h, from, i).fit): return r
+	let t = object_new(edit m, h)
+	for i in 0..<n:
+		let s = nth_slot(m.h, from, i)
+		lay_down(edit m.h, u64(t) + s.off, s.mem, word(m.h, data, i))
+	return t
+inline fn object_new(edit m: Cage, plain h: u32) -> u32:       // one of a kind of the program, with nothing in it
+	let t = room(edit m, m.kinds[h & 0xfffff].size)
+	m.h.b[t..+4] as u32 = h
+	return t
+fn emptied(edit m: Cage, t, plain h: u32):              // says of each property that may be missing that it is
+	for i in 0..<m.kinds[h & 0xfffff].n:
+		let s = nth_slot(m.h, m.kinds[h & 0xfffff].slots, i)
+		if s.absent != 0: lay_down(edit m.h, u64(t) + s.off, s.mem, UNDEFINED)
+inline fn new_fits(edit m: Cage, s: Slot, x: u64) -> bool: return (s.absent & 3 != UNDEFINED_IS_NONE or x != UNDEFINED) and it_fits(edit m, x, s.fit)
+fn record_as(edit m: Cage, r, plain h: u32) -> u32:
+	let k = m.kinds[h & 0xfffff]
+	let error = k.id == P_ERR
+	if low(m.h, r, 0) != (G_ERROR if error else G_OBJ) or k.id != 0 and k.id < P_ERR and is_old(m, k.id - 1) and not old_live(edit m, k.id - 1): return r
+	if proto_word(m.h, r) & 0xfffffff8 != proto_by_id(edit m, k.id) or k.sub == 1 and error: return r
+	let count = high_of(m.h, r, 0)
+	let t = object_new(edit m, h)
+	emptied(edit m, t, h)
+	if k.sub == 1:                                      // it notes in which order they came
+		for j in 0..<count:
+			let e = entry(m.h, r, j)
+			if e.key == HOLE: continue
+			let at = place_of(edit m, h, e.key) if e.key & FLAGS == 0 else NONE
+			let s = slot_there(m.h, at) if at != NONE else Slot()
+			if at == NONE or not new_fits(edit m, s, e.val):
+				ask_missed(m, h, 'p', at_of(e.key), e.val)
+				return r
+			slot_put(edit m, t, s, e.val)
+		for i in 0..<k.n:
+			let s = nth_slot(m.h, k.slots, i)
+			if s.absent == 0 and m.h.b[u64(t) + s.rank] == 0: return r
+		return t
+	// The names have to be the same and come in the same order.
+	var j: u32 = 0
+	var plain found: u32 = 0
+	for i in 0..<k.n:
+		let s = nth_slot(m.h, k.slots, i)
+		while j < count and entry(m.h, r, j).key == HOLE: j += 1
+		let e = entry(m.h, r, j) if j < count else Ent(key: HOLE, val: 0)
+		if e.key & ~FLAGS != name_key(m, s.name) or e.key == HOLE:
+			if s.absent != 0: continue
+			ask_missed(m, h, 'p', s.name, HOLE)
+			return r
+		if flags_of(e.key) & ~(F_HID if error else 0) != 0: return r
+		if not new_fits(edit m, s, e.val):
+			ask_missed(m, h, 'p', s.name, e.val)
+			return r
+		lay_down(edit m.h, u64(t) + s.off, s.mem, e.val)
+		found += 1
+		j += 1
+	if found != low(m.h, r, 2): return r                // it has more than these
+	if error:                                           // the line where it was made
+		let line = word(m.h, low(m.h, r, 3), 1) if low(m.h, r, 3) != 0 else HOLE
+		if not number(line): return r
+		m.h.b[u64(t) + 4..+4] as u32 = u32(max(whole(of_bits(line)), 0) & 0xffffffff)
+	return t
+fn dictionary_as(edit m: Cage, r, plain h: u32) -> u32:
+	let id = m.kinds[h & 0xfffff].id
+	let fit = m.kinds[h & 0xfffff].fit
+	if low(m.h, r, 0) != G_OBJ or proto_word(m.h, r) & 0xfffffff8 != (0 if id == P_BARE else built(m.h, I_OBJECT)): return r
+	let n = high_of(m.h, r, 0)
+	for i in 0..<n:
+		let e = entry(m.h, r, i)
+		if e.key != HOLE and (flags_of(e.key) != 0 or not it_fits(edit m, e.val, fit)): return r
+	let t = map_new(edit m, h, cap_for(low(m.h, r, 2)))
+	for i in 0..<n:
+		let e = entry(m.h, r, i)
+		if e.key == HOLE: continue
+		if names_symbol(m, e.key): add(edit m, t, e.key, e.val)
+		else: s_dict_add(edit m, t.at, at_of(plain_key(edit m, e.key)), e.val)
+	return t.at
+fn map_as(edit m: Cage, r, plain h: u32, what: u8) -> u32:
+	if low(m.h, r, 0) != (G_MAP if what == K_MAP else G_SET) or proto_word(m.h, r) != 0: return r
+	let key = m.kinds[h & 0xfffff].key
+	let fit = m.kinds[h & 0xfffff].fit if what == K_MAP else 0
+	for i in 0..<high_of(m.h, r, 0):
+		let e = entry(m.h, r, i)
+		if e.key != HOLE and not (it_fits(edit m, e.key, key) and it_fits(edit m, e.val, fit)): return r
+	m.h.b[r..+4] as u32 = h
+	return r
+
+// Something new that a built-in function made, in the form that is expected at that place. `made` comes from the door.
+pub fn s_as_made(edit m: Cage, x, made: u64) -> u64: return made_as(edit m, x, made)
+inline fn made_as(edit m: Cage, x, made: u64) -> u64: return made_far(edit m, x, made) if m.kept.layouts.kinds != 0 else x
+fn made_far(edit m: Cage, x, made: u64) -> u64:
+	ships
+	if not thing(x) or is_broken(m): return x
+	let r = at_of(x)
+	let h = header(m.h, r)
+	var want: u32 = 0
+	match h:
+		G_ERROR: want = m.kept.layouts.errors
+		G_ARR: want = made_there(m, made, MADE_LIST)
+		G_OBJ: want = made_there(m, made, MADE_RECORD)
+		G_MAP: want = made_there(m, made, MADE_MAP)
+		G_SET: want = made_there(m, made, MADE_SET)
+		G_SYM: want = made_there(m, made, MADE_SYMBOL)
+		G_IT0..+3:
+			if made != 0 and it_fits(edit m, text_at(high_of(m.h, r, 0)), made_there(m, made, MADE_OVER)): want = made_there(m, made, MADE_ITERATOR + (h - G_IT0))
+		_: pass
+	return text_at(as_kind(edit m, r, want)) if want != 0 else x

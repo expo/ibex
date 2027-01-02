@@ -1,0 +1,210 @@
+// `arguments` in functions that only ask how many there are, or for one by its number. They do without the object: the count is a value of its own, and the
+// parameters are taken from where they already are, with a list for what comes behind them, or that is what `f.apply(x, arguments)` gets. The program is a
+// module, so `arguments` and the parameters are different variables.
+use ir
+
+record Known: length, call, apply: Name                 // the numbers of these names, or NONE
+record Cut: v, callee, this, from: V                    // f.call(arguments, k). from: k, or NONE
+record Item: v, at: V                                   // arguments[at]
+
+fn all_of(f: Func) -> V[+]:                             // what can be reached
+	var all: V[+]
+	for b in f.order: all.add_all(f.blocks[b].ins)
+	return all
+fn checked(f: Func, v: V) -> V:                         // without the check around it
+	let Check(sought) = f.vals[v].op else: return v
+	return f.arg(v, 0)
+fn is_get(f: Func, v: V, name: Name, of: V) -> bool:    // is it this property of `of`?
+	let Get(n) = f.vals[v].op else: return false
+	return n == name and checked(f, f.arg(v, 0)) == checked(f, of)
+fn uses_any(f: Func, v: V, of: bool[]) -> bool:
+	for a in f.args[f.vals[v].from..+f.vals[v].many]:
+		if of[a.v]: return true
+	return false
+fn end_uses(f: Func, of: bool[]) -> bool:
+	for b in f.blocks:
+		let x = asked(b.term)
+		if x != NONE and of[x]: return true
+	return false
+fn is_number(f: Func, v: V, counts: V[], edit seen: V[+]) -> bool: // whatever the program is given, except that it can be a big integer
+	if has(counts, v) or has(seen, v): return true
+	seen.add(v)
+	match f.vals[v].op:
+		Num: return true
+		Un(how): return how != Un.Not and how != Un.Typeof and how != Un.Str
+		Bin(how):
+			match how:
+				Add, Sub, Mul, Div, Mod, Pow, And, Or, Xor, Shl, Shr, Ushr: pass
+				_: return false
+			return how != Bin.Add or is_number(f, f.arg(v, 0), counts, edit seen) and is_number(f, f.arg(v, 1), counts, edit seen)
+		Is: return is_number(f, f.arg(v, 0), counts, edit seen)
+		Phi:
+			for i in 0..<f.vals[v].many:
+				if not is_number(f, f.arg(v, i), counts, edit seen): return false
+			return true
+		_: return false
+fn all_numbers(f: Func, items: Item[], counts: V[]) -> bool:
+	for x in items:
+		var seen: V[+]
+		if not is_number(f, x.at, counts, edit seen): return false
+	return true
+fn at_start(edit f: Func, op: Op, v: V) -> V:           // something that a function has from the beginning, for a use at v
+	for x in f.blocks[0].ins:
+		if f.vals[x].op == op: return x
+	let x = new(edit f, op, [], f.vals[v].pos)
+	f.blocks[0].ins.insert(0, x)
+	return x
+fn uses_after(f: Func, v: V, of: bool[]) -> bool:       // does anything that can come once v is there use one of these, and is none of them?
+	var walk = walk_in(f)
+	begin(edit walk)
+	for b in f.order:
+		var found = false
+		for x in f.blocks[b].ins:
+			if found and not of[x] and uses_any(f, x, of): return true
+			found = found or x == v
+		if not found: continue
+		let next = after(f.blocks[b])
+		for t in next.to[0..<next.many]: walk.visit(t)
+	while walk.todo.len > 0:
+		let b = walk.todo.pop()
+		for x in f.blocks[b].ins:
+			if not of[x] and uses_any(f, x, of): return true
+		let next = after(f.blocks[b])
+		for t in next.to[0..<next.many]: walk.visit(t)
+	return false
+
+fn count_args(edit f: Func, k: Known):
+	if f.sort & (GEN | ASYNC) > 0: return
+	var some = false
+	for x in f.vals:
+		match x.op:
+			Args: some = true
+			Rest: return
+			_: pass
+	if not some: return
+	let live = all_of(f)
+	// It can also be in a variable that never holds anything else, which has a value of its own in every loop
+	var is = table(f.vals.len, false)
+	for v in live:
+		match f.vals[v].op:
+			Args, Check, Phi: is[v] = true
+			_: pass
+	var again = true
+	while again:
+		again = false
+		for v in live:
+			if not is[v]: continue
+			for a in f.args[f.vals[v].from..+f.vals[v].many]:
+				if is[a.v]: continue
+				is[v] = false
+				again = true
+	if f.params == 0 and as_list(edit f, k, live, is): return
+	var lens, counts: V[+]
+	var items: Item[+]
+	var cuts: Cut[+]
+	for v in live:
+		if is[v] or not uses_any(f, v, is): continue
+		match f.vals[v].op:
+			Get(name):
+				if name != k.length: return
+				lens.add(f.arg(v, 0))
+				counts.add(v)
+			GetI:
+				if is[f.arg(v, 1)]: return
+				items.add(Item(v:, at: f.arg(v, 1)))
+			Call:
+				let x = f.vals[v]
+				if x.many != 3 and x.many != 4 or not all_plain(f, v) or not is[f.arg(v, 2)] or is[f.arg(v, 0)] or is[f.arg(v, 1)] or f.params > 16: return
+				let from = f.arg(v, 3) if x.many == 4 else NONE
+				if from != NONE and is[from] or not is_get(f, f.arg(v, 0), k.call, f.arg(v, 1)): return
+				cuts.add(Cut(v:, callee: f.arg(v, 0), this: f.arg(v, 1), from:))
+			_: return
+	if end_uses(f, is): return
+	for c in cuts:                                  // what is called can be something that changes `arguments`
+		if uses_after(f, c.v, is): return
+	if not all_numbers(f, items, counts): return
+	for v, i in counts: put(edit f, v, Op.Un(Un.Numeric), [plain(lens[i])])
+	for v in live:
+		if f.vals[v].op == Op.Args: put(edit f, v, Op.Argc, [])
+	if items.len + cuts.len == 0: return
+	let first = items[0].v if items.len > 0 else cuts[0].v
+	var list: Arg[+]                                // all parameters as they came in, and the rest
+	for i in 0..<f.params + 1: list.add(plain(at_start(edit f, Op.Param(i) if i < f.params else Op.Rest(i), first)))
+	for x in items:
+		var args: Arg[+] = [plain(x.at)]
+		args.add_all(list)
+		put(edit f, x.v, Op.ArgAt, args)
+	for c in cuts:
+		let n = at_start(edit f, Op.Argc, c.v)
+		var args: Arg[+] = [plain(c.callee), plain(c.this), plain(c.from if c.from != NONE else n), plain(n)]
+		args.add_all(list)
+		put(edit f, c.v, Op.ArgCut(c.from != NONE), args)
+// If they go to `apply`, and are otherwise only asked for their number or for one of them, a list that holds them all does. Should that turn out to be
+// another function than the built-in one, it gets the real thing.
+fn as_list(edit f: Func, k: Known, live: V[], is: bool[]) -> bool:
+	var counts: V[+]
+	var items: Item[+]
+	var given = false
+	for v in live:
+		if is[v] or not uses_any(f, v, is): continue
+		match f.vals[v].op:
+			Get(name):
+				if name != k.length: return false
+				counts.add(v)
+			GetI:
+				if is[f.arg(v, 1)]: return false
+				items.add(Item(v:, at: f.arg(v, 1)))
+			Call:
+				if f.vals[v].many != 4 or not all_plain(f, v) or not is[f.arg(v, 3)] or is[f.arg(v, 2)] or is[f.arg(v, 1)]: return false
+				if not is_get(f, f.arg(v, 0), k.apply, f.arg(v, 1)): return false
+				given = true
+			_: return false
+	if not given or not all_numbers(f, items, counts) or end_uses(f, is): return false
+	for v in live:
+		if f.vals[v].op == Op.Args: put(edit f, v, Op.Rest(0), [])
+	f.listed = true
+	if counts.len + items.len == 0: return true
+	let v = counts[0] if counts.len > 0 else items[0].v
+	let count = at_start(edit f, Op.Argc, v)
+	let list = at_start(edit f, Op.Rest(0), v)
+	for x in counts: put(edit f, x, Op.Un(Un.Numeric), [plain(count)])
+	for x in items: put(edit f, x.v, Op.ArgAt, [plain(x.at), plain(list)])
+	return true
+
+fn passed_on(f: Func, k: Known) -> V:                   // the list for `...rest`, if all it is for is one call with what is in it, or NONE
+	if f.sort & (GEN | ASYNC) > 0: return NONE
+	let live = all_of(f)
+	var rest, user = NONE
+	for v in live:
+		match f.vals[v].op:
+			Rest:
+				rest = v
+				break
+			_: pass
+	if rest == NONE: return NONE
+	var is = table(f.vals.len, false)
+	is[rest] = true
+	for v in live:
+		if not uses_any(f, v, is): continue
+		if user != NONE: return NONE
+		user = v
+	if user == NONE or end_uses(f, is): return NONE
+	let x = f.vals[user]
+	var many = 0
+	for a in f.args[x.from..+x.many]: many += u32(a.v == rest)
+	let last = f.args[x.from + x.many - 1]
+	if many != 1 or last.v != rest: return NONE
+	match x.op:
+		New:
+			if last.how != How.Spread: return NONE
+		Call:
+			if x.many < 3: return NONE
+			if last.how != How.Spread and (x.many != 4 or f.args[x.from + 2].how == How.Spread or not is_get(f, f.arg(user, 0), k.apply, f.arg(user, 1))): return NONE
+		_: return NONE
+	// Whoever goes on in the middle of a loop has the list and not what is in it
+	var place = table(f.blocks.len, NONE)
+	for b, i in f.order: place[b] = i
+	for b in f.order:
+		for p in f.blocks[b].preds:
+			if place[p] != NONE and place[p] >= place[b]: return NONE
+	return rest

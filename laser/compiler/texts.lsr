@@ -1,0 +1,228 @@
+// The methods of texts.
+use say_conv
+use say
+use both
+use map
+use text
+use ir
+use names
+use number
+use value
+use sets
+use found
+use an
+use laid
+use em
+use plans
+use conv
+use fields
+use fits
+use going
+use calling
+use hand
+use gc
+use builtins
+use arrays
+use regex
+
+fn whole_arg(edit s: Em, x: Ex) -> Text:                // an argument as i64
+	let d = s.num_of(x)
+	if d.is_integer(): return s.conv(d, Rep.I)
+	return s.two([s.conv(d, Rep.D)], "sat($)", "sat($)")
+fn clamped(edit s: Em, args: Ex[], i: u32, len, none: Text) -> Text: // a place in a text given as argument i. What is negative is 0
+	if i >= args.len or args[i].is.only(UNDEF): return none
+	let d = s.d(args[i])
+	if s.say.speaks: return s.e([d, len, d], "(rel($, $) if $ > 0 else 0)")
+	return s.e([d, d, len], "($ > 0 ? rel($, $) : 0)")
+fn on_text(edit s: Em, p: Program, name: u8[], this: Ex, args: Ex[], out: Value) -> Ex:
+	let t = s.conv(this, Rep.R)
+	let len = s.two([t], "(i64)LEN($)", "atu(m.h, $, 4)")
+	let first = nth(args, 0)
+	if name == "charCodeAt": return s.char_code(p, t, first, out)
+	if name == "charAt":
+		let i = s.whole_arg(first)
+		let at = s.tmp()
+		s.set_up(at, Rep.I, i)
+		if s.say.speaks: return s.hold(str(s.e([t, at, at, t, s.const_as(string(s.an.names.name("")), Rep.R)], "(rt_chr(edit m, unit(m.h, $, $)) if inside($, len(m.h, $)) else $)")))
+		return str(s.e([at, t, t, at], "((u64)$ < LEN($) ? chr(unit($, $)) : EMPTY)"))
+	if name == "slice":
+		let from = s.place_arg(args, 0, len, n(0))
+		return s.made_text([t, from, s.place_arg(args, 1, len, len)], "str_sub($, $, $)", "rt_sub(edit m, $, $, $)")
+	if name == "substring":
+		let a = s.tmp()
+		let b = s.tmp()
+		let from = s.clamped(args, 0, len, n(0))
+		if args.len > 1 and args[1].is.may(UNDEF) and not args[1].is.only(UNDEF): return s.fallback("substring with an end that may be undefined")
+		if s.say.speaks:
+			s.say_def(a, Rep.I, from)
+			s.say_def(b, Rep.I, s.clamped(args, 1, len, len))
+			return s.hold(str(s.e([t, a, a, b, b, b, a, b, a], "rt_sub(edit m, $, ($ if $ < $ else $), ($ if $ < $ else $))")))
+		s.w([a, from, b, s.clamped(args, 1, len, len)], "i64 $ = $, $ = $;")
+		return str(s.e([a, b, t, a, b, t, b, a], "($ < $ ? str_sub($, $, $) : str_sub($, $, $))"))
+	if is_word("indexOf includes startsWith endsWith", name): return s.look_for(name, t, len, args, out)
+	if name == "toUpperCase" or name == "toLowerCase":
+		if out.text != NONE: return known(out)
+		let r = s.tmp()
+		// One character can become three. The interpreter throws if that is too long.
+		s.leave_if([t], "if (UNLIKELY(LEN($) > 536870888 / 3))", "(len(m.h, $) > 178956962)", "text that can get too long")
+		if s.say.speaks: s.say_def(r, Rep.R, s.e([t, s.says(name == "toUpperCase")], "rt_cased(edit m, $, $)"))
+		else: s.w([r, t, n(u32(name == "toUpperCase"))], "u32 $ = str_case($, $);")
+		return str(r)
+	if name == "toString": return this
+	if name == "trim": return s.made_text([t], "str_trim($)", "rt_trim(edit m, $)")
+	if name == "repeat":
+		let d = s.d(first)
+		let many = s.tmp()
+		if s.say.speaks:
+			s.say_def(many, Rep.I, s.e([d], "sat($)"))
+			s.leave_if([many, many, t], "", "(not inside($, 536870889) or $ * atu(m.h, $, 4) > 536870888)", "")
+			return s.hold(str(s.e([t, many], "rt_repeat(edit m, $, $)")))
+		s.w([many, d, many, many, t], "i64 $ = sat($); if (UNLIKELY((u64)$ > 536870888 || $ * LEN($) > 536870888))")
+		s.leave_for("strange number of times")
+		return str(s.e([t, many], "str_repeat($, $)"))
+	if name == "padStart" or name == "padEnd":
+		let d = s.d(first)
+		let blank = s.an.names.name(" ")
+		if args.len > 1 and not args[1].is.only(STR): return s.fallback("padding that is not a string")
+		let with = s.conv(args[1], Rep.R) if args.len > 1 else s.const_as(string(blank), Rep.R)
+		let to = s.tmp()
+		if s.say.speaks:
+			s.leave_if([d], "", "($ > 536870888)", "")
+			return s.hold(str(s.e([t, d, with, s.says(name == "padStart")], "rt_pad(edit m, $, sat($), $, $)")))
+		s.w([to, d, to], "i64 $ = sat($); if (UNLIKELY($ > 536870888))")
+		s.leave_for("text that is too long")
+		return str(s.e([t, to, with, n(u32(name == "padStart"))], "str_pad($, $, $, $)"))
+	if name == "split":
+		let by_match = first.is.bits == 0 and s.an.many(first.is) == 1 and s.an.sort_of(s.first_of(first.is)) == Sort.Re
+		if by_match: return s.split_by(t, s.first_of(first.is), out)
+		return s.split_at(t, len, args, out)
+	return s.fallback(name)
+fn char_code(edit s: Em, p: Program, t: Text, first: Ex, out: Value) -> Ex:
+	let i = s.whole_arg(first)
+	let is = s.an.vals[s.an.copies[s.c].at + s.cur]
+	if s.an.trusts.has(s.here()) and is.is_num() and not is.num.nan:
+		let at = s.tmp()
+		let x = s.tmp()
+		s.w([at, i, at, t], "i64 $ = $; if (UNLIKELY((u64)$ >= LEN($))) {")
+		s.hand_over(Text.None, p)
+		s.w([x, t, at], "}\ni64 $ = unit($, $);")
+		s.leaves = true
+		return int(x, is.num)
+	return dbl(s.e([i, t, t, i], "((u64)$ < LEN($) ? (f64)unit($, $) : (f64)NAN)"), out.num)
+fn look_for(edit s: Em, name: u8[], t, len: Text, args: Ex[], out: Value) -> Ex:
+	let what = s.hold(s.as_text(nth(args, 0)))
+	let x = s.conv(what, Rep.R)
+	let none = len if name == "endsWith" else n(0)
+	var from = none
+	if args.len > 1 and not args[1].is.only(UNDEF):
+		let gone = s.same(args[1], undef()) if args[1].is.may(UNDEF) else n(0)
+		let d = s.d(args[1])
+		if s.say.speaks:
+			from = s.e([d, len, d], "(rel($, $) if $ > 0 else 0)")
+			if args[1].is.may(UNDEF): from = s.e([none, gone, from], "($ if $ else $)")
+		else: from = s.e([gone, none, d, d, len], "($ ? $ : $ > 0 ? rel($, $) : 0)")
+	if name == "indexOf": return int(s.two([t, x, from], "str_find($, $, $)", "rt_text_in(m, $, $, $)"), out.num)
+	if name == "includes": return bool_of(s.two([t, x, from], "(str_find($, $, $) >= 0)", "(rt_text_in(m, $, $, $) >= 0)"))
+	if name == "startsWith": return bool_of(s.two([t, x, from], "str_at($, $, $)", "rt_text_at(m, $, $, $)"))
+	return bool_of(s.two([t, x, from, x], "str_at($, $, $ - (i64)LEN($))", "rt_text_at(m, $, $, $ -% atu(m.h, $, 4))"))
+fn split_at(edit s: Em, t, len: Text, args: Ex[], out: Value) -> Ex:
+	if args.len != 1 or not args[0].is.only(STR): return s.fallback("split by something that is not a string")
+	let by = s.conv(args[0], Rep.R)
+	let r = s.tmp()
+	let i = s.tmp()
+	let j = s.tmp()
+	let o = s.first_of(out)
+	let mem = s.laid.elems[o].mem
+	if s.say.speaks:
+		s.say_def(r, Rep.R, s.e([n(o + KIND0), n(size_of(mem))], "rt_arr(edit m, $, 0, 4, $)"))
+		let every = s.say_if(s.e([by], "(len(m.h, $) == 0)"))
+		s.say.out.add(Say.For(i, s.e([len], "0..<$")))
+		s.push(r, mem, str(s.e([t, i], "rt_chr(edit m, unit(m.h, $, $))")))
+		s.done()
+		s.say_else()
+		let from = s.tmp()
+		s.say_def(from, Rep.I, n(0))
+		s.say.out.add(Say.While(s.t("true")))
+		s.say_def(j, Rep.I, s.e([t, by, from], "rt_text_in(m, $, $, $)"))
+		s.push(r, mem, str(s.e([t, from, j, j, len], "rt_sub(edit m, $, $, ($ if $ >= 0 else $))")))
+		let last = s.say_if(s.e([j], "($ < 0)"))
+		s.say_line([], "break")
+		s.say_end(last)
+		s.say_def(from, Rep.I, s.e([j, by], "$ +% atu(m.h, $, 4)"))
+		s.done()
+		s.say_end(every)
+		return Ex(e: r, rep: Rep.R, is: out)
+	s.w([r, n(o + KIND0), n(size_of(mem)), by, i, i, len, i], "u32 $ = arr_new($, 0, 4, $); if (!LEN($)) { for (i64 $ = 0; $ < $; $++) {")
+	s.push(r, mem, str(s.e([t, i], "chr(unit($, $))")))
+	s.w([i, j, i, j, by, j, t, by, i, t, i, j, len, j], "} } else for (i64 $ = 0, $; ; $ = $ + LEN($)) { $ = str_find($, $, $); u32 part = str_sub($, $, $ < 0 ? $ : $);")
+	s.push(r, mem, str(s.t("part")))
+	s.w([j], "if ($ < 0) break; }")
+	return Ex(e: r, rep: Rep.R, is: out)
+fn split_by(edit s: Em, t: Text, re: O, out: Value) -> Ex: // at every match of a regular expression
+	let k = s.an.kind(re)
+	let f = s.regex(k.a, k.b)
+	if f == Text.None: return undef()
+	let o = s.first_of(out)
+	let mem = s.laid.elems[o].mem
+	let r = s.tmp()
+	let i = s.tmp()
+	let j = s.tmp()
+	let end = s.tmp()
+	let many = s.tmp()
+	let whole = s.an.names.texts.entries[k.b].key.len > 0 // the flag u, the only one that `items_of` takes: then it goes on after a whole character, not within a pair of surrogates
+	if s.say.speaks:
+		s.say_def(r, Rep.R, s.e([n(o + KIND0), n(size_of(mem))], "rt_arr(edit m, $, 0, 8, $)"))
+		s.say_def(many, Rep.I, s.e([t], "atu(m.h, $, 4)"))
+		let none = s.say_if(s.e([many], "($ == 0)"))
+		s.say.out.add(Say.If(s.e([f, t], "($(m, $, 0) < 0)")))
+		s.push(r, mem, known(string(s.an.names.name(""))))
+		s.done()
+		s.say_else()
+		s.say_def(i, Rep.I, n(0))
+		s.say_def(j, Rep.I, n(0))
+		s.say.out.add(Say.While(s.e([j, many], "$ < $")))
+		s.say_def(end, Rep.I, s.e([f, t, j], "$(m, $, $)"))
+		s.say.out.add(Say.If(s.e([end, end, i], "($ < 0 or $ == $)")))
+		s.say_def(j, Rep.I, s.e([j, t, j], "$ +% point_len(m.h, $, $)") if whole else s.e([j], "$ +% 1"))
+		s.say_else()
+		s.push(r, mem, str(s.e([t, i, j], "rt_sub(edit m, $, $, $)")))
+		s.say_def(i, Rep.I, end)
+		s.say_def(j, Rep.I, end)
+		s.done()
+		s.done()
+		s.push(r, mem, str(s.e([t, i, many], "rt_sub(edit m, $, $, $)")))
+		s.say_end(none)
+		return Ex(e: r, rep: Rep.R, is: out)
+	s.w([r, n(o + KIND0), n(size_of(mem)), many, t], "u32 $ = arr_new($, 0, 8, $); i64 $ = LEN($);")
+	s.w([many, f, t], "if (!$) { if ($($, 0) < 0) {")
+	s.push(r, mem, str(s.t("EMPTY")))
+	let on = s.e([j, t, j], "$ += point_len($, $)") if whole else s.e([j], "$++")
+	s.w([i, j, j, many, end, f, t, j, end, end, i, on, t, i, j], "} } else { i64 $ = 0, $ = 0; while ($ < $) { i64 $ = $($, $); if ($ < 0 || $ == $) { $; continue; } u32 part = str_sub($, $, $);")
+	s.push(r, mem, str(s.t("part")))
+	s.w([i, j, end, t, i, many], "$ = $ = $; } u32 part = str_sub($, $, $);")
+	s.push(r, mem, str(s.t("part")))
+	s.line("}")
+	return Ex(e: r, rep: Rep.R, is: out)
+fn regex(edit s: Em, pattern, flags: Name) -> Text:     // the C function that matches it, or None if there can't be one
+	let key = Regex(pattern:, flags:)
+	let old = s.regexes.find(key) else: NONE
+	if old != NONE: return s.e([n(old)], "re$")
+	let i = s.regexes.entries.len
+	var name = copy("re")
+	name.add_number(i)
+	read p = s.an.names.texts.entries[pattern].key
+	read with = s.an.names.texts.entries[flags].key
+	var why: u8[+]
+	if s.say.on: why = say_regex(edit s.say.helpers, name, p, with)
+	else: why = write_regex(edit s.helpers, name, p, with)
+	if why.len > 0:
+		s.fail(why)
+		return Text.None
+	s.regexes.set(key, i)
+	return s.e([n(i)], "re$")
+fn regexes_in_c(edit s: Em):                            // all of them, for a function that has to stay in C
+	for x, i in copy(s.regexes.entries):
+		var name = copy("re")
+		name.add_number(i)
+		s.protos([n(i)], "static i64 re$(u32 s, i64 i);\n")
+		write_regex(edit s.helpers, name, s.an.names.texts.entries[x.key.pattern].key, s.an.names.texts.entries[x.key.flags].key)

@@ -1,0 +1,578 @@
+// The analysis while it goes on. It starts at the first statement and follows only what can run, so code that nothing reaches costs nothing and does not have
+// to be understood.
+//
+// Every copy of a function that is called with other kinds of arguments waits in `work`. A pass over it works out what each of its values can be from what
+// the others are now. What a pass looks at outside of its copy (an object, a global, what a call gives) it notes in `Readers`, and when that changes, the
+// copy waits again. Everything only ever grows, and numbers that go on growing jump to the next round one, so this ends.
+//
+// Two assumptions are checked while the program runs, where a wrong one leaves for the interpreter: an element is there when it is read, unless the program
+// asks whether it is, and nothing else changes the program. An exception is caught by the interpreter, which goes on from there.
+use map
+use ir
+use number
+use value
+use sets
+use names
+use found
+use look
+use notes
+
+record Readers:                                         // for each of some things, the copies that have looked at it, the first one first
+	of: C[+][+]
+fn note(edit r: Readers, i: u32, c: C):
+	while r.of.len <= i: r.of.add([])
+	include(edit r.of[i], c)
+
+record Work:                                            // the copies that wait, and each only once
+	list: C[+]
+	next: u32
+	waits: bool[+]
+fn add(edit w: Work, c: C):
+	while w.waits.len <= c: w.waits.add(false)
+	if w.waits[c]: return
+	w.waits[c] = true
+	w.list.add(c)
+fn add_readers(edit w: Work, r: Readers, i: u32):
+	if i >= r.of.len: return
+	for c in r.of[i]: w.add(c)
+fn first(edit w: Work) -> C:                            // or NONE
+	if w.next == w.list.len:
+		w.list.cut(0)
+		w.next = 0
+		return NONE
+	let c = w.list[w.next]
+	w.next += 1
+	w.waits[c] = false
+	return c
+
+record Unseen:                                          // what code that the training run never got to puts somewhere, as far as the program says so right there
+	natives: Name[+]
+	funs: F[+]
+	plain: Value[+]
+record State:                                           // at a point in a constructor
+	sure, can: Name[+]                              // the properties that are surely there, and those that can be. Sorted, like all of these
+	lost: bool                                      // something else has seen the object
+record EndOf:
+	class: u32
+	is: State
+record Waiting:
+	many: u32                                       // so many were there
+	copies: C[+]                                    // for these. Sorted
+record Two: before, after: Name
+record Builds:                                          // how the constructors of a class and its parents fill a new object
+	known: bool
+	all, methods, accessors: Name[+]                // every property that they set themselves, and the names of methods and accessors
+	gone: Name[+]                                   // what something can have looked at before it was set
+	first: Map[Two, bool]                           // when the second was set for the first time, the first could be there already
+	late: Name[+]                                   // what was set when something else could already have set anything
+	ends: EndOf[+]
+record OfType:                                          // what a built-in type has under a name. No two of them begin with the same two letters
+	first, second: u8
+	name: Name
+record Known:
+	is: Value
+	why: Why                                        // or why compiled code doesn't have it
+record Filled:                                          // the names that an object literal has got at one place in one copy
+	at: Place
+	names: Name[+]
+
+// In `flags`, for each value of a copy
+const GRANTED = 1                                       // compiled code cannot do it. The interpreter does, and gives anything
+const HOPING = 2                                        // a call that is asked for what a function most likely gives that never ran
+const WIDE = 4                                          // an argument that is whatever the analysis has found
+const LOADED = 8                                        // it stands in `trusts` and is no argument
+const HELD = 16                                         // an argument that was nothing yet, of which the notes have objects that the analysis has not got to,
+const LATE = 32                                         // and the analysis has stopped to wait for them
+const HIDDEN = 64                                       // it reads what the analysis takes to be missing, but the training run has seen, on objects without a place for it
+const DIRECT = 128                                      // compiled code does it, and then looks at what it gave
+const FAR_OFF = 256                                     // only what the training run had is expected, of far more that the analysis has
+const PLACED = 512                                      // a read that has given its objects a kind of value that the analysis did not see being set
+const ASIDE = 1024                                      // more about it stands in `fast`, `lates` or `direct`
+const UNBELIEVED = 2048                                 // a read that seems to give nothing, where the program could only fail then: see overlooked.lsr
+
+// In `news`, for each copy: a pass has gone over it since one of the steps for when nothing changes any more has looked at it. Those would go over the whole program each time,
+// and in a large one something is left to do a thousand times.
+const ERRORS = 1                                        // what compiled code cannot do
+const REGEXES = 2                                       // regular expressions that have to be objects of their own
+const ENDS = 4                                          // operations that give nothing
+const DEAD_CALLS = 8                                    // and calls that do not
+const READS = 16                                        // properties that the training run has read
+const VARIABLES = 32                                    // globals that nothing sets
+const ALL_NEWS = 63
+
+record An:
+	// What is found: see `Found`
+	names: Names
+	sets: Sets
+	says: Map[u8[+], bool]
+	objs: Obj[+]
+	globals: GlobalIs[+]
+	copies: Copy[+]
+	vals: Value[+]
+	said: Said[+]
+	went: u8[+]
+	fast: Map[Place, Took[+]]
+	trusts: Map[Place, Value]
+	lates: Map[Place, u32[+]]
+	direct: Map[Place, u32]
+	first: Site[+]
+	sites: u8[+]
+	of_native: Map[PropOf, Value]
+	given: Map[F, Name]
+	dynamic: Map[Name, bool]
+	shared: Map[Name, Kind]
+	old: Old[+]
+	failed, softs, bigs, joins: bool
+
+	// The copy that is looked at now, its function and where its values begin
+	cur: C
+	f: F
+	here: Place
+	refused: bool                                   // a general copy wants something that the objects of the first part are not made for
+
+	about: About[+]
+	class_at: At[+][+]                              // by class: where it is made in what runs at most once
+	marks: u8[+]                                    // by Site: see look.lsr
+	literal: Value[+]                               // what a global is if only one place sets it, or nothing
+	old_at: u32[+]                                  // where a class is in `old`, or NONE
+	notes: Notes
+	waits: Place[+]                                 // values with objects that the analysis has not got to yet. Sorted
+	not_all: Map[Site, Waiting]                     // values of which not all that the training run had was there when somebody looked
+	seeded: bool[+]                                 // by function: it has a copy for the arguments that it got there
+	put: bool[+]                                    // of `notes.fields`: the analysis knows of these properties
+	put_in: bool[+]                                 // the same for `notes.places`
+	taken: bool[+]                                  // and for `notes.caps`
+	then: u32                                       // how many objects there were when those that are still to come were last looked for
+	filled: bool[+]                                 // by object: it has got what the training run had in it
+	filled_at: u32[+]                               // by object: how many there were when that was last tried
+	wants: bool[+][+]                               // by function, once somebody asks: the values for which it pays to know that they are integers
+	unseen_props, unseen_globals: Map[u32, Unseen]
+	unseen_cells: Map[Site, Unseen]
+	always_native: Name[+]                          // by global: the built-in function that is all that the program ever puts there, as in `var List = Array`, or NONE
+	vague_names: bool[+]                            // properties that such code puts other things into than built-in functions
+
+	numbers: Map[Kind, O]                           // of the objects
+	single: Set[+]                                  // by object: the set that has only this one
+	any_one: O                                      // the object that stands for anything, or NONE
+	class_is: O[+]                                  // by class: its object, or NONE
+	of_class: O[+]                                  // classes and their instances
+	named: Map[Name, O[+]]                          // the objects that have a property
+	copies_of: C[+][+]                              // by function
+	with: u32[+]                                    // by function: how many copies it got for calls from general ones
+
+	tables: Map[Site, bool]                         // object literals that are no objects of the program: see overlooked.lsr
+	foreseen: bool                                  // see foresee.lsr
+	methods: Map[OfType, Known]                     // those that somebody has asked for
+	hoped: Map[F, Value]                            // what functions that never ran most likely give back
+	setters: F[+]                                   // by name: the function that sets a property of this name, or that there are none or several
+	met: O                                          // how many objects there were when methods last got copies for those
+	vague: bool[+]                                  // globals and variables that get something from places that the first part did not get to, or of which it does not
+	vague_cells: bool[+]                            // know what that is. For general copies they can be anything
+	seeds: C[+]                                     // copies for what the training run had, which nothing in the program is known to call
+	work: Work
+	of_obj, of_global, of_gives, of_name, of_classes: Readers
+
+	news: u8[+]                                     // by copy
+	flags: u16[+]                                   // by Place
+	times: u8[+]                                    // by Place: how often it has changed. Behind the values of a copy stand its arguments, and then what it gives
+	prop_times: Map[PropOf, u8]                     // the same for properties, elements and keys
+	global_times: u8[+]
+	names_at: Filled[+][+]                          // by object
+	built, walked: Builds[+]                        // by class: how its constructors fill a new object, and for functions that are used as classes
+	raw_old: bool[+]                                // of those: general copies could miss a field, so only the interpreter makes objects there
+	late: bool[+]                                   // classes with a parent whose constructor does not simply start with `super()`
+	same_prop: Map[PropOf, u32]                     // fields that are read or written at the same place are stored alike. Each has a number here,
+	prop_like: u32[+]                               // which leads to the one that stands for all of those
+	elem_like: O[+]                                 // the same for the elements of arrays
+
+	// The analysis has two parts. The first follows the program from its start. If something in it can call what this does not see, the second makes a general
+	// copy of every function. How things look is settled by then: what a general copy wants to store in objects, globals and variables of the first part has to fit.
+	frozen: O                                       // how many objects the first part has, or 0 while that goes on
+	settled: bool[+]                                // globals that the first part has set
+
+	each: bool                                      // the next call is `f.apply(x, list)` with what is in the list as arguments
+	like: Map[Site, Site]                           // places that make arrays or objects which turn up together, as far as is known by now. `notes.alike` is what holds
+	checked: bool[+]                                // by set: its objects have been looked at for that
+	merged: bool[+]                                 // by object: it is part of another one now
+	crowded: bool                                   // telling everything apart takes far too long, so all begins again with `joins`
+	counts: bool                                    // it is for a build that counts what gets lost, which makes no general copies if there are notes
+	most: u32                                       // how many kinds of arrays a value can have before that
+	most_copies: u32                                // of a function for different arguments, besides one for all others
+
+const MANY = 40                                         // from how many kinds of objects on a property counts as unknown in a program that has far too many of them
+const ELEM = 0xffffffff                                 // in place of a name in `prop_times`
+const KEY = 0xfffffffe
+
+// ---- to look at
+
+fn kind(s: An, o: O) -> Kind: return s.objs[o].kind
+fn sort_of(s: An, o: O) -> Sort: return s.objs[o].kind.sort
+fn many(s: An, a: Value) -> u32: return 0 if a.objs == 0 else s.sets.many(a.objs) // of its objects
+fn at(s: An, a: Value, i: u32) -> O: return s.sets.at(a.objs, i)
+fn one(s: An, a: Value) -> O: return s.sets.at(a.objs, 0) if a.objs != 0 and s.sets.many(a.objs) == 1 else NONE // if there is only one
+fn holds(s: An, a: Value, o: O) -> bool: return a.objs != 0 and s.sets.contains(a.objs, o)
+fn all_are(s: An, a: Value, sorts: u32) -> bool: return s.sets.sorts[a.objs] & ~sorts == 0 // its objects: `s.all_are(a, ARRS | LITS)`
+fn some_is(s: An, a: Value, sorts: u32) -> bool: return s.sets.sorts[a.objs] & sorts != 0
+fn is_any(s: An, a: Value) -> bool: return s.sets.sorts[a.objs] & (ANYS | ODDS) != 0 // only the interpreter can look into it
+fn could_be_false(s: An, a: Value) -> bool: return a.can_be_false() or s.bigs and s.is_any(a) // a big integer, of which nothing else is known, can be zero
+fn is_open(s: An, a: Value) -> bool: return s.sets.sorts[a.objs] & ANYS != 0 // nothing at all is known about it
+fn never(s: An, f: F, v: V) -> bool: return v & PAIR == 0 and s.marks[s.first[f] + v] & NEVER != 0 // the training run did not get there
+fn unseen(s: An, o: O) -> bool:
+	let k = s.sort_of(o)
+	return k == Sort.Any or k == Sort.Odd
+fn has_wild(s: An, a: Value) -> bool:
+	for i in 0..<s.many(a):
+		if s.objs[s.at(a, i)].wild: return true
+	return false
+fn tight(s: An) -> bool: return s.frozen > 0 and s.copies[s.cur].general // is it a general copy that wants something now?
+fn soft(s: An, o: O) -> bool:                           // can it take on another form at any time?
+	match s.sort_of(o):
+		Lit, Inst, Arr, Func, Class, Cell, Err, Ta, Map, Set, It: return s.softs
+		_: return false
+fn name_is(s: An, n: Name, t: u8[]) -> bool: return s.names.is(n, t)
+fn native_name(s: An, o: O) -> Name: return s.kind(o).n if s.sort_of(o) == Sort.Native else NONE
+fn prop(s: An, o: O, n: Name) -> u32:                   // its number, or NONE
+	let i = s.objs[o].props.find(n) else: NONE
+	return i
+fn prop_is(s: An, o: O, i: u32) -> Prop: return s.objs[o].props.entries[i].value
+fn only_length(edit s: An, a: Value) -> O:            // the object, if there is only one and it is no more than `{ length: n }`
+	let o = s.one(a)
+	if a.bits != 0 or o == NONE or s.sort_of(o) != Sort.Lit or s.objs[o].props.entries.len != 1: return NONE
+	let n = s.names.name("length")
+	let i = s.prop(o, n)
+	return o if i != NONE and s.prop_is(o, i).is.is_num() and not s.prop_is(o, i).absent else NONE
+fn is_dict(b: Obj) -> bool: return b.general and b.kind.sort == Sort.Lit
+fn is_row(b: Obj) -> bool: return not b.general and b.kind.sort == Sort.Arr
+fn is_array(b: Obj) -> bool: return b.general and b.kind.sort == Sort.Arr
+fn unsure(b: Obj) -> bool:                              // a record cannot tell a property that is missing from one that is undefined
+	for p in b.props.entries:
+		if p.value.absent and p.value.is.may(UNDEF): return true
+	return false
+fn ordered(b: Obj) -> bool:                             // whether the program can list the properties and always see them in the order that they have here
+	if b.mixed: return false
+	for p, i in b.props.entries:
+		if p.value.absent and i + 1 < b.props.entries.len: return false
+	return true
+fn ranked(b: Obj) -> bool:                              // whether each object has to note which properties it has, and in which order it got them. A byte for each is enough up to a point
+	return (b.kind.sort == Sort.Lit or b.kind.sort == Sort.Inst) and not b.general and b.props.entries.len <= 200 and (not b.ordered() or b.unsure())
+fn paired(b: Obj, n: Name) -> bool: return has(b.pairs, n)
+fn site(s: An, f: F, v: V) -> Site: return s.first[f] + v
+fn is_old(s: An, c: u32) -> bool: return s.old_at[c] != NONE // a function that is used as a class
+fn old_class(p: Program, s: An, f: F) -> u32:           // the class that this function is, or NONE
+	let c = p.funcs[f].class
+	return c if c != NONE and s.is_old(c) else NONE
+
+fn look_at(p: Program, edit s: An, f: F):               // sees to it that its marks are there
+	if s.about[f].marked: return
+	let m = marks_of(p, p.funcs[f])
+	for x, v in m: s.marks[s.first[f] + v] |= x
+	s.about[f].marked = true
+	s.about[f].index = indexes(p.funcs[f], m)
+
+fn go_to(edit s: An, c: C):                             // from now on this is the copy that is looked at
+	s.cur = c
+	s.f = s.copies[c].f
+	s.here = s.copies[c].at
+fn is_new(edit s: An, c: C, step: u8) -> bool:          // does this step still have to look at the copy? From now on it has
+	let is = s.news[c] & step != 0
+	s.news[c] &= ~step
+	return is
+fn copy_at(s: An, at: Place) -> C:                      // whose value is that?
+	var from = 0                                    // the last copy that begins there or before
+	var to = s.copies.len
+	while from + 1 < to:
+		let middle = (from + to) / 2
+		if s.copies[middle].at <= at: from = middle
+		else: to = middle
+	return from
+fn raw(s: An, v: V) -> Value: return s.vals[s.here + v]
+fn val(s: An, v: V) -> Value: return s.vals[s.here + v].without(UNSET) // everything but what looks for it or passes it on has made sure that a variable is set
+
+// ---- values
+
+fn join(edit s: An, a, b: Value) -> Value: return s.sets.joined(a, b)
+fn covers(edit s: An, a, b: Value) -> bool: return s.join(a, b) == a
+fn of(s: An, o: O) -> Value: return objects(s.single[o])
+fn these(edit s: An, l: O[]) -> Value: return objects(s.sets.set_of(l)) // l is sorted
+fn picked(edit s: An, a: Value, sorts: u32) -> Value:   // those of its objects that are one of these
+	if s.sets.sorts[a.objs] & ~sorts == 0: return objects(a.objs)
+	if s.sets.sorts[a.objs] & sorts == 0: return none()
+	var l: O[+]
+	for i in 0..<s.many(a):
+		let o = s.at(a, i)
+		if bit(s.sort_of(o)) & sorts != 0: l.add(o)
+	return s.these(l)
+
+// ---- objects, and who has to look again
+
+fn queue(edit s: An, c: C): s.work.add(c)
+fn reads(edit s: An, o: O): s.of_obj.note(o, s.cur)
+fn changed(edit s: An, o: O): s.work.add_readers(s.of_obj, o)
+fn classes_changed(edit s: An): s.work.add_readers(s.of_classes, 0)
+fn alike(s: An, k: Kind) -> Kind:
+	if s.notes.alike.entries.len == 0 or k.sort != Sort.Arr and k.sort != Sort.Lit or k.v & PAIR != 0: return k
+	let to = s.notes.alike.get(s.site(k.n, k.v)) else: return k
+	return s.at_site(k.sort, to)
+fn at_site(s: An, sort: Sort, at: Site) -> Kind:
+	let x = place_in(s.first, at)
+	return made(sort, x.f, x.v)
+fn find(s: An, k: Kind) -> O: return s.numbers.get_or(s.alike(k), NONE)
+fn obj(edit s: An, kind: Kind) -> O:                    // the one of this kind. If it isn't there, it is now
+	let k = s.alike(kind)
+	let o = s.numbers.entry(k)
+	if o < s.objs.len: return s.numbers.entries[o].value
+	s.numbers.entries[o].value = s.objs.len
+	return s.new_obj(k)
+fn new_obj(edit s: An, k: Kind) -> O:
+	let o = s.objs.len
+	s.objs.add(empty(k))
+	s.sets.kinds.add(bit(k.sort))
+	s.single.add(s.sets.set_of([o]))
+	s.elem_like.add(o)
+	s.filled.add(false)
+	s.filled_at.add(NONE)
+	if k.sort == Sort.Arr and k.v & PAIR == 0 and s.notes.stands(s.site(k.n, k.v)): s.generalize(o)
+	if k.sort == Sort.Class: s.class_is[k.n] = o
+	if k.sort == Sort.Inst or k.sort == Sort.Class:
+		s.of_class.add(o)
+		s.classes_changed()
+	if k.sort == Sort.Inst and s.notes.pairs.has(k.n):
+		let any = s.any()
+		for t in pairs_of(s.notes, k.n):
+			let n = s.names.name(t)
+			s.add_prop(o, n, any, true)
+			s.objs[o].pairs.add(n)
+	return o
+fn empty(k: Kind) -> Obj:
+	return Obj(kind: k, props: Map[Name, Prop](), elem: none(), key: none(), parent: NONE, general: false, mixed: false, bare: false, raw: false, wild: k.sort == Sort.Any or k.sort == Sort.Odd)
+fn native_obj(edit s: An, n: Name) -> O: return s.obj(made(Sort.Native, n, 0))
+fn value_of(edit s: An, k: Kind) -> Value:
+	let o = s.obj(k)
+	return s.of(o)
+fn func(edit s: An, f: F) -> Value: return s.value_of(made(Sort.Func, f, 0))
+fn made_here(edit s: An, sort: Sort, v: V) -> O: return s.obj(made(sort, s.f, v)) // what the function that is looked at makes at v
+fn any(edit s: An) -> Value:                            // what nobody can foresee
+	if s.any_one == NONE: s.any_one = s.obj(made(Sort.Any, 0, 0))
+	return Value(num: any_number(), objs: s.single[s.any_one], text: NONE, bits: ANY_BITS)
+fn odd(edit s: An) -> Value: return s.value_of(made(Sort.Odd, 0, 0)) // an object that only the interpreter has a form for
+
+// ---- what compiled code cannot do
+
+fn refuse(edit s: An) -> Value:                         // the interpreter does this one, as the objects have to stay as they are
+	s.refused = true
+	return none()
+fn keeps(edit s: An, o: O) -> bool:                     // whether an object has to stay as it is. Then the interpreter does the operation, which sees what really comes
+	let stays = o < s.frozen and s.tight()
+	s.refused = s.refused or stays
+	return stays
+fn granted(s: An, v: V) -> bool: return s.flags[s.here + v] & GRANTED != 0
+fn error(edit s: An, v: V, what: u8[]) -> Value:        // compiled code cannot do it
+	let why = s.says.entry(what)
+	return s.fails(v, why)
+fn fails(edit s: An, v: V, why: Why) -> Value:
+	// It can be possible after all once more is known. So this stops here until nothing else changes.
+	if not s.granted(v):
+		s.said[s.here + v].error = why
+		return none()
+	s.said[s.here + v].ask = why
+	return s.any()
+fn ask(edit s: An, v: V, what: u8[], guess: Value) -> Value: // the interpreter can do it alone, and gives this, as far as anyone can tell. That is checked
+	s.said[s.here + v].ask = s.says.entry(what)
+	return guess
+fn quick(edit s: An, v: V, l: Took[]):                  // compiled code does it if the values are of these kinds
+	s.flags[s.here + v] |= ASIDE
+	let i = s.fast.entry(s.here + v)
+	s.fast.entries[i].value.cut(0)
+	s.fast.entries[i].value.add_all(l)
+fn late(edit s: An, v: V, number: u32):                 // it takes this from a prototype, which need not be there from the start
+	s.flags[s.here + v] |= ASIDE
+	let i = s.lates.entry(s.here + v)
+	edit l = s.lates.entries[i].value
+	if not has(l, number): l.add(number)
+fn begins(edit s: An, v: V):                            // forgets what was found about the operation before
+	let at = s.here + v
+	s.said[at] = Said(error: 0, ask: 0)
+	if s.flags[at] & ASIDE != 0:
+		s.fast.remove_unordered(at)
+		s.lates.remove_unordered(at)
+		s.direct.remove_unordered(at)
+	s.flags[at] &= ~(HOPING | ASIDE)
+fn is_quick(s: An, v: V) -> bool: return s.flags[s.here + v] & ASIDE != 0 and s.fast.has(s.here + v)
+fn is_fine(s: An, v: V) -> bool:                        // whether compiled code can do it alone
+	let x = s.said[s.here + v]
+	return x.error == 0 and x.ask == 0
+
+// ---- what is in objects
+
+fn with_unseen(edit s: An, u: Unseen, a: Value) -> Value: // what is put somewhere, with what else could get there, if so far it is always one and the same
+	var r = a
+	let o = s.one(a)
+	if a.bits == 0 and o != NONE:
+		match s.sort_of(o):
+			Native:
+				for n in u.natives:
+					let x = s.native_obj(n)
+					r = s.join(r, s.of(x))
+			Func:
+				for g in u.funs:
+					let x = s.func(g)
+					r = s.join(r, x)
+			_: pass
+	else if a.objs == 0:
+		for x in u.plain:
+			let fits = a.bits & ~BOOL == 0 and a.bits != 0 if x.may(BOOL) else a.text != NONE and a.bits == STR if x.may(STR) else a.is_num() and a.num.lo == a.num.hi
+			if fits: r = s.join(r, x)
+	return r
+fn grown(edit times: Map[PropOf, u8], at: PropOf, new, old: Value) -> Value: // after a few changes numbers jump to the next round one
+	let i = times.entry(at)
+	edit t = times.entries[i].value
+	if t < 255: t += 1
+	return new.widened(old) if t > 3 else new
+fn read_elem(edit s: An, o: O) -> Value:
+	s.reads(o)
+	let e = s.objs[o].elem
+	return e.seen() if s.objs[o].is_array() else e  // elements of an array that were never set read as undefined
+fn read_key(edit s: An, o: O) -> Value:
+	s.reads(o)
+	return s.objs[o].key
+fn add_elem(edit s: An, o: O, is: Value):
+	var a = is
+	let k = s.kind(o)
+	if k.sort == Sort.Cell:
+		let i = s.unseen_cells.find(s.site(k.n, k.v)) else: NONE
+		if i != NONE: a = s.with_unseen(copy(s.unseen_cells.entries[i].value), a)
+	let old = s.objs[o].elem
+	let new = s.join(old, a)
+	if new == old or s.keeps(o): return
+	s.objs[o].elem = grown(edit s.prop_times, PropOf(obj: o, name: ELEM), new, old)
+	s.changed(o)
+fn add_key(edit s: An, o: O, is: Value):
+	let old = s.objs[o].key
+	let new = s.join(old, is)
+	if new == old or s.keeps(o): return
+	s.objs[o].key = grown(edit s.prop_times, PropOf(obj: o, name: KEY), new, old)
+	s.changed(o)
+fn generalize(edit s: An, o: O):                        // from now on a dictionary or a real array: one type for everything in it
+	let k = s.sort_of(o)
+	if s.objs[o].general or k != Sort.Lit and k != Sort.Arr or s.keeps(o): return
+	var all = s.objs[o].elem
+	for p in take(edit s.objs[o].props).entries: all = s.join(all, p.value.is)
+	s.objs[o].elem = all
+	s.objs[o].general = true
+	s.changed(o)
+fn array_here(edit s: An, v: V) -> O:                   // a real array that a built-in function makes at v
+	let o = s.made_here(Sort.Arr, v)
+	s.generalize(o)
+	return o
+fn add_prop(edit s: An, o: O, n: Name, is: Value, absent: bool):
+	var a = is
+	let u = s.unseen_props.find(n) else: NONE
+	if u != NONE: a = s.with_unseen(copy(s.unseen_props.entries[u].value), a)
+	let i = s.prop(o, n)
+	if o < s.frozen and s.tight():
+		if i != NONE:
+			let old = s.prop_is(o, i)
+			if (old.absent or not absent) and s.covers(old.is, a): return
+		s.refused = true
+		return
+	let gone = absent or s.objs[o].raw
+	let any = s.any() if s.joins else none()
+	if i == NONE: s.new_prop(o, n, Prop(is: a, absent: gone))
+	else:
+		let old = s.prop_is(o, i)
+		var new = Prop(is: a, absent: old.absent or gone)
+		// Such as what React keeps in a fiber: the training run says more about each place that reads it than all kinds of the program together.
+		if s.joins and s.notes.some and s.many(old.is) > MANY:
+			new.is = any
+			if new.is == old.is and (old.absent or not gone): return
+		else if s.joins and old.is.objs == any.objs and old.is.may(NUM):
+			new.is = old.is
+			if old.absent or not gone: return
+			new.absent = true
+		else:
+			new.is = s.join(old.is, a)
+			if new == old: return
+			new.is = grown(edit s.prop_times, PropOf(obj: o, name: n), new.is, old.is)
+		s.objs[o].props.entries[i].value = new
+	s.changed(o)
+fn new_prop(edit s: An, o: O, n: Name, is: Prop):
+	let k = s.sort_of(o)
+	if k != Sort.Arr and s.names.index[n] != NONE: s.objs[o].mixed = true // these come first when somebody lists them
+	s.objs[o].props.set(n, is)
+	if k != Sort.Lit and k != Sort.Inst and k != Sort.Err and k != Sort.Class: return
+	let i = s.named.entry(n)
+	include(edit s.named.entries[i].value, o)
+	s.work.add_readers(s.of_name, n)
+fn make_raw(edit s: An, o: O):                          // from now on any property of these instances can be missing
+	if s.objs[o].raw or o < s.frozen: return
+	s.objs[o].raw = true
+	for edit p in s.objs[o].props.entries: p.value.absent = true
+	s.changed(o)
+fn listed(edit s: An, o: O, v: V):                      // gets it ready to have its properties listed
+	s.reads(o)
+	read b = s.objs[o]
+	if b.general or b.ordered() and not b.unsure() or b.ranked(): return
+	if b.kind.sort == Sort.Lit: s.generalize(o)
+	else: s.error(v, "listing properties that come and go")
+
+// ---- fields and elements that are used at the same place are stored alike
+
+fn prop_node(edit s: An, o: O, n: Name) -> u32:           // the writer calls the types of fields by these numbers, so a field gets one even if nothing is stored like it
+	let i = s.same_prop.entry(PropOf(obj: o, name: n))
+	if i == s.prop_like.len: s.prop_like.add(i)
+	return representative(edit s.prop_like, i)
+fn is_settled(s: An, a: Value) -> bool: return s.tight() and s.at(a, 0) < s.frozen // one of the objects is of the first part, and it is a general copy that asks
+fn same_props(edit s: An, a: Value, n: Name):
+	var all = NONE
+	for i in 0..<s.many(a):
+		let o = s.at(a, i)
+		if s.prop(o, n) == NONE or s.objs[o].wild: continue
+		let x = s.prop_node(o, n)
+		if all == NONE: all = x
+		else if x != all:
+			if s.is_settled(a):
+				s.refused = true
+				return
+			s.prop_like[x] = all
+fn same_elems(edit s: An, a: Value):
+	if s.many(a) < 2: return
+	var all = NONE
+	for i in 0..<s.many(a):
+		let o = s.at(a, i)
+		if not s.objs[o].is_array() or s.objs[o].wild: continue
+		let x = representative(edit s.elem_like, o)
+		if all == NONE: all = x
+		else if x != all:
+			if s.is_settled(a):
+				s.refused = true
+				return
+			s.elem_like[x] = all
+fn same_cells(edit s: An, a: Value):
+	for i in 1..<s.many(a):
+		let x = s.at(a, i - 1)
+		let y = s.at(a, i)
+		let of_x = s.objs[x].elem
+		let of_y = s.objs[y].elem
+		s.add_elem(x, of_y)
+		s.add_elem(y, of_x)
+
+// ---- the objects that an operation works on. If there are others too, getting to it with one of those is a problem for when the program runs
+
+fn pick(edit s: An, a: Value, v: V, what: u8[], sorts: u32) -> Value: // those of these sorts
+	let good = s.picked(a, sorts)
+	if s.is_any(a) or good.objs == 0 and not a.is_none(): return s.error(v, what)
+	return good
+fn can_list(s: An, o: O) -> bool: return bit(s.sort_of(o)) & (LITS | INSTS) != 0 and s.objs[o].pairs.len == 0
+fn pick_listed(edit s: An, a: Value, v: V, what: u8[]) -> Value: // those whose properties compiled code can list
+	let some = s.pick(a, v, what, LITS | INSTS)
+	var l: O[+]
+	for i in 0..<s.many(some):
+		if s.can_list(s.at(some, i)): l.add(s.at(some, i))
+	if l.len == 0 and some.objs != 0: return s.error(v, what)
+	return s.these(l)
+fn all_in(edit s: An, o: O) -> Value:                   // everything that is in it, whatever its name
+	var r = s.objs[o].elem
+	for i in 0..<s.objs[o].props.entries.len:
+		let x = s.prop_is(o, i).is
+		r = s.join(r, x)
+	return r

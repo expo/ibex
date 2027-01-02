@@ -1,0 +1,520 @@
+// What becomes of functions, generators and classes.
+use ir
+use lower
+use lower_expressions
+use lower_patterns
+use lower_statements
+use scopes
+use text
+use tree
+use uses
+use words
+
+record Special:                                         // what is special about a function because of where it is
+	sort, home: u32                                 // home: the class that it is a method of, or NONE
+	fixed, derived: bool
+	_: u8[2]
+	fields: List                                    // what a constructor has to set up
+	debug: Atom                                     // for the compiler's own messages, or EMPTY
+fn ordinary(debug: Atom) -> Special: return Special(sort: 0, home: NONE, fixed: false, derived: false, fields: List(at: 0, many: 0), debug:)
+fn method_of(home: u32, fixed: bool, debug: Atom) -> Special: return Special(sort: METHOD, home:, fixed:, derived: false, fields: List(at: 0, many: 0), debug:)
+fn sort_of(x: FunctionNode) -> u32: return (GEN if x.gives else 0) | (ASYNC if x.waits else 0)
+fn length(t: Tree, params: List) -> u32:                // how many arguments a function says it takes
+	for n, i in t.kids[params.at..+params.many]:
+		match t.nodes[n].what:
+			Default: return i
+			_: pass
+	return params.many
+
+fn function(edit l: Lower, n: N, f: u32, name, debug: Atom) -> V: // name: what it is called if it has no name of its own
+	let x = l.t.functions[f]
+	var old = l.s.scopes[l.s.of[n]].old
+	if l.ahead > 0:
+		l.ahead -= 1
+		old = old or l.ahead == 0
+	let made = l.func(n, name, ordinary(debug))
+	// What the program does with it says whether it is a class, so nothing but its number is different here
+	if old and l.caps.len == 0 and not x.gives and not x.waits: l.p.funcs[made].class = l.new_class(made)
+	return l.closure(made)
+fn new_class(edit l: Lower, ctor: F) -> u32:
+	l.p.classes.add(Class(ctor:, simple: true, brand: false, private: false))
+	return l.p.classes.len - 1
+fn sets_field(t: Tree, n: N) -> bool:                   // this.a = …
+	match t.nodes[n].what:
+		Assign(left, _): return is_field(t, left)
+		Change(_, left, _): return is_field(t, left)
+		ChangeIf(_, left, _): return is_field(t, left)
+		Sequence(parts):
+			for x in t.kids[parts.at..+parts.many]:
+				match t.nodes[x].what:
+					Sequence: pass
+					_:
+						if sets_field(t, x): return true
+			return false
+		_: return false
+fn is_field(t: Tree, left: N) -> bool:
+	let Member(of, _, _) = t.what(bare(t, left)) else: return false
+	match t.nodes[of].what:
+		This: return true
+		_: return false
+// Whether a function is what programs had before there were classes: it fills in a new object, and the program does nothing with it but `new`. Then nobody can
+// tell it from a class with this constructor.
+fn only_makes(l: Lower, f: u32) -> bool:
+	read x = l.t.functions[f]
+	if x.name == NONE or l.script or x.gives or x.waits: return false
+	let y = l.s.of[x.name]
+	read v = l.s.vars[y]
+	if not is_top(l.s, v.scope) or not is_fixed(l.s, y) or v.news == 0 or v.news != v.uses: return false
+	for s in l.t.kids[x.body.at..+x.body.many]:
+		let Expr(of) = l.t.what(s) else: continue
+		if sets_field(l.t, of): return true
+	return false
+fn make_class(edit l: Lower, n: N, f: u32):             // such a function as a class
+	let name = l.t.functions[f].name
+	let class = l.new_class(0)
+	let ctor = l.func(n, EMPTY, Special(sort: CLASS, home: class, fixed: false, derived: false, fields: List(at: 0, many: 0), debug: EMPTY))
+	let base = l.stack.len
+	l.captured()
+	l.p.classes[class].ctor = ctor
+	l.p.classes[class].simple = l.stack.len == base
+	l.f.pos = l.t.nodes[n].from
+	l.set_var(l.s.of[name], l.op_of(Op.Class(class:, heir: false), base))
+fn func(edit l: Lower, n: N, name: Atom, s: Special) -> F: // of a Function that is no arrow. What it captures is in `caps`
+	let f = l.reserve()
+	let scope = l.s.of[n]
+	let x = l.function_at(n)
+	l.start(f, scope, s.sort | sort_of(x))
+	l.f.pos = l.t.nodes[n].from
+	l.f.home = s.home
+	l.f.fixed = s.fixed
+	l.f.derived = s.derived
+	if s.derived:
+		let calls = supers(l.t, x)
+		l.f.boxed = calls.inner or calls.before
+		l.f.sort |= DERIVED
+		if (calls.many > 1 or calls.inner) and (s.fields.many > 0 or l.p.classes[s.home].brand): l.fields_apart(scope, s.fields)
+		else: l.f.fields = s.fields
+	l.params(x, scope, s.fields, not s.derived)
+	l.statements(x.body)
+	l.gives(NONE)
+	let own = name if x.name == NONE else l.bound_name(x.name)
+	l.done(own if s.debug == EMPTY else s.debug, own, x.params.many, length(l.t, x.params))
+	return f
+fn function_at(l: Lower, n: N) -> FunctionNode:
+	let Function(f) = l.t.what(n) else: assert false
+	return l.t.functions[f]
+fn bound_name(l: Lower, n: N) -> Atom:                  // or EMPTY if it is a pattern
+	let Bound(name) = l.t.what(n) else: return EMPTY
+	return name
+fn arrow(edit l: Lower, n: N, f: u32, name, debug: Atom) -> V:
+	let made = l.reserve()
+	let x = l.t.functions[f]
+	l.start(made, l.s.of[n], ARROW | sort_of(x))
+	let around = l.outer.len - 1
+	l.f.home = l.outer[around].home
+	l.f.fixed = l.outer[around].fixed
+	l.f.derived = l.outer[around].derived
+	l.f.boxed = l.outer[around].boxed
+	l.f.fields = l.outer[around].fields
+	l.f.setup = l.outer[around].setup
+	l.f.pos = l.t.nodes[n].from
+	l.params(x, l.s.of[n], List(at: 0, many: 0), false)
+	if x.value != NONE: l.gives(l.expr(x.value))
+	else: l.statements(x.body)
+	l.gives(NONE)
+	l.done(name if debug == EMPTY else debug, name, x.params.many, length(l.t, x.params))
+	return l.closure(made)
+// The start of a function: what a call hands over, then the variables, the fields of a new object, and the patterns
+fn params(edit l: Lower, x: FunctionNode, scope: S, fields: List, sets: bool): // sets: it sets up the fields at once
+	let first = l.f.vals.len
+	for i in 0..<x.params.many: l.given(l.f.now, Op.Param(i))
+	let rest = l.given(l.f.now, Op.Rest(x.params.many)) if x.rest != NONE else NONE
+	// An asynchronous function gives a promise even if something goes wrong with its arguments
+	if x.waits and not x.gives: l.generator()
+	if l.f.boxed and l.f.sort & ARROW == 0: l.write(OF_THIS, l.op(Op.NewCell, [l.hole()]))
+	l.enter_scope(scope)
+	if x.sort == Sort.Expression and x.name != NONE: l.set_var(l.s.of[x.name], l.given(l.f.now, Op.Callee))
+	if sets: l.set_fields(fields)
+	for i in 0..<x.params.many: l.assign_to(l.t.kids[x.params.at + i], first + i)
+	if x.rest != NONE: l.assign_to(x.rest, rest)
+	for i in 0..<l.s.twins.len:
+		let both = l.s.twins[i]
+		if both.scope == scope: l.set_var(both.own, l.get_var(both.given))
+	if x.gives: l.generator()
+fn generator(edit l: Lower):
+	// An asynchronous function has no use for the function itself, which only says what the prototype of a generator is
+	let kind = l.f.sort & (GEN | ASYNC)
+	l.op(Op.Gen(kind), [l.undef() if kind == ASYNC else l.given(l.f.now, Op.Callee)])
+fn waits(l: Lower) -> bool: return l.f.sort & (GEN | ASYNC) == GEN | ASYNC // has a value that leaves the generator to be waited for first?
+fn gives(edit l: Lower, v: V):                          // `return`. v: NONE if there is none
+	let x = l.op(Op.Await, [v]) if v != NONE and waits(l) else v
+	l.leave(Exit.Return, x)
+fn result(edit l: Lower, v: V) -> V:                    // what a function gives in the end. For a constructor whose object is in a cell that is the object, unless it returns another one
+	if not l.f.boxed or l.f.sort & ARROW > 0: return v if v != NONE else l.undef()
+	let end = l.block()
+	let both = l.temp()
+	if v != NONE:
+		let two = l.branch(l.op(Op.Bin(Bin.SEq), [v, l.undef()]))
+		l.at(two.no)
+		l.write(both, v)
+		l.jump(end)
+		l.at(two.yes)
+	l.write(both, l.this())
+	l.jump(end)
+	l.into(end)
+	return l.read(both)
+fn this(edit l: Lower) -> V:                            // which a constructor with a parent only has after `super()`
+	let v = l.read(OF_THIS)
+	if l.f.boxed: return l.op(Op.CGet(NO_THIS), [v])
+	if l.f.derived and l.f.sort & ARROW == 0 and may_be_hole(l, v): l.op(Op.Early(NO_THIS), [v])
+	return v
+
+// ---- generators
+
+fn yields(edit l: Lower, of: N, all: bool) -> V:
+	let v = l.expr(of) if of != NONE else l.undef()
+	if all: return l.yield_all(v)
+	let out = l.op(Op.Await, [v]) if waits(l) else v
+	let sent = l.op(Op.Yield(false), [out])
+	let two = l.branch(l.op(Op.Resumed, []))
+	l.at(two.yes)
+	l.gives(sent)
+	l.at(two.no)
+	return sent
+fn yield_all(edit l: Lower, x: V) -> V:                 // `yield*`: passes everything on to another iterator until that one is done
+	let waits = waits(l)
+	let it = l.op(Op.AsyncIter if waits else Op.IterRec, [x])
+	let answer = l.temp()
+	let returns = l.temp()                          // the generator is told to return
+	l.write(answer, l.op(Op.IterCall(0), [it, l.undef()]))
+	l.write(returns, l.op(Op.Bool(false), []))
+	let head = l.block()
+	l.go(head)
+	var r = l.read(answer)
+	if waits: r = l.op(Op.Await, [r])
+	l.op(Op.IterRes, [r])
+	let over = l.branch(l.get(r, word(Tok.Done)))
+	l.at(over.no)
+	// A generator that is not asynchronous hands on the answer as it is
+	let out = l.get(r, word(Tok.Value)) if waits else r
+	let handler = l.block()
+	l.guard(handler, false)
+	let sent = l.op(Op.Yield(not waits), [out])
+	let how = l.op(Op.Resumed, [])
+	l.guarded()
+	l.write(returns, how)
+	let two = l.branch(how)
+	l.at(two.no)
+	l.write(answer, l.op(Op.IterCall(0), [it, sent]))
+	l.jump(head)
+	l.at(two.yes)
+	let left = l.op(Op.IterCall(1), [it, sent])
+	let gone = l.branch(l.op(Op.Missing, [left]))
+	l.at(gone.yes)
+	l.gives(sent)
+	l.at(gone.no)
+	l.write(answer, left)
+	l.jump(head)
+	// An exception is thrown into it
+	let e = l.catch(handler)
+	let thrown = l.op(Op.IterCall(2), [it, e])
+	let deaf = l.branch(l.op(Op.Missing, [thrown]))
+	l.at(deaf.yes)
+	l.close(it, waits)
+	l.throw(Tok.TypeError, "The iterator does not provide a 'throw' method")
+	l.at(deaf.no)
+	l.write(answer, thrown)
+	l.write(returns, l.op(Op.Bool(false), []))
+	l.jump(head)
+	l.seal(head)
+	l.at(over.yes)
+	let v = l.get(r, word(Tok.Value))
+	let end = l.branch(l.read(returns))
+	l.at(end.yes)
+	l.leave(Exit.Return, v)
+	l.at(end.no)
+	return v
+
+// ---- super
+
+record Supers:                                          // how a constructor calls `super()`
+	many: u32                                       // how often
+	inner, before: bool                             // an arrow function does it. One that uses `this` or `super` comes before that
+	_: u8[2]
+	arrow, first: u32                               // where the outermost arrow function around the current place starts, and where the first call ends, or NONE
+	uses: u32                                       // where the first such arrow function starts, or NONE
+fn supers(t: Tree, x: FunctionNode) -> Supers:
+	var s = Supers(many: 0, inner: false, before: false, arrow: NONE, first: NONE, uses: NONE)
+	seek_supers(edit s, t, x.params)
+	if x.rest != NONE: seek_super(edit s, t, x.rest)
+	seek_supers(edit s, t, x.body)
+	s.before = s.uses != NONE and s.uses < s.first
+	return s
+fn seek_supers(edit s: Supers, t: Tree, all: List):
+	for n in t.kids[all.at..+all.many]: seek_super(edit s, t, n)
+fn seek_super(edit s: Supers, t: Tree, n: N):
+	var arrow = s.arrow
+	match t.nodes[n].what:
+		This, Super:
+			s.uses = min(s.uses, s.arrow)
+			return
+		Call(callee, args, _):
+			if is_super(t, callee):
+				s.many += 1
+				if s.arrow != NONE: s.inner = true
+				else: s.first = min(s.first, t.nodes[n].to)
+				return seek_supers(edit s, t, args)
+		Function(f):
+			if t.functions[f].sort != Sort.Arrow: return
+			if arrow == NONE: arrow = t.nodes[n].from
+		Class(c):
+			if t.classes[c].parent != NONE: seek_super(edit s, t, t.classes[c].parent)
+			for p in t.kids[t.classes[c].parts.at..+t.classes[c].parts.many]:
+				match t.nodes[p].what:
+					Method(_, _, computed, key, _):
+						if computed: seek_super(edit s, t, key)
+					Field(_, computed, key, _):
+						if computed: seek_super(edit s, t, key)
+					Accessor(computed, key, _):
+						if computed: seek_super(edit s, t, key)
+					_: pass
+			return
+		Name, Bound, Str, Num, Key: return
+		_: pass
+	let was = s.arrow
+	s.arrow = arrow
+	var all: N[+]
+	parts(t, n, edit all)
+	for x in all: seek_super(edit s, t, x)
+	s.arrow = was
+fn super_call(edit l: Lower, base: u32, all: bool) -> V: // its arguments are on the stack from `base` on. all: they are all that the constructor got, however many there are
+	if l.f.home == NONE or l.f.fixed:
+		l.stack.cut(base)
+		return l.unsup("super here")
+	let boxed = l.f.boxed
+	let this = l.hole() if boxed else l.read(OF_THIS)
+	let newt = l.read(OF_NEWT)
+	let active = l.read(OF_ACTIVE)
+	let from = l.f.args.len
+	for v in [this, newt, active]: l.f.args.add(plain(v))
+	l.f.args.add_all(l.stack[base..<l.stack.len])
+	l.stack.cut(base)
+	let v = l.op_from(Op.SuperCall(class: l.f.home, own: not boxed, all:), from)
+	if boxed: l.op(Op.SetThis, [l.read(OF_THIS), v])
+	else: l.write(OF_THIS, v)
+	if l.f.setup != NONE: l.op(Op.Call, [l.read(l.f.setup), v])
+	else:
+		let fields = l.f.fields
+		l.set_fields(fields)
+	return v
+record Parent: class: u32, fixed: bool, _: u8[3], home, this: V
+fn super_at(edit l: Lower) -> Parent:                   // where a property of the parent is looked for
+	let none = l.f.home == NONE
+	let home = l.read(OF_HOME)
+	return Parent(class: 0xffff if none else l.f.home, fixed: l.f.fixed and not none, home:, this: l.this())
+fn super_get(edit l: Lower, n: N) -> V:                 // super.x
+	match l.t.nodes[n].what:
+		Member(_, name, _):
+			let k = l.str(name)
+			let s = l.super_at()
+			let what = l.name(name)
+			return l.op(Op.SuperFixed(class: s.class, name: what) if s.fixed else Op.Super(class: s.class, name: what), [s.home, k, s.this])
+		Index(_, at, _):
+			l.this()
+			let k = l.expr(at)
+			let s = l.super_at()
+			return l.op(Op.SuperGet(class: s.class, fixed: s.fixed), [s.home, k, s.this])
+		_: return l.unsup("super here")
+
+// ---- classes
+
+fn private(edit l: Lower, name: Atom) -> Name:          // of #name
+	for i in 0..<l.hidden.len:
+		let x = l.hidden[l.hidden.len - 1 - i]
+		if x.name == name: return x.is
+	return l.name(l.text_atom("\u{1}?:#", name))
+fn shown(edit l: Lower, key: N) -> Atom:                // the name of a property that is known here, as the program sees it
+	let PrivateKey(name) = l.t.what(key) else: return l.names[l.static_key(key)]
+	return l.text_atom("#", name)
+fn static_key(edit l: Lower, key: N) -> Name:           // the name of a property that is known here, or NONE
+	match l.t.nodes[key].what:
+		Key(name): return l.name(name)
+		PrivateKey(name): return l.private(name)
+		Str(text): return l.name(text)
+		Num(x):
+			if x != floor(x) or x >= 1e15: return NONE
+			var digits: u8[+]
+			digits.add_number(x)
+			return l.name(atom(edit l.t.atoms, digits))
+		_: return NONE
+fn key_value(edit l: Lower, key: N) -> V:               // the name of a property as a value
+	match l.t.nodes[key].what:
+		Key, PrivateKey: return l.op(Op.Str(l.static_key(key)), [])
+		_: return l.expr(key)
+fn key(edit l: Lower, key: N) -> V: return l.op(Op.Key, [l.key_value(key)])
+fn key_var(edit l: Lower, v: V) -> Var:                 // keeps something that is worked out once with a class
+	let who = l.temp() | KEPT
+	l.kept.add(Kept(who:, depth: l.outer.len))
+	l.write(who, v)
+	return who
+fn set_fields(edit l: Lower, fields: List):             // of a new object. The first one can be the sign that it has the private methods of the class
+	if l.f.sort & (CLASS | FIELDS) > 0 and l.f.home != NONE and not l.f.fixed and l.p.classes[l.f.home].brand:
+		let this = l.this()
+		l.op(Op.Brand(l.f.home), [this, l.read(OF_HOME)])
+	for i in 0..<fields.many:
+		let x = l.fields[fields.at + i]
+		l.f.pos = l.t.nodes[x.key].from
+		l.set_field(l.this(), x)
+fn set_field(edit l: Lower, of: V, x: FieldOf):
+	if x.at == NONE:
+		let name = l.static_key(x.key)
+		let shown = l.shown(x.key) if x.value != NONE else EMPTY
+		let v = l.named_expr(x.value, shown, shown) if x.value != NONE else l.undef()
+		l.op(Op.Def(name), [of, v])
+		return
+	let v = l.expr(x.value) if x.value != NONE else l.undef()
+	l.op(Op.DefAt, [of, l.read(x.at), v])
+fn fields_apart(edit l: Lower, scope: S, fields: List): // the same as a function, for a constructor that calls `super()` in several places
+	let f = l.reserve()
+	let home = l.f.home
+	let fixed = l.f.fixed
+	let pos = l.f.pos
+	l.start(f, scope, METHOD | FIELDS)
+	l.f.home = home
+	l.f.fixed = fixed
+	l.f.pos = pos
+	l.set_fields(fields)
+	l.gives(NONE)
+	l.done(atom(edit l.t.atoms, "<fields>"), EMPTY, 0, 0)
+	let v = l.closure(f)
+	let setup = l.key_var(v)
+	l.f.setup = setup
+fn symbol_key(l: Lower, key: N) -> Atom:                // for [Symbol.iterator] and [Symbol.toStringTag] which one it is, or NONE
+	let Member(of, what, _) = l.t.what(key) else: return NONE
+	return what if name_at(l.t, of) == word(Tok.Symbol) and (what == word(Tok.Iterator) or what == word(Tok.ToStringTag)) else NONE
+record MethodOf: key: N, f: N, kind: MKind, fixed: bool, _: u8[2], name: Name, at: V // a method. at: its name if that is a value
+fn class(edit l: Lower, n: N, c: u32, called: Atom) -> V: // called: what it is called if it has no name of its own
+	let x = l.t.classes[c]
+	if x.marks.many + x.inner.many > 0: return l.unsup("decorator")
+	let name = called if x.name == NONE else l.bound_name(x.name)
+	let scope = l.s.of[n]
+	l.enter_scope(scope)
+	let parent = l.expr(x.parent) if x.parent != NONE else NONE
+	let class = l.new_class(0)
+	if x.name != NONE: l.inner.add(l.s.of[x.name])
+	let hidden = l.hidden.len
+	for i in 0..<x.parts.many: l.hide(l.t.kids[x.parts.at + i], class)
+	// Computed names come in the order of the class, and everything else after them
+	var methods: MethodOf[+]
+	var fields, later: FieldOf[+]                   // later: what is static. A block has no key
+	for i in 0..<x.parts.many:
+		let p = l.t.kids[x.parts.at + i]
+		match l.t.nodes[p].what:
+			Method(kind, fixed, computed, key, f):
+				if f == x.ctor: continue
+				var part = MethodOf(key:, f:, kind:, fixed:, name: NONE, at: NONE)
+				let symbol = symbol_key(l, key)
+				if symbol != NONE: part.name = l.name(l.text_atom("@@", symbol))
+				else if not computed: part.name = l.static_key(key)
+				if part.name == NONE: part.at = l.key(key)
+				methods.add(part)
+			Field(fixed, computed, key, value):
+				let at = NONE if not computed and l.static_key(key) != NONE else l.key_var(l.key(key))
+				if fixed: later.add(FieldOf(key: p, value:, at:))
+				else: fields.add(FieldOf(key:, value:, at:))
+			Static: later.add(FieldOf(key: p, value: NONE, at: NONE))
+			Accessor: l.unsup("accessor field")
+			_: pass
+	let all = List(at: l.fields.len, many: fields.len)
+	l.fields.add_all(fields)
+	let ctor = l.func(x.ctor, name, Special(sort: CLASS, home: class, fixed: false, derived: parent != NONE, fields: all, debug: name)) if x.ctor != NONE else l.constructor(n, class, name, parent != NONE, all)
+	l.p.classes[class].ctor = ctor
+	if parent != NONE: l.push(parent, How.Plain, NONE)
+	let base = l.stack.len
+	l.captured()
+	for m in methods: l.class_method(class, name, m, base)
+	l.fields.cut(all.at)
+	l.p.classes[class].simple = l.stack.len == base
+	l.f.pos = l.t.nodes[n].from
+	let v = l.op_of(Op.Class(class:, heir: parent != NONE), base - u32(parent != NONE))
+	if x.name != NONE: l.set_var(l.s.of[x.name], v)
+	if later.len > 0: l.statics(v, class, later)
+	l.hidden.cut(hidden)
+	if x.name != NONE: l.inner.pop()
+	return v
+fn hide(edit l: Lower, n: N, class: u32):               // the private name of a part of a class
+	var key = NONE
+	var method = false
+	match l.t.nodes[n].what:
+		Method(_, fixed, _, k, _):
+			key = k
+			// Methods and accessors of objects stay with the class. The objects only have a sign
+			method = not fixed
+		Field(_, _, k, _): key = k
+		Accessor(_, k, _): key = k
+		_: return
+	let PrivateKey(name) = l.t.what(key) else: return
+	if method: l.p.classes[class].brand = true
+	l.p.classes[class].private = true
+	var text: u8[+]
+	text.add(BRANDED if method else PRIVATE)
+	text.add_number(class)
+	text.add_all(":#")
+	l.hidden.add(Private(name:, is: l.name(l.text_atom(text, name))))
+fn constructor(edit l: Lower, n: N, class: u32, name: Atom, heir: bool, fields: List) -> F: // for a class without one
+	let f = l.reserve()
+	l.start(f, l.s.of[n], CLASS | DERIVED if heir else CLASS)
+	l.f.pos = l.t.nodes[n].from
+	l.f.home = class
+	let many = 8 if heir else 0
+	if heir:
+		l.f.derived = true
+		l.f.fields = fields
+		let base = l.stack.len
+		for i in 0..<many: l.push(l.given(l.f.now, Op.Param(i)), How.Plain, NONE)
+		l.super_call(base, true)
+	else: l.set_fields(fields)
+	l.gives(NONE)
+	l.done(name, name, many, 0)
+	return f
+fn class_method(edit l: Lower, class: u32, name: Atom, m: MethodOf, base: u32):
+	var shown = EMPTY
+	if m.name != NONE and is_text(l.t.atoms, l.names[m.name], "@@iterator"): shown = atom(edit l.t.atoms, "[Symbol.iterator]")
+	else if m.name != NONE and is_text(l.t.atoms, l.names[m.name], "@@toStringTag"): shown = atom(edit l.t.atoms, "[Symbol.toStringTag]")
+	else if m.name != NONE: shown = l.shown(m.key)
+	let js = shown if m.kind == MKind.Method else l.text_atom("get " if m.kind == MKind.Get else "set ", shown)
+	var debug: u8[+]
+	spell(l.t.atoms, name, edit debug)
+	debug.add('.')
+	let f = l.func(m.f, js, method_of(class, m.fixed, l.text_atom(debug, shown)))
+	let at = l.stack.len - base if m.name == NONE else NONE
+	if m.name == NONE: l.push(m.at, How.Plain, NONE)
+	let caps = l.stack.len - base
+	l.captured()
+	l.p.classes[class].methods.add(Method(key: m.name if m.name != NONE else 0, at:, f:, kind: m.kind, fixed: m.fixed, caps:))
+fn statics(edit l: Lower, class: V, number: u32, all: FieldOf[]): // static fields and blocks run as part of the function around the class, but have the class as `this`
+	let this = l.read(OF_THIS)
+	let home = l.read(OF_HOME)
+	l.write(OF_THIS, class)
+	l.write(OF_HOME, class)
+	let was = Special(sort: 0, home: l.f.home, fixed: l.f.fixed, derived: l.f.derived, fields: List(at: 0, many: 0), debug: EMPTY)
+	let boxed = l.f.boxed
+	l.f.home = number
+	l.f.fixed = true
+	l.f.derived = false
+	l.f.boxed = false
+	for x in all:
+		match l.t.nodes[x.key].what:
+			Field(_, _, key, value):
+				l.f.pos = l.t.nodes[x.key].from
+				l.set_field(class, FieldOf(key:, value:, at: x.at))
+			Static(body):
+				l.enter_scope(l.s.of[x.key])
+				l.statements(body)
+			_: pass
+	l.f.home = was.home
+	l.f.fixed = was.fixed
+	l.f.derived = was.derived
+	l.f.boxed = boxed
+	l.write(OF_THIS, this)
+	l.write(OF_HOME, home)

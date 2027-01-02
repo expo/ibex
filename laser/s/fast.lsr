@@ -1,0 +1,1686 @@
+// Loops over numbers, by a small interpreter of their own.
+//
+// When a loop has made some turns, `plan` looks at its instructions once. If they only work with numbers, typed arrays, lists
+// and texts, it writes them down again for the kinds that are there now: integers are integers, where a list lies and how
+// long it is stands ready, and nothing asks any more what something is. `turns` does that. It stops in front of every
+// instruction for which something is not as expected: an index behind the end, a sum that needs more than 32 bits. What the
+// registers of the program should hold there is known for each instruction, so the interpreter goes on as if nothing had been.
+use cage
+use props
+use ops
+use loop
+use many
+use math
+
+const FAST: u32 = 0xf7f00000                            // 1 MiB below the stack: what is known about loops
+const ROOM: u32 = 0xf7f09000                            // where the lists of each loop begin
+const MANY = 255
+const FAILED: u32 = 0xf7f08100                           // loops without a plan: where they end, and the instruction that was in the way. For RTSTAT
+record Do:                                              // one operation. a, b, c: slots of the bank
+	op, a, b, c: u8
+	to: u32                                             // where it leads, or what an index is multiplied with
+	k: u64
+record Need:                                            // what has to be so when the loop starts, and where it goes
+	how, kind, slot, more: u8                           // more: a second slot, for the same number as a float
+	at, hdr, up: u32
+	want: u64
+record Out: id, slot, how, _: u8                        // what has to be written back
+record Loop:
+	ops, needs, outs, plain bank: u32
+	nneeds, ids, head, back: u32
+	entries, refused, plans, nfloats: u32
+	turns: i64
+	boxed: u64                                          // registers that hold integers only sometimes
+	many: u32                                           // how to do many turns at once: `Rows` in many.lsr, or 0
+	_: u32[11]
+	plain next: u32                                     // another plan for the same loop, for other kinds. MANY + 1: there will be no more
+	won: u32                                            // turns since `tries` was a multiple of 256
+	tries, rest, wait, _: u16                           // rest: how often 256 turns go by before it is tried again. wait: how long the last rest was
+
+// Where something comes from that the loop only reads.
+const H_REG: u8 = 0
+const H_GLOB: u8 = 1
+const H_CAP: u8 = 2
+const H_NAME: u8 = 3                                    // a property of the global object, by the instruction that reads it
+const H_PROP: u8 = 4                                    // a property of an object that comes from one of these places itself
+// What something is. From 64 on it is an integer: 64 and how many bits, and 128 if it can be negative.
+const T_RAW: u8 = 0
+const T_NUM: u8 = 1
+const T_BOOL: u8 = 2
+const T_OBJ: u8 = 3
+const T_DEAD: u8 = 4                                    // nobody needs it any more
+const T_INT: u8 = 64
+const T_NEG: u8 = 128
+
+const Q_EXIT = 0
+const Q_MOV = 1
+const Q_I2F = 2
+const Q_F2I = 3
+const Q_F2W = 4
+const Q_ADD = 5
+const Q_ADDC = 6
+const Q_SUB = 7
+const Q_SUBC = 8
+const Q_MUL = 9
+const Q_MULC = 10
+const Q_NEGC = 11
+const Q_REM = 12
+const Q_AND = 13
+const Q_OR = 14
+const Q_XOR = 15
+const Q_SHL = 16
+const Q_SHR = 17
+const Q_USHR = 18
+const Q_FADD = 19
+const Q_FSUB = 20
+const Q_FMUL = 21
+const Q_FDIV = 22
+const Q_FNEG = 23
+const Q_JLT = 24
+const Q_JGE = 25
+const Q_JEQ = 26
+const Q_JNE = 27
+const Q_JFLT = 28
+const Q_JFNL = 29
+const Q_JFLE = 30
+const Q_JFNG = 31
+const Q_JFEQ = 32
+const Q_JFNQ = 33
+const Q_JFT = 34
+const Q_JFF = 35
+const Q_JBT = 36
+const Q_JBF = 37
+const Q_JMP = 38
+const Q_SLT = 39
+const Q_SGE = 40
+const Q_SEQ = 41
+const Q_SNE = 42
+const Q_SFLT = 43
+const Q_SFLE = 44
+const Q_SFEQ = 45
+const Q_SFNQ = 46
+const Q_SNOT = 47
+const Q_LD = 48                                         // and the kind of the elements: as typed arrays are numbered, and 9 for a list
+const Q_LX = 58                                         // the same with an index that is multiplied, and something added
+const Q_ST = 68
+const Q_SX = 78
+const Q_LOOP = 88
+const Q_LOOPGE = 89
+const Q_LOOPLT = 90
+const Q_LOOPNL = 91
+const Q_SQRT = 92
+const Q_ABS = 93
+const Q_FLOOR = 94
+const Q_CEIL = 95
+const Q_TRUNC = 96
+const Q_LIBM = 97
+const Q_FMIN = 98
+const Q_FMAX = 99
+const Q_IMUL = 100
+const Q_CLZ = 101
+const Q_FROUND = 102
+const Q_LEN = 103
+const Q_LABEL = 104                                     // these three only in many.lsr
+const Q_BLEND = 105
+const Q_ROW = 106
+
+
+inline fn int(x: u64) -> i64:
+	read w = x as i64
+	return w
+inline fn word_of(x: i64) -> u64:
+	read w = x as u64
+	return w
+inline fn low32(x: u64) -> u32: return u32(x & LOW)
+inline fn wide32(x: u32) -> u64: return word_of(i64(signed(x)))        // 32 bits with a sign
+inline fn fits(x: u64) -> bool: return (x +% 0x80000000) >> 32 == 0
+inline fn clean(x: u64) -> u64: return x if of_bits(x) == of_bits(x) else NAN
+
+// ---- the operations
+
+fn turns(edit m: Cage, ops, bank: u32) -> u32:
+	ships
+	edit v = m.h.b[bank..+2048] as u64[256]
+	var at = ops
+	read run = m.h.b[RUN..+248] as Run
+	var fuel = run.fuel
+	while true:
+		read o = m.h.b[at..+16] as Do
+		match o.op:
+			Q_MOV:
+				v[o.a] = v[o.b]
+				at +%= 16
+				continue
+			Q_I2F:
+				v[o.a] = raw(rounded(int(v[o.b])))
+				at +%= 16
+				continue
+			Q_F2I:
+				let n = js_i32(of_bits(v[o.b]))
+				if raw(f64(n)) != v[o.b]: break
+				v[o.a] = word_of(i64(n))
+				at +%= 16
+				continue
+			Q_F2W:
+				v[o.a] = word_of(i64(js_i32(of_bits(v[o.b]))))
+				at +%= 16
+				continue
+			Q_ADD:
+				v[o.a] = v[o.b] +% v[o.c]
+				at +%= 16
+				continue
+			Q_ADDC:
+				let x = v[o.b] +% v[o.c]
+				if not fits(x): break
+				v[o.a] = x
+				at +%= 16
+				continue
+			Q_SUB:
+				v[o.a] = v[o.b] -% v[o.c]
+				at +%= 16
+				continue
+			Q_SUBC:
+				let x = v[o.b] -% v[o.c]
+				if not fits(x): break
+				v[o.a] = x
+				at +%= 16
+				continue
+			Q_MUL:
+				v[o.a] = v[o.b] *% v[o.c]
+				at +%= 16
+				continue
+			Q_MULC:                                     // -0 is no integer
+				let x = v[o.b] *% v[o.c]
+				if not fits(x) or x == 0 and int(v[o.b] | v[o.c]) < 0: break
+				v[o.a] = x
+				at +%= 16
+				continue
+			Q_NEGC:
+				if v[o.b] == 0: break
+				v[o.a] = 0 -% v[o.b]
+				at +%= 16
+				continue
+			Q_REM:
+				let x = v[o.b]
+				let y = v[o.c]
+				if int(x) < 0 or int(y) <= 0: break
+				v[o.a] = x % y
+				at +%= 16
+				continue
+			Q_AND:
+				v[o.a] = wide32(low32(v[o.b]) & low32(v[o.c]))
+				at +%= 16
+				continue
+			Q_OR:
+				v[o.a] = wide32(low32(v[o.b]) | low32(v[o.c]))
+				at +%= 16
+				continue
+			Q_XOR:
+				v[o.a] = wide32(low32(v[o.b]) ^ low32(v[o.c]))
+				at +%= 16
+				continue
+			Q_SHL:
+				v[o.a] = wide32(low32(v[o.b]) <<% (low32(v[o.c]) & 31))
+				at +%= 16
+				continue
+			Q_SHR:
+				v[o.a] = word_of(i64(signed(low32(v[o.b])) >> (low32(v[o.c]) & 31)))
+				at +%= 16
+				continue
+			Q_USHR:
+				v[o.a] = u64(low32(v[o.b]) >> (low32(v[o.c]) & 31))
+				at +%= 16
+				continue
+			Q_FADD:
+				v[o.a] = raw(of_bits(v[o.b]) + of_bits(v[o.c]))
+				at +%= 16
+				continue
+			Q_FSUB:
+				v[o.a] = raw(of_bits(v[o.b]) - of_bits(v[o.c]))
+				at +%= 16
+				continue
+			Q_FMUL:
+				v[o.a] = raw(of_bits(v[o.b]) * of_bits(v[o.c]))
+				at +%= 16
+				continue
+			Q_FDIV:
+				v[o.a] = raw(of_bits(v[o.b]) / of_bits(v[o.c]))
+				at +%= 16
+				continue
+			Q_FNEG:
+				v[o.a] = raw(-of_bits(v[o.b]))
+				at +%= 16
+				continue
+			Q_JLT:
+				at = o.to if int(v[o.b]) < int(v[o.c]) else at +% 16
+				continue
+			Q_JGE:
+				at = o.to if int(v[o.b]) >= int(v[o.c]) else at +% 16
+				continue
+			Q_JEQ:
+				at = o.to if v[o.b] == v[o.c] else at +% 16
+				continue
+			Q_JNE:
+				at = o.to if v[o.b] != v[o.c] else at +% 16
+				continue
+			Q_JFLT:
+				at = o.to if of_bits(v[o.b]) < of_bits(v[o.c]) else at +% 16
+				continue
+			Q_JFNL:
+				at = at +% 16 if of_bits(v[o.b]) < of_bits(v[o.c]) else o.to
+				continue
+			Q_JFLE:
+				at = o.to if of_bits(v[o.b]) <= of_bits(v[o.c]) else at +% 16
+				continue
+			Q_JFNG:
+				at = at +% 16 if of_bits(v[o.b]) <= of_bits(v[o.c]) else o.to
+				continue
+			Q_JFEQ:
+				at = o.to if of_bits(v[o.b]) == of_bits(v[o.c]) else at +% 16
+				continue
+			Q_JFNQ:
+				at = at +% 16 if of_bits(v[o.b]) == of_bits(v[o.c]) else o.to
+				continue
+			Q_JFT:
+				at = o.to if of_bits(v[o.b]) < 0 or of_bits(v[o.b]) > 0 else at +% 16
+				continue
+			Q_JFF:
+				at = at +% 16 if of_bits(v[o.b]) < 0 or of_bits(v[o.b]) > 0 else o.to
+				continue
+			Q_JBT:
+				at = o.to if v[o.b] & 1 != 0 else at +% 16
+				continue
+			Q_JBF:
+				at = o.to if v[o.b] & 1 == 0 else at +% 16
+				continue
+			Q_JMP:
+				at = o.to
+				continue
+			Q_SLT:
+				v[o.a] = truth(int(v[o.b]) < int(v[o.c]))
+				at +%= 16
+				continue
+			Q_SGE:
+				v[o.a] = truth(int(v[o.b]) >= int(v[o.c]))
+				at +%= 16
+				continue
+			Q_SEQ:
+				v[o.a] = truth(v[o.b] == v[o.c])
+				at +%= 16
+				continue
+			Q_SNE:
+				v[o.a] = truth(v[o.b] != v[o.c])
+				at +%= 16
+				continue
+			Q_SFLT:
+				v[o.a] = truth(of_bits(v[o.b]) < of_bits(v[o.c]))
+				at +%= 16
+				continue
+			Q_SFLE:
+				v[o.a] = truth(of_bits(v[o.b]) <= of_bits(v[o.c]))
+				at +%= 16
+				continue
+			Q_SFEQ:
+				v[o.a] = truth(of_bits(v[o.b]) == of_bits(v[o.c]))
+				at +%= 16
+				continue
+			Q_SFNQ:
+				v[o.a] = truth(of_bits(v[o.b]) != of_bits(v[o.c]))
+				at +%= 16
+				continue
+			Q_SNOT:
+				v[o.a] = v[o.b] ^ 1
+				at +%= 16
+				continue
+			48, 49, 50, 51, 52, 53, 54, 55, 56, 57:
+				let w = v[o.b]
+				let n = v[o.c]
+				if n >= w >> 32: break
+				let x = part(m.h, o.op -% Q_LD, u32(w & LOW), low32(n))
+				if o.op == Q_LD + 9 and x >= TAGR: break
+				v[o.a] = x
+				at +%= 16
+				continue
+			58, 59, 60, 61, 62, 63, 64, 65, 66, 67:
+				let w = v[o.b]
+				let n = v[o.c] *% u64(o.to) +% o.k
+				if n >= w >> 32: break
+				let x = part(m.h, o.op -% Q_LX, u32(w & LOW), low32(n))
+				if o.op == Q_LX + 9 and x >= TAGR: break
+				v[o.a] = x
+				at +%= 16
+				continue
+			68, 69, 70, 71, 72, 73, 74, 75, 76, 77:
+				let w = v[o.b]
+				let n = v[o.c]
+				if n >= w >> 32: break
+				if o.op == Q_ST + 9 and word(m.h, u32(w & LOW), low32(n)) == HOLE: break
+				put_part(edit m.h, o.op -% Q_ST, u32(w & LOW), low32(n), v[o.a])
+				at +%= 16
+				continue
+			78, 79, 80, 81, 82, 83, 84, 85, 86, 87:
+				let w = v[o.b]
+				let n = v[o.c] *% u64(o.to) +% o.k
+				if n >= w >> 32: break
+				if o.op == Q_SX + 9 and word(m.h, u32(w & LOW), low32(n)) == HOLE: break
+				put_part(edit m.h, o.op -% Q_SX, u32(w & LOW), low32(n), v[o.a])
+				at +%= 16
+				continue
+			Q_LOOP:
+				if fuel <= 0: break
+				fuel -%= 1
+				at = o.to
+				continue
+			Q_LOOPGE:                                   // and the comparison that the loop starts with
+				if fuel <= 0: break
+				fuel -%= 1
+				at = u32(o.k) if int(v[o.b]) >= int(v[o.c]) else o.to
+				continue
+			Q_LOOPLT:
+				if fuel <= 0: break
+				fuel -%= 1
+				at = u32(o.k) if int(v[o.b]) < int(v[o.c]) else o.to
+				continue
+			Q_LOOPNL:
+				if fuel <= 0: break
+				fuel -%= 1
+				at = o.to if of_bits(v[o.b]) < of_bits(v[o.c]) else u32(o.k)
+				continue
+			Q_SQRT:
+				v[o.a] = raw(sqrt(of_bits(v[o.b])))
+				at +%= 16
+				continue
+			Q_ABS:
+				v[o.a] = raw(abs(of_bits(v[o.b])))
+				at +%= 16
+				continue
+			Q_FLOOR:
+				v[o.a] = raw(floor(of_bits(v[o.b])))
+				at +%= 16
+				continue
+			Q_CEIL:
+				v[o.a] = raw(ceil(of_bits(v[o.b])))
+				at +%= 16
+				continue
+			Q_TRUNC:
+				v[o.a] = raw(trunc(of_bits(v[o.b])))
+				at +%= 16
+				continue
+			Q_LIBM:
+				v[o.a] = bits(in_loop(o.to, of_bits(v[o.b])))
+				at +%= 16
+				continue
+			Q_FMIN:
+				v[o.a] = js_min2(v[o.b], v[o.c])
+				at +%= 16
+				continue
+			Q_FMAX:
+				v[o.a] = js_max2(v[o.b], v[o.c])
+				at +%= 16
+				continue
+			Q_IMUL:
+				v[o.a] = wide32(low32(v[o.b]) *% low32(v[o.c]))
+				at +%= 16
+				continue
+			Q_CLZ:
+				let x = low32(v[o.b])
+				v[o.a] = u64(leading(x)) if x != 0 else 32
+				at +%= 16
+				continue
+			Q_FROUND:
+				v[o.a] = raw(f64(f32(of_bits(v[o.b]))))
+				at +%= 16
+				continue
+			Q_LEN:
+				v[o.a] = v[o.b] >> 32
+				at +%= 16
+				continue
+			Q_ROW:
+				let plain qa = o.to
+				edit s = m.h.b[qa..+400] as Rows
+				if s.mask != 0 and s.one != 0:
+					let k = u32(trailing(s.mask))
+					s.mask &= s.mask -% 1
+					fuel = s.fuel -% i64(k)
+					v[s.counter] = word_of(s.first +% i64(k))
+					for c in 0..<min(s.ncopies, 32): v[s.copies[c].to] = word(m.h, COLS +% u32(s.copies[c].from) *% 512, k)
+					at = s.way[0]
+					continue
+				at = next_row(edit m, qa, bank, fuel)
+				read q = m.h.b[qa..+400] as Rows
+				fuel = q.now
+				continue
+			_: break
+	edit after = m.h.b[RUN..+248] as Run
+	after.fuel = fuel
+	return at
+// Element n of a list: an integer, or the bits of a float.
+inline fn part(heap: Heap, kind: u8, data, n: u32) -> u64:
+	match kind:
+		0: return word_of(i64(heap.b[data +% n..+1] as i8))
+		1, 2: return u64(heap.b[data +% n])
+		3: return word_of(i64(heap.b[data +% n *% 2..+2] as i16))
+		4: return u64(heap.b[data +% n *% 2..+2] as u16)
+		5: return word_of(i64(heap.b[data +% n *% 4..+4] as i32))
+		6: return u64(heap.b[data +% n *% 4..+4] as u32)
+		7: return raw(f64(heap.b[data +% n *% 4..+4] as f32))
+		_: return heap.b[data +% n *% 8..+8] as u64
+inline fn put_part(edit heap: Heap, kind: u8, data, n: u32, x: u64):
+	match kind:
+		0, 1, 2: heap.b[data +% n] = u8(x & 255)
+		3, 4:
+			edit w = heap.b[data +% n *% 2..+2] as u16
+			w = u16(x & 0xffff)
+		5, 6:
+			edit w = heap.b[data +% n *% 4..+4] as u32
+			w = u32(x & LOW)
+		7:
+			edit w = heap.b[data +% n *% 4..+4] as f32
+			w = f32(of_bits(x))
+		8:
+			edit w = heap.b[data +% n *% 8..+8] as u64
+			w = x
+		_:
+			edit w = heap.b[data +% n *% 8..+8] as u64
+			w = clean(x)
+
+// ---- what the loop starts with, and what it leaves behind
+
+inline fn seek(heap: Heap, how: u8, at: u32, up: u64, base, env: u32) -> u64:
+	match how:
+		H_REG: return word(heap, base, at)
+		H_GLOB: return word(heap, GLOBALS, at)
+		H_CAP: return word(heap, env, at +% 3) if low(heap, env, 0) == G_FUNC else HOLE
+		H_NAME:
+			read i = heap.b[at..+16] as Ins
+			let g = heap.b[GLOBAL..+4] as u32
+			let n = low(heap, long(i, 8) +% 4, 0)
+			let e = high_of(heap, g, 1) +% n *% 16
+			return word(heap, e, 1) if n < high_of(heap, g, 0) and word(heap, e, 0) & ONCE == TAGR | long(i, 4) else HOLE
+		_:
+			if not is_obj(up) or at_of(up) <= 1: return HOLE
+			let p = at_of(up)
+			read i = heap.b[at..+16] as Ins
+			read c = heap.b[long(i, 10)..+24] as Place
+			let h = low(heap, p, 0)
+			if h == c.hdr:
+				if c.at & 3 == 2: return word(heap, p +% (c.at >> 2), 0)
+				if c.at & 3 == 3 and c.epoch == epoch(heap) and (c.at >> 2 == 0 or low(heap, p +% (c.at >> 2), 0) == 0): return word(heap, long(i, 10), 2)
+			else if h -% G_OBJ <= G_OTHER - G_OBJ:
+				let e = high_of(heap, p, 1) +% c.at *% 16
+				if c.at < high_of(heap, p, 0) and word(heap, e, 0) & ONCE == TAGR | long(i, 6): return word(heap, e, 1)
+			return HOLE
+// Whether everything is as plan `which` needs it. Then it lies in the bank.
+fn ready(edit heap: Heap, which, base, env: u32) -> bool:
+	edit l = heap.b[FAST +% 128 +% which *% 128..+128] as Loop
+	var p = l.needs
+	let end = p +% l.nneeds *% 24
+	let bank = l.bank
+	while p != end:
+		read n = heap.b[p..+24] as Need
+		p +%= 24
+		let x = seek(heap, n.how, n.at, word(heap, bank, n.up), base, env)
+		let to = bank +% u32(n.slot) *% 8
+		if n.kind >= T_INT:
+			let i = js_i32(of_bits(x))
+			if not number(x) or raw(f64(i)) != x:
+				l.refused +%= 1
+				if number(x) and n.slot < 64: l.boxed |= u64(1) <<% n.slot
+				return false
+			set(edit heap, to, word_of(i64(i)))
+			if n.more != 0: set(edit heap, bank +% u32(n.more) *% 8, x)
+		else:
+			if n.kind == T_NUM and not number(x) or x == HOLE or n.kind == T_OBJ and (not is_obj(x) or low(heap, at_of(x), 0) != n.hdr or n.want != 0 and n.want != x):
+				l.refused +%= 1
+				return false
+			set(edit heap, to, x)
+			if n.more != 0:
+				let r = at_of(x)
+				let data = chars_at(heap, r) if n.hdr < 2 else low(heap, r, 1) if n.hdr != G_ARR else high_of(heap, r, 1)
+				set(edit heap, bank +% u32(n.more) *% 8, u64(high_of(heap, r, 0)) <<% 32 | u64(data))
+	return true
+// The loop that ends at `back`, from its first instruction on. Where the interpreter goes on, or 0 if there is no plan for what there is now.
+fn fast(edit m: Cage, first, back, base, env: u32) -> u32:
+	ships
+	edit all = m.h.b[FAST +% 128 +% first *% 128..+128] as Loop
+	all.tries +%= 1
+	if all.tries & 255 == 0:
+		let few = all.won < 768
+		all.won = 0
+		if few:
+			pause(edit m.h, first, back)
+			return 0
+		all.wait = 0
+	var which = first
+	var plans = 1
+	while not ready(edit m.h, which, base, env):
+		read l = m.h.b[FAST +% 128 +% which *% 128..+128] as Loop
+		if l.next != 0 and l.next <= MANY:
+			which = l.next
+			plans += 1
+			continue
+		// The second time that nothing fits there is one plan more.
+		let new = m.h.b[FAST..+4] as u32
+		if l.next == 0 and l.refused >= 2:
+			let ok = new < MANY and plans < 6 and planned(edit m, new, back, base, env, l.boxed)
+			edit k = m.h.b[FAST +% 128 +% which *% 128..+128] as Loop
+			k.next = new if ok else MANY + 1
+			if ok: continue
+		return 0
+	read before = m.h.b[RUN..+248] as Run
+	let had = before.fuel
+	read l = m.h.b[FAST +% 128 +% which *% 128..+128] as Loop
+	let bank = l.bank
+	var start = l.ops
+	if l.many != 0:
+		edit q = m.h.b[l.many..+400] as Rows
+		if q.off != 0: q.off -= 1
+		else if int(word(m.h, bank, q.limit)) -% int(word(m.h, bank, q.counter)) > 64 or q.view != 255:
+			q.on = 0
+			q.mask = 0
+			start = q.start
+	let at = turns(edit m, start, bank)
+	read after = m.h.b[RUN..+248] as Run
+	edit k = m.h.b[FAST +% 128 +% which *% 128..+128] as Loop
+	k.turns +%= had -% after.fuel
+	k.entries +%= 1
+	let ids = k.ids
+	let outs = k.outs +% (at -% k.ops) / 4
+	edit f = m.h.b[FAST +% 128 +% first *% 128..+128] as Loop
+	f.won +%= u32(min(had -% after.fuel, 0xffff))
+	// What the registers hold there.
+	var o = m.h.b[outs..+4] as u32
+	let pc = low(m.h, o, 0)
+	let last = o +% 8 +% high_of(m.h, o, 0) *% 4
+	o +%= 8
+	while o != last:
+		read w = m.h.b[o..+4] as Out
+		o +%= 4
+		var x = word(m.h, bank, w.slot)
+		if w.how == 2: x = raw(rounded(int(x)))
+		else if w.how == 1: x = clean(x)
+		let id = m.h.b[ids +% u32(w.id) *% 4..+4] as u32
+		set(edit m.h, base +% id *% 8 if id < 0x10000 else GLOBALS +% (id & 0xffff) *% 8, x)
+	return pc
+// A plan that only does a few turns each time, or often fits nothing that is there, costs more than it saves. But that can change: the plan is tried
+// again after 256 turns, then after twice as many, up to 16384. The first number in the list behind LOOPL says which plan it is.
+fn pause(edit heap: Heap, first, back: u32):
+	edit f = heap.b[FAST +% 128 +% first *% 128..+128] as Loop
+	f.wait = max(min(f.wait *% 2, 64), 1)
+	f.rest = f.wait
+	heap.b[back] = O_LOOPL
+	heap.b[back +% 7] = 0
+	edit slot = heap.b[back +% 8..+2] as u16
+	slot = u16(0x8000 | first & 255)
+
+// ---- the plan
+
+const NSTEPS = 480
+const NOPS = 900
+const NLABELS = 72
+const LAST_K: u8 = 128                                  // slots 64 to here are numbers that stand in the program
+const LAST_IN: u8 = 192                                 // to here what is known when the loop starts
+const T0: u8 = 255
+record Known_:                                          // what each register holds: its kind, and the slot where it is
+	kind, slot: u8[64]
+record Arg: kind, slot: u8
+record Plan:
+	base, env, head, back: u32
+	bad, again, reached, full, turned: bool             // full: too much of something. turned: the end of the loop was reached
+	_: u8[3]
+	stuck: u32                                          // the instruction at hand
+	nids, nsteps, nops, nlabels, nstubs, step, wall, _: u32      // wall: nothing before this operation can become part of a later one
+	raws: u64                                           // registers that hold different things from turn to turn
+	written, headlive, boxed, eager, used, fine, whole, words: u64      // the last three: whose copy as a float, an index, 32 bits is right
+	ids: u32[64]                                        // which register, or 0x10000 and the number of a global
+	how, start: u8[64]                                  // where each of them comes from, and what it is when the loop starts
+	up, more, fslot, islot, wslot: u8[64]
+	hdr: u32[64]
+	value: u64[64]
+	want: u64[64]
+	nk, nin, ntemp, _: u8
+	nfloats: u32
+	floats: u32[12]
+	ks: u64[64]
+	kkind: u8[64]
+	pc: u32[NSTEPS]
+	live: u64[NSTEPS]
+	most: u64[NSTEPS]                                   // which registers can matter there at all, for the first instruction of a loop
+	ops: Do[NOPS]
+	of: u32[NOPS]                                       // the instruction that each operation belongs to
+	label: u32[NLABELS]
+	place: u32[NLABELS]
+	round: u8[NLABELS]                                  // whether a loop starts there
+	seen: u8[NLABELS]
+	was: Known_[NLABELS]
+	now: Known_
+	stub: u32[64]                                       // where the program goes on behind the loop
+	left: Known_[64]
+	before: Known_[NSTEPS]
+
+inline fn is_int(k: u8) -> bool: return k >= T_INT
+inline fn nbits(k: u8) -> u32: return u32(k & 63)
+inline fn below(k: u8) -> bool: return k >= T_NEG       // can it be negative?
+inline fn whole(n: u32, neg: bool) -> u8: return (T_NEG if neg else T_INT) + u8(min(max(n, 1), 63))
+inline fn short_of(n, by: u32) -> u32: return n - by if n > by else 0
+inline fn bit(i: u32) -> u64: return u64(1) <<% i
+
+// Whether there can be something faster for an instruction. Any other one is a way out of the loop.
+inline fn known_op(op: u8) -> bool:
+	match op:
+		O_SHUT, O_NOP, O_LOOP, O_LOOPL, O_LOOPX, O_JMP, O_MOV, O_LEN, O_GGET, O_GSET, O_CAP, O_NUMERIC, O_NEG, O_BITNOT, O_NOT, O_PLUS, O_MOVS, O_CAPS: return true
+		O_K, O_INC, O_ADD, O_GROW, O_SUB, O_MUL, O_DIV, O_MOD, O_AND, O_OR, O_XOR, O_SHL, O_SHR, O_USHR: return true
+		O_LT, O_LE, O_GT, O_GE, O_EQ, O_NE, O_SEQ, O_SNE, O_GETI, O_SETI, O_JT, O_JF, O_JNUL, O_JNNUL: return true
+		O_ADDK, O_SUBK, O_MULK, O_DIVK, O_MODK, O_ANDK, O_ORK, O_XORK, O_SHLK, O_SHRK, O_USHRK: return true
+		O_JLT, O_JNLT, O_JLE, O_JNLE, O_JGT, O_JNGT, O_JGE, O_JNGE, O_JSEQ, O_JSNE: return true
+		O_JLTK, O_JNLTK, O_JLEK, O_JNLEK, O_JGTK, O_JNGTK, O_JGEK, O_JNGEK, O_JSEQK, O_JSNEK, O_GLOBAL, O_GET, O_CALL: return true
+		_: return false
+// Where the number is that says how far a jump goes, or 0.
+inline fn jumps(op: u8) -> u32:
+	match op:
+		O_LOOP, O_LOOPL, O_LOOPX, O_JMP: return 2
+		O_JT, O_JF, O_JNUL, O_JNNUL: return 4
+		O_JLT, O_JNLT, O_JLE, O_JNLE, O_JGT, O_JNGT, O_JGE, O_JNGE, O_JSEQ, O_JSNE: return 6
+		O_JLTK, O_JNLTK, O_JLEK, O_JNLEK, O_JGTK, O_JNGTK, O_JGEK, O_JNGEK, O_JSEQK, O_JSNEK: return 8
+		_: return 0
+inline fn always(op: u8) -> bool: return op == O_LOOP or op == O_LOOPL or op == O_LOOPX or op == O_JMP
+fn target(heap: Heap, pc: u32) -> u32:
+	read i = heap.b[pc..+16] as Ins
+	return pc +% long(i, min(jumps(i.op), 12))
+
+// The number that a register or a global has here.
+fn id_of(edit p: Plan, x: u32, how: u8) -> u32:
+	for i in 0..<min(p.nids, 64):
+		if p.ids[i] == x and p.how[i] == how: return i
+	if p.nids >= 64:
+		p.full = true
+		return 0
+	let i = p.nids
+	p.ids[i] = x
+	p.how[i] = how
+	p.nids = i + 1
+	return i
+inline fn reg(edit p: Plan, r: u16) -> u32: return id_of(edit p, r, H_REG)
+
+record Touch: sets, uses: u64
+// What an instruction changes and what it needs.
+fn touch(edit p: Plan, heap: Heap, pc: u32) -> Touch:
+	read i = heap.b[pc..+16] as Ins
+	var t = Touch(sets: 0, uses: 0)
+	match i.op:
+		O_NOP, O_LOOP, O_LOOPL, O_LOOPX, O_JMP: pass
+		O_SHUT: t.uses = bit(reg(edit p, i.a))
+		O_K, O_CAP, O_GLOBAL: t.sets = bit(reg(edit p, i.a))
+		O_GGET:
+			t.sets = bit(reg(edit p, i.a))
+			t.uses = bit(id_of(edit p, 0x10000 + u32(i.b), H_GLOB))
+		O_GSET:
+			t.sets = bit(id_of(edit p, 0x10000 + u32(i.a), H_GLOB))
+			t.uses = bit(reg(edit p, i.b))
+		O_MOVS, O_CAPS:
+			for k in 0..<u32(i.a):
+				t.sets |= bit(reg(edit p, word16(heap, pc +% 4 +% k *% 4)))
+				if i.op == O_MOVS: t.uses |= bit(reg(edit p, word16(heap, pc +% 6 +% k *% 4)))
+		O_SETI: t.uses = bit(reg(edit p, i.a)) | bit(reg(edit p, i.b)) | bit(reg(edit p, i.c))
+		O_JT, O_JF, O_JNUL, O_JNNUL, O_JLTK, O_JNLTK, O_JLEK, O_JNLEK, O_JGTK, O_JNGTK, O_JGEK, O_JNGEK, O_JSEQK, O_JSNEK: t.uses = bit(reg(edit p, i.a))
+		O_JLT, O_JNLT, O_JLE, O_JNLE, O_JGT, O_JNGT, O_JGE, O_JNGE, O_JSEQ, O_JSNE: t.uses = bit(reg(edit p, i.a)) | bit(reg(edit p, i.b))
+		O_CALL:
+			t.sets = bit(reg(edit p, i.a))
+			t.uses = bit(reg(edit p, i.b)) | bit(reg(edit p, i.c))
+			for k in 0..<u32(i.f):
+				let r = word16(heap, pc +% 14 +% k *% 2)
+				t.uses |= bit(reg(edit p, r & 0x7fff))
+		O_MOV, O_LEN, O_NUMERIC, O_NEG, O_BITNOT, O_NOT, O_PLUS, O_INC, O_GET: t = Touch(sets: bit(reg(edit p, i.a)), uses: bit(reg(edit p, i.b)))
+		O_ADDK, O_SUBK, O_MULK, O_DIVK, O_MODK, O_ANDK, O_ORK, O_XORK, O_SHLK, O_SHRK, O_USHRK: t = Touch(sets: bit(reg(edit p, i.a)), uses: bit(reg(edit p, i.b)))
+		_:
+			if known_op(i.op): t = Touch(sets: bit(reg(edit p, i.a)), uses: bit(reg(edit p, i.b)) | bit(reg(edit p, i.c)))
+			else: t.uses = 0xffffffffffffffff
+	return t
+fn label_at(edit p: Plan, pc: u32, new: bool) -> u32:
+	for i in 0..<min(p.nlabels, NLABELS):
+		if p.label[i] == pc: return i
+	if not new: return NONE
+	if p.nlabels >= NLABELS:
+		p.full = true
+		return 0
+	let i = p.nlabels
+	p.label[i] = pc
+	p.round[i] = 0
+	p.nlabels = i + 1
+	return i
+// The instructions, where jumps lead, and which registers matter before each of them.
+fn survey(edit p: Plan, heap: Heap):
+	var pc = p.head
+	while pc <= p.back:
+		let n = ins_len(heap, pc)
+		p.stuck = pc
+		if n == 0 or p.nsteps >= NSTEPS:
+			p.full = true
+			return
+		p.pc[p.nsteps] = pc
+		p.nsteps += 1
+		let t = touch(edit p, heap, pc)
+		p.written |= t.sets
+		read i = heap.b[pc..+16] as Ins
+		if jumps(i.op) != 0:
+			let to = target(heap, pc)
+			if to >= p.head and to <= p.back:
+				let l = label_at(edit p, to, new: true)
+				if always(i.op) and i.op != O_JMP: p.round[l] = 1
+				else if to <= pc: p.full = true
+		if p.full: return
+		pc +%= n
+	if pc != p.back +% ins_len(heap, p.back): p.full = true
+	// The end of each loop says which registers matter at its start. Globals always do.
+	for k in 0..<min(p.nsteps, NSTEPS): p.most[k] = 0xffffffffffffffff
+	for k in 0..<min(p.nsteps, NSTEPS):
+		let at = p.pc[k]
+		read i = heap.b[at..+16] as Ins
+		if i.op != O_LOOPL and i.op != O_LOOPX: continue
+		let to = target(heap, at)
+		var l: u64 = 0
+		for n in 0..<u32(i.c & 255):
+			let r = word16(heap, at +% 8 +% n *% 2)
+			for j in 0..<min(p.nids, 64):
+				if p.ids[j] == r: l |= bit(j)
+		for j in 0..<min(p.nids, 64):
+			if p.ids[j] >= 0x10000: l |= bit(j)
+		if to == p.head: p.headlive = l
+		for j in 0..<min(p.nsteps, NSTEPS):
+			if p.pc[j] == to: p.most[j] = l
+	// From the end to the start until nothing changes. What matters behind the loop isn't known, so all of it does.
+	let all: u64 = 0xffffffffffffffff
+	var more = true
+	while more:
+		more = false
+		var k = min(p.nsteps, NSTEPS)
+		while k > 0:
+			k -= 1
+			let at = p.pc[k]
+			read i = heap.b[at..+16] as Ins
+			var l: u64 = p.live[k + 1] if k + 1 < p.nsteps and k + 1 < NSTEPS and not always(i.op) else 0
+			if jumps(i.op) != 0:
+				let to = target(heap, at)
+				if to == p.head: l |= p.headlive
+				else if to < p.head or to > p.back: l |= all
+				else:
+					for j in 0..<min(p.nsteps, NSTEPS):
+						if p.pc[j] == to: l |= p.live[j]
+			let t = touch(edit p, heap, at)
+			l = (l & ~t.sets | t.uses) & p.most[k]
+			if l != p.live[k]:
+				p.live[k] = l
+				more = true
+
+fn say(edit p: Plan, op, a, b, c: u8, to: u32, k: u64):
+	if p.nops >= NOPS:
+		p.full = true
+		return
+	p.ops[p.nops] = Do(op:, a:, b:, c:, to:, k:)
+	p.of[p.nops] = p.step
+	p.nops += 1
+// The slot of a number that stands in the program. `kind` says how it is written there.
+fn number_at(edit p: Plan, x: u64, kind: u8) -> u8:
+	for i in 0..<min(u32(p.nk), 64):
+		if p.ks[i] == x and is_int(p.kkind[i]) == is_int(kind): return 64 + u8(i)
+	if p.nk >= 64:
+		p.full = true
+		return 64
+	p.ks[p.nk] = x
+	p.kkind[p.nk] = kind
+	p.nk += 1
+	return 63 + p.nk
+fn const_int(edit p: Plan, n: i64) -> u8: return number_at(edit p, word_of(n), T_NEG | 63)
+fn constant(edit p: Plan, x: u64) -> Arg:
+	if not number(x): return Arg(kind: T_BOOL if x -% TAGB <= 1 else T_RAW, slot: number_at(edit p, x, T_RAW))
+	let d = of_bits(x)
+	if trunc(d) == d and abs(d) < 4503599627370496 and x != 0x8000000000000000:
+		let n = i64(d) else: return Arg(kind: T_NUM, slot: number_at(edit p, x, T_NUM))
+		var need: u32 = 1
+		var y = abs(d)
+		while y >= 2 and need < 60:
+			y = y / 2
+			need += 1
+		return Arg(kind: whole(need, n < 0), slot: const_int(edit p, n))
+	return Arg(kind: T_NUM, slot: number_at(edit p, x, T_NUM))
+// The number in a slot, if it stands in the program.
+inline fn const_of(p: Plan, a: Arg) -> i64:
+	return int(p.ks[a.slot & 63]) if a.slot >= 64 and a.slot < LAST_K and is_int(a.kind) else -1
+inline fn stays(p: Plan, slot: u8) -> bool: return slot >= 64 and slot < LAST_IN or slot < 64 and p.written & bit(slot) == 0
+fn slot_in(edit p: Plan) -> u8:
+	if p.nin >= LAST_IN: p.full = true
+	else: p.nin += 1
+	return p.nin - 1
+fn slot_temp(edit p: Plan) -> u8:
+	if p.ntemp >= T0: p.full = true
+	else: p.ntemp += 1
+	return p.ntemp - 1
+
+fn arg_id(edit p: Plan, i: u32) -> Arg:
+	p.used |= bit(i & 63)
+	if p.written & bit(i & 63) == 0: return Arg(kind: p.start[i & 63], slot: u8(i & 63))      // It is what it was at the start.
+	let k = p.now.kind[i & 63]
+	if k == T_DEAD: p.bad = true
+	return Arg(kind: k, slot: p.now.slot[i & 63])
+inline fn arg(edit p: Plan, r: u16) -> Arg: return arg_id(edit p, reg(edit p, r))
+// The same number as a float.
+fn as_float(edit p: Plan, a: Arg) -> u8:
+	if a.kind == T_NUM: return a.slot
+	if not is_int(a.kind):
+		p.bad = true
+		return 0
+	if a.slot >= 64 and a.slot < LAST_K: return number_at(edit p, raw(rounded(int(p.ks[a.slot & 63]))), T_NUM)
+	if a.slot >= 64:
+		say(edit p, Q_I2F, T0, a.slot, 0, 0, 0)
+		return T0
+	if p.written & bit(a.slot) == 0:                    // it is written there when the loop starts
+		if p.more[a.slot] == 0: p.more[a.slot] = slot_in(edit p)
+		return p.more[a.slot]
+	if p.fslot[a.slot] == 0: p.fslot[a.slot] = slot_temp(edit p)
+	if p.fine & bit(a.slot) == 0:
+		say(edit p, Q_I2F, p.fslot[a.slot], a.slot, 0, 0, 0)
+		p.fine |= bit(a.slot)
+	return p.fslot[a.slot]
+// The same number as an integer. If it is none, the interpreter goes on.
+fn as_int(edit p: Plan, a: Arg) -> Arg:
+	if is_int(a.kind): return a
+	if a.kind != T_NUM or a.slot >= 64:
+		p.bad = true
+		return a
+	if p.islot[a.slot] == 0: p.islot[a.slot] = slot_temp(edit p)
+	if p.whole & bit(a.slot) == 0:
+		say(edit p, Q_F2I, p.islot[a.slot], a.slot, 0, 0, 0)
+		p.whole |= bit(a.slot)
+	return Arg(kind: whole(31, true), slot: p.islot[a.slot])
+// 32 bits of it, as `x | 0` gives them.
+fn as_bits(edit p: Plan, a: Arg) -> Arg:
+	if is_int(a.kind): return a
+	if a.kind != T_NUM or a.slot >= 64:
+		p.bad = true
+		return a
+	if p.wslot[a.slot] == 0: p.wslot[a.slot] = slot_temp(edit p)
+	if p.words & bit(a.slot) == 0:
+		say(edit p, Q_F2W, p.wslot[a.slot], a.slot, 0, 0, 0)
+		p.words |= bit(a.slot)
+	return Arg(kind: whole(31, true), slot: p.wslot[a.slot])
+// Where a result of this kind for register i goes, and what is known then.
+fn dest(p: Plan, i: u32, kind: u8) -> u8: return T0 if is_int(kind) and p.boxed & bit(i & 63) != 0 else u8(i & 63)
+fn have(edit p: Plan, i: u32, kind: u8, slot: u8):
+	let j = i & 63
+	p.now.kind[j] = kind
+	p.now.slot[j] = slot
+	p.fine &= ~bit(j)
+	p.whole &= ~bit(j)
+	p.words &= ~bit(j)
+fn did(edit p: Plan, i: u32, kind: u8):
+	if is_int(kind) and p.boxed & bit(i & 63) != 0:
+		say(edit p, Q_I2F, u8(i & 63), T0, 0, 0, 0)
+		have(edit p, i, T_NUM, u8(i & 63))
+	else: have(edit p, i, kind, u8(i & 63))
+// Register i becomes the same as something else.
+fn become(edit p: Plan, i: u32, a: Arg):
+	let j = i & 63
+	let box = is_int(a.kind) and p.boxed & bit(j) != 0
+	if a.slot == j and not box: return
+	if p.eager & bit(j) == 0 and stays(p, a.slot) and not box:
+		have(edit p, j, a.kind, a.slot)
+		return
+	if box:
+		let f = as_float(edit p, a)
+		say(edit p, Q_MOV, u8(j), f, 0, 0, 0)
+		have(edit p, j, T_NUM, u8(j))
+	else:
+		say(edit p, Q_MOV, u8(j), a.slot, 0, 0, 0)
+		have(edit p, j, a.kind, u8(j))
+
+// Two ways meet: what is known from now on is what holds on both. False if the plan has to be made anew.
+fn meet(edit p: Plan, l: u32, live: u64, back: bool):
+	let j = min(l, NLABELS - 1)
+	if p.seen[j] == 0:
+		p.was[j] = p.now
+		p.seen[j] = 1
+		for i in 0..<64:
+			if live & bit(i) == 0: p.was[j].kind[i] = T_DEAD
+		if p.round[j] != 0:
+			// In a loop everything that changes is at its own place when a turn starts.
+			for i in 0..<min(p.nids, 64):
+				if p.written & bit(i) != 0 and p.was[j].kind[i] != T_DEAD:
+					if p.was[j].slot[i] != u8(i):
+						p.eager |= bit(i)
+						p.again = true
+					if p.raws & bit(i) != 0: p.was[j].kind[i] = T_RAW
+					if is_int(p.was[j].kind[i]): p.was[j].kind[i] = whole(31, true) if nbits(p.was[j].kind[i]) <= 31 else whole(32, below(p.was[j].kind[i]))
+		return
+	for i in 0..<min(p.nids, 64):
+		let x = p.was[j].kind[i]
+		let y = p.now.kind[i]
+		if x == T_DEAD or live & bit(i) == 0:
+			p.was[j].kind[i] = T_DEAD
+			continue
+		if p.was[j].slot[i] != p.now.slot[i]:
+			p.eager |= bit(i)
+			p.again = true
+		if x == y or x == T_RAW and not is_int(y): continue
+		if is_int(x) and is_int(y):
+			let n = whole(max(nbits(x), nbits(y)), below(x) or below(y))
+			if n == x: continue
+			if not back: p.was[j].kind[i] = n
+			else:                                       // It gets larger from turn to turn, or it was smaller only at the start.
+				if nbits(n) > nbits(x) or below(n) != below(x):
+					p.boxed |= bit(i)
+					p.again = true
+		else if is_int(x) or is_int(y):
+			p.boxed |= bit(i)
+			p.again = true
+		else if back:
+			p.raws |= bit(i)
+			p.again = true
+		else: p.was[j].kind[i] = T_RAW
+// Where a jump leads: to a label, or out of the loop.
+fn leads(edit p: Plan, to: u32) -> u32:
+	let l = label_at(edit p, to, new: false)
+	if l != NONE and to >= p.head and to <= p.back:
+		var live: u64 = 0
+		for j in 0..<min(p.nsteps, NSTEPS):
+			if p.pc[j] == to: live = p.live[j]
+		meet(edit p, l, live | (p.headlive if to == p.head else 0), back: to <= p.pc[min(p.step, NSTEPS - 1)])
+		return l
+	return way_out(edit p, to)
+fn way_out(edit p: Plan, to: u32) -> u32:
+	if p.nstubs >= 64:
+		p.full = true
+		return 0
+	p.stub[p.nstubs] = to
+	p.left[p.nstubs] = p.now
+	p.nstubs += 1
+	return 0x1000 + p.nstubs - 1
+
+inline fn too_large(p: Plan, pc: u32) -> bool:
+	for i in 0..<min(p.nfloats, 12):
+		if p.floats[i] == pc: return true
+	return false
+// + - *
+fn sums(edit p: Plan, d: u32, op: u8, x, y: Arg, pc: u32):
+	if is_int(x.kind) and is_int(y.kind) and not too_large(p, pc):
+		let a = nbits(x.kind)
+		let b = nbits(y.kind)
+		let neg = below(x.kind) or below(y.kind)
+		if op == O_MUL:
+			let k = max(const_of(p, x), const_of(p, y))
+			let n = a + b
+			if not neg and n <= 51 or k > 0 and n <= 51:
+				say(edit p, Q_MUL, dest(p, d, whole(n, neg)), x.slot, y.slot, 0, 0)
+				did(edit p, d, whole(n, neg))
+				return
+			if a <= 31 and b <= 31:
+				let kind = whole(31, neg)
+				say(edit p, Q_MULC, dest(p, d, kind), x.slot, y.slot, 0, 0)
+				did(edit p, d, kind)
+				return
+		else:
+			let n = max(a, b) + 1
+			let less = op == O_SUB
+			if n <= 31 or max(a, b) > 31 and n <= 51:
+				let kind = whole(n, neg or less)
+				say(edit p, Q_SUB if less else Q_ADD, dest(p, d, kind), x.slot, y.slot, 0, 0)
+				did(edit p, d, kind)
+				return
+			if max(a, b) <= 31:
+				let kind = whole(31, neg or less)
+				say(edit p, Q_SUBC if less else Q_ADDC, dest(p, d, kind), x.slot, y.slot, 0, 0)
+				did(edit p, d, kind)
+				return
+	let f = as_float(edit p, x)
+	if f == T0:
+		p.bad = true
+		return
+	let g = as_float(edit p, y)
+	say(edit p, Q_FADD if op == O_ADD else Q_FSUB if op == O_SUB else Q_FMUL, u8(d & 63), f, g, 0, 0)
+	did(edit p, d, T_NUM)
+fn bits_of(edit p: Plan, d: u32, op: u8, a, b: Arg):
+	let x = as_bits(edit p, a)
+	let y = as_bits(edit p, b)
+	let k = const_of(p, y)
+	let px = not below(x.kind) and nbits(x.kind) <= 31   // the same number after `| 0`
+	let py = not below(y.kind) and nbits(y.kind) <= 31
+	var kind = whole(31, true)
+	var q: u8 = Q_AND
+	match op:
+		O_AND:
+			if px and py: kind = whole(min(nbits(x.kind), nbits(y.kind)), false)
+			else if px: kind = whole(nbits(x.kind), false)
+			else if py: kind = whole(nbits(y.kind), false)
+		O_OR, O_XOR:
+			q = Q_OR if op == O_OR else Q_XOR
+			if px and py: kind = whole(max(nbits(x.kind), nbits(y.kind)), false)
+		O_SHL:
+			q = Q_SHL
+			if px and k >= 0 and k < 31 and nbits(x.kind) + u32(k) <= 31: kind = whole(nbits(x.kind) + u32(k), false)
+		O_SHR:
+			q = Q_SHR
+			let by: u32 = u32(k) if k >= 0 and k < 32 else 0
+			kind = whole(short_of(nbits(x.kind) if px else 31, by), not px)
+		_:
+			q = Q_USHR
+			let by: u32 = u32(k) if k >= 0 and k < 32 else 0
+			kind = whole(short_of(nbits(x.kind) if px else 32, by), false)
+	say(edit p, q, dest(p, d, kind), x.slot, y.slot, 0, 0)
+	did(edit p, d, kind)
+// Compares x and y, and goes on elsewhere if that gives `want`, or keeps the answer in register d. how: 0 <, 1 <=, 2 >, 3 >=, 4 ==
+fn compares(edit p: Plan, how: u32, a, b: Arg, want: bool, d: u32, to: u32):
+	var x = a
+	var y = b
+	var q = how
+	if q == 2 or q == 3:
+		x = b
+		y = a
+		q -= 2
+	var op: u8 = 0
+	var never = false
+	if is_int(x.kind) and is_int(y.kind):
+		if q == 1:                                      // x <= y is not y < x
+			let z = x
+			x = y
+			y = z
+			op = Q_JGE if want else Q_JLT
+		else if q == 0: op = Q_JLT if want else Q_JGE
+		else: op = Q_JEQ if want else Q_JNE
+	else if (is_int(x.kind) or x.kind == T_NUM) and (is_int(y.kind) or y.kind == T_NUM):
+		let f = as_float(edit p, x)
+		if f == T0:
+			p.bad = true
+			return
+		let g = as_float(edit p, y)
+		x.slot = f
+		y.slot = g
+		op = (Q_JFLT if want else Q_JFNL) if q == 0 else (Q_JFLE if want else Q_JFNG) if q == 1 else Q_JFEQ if want else Q_JFNQ
+	else if q == 4 and x.kind != T_RAW and x.kind != T_BOOL and y.slot >= 64 and y.slot < LAST_K and (is_int(x.kind) or x.kind == T_NUM): never = true
+	else:
+		p.bad = true
+		return
+	if to != 0:
+		if never:
+			if not want: say(edit p, Q_JMP, 0, 0, 0, leads(edit p, to), 0)
+			return
+		say(edit p, op, 0, x.slot, y.slot, leads(edit p, to), 0)
+		return
+	if never:
+		p.bad = true
+		return
+	let s: u8 = Q_SLT if op == Q_JLT else Q_SGE if op == Q_JGE else Q_SEQ if op == Q_JEQ else Q_SNE if op == Q_JNE else Q_SFLT if op == Q_JFLT else Q_SFLE if op == Q_JFLE else Q_SFEQ if op == Q_JFEQ else Q_SFNQ
+	if op == Q_JFNL or op == Q_JFNG: p.bad = true
+	say(edit p, s, u8(d & 63), x.slot, y.slot, 0, 0)
+	did(edit p, d, T_BOOL)
+// Something that the loop only reads and that is no register: a slot for it, and what it is now.
+fn outside(edit p: Plan, heap: Heap, how: u8, at, up: u32) -> Arg:
+	var key = at
+	if how == H_NAME or how == H_PROP:                  // the same name by another instruction is the same
+		read i = heap.b[at..+16] as Ins
+		for j in 0..<min(p.nids, 64):
+			if p.how[j] == how and p.up[j] == u8(up) and p.value[j] != HOLE:      // HOLE: that instruction was never done, so it knows nothing
+				read k = heap.b[p.ids[j]..+16] as Ins
+				let same_name = long(i, 4) == long(k, 4) if how == H_NAME else long(i, 6) == long(k, 6)
+				if same_name: key = p.ids[j]
+	let n = p.nids
+	let i = id_of(edit p, key, how) & 63
+	if i >= n:
+		p.up[i] = u8(up)
+		learn(edit p, heap, i)
+	if p.value[i] == HOLE: p.bad = true
+	return arg_id(edit p, i)
+// What there is at the start.
+fn learn(edit p: Plan, heap: Heap, i: u32):
+	let j = i & 63
+	let from = p.up[j] & 63
+	let at = p.ids[j] & 0xffff if p.how[j] == H_GLOB else p.ids[j]
+	let x = seek(heap, p.how[j], at, p.value[from], p.base, p.env)
+	p.value[j] = x
+	var k = T_RAW
+	if number(x):
+		let n = js_i32(of_bits(x))
+		k = whole(31, true) if raw(f64(n)) == x and p.boxed & bit(j) == 0 else T_NUM
+	else if x -% TAGB <= 1: k = T_BOOL
+	else if is_obj(x) and at_of(x) > 1 and p.written & bit(j) == 0:
+		k = T_OBJ
+		p.hdr[j] = low(heap, at_of(x), 0)
+	p.start[j] = k
+	p.now.kind[j] = k
+	p.now.slot[j] = u8(j)
+// The slot that says where the elements of a list are and how many, and what they are: as typed arrays are numbered, 9 for a list, or 255.
+record View: slot, kind: u8
+fn view(edit p: Plan, a: Arg, text: bool) -> View:
+	if a.kind != T_OBJ or a.slot >= 64: return View(slot: 0, kind: 255)
+	let h = p.hdr[a.slot]
+	var k: u8 = 255
+	if h == G_ARR and not text: k = 9
+	else if h -% G_TA0 <= 8 and not text: k = u8(h -% G_TA0)
+	else if text and h < 2: k = 4 if h == 1 else 1
+	if k == 255: return View(slot: 0, kind: 255)
+	if p.more[a.slot] == 0: p.more[a.slot] = slot_in(edit p)
+	return View(slot: p.more[a.slot], kind: k)
+// Reads an element, or writes it if `store`. What the index was made of right before becomes part of it if nobody else needs that.
+fn element_(edit p: Plan, store: bool, v: View, index: Arg, x: u8, kind: u8, after: u64, d: u32):
+	let i = as_int(edit p, index)
+	var from = i.slot
+	var by: u64 = 1
+	var plus: u64 = 0
+	var step = p.step
+	var gone = after & bit(from) == 0 or not store and d == from if from < 64 else false
+	var turn = 0
+	while turn < 3 and gone and p.nops > p.wall and p.nops > 0 and p.nops <= NOPS:
+		let o = p.ops[p.nops - 1]
+		if o.a != from or o.c < 64 or o.c >= LAST_K or by >= 1024 * 1024: break
+		let k = int(p.ks[o.c & 63])
+		if o.op == Q_ADD or o.op == Q_ADDC: plus = plus +% word_of(k) *% by
+		else if o.op == Q_SUB or o.op == Q_SUBC: plus = plus -% word_of(k) *% by
+		else if (o.op == Q_MUL or o.op == Q_MULC) and k > 0 and k <= 4096: by = by *% word_of(k)
+		else if o.op == Q_SHL and k >= 0 and k <= 12 and turn == 0 and false: by = by <<% u32(k)
+		else: break
+		p.nops -= 1
+		step = p.of[p.nops]
+		gone = o.b == from or o.b < 64 and after & bit(o.b) == 0 and p.live[min(step, NSTEPS - 1)] & bit(o.b) != 0 and false
+		from = o.b
+		turn += 1
+	let plain = by == 1 and plus == 0
+	let q: u8 = (Q_ST if plain else Q_SX) if store else Q_LD if plain else Q_LX
+	let was = p.step
+	say(edit p, q + v.kind, x, v.slot, from, low32(by), plus)
+	if p.nops > 0 and p.nops <= NOPS: p.of[p.nops - 1] = step
+	p.step = was
+
+// One instruction. False if nothing comes after it but what is jumped to.
+fn one(edit p: Plan, heap: Heap, pc: u32, after: u64) -> bool:
+	read i = heap.b[pc..+16] as Ins
+	let next = pc +% ins_len(heap, pc)
+	match i.op:
+		O_NOP: pass
+		O_SHUT: pass
+		O_K: become(edit p, reg(edit p, i.a), constant(edit p, word(heap, long(i, 4), 0)))
+		O_MOV: become(edit p, reg(edit p, i.a), arg(edit p, i.b))
+		O_MOVS:
+			// All at once: what a later one still needs goes elsewhere first.
+			let n = u32(i.a)
+			if n > 16:
+				p.bad = true
+				return false
+			var from: Arg[16]
+			for k in 0..<n:
+				let r = reg(edit p, word16(heap, pc +% 6 +% k *% 4))
+				let a = arg_id(edit p, r)
+				from[k] = a
+				var early = false
+				for j in 0..<k:
+					if reg(edit p, word16(heap, pc +% 4 +% j *% 4)) == u32(a.slot): early = true
+				if early:
+					let t = slot_temp(edit p)
+					say(edit p, Q_MOV, t, a.slot, 0, 0, 0)
+					from[k].slot = t
+			for k in 0..<n:
+				let to = reg(edit p, word16(heap, pc +% 4 +% k *% 4))
+				if from[k].slot < 64 or from[k].slot < LAST_IN: become(edit p, to, from[k])
+				else if is_int(from[k].kind) and p.boxed & bit(to & 63) != 0:
+					say(edit p, Q_I2F, u8(to & 63), from[k].slot, 0, 0, 0)
+					have(edit p, to, T_NUM, u8(to & 63))
+				else:
+					say(edit p, Q_MOV, u8(to & 63), from[k].slot, 0, 0, 0)
+					have(edit p, to, from[k].kind, u8(to & 63))
+		O_GGET: become(edit p, reg(edit p, i.a), arg_id(edit p, id_of(edit p, 0x10000 + u32(i.b), H_GLOB)))
+		O_GSET: become(edit p, id_of(edit p, 0x10000 + u32(i.a), H_GLOB), arg(edit p, i.b))
+		O_CAP: become(edit p, reg(edit p, i.a), outside(edit p, heap, H_CAP, u32(i.b), 0))
+		O_CAPS:
+			for k in 0..<u32(i.a):
+				let a = outside(edit p, heap, H_CAP, u32(word16(heap, pc +% 6 +% k *% 4)), 0)
+				become(edit p, reg(edit p, word16(heap, pc +% 4 +% k *% 4)), a)
+		O_GLOBAL: become(edit p, reg(edit p, i.a), outside(edit p, heap, H_NAME, pc, 0))
+		O_GET:
+			let o = arg(edit p, i.b)
+			if o.kind != T_OBJ or o.slot >= 64 or p.hdr[o.slot & 63] == G_PROXY:
+				p.bad = true
+				return false
+			become(edit p, reg(edit p, i.a), outside(edit p, heap, H_PROP, pc, u32(o.slot)))
+		O_LEN:
+			let o = arg(edit p, i.b)
+			var v = view(edit p, o, text: false)
+			if v.kind == 255: v = view(edit p, o, text: true)
+			if v.kind == 255:
+				p.bad = true
+				return false
+			let d = reg(edit p, i.a)
+			say(edit p, Q_LEN, dest(p, d, whole(32, false)), v.slot, 0, 0, 0)
+			did(edit p, d, whole(32, false))
+		O_NUMERIC, O_PLUS:
+			let a = arg(edit p, i.b)
+			if not is_int(a.kind) and a.kind != T_NUM: p.bad = true
+			become(edit p, reg(edit p, i.a), a)
+		O_NEG:
+			let a = arg(edit p, i.b)
+			let d = reg(edit p, i.a)
+			if is_int(a.kind) and nbits(a.kind) <= 31 and not too_large(p, pc):
+				let kind = whole(nbits(a.kind), true)
+				say(edit p, Q_NEGC, dest(p, d, kind), a.slot, 0, 0, 0)
+				did(edit p, d, kind)
+			else:
+				let f = as_float(edit p, a)
+				say(edit p, Q_FNEG, u8(d & 63), f, 0, 0, 0)
+				did(edit p, d, T_NUM)
+		O_BITNOT:
+			let a = arg(edit p, i.b)
+			bits_of(edit p, reg(edit p, i.a), O_XOR, a, Arg(kind: whole(1, true), slot: const_int(edit p, -1)))
+		O_NOT:
+			let a = arg(edit p, i.b)
+			let d = reg(edit p, i.a)
+			if a.kind == T_BOOL: say(edit p, Q_SNOT, u8(d & 63), a.slot, 0, 0, 0)
+			else if is_int(a.kind): say(edit p, Q_SEQ, u8(d & 63), a.slot, const_int(edit p, 0), 0, 0)
+			else: p.bad = true
+			did(edit p, d, T_BOOL)
+		O_INC:
+			read by = i.c as i16
+			let a = arg(edit p, i.b)
+			let y = Arg(kind: whole(16, by < 0), slot: const_int(edit p, i64(by)))
+			if is_int(a.kind) and not too_large(p, pc) and nbits(a.kind) <= 31 and (by == 1 or by == -1):
+				let kind = whole(31, below(a.kind) or by < 0)
+				let d = reg(edit p, i.a)
+				say(edit p, Q_ADDC, dest(p, d, kind), a.slot, y.slot, 0, 0)
+				did(edit p, d, kind)
+			else: sums(edit p, reg(edit p, i.a), O_ADD, a, y, pc)
+		O_ADD, O_GROW, O_SUB, O_MUL:
+			let a = arg(edit p, i.b)
+			let b = arg(edit p, i.c)
+			sums(edit p, reg(edit p, i.a), O_ADD if i.op == O_GROW else i.op, a, b, pc)
+		O_ADDK, O_SUBK, O_MULK:
+			let a = arg(edit p, i.b)
+			let b = constant(edit p, word(heap, long(i, 6), 0))
+			sums(edit p, reg(edit p, i.a), O_ADD if i.op == O_ADDK else O_SUB if i.op == O_SUBK else O_MUL, a, b, pc)
+		O_DIV, O_DIVK:
+			let a = arg(edit p, i.b)
+			let b = arg(edit p, i.c) if i.op == O_DIV else constant(edit p, word(heap, long(i, 6), 0))
+			let f = as_float(edit p, a)
+			let g = as_float(edit p, b)
+			if f == T0 and g == T0: p.bad = true
+			let d = reg(edit p, i.a)
+			say(edit p, Q_FDIV, u8(d & 63), f, g, 0, 0)
+			did(edit p, d, T_NUM)
+		O_MOD, O_MODK:
+			let a = as_int(edit p, arg(edit p, i.b))
+			let b = as_int(edit p, arg(edit p, i.c) if i.op == O_MOD else constant(edit p, word(heap, long(i, 6), 0)))
+			let d = reg(edit p, i.a)
+			let kind = whole(min(nbits(a.kind), nbits(b.kind)), false)
+			say(edit p, Q_REM, dest(p, d, kind), a.slot, b.slot, 0, 0)
+			did(edit p, d, kind)
+		O_AND, O_OR, O_XOR, O_SHL, O_SHR, O_USHR:
+			let a = arg(edit p, i.b)
+			let b = arg(edit p, i.c)
+			bits_of(edit p, reg(edit p, i.a), i.op, a, b)
+		O_ANDK, O_ORK, O_XORK, O_SHLK, O_SHRK, O_USHRK:
+			let a = arg(edit p, i.b)
+			let b = constant(edit p, word(heap, long(i, 6), 0))
+			bits_of(edit p, reg(edit p, i.a), i.op - O_ANDK + O_AND, a, b)
+		O_LT, O_LE, O_GT, O_GE, O_EQ, O_NE, O_SEQ, O_SNE:
+			let a = arg(edit p, i.b)
+			let b = arg(edit p, i.c)
+			let d = reg(edit p, i.a)
+			if i.op <= O_GE: compares(edit p, u32(i.op - O_LT), a, b, true, d, 0)
+			else: compares(edit p, 4, a, b, i.op == O_EQ or i.op == O_SEQ, d, 0)
+		O_JLT, O_JNLT, O_JLE, O_JNLE, O_JGT, O_JNGT, O_JGE, O_JNGE, O_JSEQ, O_JSNE:
+			let a = arg(edit p, i.a)
+			let b = arg(edit p, i.b)
+			branch(edit p, i.op, a, b, pc +% long(i, 6))
+		O_JLTK, O_JNLTK, O_JLEK, O_JNLEK, O_JGTK, O_JNGTK, O_JGEK, O_JNGEK, O_JSEQK, O_JSNEK:
+			let a = arg(edit p, i.a)
+			let b = constant(edit p, word(heap, long(i, 4), 0))
+			branch(edit p, O_JSEQ if i.op == O_JSEQK else O_JSNE if i.op == O_JSNEK else i.op - 1, a, b, pc +% long(i, 8))
+		O_JT, O_JF:
+			let a = arg(edit p, i.a)
+			let yes = i.op == O_JT
+			let to = pc +% long(i, 4)
+			if is_int(a.kind): say(edit p, Q_JNE if yes else Q_JEQ, 0, a.slot, const_int(edit p, 0), leads(edit p, to), 0)
+			else if a.kind == T_NUM: say(edit p, Q_JFT if yes else Q_JFF, 0, a.slot, 0, leads(edit p, to), 0)
+			else if a.kind == T_BOOL: say(edit p, Q_JBT if yes else Q_JBF, 0, a.slot, 0, leads(edit p, to), 0)
+			else if a.kind == T_OBJ and a.slot < 64 and p.hdr[a.slot & 63] > 1:
+				if yes:
+					say(edit p, Q_JMP, 0, 0, 0, leads(edit p, to), 0)
+					return false
+			else: p.bad = true
+		O_JNUL, O_JNNUL:
+			let a = arg(edit p, i.a)
+			if a.kind == T_RAW: p.bad = true
+			else if i.op == O_JNNUL:
+				say(edit p, Q_JMP, 0, 0, 0, leads(edit p, pc +% long(i, 4)), 0)
+				return false
+		O_JMP:
+			let to = pc +% long(i, 2)
+			if to == next: return true
+			say(edit p, Q_JMP, 0, 0, 0, leads(edit p, to), 0)
+			return false
+		O_LOOP, O_LOOPL, O_LOOPX:
+			let l = leads(edit p, pc +% long(i, 2))
+			if pc +% long(i, 2) == p.head: p.turned = true
+			if l >= NLABELS or p.seen[l] == 0:
+				p.bad = true
+				return false
+			let top = min(p.place[l], NOPS - 1)
+			let o = p.ops[top]
+			if o.op == Q_JGE or o.op == Q_JLT or o.op == Q_JFNL: say(edit p, Q_LOOPGE if o.op == Q_JGE else Q_LOOPLT if o.op == Q_JLT else Q_LOOPNL, 0, o.b, o.c, l, 0)
+			else: say(edit p, Q_LOOP, 0, 0, 0, l, 0)
+			return false
+		O_GETI:
+			let o = arg(edit p, i.b)
+			let k = arg(edit p, i.c)
+			let v = view(edit p, o, text: false)
+			if v.kind == 255:
+				p.bad = true
+				return false
+			let d = reg(edit p, i.a)
+			let kind = element_kind(v.kind)
+			element_(edit p, false, v, k, dest(p, d, kind), kind, after, d)
+			did(edit p, d, kind)
+		O_SETI:
+			let o = arg(edit p, i.a)
+			let k = arg(edit p, i.b)
+			let x = arg(edit p, i.c)
+			let v = view(edit p, o, text: false)
+			if v.kind == 255 or v.kind == 2:
+				p.bad = true
+				return false
+			let s = as_float(edit p, x) if v.kind >= 7 else as_bits(edit p, x).slot
+			element_(edit p, true, v, k, s, T_RAW, after, 64)
+		O_CALL: calls(edit p, heap, pc, i.a, i.b, i.c, u32(i.f), after)
+		_: p.bad = true
+	return true
+inline fn element_kind(k: u8) -> u8:
+	match k:
+		0: return whole(8, true)
+		1, 2: return whole(8, false)
+		3: return whole(16, true)
+		4: return whole(16, false)
+		5: return whole(31, true)
+		6: return whole(32, false)
+		_: return T_NUM
+fn branch(edit p: Plan, op: u8, a, b: Arg, to: u32):
+	match op:
+		O_JLT: compares(edit p, 0, a, b, true, 0, to)
+		O_JNLT: compares(edit p, 0, a, b, false, 0, to)
+		O_JLE: compares(edit p, 1, a, b, true, 0, to)
+		O_JNLE: compares(edit p, 1, a, b, false, 0, to)
+		O_JGT: compares(edit p, 2, a, b, true, 0, to)
+		O_JNGT: compares(edit p, 2, a, b, false, 0, to)
+		O_JGE: compares(edit p, 3, a, b, true, 0, to)
+		O_JNGE: compares(edit p, 3, a, b, false, 0, to)
+		_: compares(edit p, 4, a, b, op == O_JSEQ, 0, to)
+fn calls(edit p: Plan, heap: Heap, pc: u32, to, f, me: u16, n: u32, after: u64):
+	let g = arg(edit p, f)
+	if g.kind != T_OBJ or g.slot >= 64 or p.hdr[g.slot & 63] != G_NATIVE:
+		p.bad = true
+		return
+	p.want[g.slot & 63] = p.value[g.slot & 63]
+	let nf = low(heap, at_of(p.value[g.slot & 63]), 3)
+	let d = reg(edit p, to)
+	if n == 0 or n > 2:
+		p.bad = true
+		return
+	let x = arg(edit p, word16(heap, pc +% 14))
+	if n == 1 and nf == NF_CHARCODEAT:
+		let v = view(edit p, arg(edit p, me), text: true)
+		if v.kind == 255:
+			p.bad = true
+			return
+		let kind = element_kind(v.kind)
+		element_(edit p, false, v, x, dest(p, d, kind), kind, after, d)
+		did(edit p, d, kind)
+		return
+	if n == 2:
+		let y = arg(edit p, word16(heap, pc +% 16))
+		if nf == NF_IMUL:
+			let a = as_bits(edit p, x)
+			let b = as_bits(edit p, y)
+			let kind = whole(31, true)
+			say(edit p, Q_IMUL, dest(p, d, kind), a.slot, b.slot, 0, 0)
+			did(edit p, d, kind)
+			return
+		if nf != NF_MIN and nf != NF_MAX:
+			p.bad = true
+			return
+		let a = as_float(edit p, x)
+		let b = as_float(edit p, y)
+		if a == T0 and b == T0: p.bad = true
+		say(edit p, Q_FMIN if nf == NF_MIN else Q_FMAX, u8(d & 63), a, b, 0, 0)
+		did(edit p, d, T_NUM)
+		return
+	if is_int(x.kind) and (nf == NF_FLOOR or nf == NF_CEIL or nf == NF_TRUNC):
+		become(edit p, d, x)
+		return
+	if nf == NF_CLZ32:
+		let a = as_bits(edit p, x)
+		say(edit p, Q_CLZ, dest(p, d, whole(6, false)), a.slot, 0, 0, 0)
+		did(edit p, d, whole(6, false))
+		return
+	let op: u8 = Q_SQRT if nf == NF_SQRT else Q_ABS if nf == NF_ABS else Q_FLOOR if nf == NF_FLOOR else Q_CEIL if nf == NF_CEIL else Q_TRUNC if nf == NF_TRUNC else Q_FROUND if nf == NF_FROUND else Q_LIBM if nf >= NF_SIN and nf <= NF_LAST else 0
+	if op == 0:
+		p.bad = true
+		return
+	let a = as_float(edit p, x)
+	say(edit p, op, u8(d & 63), a, 0, nf, 0)
+	did(edit p, d, T_NUM)
+
+// One attempt with what is known about the registers. False if there is no plan, and p.again if there may be one next time.
+fn attempt(edit p: Plan, heap: Heap) -> bool:
+	p.nops = 0
+	p.nstubs = 0
+	p.wall = 0
+	p.nk = 0
+	p.nin = LAST_K
+	p.ntemp = LAST_IN
+	p.used = 0
+	p.fine = 0
+	p.whole = 0
+	p.words = 0
+	p.again = false
+	p.turned = false
+	for i in 0..<64:
+		p.more[i] = 0
+		p.fslot[i] = 0
+		p.islot[i] = 0
+		p.wslot[i] = 0
+		p.want[i] = 0
+	for i in 0..<min(p.nlabels, NLABELS): p.seen[i] = 0
+	// What was found on the way the last time is looked for again: more or less of it may be needed.
+	var kept: u32 = 0
+	for i in 0..<min(p.nids, 64):
+		if p.how[i] == H_REG or p.how[i] == H_GLOB: kept = i + 1
+	p.nids = kept
+	for i in 0..<min(p.nids, 64):
+		learn(edit p, heap, i)
+		if p.headlive & bit(i) == 0 and p.live[0] & bit(i) == 0: p.now.kind[i] = T_DEAD
+		if p.value[i] == HOLE and p.now.kind[i] != T_DEAD:
+			p.full = true
+			return false
+	p.reached = true
+	for s in 0..<min(p.nsteps, NSTEPS):
+		p.step = s
+		let pc = p.pc[s]
+		let l = label_at(edit p, pc, new: false)
+		if l != NONE and l < NLABELS:
+			if p.reached: meet(edit p, l, p.live[s] | (p.headlive if pc == p.head else 0), back: false)
+			if p.seen[l] == 0:
+				p.reached = false
+				continue
+			p.now = p.was[l]
+			p.reached = true
+			p.place[l] = p.nops
+			p.wall = p.nops
+			p.fine = 0
+			p.whole = 0
+			p.words = 0
+		if not p.reached: continue
+		p.before[s] = p.now
+		p.stuck = pc
+		let after = p.live[s + 1] if s + 1 < NSTEPS and s + 1 < p.nsteps else 0
+		let had = p.nops
+		p.reached = one(edit p, heap, pc, after)
+		if p.again or p.full: return false
+		if p.bad:                                       // The interpreter does this one, and goes on from there.
+			p.bad = false
+			p.nops = had
+			p.now = p.before[s]
+			say(edit p, Q_JMP, 0, 0, 0, way_out(edit p, pc), 0)
+			p.reached = false
+	return not p.reached and p.turned and not p.full
+// Which operations can stop in front of their instruction.
+inline fn stops_(op: u8) -> bool: return op == Q_F2I or op == Q_ADDC or op == Q_SUBC or op == Q_MULC or op == Q_NEGC or op == Q_REM or op >= Q_LD and op <= Q_LOOPNL
+fn take_room(edit heap: Heap, n: u32) -> u32:
+	edit used = heap.b[FAST +% 4..+4] as u32
+	let at = used
+	if at +% n > 0xeffc0: return 0
+	used = at +% (n +% 7 & 0xfffffff8)
+	return FAST +% at
+fn note_left(p: Plan, edit heap: Heap, pc: u32, k: Known_, live: u64) -> u32:
+	var n: u32 = 0
+	var list: Out[64]
+	for i in 0..<min(p.nids, 64):
+		if p.written & bit(i) == 0 or live & bit(i) == 0 or k.kind[i] == T_DEAD: continue
+		list[n & 63] = Out(id: u8(i), slot: k.slot[i], how: 2 if is_int(k.kind[i]) else 1 if k.kind[i] == T_NUM else 0)
+		n += 1
+	let at = take_room(edit heap, 8 + n *% 4)
+	if at == 0: return 0
+	set(edit heap, at, u64(pc) | u64(n) <<% 32)
+	for i in 0..<min(n, 64):
+		edit o = heap.b[at +% 8 +% i *% 4..+4] as Out
+		o = list[i]
+	return at
+// Makes a plan for the loop that ends at `back` and goes in loop `which`. False if there is none.
+fn plan(edit m: Cage, which, back, base, env: u32, boxed: u64) -> bool:
+	ships
+	var p = Plan()
+	p.base = base
+	p.env = env
+	p.back = back
+	p.head = target(m.h, back)
+	p.boxed = boxed
+	if p.head >= back: return false
+	survey(edit p, m.h)
+	if p.full: return failed(p, edit m.h)
+	var tries = 0
+	while not attempt(edit p, m.h):
+		tries += 1
+		if p.full or not p.again or tries > 60: return failed(p, edit m.h)
+	return settle(edit p, edit m.h, which, tries +% 1)
+fn failed(p: Plan, edit heap: Heap) -> bool:
+	edit n = heap.b[FAST +% 8..+4] as u32
+	let i = n
+	n = i +% 1
+	if i < 400: set(edit heap, FAILED +% i *% 8, u64(p.back | u32(p.full)) | u64(p.stuck | u32(p.again)) <<% 32)
+	return false
+fn settle(edit p: Plan, edit heap: Heap, which, tries: u32) -> bool:
+	let body = min(p.nops, NOPS)
+	for i in 0..<min(p.nstubs, 64):
+		p.step = NONE -% i
+		say(edit p, Q_EXIT, 0, 0, 0, 0, 0)
+	if p.full: return false
+	let n = min(p.nops, NOPS)
+	let cut = split_of(p, body)
+	let more = cut.latch -% cut.split +% 1 if cut.split != 0 else 0
+	let ops = take_room(edit heap, (n +% more) *% 16)
+	let outs = take_room(edit heap, (n +% more) *% 4)
+	let bank = take_room(edit heap, 2048)
+	let ids = take_room(edit heap, 256)
+	let needs = take_room(edit heap, p.nids *% 24)
+	if ops == 0 or outs == 0 or bank == 0 or ids == 0 or needs == 0: return false
+	for i in 0..<n:
+		var o = p.ops[i]
+		let jump = o.op >= Q_JLT and o.op <= Q_JMP
+		if jump: o.to = ops +% 16 *% (p.place[min(o.to, NLABELS - 1)] if o.to < NLABELS else body +% (o.to -% 0x1000))
+		else if o.op >= Q_LOOP and o.op <= Q_LOOPNL:
+			let top = min(p.place[min(o.to, NLABELS - 1)], NOPS - 1)
+			o.to = ops +% 16 *% top
+			if o.op != Q_LOOP:
+				let t = p.ops[top].to
+				o.k = u64(ops +% 16 *% (p.place[min(t, NLABELS - 1)] if t < NLABELS else body +% (t -% 0x1000)))
+				o.to +%= 16
+		edit d = heap.b[ops +% i *% 16..+16] as Do
+		d = o
+	var last: u32 = NONE
+	var made: u32 = 0
+	for i in 0..<body:
+		if not stops_(p.ops[i].op): continue
+		let s = min(p.of[i], NSTEPS - 1)
+		if s != last:
+			made = note_left(p, edit heap, p.pc[s], p.before[s], p.live[s])
+			last = s
+			if made == 0: return false
+		edit w = heap.b[outs +% i *% 4..+4] as u32
+		w = made
+	for i in 0..<min(p.nstubs, 64):
+		let k = note_left(p, edit heap, p.stub[i], p.left[i], 0xffffffffffffffff)
+		if k == 0: return false
+		edit w = heap.b[outs +% (body +% i) *% 4..+4] as u32
+		w = k
+	for i in 0..<min(u32(p.nk), 64): set(edit heap, bank +% (64 + i) *% 8, p.ks[i])
+	var count: u32 = 0
+	for i in 0..<min(p.nids, 64):
+		edit d = heap.b[ids +% i *% 4..+4] as u32
+		d = p.ids[i]
+		let live = p.headlive & bit(i) != 0 or p.how[i] >= H_CAP
+		if not live or p.written & bit(i) == 0 and p.used & bit(i) == 0: continue
+		edit t = heap.b[needs +% count *% 24..+24] as Need
+		let k = p.start[i]
+		t = Need(how: p.how[i], kind: T_RAW if k == T_BOOL and p.written & bit(i) != 0 else k, slot: u8(i), more: p.more[i], at: p.ids[i] & 0xffff if p.how[i] == H_GLOB else p.ids[i], hdr: p.hdr[i], up: u32(p.up[i]), want: p.want[i])
+		if k == T_BOOL: return false
+		count += 1
+	let many = rows_plan(p, edit heap, cut, ops, outs, body, n) if cut.split != 0 else 0
+	edit l = heap.b[FAST +% 128 +% which *% 128..+128] as Loop
+	l.ops = ops
+	l.outs = outs
+	l.bank = bank
+	l.ids = ids
+	l.needs = needs
+	l.nneeds = count
+	l.head = p.head
+	l.back = p.back
+	l.entries = 0
+	l.refused = 0
+	l.turns = 0
+	l.plans +%= tries
+	l.boxed = 0
+	l.next = 0
+	l.many = many
+	return true
+
+// The loop that ends at `back` has made 256 turns. From now on it is done by `fast`, or it stays as it is for good.
+fn hot(edit m: Cage, back, base, env: u32):
+	ships
+	let n = m.h.b[FAST..+4] as u32
+	if n == 0:
+		edit used = m.h.b[FAST +% 4..+4] as u32
+		used = ROOM - FAST
+	// 0x8000: rests. 0xa000 and 0xb000: there was no plan at the first and second try, and how many more times this has to come by for the next one.
+	let slot = word16(m.h, back +% 8)
+	if slot < 0x9000:
+		edit f = m.h.b[FAST +% 128 +% (slot & 255) *% 128..+128] as Loop
+		f.rest -%= 1
+		if f.rest != 0: return
+		f.tries = 224                                   // 32 more, with three turns each, are enough to see
+		f.won = 672
+		m.h.b[back] = O_LOOPX
+		m.h.b[back +% 7] = u8(slot & 255)
+		return
+	if slot < 0xc000 and slot & 0xfff > 1:
+		edit less = m.h.b[back +% 8..+2] as u16
+		less = u16(slot -% 1)
+		return
+	if n < MANY and planned(edit m, n, back, base, env, 0):
+		m.h.b[back] = O_LOOPX
+		m.h.b[back +% 7] = u8(n & 255)
+	else if n >= MANY or slot & 0xf000 == 0xb000: m.h.b[back] = O_LOOP
+	else:
+		edit next = m.h.b[back +% 8..+2] as u16
+		next = 0xb100 if slot & 0xf000 == 0xa000 else 0xa010
+// Makes plan `n`, or leaves everything as it was.
+fn planned(edit m: Cage, n, back, base, env: u32, boxed: u64) -> bool:
+	let had = m.h.b[FAST +% 4..+4] as u32
+	if plan(edit m, n, back, base, env, boxed):
+		edit count = m.h.b[FAST..+4] as u32
+		count = n +% 1
+		return true
+	edit used = m.h.b[FAST +% 4..+4] as u32
+	used = had
+	return false

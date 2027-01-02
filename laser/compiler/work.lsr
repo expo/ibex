@@ -1,0 +1,120 @@
+// One look at a copy: goes over its blocks until nothing changes in there any more.
+use map
+use ir
+use value
+use sets
+use names
+use found
+use look
+use notes
+use an
+use classes
+use calls
+use general
+use eval
+use noted
+
+const REFUSED = "something that nobody expected here"
+
+fn work_out(p: Program, edit s: An, c: C):
+	s.go_to(c)
+	s.news[c] = ALL_NEWS
+	look_at(p, edit s, s.f)
+	read f = p.funcs[s.f]
+	if f.sort & (GEN | ASYNC) == ASYNC and s.copies[c].gives.is_none(): // a call of such a function gives a promise, whatever happens in there
+		let promise = s.odd()
+		s.copies[c].gives = promise
+		s.work.add_readers(s.of_gives, c)
+	for _ in 0..<200:
+		var more = false
+		for b in f.order:
+			if s.went[s.copies[c].blocks + b] & EXEC == 0: continue
+			let ends = go_over(p, edit s, f, b, edit more)
+			// The interpreter does the catching, and goes on from there. What it sets there has to be known all the same, above all if the block before always throws.
+			let h = f.blocks[b].exc
+			if h != NONE and s.notes.some and s.got_to(f, h): s.go(f, b, h, edit more)
+			if ends: s.leave(f, b, edit more)
+		if not more: return
+	s.failed = true
+fn got_to(s: An, f: Func, b: B) -> bool:                // did the training run?
+	for v in f.blocks[b].ins:
+		if not is_phi(f, v): return s.notes.seen[s.site(s.f, v)] != NONE
+	return false
+fn is_written(f: Func, v: V) -> bool:                   // always the same, and that is written there
+	match f.vals[v].op:
+		Undef, Null, Bool, Num, Str: return true
+		_: return false
+fn go_over(p: Program, edit s: An, f: Func, b: B, edit more: bool) -> bool: // does it get to its end?
+	for v in f.blocks[b].ins:
+		let at = s.here + v
+		if f.is_written(v) and not s.vals[at].is_none(): continue
+		let is = operation(p, edit s, f, b, v)
+		let old = s.vals[at]
+		var new = s.join(old, is)
+		if new != old:
+			if s.often(at, 5): new = new.widened(old)
+			s.vals[at] = new
+			more = true
+		if new.is_none(): return false
+	return true
+fn go(edit s: An, f: Func, from, to: B, edit more: bool): // the program can get from this block to that one
+	let blocks = s.copies[s.cur].blocks
+	let next = after(f.blocks[from])
+	var ways: u8 = 0
+	for t, i in next.to[0..<next.many]:
+		if t == to: ways |= LEFT << i
+	if s.went[blocks + from] & ways != 0: return
+	s.went[blocks + from] |= ways
+	s.went[blocks + to] |= EXEC
+	more = true
+fn leave(edit s: An, f: Func, b: B, edit more: bool):   // to where the end of the block leads
+	match f.blocks[b].term:
+		Jump(to): s.go(f, b, to, edit more)
+		Br(on, yes, no):
+			let a = s.val(on)
+			if a.can_be_true(): s.go(f, b, yes, edit more)
+			if s.could_be_false(a): s.go(f, b, no, edit more)
+		Ret(x):
+			if f.sort & (GEN | ASYNC) == ASYNC: return
+			let old = s.copies[s.cur].gives
+			let a = s.val(x)
+			var new = s.join(old, a)
+			if new == old: return
+			if s.often(s.here + f.vals.len + f.params, 5): new = new.widened(old)
+			s.copies[s.cur].gives = new
+			s.work.add_readers(s.of_gives, s.cur)
+		_: pass
+fn is_unknown(s: An, f: Func, v: V) -> bool:            // is nothing known about something that it uses?
+	read x = f.vals[v]
+	for a in f.args[x.from..+x.many]:
+		if s.is_open(s.raw(a.v)): return true
+	return false
+fn is_regex(f: Func, v: V) -> bool:
+	match f.vals[v].op:
+		Regex: return true
+		_: return false
+fn operation(p: Program, edit s: An, f: Func, b: B, v: V) -> Value: // what it gives now, and what compiled code cannot do about it
+	s.begins(v)
+	s.refused = false
+	read op = f.vals[v].op
+	let general = s.copies[s.cur].general
+	let cold = not general and is_cold(p, s, s.f, v)
+	var r = none()
+	if cold and (s.cuts(s.f) or s.is_unknown(f, v)): s.said[s.here + v].error = s.says.entry(COLD)
+	else if s.granted(v) and general: r = s.error(v, REFUSED)
+	else if s.granted(v) and op == Op.IterOpen: r = s.error(v, "iterating in a way that only the interpreter can")
+	else if s.granted(v) and f.is_regex(v): r = s.error(v, "regular expression that is made each time")
+	else: r = eval(p, edit s, b, v)
+	if s.refused:
+		s.refused = false
+		s.fast.remove_unordered(s.here + v)
+		allow(p, edit s, s.cur, v)
+		r = s.error(v, REFUSED)
+	if s.flags[s.here + v] & UNBELIEVED != 0:
+		s.fast.remove_unordered(s.here + v)
+		allow(p, edit s, s.cur, v)
+		r = s.error(v, REFUSED)
+	if r.is_none() and s.raw(v).is_none() and s.granted(v) and not cold: r = s.error(v, "something that nothing is known about")
+	if s.notes.some: r = with_notes(p, edit s, f, v, cold, r)
+	return r
+fn cuts(s: An, f: F) -> bool: return not s.notes.ran[f] and not s.notes.inner[f] and not s.notes.makers[f] // nothing in a function that never ran is looked at

@@ -1,0 +1,337 @@
+// Functions and classes as objects, and functions that a program uses as classes, as was done before there were any: `function F() {…}` with `F.prototype.m = …`.
+//
+// A class that the compiler knows is there from the start, as a `cell`: its static properties are variables of the program, its prototype and the dictionary with its static methods are made when
+// somebody asks. `class_loosen` makes an ordinary function of it.
+//
+// **Old classes.** Compiled code takes such a function for a class with what a training run found on its prototype in the end (`Held`). Its objects get the form of compiled code from when all of
+// that is there, `is_live`, and nothing may change it any more after that, but for what already came late in the training run.
+use cage
+use heap
+use layouts
+use kept
+use names
+use props
+use loop
+use maps
+use dict
+use rows
+use forms
+use objects
+use fits
+use loosen
+use runtime
+use build
+
+extern fn ask_live(m: Cage, c: u32): quiet              // tells compiled code that objects of this class can have its form
+extern fn ask_held(m: Cage, i: u32, yes: bool): quiet   // and whether this property of a prototype is as expected
+extern fn ask_begin(edit m: Cage): quiet                // makes all that is built in, if that isn't there yet
+
+// ---- functions
+
+const S_HOME = 256                                      // the sort of a function that uses `super`: it is made in the general form, which says where that starts
+
+record Function: hdr, id, props, home, was, compiled: u32        // struct Fun in vm.h, with what it captures behind it. home: where `super` starts from. was: the reference that everyone has, if that was another form of it. compiled: a copy in that form
+inline fn function_new(edit m: Cage, id: u32, home: u32) -> u32:       // in the general form. What it captures has to be written at once
+	let n = fn_at(m, id).ncaps
+	let r = room(edit m, 24 + u64(n) * 8)
+	m.h.b[r..+24] as Function = Function(hdr: G_FUNC, id:, props: 0, home:, was: 0, compiled: 0)
+	return r
+// What it captures lies in registers from `from` on. at: where in the code stands which ones, 16 bits each, or 0 if they stand one after the other.
+inline fn captured(m: Cage, from, at, i: u32) -> u64: return word(m.h, from, u32(m.h.b[u64(at) + u64(i) * 2..+2] as u16) if at != 0 else i) held by m
+fn function_with(edit m: Cage, id, home, from, at: u32) -> u32:
+	let r = function_new(edit m, id, home)
+	for i in 0..<fn_at(m, id).ncaps: m.h.b[u64(r) + 24 + u64(i) * 8..+8] as u64 = captured(m, from, at, i)
+	return r
+pub fn s_fun_copy(edit m: Cage, r: u32) -> u32:         // a compiled one in the general form, as another object
+	let id = m.kinds[head(m, r)].id
+	let d = function_new(edit m, id, 0)
+	for i in 0..<fn_at(m, id).ncaps: m.h.b[u64(d) + 24 + u64(i) * 8..+8] as u64 = slot_value(m.h, r, nth_slot(m.h, fn_at(m, id).caps, i))
+	return d
+// A closure: in the form of compiled code, if what it captures is what that expects.
+pub fn s_closure(edit m: Cage, id, from, at: u32) -> u64:
+	let f = fn_at(m, id)
+	if f.hdr == 0 or is_broken(m) or f.sort & S_HOME != 0: return text_at(function_with(edit m, id, 0, from, at))
+	for i in 0..<f.ncaps:
+		if not it_fits(edit m, captured(m, from, at, i), nth_slot(m.h, f.caps, i).fit): return text_at(function_with(edit m, id, 0, from, at))
+	if f.env == 0: return text_at(f.cell) held by m     // there is only one
+	let r = object_new(edit m, f.hdr)
+	for i in 0..<f.ncaps:
+		let s = nth_slot(m.h, f.caps, i)
+		lay_down(edit m.h, u64(r) + s.off, s.mem, captured(m, from, at, i))
+	return text_at(r)
+// A function gets the name of the property that it is for, when that is only known now. before: "get ", "set " or nothing.
+pub fn s_name_fn(edit m: Cage, f, key: u64, before: u8[]):
+	let r = body(edit m, f)
+	var b: Builder
+	b.bytes(before)
+	if is_index(key):
+		let t = index_text(edit m, at_of(key))
+		b.append(m, t)
+	else if is_symbol(m, text_at(at_of(key))):
+		let t = high_of(m.h, at_of(key), 0)
+		if t != 0:
+			b.byte('[')
+			b.append(m, t)
+			b.byte(']')
+	else if before.len != 0: b.append(m, at_of(key))
+	else: return s_d_put(edit m, extras(edit m, r), NAME | flag(F_RO | F_HID), text_at(at_of(key)))
+	let name = b.finish(edit m)
+	s_d_put(edit m, extras(edit m, r), NAME | flag(F_RO | F_HID), text_at(name))
+
+// ---- classes
+
+inline fn method_at(m: Cage, c: Class, i: u32) -> Method: return m.h.b[u64(m.kept.layouts.methods) + (u64(c.methods) + i) * 24..+24] as Method
+// Puts a method, getter or setter on the object that it belongs to.
+fn method_put(edit m: Cage, d: u32, key: u64, kind: u32, f: u64):
+	if kind == METHOD_: return s_d_put(edit m, d, key | flag(F_HID | F_RO if hides(m, key) else F_HID), f)
+	var get = f if kind == GETTER_ else UNDEFINED
+	var set = UNDEFINED if kind == GETTER_ else f
+	let i = prop_find(m, d, key)
+	if i >= 0 and entry(m.h, d, u32(i)).key & flag(F_ACC) != 0:     // the other half of it
+		let had = m.h.b[at_of(entry(m.h, d, u32(i)).val)..+16] as Pair
+		if kind == GETTER_: set = text_at(had.set) if had.set != 0 else UNDEFINED
+		else: get = text_at(had.get) if had.get != 0 else UNDEFINED
+	s_d_put(edit m, d, key | flag(F_HID | F_ACC), text_at(s_pair_new(edit m, get, set)))
+// The function for a method of a class that the interpreter makes. The first time that is the one which compiled code knows.
+fn method_new(edit m: Cage, a: Method, home, from, at: u32) -> u32:
+	let f = fn_at(m, a.function)
+	if f.hdr != 0 and f.cell != 0 and not is_broken(m) and f.sort & S_HOME == 0 and f.ncaps == 0 and f.env == 0 and a.computed == 0:
+		edit used = m.h.b[u64(m.kept.layouts.methods_used) + a.function]
+		if used == 0:
+			used = 1
+			return f.cell held by m
+	return function_with(edit m, a.function, home, from, at)
+// A class as the interpreter makes it: a function and its prototype, each with its methods. parent: HOLE if there is none. from, at: the values that come with it, as in `s_closure`. 0 if it throws.
+pub fn s_class_new(edit m: Cage, id: u32, parent: u64, plain from, plain at: u32) -> u32:
+	held parent
+	let r = class_made(edit m, id, parent, from, at) else: return 0
+	return r
+fn class_made(edit m: Cage, id: u32, parent: u64, from, at: u32) -> u32 or Thrown:
+	let c = class_there(m, id)
+	var up = built(m.h, I_OBJECT)
+	var beside = built(m.h, I_FUNCTION)
+	if parent == NULL: up = 0
+	else if parent != HOLE:
+		if not is_constructor(edit m, parent): return fail_at(edit m, "TypeError: Class extends value ", parent, " is not a constructor or null")
+		let p = try get(edit m, parent, PROTOTYPE)
+		if p != NULL and not is_object(edit m, p):
+			return fail_at(edit m, "TypeError: Class extends value does not have valid prototype property ", p, "")
+		up = at_of(p) if p != NULL else 0
+		beside = at_of(parent)
+	is_inherited(edit m, up)
+	is_inherited(edit m, beside)
+	let proto = s_obj_new(edit m, G_OBJ, up, c.n + 1)
+	let f = function_with(edit m, c.ctor, proto, from, at)
+	let d = extras(edit m, f)
+	m.h.b[u64(d) + 20..+4] as u32 = beside
+	s_d_add(edit m, d, PROTOTYPE | flag(F_RO | F_HID | F_FIX), text_at(proto))
+	s_d_add(edit m, proto, text_at(T_constructor) | flag(F_HID), text_at(f))
+	m.h.b[u64(proto) + 20..+4] as u32 = proto_word(m.h, proto) | F_PROTO
+	for i in 0..<c.n:
+		let a = method_at(m, c, i)
+		let key = key_by_name(m, a.key) if a.computed == 0 else captured(m, from, at, a.key)
+		let g = text_at(method_new(edit m, a, f if a.fixed != 0 else proto, from, at + a.caps * 2))
+		if a.computed != 0: s_name_fn(edit m, g, key, "" if a.kind == METHOD_ else "get " if a.kind == GETTER_ else "set ")
+		if a.fixed != 0 and key == PROTOTYPE: return fail(edit m, "TypeError: Classes may not have a static property named 'prototype'")
+		method_put(edit m, d if a.fixed != 0 else proto, key, a.kind, g)
+	return f
+// The prototype of a class that the compiler knows, or a dictionary with its static methods.
+fn class_side(edit m: Cage, id: u32, fixed: bool) -> u32:
+	let c = class_there(m, id)
+	let d = s_obj_new(edit m, G_OBJ, built(m.h, I_OBJECT), c.n + 1)
+	if not fixed: s_d_add(edit m, d, text_at(T_constructor) | flag(F_HID), text_at(c.cell))
+	for i in 0..<c.n:
+		let a = method_at(m, c, i)
+		if (a.fixed != 0) != fixed: continue
+		let known = fn_at(m, a.function).cell
+		let f = known if known != 0 and not is_broken(m) else function_new(edit m, a.function, c.cell if fixed else d)
+		method_put(edit m, d, key_by_name(m, a.key), a.kind, text_at(f))
+	return d
+inline fn proto_place(m: Cage, c: u32) -> u32: return m.kept.layouts.protos + c * 4      // the collector looks at these and at the statics: `mark_roots` in roots.lsr
+inline fn proto_known(m: Cage, c: u32) -> u32: return low(m.h, proto_place(m, c), 0) held by m
+pub fn s_class_proto(edit m: Cage, c: u32) -> u32: return class_proto(edit m, c)
+inline fn class_proto(edit m: Cage, c: u32) -> u32:
+	let p = proto_known(m, c)
+	return p if p != 0 else class_proto_made(edit m, c)
+fn class_proto_made(edit m: Cage, c: u32) -> u32:
+	ships
+	if is_old(m, c):
+		let p = s_obj_new(edit m, G_OBJ, built(m.h, I_OBJECT), 4)
+		s_d_add(edit m, p, text_at(T_constructor) | flag(F_HID), text_at(class_there(m, c).cell))
+		m.h.b[proto_place(m, c)..+4] as u32 = p
+		return p
+	let p = class_side(edit m, c, false)
+	m.h.b[proto_place(m, c)..+4] as u32 = p
+	let q = above_class(m, c)
+	let up = built(m.h, I_OBJECT) if q == NONE else class_proto_made(edit m, q) if proto_known(m, q) == 0 else proto_known(m, q)
+	m.h.b[u64(p) + 20..+4] as u32 = up | F_PROTO | F_REALM
+	raise(edit m)
+	return p
+fn class_home(edit m: Cage, c: u32) -> u32:             // the dictionary with its static methods
+	ships
+	let place = m.kept.layouts.statics + c * 4
+	let had = low(m.h, place, 0) held by m
+	if had != 0: return had
+	let d = class_side(edit m, c, true)
+	m.h.b[place..+4] as u32 = d
+	return d
+// The prototype that an object of the program has, by the `id` of its kind: a reference, or 0 for none.
+fn proto_by_id(edit m: Cage, id: u32) -> u32:
+	return built(m.h, I_OBJECT) if id == 0 else built(m.h, I_ERROR) if id == P_ERR else 0 if id == P_BARE else class_proto(edit m, id - 1)
+// From now on the class is an ordinary function. The first one stands for it.
+fn class_loosen(edit m: Cage, id: u32):
+	ships
+	let c = class_there(m, id)
+	let h = head(m, c.cell)
+	let k = m.kinds[h]
+	if k.mine == 0 or k.what != K_CLASS: return
+	m.h.b[u64(m.kept.layouts.early) + id] = u8(high_of(m.h, c.cell, 0) == 0)       // the program hasn't come to it yet
+	let old = is_old(m, id)
+	let q = above_class(m, id)
+	let proto = class_proto(edit m, id)
+	let home = class_home(edit m, id)
+	let f = function_new(edit m, c.ctor, 0 if old else proto)
+	if old: (m.h.b[f..+24] as Function).was = c.cell
+	let d = extras(edit m, f)
+	m.h.b[u64(d) + 20..+4] as u32 = (built(m.h, I_FUNCTION) if q == NONE else class_there(m, q).cell) | F_PROTO
+	s_d_put(edit m, d, PROTOTYPE | flag(F_HID | F_FIX if old else F_RO | F_HID | F_FIX), text_at(proto))
+	for i in 0..<high_of(m.h, home, 0):
+		let e = entry(m.h, home, i)
+		if e.key != HOLE: s_d_put(edit m, d, e.key, e.val)
+	for i in 0..<k.n:
+		let s = nth_slot(m.h, k.slots, i)
+		let x = ask_static(m, s.off)
+		if x != UNDEFINED: s_d_put(edit m, d, name_key(m, s.name), x)
+	let first = high_of(m.h, c.cell, 0) < 2
+	away(edit m, c.cell, f)
+	if first: sign_kept(edit m, c.cell)
+	raise(edit m)
+	// Compiled code knows what its subclasses get from it.
+	for i in 0..<m.kept.layouts.n_classes:
+		if above_class(m, i) != id: continue
+		let cell = class_there(m, i).cell
+		if cell == 0 or not is_mine(m, cell): continue
+		if is_broken(m) or m.kinds[head(m, cell)].mine < LOOKED_AT: class_loosen(edit m, i)
+		else:
+			let _ = loosen(edit m, cell)
+// An instance that no constructor has seen, by the prototype of its class: in the form of compiled code if there every property can be missing. Otherwise 0.
+fn instance_of_proto(edit m: Cage, proto: u32) -> u32:
+	ships
+	if is_broken(m) or m.kept.layouts.parents == 0: return 0
+	let n = m.kept.layouts.n_classes
+	var c = m.kept.layouts.last_class
+	if m.kept.layouts.last_proto != proto:
+		c = 0
+		while c < n and proto_known(m, c) != proto: c += 1
+		m.kept.layouts.last_class = c
+		m.kept.layouts.last_proto = proto held by m         // only a number to compare
+	if c >= n or proto_known(m, c) != proto: return 0
+	let h = class_there(m, c).inst
+	if h == 0 or is_old(m, c) and not old_live(edit m, c): return 0
+	while c != NONE:
+		if class_there(m, c).brand != 0 or class_there(m, c).private != 0: return 0
+		c = above_class(m, c)
+	for i in 0..<m.kinds[h & 0xfffff].n:
+		if nth_slot(m.h, m.kinds[h & 0xfffff].slots, i).absent == 0: return 0
+	let r = object_new(edit m, h)
+	emptied(edit m, r, h)
+	return r
+
+// ---- functions that are used as classes
+
+// The prototype that the function has now.
+pub fn s_old_proto(edit m: Cage, c: u32) -> u64:
+	ask_begin(edit m)
+	return old_proto(edit m, c)
+fn old_proto(edit m: Cage, c: u32) -> u64:
+	ships
+	let cell = class_there(m, c).cell
+	if is_mine(m, cell): return text_at(class_proto(edit m, c))
+	let d = extras(edit m, led_if(edit m, cell))
+	let i = prop_find(m, d, PROTOTYPE)
+	return entry(m.h, d, u32(i)).val if i >= 0 else UNDEFINED
+inline fn held_at(m: Cage, i: u32) -> Held: return m.h.b[u64(m.kept.layouts.held) + u64(i) * 16..+16] as Held
+inline fn held_from(m: Cage, c: u32) -> plain u32: return nth(m.h, m.kept.layouts.held_from, c)     // the first of a class. The next class begins where it ends
+// The number of what is said about this name, or NONE. All that symbols name has one entry.
+fn held_for(m: Cage, c: u32, key: u64) -> plain u32:
+	if is_index(key): return NONE
+	let sign = names_symbol(m, key)
+	for i in held_from(m, c)..<held_from(m, c + 1):
+		let a = held_at(m, i)
+		if a.any == 3 if sign else a.any != 3 and name_key(m, a.name) == key: return i
+	return NONE
+fn as_expected(m: Cage, a: Held, d: u32) -> bool:       // whether the prototype d has it, and with the right value
+	if a.any == 3: return false
+	let i = prop_find(m, d, name_key(m, a.name))
+	if i < 0: return false
+	let e = entry(m.h, d, u32(i))
+	if a.any == 2: return e.key & flag(F_ACC) != 0
+	return e.key & flag(F_ACC | F_RO) == 0 and (a.any != 0 or e.val == a.val)
+const TRIES: u8 = 20
+inline fn is_live(m: Cage, c: u32) -> bool: return m.h.b[u64(m.kept.layouts.live) + c] != 0
+// Whether objects of the class can have the form of compiled code. Finds out if nobody has asked yet.
+pub fn s_old_live(edit m: Cage, c: u32) -> bool: return old_live(edit m, c)
+fn old_live(edit m: Cage, c: u32) -> bool:
+	if is_live(m, c): return true
+	edit tried_ = m.h.b[u64(m.kept.layouts.tries) + c]
+	if is_broken(m) or tried_ == TRIES: return false
+	tried_ += 1
+	let v = old_proto(edit m, c)
+	let p = body(edit m, v)
+	if p == 0 or low(m.h, p, 0) != G_OBJ: return false
+	let up = above_of(edit m, p)
+	let q = nth(m.h, m.kept.layouts.over, c)
+	if q == NONE:
+		if up != led_if(edit m, built(m.h, I_OBJECT)): return false
+	else if not old_live(edit m, q) or up != body(edit m, old_proto(edit m, q)): return false
+	for i in 0..<high_of(m.h, p, 0):
+		let key = entry(m.h, p, i).key
+		if key == HOLE: continue
+		let a = held_for(m, c, key & ~FLAGS)
+		if a == NONE or held_at(m, a).any < 2 and key & flag(F_ACC | F_RO) != 0: return false
+	for i in held_from(m, c)..<held_from(m, c + 1):
+		let is = as_expected(m, held_at(m, i), p)
+		ask_held(m, i, is)
+		if not is and held_at(m, i).late == 0: return false
+	m.h.b[proto_place(m, c)..+4] as u32 = at_of(v)
+	if rules_above(edit m, p): has_say(edit m.h)        // objects can have a place for a name that is a getter here
+	m.h.b[u64(p) + 20..+4] as u32 = proto_word(m.h, p) | F_PROTO | F_REALM
+	m.h.b[u64(m.kept.layouts.live) + c] = 1
+	ask_live(m, c)
+	raise(edit m)
+	return true
+// A property of something that others inherit from has changed. Gives whether that is all right with compiled code.
+fn old_changed(edit m: Cage, r: u32, key: u64) -> bool:
+	ships
+	if m.kept.layouts.live == 0 or is_broken(m): return false
+	for c in 0..<m.kept.layouts.n_classes:
+		if not is_live(m, c): continue
+		if led_if(edit m, proto_known(m, c)) == r:
+			let i = held_for(m, c, key)
+			if i == NONE: return false
+			let is = as_expected(m, held_at(m, i), r)
+			if not is and held_at(m, i).late == 0: return false
+			ask_held(m, i, is)
+			raise(edit m)
+			return true
+		let cell = class_there(m, c).cell
+		if key != PROTOTYPE or is_mine(m, cell): continue
+		let f = led_if(edit m, cell)
+		if low(m.h, f, 1) != r: continue
+		if body(edit m, old_proto(edit m, c)) != led_if(edit m, proto_known(m, c)):
+			breaks(edit m)
+			return true
+	return false
+// F.prototype = x, as long as the function has the form of compiled code.
+fn old_proto_put(edit m: Cage, c: u32, x: u64):
+	ships
+	let cell = class_there(m, c).cell
+	if is_live(m, c):
+		if is_object(edit m, x) and body(edit m, x) == led_if(edit m, proto_known(m, c)): return
+		breaks(edit m)
+	let b = body(edit m, x)
+	if is_broken(m) or not is_object(edit m, x) or what_at(m, b) == K_PROXY:
+		return s_d_put(edit m, extras(edit m, led_if(edit m, cell)), PROTOTYPE | flag(F_HID | F_FIX), x)       // `breaks` has just given it another form
+	is_inherited(edit m, at_of(x))
+	m.h.b[proto_place(m, c)..+4] as u32 = at_of(x)
+	raise(edit m)

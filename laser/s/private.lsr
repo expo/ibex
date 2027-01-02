@@ -1,0 +1,111 @@
+// Private methods and accessors. They stay with the class: what has them has a sign of its own, the brand, whose value says where they are. A brand is a text of the program, a byte and
+// the number of the class and a colon. What compiled code makes has no such sign, but its layout shows of which class it is. Private fields are in objects.lsr.
+//
+// Who holds what: objects and values come out of registers, so whoever calls holds them, and names are texts of the program. `home` belongs to a class that the object is one of.
+use cage
+use heap
+use props
+use loop
+use dict
+use runtime
+use objects
+use classes
+use calls
+use layouts
+use names
+use rare
+
+fn shows(m: Cage, r, brand: u32) -> bool:
+	let k = m.kinds[head(m, r)]
+	if k.mine == 0 or k.what != K_REC or k.id == 0 or k.id >= P_ERR: return false
+	var c = k.id - 1
+	while c != NONE:
+		if class_there(m, c).brand == brand: return true
+		c = above_class(m, c)
+	return false
+fn class_of(m: Cage, brand: u32) -> plain u32:
+	var c = 0
+	var i = 1
+	while text_unit(m, brand, i) != ':':
+		c = c * 10 + (text_unit(m, brand, i) -% '0')
+		i += 1
+	return c
+law reads_the_class(edit m: Cage, c: u32, first: u8):     // first: what a brand begins with, whatever it is
+	m.h.b[4096..+4] as u32 = 0
+	var n = 1
+	var ten: u64 = 10
+	while u64(c) >= ten:
+		n += 1
+		ten *= 10
+	m.h.b[4100..+4] as u32 = u32(n) + 2
+	m.h.b[4104] = first
+	var x = c
+	for i in 0..<n:
+		m.h.b[4104 + n - i] = u8('0' + x % 10)
+		x /= 10
+	m.h.b[4105 + n] = ':'
+	assert class_of(m, 4096) == c
+fn has_private(edit m: Cage, o: u64, name: u32) -> bool:       // #x in o
+	var p: Own
+	let r = body(edit m, o)
+	return find_own(edit m, r, text_at(name), edit p) == Found.One or shows(m, r, name)
+fn home_of(edit m: Cage, o: u64, name: u32) -> u32 or Thrown:  // where the private methods of the class with this brand are, if o has them
+	var p: Own
+	let r = body(edit m, o)
+	if r != 0 and find_own(edit m, r, text_at(name), edit p) == Found.One: return at_of(p.val)
+	let c = class_of(m, name)
+	if r != 0 and shows(m, r, name): return class_proto(edit m, c)
+	let s = fn_at(m, class_there(m, c).ctor).name
+	if count_of(m, s) == 0: return fail(edit m, "TypeError: Receiver must be an instance of class anonymous")
+	return fail_at(edit m, "TypeError: Receiver must be an instance of class ", text_at(s), "")
+fn get_private(edit m: Cage, pc, base: u32) -> u64 or Thrown:    // d r name name cache cache brand brand
+	ships
+	read i = m.h.b[pc..+16] as Ins
+	let o = reg(m, base, i.b)
+	let name = text_at(low(m.h, pc +% 14, 0))
+	read c = m.h.b[long(i, 10)..+24] as Place
+	let direct = thing(o) and general(m, at_of(o))
+	if direct and c.at < high_of(m.h, at_of(o), 0) and c.epoch == epoch(m.h):
+		let e = entry(m.h, at_of(o), c.at)
+		if e.key == name and at_of(e.val) == c.proto: return c.val
+	let home = try home_of(edit m, o, at_of(name)) held by o
+	var p: Own
+	let _ = find_own(edit m, home, text_at(long(i, 6)), edit p)
+	if p.flags & F_ACC != 0:
+		if p.get == 0: return fail_key(edit m, "TypeError: '", text_at(long(i, 6)), "' was defined without a getter")
+		return try run_getter(edit m, p.get, o)
+	if direct: noted(edit m.h, long(i, 10), c.hdr, u32(prop_find(m, at_of(o), name) & 0xffffffff), home, p.val)
+	return p.val
+fn set_private(edit m: Cage, o: u64, name, sign: u32, x: u64) or Thrown:
+	ships
+	let home = try home_of(edit m, o, sign) held by o
+	var p: Own
+	let _ = find_own(edit m, home, text_at(name), edit p)
+	if p.flags & F_ACC == 0: return fail_key(edit m, "TypeError: Private method '", text_at(name), "' is not writable")
+	if p.set == 0: return fail_key(edit m, "TypeError: '", text_at(name), "' was defined without a setter")
+	with m.hold(x):
+		let _ = call_it(edit m, text_at(p.set) held by o, o, HEAP | (ref(m.held()) -% 8), 1, 0)
+	if threw(m): return Thrown.Thrown
+fn brand(edit m: Cage, o, home: u64, name: u32) or Thrown:     // home: undefined in a class whose objects compiled code knows
+	ships
+	let r = body(edit m, o)
+	if shows(m, r, name): return
+	return add_private(edit m, o, text_at(name), text_at(class_proto(edit m, class_of(m, name))) if home == UNDEFINED else home, 2)
+
+// ---- for compiled code. false: the interpreter has to do it
+
+pub fn s_q_hasp(edit m: Cage, o: u64, name: u32, edit x: u64) -> bool:
+	let r = body(edit m, o) if started(m) else 0
+	if r == 0 or what_at(m, r) == K_PROXY: return false
+	x = TAGB | u64(has_private(edit m, o, name))
+	return true
+pub fn s_q_private(edit m: Cage, o: u64, name, brand: u32, edit x: u64) -> bool:       // a method
+	let r = body(edit m, o) if started(m) and not is_broken(m) else 0
+	if r == 0 or what_at(m, r) == K_PROXY: return false
+	var p: Own
+	var home: u32 = 0
+	if shows(m, r, brand): home = class_proto(edit m, class_of(m, brand))
+	else if find_own(edit m, r, text_at(brand), edit p) == Found.One: home = at_of(p.val)
+	if home == 0 or find_own(edit m, home, text_at(name), edit p) != Found.One or p.flags & F_ACC != 0: return false
+	x = p.val
+	return true

@@ -1,0 +1,316 @@
+// Which copies the program can get to, what is left to the interpreter so that the analysis can go on behind it, and the second part of the analysis: a general
+// copy of every function, for when the interpreter calls it with anything.
+use map
+use ir
+use value
+use sets
+use names
+use found
+use look
+use notes
+use an
+use classes
+use calls
+
+// ---- the copies that count
+
+fn caught(s: An, f: F) -> bool:                         // does compiled code make the closures of this function, if it captures anything? Only then it knows where things are
+	if not s.about[f].caps: return true
+	let o = s.find(made(Sort.Func, f, 0))
+	if o == NONE or s.objs[o].caps.len == 0: return false
+	for a in s.objs[o].caps:
+		if a.is_none(): return false
+	return true
+fn has_home(s: An, c: u32) -> bool:                     // is the class made in something that runs at most once?
+	let o = s.class_obj(c)
+	if o == NONE: return false
+	for x in s.class_at[c]:
+		for k in s.copies_of[x.f]:
+			if s.holds(s.vals[s.copies[k].at + x.v], o): return true
+	return false
+fn homed(p: Program, s: An, f: F) -> bool:              // compiled code does not hand over what a method belongs to, so for `super` the class has to have a home
+	for c in s.about[f].supers:
+		if not s.has_home(c): return false
+	for g in s.about[f].arrows:
+		if p.funcs[g].sort & ARROW != 0 and not homed(p, s, g): return false
+	return true
+fn whole(p: Program, s: An, c: C) -> bool:              // whether it gets past the constructor of its parent, if it has one. The interpreter cannot take over in there
+	read k = s.copies[c]
+	read a = s.about[k.f]
+	if a.aside or not homed(p, s, k.f): return false
+	if a.class != NONE and (s.late[a.class] or can_tell(p, s, a.class)): return false
+	for v in a.calls_parent:
+		if s.vals[k.at + v].is_none(): return false
+	return true
+fn add_called(edit l: C[+], s: An, c: C):               // the copies that this one calls
+	for k in s.copies[c].calls.entries: l.add_targets(k.value)
+fn add_targets(edit l: C[+], k: Call):
+	for t in k.targets: l.add_target(t)
+	for n in k.natives:
+		for t in n.calls: l.add_target(t)
+fn add_target(edit l: C[+], t: Target):
+	l.add(t.copy)
+	if t.fast != NONE: l.add(t.fast)
+fn live(p: Program, s: An) -> bool[+]:                  // the copies that the program or the interpreter can get to
+	var is = table(s.copies.len, false)
+	var todo: C[+] = [0]
+	if s.frozen > 0:
+		for k, c in s.copies:
+			if k.general and k.key.len == 2 and s.caught(k.f) and whole(p, s, c): todo.add(c)
+	for c in s.seeds:
+		if s.caught(s.copies[c].f) and whole(p, s, c): todo.add(c)
+	while todo.len > 0:
+		let c = todo.pop()
+		if is[c]: continue
+		is[c] = true
+		todo.add_called(s, c)
+	return is
+
+// ---- what the interpreter does
+
+fn is_cold(p: Program, s: An, f: F, v: V) -> bool:      // left to the interpreter, as the training run did not get there
+	return s.never(f, v) and askable(p.funcs[f].vals[v].op) and not s.notes.makers[f]
+fn grant_one(edit s: An, c: C, v: V) -> bool:           // the interpreter does this one from now on. Is that new?
+	let at = s.copies[c].at + v
+	if s.flags[at] & GRANTED != 0: return false
+	s.flags[at] |= GRANTED
+	s.queue(c)
+	return true
+fn allow(p: Program, edit s: An, c: C, v: V):           // the same. Going over something is all for one of the two, as each keeps the place in its own way
+	let at = s.copies[c].at + v
+	if s.flags[at] & GRANTED != 0: return
+	s.flags[at] |= GRANTED
+	read f = p.funcs[s.copies[c].f]
+	match f.vals[v].op:
+		IterStep, IterMore, IterAt, IterNext, IterClose:
+			let x = f.arg(v, 0)
+			if f.vals[x].op == Op.IterOpen: s.grant_one(c, x)
+		_: pass
+// Goes on after what is impossible for compiled code. Gives whether there was anything. What a training run did not get to is left to the interpreter, but not in
+// general copies: those are for when it comes after all.
+fn grant(p: Program, edit s: An, live: bool[]) -> bool:
+	var more = false
+	for is, c in live:
+		if is and s.is_new(c, ERRORS) and grant_errors(p, edit s, c): more = true
+	for is, c in live:
+		if is and s.is_new(c, REGEXES) and grant_regexes(p, edit s, c): more = true
+	if more: return true
+	for calls in 0..<2:                             // those come last, as what they lead to can be the reason
+		for is, c in live:
+			if is and s.is_new(c, ENDS if calls == 0 else DEAD_CALLS) and grant_ends(p, edit s, c, calls > 0): more = true
+		if more: return true
+	return false
+fn grant_errors(p: Program, edit s: An, c: C) -> bool:
+	let f = s.copies[c].f
+	let general = s.copies[c].general
+	var l: V[+]
+	for x, v in p.funcs[f].vals:
+		let at = s.copies[c].at + v
+		if s.said[at].error != 0 and s.flags[at] & GRANTED == 0 and askable(x.op) and (general or not is_cold(p, s, f, v)): l.add(v)
+	for v in l:
+		allow(p, edit s, c, v)
+		s.queue(c)
+	return l.len > 0
+fn grant_regexes(p: Program, edit s: An, c: C) -> bool: // those of which each has to be an object of its own
+	var more = false
+	let f = s.copies[c].f
+	for i in 0..<s.about[f].regexes.len:
+		let v = s.about[f].regexes[i]
+		if s.vals[s.copies[c].at + v].is_none() or s.sites[s.site(f, v)] & ONCE != 0 or one_regex(p, s, c, v): continue
+		if s.grant_one(c, v): more = true
+	return more
+fn grant_ends(p: Program, edit s: An, c: C, calls: bool) -> bool: // where nothing is known about a value, and so about all that comes behind it
+	var more = false
+	let general = s.copies[c].general
+	read f = p.funcs[s.copies[c].f]
+	for b in f.order:
+		if s.went[s.copies[c].blocks + b] & EXEC == 0: continue
+		var end = NONE
+		for v in f.blocks[b].ins:
+			if not s.vals[s.copies[c].at + v].is_none(): continue
+			end = v
+			break
+		if end == NONE or s.said[s.copies[c].at + end].error != 0: continue
+		let fits = match_end(f.vals[end].op, calls and general)
+		if fits and s.grant_one(c, end): more = true
+	return more
+fn match_end(op: Op, calls: bool) -> bool:
+	match op:
+		Get, GetI, CGet, IterAt, Bin, Un: return true
+		Call, New: return calls
+		_: return false
+
+// Whether one regular expression does for all that are made at v: it only gets to where nobody can keep it, and nobody asks where its last match ended.
+fn one_regex(p: Program, s: An, c: C, v: V) -> bool:
+	read f = p.funcs[s.copies[c].f]
+	var global, sticky = false
+	match f.vals[v].op:
+		Regex(text, flags):
+			for x in s.names.texts.entries[flags].key:
+				global = global or x == 'g'
+				sticky = sticky or x == 'y'
+		_: return false
+	var seen = table(f.vals.len, false)
+	seen[v] = true
+	var todo: V[+] = [v]
+	while todo.len > 0:
+		let x = todo.pop()
+		for b in f.order:
+			match f.blocks[b].term:
+				Ret(y):
+					if y == x: return false
+				Throw(y):
+					if y == x: return false
+				_: pass
+			for u in f.blocks[b].ins:
+				if not f.takes(u, x): continue
+				match f.vals[u].op:
+					Phi, Is, Check:
+						if not seen[u]: todo.add(u)
+						seen[u] = true
+					Get(n):
+						let a = s.vals[s.copies[c].at + u]
+						if not s.is_match(n) or a.bits != 0 or not s.all_are(a, NATIVES): return false
+					Call:
+						if not s.only_matches(f, c, u, x, global, sticky): return false
+					_: return false
+	return true
+fn is_match(s: An, n: Name) -> bool: return s.name_is(n, "test") or s.name_is(n, "exec")
+fn only_matches(s: An, f: Func, c: C, v: V, x: V, global, sticky: bool) -> bool: // is this call just a use of the regular expression x?
+	let i = s.copies[c].calls.find(v) else: return false
+	read k = s.copies[c].calls.entries[i].value
+	read a = f.args[f.vals[v].from..+f.vals[v].many]
+	if a[0].v == x or k.targets.len > 0 or k.natives.len == 0 or s.is_any(s.vals[s.copies[c].at + a[0].v]): return false
+	let on = a[1].v == x                            // `x.test(…)`, or `….replace(x, …)`
+	if not on and (a.len < 3 or a[2].v != x or a[2].how == How.Spread): return false
+	for y in a[2 if on else 3..<a.len]:
+		if y.v == x: return false
+	if on: return not global and not sticky and s.all_among(k, "RegExp.prototype.test RegExp.prototype.exec")
+	return s.all_among(k, "String.prototype.split") or not sticky and s.all_among(k, "String.prototype.replace String.prototype.replaceAll String.prototype.match String.prototype.search")
+fn all_among(s: An, k: Call, l: u8[]) -> bool:
+	for n in k.natives:
+		if not is_word(l, s.names.texts.entries[n.name].key): return false
+	return true
+
+// ---- general copies
+
+fn sure(p: Program, edit s: An, g: u32, f: F, x: V) -> bool: // whether what a global is set to is known, whoever sets it
+	let is = s.globals[g].is
+	let only = s.literal[g]
+	if not only.is_none() and s.covers(is, only): return true
+	read y = p.funcs[f].vals[x]
+	// Functions that take nothing from around them are always the ones that are there from the start.
+	match y.op:
+		Fun(k):
+			if y.many == 0 and s.caught(k):
+				let c = old_class(p, s, k)
+				let o = s.find(made(Sort.Class, c, 0) if c != NONE else made(Sort.Func, k, 0))
+				if o != NONE and not s.objs[o].wild and s.holds(is, o): return true
+		_: pass
+	if f == 0:
+		match y.op:
+			Fun, Num, Str, Bool, Null, Undef, Class, Native: return not s.vals[x].is_none() and s.said[x].ask == 0
+			_: return false
+	// In a function that the analysis did not get to it can be a constant that nothing else sets it to.
+	match y.op:
+		Null: return is.may(NULL)
+		Undef: return is.may(UNDEF)
+		Num, Str, Bool: return s.covers(is, written(y.op))
+		_: return false
+fn knows(s: An, f: F, x: V) -> bool:                    // is it known what a value is wherever that is worked out?
+	var some = false
+	for c in s.copies_of[f]:
+		let a = s.vals[s.copies[c].at + x]
+		if s.is_any(a): return false
+		some = some or not a.is_none()
+	return some
+// Variables that get something from places that the first part did not get to, or of which it does not know what that is. General copies are for when one of
+// those has run after all, so they take these for what nothing is known about.
+fn find_vague(p: Program, edit s: An):
+	s.vague = table(s.globals.len, false)
+	s.vague_cells = table(s.objs.len, false)
+	for i in 0..<p.funcs.len:
+		read f = p.funcs[i]
+		for x, v in f.vals:
+			match x.op:
+				GSet(g, unset):
+					let y = f.arg(v, 0)
+					if not s.globals[g].is.is_none() and not s.knows(i, y) and not sure(p, edit s, g, i, y): s.vague[g] = true
+				CSet: s.vague_cell(f, i, f.arg(v, 0), f.arg(v, 1))
+				_: pass
+fn vague_cell(edit s: An, f: Func, i: F, x, y: V):
+	var vague = not s.knows(i, y)
+	for c in s.copies_of[i]:                        // one that changes and holds objects: those that the interpreter makes have another form than was thought
+		vague = vague or s.some_is(s.vals[s.copies[c].at + y], LITS | INSTS | ARRS)
+	if not vague: return
+	var l = none()
+	for j in 0..<s.copies_of[i].len:
+		let a = s.vals[s.copies[s.copies_of[i][j]].at + x]
+		l = s.join(l, a)
+	match f.vals[x].op:
+		Cap(n):
+			let o = s.find(made(Sort.Func, i, 0))
+			if o != NONE and n < s.objs[o].caps.len:
+				let a = s.objs[o].caps[n]
+				l = s.join(l, a)
+		_: pass
+	for j in 0..<s.many(l): s.vague_cells[s.at(l, j)] = true
+// The second part, if there is a need for it. A build that counts what did not fit does without, as the general copies would do that work, and nobody would hear of it.
+fn make_general(p: Program, edit s: An) -> bool:
+	let live = live(p, s)
+	if s.notes.some and s.counts or not s.has_left(live): return false
+	let any = s.any()
+	s.frozen = s.objs.len
+	find_vague(p, edit s)
+	for g in s.globals: s.settled.add(not g.is.is_none())
+	for f in 1..<p.funcs.len:
+		if p.funcs[f].sort & NEWT != 0 or s.about[f].args: continue
+		let c = s.about[f].class
+		let of_class = c != NONE and p.funcs[f].sort & CLASS != 0
+		let this = s.value_of(made(Sort.Inst, c, 0)) if of_class else any
+		general_of(p, edit s, f, this)
+	general_methods(p, edit s)
+	return true
+fn has_left(s: An, live: bool[]) -> bool:               // is anything left to the interpreter?
+	for k, c in s.copies:
+		if not live[c]: continue
+		let end = s.copies[c + 1].at if c + 1 < s.copies.len else s.said.len
+		for x in s.said[k.at..<end]:
+			if x.error != 0 or x.ask != 0: return true
+	return false
+// Another general copy of each method, for the objects of its class: there `this` is known, and with that what is in it and which methods it has. Nothing is known
+// about the arguments. With many kinds of objects it is one for all.
+fn general_methods(p: Program, edit s: An):
+	var of: O[+][+]                                 // by function: the objects that it is a method of. If several classes have it, the smallest list
+	for _ in p.funcs: of.add([])
+	for class, i in p.classes:
+		var fs: F[+]
+		for m in class.methods:
+			if not m.fixed: fs.add(m.f)
+		if s.is_old(i):
+			for h in s.old[s.old_at[i]].held:
+				match h.is:
+					Fun(f): fs.add(f)
+					_: pass
+		if fs.len == 0: continue
+		var kinds: O[+]
+		for o in s.of_class:
+			if s.sort_of(o) == Sort.Inst and not s.objs[o].wild and not s.objs[o].general and s.is_a(o, i): kinds.add(o)
+		if kinds.len == 0 or kinds.len > 8: continue
+		for f in fs:
+			if of[f].len == 0 or is_before(kinds, of[f]): of[f] = copy(kinds)
+	let any = s.any()
+	for f in 0..<p.funcs.len:
+		read a = s.about[f]
+		if of[f].len == 0 or p.funcs[f].sort & (NEWT | CLASS | GEN | ASYNC | ARROW) != 0 or not a.this or a.args or a.rest != NONE: continue
+		let all = table(p.funcs[f].params, any)
+		let each = of[f].len <= 2
+		for o, i in of[f]:
+			if not each and i > 0: break
+			let this = s.of(o) if each else s.these(of[f])
+			enter(p, edit s, f, [Way.G, s.way_of_this(this)], this, all, none())
+fn is_before(a, b: O[]) -> bool:
+	for x, i in a:
+		if i == b.len: return false
+		if x != b[i]: return x < b[i]
+	return a.len < b.len

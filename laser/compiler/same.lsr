@@ -1,0 +1,222 @@
+// Where the functions, classes and values of the training run are in this program, which can have changed since. What is wrong here costs time and nothing else, as
+// compiled code checks whatever the notes say.
+use text
+use map
+use ir
+use look
+
+record Same:
+	funcs: F[+]                                     // by the number that a function had: the one that it has now, or NONE
+	classes: u32[+]                                 // the same for classes
+	from: u32[+]                                    // by that number: where its values begin in `vals`
+	vals: V[+]                                      // and each value that it had: the one that it is now, or NONE
+record Words: at, end: u32                              // what is left of a line, a word at a time. Two spaces have an empty one between them
+fn more(w: Words) -> bool: return w.at <= w.end
+fn word(edit w: Words, t: u8[]) -> Part:                // the next one. Behind the last one all are empty
+	let from = min(w.at, w.end)
+	var to = from
+	while to < w.end and t[to] != ' ': to += 1
+	w.at = to + 1
+	return Part(from:, to:)
+fn number_or(t: u8[], x: Part, none: u32) -> u32:
+	let n = to_u64(t[x.from..<x.to]) else: return none
+	return u32(n) if n < NONE else none
+fn count(edit w: Words, t: u8[]) -> u32:                // the next one, which is a number
+	let x = w.word(t)
+	return t.number_or(x, 0)
+fn large(edit w: Words, t: u8[]) -> u64:                // and one that can have more than 32 bits
+	let x = w.word(t)
+	let n = to_u64(t[x.from..<x.to]) else: return 0
+	return n
+fn line_at(t: u8[], at: u32) -> Words:                  // the line that begins there
+	var end = at
+	while end < t.len and t[end] != '\n': end += 1
+	return Words(at:, end:)
+
+fn piece(t: u8[], x: Part, n: u32, by: u8) -> Part:     // the nth part of a word, with `by` between them
+	var from = x.from
+	var left = n
+	while left > 0 and from < x.to:
+		if t[from] == by: left -= 1
+		from += 1
+	if left > 0: return Part(from: x.to, to: x.to)
+	var to = from
+	while to < x.to and t[to] != by: to += 1
+	return Part(from:, to:)
+fn is_symbol(t: u8[], x: Part) -> bool:
+	if x.to == x.from or t[x.from] != '@': return false
+	for c in t[x.from..<x.to]:
+		if c == ':': return true
+	return false
+
+// What an operation does, without the values that it works on, as their numbers change with everything before them. The training run has noted that for each value as
+// a number that comes from what the operation is called in Rust, and for a property also from its name.
+fn hashed(from: u32, t: u8[]) -> u32:
+	var h = from
+	for c in t: h = h *% 31 +% c
+	return h
+fn hash_of(p: Program, op: Op) -> u32:
+	match op:
+		Undef: return hashed(7, "Undef")
+		Null: return hashed(7, "Null")
+		Bool: return hashed(7, "Bool")
+		Num: return hashed(7, "Num")
+		Str: return hashed(7, "Str")
+		Param: return hashed(7, "Param")
+		Rest: return hashed(7, "Rest")
+		This: return hashed(7, "This")
+		Callee: return hashed(7, "Callee")
+		Cap: return hashed(7, "Cap")
+		Active: return hashed(7, "Active")
+		Home: return hashed(7, "Home")
+		Newt: return hashed(7, "Newt")
+		Native: return hashed(7, "Native")
+		Fun: return hashed(7, "Fun")
+		Class: return hashed(7, "Class")
+		SuperCall: return hashed(7, "SuperCall")
+		Super, SuperFixed: return hashed(7, "Super")
+		Phi: return hashed(7, "Phi")
+		Is: return hashed(7, "Is")
+		Bin: return hashed(7, "Bin")
+		Un: return hashed(7, "Un")
+		Cat: return hashed(7, "Cat")
+		GGet: return hashed(7, "GGet")
+		GSet: return hashed(7, "GSet")
+		NewCell: return hashed(7, "NewCell")
+		CGet: return hashed(7, "CGet")
+		CSet: return hashed(7, "CSet")
+		Def: return hashed(7, "Def")
+		Get(n): return hashed(hashed(7, "Get"), p.names.entries[n].key)
+		Set: return hashed(7, "Set")
+		Del: return hashed(7, "Del")
+		GetI: return hashed(7, "GetI")
+		SetI: return hashed(7, "SetI")
+		Obj: return hashed(7, "Obj")
+		Arr: return hashed(7, "Arr")
+		Regex: return hashed(7, "Regex")
+		Call: return hashed(7, "Call")
+		New: return hashed(7, "New")
+		Check: return hashed(7, "Check")
+		Take: return hashed(7, "Take")
+		IterOpen: return hashed(7, "IterOpen")
+		IterStep: return hashed(7, "IterStep")
+		IterMore: return hashed(7, "IterMore")
+		IterAt: return hashed(7, "IterAt")
+		IterNext: return hashed(7, "IterNext")
+		IterClose: return hashed(7, "IterClose")
+		Early: return hashed(7, "Early")
+		Unsup: return hashed(7, "Unsup")
+		_: return hashed(7, "Ext")
+fn codes(p: Program, f: Func) -> u8[+]:                 // four digits for each value
+	var t: u8[+]
+	t.room(4 * f.vals.len)
+	for x in f.vals:
+		let h = hash_of(p, x.op)
+		t.add_hex((h ^ h >> 16) & 0xffff, 4)
+	return t
+
+record Before:                                          // a function as the training run had it
+	params, class: u32                              // class: or NONE
+	codes, name: Part
+fn is_same(p: Program, t: u8[], a: Before, f: Func) -> bool: // does it have as many parameters and the same name?
+	read name = p.names.entries[f.name].key
+	if a.params != f.params or a.name.to - a.name.from != name.len: return false
+	for c, i in name:
+		if t[a.name.from + i] != (' ' if c == '\n' else c): return false // a name there is part of a line
+	return true
+// Between what is the same before and after it, a function can have changed.
+fn find_same(p: Program, t: u8[], at: u32, many: u32) -> Same: // `many` lines of the notes, from there on, are about functions
+	var all: Before[+]
+	var next = at
+	for _ in 0..<many:
+		var w = line_at(t, next)
+		next = min(w.end + 1, t.len)
+		let params = w.count(t)
+		let c = w.word(t)
+		let class = t.number_or(c, NONE)        // -1 is none
+		let codes = w.word(t)
+		all.add(Before(params:, class:, codes:, name: Part(from: min(w.at, w.end), to: w.end)))
+	let n = min(many, p.funcs.len)
+	var head = 0
+	while head < n and is_same(p, t, all[head], p.funcs[head]): head += 1
+	var tail = 0
+	while tail < n - head and is_same(p, t, all[many - 1 - tail], p.funcs[p.funcs.len - 1 - tail]): tail += 1
+	var ctor_of = table(p.funcs.len, NONE)
+	for c, i in p.classes:
+		if ctor_of[c.ctor] == NONE: ctor_of[c.ctor] = i
+	var s: Same
+	var after = head                                // where to look for the next one that isn't among those
+	for a, i in all:
+		var to = NONE
+		if i < head: to = i
+		else if i >= many - tail: to = i + p.funcs.len - many
+		else:
+			for j in after..<p.funcs.len - tail:
+				if not is_same(p, t, a, p.funcs[j]): continue
+				to = j
+				after = j + 1
+				break
+		s.funcs.add(to)
+		s.from.add(s.vals.len)
+		if to == NONE: continue
+		s.add_aligned(t[a.codes.from..<a.codes.to], codes(p, p.funcs[to]))
+		if a.class == NONE or ctor_of[to] == NONE: continue
+		while s.classes.len <= a.class: s.classes.add(NONE)
+		s.classes[a.class] = ctor_of[to]
+	s.from.add(s.vals.len)
+	return s
+
+const FAR_ON = 3000                                     // how much further on something that is the same again can begin
+const ENOUGH = 12                                       // operations that are the same, for that
+fn is_again(a, b: u8[], i, j: u32) -> bool:             // from these two places, or is everything up to the end?
+	let left_a = a.len / 4 - i
+	let left_b = b.len / 4 - j
+	let n = min(ENOUGH, min(left_a, left_b))
+	return a[4 * i..+4 * n] == b[4 * j..+4 * n] and (n == ENOUGH or n > 0 and left_a == left_b)
+fn add_aligned(edit s: Same, a, b: u8[]):               // where each operation of one version of a function is in the other
+	let end_a = a.len / 4
+	let end_b = b.len / 4
+	let from = s.vals.len
+	s.vals.add_many(end_a, NONE)
+	var i, j = 0
+	while i < end_a and j < end_b:
+		if a[4 * i..+4] == b[4 * j..+4]:
+			s.vals[from + i] = j
+			i += 1
+			j += 1
+			continue
+		let next = behind(a, b, i, j) else: return
+		i = next.f
+		j = next.v
+sum Nowhere: NotFound
+fn behind(a, b: u8[], i, j: u32) -> At or Nowhere:      // the nearest places behind these where they are the same again
+	for far in 1..<FAR_ON:
+		for x in 0..<far + 1:
+			let y = far - x
+			if i + x < a.len / 4 and j + y < b.len / 4 and is_again(a, b, i + x, j + y): return At(f: i + x, v: j + y)
+	return Nowhere.NotFound
+
+fn now(s: Same, f, v: u32) -> At:                       // where a value is now. f: NONE if it isn't there any more
+	if f >= s.funcs.len or v >= s.from[f + 1] - s.from[f]: return At(f: NONE, v: 0)
+	let to = s.vals[s.from[f] + v]
+	return At(f: s.funcs[f] if to != NONE else NONE, v: to)
+fn func_now(s: Same, f: u32) -> F: return s.funcs[f] if f < s.funcs.len else NONE
+fn class_now(s: Same, c: u32) -> u32: return s.classes[c] if c < s.classes.len else NONE
+fn shape(p: Program) -> u8[+]:                          // what a training run notes about each function, for `alike` when the program has changed
+	var out: u8[+]
+	out.add_all("functions ")
+	out.add_number(p.funcs.len)
+	out.add('\n')
+	for f, i in p.funcs:
+		out.add_number(f.params)
+		out.add(' ')
+		var of: i64 = -1                        // the class whose constructor it is
+		for c, k in p.classes:
+			if of < 0 and c.ctor == i: of = k
+		out.add_number(of)
+		out.add(' ')
+		out.add_all(codes(p, f))
+		out.add(' ')
+		for c in p.names.entries[f.name].key: out.add(' ' if c == '\n' else c)
+		out.add('\n')
+	return out

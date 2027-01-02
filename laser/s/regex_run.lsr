@@ -1,0 +1,889 @@
+// Compiled regular expressions as they lie in the heap, and the matcher.
+//
+// Such an expression is one object. For the collector it is a list: the first elements are the numbers of `Head`, which never look like
+// references, and then come the names of the groups. What is behind them is room that the list doesn't use yet, so nobody looks there: the code, the sets
+// and the registers. So an expression goes when no RegExp leads to it any more, like everything else.
+//
+// The matcher runs nothing of the program, and so nothing collects meanwhile. That is why the registers can lie in the expression, and
+// what can be tried later on the stack of the collector, `gc.work`, which is empty until it runs. How much of that was
+// ever used stands in `gc.deep`, and counts as memory.
+use cage
+use kept
+use heap
+use runtime
+use names
+use props
+use regex_sets
+use regex_code
+
+const F_G = 1                                           // the flags, as bits
+const F_I = 2
+const F_M = 4
+const F_S = 8
+const F_U = 16
+const F_V = 32
+const F_Y = 64
+const F_D = 128
+
+record SideAt:                                          // code for one kind of text. The upper half of 8 bytes is always a place or a small number
+	code, count: u32                                    // how many registers it needs
+	first, second: u32                                  // sets with what the first two units can be, or 0
+	run, lit: u32                                       // run: the set of a loop that it begins with
+	nlit, lo: u32                                       // text that is in every match, `lo` to `hi` units after its start
+	hi, words: u32                                      // words: if it only says which whole texts it wants
+	mask, size: u32                                     // of the table for those; and how many words of code there are
+	start, _: u32                                       // 1: it only fits at the start. 2: `first` says all, too: it is one character of that set. 4: it never fits. 8: `first` is for the character before it, and `second` for its own first one. 16: it is just as many of `run` as there are, but at least one. 32: it is just `lit`
+record Head:                                            // behind it: two places of C functions that do the same if the compiler made them, two of SideAt, for texts of bytes and of units, and the names
+	hdr, len, cap, data: u32
+	flags, caps: u32                                    // caps: how many groups
+	names, regs: u32                                    // how many names, and where the registers are
+	owners, sets: u32                                   // where the groups with these names stand, and the first set
+const PROG = 168
+const SIDE = 56
+const SIDES = 56                                        // where the first one is
+
+inline fn w(m: Cage, at, i: u32) -> u32: return m.h.b[u64(at) + u64(i) * 4..+4] as u32
+inline fn set_w(edit m: Cage, at, i, x: u32): m.h.b[u64(at) + u64(i) * 4..+4] as u32 = x
+
+// ---- how it gets there
+
+const Q_TEXT = 40                                       // up to 4 characters below 256: how many stands above the lowest 8 bits. The instructions that it stands for stay behind it, as something can jump there
+const Q_RUN = 41                                        // as many of a set as there are, for good
+const Q_LOOK = 42                                       // a register, and where it goes on if what is in there doesn't fit
+const Q_FITS = 43                                       // its end if it has to fit, with the number of the register above the lowest 8 bits
+const Q_NOT = 44                                        // and if it must not
+const Q_CHKMIN = 45
+fn with_halves(edit s: Chars, u: bool):                 // with the first halves of characters that are two units
+	if u and highest(s) > 0xffff: span(edit s, 0xd800, 0xdbff)
+// What the matcher does with fewer steps. Nothing gets another length, so all places stay.
+fn quicken(edit p: Maker, edit s: Side):
+	let end = s.code.len
+	s.code.add(R_FAIL)
+	var i: u32 = 0
+	while i < end:
+		let n = length_now(s.code, i)
+		match s.code[i]:
+			R_CHAR:
+				var k, x: u32
+				while k < 4 and i + k * 2 < end and s.code[i + k * 2] == R_CHAR and s.code[i + k * 2 + 1] < 256:
+					x |= s.code[i + k * 2 + 1] << k * 8
+					k += 1
+				if k > 1:
+					s.code[i] = Q_TEXT | k << 8
+					s.code[i + 1] = x
+			R_GREEDY, R_LAZY:
+				var one: Chars
+				if s.code[i + 5] != R_SET:
+					span(edit one, s.code[i + 6], s.code[i + 6])
+					if s.code[i + 5] == R_CHAR2: span(edit one, s.code[i + 7], s.code[i + 7])
+				s.code[i + 5] = s.code[i + 6] if s.code[i + 5] == R_SET else keep_set(edit p, one)
+				let after = s.code[i + 4]
+				if after != NONE:                       // that is asked of single units
+					var then: Chars
+					if after < RX_SET: span(edit then, after, after)
+					else: then = copy(p.sets[after & ~RX_SET])
+					with_halves(edit then, p.u)
+					s.code[i + 4] = RX_SET | keep_set(edit p, then)
+				if s.code[i + 3] != 0 and s.code[i + 2] == NONE and (not p.u or s.code[i + 1] < 2): s.code[i] = Q_RUN
+			R_LOOK:
+				let out = s.code[i + 2]
+				let neg = s.code[i + 1] != 0
+				s.code[out - 1] = (Q_NOT if neg else Q_FITS) | s.regs << 8
+				s.code[i] = Q_LOOK
+				s.code[i + 1] = s.regs
+				if not neg: s.code[i + 2] = end
+				s.regs += 2
+			R_CHKPOS:
+				if n == 4:
+					s.code[i] = Q_CHKMIN
+					s.code[i + 1] &= 0x7fffffff
+			_: pass
+		i += n
+// Where one attempt has failed that begins with a loop over a set, all others up to the end of that loop fail as well: what comes after it was tried from each place
+// there. That doesn't hold if something refers to a group, as that begins somewhere else then.
+fn leading_set(s: Side) -> u32:                             // the number of that set, or NONE
+	var i: u32 = 0
+	while s.code[i] == R_SAVE or s.code[i] == R_RESET: i += length(s.code, i)
+	let op = s.code[i]
+	if op != Q_RUN and op != R_GREEDY and op != R_LAZY or s.code[i + 2] != NONE: return NONE
+	let set = s.code[i + 5]
+	while i < s.code.len:
+		if s.code[i] == R_REF or s.code[i] == R_REFB: return NONE
+		i += length_now(s.code, i)
+	return set
+fn length_now(code: u32[], i: u32) -> u32:
+	match code[i] & 255:
+		Q_TEXT: return 2
+		Q_RUN: return REPEAT
+		Q_LOOK: return 3
+		Q_CHKMIN: return 4
+		Q_FITS, Q_NOT: return 1
+		_: return length(code, i)
+// Writes code with places instead of numbers.
+fn place(edit m: Cage, code: u32[], at, regs: u32, sets: u32[]):
+	var i: u32 = 0
+	for x, k in code: set_w(edit m, at, k, x)
+	while i < code.len:
+		let n = length_now(code, i)
+		var from, to, reg, reg2, set, set2: u32         // which of its words are what. 0: none
+		match code[i] & 255:
+			R_JMP, R_SPLIT, R_SPLIT2: to = 1
+			R_SET, R_PEEK, R_NPEEK, R_PEEKB, R_NPEEKB: set = 1
+			R_IF, R_SPLITF:
+				set = 1
+				to = 2
+			R_SPLITG:
+				set = 1
+				set2 = 2
+				to = 3
+			R_SAVE, R_SETPOS, R_SETCNT, R_INC, R_CHKPOS: reg = 1
+			R_RESET, Q_CHKMIN:
+				reg = 1
+				reg2 = 2
+			R_LOOPC:
+				reg = 1
+				to = 5
+			Q_LOOK:
+				reg = 1
+				to = 2
+			R_GREEDY, R_LAZY, Q_RUN:
+				set = 5
+				if code[i + 4] != NONE: set_w(edit m, at, i + 4, sets[code[i + 4] & ~RX_SET])
+			R_SWITCH:
+				for k in 1..<257:
+					if code[i + k] != 0: set_w(edit m, at, i + k, at + code[i + k] * 4)
+			R_REF, R_REFB:
+				for k in 3..<n: set_w(edit m, at, i + k, regs + code[i + k] * 8)
+			_: pass
+		if to != 0: set_w(edit m, at, i + to, at + code[i + to] * 4)
+		if reg != 0: set_w(edit m, at, i + reg, regs + code[i + reg] * 4)
+		if reg2 != 0: set_w(edit m, at, i + reg2, regs + code[i + reg2] * 4)
+		if set != 0: set_w(edit m, at, i + set, sets[code[i + set]])
+		if set2 != 0: set_w(edit m, at, i + set2, sets[code[i + set2]])
+		i += n
+
+inline fn word_hash(m: Cage, t, n: u32) -> u32:    // a text that is one of a list, for `whole_word`
+	if n == 0: return 0
+	let h = n +% u32(m.h.b[t]) *% 0x9e3779b1 +% u32(m.h.b[t +% n -% 1]) *% 0x85ebca6b +% u32(m.h.b[t +% n / 2]) *% 0xc2b2ae35
+	return h ^ h >> 15
+record SideRoom: o, regs, words, table: u32
+fn ready(edit p: Maker, edit s: Side, units: bool, edit ids: u32[6]):   // what has to be known before its place is
+	let k = 3 if units else 0
+	quicken(edit p, edit s)
+	with_halves(edit s.first, p.u)
+	ids[k + 2] = leading_set(s) +% 1
+	if s.filter: ids[k] = keep_set(edit p, s.first) + 1
+	if not nobody(s.before):
+		ids[k + 1] = ids[k]
+		ids[k] = keep_set(edit p, s.before) + 1
+	else if not nobody(s.second): ids[k + 1] = keep_set(edit p, s.second) + 1
+fn put_side(edit m: Cage, p: Maker, s: Side, r: SideRoom, k: u32, ids: u32[6], sets: u32[], edit at: u32, same_code: u32):
+	var t = SideAt()                                    // same_code: where the code is if it is there already
+	t.code = same_code if same_code != 0 else at
+	t.size = s.code.len
+	if same_code == 0:
+		place(edit m, s.code, at, r.regs, sets)
+		at += s.code.len * 4
+	t.count = s.regs
+	if ids[k * 3] > 0: t.first = sets[ids[k * 3] - 1]
+	if ids[k * 3 + 1] > 0: t.second = sets[ids[k * 3 + 1] - 1]
+	if ids[k * 3 + 2] > 0: t.run = sets[ids[k * 3 + 2] - 1]
+	t.start = u32(s.start) if nobody(s.before) else 8
+	if s.lit.n > 0 and s.lit.hi - s.lit.lo <= 8 and (s.lit.n > 1 or not s.filter or s.lit.hi == 0 and nobody(s.before)):
+		t.nlit = s.lit.n
+		t.lo = s.lit.lo
+		t.hi = s.lit.hi
+		t.lit = at
+		for c, i in s.lit.c[0..<s.lit.n]:
+			if k == 0:
+				m.h.b[u64(at) + u64(i)] = u8(c & 255)
+				if c > 255: t.start = 4                 // no text of bytes has that
+			else: m.h.b[u64(at) + u64(i) * 2..+2] as u16 = c
+		at += 64
+	if s.words.len > 0 and k == 0:
+		t.words = at + r.words * 32                     // the table
+		t.mask = r.table - 1
+		for x, i in s.words:
+			let to = at + i * 32
+			m.h.b[to..+32] as Word = x
+			var j = word_hash(m, to + 1, x.n) & t.mask
+			while w(m, t.words, j) != 0: j = j + 1 & t.mask
+			set_w(edit m, t.words, j, to)
+		at += r.words * 32 + r.table * 4
+	// All that it takes is one character, and nobody wants to know more.
+	let op = s.code[0]
+	if p.caps == 0 and s.filter and (k == 0 or not p.u) and (op == R_CHAR or op == R_CHAR2 or op == R_SET) and s.code[length(s.code, 0)] == R_END:
+		t.start = 2
+		t.nlit = 0
+	if p.caps == 0 and op == Q_RUN and s.code[1] == 1 and s.code[REPEAT] == R_END: t.start = 16
+	if t.nlit > 0 and t.start == 0 and p.caps == 0 and s.code.len == t.nlit * 2 + 2 and s.lit.hi == 0:
+		var all = true
+		for i in 0..<t.nlit: all = all and (s.code[i * 2] == R_CHAR or s.code[i * 2] & 255 == Q_TEXT)
+		if all: t.start = 32
+	m.h.b[o_side(r.o, k)..+SIDE] as SideAt = t
+inline fn at_code(m: Cage, o: u32) -> u32: return w(m, o_side(o, 0), 0)
+inline fn o_side(o, k: u32) -> u32: return o + SIDES + k * SIDE
+// Puts it into the heap.
+fn lay(edit m: Cage, edit p: Maker, flags: u32, edit wide: Side, edit bytes: Side) -> u32:
+	let two = bytes.code.len > 0
+	var ids: u32[6]                                     // first, second and run, for bytes and for units: 0 if there is none, or the number of the set + 1
+	if two: ready(edit p, edit bytes, false, edit ids)
+	ready(edit p, edit wide, true, edit ids)
+	if not two:
+		for i in 0..<3: ids[i] = ids[i + 3]
+	let regs = max(wide.regs, bytes.regs)
+	let names = p.names.len
+	let words = bytes.words.len if two else wide.words.len
+	var table: u32 = 0
+	if words > 0:
+		table = 4
+		while table < words * 2 + 2: table *= 2
+	var size: u64 = u64(PROG) + u64(names) * 12 + 4
+	for s in p.sets: size += PACKED + u64(s.high.len) * 8
+	size += (u64(wide.code.len) + bytes.code.len + 1 + regs + 4 + table) * 4 + u64(words) * 32 + 2 * 96 + 32
+	size = size + 15 & ~u64(15)
+	if size > 0x4000000:
+		return 0
+	let o = room(edit m, size)
+	var at = o + PROG + names * 8
+	let owners = at
+	for a, i in p.names:
+		m.h.b[o + PROG + i * 8..+8] as u64 = text_at(a.name)
+		set_w(edit m, owners, i, a.cap)
+	at = u32(up8(at + u64(names) * 4))
+	let first_set = at
+	var sets: u32[+]                                    // where each one is
+	for s in p.sets:
+		sets.add(at)
+		pack(edit m.h, at, s)
+		at += PACKED + s.high.len * 8
+	at = at + 15 & ~u32(15)
+	let regs_at = at
+	at += regs * 4
+	let first = SideRoom(o:, regs: regs_at, words:, table:)
+	if two: put_side(edit m, p, bytes, first, 0, ids, sets, edit at, 0)
+	else: put_side(edit m, p, wide, first, 0, ids, sets, edit at, 0)
+	put_side(edit m, p, wide, first, 1, ids, sets, edit at, 0 if two else at_code(m, o))
+	m.h.b[o..+40] as Head = Head(hdr: G_ARR, len: (PROG - 16) / 8 + names, cap: u32((size - 16) >> 3), data: o + 16, flags:, caps: p.caps, names:, regs: regs_at, owners:, sets: first_set)
+	return o
+
+// ---- the matcher. `mode`: 0 for texts of bytes, 1 for units, 2 for units of which two can be one character
+
+inline fn beyond(m: Cage, set, c: u32) -> bool:         // a character from 256 on
+	var a: u32 = 0
+	var b = w(m, set, 16)
+	while a < b:
+		let k = (a +% b) / 2
+		if w(m, set, 19 +% k *% 2) < c: a = k +% 1
+		else: b = k
+	return a < w(m, set, 16) and w(m, set, 18 +% a *% 2) <= c
+inline fn inside(m: Cage, set, c: u32) -> bool: return w(m, set, c >> 5) >> (c & 31) & 1 != 0 if c < 256 else beyond(m, set, c)
+inline fn unit_at(m: Cage, t, i, mode: u32) -> u32: return u32(m.h.b[u64(t) + u64(i)]) if mode == 0 else u32(m.h.b[u64(t) + u64(i) * 2..+2] as u16)
+inline fn char_from(m: Cage, t, n, i, mode: u32) -> u32:       // both halves of a pair in mode 2
+	let c = unit_at(m, t, i, mode)
+	if mode < 2 or c & 0xfc00 != 0xd800 or i +% 1 >= n: return c
+	let d = unit_at(m, t, i +% 1, mode)
+	return 0x10000 + ((c & 1023) << 10) + (d & 1023) if d & 0xfc00 == 0xdc00 else c
+inline fn long(c, mode: u32) -> u32: return 1 + u32(c > 0xffff) if mode == 2 else 1
+inline fn back(m: Cage, t, q, least, mode: u32) -> u32:        // how long the character before q is
+	if mode < 2 or unit_at(m, t, q -% 1, mode) & 0xfc00 != 0xdc00 or q -% least < 2: return 1
+	return 2 if unit_at(m, t, q -% 2, mode) & 0xfc00 == 0xd800 else 1
+inline fn is_line(c: u32) -> bool: return c == 10 or c == 13 or c | 1 == 0x2029
+inline fn is_word(c: u32, more: bool) -> bool:
+	if guess(c < 128): return (0x3ff000000000000 if c < 64 else 0x7fffffe87fffffe) >> (c & 63) & 1 != 0
+	return more and (c == 0x17f or c == 0x212a)
+
+const BITS: u8[16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128]
+inline fn sixteen(m: Cage, at: u64) -> u8x16: return overread(u8x16(m.h.b[at..+16]))
+inline fn these(a, b, v: u8x16) -> u8x16:               // ones for each byte that is in the set with these two halves of `near`
+	return ((a.look(v & u8x16(0x8f)) | b.look((v ^ u8x16(0x80)) & u8x16(0x8f))) & u8x16(BITS).look(v >> 4)).ne(u8x16(0))
+inline fn next_byte(m: Cage, a, b: u8x16, t, n, from: u32, yes: bool) -> u32:
+	var i = from
+	while i < n:
+		let hit = these(a, b, sixteen(m, u64(t) + u64(i)))
+		let k = (hit if yes else ~hit).first()
+		if k < 16: return min(i +% k, n)
+		i +%= 16
+	return n
+const FEW = 4
+// The next place where a character is in a set, or where it isn't, or n.
+inline fn next_in(m: Cage, set, t, n, from: u32, yes: bool, mode: u32) -> u32:
+	for k in 0..<FEW:                                   // often it is one of the first. A guess is quicker than waiting for a vector
+		if from +% k >= n: return n
+		let one = unit_at(m, t, from +% k, mode)
+		if one > 255: break
+		if (w(m, set, one >> 5) >> (one & 31) & 1 != 0) == yes: return from +% k
+	let a = sixteen(m, u64(set) + 32)
+	let b = sixteen(m, u64(set) + 48)
+	if mode == 0: return next_byte(m, a, b, t, n, from, yes)
+	var i = from
+	while i < n:
+		let v = sixteen(m, u64(t) + u64(i) * 2)
+		let x = sixteen(m, u64(t) + u64(i) * 2 + 16)
+		let far = v.odds(x).ne(u8x16(0))
+		let hit = these(a, b, v.evens(x))
+		let k = ((hit if yes else ~hit) | far).first()
+		if k == 16:
+			i +%= 16
+			continue
+		i +%= k
+		while i < n:                                    // characters from 256 on are looked at one by one
+			let c = char_from(m, t, n, i, 1 if yes else mode)
+			if c < 256:
+				if (w(m, set, c >> 5) >> (c & 31) & 1 != 0) == yes: return i
+				break
+			if beyond(m, set, c) == yes: return i
+			i +%= long(c, 1 if yes else mode)
+	return n
+// The same for two characters one after the other, each in its own set.
+inline fn next_two(m: Cage, set, set2, t, n, from, mode: u32) -> u32:
+	let a = sixteen(m, u64(set) + 32)
+	let b = sixteen(m, u64(set) + 48)
+	let a2 = sixteen(m, u64(set2) + 32)
+	let b2 = sixteen(m, u64(set2) + 48)
+	var i = from
+	while i +% 1 < n:
+		var hit: u8x16
+		if mode == 0: hit = these(a, b, sixteen(m, u64(t) + u64(i))) & these(a2, b2, sixteen(m, u64(t) + u64(i) + 1))
+		else:
+			let v = sixteen(m, u64(t) + u64(i) * 2)
+			let x = sixteen(m, u64(t) + u64(i) * 2 + 16)
+			let v2 = sixteen(m, u64(t) + u64(i) * 2 + 2)
+			let x2 = sixteen(m, u64(t) + u64(i) * 2 + 18)
+			hit = (these(a, b, v.evens(x)) | v.odds(x).ne(u8x16(0))) & (these(a2, b2, v2.evens(x2)) | v2.odds(x2).ne(u8x16(0)))
+		let k = hit.first()
+		if k == 16:                                     // with `i +%= k` for both the next step would have to wait for k
+			i +%= 16
+			continue
+		i +%= k
+		if i +% 1 >= n: return n
+		if mode == 0 or inside(m, set, unit_at(m, t, i, mode)) and inside(m, set2, unit_at(m, t, i +% 1, mode)): return i
+		i +%= 1
+	return n
+inline fn equal(m: Cage, a, b: u64, n: u32) -> bool:    // so many bytes. What is behind them can be read
+	var i: u32 = 0
+	while i +% 8 < n:
+		if m.h.b[a + u64(i)..+8] as u64 != m.h.b[b + u64(i)..+8] as u64: return false
+		i +%= 8
+	return n == 0 or (overread(m.h.b[a + u64(i)..+8] as u64) ^ overread(m.h.b[b + u64(i)..+8] as u64)) <<% (i +% 8 -% n) *% 8 % 64 == 0
+// Where a text of `k` units can be next, or NONE. Its first and its last one are compared 16 at a time.
+inline fn next_ends(m: Cage, t, n, from: u32, first, last: u16, k, mode: u32) -> u32:
+	let wide = min(mode, 1)
+	var i = from
+	while u64(i) + k <= n:
+		let at = u64(t) + (u64(i) << wide)
+		let to = at + (u64(k -% 1) << wide)
+		var hit: u8x16
+		if mode == 0: hit = sixteen(m, at).eq(u8x16(u8(first & 255))) & sixteen(m, to).eq(u8x16(u8(last & 255)))
+		else:
+			let x = (sixteen(m, at) as u16x8).eq(u16x8(first)) & (sixteen(m, to) as u16x8).eq(u16x8(last))
+			let y = (sixteen(m, at + 16) as u16x8).eq(u16x8(first)) & (sixteen(m, to + 16) as u16x8).eq(u16x8(last))
+			hit = (x as u8x16).evens(y as u8x16)
+		let j = hit.first()
+		if j < 16: return i +% j if u64(i) + j + k <= n else NONE
+		i +%= 16
+	return NONE
+inline fn next_text(m: Cage, t, n, from, lit, k, mode: u32) -> u32:
+	let wide = min(mode, 1)
+	let first = u16(unit_at(m, lit, 0, mode) & 0xffff)
+	let last = u16(unit_at(m, lit, k -% 1, mode) & 0xffff)
+	var i = from
+	while true:
+		i = next_ends(m, t, n, i, first, last, k, mode)
+		if i == NONE or k < 3 or equal(m, u64(t) + (u64(i) << wide), u64(lit), k << wide): return i
+		i +%= 1
+
+// The same for what the compiler makes of an expression, which has its tables outside of the heap. All count as fuel.
+pub fn s_rx_next(sets: u8[32], m: Cage, t, pos, n: u32) -> u32: return next_byte(m, u8x16(sets[0..+16]), u8x16(sets[16..+16]), t, n, pos, true)
+pub fn s_rx_in(spans: u32[], c: u32) -> bool:
+	var a: u32 = 0
+	var b = spans.len / 2
+	while a < b:
+		let k = (a + b) / 2
+		if spans[k * 2 + 1] < c: a = k + 1
+		else: b = k
+	return a * 2 < spans.len and spans[a * 2] <= c
+pub fn s_rx_lit0(edit m: Cage, t, n, from: u32, lit: u8[]) -> u32:
+	var i = from
+	while lit.len > 0:
+		i = next_ends(m, t, n, i, lit[0], lit[lit.len - 1], lit.len, 0)
+		if i == NONE or m.h.b[u64(t) + u64(i)..+lit.len] == lit: break
+		i +%= 1
+	set_fuel(edit m, fuel_of(m) - ((max(min(i, n), from) - from) >> 4))
+	return i
+pub fn s_rx_lit1(edit m: Cage, t, n, from: u32, lit: u16[]) -> u32:
+	read all = m.h.b[t..+0x200000000] as u16[0x100000000]
+	var i = from
+	while lit.len > 0:
+		i = next_ends(m, t, n, i, lit[0], lit[lit.len - 1], lit.len, 1)
+		if i == NONE or all[i..+lit.len] == lit: break
+		i +%= 1
+	set_fuel(edit m, fuel_of(m) - ((max(min(i, n), from) - from) >> 4))
+	return i
+
+// ---- one attempt after the other
+
+const MOST: u32 = 0x6000000                             // how many words what can be tried later may take
+extern fn rx_native(f: u64, t: u32, n, pos: u32, here: bool, out: u32) -> bool: quiet
+extern fn rx_ran(row: u64, wide: u32): quiet
+fn deeper_yet(edit m: Cage, sp: u32) -> u32:            // more room for that: how far it goes now, or 0 after a throw
+	ships
+	let to = min(max(m.gc.deep, 0x800) * 2, MOST)
+	let more = u64(to -% min(m.gc.deep, to)) * 4
+	edit run = m.h.b[RUN..+248] as Run
+	let used = run.hw + run.side + more
+	if sp > to -% 4 or used + min(more, run.cap / 8) > run.cap:       // the program needs some, too, to go on after that
+		let _ = fail(edit m, "RangeError: Maximum call stack size exceeded")
+		return 0
+	run.side += more
+	run.limit = min(run.limit, (run.cap - used) / 2)    // and has to collect sooner, as s_collect() says
+	m.gc.deep = to
+	return to - 4
+fn no_fuel(edit m: Cage, left: i64) -> bool:            // whether there is no more
+	ships
+	edit run = m.h.b[RUN..+248] as Run
+	run.fuel = left
+	return not rx_fuel(edit m)
+extern fn rx_fuel(edit m: Cage) -> bool: quiet                 // rx_over() the other way around
+inline fn fuel_of(m: Cage) -> i64:
+	read run = m.h.b[RUN..+248] as Run
+	return run.fuel
+inline fn set_fuel(edit m: Cage, left: i64):
+	edit run = m.h.b[RUN..+248] as Run
+	run.fuel = left
+	if left < 0: look_soon(edit run)
+record Later: at, a, b: u32                             // what can be tried later: where in the code, a place in the text, and one more. Or the old value of a register, with a 1 in `at`
+const L_REG = 1
+const L_GREEDY = 2
+const L_LAZY = 3
+inline fn later(edit m: Cage, sp, at, a, b: u32): m.gc.work[sp & 0xfffffff..+3] as Later = Later(at:, a:, b:)
+inline fn later_at(m: Cage, sp: u32) -> Later: return m.gc.work[sp & 0xfffffff..+3] as Later
+inline fn keep_reg(edit m: Cage, edit sp: u32, reg, x: u32):
+	if sp > 0:
+		later(edit m, sp, reg | L_REG, w(m, reg, 0), 0)
+		sp +%= 3
+	set_w(edit m, reg, 0, x)
+// As many characters of a set as there are from `pos` on, at most `most`: where they end, or NONE if they are less than `min`. least: where the first `min` of them end, or how far it got.
+inline fn along(m: Cage, set, t, n, pos, min, most: u32, edit least: u32, mode: u32) -> u32:
+	if guess(most == NONE and min < 2):
+		let q = next_in(m, set, t, n, pos, false, mode)
+		if min == 0 or q == pos:
+			least = pos
+			return q if min == 0 else NONE
+		least = pos +% long(char_from(m, t, n, pos, mode), mode)
+		return q
+	var q = pos
+	var k: u32 = 0
+	least = pos
+	if n -% pos < min: return NONE
+	while k < most and q < n:
+		let c = char_from(m, t, n, q, mode)
+		if not inside(m, set, c): break
+		q +%= long(c, mode)
+		k +%= 1
+		if k == min: least = q
+	if k >= min: return q
+	least = q
+	return NONE
+// A lazy loop goes on until what comes after it can be there. False if it can't get so far.
+inline fn lazily(m: Cage, pc, t, n: u32, edit pos: u32, edit left: u32, mode: u32) -> bool:
+	let after = w(m, pc, 4)
+	if after == NONE: return true
+	let set = w(m, pc, 5)
+	while pos < n and not inside(m, after, unit_at(m, t, pos, mode)):
+		let c = char_from(m, t, n, pos, mode)
+		if left == 0 or not inside(m, set, c): return false
+		pos +%= long(c, mode)
+		if left != NONE: left -%= 1
+	return true
+inline fn refers(edit m: Cage, pc, t, n: u32, edit pos: u32, mode: u32) -> bool:       // the same text as in a group again. pos goes on in any case if it had to compare
+	var a = NONE
+	var b = NONE
+	let many = w(m, pc, 1)
+	for i in 0..<many:
+		let at = w(m, pc, 3 +% i)
+		if w(m, at, 0) == NONE or w(m, at, 1) == NONE: continue
+		a = w(m, at, 0)
+		b = w(m, at, 1)
+	if a == NONE: return true
+	let k = b -% a
+	let behind = w(m, pc, 0) == R_REFB
+	if k > (pos if behind else n -% pos): return false
+	let q = pos -% k if behind else pos
+	pos = q if behind else q +% k
+	if mode == 2 and pos > 0 and pos < n and unit_at(m, t, pos, mode) & 0xfc00 == 0xdc00 and unit_at(m, t, pos -% 1, mode) & 0xfc00 == 0xd800: return false       // half a character is not the same as that half alone
+	let wide = min(mode, 1)
+	if w(m, pc, 2) == 0: return equal(m, u64(t) + (u64(a) << wide), u64(t) + (u64(q) << wide), k << wide)
+	var i: u32 = 0
+	while i < k:
+		let c = char_from(m, t, b, a +% i, mode)
+		let d = char_from(m, t, n, q +% i, mode)
+		if c != d and not alike(edit m, c, d, mode == 2): return false
+		i +%= long(c, mode)
+	return true
+fn alike(edit m: Cage, a, b: u32, u: bool) -> bool:     // whether they only differ in case
+	if a < 128 and b < 128: return a | 32 == b | 32 and (a | 32) -% 'a' < 26
+	return s_same_letter(edit m, a, b, u)
+pub fn s_same_letter(edit m: Cage, a, b: u32, u: bool) -> bool:
+	if a == b: return true
+	let place = cases(edit m, u)
+	read t = m.kept.regex.cases[place & 1]
+	var lo: u32 = 0
+	var hi = min(t.n, 8191)
+	while lo < hi:
+		let k = (lo + hi) / 2
+		if t.at[k].c < a: lo = k + 1
+		else: hi = k
+	if lo >= min(t.n, 8191) or t.at[lo].c != a: return false
+	var j = t.at[lo].next
+	while j != lo and j < 8191:
+		if t.at[j].c == b: return true
+		j = t.at[j].next
+	return false
+inline fn is_text4(m: Cage, t, pos, x, k, mode: u32) -> bool:  // k characters below 256, in x
+	if mode == 0: return (overread(m.h.b[u64(t) + u64(pos)..+4] as u32) ^ x) <<% (32 -% k *% 8 & 31) == 0
+	let y = (u64(x) | u64(x) << 16) & 0xffff0000ffff
+	return (overread(m.h.b[u64(t) + u64(pos) * 2..+8] as u64) ^ (y | y <<% 8) & 0xff00ff00ff00ff) <<% (64 -% k *% 16 & 63) == 0
+
+const THREW: u32 = 0xfffffffe
+// Tries at one place: where the match ends, NONE if there is none, or THREW.
+inline fn attempt(edit m: Cage, code, regs, t, n, start: u32, edit fuel: i64, edit top: u32, mode: u32) -> u32:
+	var pc = code
+	var pos = start
+	var sp: u32 = 0
+	while true:
+		if guess(sp > top):
+			top = deeper_yet(edit m, sp)
+			if top == 0: return THREW
+		let op = w(m, pc, 0)
+		match op & 63:
+			R_END: return pos
+			R_CHAR, R_CHAR2:
+				if pos < n:
+					let c = char_from(m, t, n, pos, mode)
+					if c == w(m, pc, 1) or op == R_CHAR2 and c == w(m, pc, 2):
+						pos +%= long(c, mode)
+						pc +%= 4 +% op *% 4
+						continue
+			R_SET:
+				if pos < n:
+					let c = char_from(m, t, n, pos, mode)
+					if inside(m, w(m, pc, 1), c):
+						pos +%= long(c, mode)
+						pc +%= 8
+						continue
+			Q_TEXT:
+				let k = op >> 8
+				if n -% pos >= k and is_text4(m, t, pos, w(m, pc, 1), k, mode):
+					pos +%= k
+					pc +%= k *% 8
+					continue
+			R_JMP:
+				pc = w(m, pc, 1)
+				continue
+			R_SPLIT:
+				later(edit m, sp, w(m, pc, 1), pos, 0)
+				sp +%= 3
+				pc +%= 8
+				continue
+			R_SPLIT2:
+				later(edit m, sp, pc +% 8, pos, 0)
+				sp +%= 3
+				pc = w(m, pc, 1)
+				continue
+			R_IF:
+				pc = pc +% 12 if pos < n and inside(m, w(m, pc, 1), char_from(m, t, n, pos, mode)) else w(m, pc, 2)
+				continue
+			R_SPLITF:
+				if pos < n and inside(m, w(m, pc, 1), char_from(m, t, n, pos, mode)):
+					later(edit m, sp, w(m, pc, 2), pos, 0)
+					sp +%= 3
+					pc +%= 12
+				else: pc = w(m, pc, 2)
+				continue
+			R_SPLITG:
+				let c = char_from(m, t, n, pos, mode) if pos < n else 0
+				if pos < n and inside(m, w(m, pc, 1), c):
+					if inside(m, w(m, pc, 2), c):
+						later(edit m, sp, w(m, pc, 3), pos, 0)
+						sp +%= 3
+					pc +%= 16
+				else: pc = w(m, pc, 3)
+				continue
+			R_SWITCH:
+				let c = unit_at(m, t, pos, mode) if pos < n else 256
+				let to = w(m, pc, 1 +% c) if c < 256 else pc +% 257 * 4
+				if to != 0:
+					pc = to
+					continue
+			R_SAVE, R_SETPOS:
+				keep_reg(edit m, edit sp, w(m, pc, 1), pos)
+				pc +%= 8
+				continue
+			R_SETCNT:
+				keep_reg(edit m, edit sp, w(m, pc, 1), 0)
+				pc +%= 8
+				continue
+			R_INC:
+				let reg = w(m, pc, 1)
+				keep_reg(edit m, edit sp, reg, w(m, reg, 0) +% 1)
+				pc +%= 8
+				continue
+			R_RESET:
+				var reg = w(m, pc, 1)
+				while reg <= w(m, pc, 2):
+					if w(m, reg, 0) != NONE:
+						if sp > top:
+							top = deeper_yet(edit m, sp)
+							if top == 0: return THREW
+						keep_reg(edit m, edit sp, reg, NONE)
+					reg +%= 4
+				pc +%= 12
+				continue
+			R_BOL, R_MBOL:
+				if pos == 0 or op == R_MBOL and is_line(unit_at(m, t, pos -% 1, mode)):
+					pc +%= 4
+					continue
+			R_EOL, R_MEOL:
+				if pos == n or op == R_MEOL and is_line(unit_at(m, t, pos, mode)):
+					pc +%= 4
+					continue
+			R_WB, R_NWB:
+				let more = w(m, pc, 1) != 0
+				let a = pos > 0 and is_word(unit_at(m, t, pos -% 1, mode), more)
+				let b = pos < n and is_word(unit_at(m, t, pos, mode), more)
+				if (a != b) == (op == R_WB):
+					pc +%= 8
+					continue
+			R_PEEK, R_NPEEK:
+				if (pos < n and inside(m, w(m, pc, 1), char_from(m, t, n, pos, mode))) == (op == R_PEEK):
+					pc +%= 8
+					continue
+			R_PEEKB, R_NPEEKB:
+				if (pos > 0 and inside(m, w(m, pc, 1), char_from(m, t, n, pos -% back(m, t, pos, 0, mode), mode))) == (op == R_PEEKB):
+					pc +%= 8
+					continue
+			R_PREV:
+				if pos > 0:
+					pos -%= back(m, t, pos, 0, mode)
+					pc +%= 4
+					continue
+			R_REF, R_REFB:
+				fuel -= 1
+				let was = pos
+				let same = refers(edit m, pc, t, n, edit pos, mode)
+				fuel -= (max(pos, was) -% min(pos, was)) >> 4
+				if same:
+					pc +%= 12 +% w(m, pc, 1) *% 4
+					continue
+			R_CHKPOS:
+				if w(m, w(m, pc, 1), 0) != pos:
+					pc +%= 8
+					continue
+			Q_CHKMIN:
+				if w(m, w(m, pc, 1), 0) != pos or w(m, w(m, pc, 2), 0) <= w(m, pc, 3):
+					pc +%= 16
+					continue
+			R_LOOPC:
+				let c = w(m, w(m, pc, 1), 0)
+				fuel -= 1
+				if c < w(m, pc, 2): pc +%= 24
+				else if c >= w(m, pc, 3): pc = w(m, pc, 5)
+				else:
+					let more = w(m, pc, 4) != 0
+					later(edit m, sp, w(m, pc, 5) if more else pc +% 24, pos, 0)
+					sp +%= 3
+					pc = pc +% 24 if more else w(m, pc, 5)
+				if guess(fuel >= 0): continue
+				if no_fuel(edit m, fuel): return THREW
+				fuel = fuel_of(m)                       // fuel comes in portions, so mostly there is more, and nothing has failed
+				continue
+			R_GREEDY, Q_RUN:
+				var least: u32 = 0
+				var q = along(m, w(m, pc, 5), t, n, pos, w(m, pc, 1), w(m, pc, 2), edit least, mode)
+				fuel -= ((q if q != NONE else least) -% pos) >> 4
+				if q != NONE:
+					let after = w(m, pc, 4)
+					// Back to where what comes after it can be. That is known now, so nothing else is tried.
+					if after != NONE and q < n:
+						while q > least and not inside(m, after, unit_at(m, t, q, mode)): q -%= back(m, t, q, least, mode)
+					if after == NONE or q > least or q == n or inside(m, after, unit_at(m, t, q, mode)):
+						if q > least and op != Q_RUN and w(m, pc, 3) == 0:
+							later(edit m, sp, pc | L_GREEDY, least, q)
+							sp +%= 3
+						pos = q
+						pc +%= 32
+						continue
+			R_LAZY:
+				var least: u32 = 0
+				let min = w(m, pc, 1)
+				let most = w(m, pc, 2)
+				let was = pos
+				if min == 0 or along(m, w(m, pc, 5), t, n, pos, min, min, edit least, mode) != NONE:
+					if min > 0: pos = least
+					var left = most if most == NONE else most -% min
+					let ok = left == 0 or lazily(m, pc, t, n, edit pos, edit left, mode)
+					fuel -= (pos -% was) >> 4
+					if ok:
+						if left > 0:
+							later(edit m, sp, pc | L_LAZY, pos, left)
+							sp +%= 3
+						pc +%= 32
+						continue
+			Q_LOOK:
+				let reg = w(m, pc, 1)
+				set_w(edit m, reg, 0, sp)
+				set_w(edit m, reg, 1, pos)
+				later(edit m, sp, w(m, pc, 2), pos, 0)
+				sp +%= 3
+				pc +%= 12
+				continue
+			Q_FITS, Q_NOT:                              // whatever else could be tried in there is over
+				let reg = regs +% (op >> 8) *% 4
+				let had = w(m, reg, 0)
+				var i = had
+				var k = had
+				while i < sp:
+					let x = later_at(m, i)
+					i +%= 3
+					if x.at & 3 != L_REG or had == 0 and op & 63 == Q_FITS: continue
+					later(edit m, k, x.at, x.a, x.b)
+					k +%= 3
+				fuel -= (sp -% had) >> 4
+				sp = k
+				if op & 63 == Q_FITS:
+					pos = w(m, reg, 1)
+					pc +%= 4
+					continue
+			_: pass
+		// Something doesn't fit. What can be tried instead?
+		fuel -= 1
+		if guess(fuel < 0):
+			if no_fuel(edit m, fuel): return THREW
+			fuel = fuel_of(m)
+		var found = false
+		while sp > 0:
+			sp -%= 3
+			let x = later_at(m, sp)
+			pc = x.at & 0xfffffffc
+			match x.at & 3:
+				0:
+					pos = x.a
+					found = true
+					break
+				L_REG: set_w(edit m, pc, 0, x.a)
+				L_GREEDY:
+					let after = w(m, pc, 4)
+					var q = x.b -% back(m, t, x.b, x.a, mode)
+					if after != NONE:
+						while q > x.a and not inside(m, after, unit_at(m, t, q, mode)): q -%= back(m, t, q, x.a, mode)
+						fuel -= (x.b -% q) >> 4
+						if q == x.a and not inside(m, after, unit_at(m, t, q, mode)): continue
+					if q > x.a:
+						later(edit m, sp, x.at, x.a, q)
+						sp +%= 3
+					pos = q
+					pc +%= 32
+					found = true
+					break
+				_:
+					if x.a >= n: continue
+					let c = char_from(m, t, n, x.a, mode)
+					if not inside(m, w(m, pc, 5), c): continue
+					pos = x.a +% long(c, mode)
+					var left = x.b if x.b == NONE else x.b -% 1
+					let ok = left == 0 or lazily(m, pc, t, n, edit pos, edit left, mode)
+					fuel -= (pos -% x.a) >> 4
+					if not ok: continue
+					if left > 0:
+						later(edit m, sp, x.at, pos, left)
+						sp +%= 3
+					pc +%= 32
+					found = true
+					break
+		if not found: return NONE
+
+inline fn search(edit m: Cage, p: u32, s: SideAt, t, n, from: u32, here: bool, mode: u32) -> bool:
+	let regs = high_of(m.h, p, 3)
+	var fuel = fuel_of(m)
+	var top = max(m.gc.deep, 4) - 4
+	var start = from
+	var lit: u32 = NONE                                 // where the text that has to be there is next
+	while true:
+		if not here:
+			let was = start
+			if s.nlit > 0:
+				if lit == NONE or lit < start +% s.lo:
+					lit = next_text(m, t, n, start +% s.lo, s.lit, s.nlit, mode)
+					if lit == NONE:
+						set_fuel(edit m, fuel - ((n -% was) >> 4))
+						return false
+				if start +% s.hi < lit:
+					start = lit -% s.hi
+					if mode == 2 and start > was and unit_at(m, t, start, mode) & 0xfc00 == 0xdc00 and unit_at(m, t, start -% 1, mode) & 0xfc00 == 0xd800: start -%= 1
+			else if s.start == 8:
+				if start > 0: start = min(next_two(m, s.first, s.second, t, n, start -% 1, mode), n - 1) + 1
+				while mode == 2 and start > was and start < n and back(m, t, start +% 1, was, mode) == 2: start = min(next_two(m, s.first, s.second, t, n, start, mode), n - 1) + 1     // as below
+			else if s.first != 0:
+				start = next_two(m, s.first, s.second, t, n, start, mode) if s.second != 0 and mode < 2 else next_in(m, s.first, t, n, start, true, mode)
+				while mode == 2 and start > was and start < n and back(m, t, start +% 1, was, mode) == 2: start = next_in(m, s.first, t, n, start +% 1, true, mode)     // that was the second half of a character
+			if start >= n and s.first != 0:
+				set_fuel(edit m, fuel - ((n -% was) >> 4))
+				return false
+			fuel -= (start -% was) >> 4
+		fuel -= 1
+		if guess(fuel < 0):
+			if no_fuel(edit m, fuel): return false
+			fuel = fuel_of(m)
+		var end = start +% 1
+		if s.start == 16 and not here:
+			end = next_in(m, s.run, t, n, start, false, mode)
+			if end == start: end = NONE
+		else if s.start == 32 and not here: end = start +% s.nlit
+		else if s.start != 2 or here:
+			for k in 2..<max(s.count, 2): set_w(edit m, regs, k, NONE)
+			end = attempt(edit m, s.code, regs, t, n, start, edit fuel, edit top, mode)
+			if end == THREW: return false
+		if end != NONE:
+			set_fuel(edit m, fuel)
+			set_w(edit m, regs, 0, start)
+			set_w(edit m, regs, 1, end)
+			return true
+		if here or start >= n or s.start == 1:
+			set_fuel(edit m, fuel)
+			return false
+		let c = char_from(m, t, n, start, mode)
+		start +%= long(c, mode)
+		if s.run != 0 and inside(m, s.run, c): start = next_in(m, s.run, t, n, start, false, mode)
+fn search8(edit m: Cage, p: u32, s: SideAt, t, n, from: u32, here: bool) -> bool: return search(edit m, p, s, t, n, from, here, 0)
+fn search16(edit m: Cage, p: u32, s: SideAt, t, n, from: u32, here: bool) -> bool: return search(edit m, p, s, t, n, from, here, 1)
+fn search_pairs(edit m: Cage, p: u32, s: SideAt, t, n, from: u32, here: bool) -> bool: return search(edit m, p, s, t, n, from, here, 2)
+fn whole_word(edit m: Cage, p: u32, s: SideAt, t, n: u32) -> bool:
+	if n > 31: return false
+	var j = word_hash(m, t, n) & s.mask
+	while w(m, s.words, j) != 0:
+		let x = w(m, s.words, j)
+		if m.h.b[x] == n and equal(m, u64(x) + 1, u64(t), n):
+			set_w(edit m, high_of(m.h, p, 3), 0, 0)
+			set_w(edit m, high_of(m.h, p, 3), 1, n)
+			return true
+		j = j + 1 & s.mask
+	return false
+// Looks for a match in text `s` that begins at `from` or, unless `here`, later. Where it and its groups are stands in the registers then.
+fn found(edit m: Cage, p, s, from: u32, here: bool) -> bool:
+	let n = count_of(m, s)
+	let t = chars_at(m.h, s)
+	let k = low(m.h, s, 0) & 1
+	let native = word(m.h, p, 5 + k)
+	if native != 0:
+		if native > LOW:
+			let found = rx_native(native, t, n, from, here, high_of(m.h, p, 3))
+			set_fuel(edit m, fuel_of(m))                // that only counts, in fuel
+			return found
+		rx_ran(native, k)                               // while a program is recorded: its row in a table of C
+	let side = m.h.b[u64(p) + SIDES + k * SIDE..+SIDE] as SideAt
+	if side.start & 5 != 0 and (side.start == 4 or from > 0): return false
+	if k == 1: return search_pairs(edit m, p, side, t, n, from, here) if low(m.h, p, 2) & (F_U | F_V) != 0 else search16(edit m, p, side, t, n, from, here)
+	if side.words != 0: return whole_word(edit m, p, side, t, n)
+	return search8(edit m, p, side, t, n, from, here)
+inline fn register(m: Cage, p, i: u32) -> plain u32: return w(m, high_of(m.h, p, 3), i)

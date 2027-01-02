@@ -1,0 +1,163 @@
+// What operators give.
+use ir
+use number
+use value
+use sets
+use names
+use found
+use look
+use notes
+use an
+use classes
+use builtin
+
+fn strict(s: An, a, b: Value) -> Sure:                  // is a === b?
+	// A place for one kind of object can have another one in copies that check everything.
+	let both = a.objs != 0 and b.objs != 0
+	let shared = both and (s.softs or s.is_any(a) or s.is_any(b) or s.sets.shares(a.objs, b.objs))
+	let kinds = a.bits & b.bits
+	let numbers = kinds & NUM != 0 and compared(a.num, Bin.SEq, b.num) != Sure.No
+	if kinds & ~NUM == 0 and not shared and not numbers: return Sure.No
+	if a.bits != b.bits or a.objs != 0 or b.objs != 0: return Sure.Maybe
+	match a.bits:
+		UNDEF, NULL, TRUE, FALSE: return Sure.Yes
+		NUM: return compared(a.num, Bin.SEq, b.num)
+		STR: return sure(a.text == b.text) if a.text != NONE and b.text != NONE else Sure.Maybe
+		_: return Sure.Maybe
+fn compares(how: Bin) -> bool:
+	match how:
+		Lt, Le, Gt, Ge, Eq, Ne, SEq, SNe, In, InstOf: return true
+		_: return false
+const UNKNOWN = "arithmetic with something unknown"
+fn binary(edit s: An, how: Bin, a, b: Value, v: V) -> Value:
+	let equal = how == Bin.Eq or how == Bin.Ne
+	let same = how == Bin.SEq or how == Bin.SNe
+	if (s.is_any(a) or s.is_any(b)) and not same and not (equal and (a.only(NULLISH) or b.only(NULLISH))):
+		// Two of these can be big integers, if the program has any.
+		if s.bigs and s.is_any(a) and s.is_any(b) and not compares(how) and how != Bin.Ushr:
+			let any = s.any()
+			return s.ask(v, UNKNOWN, any)
+		if compares(how): return s.ask(v, UNKNOWN, prim(BOOL))
+		match how:
+			Add: return s.ask(v, UNKNOWN, Value(num: any_number(), objs: 0, text: NONE, bits: STR | NUM))
+			And, Or, Xor, Shl, Shr: return s.ask(v, UNKNOWN, num(int32()))
+			_: return s.ask(v, UNKNOWN, num(any_number()))
+	let plain = a.objs == 0 and b.objs == 0
+	let keep = same or equal or how == Bin.InstOf or how == Bin.In
+	let l = a if keep else a.no_objs()
+	let r = b if keep else b.no_objs()
+	if l.is_none() or r.is_none(): return none()
+	let nums = not l.may(STR) and not r.may(STR)
+	let x = l.to_num()
+	let y = r.to_num()
+	match how:
+		Add:
+			if nums: return num(kept(x, y, plus(x, y)))
+			return prim(STR) if l.only(STR) or r.only(STR) else Value(num: any_number(), objs: 0, text: NONE, bits: STR | NUM)
+		Sub: return num(kept(x, y, less(x, y)))
+		Mul: return num(times(x, y))
+		Div: return num(over(x, y))
+		Mod: return num(rest(x, y))
+		Pow: return num(power(x, y))
+		And, Or, Xor, Shl, Shr, Ushr: return num(bitwise(how, to_int32(x), to_int32(y)))
+		Lt, Le, Gt, Ge: return boolean(compared(x, how, y) if nums else Sure.Maybe)
+		SEq: return boolean(s.strict(l, r))
+		SNe: return boolean(flipped(s.strict(l, r)))
+		Eq, Ne:
+			var is = Sure.Maybe
+			if l.only(NULLISH) or r.only(NULLISH):
+				let other = r if l.only(NULLISH) else l
+				if other.only(NULLISH): is = Sure.Yes
+				else if not other.may(NULLISH): is = Sure.No
+			else if l.is_num() and r.is_num() or l.only(STR) and r.only(STR) or l.bits & ~NULLISH == 0 and r.bits & ~NULLISH == 0: is = s.strict(l, r)
+			else if not plain: return s.error(v, "== between an object and something else")
+			return boolean(is if how == Bin.Eq else flipped(is))
+		InstOf:
+			let o = s.one(r)
+			if o == NONE or r.bits != 0: return s.error(v, "instanceof with more than one class")
+			let k = s.kind(o)
+			if k.sort != Sort.Class: return s.error(v, "instanceof with this kind of object")
+			var yes = false
+			var no = l.bits != 0
+			for i in 0..<s.many(l):
+				if s.is_a(s.at(l, i), k.n): yes = true
+				else: no = true
+			return boolean(Sure.Maybe if yes and no else sure(yes))
+		In: return s.error(v, "in")
+fn bitwise(how: Bin, p, q: Num) -> Num:                 // of integers of 32 bits
+	let x = p.one() else: nan
+	let y = q.one() else: nan
+	if x == x and y == y: return just(bitwise_one(how, x, y))
+	let both = p.lo >= 0 and q.lo >= 0
+	match how:
+		And:
+			if both: return ints(0, min_number(p.hi, q.hi))
+			if p.lo >= 0 or q.lo >= 0: return ints(0, p.hi if p.lo >= 0 else q.hi)
+		Or, Xor:
+			if both:
+				var m: f64 = 1                  // a power of two that is more than either
+				while m <= max_number(p.hi, q.hi): m *= 2
+				return ints(0, m - 1)
+		Shr:
+			if y == y: return ints(bitwise_one(how, p.lo, y), bitwise_one(how, p.hi, y))
+			if p.lo >= 0: return ints(0, p.hi)
+		Ushr:
+			if y == y and shift(y) != 0: return ints(0, bitwise_one(how, -1, y))
+			return ints(0, p.hi if p.lo >= 0 else 4294967295.0)
+		Shl:
+			if y == y:
+				let m = f64(u32(1) << shift(y))
+				if p.lo * m >= LOW32 and p.hi * m <= HIGH32: return ints(p.lo * m, p.hi * m)
+		_: pass
+	return int32()
+fn in_32(x: f64) -> i32: return i32(min_number(max_number(trunc(x), LOW32), HIGH32)) // a range that nothing is left of can end in fractions, or have no end
+fn shift(x: f64) -> u32: return u32(in_32(x) & 31)
+fn bitwise_one(how: Bin, x, y: f64) -> f64:
+	let p = in_32(x)
+	let q = in_32(y)
+	let n = shift(y)
+	match how:
+		And: return f64(p & q)
+		Or: return f64(p | q)
+		Xor: return f64(p ^ q)
+		Shl: return f64(p <<% n)
+		Shr: return f64(p >> n)
+		_: return f64(u32(i64(p) & 0xffffffff) >> n)
+law bits_are_held(a, b: Num, x, y: i32):
+	if not a.holds(f64(x)) or not b.holds(f64(y)): return
+	for how in [Bin.And, Bin.Or, Bin.Xor, Bin.Shl, Bin.Shr, Bin.Ushr]: assert bitwise(how, to_int32(a), to_int32(b)).holds(bitwise_one(how, f64(x), f64(y)))
+fn unary(edit s: An, how: Un, x: V, v: V) -> Value:
+	let a = s.val(x)
+	if a.is_none(): return a
+	match how:
+		Not: return prim(u8(FALSE if a.can_be_true() else 0) | u8(TRUE if s.could_be_false(a) else 0))
+		Typeof: return prim(STR) if s.is_any(a) else s.typeof_value(a)
+		_: pass
+	if s.is_any(a):
+		let text = how == Un.Str
+		let some = a.no_objs() if text else num(a.num) if a.may(NUM) else none()
+		var guess = prim(STR) if text else num(any_number())
+		if s.bigs and not text and how != Un.Plus: guess = s.any()
+		if some.is_none(): return s.ask(v, "something unknown as a number or text", guess)
+		s.quick(v, [Took(v: x, is: some)])
+		return guess
+	let b = a.no_objs()                             // an object that turns up where a number or text is wanted leaves for the interpreter
+	if b.is_none(): return b
+	match how:
+		Neg: return num(minus(b.to_num()))
+		Plus, Numeric: return num(b.to_num())
+		BitNot: return num(int32())
+		_: return b if b.only(STR) else prim(STR)
+fn typeof_value(edit s: An, a: Value) -> Value:         // the text if it is always the same
+	var is: Typed[+]
+	if a.may(UNDEF): is.add(Typed.Undefined)
+	if a.may(NULL): is.add(Typed.Object)
+	if a.may(BOOL): is.add(Typed.Boolean)
+	if a.may(NUM): is.add(Typed.Number)
+	if a.may(STR): is.add(Typed.String)
+	for i in 0..<s.many(a): is.add(s.typeof_obj(s.at(a, i)))
+	if is.len == 0: return prim(STR)
+	for t in is:
+		if t != is[0]: return prim(STR)
+	let n = s.names.name(word(is[0]))
+	return string(n)

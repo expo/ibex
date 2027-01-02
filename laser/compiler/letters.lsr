@@ -1,0 +1,27 @@
+// Which letters beyond ASCII a name can start with, and with which others it can go on, as Unicode has them (ID_Start, ID_Continue). Made of given/letters.txt.
+use sort
+
+// Where it changes whether a character belongs to them, each as how far that is from the last such place, in digits of base 45, the least one first. The
+// last digit of a number is one of the 45 characters from # on, and those before it are from the 45 behind these.
+const STARTS = "s&$-$'$(:$B$X-'/1(*$$$w%($%%'$$)$$&$$$7$v$$T&+o&$I$%)L%%f$>''P$NF%$Y%$$2%*%-&%$3$$A@|$.$;D,%'$(9'$,$&$:<*.(;$*3M]$Y$&$5$*-23'+%%%9$*$$&'&$3$0%$&1%-$+)'%%9$*$%$%$%B'$$6&3,$&$9$*$%$(&$5$2%:$.+%%%9$*$%$(&$A%$&2$4$$)&&$'&%$$$%&%&&&/9$W$+$&$:$3&$=&$%%%A$'+$&$:$-$(&$A&$%2%4,$&$L%$3$(&+&;)(5&;$,$$%*]$S$$%/*]$%$$$($;$$$-$%,$%($$8'C$b$+$G>(i%N7$3)''&$&%*&'0/$4I$$($%N$b*$'%*$$$'%L$'%D$'%*$$$'%2$\\$$'%f$H33y$%)&s0%4$=(n$&.*5061510$&2W$F$'$f$|$*L$$(i$-BT$A%(.O'=Y$:,X$u$$S%R$4+Y$A0%-O=GL&-G%.(N%&L'$)$%&$(\\'c$X)%)%I%)%+$$$$$$$B%X$$*$$&&$*&'%)'0(&$*j%$0$24X%$'$%-$$%))$$$$$$3%'(('$4Lh^$T()'&%/I$$($%[$*$3:,*$*$*$*$*$*$*$*Z/&<,*(%('y$'($P%$'(N$T%4CS$3a.f[&c$az-f$Q$%|(&3-%7R$3B%s$J,%]%%v$'$14$&$'$:@W$1U$a$)&$$%.?-:<@*R$?$3($--($L:&$+7:&$&U$$$&%%(%$$$;&%.*&/)%)%),*$*$N$1%%%i%@\\g(/:'T$uW'V+%`%I*/(($$-$0$($$$%$%$b%DS+5c$%Y$K/j%($P&G=)=.|$&)%)%)%&F/$=$6$%$2%1Eq%h$X$z(@&T$R$C0A(I-A%G'+$(Mg&5G'G'K+W$/.$2$*$%$.$2$*$%&W$/y),9-+;)$M$1c$)%$$O$%&$%:-:,Bd$6$%-9-=)=I[$)%c$$2'$&$@M@&@F+$?>Y$-9-605d%l$Z$V$0V$0GI?,:i(M)%3)494@-$+9M5Q$8>:/X$\\$%%$0P$C<=G@$%$+F&$/S$1'8$$$F5$<6%b$*$$$'$2$-*R$I+%%%9$*$%$(&$5$/(A-$$%$$I$$<$$$OX$5'7&AS$7%$$T'R$L'GS$7$^$N0$j$>H*U'Oj%c$B+%$%+$%$;2$$$T%+%J3$$$?$-K*$8$.Q$6$5l$4$Q'DB,$H4$T$Af%*$%$I8$<)$%$C1$:O8$](62$$0$Er%$r$f7\\%f%(k'/y)bV$W%2u:4)<s{$({/Qa&AWJm/*B4r$4A5S$3'B8(6k,P$o'c$C<%<On$($e$0c$%$$1(,Wm&GEU%i%0^71V$^t&'$*$%$k),$@&%$1(*t+]V$a%(0&,*-U{%x$$j$$%%$%%%'$/$$$*$d$$'%+$*$?$'$($$&*$j*$<$<$B$<$B$<$B$<$B$<$+|Kx%1*Y$V$S$a$[&P$-*3$V*A5Or-?S(A%$k'B$&$%$*%(,%|'*$'$%$2$a'^$g$*$r='$>$%$$%$$-$'$$$$)$'$$$$$$&$%$$%$$$$$$$$$$%$$%'$*$'$'$$$-$4(&$($4ZX%_T8CbW%$^v%%So&2u0tY$R/eDrc%(nX'rm6qj("
+const GOES_ON = "S'$|/f%:$j((x(P$$$$%$%$&i$.S$B)$[%*%)%%$'%-:$A>Q%.2-D,,$;'$,$&$(N&^$,M;$DY$&$5$*-%%-4&[$$$*%%%&,$-%%-1$%&[$$$('%%&&$7/&$.&[$$$+$&$&7%%--)$&[$$$*%%%&((-%%-5$^$(&&$',$1-3(Z$$$*$&$'*%.%%-4&[$$$*$&$'*%.%%-&$/'Z$%$*$&$',$-%%-4&i$$')$$$+)-%%`$$%*/+$-z$$%,.*$-a$%)-.$$$$$'%T$7$%(.$G,$Z%7$-/''&$&%*&'0/$2l2&,,l7'?&@%A%c$C,$%-D&$.X&$l%/'/--v%._$(\\$-$@%.)-91$U$2(R$4.-4,/&A0%-O1S$7+-)-l%&$8'$)$%&b'c$m.%T$%6$q%0'$&/Zg$&V&$V%C^/)_%%V%$bt1-h$$'-C%s$%R)$&$'$:('$v$%U$5--)50.?+<0O'R$12-.$--R$1/$+%%-D&U$$$&%%(%$$L((%[(+$%%-ZP-$a3333&%;&\\'-H$H$q1$Q($^&(g)-aA&$%('K&'$n&%q/'+-)-B(R*%A(C3i$.T$'p%&X$2B.%%-'P$.*$P$-)&G1$-(%O$/&S$1+'$/u$/)$%$f&/(-)'Z$%$*%%%&,$-%%*&(f$,$$%$$'$($$1%u$5,-'$t$7/-q'*%,>%u$42-t$0+-)7\\$2'-a(2n&-i$)$%%'$$$%/-m%*%*&$?-K*$'+$,.Q$3b'+Q&-X$+$+3-[$9$1p%)&$$%$*$$+-S$($%$(+-Y$-)$q(',%$$S$*&(0.wl%$)2rm(?RW$-y$-I(^$*<-w.-c-$$Z$*'t$$.%Wo,%uR%-g.Q$%:n-%_$(&)++%*A']&&.&+%%$C%VAU$a.Z$'U$+$1$9($2ZA*$4%*$%$(Z%$i&*,-y*$`$1S.1c(%$-W($%$*%($h-*c%*(-q_%-v|l+_("
+
+fn places(coded: u8[]) -> u32[+]:
+	var all: u32[+]
+	var at, x: u32
+	var by: u32 = 1
+	for c in coded:
+		x += (c - 80 if c >= 80 else c - 35) * by
+		by *= 45
+		if c >= 80: continue
+		at += x
+		all.add(at)
+		x = 0
+		by = 1
+	return all
+fn among(places: u32[], c: u32) -> bool: return search(places, c + 1) & 1 == 1
+law letters():
+	let first = places(STARTS)
+	let more = places(GOES_ON)
+	assert among(first, 0xe9) and among(first, 0x4e2d) and not among(first, 0xd7) and not among(first, 0x300) and not among(first, 0x10ffff)
+	assert among(more, 0x300) and among(more, 0x200d) and not among(more, 0xe9)

@@ -1,0 +1,123 @@
+// `join` and `toLocaleString` of lists.
+use cage
+use heap
+use props
+use loop
+use runtime
+use strings
+use build
+use rows
+use names
+
+// ---- whole numbers
+
+inline fn width_of(x: u32) -> u32:                      // how many digits it has
+	var n = 1
+	var y = x
+	while y >= 10000:
+		y /= 10000
+		n += 4
+	return n + u32(y >= 10) + u32(y >= 100) + u32(y >= 1000)
+inline fn digits_before(edit heap: Heap, end: u64, x: u32) -> u64:     // writes it so that it ends there, and gives where it begins
+	var p = end
+	var y = x
+	while true:
+		p -= 1
+		heap.b[p] = u8('0' + y % 10)
+		y /= 10
+		if y == 0: return p
+law digits_as_counted(edit h: Heap, x: u32):
+	let p = digits_before(edit h, 5000, x)
+	assert p == 5000 - width_of(x)
+	var y: u64 = 0
+	for c in h.b[p..<5000]: y = y * 10 + (c - '0')
+	assert y == x and (x == 0 or h.b[p] != '0')
+
+// ---- lists
+
+fn beyond(edit m: Cage) -> Thrown:
+	ships
+	return fail(edit m, "RangeError: Invalid string length")
+// The elements are texts, whole numbers and nothing at all: then all is counted first, and written at its place. 0 if there is something else.
+fn quickly(edit m: Cage, w: Row, sep: u32) -> u32 or Thrown:
+	var size = u64(w.n - 1) * count_of(m, sep)
+	var wide = width(m, sep) if w.n > 1 else 0              // a text is only wide if it has a wide character
+	var numbers = false
+	for i in 0..<w.n:
+		let x = element_of(m, w, i)
+		if number(x):
+			let y = of_bits(x)
+			if not (abs(y) < 4294967296.0) or y != trunc(y): return 0
+			size += width_of(u32(abs(y))) + u32(y < 0)
+			numbers = true
+		else if is_text(m, x):
+			size += count_of(m, at_of(x))
+			wide |= width(m, at_of(x))
+		else if not nothing(x) and x != HOLE: return 0
+	if size > MAX_TEXT: return beyond(edit m)
+	if numbers and wide != 0: return 0
+	took(edit m, u64(w.n) * 8)
+	let r = blank(edit m, u32(size), wide)
+	let k = count_of(m, sep)
+	var at: u32 = 0
+	for i in 0..<w.n:
+		if i > 0 and k > 0:
+			write_part(edit m, r, at, wide, sep, 0, k)
+			at += k
+		let x = element_of(m, w, i)
+		if number(x):
+			let y = of_bits(x)
+			let n = u32(abs(y))
+			if y < 0:
+				m.h.b[u64(r) + 8 + at] = '-'
+				at += 1
+			at += width_of(n)
+			let _ = digits_before(edit m.h, u64(r) + 8 + at, n)
+		else if is_text(m, x):
+			let n = count_of(m, at_of(x))
+			write_part(edit m, r, at, wide, at_of(x), 0, n)
+			at += n
+	return finished(m, r)
+
+inline fn more(edit m: Cage, edit b: Builder, t: u32) or Thrown:
+	if u64(b.length()) + count_of(m, t) > MAX_TEXT: return beyond(edit m)
+	b.append(m, t)
+// One after the other. Whatever is asked for its text can change the list. `local`: each is asked for its toLocaleString.
+fn slowly(edit m: Cage, o: u64, plain n: i64, sep: u32, local: bool) -> u32 or Thrown:      // o and sep are held
+	var b: Builder
+	for i in 0..<n:
+		try turn(edit m)
+		if i > 0 and sep != EMPTY: try more(edit m, edit b, sep)
+		var z = try element_at(edit m, o, i)
+		if nothing(z): continue
+		if local:
+			let f = try get(edit m, z, text_at(T_toLocaleString))
+			if not callable(m, f): return fail(edit m, "TypeError: toLocaleString is not a function")
+			z = try call(edit m, f, z, [])                 // without `Intl` nothing is handed on
+		if number(z):
+			b.decimal(of_bits(z))
+			if b.length() > MAX_TEXT: return beyond(edit m)
+		else: try more(edit m, edit b, try to_text(edit m, z))
+	return b.finish(edit m)
+
+// A list that is in itself comes out empty the second time. Those that are being joined are on the stack of what is held: each with the place of the
+// one before, and the innermost place is kept.
+fn joined(edit m: Cage, o: u64, plain n: i64, sep: u32, local: bool) -> u32 or Thrown:
+	if n == 0: return EMPTY
+	if not local:
+		let w = row_of(edit m, o)
+		if w.mem != 0 and i64(w.n) == n:
+			let t = try quickly(edit m, w, sep)
+			if t != 0: return t
+	let plain before = m.kept.arrays.joining
+	var plain p = before
+	while p != 0:
+		if word(m.h, p, 0) == o: return EMPTY
+		p = low(m.h, p, 1)
+	try deeper(edit m)
+	let plain here = at_of(m.held())
+	with m.hold(o), m.hold(u64(before)), m.hold(text_at(sep)):
+		m.kept.arrays.joining = here
+		let t = slowly(edit m, o, n, sep, local)
+		m.kept.arrays.joining = before                  // also after a throw
+		return t

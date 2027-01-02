@@ -1,0 +1,1 @@
+import d from "./dep.js"; console.log(d);

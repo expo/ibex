@@ -1,0 +1,419 @@
+// What the writer works on, and how it writes a piece of C: `s.w([t, x.e], "u64 $ = $;")` is a line with these two in the places of the `$`, and `s.e([x.e], "dbl($)")` an expression.
+use say
+use both
+use sets
+use map
+use text
+use ir
+use names
+use number
+use value
+use found
+use an
+use laid
+use image
+use flow
+use live
+use bits
+use plans
+
+fn n(x: u32) -> Text: return Text.N(x)
+
+record Ex:                                              // an expression without side effects, how it holds its value, and what the value can be
+	e: Text
+	rep: Rep
+	is: Value
+fn known(is: Value) -> Ex: return Ex(e: Text.None, rep: Rep.Z, is:)
+fn undef() -> Ex: return known(prim(UNDEF))
+fn int(e: Text, n: Num) -> Ex: return Ex(e:, rep: Rep.I, is: num(n))
+fn dbl(e: Text, n: Num) -> Ex: return Ex(e:, rep: Rep.D, is: num(n))
+fn str(e: Text) -> Ex: return Ex(e:, rep: Rep.R, is: prim(STR))
+fn bool_of(e: Text) -> Ex: return Ex(e:, rep: Rep.B, is: prim(BOOL))
+fn is_integer(x: Ex) -> bool:                               // an integer that can be seen as one
+	if x.rep != Rep.Z: return x.rep == Rep.I
+	let c = x.is.constant() else: return false
+	return is_int(c) and abs(c) <= FAR
+
+record Regex: pattern, flags: Name
+record Em:
+	an: An
+	laid: Laid
+	flows: Flow[+]                                  // by function
+	described: Map[O, Name]                         // symbols that are always there, with what the program calls them
+	stress: bool                                    // for tests: every operation is a place to hand over at
+
+	// About the whole program
+	ran: bool[+]                                    // by copy: what the final graph of calls reaches
+	closer: C[+][+]                                 // by copy, for general ones: which others a call tries first
+	walked: bool[+][+]                              // by function: which values are only ever iterated over
+	ctors: bool[+]                                  // by function: it is what makes the objects of a class
+	counts: bool[+]                                 // by function: it asks how many arguments it got
+	gc: Waits
+	// Functions that run often have two copies. One counts on every object to keep the form that it has, except for what did not in the training run, and is written while
+	// `solid` is set. Once that turns out to be wrong nobody starts it any more, and where it is running already it hands over when it gets to know. The other one always looks
+	firm: bool[+]                                   // by copy: it has two
+	any_firm: bool
+	shaky: Shaky                                    // what is looked at even so
+	lossy, gone: bool[+]                            // by Site: there a training run often got objects of another form than expected, or found another form right after it. Empty if there was none
+
+	// What is written so far. The expressions of the function that is being written stand in `texts`, one behind the other
+	texts: u8[+]
+	out: u8[+]                                      // the body of the current function
+	text: u8[+]                                     // the function as far as it is done. It can be written in more than one part
+	vars, decl: u8[+]                               // its variables: those of its values, and then all others
+	helpers: u8[+]                                  // functions that go before it
+	protos: u8[+]                                   // declarations that go before all functions
+	done: u8[+]                                     // all functions so far
+	consts: u32[+]                                  // by object: where it lies in the heap, or 0
+	str_at: u32[+]                                  // the same for texts, by name
+	statics: Map[StaticAt, Holds]                   // variables of the program that are variables in C
+	has_json: bool                                  // something is written as JSON
+	json_done, rec_done: Bits                       // objects that have a function to write them as JSON, and to find a property by its name
+	leaving: bool[+]                                // by node, see `node`: that copy can come back before it is done
+	written: bool[+]                                // by node
+	calls: Bits[+]                                  // by node: which others it calls
+	gives: Value[+]                                 // by copy: what a call of it gives, or of one that is tried before it
+	refused: Map[u8[+], u32]                        // what this writer can't do, and at which line of the program it met that first
+	hand: Hand
+	say: Saying
+	regexes: Map[Regex, u32]                        // the number of the function that matches each
+
+	// The function that is being written
+	c: C
+	f: F
+	params: u32                                     // how many it has
+	solid: bool
+	cur: V                                          // and the operation in it
+	line: u32
+	live: Live                                      // of function `live_of`
+	live_of: F
+	reps: Rep[+]                                    // by value
+	temps: u32
+	leaves: bool                                    // it can come back before it is done
+	handed: bool                                    // it hands over somewhere
+	num_only, signless: bool[+]                     // by value: it is only used as a number, so that undefined can be NaN. A product that can have lost the sign of a zero, which nothing shows
+	facts: Facts
+	roots: u32[+]                                   // by value: its place in the stack of what is kept from the collector, or NONE
+	slots: u32                                      // how many places it has there
+	over: Took[+]                                   // what is known about some values while compiled code does what it does only if that is so
+	eps: Map[V, u32]                                // for a loop over a Map, by where it was opened: where the entries that it is in are kept from the collector
+	tabs: Bits                                      // lists of names that come with the place of each in the object
+	begun: Map[V, bool]                             // the loops over maps that compiled code has begun in this function, so that it has the place: `ep` and `ip`
+	late: Map[V, V[+]]                              // text that is only made later, with its pieces
+	carries: Map[V, Carried]
+	views: V[+]                                     // by value: the first value that is the same typed array, or NONE. Empty if there are none
+	minds: bool                                     // it looks at how often typed arrays have lost something
+	quicks: Quick[+]                                // loops with a second copy that looks at everything once, and which of those is being written, or NONE
+	quick: u32
+	taken: Map[V, Ex]                               // arguments that still have to be looked at, as they came
+	listed: V                                       // the value for `...rest` in a copy that got what is in it one by one, or NONE, and what makes a list of that. Only the interpreter needs it
+	list: Ex
+	goes_on: V[+]                                   // where it goes on, if it is a generator
+	looping: bool                                   // it starts in a loop: `within` are the blocks that it can get to, and `heads` where it can start
+	within: bool[+]
+	heads_of: B[+]
+	tails: Tails
+	handed_rest: V                                  // its `...rest` if all that it does with that is to hand it on, or NONE
+
+	// The current operation
+	again, called: bool                             // the interpreter may have to do it again from its start. It makes a call after which the interpreter may have to go on
+	unwound: Text                                   // where to go when a call comes back unwinding, if not to the place behind this operation
+	last_back: Text                                 // the number of the last call of a callback
+	given: Text                                     // what it gives if the interpreter goes on after it, if that is not `X.result`
+	left: Text                                      // while something is gone over: what comes after the current element, as a list
+	icy: bool                                       // the test in front of it is written and it only reads: a record that is frozen passes as well
+
+fn put_text(edit out: u8[+], texts: u8[], t: Text):
+	match t:
+		None: pass
+		Piece(from, to): out.add_all(texts[from..<to])
+		N(n): out.add_small(n)
+		Var(v):
+			out.add('v')
+			out.add_small(v)
+		Tmp(n):
+			out.add('t')
+			out.add_small(n)
+		To: out.add_all("to")
+fn add_small(edit out: u8[+], n: u32):
+	if n < 10: out.add(u8('0' + n))
+	else: out.add_number(n)
+fn add_c(edit out: u8[+], texts: u8[], with: Text[], t: u8[]):
+	var from = 0
+	var next = 0
+	for c, i in t:
+		if c != '$': continue
+		out.add_all(t[from..<i])
+		put_text(edit out, texts, with[next])
+		next += 1
+		from = i + 1
+	assert next == with.len
+	out.add_all(t[from..<t.len])
+fn w(edit s: Em, with: Text[], t: u8[]):
+	if s.say.speaks: return s.unsaid(t)
+	add_c(edit s.out, s.texts, with, t)
+	s.out.add('\n')
+fn put(edit s: Em, with: Text[], t: u8[]): add_c(edit s.text, s.texts, with, t)
+fn vars(edit s: Em, with: Text[], t: u8[]): add_c(edit s.vars, s.texts, with, t)
+fn protos(edit s: Em, with: Text[], t: u8[]): add_c(edit s.protos, s.texts, with, t)
+fn line(edit s: Em, t: u8[]):
+	if s.say.speaks: return s.unsaid(t)
+	s.out.add_all(t)
+	s.out.add('\n')
+fn e(edit s: Em, with: Text[], t: u8[]) -> Text:        // the same as `fill`, but the parts lie in the list that it adds to
+	let start = s.texts.len
+	var from = 0
+	var next = 0
+	for c, i in t:
+		if c != '$': continue
+		s.texts.add_all(t[from..<i])
+		match with[next]:
+			Piece(a, b): s.texts.add_all(s.texts[a..<b])
+			_: put_text(edit s.texts, [], with[next])
+		next += 1
+		from = i + 1
+	assert next == with.len
+	s.texts.add_all(t[from..<t.len])
+	return Text.Piece(from: start, to: s.texts.len)
+fn t(edit s: Em, x: u8[]) -> Text:
+	let from = s.texts.len
+	s.texts.add_all(x)
+	return Text.Piece(from:, to: s.texts.len)
+fn listed(edit s: Em, l: Text[], between: u8[]) -> Text:
+	let from = s.texts.len
+	for x, i in l:
+		if i > 0: s.texts.add_all(between)
+		match x:
+			Piece(a, b): s.texts.add_all(s.texts[a..<b])
+			_: put_text(edit s.texts, [], x)
+	return Text.Piece(from:, to: s.texts.len)
+fn is_empty(t: Text) -> bool:
+	match t:
+		None: return true
+		Piece(from, to): return from == to
+		_: return false
+
+fn ctype(edit s: Em, r: Rep) -> Text:
+	match r:
+		Z: return s.t("void")
+		I, O, U: return s.t("i64")
+		D, N: return s.t("f64")
+		B: return s.t("bool")
+		R: return s.t("u32")
+		V: return s.t("u64")
+fn mtype(edit s: Em, m: Mem) -> Text:
+	match m:
+		Z: return s.t("u8")
+		I32, H, O, U: return s.t("i32")
+		U32, R, G: return s.t("u32")
+		_: return s.ctype(rep_in(m))
+fn mem_name(edit s: Em, m: Mem) -> Text:                // of the struct with one of these, `struct CI32`
+	match m:
+		Z: return s.t("Z")
+		I32: return s.t("I32")
+		U32: return s.t("U32")
+		I64: return s.t("I64")
+		D: return s.t("D")
+		N: return s.t("N")
+		B: return s.t("B")
+		R: return s.t("R")
+		V: return s.t("V")
+		H: return s.t("H")
+		O: return s.t("O")
+		U: return s.t("U")
+		G: return s.t("G")
+fn gap(edit s: Em, m: Mem) -> Text: return s.t("NO_INT" if m == Mem.H else "2u" if m == Mem.G else "HOLE") // what an array of these has where something is missing
+fn holes(edit s: Em, m: Mem) -> Text: return s.t("holes_h" if m == Mem.H else "holes_g" if m == Mem.G else "holes") // what finds out if it has any
+fn tag(edit s: Em, m: Mem) -> Text:                     // in the names of what works on arrays that hold this
+	match m:
+		Z: return s.t("z")
+		I32: return s.t("i32")
+		U32: return s.t("u32")
+		I64: return s.t("i64")
+		D, N: return s.t("f64")
+		B: return s.t("b")
+		R: return s.t("r")
+		V: return s.t("v")
+		H: return s.t("h")
+		G: return s.t("g")
+		O, U:
+			note "no array holds this"
+			assert false
+			return Text.None
+
+// ---- numbers, as Rust writes them
+
+const NINE: u64 = 1000000000
+fn add_whole(edit to: u8[+], x: f64):                   // `{:.0}`, with every digit
+	if is_nan(x) or abs(x) == inf: return to.add_point(x)
+	if abs(x) < 18446744073709551616: return to.add_fixed(x, 0)
+	if x < 0: to.add('-')
+	var parts: u64[+]                               // nine digits in each, the last ones first
+	var left = bits(x) & 0xfffffffffffff | 1 << 52       // times 2^twos
+	while left > 0:
+		parts.add(left % NINE)
+		left /= NINE
+	var twos = u32(bits(x) >> 52 & 2047) - 1075
+	while twos > 0:
+		let by = min(twos, 30)
+		twos -= by
+		for edit p in parts:
+			let y = (p << by) + left
+			p = y % NINE
+			left = y / NINE
+		if left > 0: parts.add(left)
+		left = 0
+	to.add_number(parts[parts.len - 1])
+	for i in 1..<parts.len:
+		let y = parts[parts.len - 1 - i]
+		var digits9 = NINE / 10
+		while digits9 > 0:
+			to.add('0' + u8(y / digits9 % 10))
+			digits9 /= 10
+fn fewest(x: f64) -> Decimal:                           // the fewest digits that read back as x. Of two that are as near, Rust takes the upper one, and the library the even one
+	let d = shortest(x, false)
+	if d.ten >= 0 or d.ten < -26: return d              // only a number of 18 digits that ends in 5 can lie between two of 17
+	var m = bits(x) & 0xfffffffffffff | 1 << 52
+	var down = 1075 - i32(bits(x) >> 52 & 2047)          // x is m / 2^down
+	while m & 1 == 0:
+		m /= 2
+		down -= 1
+	if down != 1 - d.ten: return d
+	var five = u64(1)                                   // and m * 5^down / 10^down
+	for _ in 0..<down: five *= 5
+	if m > (10 * d.digits + 5) / five or m * five != 10 * d.digits + 5: return d
+	return Decimal(digits: d.digits + 1, ten: d.ten)
+record Digits:                                          // of a number, without zeros at the end. The point is so many of them from the left
+	all: u8[20]
+	from, to: u32
+	point: i32
+fn digits_of(x: f64) -> Digits:                         // x is not 0, infinite or NaN
+	let d = fewest(x)
+	var r = Digits()
+	r.to = 20
+	r.from = digits(edit r.all, d.digits)
+	r.point = d.ten + i32(20 - r.from)
+	while r.to > r.from + 1 and r.all[r.to - 1] == '0': r.to -= 1
+	return r
+fn add_point(edit to: u8[+], x: f64):                   // `{:?}`: with a point or an exponent
+	if is_nan(x): to.add_all("NaN")
+	else if abs(x) == inf: to.add_all("inf" if x > 0 else "-inf")
+	else if x != 0 and (abs(x) < 1e-4 or abs(x) >= 1e16): to.add_exponent(x)
+	else:
+		if bits(x) >> 63 != 0: to.add('-')
+		if is_int(x):
+			to.add_number(i64(abs(x)))
+			to.add_all(".0")
+			return
+		let d = digits_of(x)
+		let many = i32(d.to - d.from)
+		if d.point <= 0:
+			to.add_all("0.")
+			to.add_many(u32(-d.point), '0')
+			to.add_all(d.all[d.from..<d.to])
+		else:
+			assert d.point < many
+			let at = d.from + u32(d.point)
+			to.add_all(d.all[d.from..<at])
+			to.add('.')
+			to.add_all(d.all[at..<d.to])
+fn add_exponent(edit to: u8[+], x: f64):                // `{:e}`
+	if x == 0:
+		to.add_all("0e0")
+		return
+	let d = digits_of(x)
+	if x < 0: to.add('-')
+	to.add(d.all[d.from])
+	if d.to > d.from + 1:
+		to.add('.')
+		to.add_all(d.all[d.from + 1..<d.to])
+	to.add('e')
+	to.add_number(d.point - 1)
+fn as_double(edit s: Em, x: f64) -> Text:                  // a constant in C, which is read back as the same number
+	if is_nan(x): return s.t("(f64)NAN")
+	if abs(x) == inf: return s.t("(f64)INFINITY" if x > 0 else "(-(f64)INFINITY)")
+	if is_minus_zero(x): return s.t("(-0.0)")
+	let from = s.texts.len
+	if is_int(x) and abs(x) < 1e15:
+		if x < 0: s.texts.add('(')
+		s.texts.add_number(i64(x))
+		s.texts.add_all(".0)" if x < 0 else ".0")
+	else:
+		s.texts.add('(')
+		s.texts.add_exponent(x)
+		s.texts.add(')')
+	return Text.Piece(from:, to: s.texts.len)
+law a_number_reads_back_as_the_same(x: f64):
+	if is_nan(x) or abs(x) == inf: return
+	var t: u8[+]
+	t.add_point(x)
+	assert is_read_as(t, x)
+	if not is_minus_zero(x):
+		t.cut(0)
+		t.add_exponent(x)
+		assert is_read_as(t, x)
+	if is_int(x):
+		t.cut(0)
+		t.add_whole(x)
+		assert is_read_as(t, x)
+law a_constant_in_c_is_the_same(x: f64):
+	if is_nan(x) or abs(x) == inf: return
+	var s = Em()
+	let Piece(from, to) = s.as_double(x) else: assert false
+	let own = u32(s.texts[from] == '(')
+	assert is_read_as(s.texts[from + own..<to - own], x)
+fn is_read_as(t: u8[], x: f64) -> bool:
+	let y = to_f64(t) else: return false
+	return bits(y) == bits(x)
+fn cast(x: f64) -> i64:                                 // `x as i64`
+	if is_nan(x): return 0
+	return 0x7fffffffffffffff if x >= 9223372036854775808 else i64(trunc(max(x, -9223372036854775808)))
+fn long(edit s: Em, x: i64) -> Text:
+	let from = s.texts.len
+	s.texts.add_number(x)
+	return Text.Piece(from:, to: s.texts.len)
+fn whole(edit s: Em, x: f64) -> Text:                   // `{:.0}`
+	let from = s.texts.len
+	if is_int(x) and abs(x) <= FAR and not is_minus_zero(x): s.texts.add_number(i64(x))
+	else: s.texts.add_whole(x)
+	return Text.Piece(from:, to: s.texts.len)
+fn point(edit s: Em, x: f64) -> Text:
+	let from = s.texts.len
+	s.texts.add_point(x)
+	return Text.Piece(from:, to: s.texts.len)
+
+// ---- the current function
+
+fn refuse(edit s: Em, what: u8[]):                      // goes on, but in the end there will be no program
+	if not s.refused.has(what): s.refused.set(copy(what), s.line)
+fn tmp(edit s: Em) -> Text:
+	s.temps += 1
+	return Text.Tmp(s.temps)
+fn hold(edit s: Em, x: Ex) -> Ex:                       // puts it into a variable, so that it can be used more than once
+	if s.say.speaks: return s.say_hold(x)
+	if x.rep == Rep.Z: return x
+	let t = s.tmp()
+	s.w([s.ctype(x.rep), t, x.e], "$ $ = $;")
+	return Ex(e: t, rep: x.rep, is: x.is)
+fn rep(s: Em, a: Value) -> Rep: return s.laid.rep(s.an, a)
+fn mem(s: Em, a: Value) -> Mem: return s.laid.mem(s.an, a)
+fn str_const(edit s: Em, n: Name) -> u32:               // where a text lies in the heap
+	if n < s.str_at.len and s.str_at[n] != 0: return s.str_at[n]
+	read t = s.an.names.texts.entries[n].key
+	var at = 0
+	if starts_with(t, SYMBOL):
+		let o = to_u64(t[SYMBOL.len..<t.len]) else: 0
+		at = s.obj_const(u32(o))
+	else: at = s.hand.code.image.text(t)
+	s.str_at.add_many(max(n + 1, s.str_at.len) - s.str_at.len, 0)
+	s.str_at[n] = at
+	return at
+fn obj_const(edit s: Em, o: O) -> u32:                  // and an object that is always there
+	if o < s.consts.len and s.consts[o] != 0: return s.consts[o]
+	let named = s.described.get_or(o, NONE)
+	let text = s.str_const(named) if named != NONE else 0
+	let at = s.hand.code.image.cell(o + KIND0, text)
+	s.consts.add_many(max(o + 1, s.consts.len) - s.consts.len, 0)
+	s.consts[o] = at
+	return at
+const KIND0 = 64                                        // the headers of a program's own kinds of object start here, as in vm/hand.h

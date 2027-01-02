@@ -1,0 +1,1175 @@
+// Objects of every kind: where each keeps what it has, how a property is found, read and written, and what others remember about that.
+//
+// **Kinds.** A header leads to a `Kind`. There are three sorts of objects:
+//   A dictionary, G_OBJ to G_EXTRA, has all its properties in a table (dict.lsr).
+//   One of a compiled program (`mine`) has a layout, and a place for each property (`Slot`). `loosened` makes a general one of it, which can lie somewhere else then.
+//   Any other, a list, a function, a Map, has fields for what its kind has, and a dictionary beside it, its extras, once somebody hangs something on it.
+//
+// **Nothing here runs the program by surprise.** `find_own` looks for a property of an object and runs nothing. Two things it leaves to whoever asks: a proxy, and
+// the `stack` of an error whose text isn't made yet. All else that may run something gives `or Thrown`: getters, setters, what turns a value into a number.
+//
+// **What others remember.** Compiled code and the interpreter keep where they found a property, as long as `epoch` stays (`Place`). A dictionary says with F_PROTO that
+// something inherits from it, and with F_REALM that compiled code relies on it. Whoever changes one of those calls `changed` or `changed_at`.
+use cage
+use heap
+use dict
+use props
+use forms
+use loop
+use maps
+use rows
+use runtime
+use calls
+use names
+use world as realm
+use iter as i
+use big
+use kept
+use joining
+use elements
+use defining
+use methods
+use errors
+use values
+use digits
+use layouts
+use fits
+use orders
+use loosen
+use classes
+use places
+use proxies
+use sums
+
+// ---- What lies where
+record List: hdr, len, cap, data: u32                   // struct Arr. If it has extras, `cap` leads to those, and their `slot` says how much room there is
+record Regexp: hdr, props, src, flags: u32, last: u64, prog, fixed: u32
+record Proxied: hdr, what, target, handler, props, _: u32
+record View: hdr, len, data, of, props, _: u32          // a typed array or a DataView. That of a compiled program has only the first three
+record Pair: hdr, flags, get, set: u32                  // of an accessor, 0 for none. flags: only where it lies in a layout, as there is no entry to say them
+record Spot: at: u32, slot: Slot                         // a place that a layout has for a property, and its number, or NONE
+
+const PLAIN: u8 = 1                                     // `form` of a list with values of 64 bits, and of one that has extras too
+const EXTRA: u8 = 2
+const TABLE: u8 = 3                                     // of a Map that a compiled program has made and that can hold anything now
+const P_ERR: u32 = 0xfffffffe                           // `id` of a layout: the prototype is that of errors, there is none, and else 0 for that of all objects or one more than the class
+const P_BARE: u32 = 0xffffffff
+const S_ARROW = 1                                       // what sort of function: hand.h
+const S_METHOD = 2
+const S_GEN = 16
+const X_LENRO: u32 = 0x10000000                         // in `inner` of a dictionary: the `length` of the list is read-only, all is sealed, all is frozen
+const X_SEALED: u32 = 0x20000000
+const X_FROZEN: u32 = 0x40000000
+const STACK: u64 = TAGR | T_stack
+const LENGTH: u64 = TAGR | T_length
+const NAME: u64 = TAGR | T_name
+const PROTOTYPE: u64 = TAGR | T_prototype
+
+inline fn is_index(key: u64) -> bool: return key >> 48 == 0xfffd
+inline fn flag(f: u32) -> u64: return u64(f) << 32
+inline fn flags_of(key: u64) -> u32: return u32(key >> 32) & 15
+inline fn head(m: Cage, r: u32) -> u32: return low(m.h, r, 0) & 0xfffff
+inline fn what_at(m: Cage, r: u32) -> u8: return m.kinds[head(m, r)].what
+inline fn is_mine(m: Cage, r: u32) -> bool: return m.kinds[head(m, r)].mine != 0
+inline fn is_list(what: u8) -> bool: return what == K_ARR or what == K_ROW
+inline fn general(m: Cage, r: u32) -> bool: return dictionary(low(m.h, r, 0))
+inline fn entry(heap: Heap, d, i: u32) -> Ent: return heap.b[high_of(heap, d, 1) +% i *% 16..+16] as Ent
+inline fn proto_word(heap: Heap, d: u32) -> u32: return high_of(heap, d, 2)      // the prototype, with F_NOEXT, F_PROTO and F_REALM
+inline fn names_symbol(m: Cage, key: u64) -> bool: return not is_index(key) and low(m.h, at_of(key), 0) > 1
+inline fn is_builtin(edit m: Cage, i, r: u32) -> bool: return r == led_if(edit m, built(m.h, i))
+inline fn hides(m: Cage, key: u64) -> bool:             // whether a key is a private name, which nobody sees
+	if is_index(key): return false
+	let t = at_of(key)
+	return low(m.h, t, 0) < 2 and hides_text(m, t)
+inline fn hides_text(m: Cage, t: u32) -> bool: return high_of(m.h, t, 0) != 0 and m.h.b[chars_at(m.h, t)] -% 1 < 2 and s_private_tail(m, t)       // the same for a text
+
+// What only C can say.
+extern fn ask_static(m: Cage, at: u32) -> u64: quiet    // a static property, which lies in a variable of C
+extern fn ask_set_static(edit m: Cage, at: u32, x: u64): quiet
+extern fn ask_listed(m: Cage, which, name: u32) -> plain u32: quiet     // 0 if the program has no such list of names, 2 if this one is in there, else 1
+extern fn ask_late(m: Cage, r, name: u32) -> plain u32: quiet   // whether a class of the program gets this name later: 0 no, 1 only as a value, 2 as anything
+extern fn ask_record(edit m: Cage, what, r: u32, key: u64): quiet       // for a training run
+const TAKEN = 0                                         // for ask_listed: global names that compiled code takes for what they are, names of enumerations, and what the program may put on built-in objects
+const ENUMS = 1
+const ADDED = 2
+
+// ---- The places of a layout
+
+// Where objects with this header have the property.
+inline fn spot(edit m: Cage, h: u32, key: u64) -> Spot:
+	let at = place_of(edit m, h, key)
+	return Spot(at:, slot: slot_there(m.h, at) if at != NONE else Slot())
+inline fn slot_value(heap: Heap, r: u32, s: Slot) -> u64: return stored(heap, r +% s.off, s.mem, s.known)
+inline fn is_pair(heap: Heap, s: Slot, x: u64) -> bool: return s.absent & 4 != 0 and is_obj(x) and at_of(x) > 1 and low(heap, at_of(x), 0) == G_PAIR
+inline fn has_slot(heap: Heap, r: u32, s: Slot, x: u64) -> bool:        // x: what stands there. A pair says no
+	if is_pair(heap, s, x): return false
+	return heap.b[r +% s.rank] != 0 if s.rank != 0 else s.absent == 0 or x != UNDEFINED
+inline fn lay_down(edit heap: Heap, at: u64, mem: u8, x: u64):
+	if mem != 0: lay(edit heap, at, shift(mem), cell(mem, x))
+fn slot_put(edit m: Cage, r: u32, s: Slot, x: u64):     // also a new one
+	lay_down(edit m.h, u64(r) + u64(s.off), s.mem, x)
+	if s.rank == 0 or m.h.b[r +% s.rank] != 0: return
+	if high_of(m.h, r, 0) >= 255: ranks_again(edit m, r)
+	edit n = m.h.b[r +% 4..+4] as u32
+	n +%= 1
+	m.h.b[r +% s.rank] = u8(n & 255)
+// Whether a place can have this value, from now on also if it is the first one that it doesn't expect: some copies of functions end then, and the object stays as it is.
+fn takes(edit m: Cage, mine: u8, x: u64, plain fit: u32) -> bool:
+	if it_fits(edit m, x, fit): return true
+	read run = m.h.b[RUN..+248] as Run
+	return mine == 3 and run.cracked == 0 and fits_first(edit m, x, fit)
+inline fn slot_takes(edit m: Cage, mine: u8, s: Slot, x: u64) -> bool:
+	return (s.absent & 3 != 1 or x != UNDEFINED) and takes(edit m, mine, x, s.fit)
+
+// ---- Dictionaries, and what else is made here
+
+fn table_new(edit m: Cage, hdr, proto, plain cap: u32) -> u32:
+	let d = room(edit m, 32 + map_bytes(cap))
+	m.h.b[d..+32] as u32[8] = [hdr, 0, cap, d +% 32, 0, proto, 0, cap]
+	return d
+pub fn s_obj_new(edit m: Cage, hdr, proto, plain n: u32) -> u32: return table_new(edit m, hdr, proto, cap_for(n))
+pub fn s_obj_of(edit m: Cage, hdr, proto, plain n: u32) -> u32: return table_new(edit m, hdr, proto, n)       // if it isn't expected to get more than n properties
+pub fn s_d_add(edit m: Cage, d: u32, key, x: u64):      // a property that isn't there yet. key: with its flags
+	prop_add(edit m, d, key, x)
+	if key & ~FLAGS == symbol(m, SY_HASINSTANCE): instance_added(edit m)
+fn instance_added(edit m: Cage):                        // what `instanceof` remembers depends on there being none of these
+	raise(edit m)
+	if started(m): m.kept.objects.has_instance = 1
+pub fn s_d_put(edit m: Cage, d: u32, key, x: u64):
+	let i = prop_find(m, d, key & ~FLAGS)
+	if i < 0: return s_d_add(edit m, d, key, x)
+	edit e = m.h.b[high_of(m.h, d, 1) +% u32(i) *% 16..+16] as Ent
+	e.key = key
+	e.val = x
+pub fn s_d_drop(edit m: Cage, d, i: u32): taken_out(edit m.h, d, i)
+fn taken_out(edit heap: Heap, d, i: u32):
+	edit o = heap.b[d..+32] as Dict
+	o.live -%= 1
+	if o.cap <= 8 and i +% 1 == o.len: o.len = i
+	heap.b[high_of(heap, d, 1) +% i *% 16..+16] as Ent = Ent(key: HOLE, val: UNDEFINED)
+inline fn function_in(x: u64) -> u32: return at_of(x) if is_obj(x) and at_of(x) > 1 else 0
+pub fn s_pair_new(edit m: Cage, get, set: u64) -> u32:
+	let r = room(edit m, 16)
+	m.h.b[r..+16] as u32[4] = [G_PAIR, 0, function_in(get), function_in(set)]
+	return r
+pub fn s_cell_new(edit m: Cage, x: u64) -> u32:
+	let r = room(edit m, 16)
+	m.h.b[r..+16] as u64[2] = [G_CELL, x]
+	return r
+fn index_text(edit m: Cage, plain i: u32) -> u32:       // a number as a name
+	if i < 10: return CHARS +% (i +% '0') *% 16
+	let n = width_of(i)
+	let t = room(edit m, 8 + up8(n))
+	m.h.b[t +% 4..+4] as u32 = n
+	let _ = digits_before(edit m.h, u64(t) + 8 + u64(n), i)
+	return t
+inline fn unit_text(edit m: Cage, s, plain i: u32) -> u64:      // character i as a text
+	let c = text_unit(m, s, i)
+	return text_at(CHARS +% c *% 16) if c < 256 else text_at(new_text16(edit m, [u16(c)]))
+
+// ---- Extras, and prototypes
+
+// Where the dictionary beside an object stands in it, by its header. 0: such an object has none. 1: extras_far knows. An iterator has no room for it, as loops know where everything lies in one.
+const EXTRAS_AT: u8[64] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 8, 8, 4, 1, 0, 20, 20, 20, 20, 0, 0, 0, 0, 0, 4, 0, 16, 0, 0, 0, 0, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 0, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+inline fn extras_at(m: Cage, r: u32) -> u32:            // the place of the field, or 0
+	let h = head(m, r)
+	if guess(h >= KIND0): return extras_far(m, r, h)
+	let at = EXTRAS_AT[h]
+	if guess(at == 1): return extras_far(m, r, h)
+	return r +% at if at != 0 else 0
+fn extras_far(m: Cage, r, plain h: u32) -> u32:
+	if h >= KIND0:
+		let form = m.kinds[h & 0xfffff].form
+		return r +% 8 if form == EXTRA else r +% 20 if form == TABLE else 0
+	if h == G_BOUND: return r +% 8
+	var place = 0                                       // in a WeakMap from iterators to dictionaries
+	let t = Table(at: m.kept.objects.it_props)
+	return dict(m.h, t).data.at +% locate_same(m.h, t, text_at(r), edit place) *% 16 +% 8
+// The same for whoever looks at what is in there: the name of a bound function is put together when somebody does so for the first time (methods.lsr).
+inline fn extras_seen(edit m: Cage, r: u32) -> u32:
+	let h = head(m, r)
+	if guess(h >= KIND0): return extras_far(m, r, h)
+	let at = EXTRAS_AT[h]
+	if guess(at == 1): return extras_seen_far(edit m, r, h)
+	return r +% at if at != 0 else 0
+fn extras_seen_far(edit m: Cage, r, plain h: u32) -> u32:
+	if h == G_BOUND and low(m.h, low(m.h, r, 1), 3) & PREFIX != 0: s_bound_name(edit m, low(m.h, r, 1))
+	return extras_far(m, r, h)
+pub fn s_extras_at(edit m: Cage, r: u32) -> u32: return extras_seen(edit m, r)
+// The dictionary with what an object has beside its fields: itself if it is one, and 0 if there is none yet.
+inline fn table_of_own(edit m: Cage, r: u32) -> u32:
+	if general(m, r): return r
+	let at = extras_seen(edit m, r)
+	return (low(m.h, at, 0) if at != 0 else 0) held by r
+
+fn default_proto(edit m: Cage, r: u32) -> u32:          // the reference that everyone has
+	let h = head(m, r)
+	read k = m.kinds[h]
+	let what = k.what
+	let sub = k.sub
+	var which = I_OBJECT
+	match what:
+		K_TEXT: which = I_STRING
+		K_ARR, K_ROW: which = I_ARRAY
+		K_FUNC:
+			match function_of(m, r).sort & (S_GEN | realm_S_ASYNC):
+				0: which = I_FUNCTION
+				S_GEN: which = I_GENFUNCTION
+				realm_S_ASYNC: which = I_ASYNCFUNCTION
+				_: which = I_ASYNCGENFUNCTION
+		K_NATIVE, K_BOUND, K_CLASS: which = I_FUNCTION
+		K_MAP: which = I_WEAKMAP if h == G_WMAP else I_MAP
+		K_SET: which = I_WEAKSET if h == G_WSET else I_SET
+		K_IT: which = I_SETIT if what_at(m, high_of(m.h, r, 0)) == K_SET else I_MAPIT
+		K_AIT: which = I_STRINGIT if over_text(m, r) else I_ARRAYIT
+		K_TA: which = I_TA0 + sub
+		K_VIEW: which = I_VIEW
+		K_BUF: which = I_BUFFER
+		K_RE: which = I_REGEXP
+		K_SYM: which = I_SYMBOL
+		K_BIG: which = I_BIGINT
+		_: pass
+	return built(m.h, which)
+inline fn over_text(m: Cage, r: u32) -> bool: return high_of(m.h, r, 0) & 15 == 3
+inline fn fn_at(m: Cage, n: u32) -> Fn: return m.h.b[FN +% n *% 64..+64] as Fn
+inline fn function_of(m: Cage, r: u32) -> Fn:           // of a K_FUNC of either sort
+	read k = m.kinds[head(m, r)]
+	return fn_at(m, k.id if k.mine != 0 else high_of(m.h, r, 0))
+// Iterators over texts and over sets have the headers of those over lists and maps, but other prototypes.
+pub fn s_other_proto(m: Cage, r: u32) -> bool:
+	let what = what_at(m, r)
+	return what == K_AIT and over_text(m, r) or what == K_IT and what_at(m, high_of(m.h, r, 0)) == K_SET
+
+pub fn s_proto_of(edit m: Cage, r: u32) -> u32: return above_of(edit m, r)
+// The prototype of an object, where that is now, or 0. A proxy has none here: who asks has to look for one first.
+inline fn above_of(edit m: Cage, r: u32) -> u32:
+	let p = (proto_word(m.h, r) & 0xfffffff8 if general(m, r) else above_far(edit m, r)) held by r
+	return (led_if(edit m, p) if p != 0 else 0) held by r
+fn above_far(edit m: Cage, r: u32) -> u32:
+	ships
+	let h = head(m, r)
+	let k = m.kinds[h]
+	if k.form == FORMED: return at_of(k.known) held by m
+	if k.mine != 0:
+		if k.what == K_REC or k.what == K_DICT or k.what == K_ICE:
+			if k.what == K_ICE and k.row == 3: return built(m.h, I_ARRAY)
+			return proto_by_id(edit m, k.id)
+		if k.what == K_CLASS:
+			let up = above_class(m, k.id)
+			return class_there(m, up).cell if up != NONE else built(m.h, I_FUNCTION)
+	else if k.what == K_PROXY: return 0
+	let at = extras_at(m, r)
+	let d = low(m.h, at, 0) if at != 0 else 0
+	return proto_word(m.h, d) & 0xfffffff8 if d != 0 else default_proto(edit m, r)
+
+// The dictionary beside an object, which is made if it isn't there yet. For functions it begins with what each of them has. 0: this kind can't have one.
+pub fn s_extras(edit m: Cage, r: u32) -> u32: return extras(edit m, r)
+inline fn extras(edit m: Cage, r: u32) -> u32: return r if general(m, r) else extras_made(edit m, r)
+fn extras_made(edit m: Cage, r0: u32) -> u32:
+	ships
+	let r = loosened(edit m, r0) if is_mine(m, r0) else r0
+	if general(m, r): return r
+	let h = head(m, r)
+	if m.kinds[h].form == PLAIN:
+		let d = table_new(edit m, G_EXTRA, built(m.h, I_ARRAY), 4)
+		edit l = m.h.b[r..+16] as List
+		m.h.b[d +% 24..+4] as u32 = l.cap
+		l.cap = d
+		l.hdr = G_ARRX if h == G_ARR else h + m.kept.layouts.kinds
+		return d
+	let at = extras_seen(edit m, r)
+	if at == 0: return iterator_extras(edit m, r) if m.kinds[h].what == K_IT or m.kinds[h].what == K_AIT else 0
+	let had = low(m.h, at, 0) held by r
+	if had != 0: return had
+	let proto = default_proto(edit m, r)
+	let d = table_new(edit m, G_EXTRA, proto, 4)
+	m.h.b[at..+4] as u32 = d
+	if h == G_FUNC:
+		let f = fn_at(m, high_of(m.h, r, 0))
+		prop_add(edit m, d, LENGTH | flag(F_RO | F_HID), bits(f64(f.length)))
+		prop_add(edit m, d, NAME | flag(F_RO | F_HID), text_at(f.name))
+		if f.sort & S_GEN != 0 or constructs(f.sort):
+			let generator = f.sort & S_GEN != 0
+			let p = table_new(edit m, G_OBJ, built(m.h, I_OBJECT if not generator else I_ASYNCGENERATOR if f.sort & realm_S_ASYNC != 0 else I_GENERATOR), 4)
+			if not generator: prop_add(edit m, p, text_at(T_constructor) | flag(F_HID), text_at(r))
+			prop_add(edit m, d, PROTOTYPE | flag(F_HID | F_FIX), text_at(p))
+	if h == G_NATIVE:
+		let fixed: u32 = F_FIX if stays(m, r) else 0
+		if fixed != 0: m.h.b[d +% 20..+4] as u32 = proto | F_NOEXT
+		prop_add(edit m, d, LENGTH | flag(F_RO | F_HID | fixed), bits(f64(ask_native_length(m, r))))
+		prop_add(edit m, d, NAME | flag(F_RO | F_HID | fixed), text_at(ask_native_name(edit m, r)))
+	return d
+inline fn constructs(sort: u32) -> bool: return sort & (S_ARROW | S_METHOD | S_CLASS | realm_S_ASYNC | S_GEN) == 0    // whether a function has a `prototype` to begin with
+inline fn stays(m: Cage, r: u32) -> bool:               // what is built in, if the policy says that it stays as it is
+	read run = m.h.b[RUN..+248] as Run
+	return r -% run.first < run.walled
+extern fn ask_native_length(m: Cage, r: u32) -> i32: quiet
+extern fn ask_native_name(edit m: Cage, r: u32) -> u32: quiet
+fn iterator_extras(edit m: Cage, r: u32) -> u32:        // it gets another header, so that whoever goes by that sees that there is more
+	ships
+	if m.kept.objects.it_props == 0: m.kept.objects.it_props = map_new(edit m, G_WMAP, 8).at
+	let d = table_new(edit m, G_EXTRA, default_proto(edit m, r), 4)
+	add(edit m, Table(at: m.kept.objects.it_props), text_at(r), text_at(d))
+	read k = m.kinds[head(m, r)]
+	m.h.b[r..+4] as u32 = G_AITX if k.what == K_AIT else G_ITX0 + k.sub
+	return d
+
+// The `prototype` of a function that was there from the start, once somebody only looks: then it keeps its form. Any other gets extras, as it can go away again.
+fn function_proto(m: Cage, r: u32) -> u32:              // 0 if nobody has looked yet
+	let t = Table(at: m.kept.objects.protos)
+	if t.at == 0: return 0
+	var place = 0
+	let i = locate_same(m.h, t, text_at(r), edit place)
+	return (at_of(entry_in(m.h, t, i).val) if i != NONE else 0) held by m
+pub fn s_fn_proto(m: Cage, r: u32) -> u32: return function_proto(m, r)
+fn function_proto_made(edit m: Cage, r: u32) -> u32:
+	ships
+	let had = function_proto(m, r)
+	if had != 0: return had
+	let p = table_new(edit m, G_OBJ, built(m.h, I_OBJECT), 4)
+	prop_add(edit m, p, text_at(T_constructor) | flag(F_HID), text_at(r))
+	if m.kept.objects.protos == 0: m.kept.objects.protos = map_new(edit m, G_MAP, 8).at
+	add(edit m, Table(at: m.kept.objects.protos), text_at(r), text_at(p))
+	return p
+// `prototype` of a function that has extras: it stands third there. HOLE if that isn't where it is.
+pub fn s_proto_here(edit m: Cage, f: u64) -> u64:
+	let r = body(edit m, f)
+	let h = low(m.h, r, 0)
+	if r == 0 or h != G_FUNC and h != G_NATIVE: return HOLE
+	let d = low(m.h, extras_at(m, r), 0)
+	if d == 0 or high_of(m.h, d, 0) <= 2: return HOLE
+	let e = entry(m.h, d, 2)
+	return e.val if e.key & ONCE == PROTOTYPE else HOLE
+
+// An object that is about to be the prototype of something. What is found through it is remembered until it changes.
+pub fn s_as_proto(edit m: Cage, p: u32): is_inherited(edit m, p)
+fn is_inherited(edit m: Cage, p: u32):
+	if p == 0: return
+	let d = extras(edit m, led_if(edit m, p))
+	if d == 0: return
+	edit w = m.h.b[d +% 20..+4] as u32
+	w |= F_PROTO
+inline fn has_say(edit heap: Heap): heap.b[realm_WAYS +% i_ABOVE] = 1     // `above` in World: something above an object can have a say when it is written to
+fn rules_above(edit m: Cage, p: u32) -> bool:           // whether p or what is above it has a setter or something read-only. What is built in doesn't count, as long as nobody changes it
+	var q = led_if(edit m, p) if p != 0 else 0
+	while q != 0:
+		if what_at(m, q) == K_PROXY: return true
+		let d = extras(edit m, q)
+		if d == 0: return true
+		if proto_word(m.h, d) & F_REALM == 0:
+			for i in 0..<high_of(m.h, d, 0):
+				let key = entry(m.h, d, i).key
+				if key != HOLE and key & flag(F_ACC | F_RO) != 0: return true
+		q = above_of(edit m, q)
+	return false
+// Gives an object another prototype, 0 for none. false if that isn't allowed. p: the reference that everyone has.
+fn give_above(edit m: Cage, v: u64, p: u32, calm: bool) -> bool or Thrown:     // calm: a circle is no error, but false like the rest
+	let r0 = body(edit m, v) held by v
+	if what_at(m, r0) == K_PROXY: return try proxy_give(edit m, r0, p, calm)
+	let r = (loosened(edit m, r0) if is_mine(m, r0) else r0) held by v
+	if what_at(m, r) == K_RE: breaks(edit m)
+	let d = extras(edit m, r) held by v
+	if d == 0:
+		ask_lacks(edit m, "changing the prototype of this kind of object")
+		return false
+	let was = proto_word(m.h, d)
+	if was & 0xfffffff8 == p: return true
+	read run = m.h.b[RUN..+248] as Run
+	if was & F_NOEXT != 0 or is_builtin(edit m, I_OBJECT, r) or run.lock != 0 and is_builtin(edit m, I_GLOBAL, r): return false
+	var q = led_if(edit m, p) if p != 0 else 0
+	while q != 0:
+		if q == r: return false if calm else fail(edit m, "TypeError: Cyclic __proto__ value")
+		if what_at(m, q) == K_PROXY: break
+		q = above_of(edit m, q)
+	is_inherited(edit m, p)
+	if proto_word(m.h, d) & (F_PROTO | F_REALM) != 0 and rules_above(edit m, p): has_say(edit m.h)
+	if is_builtin(edit m, I_ARRAY, r): shows_through(edit m)
+	changed(edit m, r)
+	if callable(m, v): raise(edit m)                    // `instanceof` remembers what a function answers, and the new prototype can have a Symbol.hasInstance
+	m.h.b[d +% 20..+4] as u32 = p | proto_word(m.h, d) & 7
+	return true
+
+// ---- What others remember
+
+inline fn raise(edit m: Cage):
+	edit e = m.h.b[WORLD +% 16..+4] as u32
+	e +%= 1
+inline fn shows_through(edit m: Cage):                  // an empty place of a list may have something now: `odd` in World
+	m.h.b[WORLD +% 32..+4] as u32 = 1
+	breaks(edit m)
+fn stops_growing(edit m: Cage, r: u32):                 // the program has changed a method of texts: from now on something may hold a text that it is called on
+	let p = built(m.h, I_STRING)
+	if p != 0 and (r == p or r == led_if(edit m, p)): no_room_at_all(edit m)
+pub fn s_changed(edit m: Cage, r: u32): changed(edit m, r)
+fn changed(edit m: Cage, r: u32):                       // something about an object
+	stops_growing(edit m, r)
+	let d = table_of_own(edit m, r)
+	let says = proto_word(m.h, d) & (F_PROTO | F_REALM) if d != 0 else 0
+	if says == 0: return
+	raise(edit m)
+	if says & F_REALM != 0: breaks(edit m)
+// One property of a dictionary has. Most of those of the global object are nothing that compiled code relies on.
+fn changed_at(edit m: Cage, r: u32, key: u64):
+	let says = proto_word(m.h, r)
+	ask_record(edit m, 0, r, key)
+	if says & (F_PROTO | F_REALM) == 0: return          // nothing inherits from it, and it isn't built in
+	stops_growing(edit m, r)
+	let i = prop_find(m, r, key)
+	let ruled = i >= 0 and entry(m.h, r, u32(i)).key & flag(F_ACC | F_RO) != 0
+	if ruled: has_say(edit m.h)
+	let name = at_of(key) if not is_index(key) and low(m.h, at_of(key), 0) < 2 else 0
+	let global = is_builtin(edit m, I_GLOBAL, r)
+	let compiled = ask_listed(m, TAKEN, 0) != 0
+	if compiled and is_builtin(edit m, I_CONSOLE, r) and ask_listed(m, TAKEN, 0xffffffff) == 1: return raise(edit m)
+	let usual = is_builtin(edit m, I_OBJECT, r)
+	// Setting one of those in the object of an enumeration would do something else then than the compiler has taken it to do.
+	if usual and name != 0 and ask_listed(m, ENUMS, name) == 2: ask_lacks(edit m, "a property of Object.prototype with a name that an enumeration has")
+	if says & F_REALM != 0 and not usual and not global and name != 0 and ask_listed(m, ADDED, name) == 2: return raise(edit m)        // compiled code always asks for these
+	// No compiled code knows a symbol of the program on a built-in object that nothing of the program inherits from.
+	if compiled and names_symbol(m, key) and (is_builtin(edit m, I_PROMISE, r) or is_builtin(edit m, I_MAP, r) or is_builtin(edit m, I_SET, r) or is_builtin(edit m, I_WEAKMAP, r) or is_builtin(edit m, I_WEAKSET, r)):
+		var ours = false
+		for j in 0..<SY_COUNT: ours = ours or symbol(m, j) == key
+		if not ours: return raise(edit m)
+	if compiled and global and says & F_PROTO == 0 and (is_index(key) or ask_listed(m, TAKEN, at_of(key)) == 1): return raise(edit m)
+	if says & F_REALM != 0 and not is_index(key):
+		// Compiled code only knows the symbols that have a kind of their own. Any other can be one of those that have no entry.
+		let late = ask_late(m, r, 0 if name == 0 and not is_mine(m, at_of(key)) else at_of(key))
+		if late == 2 or late == 1 and not ruled: return raise(edit m)
+	if not old_changed(edit m, r, key): changed(edit m, r)
+// A property that was there has got another value.
+fn changed_value(edit m: Cage, r: u32, key: u64):
+	if is_builtin(edit m, I_GLOBAL, r) and not is_index(key) and low(m.h, at_of(key), 0) < 2 and free_name(edit m, at_of(key)): return
+	changed_at(edit m, r, key)
+// A name of the global object that compiled code hasn't taken for what it is at the start. Nothing remembers its value.
+pub fn s_free_name(edit m: Cage, name: u32) -> bool: return free_name(edit m, name)
+fn free_name(edit m: Cage, name: u32) -> bool:
+	if name >= m.gc.low: return false
+	let g = led_if(edit m, built(m.h, I_GLOBAL))
+	if proto_word(m.h, g) & F_PROTO != 0: return false
+	let plain i = name >> 3 & 63
+	if m.kept.objects.free[i].name != name:
+		let listed = ask_listed(m, TAKEN, name)
+		if listed == 0: return false
+		m.kept.objects.free[i] = Free(name: name held by m, is_free: u32(listed == 1))
+	return m.kept.objects.free[i].is_free != 0
+
+// ---- One property of an object
+
+sum Found: None, One, Later                             // Later: a proxy, or the `stack` of an error whose text isn't made yet
+
+inline fn gives(edit p: Own, x: u64, plain flags: u32) -> Found:
+	p = Own(val: x, get: 0, set: 0, flags:)
+	return Found.One
+fn from_table(m: Cage, d: u32, key: u64, edit p: Own) -> bool:
+	let i = prop_find(m, d, key)
+	if i < 0: return false
+	from_entry(m, entry(m.h, d, u32(i)), edit p)
+	return true
+inline fn from_entry(m: Cage, e: Ent, edit p: Own):
+	let flags = flags_of(e.key)
+	if guess(flags & F_ACC != 0):
+		read a = m.h.b[at_of(e.val)..+16] as Pair
+		p = Own(val: UNDEFINED, get: a.get, set: a.set, flags:)
+	else: p = Own(val: e.val, get: 0, set: 0, flags:)
+inline fn stack_apart(m: Cage, d: u32) -> bool:         // the `stack` of an error is worked out from the line behind `slot`, until somebody writes to it
+	return low(m.h, d, 0) == G_ERROR and low(m.h, d, 3) != 0 and word(m.h, low(m.h, d, 3), 1) != HOLE
+fn from_text(edit m: Cage, s: u32, key: u64, edit p: Own) -> Found:
+	let n = count_of(m, s)
+	if is_index(key): return gives(edit p, unit_text(edit m, s, at_of(key)), F_RO | F_FIX) if at_of(key) < n else Found.None
+	return gives(edit p, bits(f64(n)), F_RO | F_HID | F_FIX) if key == LENGTH else Found.None
+inline fn text_in_box(m: Cage, d: u32) -> u32:          // of `new String(…)`, or 0
+	if low(m.h, d, 0) != G_BOX: return 0
+	let x = unboxed(m, d)
+	return (at_of(x) if is_text(m, x) else 0) held by d
+
+// What an object has itself under this name. It runs nothing. A function of a compiled program can have another form afterwards.
+fn find_own(edit m: Cage, r: u32, key: u64, edit p: Own) -> Found:
+	let d = r if general(m, r) else 0
+	if d == 0: return find_special(edit m, r, key, edit p)
+	return find_in(edit m, r, key, edit p)
+fn find_in(edit m: Cage, d: u32, key: u64, edit p: Own) -> Found:       // d: a dictionary, or the extras of something
+	let i = prop_find(m, d, key)
+	if i >= 0:
+		from_entry(m, entry(m.h, d, u32(i)), edit p)
+		return Found.One
+	if head(m, d) -% G_ERROR > G_BOX - G_ERROR: return Found.None
+	let s = text_in_box(m, d)
+	if s != 0: return from_text(edit m, s, key, edit p)
+	return Found.Later if key == STACK and stack_apart(m, d) else Found.None
+fn find_special(edit m: Cage, r: u32, key: u64, edit p: Own) -> Found:
+	let h = head(m, r)
+	let k = m.kinds[h]
+	match k.what:
+		K_REC:
+			let s = spot(edit m, h, key)
+			if s.at == NONE: return Found.Later if k.id == P_ERR and key == STACK else Found.None
+			let x = slot_value(m.h, r, s.slot)
+			if is_pair(m.h, s.slot, x):
+				read a = m.h.b[at_of(x)..+16] as Pair
+				p = Own(val: UNDEFINED, get: a.get, set: a.set, flags: a.flags)
+				return Found.One
+			return gives(edit p, x, F_HID if k.id == P_ERR and key == text_at(T_message) else 0) if has_slot(m.h, r, s.slot, x) else Found.None
+		K_ARR, K_ROW:
+			if is_index(key):
+				if at_of(key) < list_long_as(m, r):
+					let x = element_here(m, r, at_of(key))
+					if x != HOLE: return gives(edit p, x, ruled_elements(m, r))
+			else if key == LENGTH: return gives(edit p, bits(f64(list_long_as(m, r))), F_HID | F_FIX | (F_RO if k.form == EXTRA and high_of(m.h, low(m.h, r, 1), 3) & X_LENRO != 0 else 0))
+			return find_in(edit m, low(m.h, r, 1), key, edit p) if k.form == EXTRA else Found.None
+		K_DICT:                                             // of a compiled program: it goes by the text, and has no flags
+			let i = own_name(edit m, r, key)
+			return gives(edit p, entry(m.h, r, i).val, 0) if i != NONE else Found.None
+		K_ICE:                                              // a frozen record, dictionary or list, where it was
+			if k.row == 3:
+				if key == LENGTH: return gives(edit p, bits(f64(high_of(m.h, r, 0))), F_HID | F_FIX | F_RO)
+				if not is_index(key) or at_of(key) >= high_of(m.h, r, 0): return Found.None
+				let x = element_here(m, r, at_of(key))
+				return gives(edit p, x, F_RO | F_FIX) if x != HOLE else Found.None
+			if m.kinds[was_kind(m, head(m, r)) & 0xfffff].what == K_DICT:
+				let i = own_name(edit m, r, key)
+				return gives(edit p, entry(m.h, r, i).val, F_RO | F_FIX) if i != NONE else Found.None
+			let s = spot(edit m, h, key)
+			if s.at == NONE: return Found.None
+			let x = slot_value(m.h, r, s.slot)
+			return gives(edit p, x, F_RO | F_FIX) if has_slot(m.h, r, s.slot, x) else Found.None
+		K_TA:
+			if is_index(key): return gives(edit p, typed_at(edit m, k.sub, low(m.h, r, 1), at_of(key)), 0) if at_of(key) < high_of(m.h, r, 0) else Found.None
+			if k.mine != 0: return Found.None
+			let d = (m.h.b[r..+24] as View).props held by r
+			return find_in(edit m, d, key, edit p) if d != 0 and not odd_number(m, key) else Found.None
+		K_FUNC, K_NATIVE, K_BOUND: return find_of_function(edit m, r, key, edit p)
+		K_CLASS: return find_static(edit m, r, key, edit p)
+		K_RE:
+			read e = m.h.b[r..+32] as Regexp
+			if key == text_at(T_lastIndex): return gives(edit p, e.last, F_HID | F_FIX | (F_RO if e.fixed != 0 else 0))
+			return find_in(edit m, e.props, key, edit p) if e.props != 0 else Found.None
+		K_PROXY:
+			if not hides(m, key): return Found.Later
+			let d = (m.h.b[r..+24] as Proxied).props held by r
+			return find_in(edit m, d, key, edit p) if d != 0 else Found.None
+		_:
+			let d = table_of_own(edit m, r)
+			return find_in(edit m, d, key, edit p) if d != 0 else Found.None
+fn own_name(edit m: Cage, r: u32, key: u64) -> plain u32:       // the number of the entry in a dictionary of a compiled program, or NONE
+	if hides(m, key): return NONE                       // it has no private names, but it can have a text that looks like one
+	let name = text_at(index_text(edit m, at_of(key))) if is_index(key) else key
+	return find(m, Table(at: r), name)
+fn find_of_function(edit m: Cage, r0: u32, key: u64, edit p: Own) -> Found:
+	ships
+	let each = key == LENGTH or key == NAME or key == PROTOTYPE     // they are made when somebody asks
+	var r = r0
+	if is_mine(m, r):
+		if not each: return Found.None
+		let f = function_of(m, r)
+		if key == NAME: return gives(edit p, text_at(f.name), F_RO | F_HID)
+		if key == LENGTH: return gives(edit p, bits(f64(f.length)), F_RO | F_HID)
+		if f.sort & (S_ARROW | S_METHOD | S_CLASS | realm_S_ASYNC) != 0 and f.sort & S_GEN == 0: return Found.None
+		read run = m.h.b[RUN..+248] as Run
+		if r < m.gc.low and run.broken == 0 and constructs(f.sort): return gives(edit p, text_at(function_proto_made(edit m, r)), F_HID | F_FIX)
+		r = loosened(edit m, r)
+	let at = extras_seen(edit m, r) if key == NAME else extras_at(m, r)       // only the name of a bound function is put together late
+	var d = low(m.h, at, 0)
+	if d == 0:
+		if not each: return Found.None
+		d = extras(edit m, r)
+	return find_in(edit m, d, key, edit p)
+// A static property, as long as compiled code may still use it: it lies in a variable of its own.
+fn find_static(edit m: Cage, r: u32, key: u64, edit p: Own) -> Found:
+	ships
+	let h = head(m, r)
+	let c = m.kinds[h].id
+	let s = spot(edit m, h, key)
+	if s.at != NONE:
+		let x = ask_static(m, s.slot.off)
+		if x != UNDEFINED: return gives(edit p, x, 0)
+	let f = fn_at(m, class_there(m, c).ctor)
+	if key == PROTOTYPE: return gives(edit p, text_at(class_proto(edit m, c)), F_HID | F_FIX | (F_RO if f.sort & S_CLASS != 0 else 0))
+	let home = class_home(edit m, c)
+	if from_table(m, home, key, edit p): return Found.One
+	if key == NAME: return gives(edit p, text_at(f.name), F_RO | F_HID)
+	return gives(edit p, bits(f64(f.length)), F_RO | F_HID) if key == LENGTH else Found.None
+
+// The same for whoever wants an answer, also if that runs something of the program. false: it isn't there.
+fn look_own(edit m: Cage, r: u32, key: u64, edit p: Own) -> bool or Thrown:
+	match find_own(edit m, r, key, edit p):
+		None: return false
+		One: return true
+		Later: pass
+	p = Own()
+	if what_at(m, r) == K_PROXY: return try proxy_own(edit m, r, key, edit p)
+	let _ = gives(edit p, try stack_text(edit m, r), F_HID)
+	return true
+fn stack_text(edit m: Cage, r: u32) -> u64 or Thrown:
+	with m.hold(text_at(r)):
+		return try s_error_stack(edit m, r)
+pub fn s_own(edit m: Cage, r: u32, key: u64, edit p: Own) -> bool:
+	let f = find_own(edit m, r, key, edit p)
+	if guess(f == Found.Later):
+		let ok = look_own(edit m, r, key, edit p) else: return false
+		return ok
+	return f == Found.One
+fn look_own_v(edit m: Cage, v, key: u64, edit p: Own) -> bool or Thrown:        // of a value of any kind
+	let r = body(edit m, v) held by v
+	if r != 0: return try look_own(edit m, r, key, edit p)
+	return is_text(m, v) and from_text(edit m, at_of(v), key, edit p) == Found.One
+pub fn s_own_v(edit m: Cage, v, key: u64, edit p: Own) -> bool:
+	let ok = look_own_v(edit m, v, key, edit p) else: return false
+	return ok
+
+// Typed arrays have no property whose name is a number and none of their elements: "-0", "1.5" and the like.
+fn odd_number(m: Cage, key: u64) -> bool:
+	let s = at_of(key)
+	if is_index(key) or low(m.h, s, 0) != 0 or high_of(m.h, s, 0) == 0: return false
+	let c = m.h.b[chars_at(m.h, s)]
+	if c -% '0' > 9 and c != '-' and c != 'I' and c != 'N': return false
+	if is_key(m, s, "-0"): return true
+	var b: u8[64] = unset
+	let n = s_num_text(text_number(m, s), edit b)
+	return is_key(m, s, b[0..<n])
+inline fn numbered(m: Cage, key: u64) -> bool: return is_index(key) or odd_number(m, key)
+
+// ---- Reading
+
+fn got_by(edit m: Cage, pair, recv: u64) -> u64 or Thrown:       // what an accessor gives. Whoever calls holds recv
+	let f = low(m.h, at_of(pair), 1)
+	return try run_getter(edit m, f, recv)
+fn run_getter(edit m: Cage, f: u32, recv: u64) -> u64 or Thrown:
+	if f == 0: return UNDEFINED
+	let x = call_it(edit m, text_at(f) held by recv, recv, 0, 0, 0)      // it looks at itself only before it begins, and until then it still is where it was found
+	return asked(m, x)
+
+// v[key], where `this` is `recv` for a getter. `place` is where the code remembers what it found, or 0.
+pub fn s_get_key(edit m: Cage, v, key, recv: u64, plain place: u32) -> u64:
+	held v, recv
+	let x = read_key(edit m, v, key, recv, place) else: return UNDEFINED
+	return x
+// What most reads find is found here, and the rest is apart, so that this one needs few registers.
+fn read_key(edit m: Cage, v, key, recv: u64, plain place: u32) -> u64 or Thrown:
+	if not is_obj(v) or at_of(v) <= 1: return try read_of_primitive(edit m, v, key, recv)
+	let r = at_of(v)
+	let h = head(m, r)
+	let d = r if dictionary(h) else low(m.h, extras_at(m, r), 0) if h == G_FUNC or h == G_NATIVE else 0    // `Object.keys` and the like are in a dictionary beside the function
+	if d == 0:
+		let what = m.kinds[h].what
+		if what == K_FWD:
+			let to = moved_to(edit m, r, what) held by r
+			return try read_key(edit m, text_at(to), key, recv, place)
+		if what == K_REC: return try read_record(edit m, r, h, key, recv, place)
+		if is_index(key) and is_list(what):
+			let x = element_here(m, r, at_of(key)) if at_of(key) < list_long_as(m, r) else HOLE
+			if x != HOLE: return x
+		return try read_special(edit m, r, h, key, recv, place)
+	let i = prop_find(m, d, key)
+	if i < 0: return try read_special(edit m, r, h, key, recv, place) if d != r else try read_missed(edit m, r, h, key, recv, place)
+	let e = entry(m.h, d, u32(i))
+	if e.key & ACCESSOR != 0: return try got_by(edit m, e.val, recv)
+	if place != 0 and d == r: noted_at(edit m.h, place, u32(i))
+	return e.val
+fn read_missed(edit m: Cage, r, plain h: u32, key, recv: u64, plain place: u32) -> u64 or Thrown:      // a dictionary doesn't have it itself
+	let q = (proto_word(m.h, r) & 0xfffffff8) held by r
+	if h >= G_ERROR:
+		var p: Own
+		match find_own(edit m, r, key, edit p):
+			One: return p.val
+			Later: return try stack_text(edit m, r)
+			None: pass
+	return try read_above(edit m, r, h, q, key, recv, place, h == G_OBJ)
+fn read_of_primitive(edit m: Cage, v, key, recv: u64) -> u64 or Thrown:
+	if nothing(v): return fail_key(edit m, "TypeError: Cannot read properties of null (reading '" if v == NULL else "TypeError: Cannot read properties of undefined (reading '", key, "')")
+	return try read_above(edit m, 0, NONE, built(m.h, I_NUMBER if number(v) else I_BOOLEAN), key, recv, 0, false)
+fn read_record(edit m: Cage, r, plain h: u32, key, recv: u64, plain place: u32) -> u64 or Thrown:      // of a layout: K_REC
+	let s = spot(edit m, h, key)
+	read k = m.kinds[h & 0xfffff]
+	let error = k.id == P_ERR
+	if s.at != NONE:
+		let x = slot_value(m.h, r, s.slot)
+		if has_slot(m.h, r, s.slot, x):
+			if place != 0:
+				edit c = m.h.b[place..+24] as Place
+				c.hdr = h
+				c.at = s.at <<% 2
+			return x
+		if is_pair(m.h, s.slot, x): return try got_by(edit m, x, recv)
+	else if error and key == STACK: return try stack_text(edit m, r)
+	let q = (at_of(k.known) if k.form == FORMED else above_far(edit m, r)) held by r
+	return try read_above(edit m, r, h, q, key, recv, place if s.at == NONE else 0, not error)      // the next one with this header may have it
+fn read_special(edit m: Cage, r, plain h: u32, key, recv: u64, plain place: u32) -> u64 or Thrown:
+	ships
+	let k = m.kinds[h & 0xfffff]
+	if is_index(key) and is_list(k.what) and k.form != EXTRA and stands_alone(m, r): return UNDEFINED       // read_key looked at the element
+	if k.what == K_ICE:
+		let x = read_as(finds(edit m, r, key)) if started(m) and not is_index(key) else HOLE
+		if x != HOLE: return x
+	if h < 2:
+		var p: Own
+		if from_text(edit m, r, key, edit p) == Found.One: return p.val
+		return try read_above(edit m, 0, h, built(m.h, I_STRING), key, recv, place, false)
+	if k.what >= K_LAZY:
+		let to = ask_led(edit m, r) held by r
+		return try read_key(edit m, text_at(to), key, recv, place)
+	if k.what == K_PROXY: return try proxy_get(edit m, r, key, recv)
+	// Whether a place may go by the header: not if this one has something else of its own, and one kind of iterator can be of Maps and of Sets, which have two prototypes.
+	var plain at = place
+	var simple = false                                  // whether it can be remembered that nothing has it
+	if h == G_FUNC or h == G_NATIVE:               // each function has these for itself
+		if key == NAME or key == LENGTH or key == PROTOTYPE: at = 0
+		simple = true
+	else if k.mine != 0:
+		if k.what == K_DICT or k.what == K_IT or k.what == K_AIT: at = 0
+		simple = k.what == K_FUNC
+	else if place != 0:
+		let x = extras_at(m, r)
+		if s_other_proto(m, r) or x != 0 and low(m.h, x, 0) != 0: at = 0
+	var p: Own
+	match find_special(edit m, r, key, edit p):
+		One: return p.val if p.flags & F_ACC == 0 else try run_getter(edit m, p.get, recv)
+		Later: return try stack_text(edit m, r)
+		None: pass
+	if k.what == K_TA and numbered(m, key): return UNDEFINED
+	let now = led_if(edit m, r) held by r
+	return try read_above(edit m, now, h, above_of(edit m, now), key, recv, at, simple)
+
+// What a place remembers of something that a prototype has: for dictionaries it goes by the prototype, for others by the header. One entry stands for one of them, not both.
+fn note_above(edit m: Cage, first, plain h: u32, plain place: u32, x: u64):
+	ships
+	if dictionary(h): noted(edit m.h, place, NONE, high_of(m.h, place, 0), proto_word(m.h, first) & 0xfffffff8, x)
+	else if h == G_FUNC or h == G_NATIVE:
+		let p = above_of(edit m, first)
+		noted(edit m.h, place, FUNCS, NONE, p, x)
+	else: noted(edit m.h, place, h, 1, NONE, x)
+// What the prototypes have, from `q0` on. first: the object that was asked, or 0. simple: whether all that was asked so far leaves no doubt that it doesn't have it.
+fn read_above(edit m: Cage, first, plain h, q0: u32, key, recv: u64, plain place: u32, simple: bool) -> u64 or Thrown:
+	ships
+	var q = (led_if(edit m, q0) if q0 != 0 else 0) held by m
+	var none = simple and place != 0 and not is_index(key)
+	while q != 0:
+		let g = head(m, q)
+		if dictionary(g):
+			let i = prop_find(m, q, key)
+			if i >= 0:
+				let e = entry(m.h, q, u32(i))
+				if e.key & ACCESSOR != 0: return try got_by(edit m, e.val, recv)
+				if place != 0: note_above(edit m, first, h, place, e.val)
+				return e.val
+			if g != G_OBJ:
+				none = false
+				var p: Own
+				if g >= G_ERROR:
+					match find_own(edit m, q, key, edit p):
+						One: return p.val
+						Later: return try stack_text(edit m, q)
+						None: pass
+			let up = (proto_word(m.h, q) & 0xfffffff8) held by m
+			q = (led_if(edit m, up) if up != 0 else 0) held by m
+			continue
+		let k = m.kinds[g]
+		if k.what == K_PROXY: return try proxy_get(edit m, q, key, recv)
+		if k.mine != 0 or k.what != K_FUNC and k.what != K_NATIVE: none = false
+		var p: Own
+		match find_special(edit m, q, key, edit p):
+			One:
+				if p.flags & F_ACC != 0: return try run_getter(edit m, p.get, recv)
+				// What a function or Array.prototype has is in a dictionary as well, so it can be remembered in the same way.
+				if place != 0 and k.mine == 0 and (k.what == K_FUNC or k.what == K_NATIVE or k.what == K_ARR and not is_index(key) and key != LENGTH): note_above(edit m, first, h, place, p.val)
+				return p.val
+			Later: return try stack_text(edit m, q)
+			None: pass
+		if k.what == K_TA and numbered(m, key): return UNDEFINED
+		q = above_of(edit m, q) held by m
+	if none:                                            // The epoch changes when one of the prototypes gets it
+		q = (above_of(edit m, first) if first != 0 else 0) held by m
+		while q != 0:
+			is_inherited(edit m, q)
+			q = above_of(edit m, q) held by m
+		note_above(edit m, first, h, place, UNDEFINED)
+	return UNDEFINED
+
+pub fn s_has_key(edit m: Cage, v, key: u64) -> bool:
+	held v
+	let yes = has_anywhere(edit m, v, key) else: return false
+	return yes
+fn has_anywhere(edit m: Cage, v, key: u64) -> bool or Thrown:
+	var r = body(edit m, v) held by v
+	while r != 0:
+		let h = head(m, r)
+		if h -% G_OBJ < G_ERROR - G_OBJ:
+			if prop_find(m, r, key) >= 0: return true
+			let up = (proto_word(m.h, r) & 0xfffffff8) held by v
+			r = (led_if(edit m, up) if up != 0 else 0) held by v
+			continue
+		if m.kinds[h].what == K_PROXY: return try proxy_has(edit m, r, key)
+		var p: Own
+		if find_own(edit m, r, key, edit p) != Found.None: return true
+		if what_at(m, r) == K_TA and numbered(m, key): return false
+		r = above_of(edit m, led_if(edit m, r)) held by v
+	return false
+// What is read under a name or a symbol that hardly any object has itself, such as Symbol.toStringTag. What is above it is remembered.
+pub fn s_get_rare(edit m: Cage, v, key: u64) -> u64:
+	held v
+	let x = rarely(edit m, v, key) else: return UNDEFINED
+	return x
+fn rarely(edit m: Cage, v, key: u64) -> u64 or Thrown:
+	let r = body(edit m, v) held by v
+	if started(m):
+		var p: Own
+		var x = HOLE
+		if r != 0 and general(m, r) and head(m, r) -% G_ERROR > G_BOX - G_ERROR and prop_find(m, r, key) < 0: x = from_above(edit m, above_of(edit m, r), key)       // a date, most of the time
+		else if r != 0 and what_at(m, r) != K_PROXY:
+			match find_own(edit m, r, key, edit p):
+				One: x = p.val if p.flags & F_ACC == 0 else HOLE
+				None: x = from_above(edit m, above_of(edit m, led_if(edit m, r)), key)
+				Later: pass
+		else if is_text(m, v): x = from_above(edit m, built(m.h, I_STRING), key)
+		if x != HOLE: return read_as(x)
+	return try read_key(edit m, v, key, v, 0)
+
+// ---- Writing
+
+// Whether new properties can be added. Asking a proxy runs the program.
+pub fn s_extensible(edit m: Cage, v: u64) -> bool:
+	held v
+	let yes = extensible(edit m, v) else: return false
+	return yes
+fn extensible(edit m: Cage, v: u64) -> bool or Thrown:
+	if is_iced(m, v): return false
+	let r = body(edit m, v) held by v
+	return try proxy_extensible(edit m, r) if what_at(m, r) == K_PROXY else can_grow(m, r)
+inline fn is_iced(m: Cage, v: u64) -> bool: return thing(v) and what_at(m, at_of(v)) == K_ICE     // a record of a compiled program that is frozen and still in its place
+fn can_grow(m: Cage, r: u32) -> bool:                   // not for proxies
+	if is_mine(m, r): return true
+	if general(m, r): return proto_word(m.h, r) & F_NOEXT == 0
+	let at = extras_at(m, r)
+	let d = low(m.h, at, 0) if at != 0 else 0
+	return proto_word(m.h, d) & F_NOEXT == 0 if d != 0 else at == 0 or not stays(m, r)
+fn can_add(m: Cage, r: u32, key: u64) -> bool:          // a property that isn't there yet
+	if not can_grow(m, r): return false
+	read k = m.kinds[head(m, r)]
+	if k.form == EXTRA and is_index(key) and at_of(key) >= high_of(m.h, r, 0) and high_of(m.h, low(m.h, r, 1), 3) & X_LENRO != 0: return false
+	return k.what != K_TA or not numbered(m, key)
+inline fn through_lists(edit m: Cage, r: u32, key: u64):        // an element of Array.prototype or Object.prototype
+	if is_index(key) and (is_builtin(edit m, I_ARRAY, r) or is_builtin(edit m, I_OBJECT, r)): shows_through(edit m)
+
+// A property that the object may have, new or not, with everything that is special about it. x: for an accessor the pair.
+fn set_key(edit m: Cage, r0: u32, key: u64, plain flags: u32, x: u64) -> bool or Thrown:
+	through_lists(edit m, r0, key)
+	if flags & F_ACC != 0:
+		ask_record(edit m, 1, r0, key)
+		let k = m.kinds[head(m, r0)]
+		if k.what == K_REC and k.key != 0 and k.form != FORMED:
+			let s = spot(edit m, head(m, r0), key)
+			if s.at != NONE and s.slot.absent & 4 != 0:
+				m.h.b[at_of(x) +% 4..+4] as u32 = flags
+				slot_put(edit m, r0, s.slot, x)
+				return true
+	let r = loosened(edit m, r0) if is_mine(m, r0) else r0
+	let k = m.kinds[head(m, r)]
+	if k.what == K_ARR and is_index(key):
+		let i = at_of(key)
+		if i >= high_of(m.h, r, 0): let _ = list_to(edit m, r, i64(i) + 1)
+		if flags == 0 and ruled_elements(m, r) == 0:
+			if m.kinds[head(m, r)].form == EXTRA: forget(edit m, low(m.h, r, 1), key)
+			let _ = element_put(edit m, r, i, x)
+			return true
+		let _ = element_put(edit m, r, i, HOLE)
+	if k.what == K_RE:
+		if key == text_at(T_lastIndex):
+			edit e = m.h.b[r..+32] as Regexp
+			e.last = x
+			if flags & F_RO != 0: e.fixed = 1
+			return true
+	if k.what == K_TA and is_index(key):
+		if flags & (F_RO | F_ACC | F_HID) != 0 or at_of(key) >= high_of(m.h, r, 0): return false
+		try put_typed(edit m, r, at_of(key), x)
+		return true
+	if k.what == K_RE: breaks(edit m)               // compiled code takes it that an expression in the program has nothing but what all of them have
+	let d = extras(edit m, r)
+	if d == 0:
+		ask_lacks(edit m, "setting a property on this kind of object")
+		return false
+	// Whether a property can be configured changes nothing for anyone who reads or writes it. Whether it shows up in lists is remembered by `for…in` (nothing_shown in typed.c).
+	let i = prop_find(m, d, key)
+	if i < 0:
+		s_d_add(edit m, d, key | flag(flags), x)
+		changed_at(edit m, d, key)
+		return true
+	edit e = m.h.b[high_of(m.h, d, 1) +% u32(i) *% 16..+16] as Ent
+	let same_ = flags & F_ACC == 0 and e.val == x and (flags_of(e.key) ^ flags) & (F_RO | F_ACC | F_HID) == 0
+	e = Ent(key: key | flag(flags), val: x)
+	if not same_: changed_at(edit m, d, key)
+	return true
+fn forget(edit m: Cage, d: u32, key: u64):              // takes a property out of a dictionary, if it is there
+	let i = prop_find(m, d, key)
+	if i >= 0: s_d_drop(edit m, d, u32(i))
+fn put_typed(edit m: Cage, r, plain i: u32, x: u64) or Thrown:  // what x gives as a number can take the memory away or run anything
+	let sub = m.kinds[head(m, r)].sub
+	with m.hold(text_at(r)):
+		let y = (try s_to_big(edit m, x) if holds_big(sub) else x if number(x) else bits(try number_of(edit m, x))) held by m
+		let now = led_if(edit m, r)
+		if i < high_of(m.h, now, 0): typed_put(edit m, sub, low(m.h, now, 1), i, y)
+
+// A new property like any other, on an object that doesn't have it. false if that one takes none.
+fn add_key(edit m: Cage, r: u32, key, x: u64) -> bool or Thrown:
+	let h = head(m, r)
+	if h != G_OBJ or is_index(key): through_lists(edit m, r, key)
+	let k = m.kinds[h]
+	match k.what:
+		K_DICT:
+			if k.mine == 0:
+				let says = proto_word(m.h, r)
+				if says & F_NOEXT != 0: return false
+				s_d_add(edit m, r, key, x)
+				if says & (F_PROTO | F_REALM) != 0: changed_at(edit m, r, key)
+				return true
+			if takes(edit m, k.mine, x, k.fit):
+				if names_symbol(m, key): add(edit m, Table(at: r), key, x)
+				else: s_dict_add(edit m, r, index_text(edit m, at_of(key)) if is_index(key) else at_of(key), x)
+				return true
+		K_REC:
+			let s = spot(edit m, h, key)
+			if s.at != NONE and slot_takes(edit m, k.mine, s.slot, x):
+				slot_put(edit m, r, s.slot, x)
+				return true
+		K_ARR, K_ROW:
+			if is_index(key) and can_add(m, r, key):
+				let i = at_of(key)
+				let q = list_to(edit m, r, i) if i > list_long_as(m, r) else r
+				if i == list_long_as(m, q) and (m.kinds[head(m, q)].form != EXTRA or i < list_cap(m, q) +% 1000000):
+					let _ = list_push(edit m, q, x)
+				else:
+					if i >= list_long_as(m, q): m.h.b[q +% 4..+4] as u32 = i + 1
+					let _ = element_put(edit m, q, i, x)
+				return true
+		K_CLASS:
+			let s = spot(edit m, h, key)
+			if s.at != NONE and it_fits(edit m, x, s.slot.fit):
+				ask_set_static(edit m, s.slot.off, x)
+				return true
+		_: pass
+	return can_add(m, r, key) and try set_key(edit m, r, key, 0, x)
+
+// Writes a property that is there and holds a value.
+fn overwrite(edit m: Cage, r: u32, key, x: u64, plain flags: u32) -> bool or Thrown:
+	let h = head(m, r)
+	let k = m.kinds[h]
+	match k.what:
+		K_DICT:
+			if k.mine == 0:
+				let i = prop_find(m, r, key)
+				if i < 0: return false
+				m.h.b[high_of(m.h, r, 1) +% u32(i) *% 16 +% 8..+8] as u64 = x
+				if proto_word(m.h, r) & (F_PROTO | F_REALM) != 0: changed_value(edit m, r, key)
+				return true
+			if takes(edit m, k.mine, x, k.fit):
+				let i = own_name(edit m, r, key)
+				if i != NONE: set_val(edit m.h, Table(at: r), i, x)
+				return true
+		K_REC:
+			let s = spot(edit m, h, key)
+			if s.at != NONE and slot_takes(edit m, k.mine, s.slot, x):
+				lay_down(edit m.h, u64(r) + u64(s.slot.off), s.slot.mem, x)
+				return true
+		K_ARR, K_ROW:
+			if is_index(key):
+				if element_here(m, r, at_of(key)) != HOLE:
+					let _ = element_put(edit m, r, at_of(key), x)
+					return true
+			else if key == LENGTH: return try set_length(edit m, r, only_value(x))
+		K_CLASS:
+			if key == PROTOTYPE:
+				old_proto_put(edit m, k.id, x)
+				return true
+			let s = spot(edit m, h, key)
+			if s.at != NONE and it_fits(edit m, x, s.slot.fit):
+				ask_set_static(edit m, s.slot.off, x)
+				return true
+		_: pass
+	return try set_key(edit m, r, key, flags, x)
+
+// Before anything about the `stack` of an error changes, it becomes a property like the others, which holds x. Gives where the object is then.
+fn stack_own(edit m: Cage, r0: u32, x: u64) -> u32:
+	read k = m.kinds[head(m, r0)]
+	let r = loosened(edit m, r0) if k.what == K_REC and k.mine != 0 and k.id == P_ERR else r0
+	if stack_apart(m, r):
+		s_d_put(edit m, r, STACK | flag(F_HID), x)
+		m.h.b[low(m.h, r, 3) +% 8..+8] as u64 = HOLE
+	return r
+// What it has to hold if it stays as it is. To work that out can run something of the program, so nobody does it for a text that goes away at once.
+fn stack_now(edit m: Cage, r: u32) -> u64 or Thrown:
+	var p: Own
+	return try stack_text(edit m, r) if find_own(edit m, r, STACK, edit p) == Found.Later else UNDEFINED
+
+// v[key] = x, where `this` is `recv` for a setter. false if the object doesn't allow it.
+fn write_key(edit m: Cage, v, key, x, recv: u64, plain place: u32) -> bool or Thrown:
+	var r = body(edit m, v) held by v
+	var first = r
+	var p: Own
+	if r == 0:
+		if nothing(v): return fail_key(edit m, "TypeError: Cannot set properties of null (setting '" if v == NULL else "TypeError: Cannot set properties of undefined (setting '", key, "')")
+		if is_text(m, v) and from_text(edit m, at_of(v), key, edit p) != Found.None: return false
+		let proto = built(m.h, I_NUMBER if number(v) else I_BOOLEAN if v >= TAGB else I_STRING if is_text(m, v) else I_BIGINT if is_big(m, v) else I_SYMBOL)
+		r = led_if(edit m, proto) held by m
+	else if guess(key == STACK):
+		// What it was is only of interest if somebody else gets the new one.
+		var was = UNDEFINED
+		if v != recv:
+			with m.hold(key): was = try stack_now(edit m, r)
+		r = stack_own(edit m, led_if(edit m, r), was) held by v
+		first = r
+	let itself = v == recv
+	if is_index(key) and itself and first != 0 and is_list(what_at(m, r)):
+		let there = at_of(key) < list_long_as(m, r) and element_here(m, r, at_of(key)) != HOLE
+		if there and ruled_elements(m, r) == 0:
+			let _ = element_put(edit m, r, at_of(key), x)
+			return true
+		if not there and m.kinds[head(m, r)].form != EXTRA and stands_alone(m, r): return try add_key(edit m, r, key, x)
+	var silent = true                                   // nothing in the prototypes has a say
+	var q = r
+	while q != 0:
+		let g = head(m, q)
+		if dictionary(g) and g != G_BOX:
+			let i = prop_find(m, q, key)
+			if i < 0 and key == STACK and stack_apart(m, q): break      // of an error above, where it can be written
+			if i < 0:
+				let up = (proto_word(m.h, q) & 0xfffffff8) held by v
+				q = (led_if(edit m, up) if up != 0 else 0) held by v
+				continue
+			let at = high_of(m.h, q, 1) +% u32(i) *% 16
+			if (m.h.b[at..+8] as u64) & FLAGS == 0:
+				if q != first or not itself: break
+				m.h.b[at + 8..+8] as u64 = x
+				if place != 0: noted_at(edit m.h, place, u32(i))
+				if proto_word(m.h, q) & (F_PROTO | F_REALM) != 0: changed_value(edit m, q, key)
+				return true
+		let what = m.kinds[g].what
+		if what == K_PROXY: return try proxy_set(edit m, q, key, x, recv)
+		if what == K_TA and numbered(m, key):
+			let i = at_of(key) if is_index(key) else NONE
+			if q == first and itself:
+				try put_typed(edit m, q, i, x)
+				return true
+			if i >= high_of(m.h, q, 0): return true
+		if find_own(edit m, q, key, edit p) == Found.None:
+			q = above_of(edit m, led_if(edit m, q)) held by v
+			continue
+		silent = false
+		// To ask a function for its prototype can have given it another form.
+		let now = led_if(edit m, q) held by v
+		if first == q: first = now
+		if p.flags & F_ACC != 0:
+			if p.set == 0: return false
+			with m.hold(x):
+				let _ = call_it(edit m, text_at(p.set) held by recv, recv, HEAP | (ref(m.held()) -% 8), 1, 0)      // as in run_getter
+			if threw(m): return Thrown.Thrown
+			return true
+		// What is built in only stays as it is itself. Others can have properties with the same names.
+		if p.flags & F_RO != 0 and (now == first or not stays(m, now)): return false
+		if now == first and itself: return try overwrite(edit m, now, key, x, p.flags)
+		break
+	if itself and first != 0:
+		// The next object with the same prototypes doesn't have to ask them.
+		if place != 0 and silent and general(m, first): noted(edit m.h, place, NONE, high_of(m.h, place, 0), proto_word(m.h, first) & 0xfffffff8, 1)
+		return try add_key(edit m, first, key, x)
+	if not is_object(edit m, recv): return false
+	with m.hold(key):
+		if try look_own_v(edit m, recv, key, edit p):
+			return p.flags & (F_ACC | F_RO) == 0 and try define(edit m, recv, key, only_value(x))
+		return try create_key(edit m, recv, key, x)
+
+// The same as a program does it in strict code: it throws if the object doesn't allow it.
+pub fn s_put_c(edit m: Cage, v, key, x: u64, plain place: u32):
+	held v, x
+	let _ = put_strictly(edit m, v, key, x, place)
+fn put_strictly(edit m: Cage, v, key, x: u64, plain place: u32) or Thrown:
+	with m.hold(key):                                   // a trap that says no can have run anything, and then the name is told
+		if not try write_key(edit m, v, key, x, v, place): return refused(edit m, v, key, v)
+fn refused(edit m: Cage, from, key, v: u64) -> Thrown:  // right after write_key gave false. from: where that began to look, which for `super` isn't v
+	ships
+	var p: Own
+	if not is_object(edit m, v):
+		var above = body(edit m, from) held by m
+		if above == 0: above = led_if(edit m, built(m.h, I_NUMBER if number(v) else I_BOOLEAN if v >= TAGB else I_STRING if is_text(m, v) else I_BIGINT if is_big(m, v) else I_SYMBOL)) held by m
+		while above != 0:                               // somebody can have put a proxy among its prototypes
+			if what_at(m, above) == K_PROXY and trap_refused(edit m, key): return Thrown.Thrown
+			above = above_of(edit m, above) held by m
+		if is_text(m, v) and from_text(edit m, at_of(v), key, edit p) == Found.One: return fail_key_at(edit m, "TypeError: Cannot assign to read only property '", key, "' of string '", v, "'")
+		read kind = "' on string '" if is_text(m, v) else "' on number '" if number(v) else "' on symbol '" if is_symbol(m, v) else "' on bigint '" if is_big(m, v) else "' on boolean '"
+		let s = plain_text(edit m, v)
+		return fail_key_at(edit m, "TypeError: Cannot create property '", key, kind, text_at(s), "'")
+	// Who said no is found again without asking anybody's trap a second time. If it was no trap, then it was what the proxies stand for.
+	var r = at_of(from) if is_iced(m, from) else body(edit m, from)
+	var own = r
+	while r != 0:
+		if what_at(m, r) == K_PROXY:
+			if trap_refused(edit m, key): return Thrown.Thrown
+			let to = led_if(edit m, behind_all(m, r)) held by from
+			if r == own: own = to
+			r = to
+		if find_own(edit m, r, key, edit p) != Found.None:
+			if p.flags & F_ACC != 0: return fail_key_at(edit m, "TypeError: Cannot set property ", key, " of ", text_at(r), " which has only a getter")
+			if p.flags & F_RO == 0 and r != own: break          // something above has it, and it could be written: then there is no room for it here
+			// The `length` of a list has stopped at an element that can't be deleted.
+			if key == LENGTH and p.flags & F_RO == 0 and is_list(what_at(m, r)) and list_long_as(m, r) > 0: return fail_key_at(edit m, "TypeError: Cannot delete property '", index(list_long_as(m, r) - 1), "' of ", v, "")
+			return fail_key_at(edit m, "TypeError: Cannot assign to read only property '", key, "' of function '" if callable(m, v) else "' of object '", v, "'")
+		r = above_of(edit m, r)
+	let o = at_of(v) if is_iced(m, v) else body(edit m, v)
+	if is_list(what_at(m, o)) and can_grow(m, o): return fail_key_at(edit m, "TypeError: Cannot assign to read only property '", LENGTH, "' of object '", v, "'")
+	return fail_key(edit m, "TypeError: Cannot define property " if is_proxy(m, v) else "TypeError: Cannot add property ", key, ", object is not extensible")
+
+// ---- Private names. Only the object itself can have them, and neither traps nor a frozen object get in the way
+
+inline fn noted_private(edit m: Cage, r: u32, key: u64, plain place: u32):
+	let h = head(m, r)
+	edit c = m.h.b[place..+24] as Place
+	if dictionary(h):
+		c.at = u32(prop_find(m, r, key) & 0xffffffff)
+		c.hdr = NONE
+	else if m.kinds[h].form == FORMED:
+		let s = spot(edit m, h, key)
+		c.hdr = h
+		c.at = s.slot.off <<% 2 | 2
+fn read_private(edit m: Cage, v, key: u64, plain place: u32) -> u64 or Thrown:
+	if nothing(v): return try read_key(edit m, v, key, v, 0)
+	let r = body(edit m, v) held by v
+	var p: Own
+	if r == 0 or find_own(edit m, r, key, edit p) != Found.One: return fail_key(edit m, "TypeError: Cannot read private member ", key, " from an object whose class did not declare it")
+	if p.flags & F_ACC != 0:
+		if p.get == 0: return fail_key(edit m, "TypeError: '", key, "' was defined without a getter")
+		return try run_getter(edit m, p.get, v)
+	noted_private(edit m, r, key, place)
+	return p.val
+fn write_private(edit m: Cage, v, key, x: u64, plain place: u32) or Thrown:
+	if nothing(v):
+		s_put_c(edit m, v, key, x, 0)               // which throws
+		return Thrown.Thrown
+	let r = body(edit m, v) held by v
+	var p: Own
+	if r == 0 or find_own(edit m, r, key, edit p) != Found.One: return fail_key(edit m, "TypeError: Cannot write private member ", key, " to an object whose class did not declare it")
+	if p.flags & F_ACC != 0:
+		if p.set == 0: return fail_key(edit m, "TypeError: '", key, "' was defined without a setter")
+		with m.hold(x):
+			let _ = call_it(edit m, text_at(p.set) held by v, v, HEAP | (ref(m.held()) -% 8), 1, 0)
+		return
+	if p.flags & F_RO != 0: return fail_key(edit m, "TypeError: Private method '", key, "' is not writable")
+	let _ = try overwrite(edit m, r, key, x, p.flags)
+	let now = body(edit m, v)
+	noted_private(edit m, now, key, place)
+fn add_private(edit m: Cage, v, key, x: u64, plain twice: u64) or Thrown:
+	let r = body(edit m, v) held by v
+	var p: Own
+	// Where compiled code has a place for it nothing says whether something is in there yet. If the object has another form now, such names are
+	// marked as hidden, which means nothing for them otherwise.
+	if not is_mine(m, r) and find_own(edit m, r, key, edit p) == Found.One:
+		if p.flags & F_HID == 0: return fail_twice(edit m, key, twice)
+		s_d_put(edit m, r, key, x)
+		return
+	let k = m.kinds[head(m, r)]
+	if k.form == FORMED:
+		if spot(edit m, head(m, r), key).at != NONE: return fail_twice(edit m, key, twice)
+		if not names_symbol(m, key) and form_def(edit m, r, at_of(key), x): return
+	if k.mine != 0 and try add_key(edit m, r, key, x): return
+	let now = body(edit m, v)
+	s_d_add(edit m, extras(edit m, now), key, x)
+extern fn ask_fail_twice(edit m: Cage, key, plain text: u64): quiet
+fn fail_twice(edit m: Cage, key: u64, plain text: u64) -> Thrown:
+	ask_fail_twice(edit m, key, text)
+	return Thrown.Thrown

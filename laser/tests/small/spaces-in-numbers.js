@@ -1,0 +1,3 @@
+// All kinds of white space around numbers in text.
+console.log(Number("\u0009\u000C\u0020\u00A0\u000B\u000A\u000D\u2028\u2029\u1680\u2000\u200A\u202F\u205F\u3000"), Number("\ufeff12"), Number("\u008512"), Number("\u2028 5\u2029"));
+const f = (a, b) => Number(a + b); for (const x of ["\u0009", "\u000B", "\u000C", "\u00A0", "\u1680", "\u2000", "\u2001", "\u2002", "\u2003", "\u2004", "\u2005", "\u2006", "\u2007", "\u2008", "\u2009", "\u200A", "\u2028", "\u2029", "\u202F", "\u205F", "\u3000", "\uFEFF", "\u200B", "\u180E", "\u0085"]) console.log(f(x, "7"), +(x + "1" + x), parseFloat(x + "2"), parseInt(x + "3"), (x + "a").trim().length);

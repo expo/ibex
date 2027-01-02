@@ -1,0 +1,328 @@
+// Programs of several files. They become one program: the files stand in the order in which they run, each name that a file imports means the variable
+// of the other file itself, and nothing is left of `import` and `export`. So a variable that changes later is right without anything else, and the
+// stages behind this one see one program. driver.lsr finds the files and says for each `from "./a"` which one is meant.
+use ir
+use scopes
+use statements
+use lexer
+use tree
+use uses
+use words
+
+fn files_of(table: u8[]) -> File[+]:        // one line for each file: where it starts and ends, the numbers of those that it names, and what it is called
+	var all: File[+]
+	for l in lines_in(table):
+		var f = File(from: 0, to: 0, body: List(at: 0, many: 0), default: NONE, first: NONE, last: NONE, low: 0, high: 0, typed: false, jsx: false, object: false)
+		var at = l.from
+		f.from = number(table, edit at)
+		f.to = number(table, edit at)
+		while table[at] != '|':
+			let k = number(table, edit at)
+			f.aims.add(k - 1 if k > 0 else NONE)    // 0 is none of them
+		f.name.add_all(table[at + 1..<l.to])
+		f.typed = is_typed(f.name)
+		f.jsx = has_tags(f.name)
+		all.add(take(edit f))
+	return all
+fn number(t: u8[], edit at: u32) -> u32:                // and the space behind it
+	var n: u32 = 0
+	while t[at] != ' ':
+		n = n * 10 + u32(t[at] - '0')
+		at += 1
+	at += 1
+	return n
+record Line: from, to: u32
+fn lines_in(t: u8[]) -> Line[+]:
+	var all: Line[+]
+	var from: u32 = 0
+	for c, i in t:
+		if c != '\n': continue
+		all.add(Line(from:, to: i))
+		from = i + 1
+	return all
+fn is_typed(name: u8[]) -> bool: return ends(name, ".ts") or ends(name, ".tsx") or ends(name, ".mts") or ends(name, ".cts")
+fn has_tags(name: u8[]) -> bool: return ends(name, ".jsx") or ends(name, ".tsx")
+fn ends(t, by: u8[]) -> bool: return t.len >= by.len and t[t.len - by.len..<t.len] == by
+
+fn aimed(t: Tree, n: N) -> Atom:                        // the file that a statement names, or NONE
+	match t.nodes[n].what:
+		ImportFrom(_, _, from): return from
+		ExportNames(_, from): return from
+		ExportAll(_, from): return from
+		_: return NONE
+fn parse_all(edit p: Parser, edit files: File[+]):      // gives all of them one tree
+	for edit f in files:
+		p.typed = f.typed
+		p.jsx = f.jsx
+		p.end = f.to
+		p.now = Token(tok: Tok.End, line: false, split: false, from: f.from, to: f.from, last: f.from, atom: NONE, raw: NONE, num: 0)
+		program(edit p)
+		if p.why.len > 0: return
+		f.body = p.tree.body
+		settle(edit p, edit f)
+	all_bodies(edit p.tree, files)
+fn all_bodies(edit t: Tree, files: File[]):
+	let at = t.kids.len
+	for f in files:
+		for i in 0..<f.body.many: t.kids.add(t.kids[f.body.at + i])
+	t.body = List(at:, many: t.kids.len - at)
+fn new_node(edit t: Tree, at: u32, what: What) -> N:
+	t.nodes.add(Node(from: at, to: at, what:))
+	return t.nodes.len - 1
+fn new_list(edit t: Tree, n: N) -> List:
+	t.kids.add(n)
+	return List(at: t.kids.len - 1, many: 1)
+// `export default` becomes a declaration like any other. What has no name gets the name `default`, which no program can use for anything else.
+fn settle(edit p: Parser, edit f: File):
+	let name = word(Tok.Default)
+	for i in 0..<f.body.many:
+		let n = p.tree.kids[f.body.at + i]
+		let ExportDefault(of) = p.tree.what(n) else: continue
+		let at = p.tree.nodes[n].from
+		match p.tree.nodes[of].what:
+			Function(g):
+				if p.tree.functions[g].bodiless: continue
+				if p.tree.functions[g].sort == Sort.Declaration:
+					if p.tree.functions[g].name == NONE: p.tree.functions[g].name = new_node(edit p.tree, at, What.Bound(name))
+					f.default = atom_of(p.tree, p.tree.functions[g].name)
+					p.tree.nodes[n].what = What.Function(g)
+					continue
+			Class(c):
+				if p.tree.classes[c].declared:
+					if p.tree.classes[c].name == NONE: p.tree.classes[c].name = new_node(edit p.tree, at, What.Bound(name))
+					f.default = atom_of(p.tree, p.tree.classes[c].name)
+					p.tree.nodes[n].what = What.Class(c)
+					continue
+			Untold, Empty: continue
+			_: pass
+		f.default = name
+		let target = new_node(edit p.tree, at, What.Bound(name))
+		let one = new_node(edit p.tree, at, What.Declarator(target:, value: of))
+		p.tree.nodes[one].to = p.tree.nodes[n].to
+		let vars = new_list(edit p.tree, one)
+		p.tree.nodes[n].what = What.Var(how: Decl.Const, vars:)
+fn atom_of(t: Tree, n: N) -> Atom:
+	let Bound(name) = t.what(n) else: return NONE
+	return name
+
+// ---- what each file exports, and what its imports mean
+
+fn scopes_of_all(t: Tree, edit files: File[+]) -> Scopes:
+	var s = Scopes(now: 0, typed: false, script: false, wrong: 0)
+	s.of.add_many(t.nodes.len, NONE)
+	s.visible.add_many(t.atoms.all.len, NONE)
+	open(edit s, NONE, Opens.Program)
+	for edit f in files:
+		s.typed = f.typed
+		s.exports.cut(0)
+		let before = s.scopes[0].last
+		f.low = s.vars.len
+		declare_all(edit s, t, f.body)
+		f.high = s.vars.len
+		f.last = s.scopes[0].last
+		f.first = NONE if f.last == before else (s.scopes[0].first if before == NONE else s.vars[before].next)
+		if s.why.len == 0: exchange(edit s, t, edit f)
+		hide_all(edit s, f)
+		if s.why.len > 0: return s
+	s.files = take(edit files)
+	for k in 0..<s.files.len:
+		for i in 0..<s.files[k].takes.len:
+			let x = s.files[k].takes[i]
+			let is = find_export(s, x.file, x.of)
+			s.files[k].takes[i].real = is.y
+			s.files[k].takes[i].space = is.space
+			if is.y != NONE or is.space != NONE or s.files[k].typed or x.at == NONE: continue
+			not_exported(edit s, t, k, x)
+			return s
+	return s
+fn not_exported(edit s: Scopes, t: Tree, k: u32, x: Take):
+	ships
+	if s.why.len > 0: return
+	s.wrong = x.at
+	s.why.add_all("`")
+	s.why.add_all(s.files[x.file].name)
+	s.why.add_all("` doesn't export `")
+	spell(t.atoms, x.of, edit s.why)
+	s.why.add_all("`")
+fn hide_all(edit s: Scopes, f: File):                   // the next file sees nothing of it
+	var y = f.first
+	while y != NONE:
+		s.visible[s.vars[y].name] = NONE
+		if y == f.last: break
+		y = s.vars[y].next
+	for x in f.takes: s.visible[x.name] = NONE
+fn show_all(edit s: Scopes, k: u32):                    // what a file declares, and what it imports
+	if s.files[k].first != NONE: show(edit s, s.files[k].first, s.files[k].last)
+	for i in 0..<s.files[k].takes.len:
+		let x = s.files[k].takes[i]
+		if x.real != NONE: s.visible[x.name] = x.real
+fn exchange(edit s: Scopes, t: Tree, edit f: File):
+	f.gives.cut(0)
+	f.stars.cut(0)
+	var takes: Take[+]
+	var aim: u32 = 0
+	for n in t.kids[f.body.at..+f.body.many]:
+		if aimed(t, n) != NONE: aim += 1
+		let ImportFrom(names, given, _) = t.what(n) else: continue
+		let file = f.aims[aim - 1]
+		if file == NONE: continue
+		for i in 0..<names.many:
+			let bound = t.item(names, i)
+			takes.add(Take(name: atom_of(t, bound), file:, of: t.item(given, i), at: t.nodes[bound].from, real: NONE, space: NONE))
+	for x in f.more: takes.add(x)
+	f.takes = take(edit takes)
+	aim = 0
+	for n in t.kids[f.body.at..+f.body.many]:
+		if aimed(t, n) != NONE: aim += 1
+		match t.nodes[n].what:
+			Export(of):
+				var names: N[+]
+				match t.nodes[of].what:
+					Function(g):
+						if t.functions[g].name != NONE and not t.functions[g].bodiless: names.add(t.functions[g].name)
+					Class(c):
+						if t.classes[c].name != NONE: names.add(t.classes[c].name)
+					Var(_, vars):
+						for d in t.kids[vars.at..+vars.many]:
+							let Declarator(target, _) = t.what(d) else: continue
+							names_in(t, target, edit names)
+					_: pass
+				for b in names:
+					let name = atom_of(t, b)
+					f.gives.add(Give(name:, y: s.visible[name], file: NONE, of: NONE))
+			ExportNames(names, from):
+				for k in t.kids[names.at..+names.many]:
+					let Alias(name, as) = t.what(k) else: continue
+					if from != NONE:
+						if f.aims[aim - 1] != NONE: f.gives.add(Give(name: as, y: NONE, file: f.aims[aim - 1], of: name))
+						continue
+					let x = taken(f, name)
+					if x != NONE: f.gives.add(Give(name: as, y: NONE, file: f.takes[x].file, of: f.takes[x].of))
+					else if s.visible[name] != NONE: f.gives.add(Give(name: as, y: s.visible[name], file: NONE, of: NONE))
+					else if not f.typed: wrong_name(edit s, t, t.nodes[k].from, name, "The program doesn't declare `", "`, so it can't export it")
+			ExportAll(as, _):
+				if f.aims[aim - 1] == NONE: continue
+				if as == NONE: f.stars.add(f.aims[aim - 1])
+				else: f.gives.add(Give(name: as, y: NONE, file: f.aims[aim - 1], of: NONE))
+			_: pass
+	if f.default != NONE: f.gives.add(Give(name: word(Tok.Default), y: s.visible[f.default], file: NONE, of: NONE))
+fn taken(f: File, name: Atom) -> u32:                   // the import of that name, or NONE
+	for x, i in f.takes:
+		if x.name == name: return i
+	return NONE
+record Found: y: Y, space: u32                          // a variable, or all that a file exports
+fn find_export(s: Scopes, file: u32, name: Atom) -> Found:
+	var been: Been[+]
+	return search_export(s, file, name, edit been)
+record Been: file: u32, name: Atom
+fn search_export(s: Scopes, file: u32, name: Atom, edit been: Been[+]) -> Found:
+	let none = Found(y: NONE, space: NONE)
+	if name == NONE: return Found(y: s.files[file].first if s.files[file].object else NONE, space: file)
+	for b in been:
+		if b.file == file and b.name == name: return none // only files that name each other have it
+	been.add(Been(file:, name:))
+	for g in s.files[file].gives:
+		if g.name != name: continue
+		if g.y != NONE: return Found(y: g.y, space: NONE)
+		return search_export(s, g.file, g.of, edit been)
+	if name == word(Tok.Default): return none       // `export *` leaves that one out
+	var is = none
+	for k in s.files[file].stars:
+		let new = search_export(s, k, name, edit been)
+		if new == none or new == is: continue
+		if is != none: return none              // two of them have different ones of that name
+		is = new
+	return is
+
+// ---- `import * as a`
+
+// Mostly the program only says a.b, which means a variable. What those places need is an import of its own, with a name that no program can write.
+fn hidden_name(edit t: Tree, file: u32, name: Atom) -> Atom:
+	var text: u8[+]
+	text.add(' ')
+	text.add_number(file)
+	text.add('.')
+	if name != NONE: spell(t.atoms, name, edit text)
+	return atom(edit t.atoms, text)
+fn take_too(edit f: File, name: Atom, file: u32, of: Atom):
+	for x in f.more:
+		if x.name == name: return
+	f.more.add(Take(name:, file:, of:, at: NONE, real: NONE, space: NONE))
+fn say_plainly(edit t: Tree, s: Scopes, edit files: File[], all: Plain[]):
+	for x in all:
+		let is = find_export(s, x.file, x.name)
+		if is.y == NONE and is.space == NONE:   // it has none of that name
+			let zero = new_node(edit t, t.nodes[x.n].from, What.Num(0))
+			t.nodes[x.n].what = What.Void(zero)
+			continue
+		let name = hidden_name(edit t, x.file, x.name)
+		t.nodes[x.n].what = What.Name(name)
+		take_too(edit files[x.within], name, x.file, x.name)
+// Everywhere else it is an object that gives what the variables have now: const a = { __proto__: null, get b() { return b } }
+fn make_object(edit t: Tree, s: Scopes, edit f: File, file: u32):
+	if f.object: return
+	f.object = true
+	var been: u32[+]
+	var names: Atom[+]
+	names_of(s, file, edit names, edit been, true)
+	sort_names(t.atoms, edit names)
+	let at = f.from
+	var parts: N[+]
+	let proto = atom(edit t.atoms, "__proto__")
+	let first = new_node(edit t, at, What.Key(proto))
+	let null = new_node(edit t, at, What.Null)
+	parts.add(new_node(edit t, at, What.Prop(access: Access.Plain, computed: false, short: false, method: false, key: first, value: null)))
+	for x in names:
+		let is = find_export(s, file, x)
+		if is.y == NONE and is.space == NONE: continue
+		let inner = hidden_name(edit t, file, x)
+		take_too(edit f, inner, file, x)
+		let value = new_node(edit t, at, What.Name(inner))
+		let back = new_node(edit t, at, What.Return(value))
+		let body = new_list(edit t, back)
+		t.functions.add(FunctionNode(name: NONE, params: List(at: 0, many: 0), rest: NONE, body:, value: NONE, sort: Sort.Method, waits: false, gives: false, bodiless: false))
+		let g = new_node(edit t, at, What.Function(t.functions.len - 1))
+		let key = new_node(edit t, at, What.Key(x))
+		parts.add(new_node(edit t, at, What.Prop(access: Access.Get, computed: false, short: false, method: false, key:, value: g)))
+	let list = List(at: t.kids.len, many: parts.len)
+	t.kids.add_all(parts)
+	let all = new_node(edit t, at, What.Object(list))
+	let name = hidden_name(edit t, file, NONE)
+	let target = new_node(edit t, at, What.Bound(name))
+	let one = new_node(edit t, at, What.Declarator(target:, value: all))
+	let vars = new_list(edit t, one)
+	let n = new_node(edit t, at, What.Var(how: Decl.Const, vars:))
+	let from = t.kids.len
+	t.kids.add(n)
+	for i in 0..<f.body.many: t.kids.add(t.kids[f.body.at + i])
+	f.body = List(at: from, many: f.body.many + 1)
+fn names_of(s: Scopes, file: u32, edit names: Atom[+], edit been: u32[+], all: bool): // all: the default one too
+	if has(been, file): return
+	been.add(file)
+	for g in s.files[file].gives:
+		if (all or g.name != word(Tok.Default)) and not has(names, g.name): names.add(g.name)
+	for k in s.files[file].stars: names_of(s, k, edit names, edit been, false)
+fn comes_before(a: Atoms, x, y: Atom) -> bool:
+	let p = a.all[x]
+	let q = a.all[y]
+	for i in 0..<min(p.len, q.len):
+		let c = a.text[p.from + i]
+		let d = a.text[q.from + i]
+		if c != d: return c < d
+	return p.len < q.len
+fn sort_names(a: Atoms, edit names: Atom[+]):
+	for i in 1..<max(names.len, 1):
+		var j = i
+		while j > 0 and comes_before(a, names[j], names[j - 1]):
+			let x = names[j]
+			names[j] = names[j - 1]
+			names[j - 1] = x
+			j -= 1
+fn leave_out(edit t: Tree, files: File[]):              // what has been done
+	for f in files:
+		var aim: u32 = 0
+		for i in 0..<f.body.many:
+			let n = t.kids[f.body.at + i]
+			if aimed(t, n) == NONE: continue
+			if f.aims[aim] != NONE: t.nodes[n].what = What.Empty
+			aim += 1

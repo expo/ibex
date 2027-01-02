@@ -1,0 +1,13 @@
+// Getters on prototypes that are put there with defineProperties, for objects of kinds that compiled code does and does not know.
+const Parser = function (s) { this.s = s; this.pos = 0; this.stack = [] }; const acc = { inFunction: { configurable: true }, scope: { configurable: true }, strict: { configurable: true } };
+acc.inFunction.get = function () { return (this.scope.flags & 2) > 0 }; acc.scope.get = function () { return this.stack[this.stack.length - 1] || Parser.none }; acc.strict.get = function () { return this.pos > 3 ? 'yes' : false };
+Parser.none = { flags: 0 }; Object.defineProperties(Parser.prototype, acc); class Ext extends Parser { get more() { return this.strict + '!' } } class Own { constructor(n) { this.n = n } get strict() { return this.n } }
+const ask = p => [p.inFunction, p.strict, p.more].join(); let out = {}; const l = [new Parser('a'), new Ext('b'), new Own(5), { strict: 1, inFunction: 'own' }, Object.create(new Parser('c')), new Map(), [1]];
+for (let i = 0; i < 700; i++) { const p = l[i % 7]; if (p.stack) { p.stack.push({ flags: i & 3 }); p.pos = i % 9; if (p.stack.length > 5) p.stack.length = i % 4 } const k = ask(p); out[k] = (out[k] || 0) + 1 } console.log(JSON.stringify(out));
+const p = l[0]; console.log(ask(p)); Object.defineProperty(Parser.prototype, 'strict', { get() { return 'new' }, configurable: true }); console.log(ask(p), ask(l[1])); Object.defineProperty(Parser.prototype, 'strict', { value: 'plain', configurable: true }); console.log(ask(p), ask(l[1])); delete Parser.prototype.strict; console.log(ask(p), ask(l[1]));
+Object.defineProperty(p, 'inFunction', { value: 'mine' }); console.log(ask(p)); Object.defineProperty(p, 'strict', { get() { return 'my getter' } }); console.log(ask(p)); Object.setPrototypeOf(l[1], Own.prototype); l[1].n = 9; console.log(ask(l[1]));
+Object.defineProperty(Object.prototype, 'more', { get() { return typeof this }, configurable: true }); console.log(ask(p), ask({}), ask(l[2])); delete Object.prototype.more; console.log(ask({}));
+// The names of objects that do not all have the same.
+class Node { constructor(t) { this.type = t; this.start = 0 } } const mk = i => { const n = new Node('t' + i % 4); if (i % 2) n.left = i; if (i % 3) n.right = [i]; if (i % 5 === 0) n[Symbol.iterator] = 1; if (i % 4 === 0) n.end = null; if (i % 7 === 0) delete n.start; return n };
+const names = o => Object.keys(o).join(), seen = {}; for (let i = 0; i < 840; i++) { const k = names(mk(i)); seen[k] = (seen[k] || 0) + 1 } console.log(JSON.stringify(seen));
+const ks = Object.keys(mk(1)); ks.push('x'); ks[0] += '?'; console.log(ks.join(), names(mk(1)), names(Object.assign(mk(3), { zero: 0, left: undefined })), names([5, 6]), names('ab'), names(new Own(1)));

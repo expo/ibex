@@ -1,0 +1,4 @@
+const t = { now: () => Date.now(), date: () => new Date(), dates: () => Date(), perf: () => performance.now(), random: () => Math.random(), timeout: () => setTimeout(() => {}, 1), interval: () => setInterval(() => {}, 1), immediate: () => setImmediate(() => {}), hr: () => process.hrtime(), big: () => process.hrtime.bigint(), cwd: () => process.cwd(), mem: () => process.memoryUsage(), up: () => process.uptime() };
+for (const k in t) { try { t[k](); console.log(k, "allowed"); } catch (e) { console.log(k, e instanceof TypeError, e.code, e.reason, e.cap, e.message, Object.isFrozen(e)); } }
+console.log(Object.keys(process.env).join(), process.env.SECRET, process.pid, new Date(5).getTime());
+const g = Date.now; try { g(); } catch (e) { console.log("alias", e.code); } try { [1].map(Date.now); } catch (e) { console.log("inside map", e.code); }

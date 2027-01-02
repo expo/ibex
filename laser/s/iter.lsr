@@ -1,0 +1,1634 @@
+// Going over things: iterators of every kind, and the objects that programs see for them. What is built in is gone over
+// without making objects, as long as the program has not changed how that works.
+//
+// All loops here take one step after the other with `follow`. What it goes over is a list or a text, with the place in it, or
+// something that knows by itself where it is: an iterator over a Map or Set, or a record, which is an iterator with its `next`.
+// A record says from the start whose `next` that is. If it is one of ours, `pull` does what that would do, without the object
+// that a program would see.
+//
+// Who holds what (RULE.md). A collection can start wherever something of the program runs, and variables don't count.
+// 1. A function that runs something of the program holds what it is handed as long as that runs: `near`, `field`, `method`, `call_it`, `element_of`, `far_length`, `ask`.
+//    So whatever is only handed on needs nothing.
+// 2. What a function needs after such a call besides, it holds itself, and lets go on every way out.
+// 3. What is gone over is held by whoever goes over it: `t` of `follow`, `pull` and all that they call, `at` of a helper. A record leads to its iterator and that one's `next`, an iterator to
+//    what it is over, a generator to its registers and so to the record that it is asleep over, a helper to its list, and that to all that a helper has.
+// 4. C holds what a built-in function is called on: every `self` here is one of those, but for that of s_q_spread, which c_q_call holds. What else it holds stands in each `pub fn`.
+held self
+use cage
+use heap
+use dict
+use forms
+use props
+use loop
+use maps
+use world
+use errors as e
+use values as v
+use runtime as rt
+use limits
+use objects
+use layouts
+use fits
+use loosen
+use calls as f
+use resume as re
+
+sum Thrown for C u64(1): Thrown                                      // what it was stands in Run
+
+record Record: hdr, by, it, next: u32, val: u64         // struct ItRec in vm.h
+record Asked: at: u32                                   // leads to a `Record`
+record Over: hdr: u32, map: Table, pos: u32, data: Entries       // struct It in maps.h: over `map`, from its entry `pos` on, if that has its entries at `data`. pos: NONE at the end
+record Iter: at: u32                                    // leads to an `Over`
+record Two:                                             // a list of two
+	hdr, len, cap, data: u32
+	a, b: u64
+record Walk: hdr, how, of, pos: u32                     // struct Ait: over the keys, the values or both of something like a list, or over a text. That can have more than 2^32 places: above the lowest 4 bits of `how` stands the upper half of `pos`
+record Ways:                                            // in struct World: which of the ways that are built in are as they were from the start
+	epoch: u32
+	arrays, pairs, typed, maps, sets, strings, itself, begun, above: u8        // pairs: also `entries` of an array
+	_: u8[3]
+const ARRAYS = 4                                        // where in it
+const PAIRS = 5
+const TYPED = 6
+const MAPS = 7
+const SETS = 8
+const STRINGS = 9
+const ITSELF = 10
+const STARTED = 11
+const ABOVE = 12
+inline fn intact(m: Cage, which: u32) -> bool: return m.h.b[WAYS +% which] != 0
+// From C, in world.lsr, are also these places. NEAR: where the properties lie that are asked for here. SLOW: which `next` had a compiled copy that always gave up.
+// RESULT: the form of what `next` gives, or 0. SYMBOLS: @@iterator is the first there.
+record Notes:                                           // of what `yield*` was given last: which record it came from, and the object itself. Only looked at right after that
+	last, line: u32
+	gave: u64
+// What a helper is, such as `map` makes: a list behind an object, so that the collector finds what is in there.
+record Helper:
+	kind, t, f: u64                                     // `kind` is nothing that a program can put into a list. t: undefined once it is over
+	count: f64
+	inner, at: u64                                      // flatMap: what it is in the middle of
+	state, copy, env: u64
+	kept: u64                                           // what `env` leads to, for the collector. 0: the function wasn't called yet
+const WORDS = 10
+const MAP_ = 1
+const FILTER = 2
+const FLAT = 3
+const TAKE = 4
+const DROP = 5
+const FRESH = 0
+const WAITING = 1
+const RUNNING = 2
+
+// Whose function it is: a number that stands in the function itself, `pad` of struct Nat.
+const BY_OTHER = 0
+const BY_LIST = 1
+const BY_TEXT = 2
+const BY_GEN = 3
+const BY_MAP = 4
+const BY_SET = 5
+const BY_HELP = 6
+const BY_LATER = 7                                      // in a record: `it` is what to go over, and nobody has asked it for an iterator yet
+const BY_SELF = 8
+const BY_RETURN = 9
+const BY_SHUT = 10
+const BY_BOTH = 11
+const BY_AGAIN = 13                                     // added each time that the compiled copy of its `next` gives up. The second time it isn't asked any more
+const BY_SLOW = 26
+const BY_ENDED = 30                                     // what `through` leaves for a generator in `yield*`: what the other one returned, or threw
+const BY_THREW = 31
+const BY_NOBODY = 12                                    // it has come to its end, and hears no more
+
+const BEGUN = 256
+
+extern fn c_made_at(m: Cage, at: u32) -> plain u64: quiet
+extern fn c_site(m: Cage, site: u32, edit pc: u32) -> u32: quiet // what the place expects
+extern fn c_tell(edit m: Cage, f, x, to: u64) -> bool   // calls a function of C
+extern fn c_q_call(edit m: Cage, f, self: u64, n, args, site, made: u32, edit x: u64) -> bool: holds f
+
+// ---- what can throw
+
+inline fn threw(m: Cage) -> bool:
+	read run = m.h.b[RUN..+248] as Run
+	return run.unwind != 0
+inline fn asked(m: Cage, x: u64) -> u64 or Thrown:      // what C gave, if it gave something
+	if threw(m): return Thrown.Thrown
+	return x
+fn throws(edit m: Cage, what: u8[]) -> Thrown:
+	ships
+	let wrong = e_thrown(edit m, what)
+	return Thrown.Thrown
+fn throws_of(edit m: Cage, before: u8[], how: u32, x: u64, after: u8[]) -> Thrown:
+	ships
+	let wrong = e_told(edit m, before, how, x, after)
+	return Thrown.Thrown
+
+// ---- values and objects
+
+inline fn kind_at(m: Cage, r: u32) -> u32: return low(m.h, r, 0) & 0xfffff
+inline fn what(m: Cage, r: u32) -> u8: return m.kinds[kind_at(m, r)].what
+inline fn settled(edit m: Cage, r: u32) -> u32:         // the object itself, if this only stands for it
+	if guess(what(m, r) < K_LAZY): return r
+	return ask_led(edit m, r) held by r
+inline fn body(edit m: Cage, x: u64) -> u32:            // where the object is, or 0 if it is none
+	if not is_obj(x) or at_of(x) <= 1 or low(m.h, at_of(x), 0) < 2: return 0
+	return settled(edit m, at_of(x))
+inline fn is_plain(m: Cage, x: u64) -> bool: return is_obj(x) and at_of(x) > 1 and low(m.h, at_of(x), 0) == G_ARR   // a list with nothing special about it
+inline fn is_text(m: Cage, x: u64) -> bool: return is_obj(x) and at_of(x) > 1 and low(m.h, at_of(x), 0) < 2
+inline fn is_object(edit m: Cage, x: u64) -> bool:
+	let r = body(edit m, x)
+	return r != 0 and what(m, r) -% K_SYM > 1
+inline fn nothing(x: u64) -> bool: return x | 1 == TAGR | 1    // undefined or null
+inline fn yes(m: Cage, x: u64) -> bool:                 // whether it counts as true
+	let t = holds(m.h, x)
+	return t == 1 or t == 2 and high_of(m.h, at_of(x), 0) != 0
+inline fn number_of(i: u32) -> u64: return raw(f64(i))
+
+inline fn fresh(edit m: Cage, hdr: u32, size: u64) -> u32:     // a new object. All else in it is 0
+	let p = room(edit m, size)
+	edit h = m.h.b[p..+4] as u32
+	h = hdr
+	return p
+fn list(edit m: Cage, cap: u32) -> u32:
+	let l = fresh(edit m, G_ARR, 16 + u64(cap) * 8)
+	edit o = m.h.b[l..+16] as Obj
+	o.a = cap
+	o.b = l +% 16
+	return l
+fn longer(edit m: Cage, l: u32):                        // more room for a list
+	ships
+	let n = high_of(m.h, l, 0)
+	let cap = max(u64(n) * 2, 8)
+	let p = room(edit m, cap * 8)
+	let from = high_of(m.h, l, 1)
+	for i in 0..<n: set(edit m.h, p +% i *% 8, word(m.h, from, i))
+	edit o = m.h.b[l..+16] as Obj
+	o.a = u32(cap & LOW)
+	o.b = p
+inline fn add(edit m: Cage, l: u32, x: u64):
+	let n = high_of(m.h, l, 0)
+	if n == low(m.h, l, 1): longer(edit m, l)
+	edit o = m.h.b[l..+16] as Obj
+	o.n = n +% 1
+	let data = o.b
+	set(edit m.h, data +% n *% 8, x)
+
+// The text of the character with this place.
+fn char_at(edit m: Cage, s, i: u32) -> u32:
+	if low(m.h, s, 0) == 0: return CHARS +% u32(m.h.b[chars_at(m.h, s) +% i]) *% 16
+	let c = unit(m.h, s, i)
+	if c < 256: return CHARS +% u32(c) *% 16
+	let p = fresh(edit m, 1, 16)
+	let d = unit(m.h, s, i +% 1) if c & 0xfc00 == 0xd800 and i +% 1 < high_of(m.h, s, 0) else 0
+	let two = d & 0xfc00 == 0xdc00
+	edit o = m.h.b[p..+16] as Obj
+	o.n = 2 if two else 1
+	o.a = u32(c) | (u32(d) << 16 if two else 0)
+	return p
+
+inline fn load(heap: Heap, at: u32, mem: u8) -> u64:    // what is there in one of the ways that compiled code keeps things, or HOLE if C has to say
+	match mem:
+		1, 9:
+			let n = heap.b[at..+4] as i32
+			return HOLE if mem == 9 and n == -0x80000000 else raw(f64(n))
+		2: return raw(f64(heap.b[at..+4] as u32))
+		4: return bits(heap.b[at..+8] as f64)
+		6: return TAGB | u64(heap.b[at])
+		7: return TAGR | u64(heap.b[at..+4] as u32)
+		8: return heap.b[at..+8] as u64
+		_: return HOLE
+const SIZES: u8[16] = [0, 4, 4, 8, 8, 8, 1, 4, 8, 4, 0, 0, 0, 0, 0, 0]
+inline fn length_of(m: Cage, r: u32) -> u32:            // of a list or typed array
+	read k = m.kinds[kind_at(m, r)]
+	return k.n if k.what == K_ROW else high_of(m.h, r, 0)
+const END: u64 = 0xfffc000000000001
+// Element i of a list or typed array, END if it isn't that long, and HOLE if it takes C to say, or if there is nothing at this place.
+inline fn look(m: Cage, r, i: u32) -> u64:
+	let x = peek(m, r, i)
+	return x if x != HOLE else typed_at(m, r, i)
+fn typed_at(m: Cage, r, i: u32) -> u64:
+	read k = m.kinds[kind_at(m, r)]
+	if k.what != K_TA or k.sub > 8 or low(m.h, r, 1) == 0: return HOLE
+	return element_far(m.h, G_TA0 +% k.sub, low(m.h, r, 1), i) if i < high_of(m.h, r, 0) else END
+inline fn peek(m: Cage, r, i: u32) -> u64:              // the same, but HOLE for all typed arrays
+	let h = low(m.h, r, 0)
+	if h == G_ARR: return word(m.h, high_of(m.h, r, 1), i) if i < high_of(m.h, r, 0) else END
+	read k = m.kinds[h & 0xfffff]
+	if k.flat == 0: return HOLE
+	if i >= (k.n if k.flat > 32 else high_of(m.h, r, 0)): return END
+	let mem = (k.flat & 31) -% 1
+	return load(m.h, (r +% k.row if k.flat > 32 else high_of(m.h, r, 1)) +% i *% SIZES[mem & 15], mem)
+fn element_of(edit m: Cage, r, i: u32) -> u64 or Thrown:       // the same with what the prototypes have there
+	let x = look(m, r, i)
+	if x < HOLE: return x
+	if low(m.h, r, 0) == G_ARR and behind(m.h) == 0: return TAGR
+	return element_by(edit m, r, i64(i))
+fn element_by(edit m: Cage, r: u32, i: i64) -> u64 or Thrown:
+	let y = rt_element_at(edit m, TAGR | r, i) else: return Thrown.Thrown
+	return y
+
+// [a, b]. `made`: the kinds that the analysis expects of what is made at the place of a call, or 0.
+pub fn s_pair(edit m: Cage, a, b, made: u64) -> u64:
+	let h = made_there(m, made, MADE_PAIR)
+	if h != 0 and m.kinds[h & 0xfffff].what == K_ROW and m.kinds[h & 0xfffff].n == 2:
+		let x = put_two(edit m, h, a, b)
+		if x != 0: return x
+	let p = fresh(edit m, G_ARR, 32)
+	edit l = m.h.b[p..+32] as Two
+	l = Two(hdr: G_ARR, len: 2, cap: 2, data: p +% 16, a:, b:)
+	return TAGR | as_kind(edit m, p, h)
+fn put_two(edit m: Cage, h: u32, a, b: u64) -> u64:     // an object of a kind with two places, or 0 if that doesn't take these
+	let at = m.kinds[h & 0xfffff].slots
+	let p = slot_there(m.h, at)
+	let q = slot_there(m.h, at +% 1)
+	if p.absent | q.absent != 0 or p.rank | q.rank != 0 or not it_fits(edit m, a, p.fit) or not it_fits(edit m, b, q.fit): return 0
+	let r = fresh(edit m, h, m.kinds[h & 0xfffff].size)
+	lay_down(edit m.h, u64(r) + p.off, p.mem, a)
+	lay_down(edit m.h, u64(r) + q.off, q.mem, b)
+	return TAGR | r
+// What `next` gives to a program: { value: x, done }.
+pub fn s_result(edit m: Cage, x: u64, done: bool, made: u64) -> u64:
+	let form = low(m.h, RESULT, 0)
+	if form != 0:
+		let r = fresh(edit m, form, 32)
+		set(edit m.h, r +% 8, x)
+		set(edit m.h, r +% 16, truth(done))
+		return TAGR | r
+	let h = made_there(m, made, MADE_RECORD)
+	if h != 0 and is_result(m, h):
+		let y = put_two(edit m, h, x, truth(done))
+		if y != 0: return y
+	let r = fresh(edit m, G_OBJ, 64)
+	edit d = m.h.b[r..+32] as Dict
+	d = Dict(hdr: G_OBJ, len: 2, cap: 2, data: Entries(at: r +% 32), live: 2, proto: built(m.h, 0), slot: 0, inner: 2)
+	set(edit m.h, r +% 32, TAGR | T_value)
+	set(edit m.h, r +% 40, x)
+	set(edit m.h, r +% 48, TAGR | T_done)
+	set(edit m.h, r +% 56, truth(done))
+	return TAGR | as_kind(edit m, r, h)
+fn is_result(m: Cage, h: u32) -> bool:                  // a kind with just these two, and nothing special about it
+	read k = m.kinds[h & 0xfffff]
+	if k.what != K_REC or k.id != 0 or k.sub != 0 or k.n != 2: return false
+	return slot_there(m.h, k.slots).name == T_value and slot_there(m.h, k.slots +% 1).name == T_done
+inline fn end_or(edit m: Cage, x, made: u64) -> u64: return s_result(edit m, TAGR if x == HOLE else x, x == HOLE, made)
+
+// ---- properties and calls
+
+// x[name], for one of the few names that stand in `it_near`: 0 @@iterator, 1 next, 2 return.
+fn near(edit m: Cage, x: u64, name, place: u32) -> u64 or Thrown:
+	if is_obj(x) and at_of(x) > 1:
+		let y = prop_get(edit m, at_of(x), name, NEAR +% place *% 24)
+		if y < HOLE: return y
+	if low(m.h, name, 0) >= 2:                          // a symbol
+		let s = rt_get_rare(edit m, x, TAGR | name) else: return Thrown.Thrown
+		return s
+	let y = rt_get(edit m, x, TAGR | name) else: return Thrown.Thrown
+	return y
+fn method(edit m: Cage, x: u64, name: u32) -> u64 or Thrown:   // undefined if there is none, and an error if it is no function
+	let f = f_method_of(edit m, x, TAGR | name) else: return Thrown.Thrown
+	return f
+inline fn iterator(m: Cage) -> u32: return low(m.h, SYMBOLS, 0) held by m
+// `done` or `value` of what `next` gave.
+fn field(edit m: Cage, x: u64, name: u32) -> u64 or Thrown:
+	let r = at_of(x)
+	let h = low(m.h, r, 0)
+	if h == G_OBJ:
+		let i = prop_find(m, r, TAGR | name)
+		let e = high_of(m.h, r, 1) +% u32(i & 0xffffffff) *% 16
+		if i >= 0 and word(m.h, e, 0) & ACCESSOR == 0: return word(m.h, e, 1)
+	else:
+		read e = m.h.b[MEGA +% (((name >> 3) +% h *% 181) & 8191) *% 32..+32] as Shared
+		if e.hdr == h and e.name == name and e.slot != NONE and e.absent == 0 and e.rank == 0:
+			let y = load(m.h, r +% e.off, e.mem)
+			if y != HOLE: return y
+	let y = rt_field(edit m, x, name) else: return Thrown.Thrown
+	return y
+fn call_it(edit m: Cage, f, self: u64) -> u64 or Thrown:       // a getter can have made f just now, and then nobody else knows it
+	let was = m.held()
+	m.hold_two(f, self)
+	let y = f_call_it(edit m, f, self, 0, 0, 0)
+	m.drop(was)
+	return asked(m, y)
+fn callable(m: Cage, f: u64) -> bool:
+	if not is_obj(f): return false
+	let h = low(m.h, at_of(f), 0)
+	return h == G_FUNC or h == G_NATIVE or rt_callable(m, f)
+inline fn whose(m: Cage, f: u64) -> u32:                // which of our functions it is
+	return high_of(m.h, at_of(f), 3) if is_obj(f) and at_of(f) > 1 and low(m.h, at_of(f), 0) == G_NATIVE else BY_OTHER
+
+// ---- what is built in, as it was from the start
+
+fn still(edit m: Cage, proto, key, want: u32) -> bool:  // whether a prototype has this for itself. want: 0 if it is not to have it
+	let r = settled(edit m, built(m.h, proto))
+	let d = own_of(m.h, r)
+	if d == NONE: return false
+	let i = prop_find(m, d, TAGR | key) if d != 0 else -1
+	if i < 0: return want == 0
+	let e = high_of(m.h, d, 1) +% u32(i & 0xffffffff) *% 16
+	return want != 0 and word(m.h, e, 0) & ACCESSOR == 0 and word(m.h, e, 1) == TAGR | built(m.h, want)
+// Nor whether leaving early is something that it would hear of: what is built in has no `return`, unless a program adds one.
+fn silent(edit m: Cage, proto, above: u32) -> bool:
+	return still(edit m, proto, T_return, 0) and under(edit m, proto, above)
+fn under(edit m: Cage, proto, above: u32) -> bool:      // whether nothing was put in between. `still` has seen that it is a dictionary
+	let r = settled(edit m, built(m.h, proto))
+	return high_of(m.h, own_of(m.h, r), 2) & 0xfffffff8 == built(m.h, above)
+fn calm(edit m: Cage) -> bool:
+	if low(m.h, WAYS, 0) != epoch(m.h): check(edit m)
+	return intact(m, ITSELF)
+fn check(edit m: Cage):
+	ships
+	let key = iterator(m)
+	var calm = still(edit m, I_OBJECT, T_return, 0) and silent(edit m, I_ITERATOR, I_OBJECT)
+	for i in I_ARRAYIT..<I_STRINGIT + 1: calm = calm and silent(edit m, i, I_ITERATOR)
+	let next = calm and still(edit m, I_ARRAYIT, T_next, I_FARRAYNEXT)
+	var typed = next and still(edit m, I_TYPED, key, I_FTYPEDVALUES)
+	for i in 0..<12: typed = typed and still(edit m, I_TA0 + i, key, 0) and under(edit m, I_TA0 + i, I_TYPED)
+	let arrays = next and still(edit m, I_ARRAY, key, I_FARRAYVALUES)
+	let w = Ways(
+		epoch: epoch(m.h),
+		arrays: u8(arrays),
+		pairs: u8(arrays and still(edit m, I_ARRAY, T_entries, I_FARRAYENTRIES)),
+		typed: u8(typed),
+		maps: u8(calm and still(edit m, I_MAP, key, I_FMAPENTRIES) and still(edit m, I_MAPIT, T_next, I_FMAPNEXT)),
+		sets: u8(calm and still(edit m, I_SET, key, I_FSETVALUES) and still(edit m, I_SETIT, T_next, I_FSETNEXT)),
+		strings: u8(calm and still(edit m, I_STRING, key, I_FSTRINGIT) and still(edit m, I_STRINGIT, T_next, I_FSTRINGNEXT)),
+		itself: u8(calm and still(edit m, I_ITERATOR, key, I_FSELF) and still(edit m, I_MAPIT, key, 0) and still(edit m, I_SETIT, key, 0)),
+		begun: m.h.b[WAYS +% STARTED], above: m.h.b[WAYS +% ABOVE])
+	edit was = m.h.b[WAYS..+16] as Ways
+	was = w
+// Whether an object has the prototype of its kind and no iterator of its own. `own`: the dictionary with what it has besides, or 0.
+inline fn usual(edit m: Cage, own, proto: u32) -> bool: return own == 0 or unchanged(edit m, own, proto)
+fn unchanged(edit m: Cage, own, proto: u32) -> bool:
+	ships
+	var q = own
+	for _ in 0..<8:                                     // classes in between are fine if they say nothing about it
+		if not dictionary(low(m.h, q, 0)) or prop_find(m, q, TAGR | iterator(m)) >= 0: return false
+		let p = high_of(m.h, q, 2) & 0xfffffff8
+		if p == built(m.h, proto): return true
+		if p == 0: return false
+		q = settled(edit m, p)
+	return false
+// What to step through to go over x, if nothing of the program has a say in that: x itself if it has places, or an iterator. Else 0.
+fn known(edit m: Cage, x: u64) -> u64:
+	if low(m.h, WAYS, 0) != epoch(m.h): check(edit m)
+	if is_plain(m, x): return x if intact(m, ARRAYS) else 0
+	let r = body(edit m, x)
+	if r == 0: return x if is_text(m, x) and intact(m, STRINGS) else 0
+	read k = m.kinds[kind_at(m, r)]
+	let h = low(m.h, r, 0)
+	let what = k.what
+	match what:
+		K_ARR, K_ROW: return TAGR | r if intact(m, ARRAYS) and usual(edit m, low(m.h, r, 1) if k.form == 2 else 0, I_ARRAY) else 0
+		K_TA:
+			let as = I_TA0 +% k.sub
+			return TAGR | r if intact(m, TYPED) and low(m.h, r, 1) != 0 and usual(edit m, low(m.h, r, 2) if k.mine == 0 else 0, as) else 0
+		K_MAP, K_SET:
+			if not intact(m, SETS if what == K_SET else MAPS) or h -% G_WMAP <= 1: return 0
+			if not usual(edit m, high_of(m.h, r, 2) if k.mine == 0 else 0, I_SET if what == K_SET else I_MAP): return 0
+			return TAGR | over_map(edit m, r, 0 if what == K_SET else 2)
+		K_IT: return TAGR | r if intact(m, ITSELF) and intact(m, MAPS) and intact(m, SETS) and not special(h) else 0
+		_: return 0
+pub fn s_known(edit m: Cage, x: u64) -> u64: return known(edit m, x)
+
+inline fn special(h: u32) -> bool: return h -% G_ITX0 <= 3      // an iterator of ours that has properties of its own or another prototype
+fn usual_way(edit m: Cage, x: u64) -> u32:              // which function goes over something that `known` knows
+	let r = body(edit m, x)
+	if r == 0: return I_FSTRINGIT
+	match what(m, r):
+		K_TA: return I_FTYPEDVALUES
+		K_MAP: return I_FMAPENTRIES
+		K_SET: return I_FSETVALUES
+		K_IT: return I_FSELF
+		_: return I_FARRAYVALUES
+
+// ---- Maps and Sets
+
+fn over_map(edit m: Cage, r, how: u32) -> u32:          // an iterator over the keys, the values or both
+	let data = high_of(m.h, r, 1)
+	edit here = m.h.b[data -% 4..+4] as u32             // the entries hear that something goes over them: LINK in maps.h
+	here = 1
+	return s_it_new(edit m, how, r, data, 0)
+pub fn s_it_new(edit m: Cage, how, map, data, pos: u32) -> u32:
+	let t = fresh(edit m, G_IT0 +% how, 16)
+	edit it = m.h.b[t..+16] as Over
+	it = Over(hdr: G_IT0 +% how, map: Table(at: map), pos:, data: Entries(at: data))
+	return t
+// The next place in a Map or Set that `t` goes over, and `t` moves on. `all` if there is none any more, and NONE if there is something to look after first.
+inline fn step(edit heap: Heap, t: u32) -> u32:
+	edit it = heap.b[t..+16] as Over
+	read all = heap.b[it.map.at..+32] as Dict
+	var at = it.pos
+	if at == NONE: return all.len
+	if all.data.at != it.data.at: return NONE
+	if at < all.len:
+		if guess(word(heap, all.data.at +% at *% 16, 0) == HOLE): return NONE
+	it.pos = at +% 1 if at < all.len else NONE
+	return at
+pub fn s_it_over(edit m: Cage, r, how: u32) -> u32: return over_map(edit m, r, how)
+// The next entry, or how many there are if that was all. Then it stays at the end.
+pub fn s_it_step(edit m: Cage, t: u32) -> u32:
+	let i = step(edit m.h, t)
+	if guess(i != NONE): return i
+	s_it_find(edit m, t)
+	return step(edit m.h, t)
+pub fn s_it_entry(edit m: Cage, t, i: u32, made: u64) -> u64:
+	let map = high_of(m.h, t, 0)
+	let e = high_of(m.h, map, 1) +% i *% 16
+	var how = low(m.h, t, 0) -% G_IT0
+	if how > 2: how = m.kinds[kind_at(m, t)].sub
+	let key = word(m.h, e, 0)
+	if how == 0: return key
+	let h = low(m.h, map, 0)
+	let x = word(m.h, e, 1) if h == G_MAP or h != G_SET and what(m, map) != K_SET else key
+	return x if how == 1 else s_pair(edit m, key, x, made)
+fn entry_next(edit m: Cage, t: u32, made: u64) -> u64 or Thrown:       // what comes next, or HOLE. Throws nothing, but so `pull` can end with it
+	let i = s_it_step(edit m, t)
+	return s_it_entry(edit m, t, i, made) if i < high_of(m.h, high_of(m.h, t, 0), 0) else HOLE
+
+// ---- one step
+
+// The next thing from an iterator over something like a list or over a text, or HOLE.
+fn along(edit m: Cage, r: u32, made: u64) -> u64 or Thrown:
+	let of = low(m.h, r, 1)
+	let i = high_of(m.h, r, 1)
+	let how = high_of(m.h, r, 0) & 15
+	if how == 1 and of != 0:
+		let x = peek(m, of, i)
+		if x < HOLE:
+			set_high(edit m.h, r +% 8, i +% 1)
+			return x
+	return along_far(edit m, r, of, i, how, made)
+inline fn set_high(edit heap: Heap, at, x: u32):
+	edit w = heap.b[at +% 4..+4] as u32
+	w = x
+fn along_far(edit m: Cage, r, of, plain i, how: u32, made: u64) -> u64 or Thrown:
+	ships
+	if of == 0: return HOLE
+	let at = i64(high_of(m.h, r, 0) >> 4) << 32 | i64(i)
+	let n = i64(high_of(m.h, of, 0)) if how == 3 else try far_length(edit m, of)
+	edit it = m.h.b[r..+16] as Walk
+	if at >= n:
+		it.of = 0
+		return HOLE
+	it.pos = i +% 1
+	it.how = u32((at + 1) >> 32) << 4 | how
+	if how == 3:
+		let c = char_at(edit m, of, i)
+		set_high(edit m.h, r +% 8, i +% high_of(m.h, c, 0))
+		return TAGR | c
+	let key = raw(f64(at))
+	if how == 0: return key
+	let o = settled(edit m, of)
+	let x = try element_of(edit m, o, i) if at < 0xffffffff else try element_by(edit m, o, at)
+	return x if how == 1 else s_pair(edit m, key, x, made)
+fn far_length(edit m: Cage, of: u32) -> i64 or Thrown:
+	let r = settled(edit m, of)
+	let k = what(m, r)
+	if k == K_TA:
+		if low(m.h, r, 1) == 0: return detached(edit m)
+		return i64(high_of(m.h, r, 0))
+	if k == K_ARR or k == K_ROW: return i64(length_of(m, r))
+	let n = rt_length_of(edit m, TAGR | of) else: return Thrown.Thrown      // which can go on with the iterator up to its end, and that lets go of `of`
+	return n
+fn detached(edit m: Cage) -> Thrown: return throws(edit m, "TypeError: Cannot perform %ArrayIteratorPrototype%.next on a detached ArrayBuffer")
+
+// Lets a generator go on. why: 0 if it has come to its end, and then this is what it returned. 3: this is the very object that somebody else's `next` gave to it. Else the next thing.
+fn go(edit m: Cage, s: u32, sent: u64, mode: u32, edit why: u32) -> u64 or Thrown:
+	set_high(edit m.h, s +% 32, 0)
+	let x = re_gen_run(edit m, s, sent, mode)
+	edit run = m.h.b[RUN..+248] as Run
+	if run.unwind != 0: return Thrown.Thrown
+	why = run.yield
+	run.yield = 0
+	if why == 3: asleep_over(edit m, s, x)
+	return x
+// Another generator can have gone on since `next` gave x to this one: in a getter for `done`. What it noted then is no register of this one.
+fn asleep_over(edit m: Cage, s: u32, x: u64):
+	read notes = m.h.b[NOTES..+16] as Notes
+	if x != notes.gave or notes.last == 0: return
+	for i in 0..<high_of(m.h, s, 0):
+		if word(m.h, s +% 40, i) == TAGR | notes.last: return set_high(edit m.h, s +% 32, notes.last)
+fn at_work(edit m: Cage) -> Thrown: return throws(edit m, "TypeError: Generator is already running")
+
+// What stands in the object that `next` gave: the value, or HOLE if that was all. skip: nobody wants to know the value, and so nobody asks for it.
+fn taken(edit m: Cage, y: u64, skip: bool) -> u64 or Thrown:
+	let r = at_of(y) if is_obj(y) else 0
+	if r > 1 and low(m.h, r, 0) == G_OBJ and high_of(m.h, r, 0) >= 2:
+		read d = m.h.b[high_of(m.h, r, 1)..+32] as u64[4]
+		if d[0] == TAGR | T_value and d[2] == TAGR | T_done: return HOLE if yes(m, d[3]) else d[1]     // as nearly everybody writes it
+	if not is_object(edit m, y): return throws_of(edit m, "TypeError: Iterator result ", 1, y, " is not an object")
+	let end = try field(edit m, y, T_done)
+	if yes(m, end): return HOLE
+	if skip: return TAGR
+	return field(edit m, y, T_value)
+
+// The next thing from a record, or from an iterator over a Map or Set. HOLE if there is none.
+fn pull(edit m: Cage, t: u32, skip: bool) -> u64 or Thrown:
+	ships
+	if word(m.h, t, 0) == u64(BY_HELP) << 32 | u64(G_ITREC): return help(edit m, low(m.h, low(m.h, t, 1), 3) +% 16 held by t)
+	if guess(not unhurried(edit m.h)): return pull_late(edit m, t, skip)     // each way ends with a call, so that this needs no room on the stack
+	if low(m.h, t, 0) != G_ITREC: return entry_next(edit m, t, 0)
+	let it = low(m.h, t, 1) held by t                   // only `fill` puts another one there, for BY_LATER, and then nobody needs the old one any more
+	match high_of(m.h, t, 0):
+		BY_LIST: return along(edit m, it, 0)
+		BY_GEN: return gen_step(edit m, it, skip)
+		_: return pull_far(edit m, t, skip)
+// For whoever asks again and again: the next thing if it is one of a plain list, without a call. HOLE: `pull` has to look.
+inline fn at_hand(edit m: Cage, t: u32) -> u64:
+	let it = low(m.h, t, 1)
+	if high_of(m.h, t, 0) == BY_LIST and high_of(m.h, it, 0) & 15 == 1 and low(m.h, it, 1) != 0 and unhurried(edit m.h):
+		let i = high_of(m.h, it, 1)
+		let x = peek(m, low(m.h, it, 1), i)
+		if x < HOLE:
+			set_high(edit m.h, it +% 8, i +% 1)
+			return x
+	return HOLE
+fn pull_late(edit m: Cage, t: u32, skip: bool) -> u64 or Thrown:
+	ships
+	if not enough(edit m, 1): return Thrown.Thrown
+	edit run = m.h.b[RUN..+248] as Run
+	run.fuel +%= 1                                      // `pull` takes it again. It can be the last there is
+	return pull(edit m, t, skip)
+fn gen_step(edit m: Cage, it: u32, skip: bool) -> u64 or Thrown:
+	ships
+	var why: u32 = 0
+	let y = try gen_on(edit m, it, TAGR, edit why)
+	if why == 3: return taken(edit m, y, skip)
+	return y if why != 0 else HOLE
+// The same as `go` for a generator in any state.
+fn gen_on(edit m: Cage, it: u32, sent: u64, edit why: u32) -> u64 or Thrown:
+	let s = low(m.h, it, 3) held by it
+	let state = low(m.h, s, 2)
+	if state == AT_WORK: return at_work(edit m)
+	if state == OVER:
+		why = 0
+		return TAGR
+	let other = high_of(m.h, s, 4) held by s            // it is in one of its registers: `asleep_over` looks
+	if other != 0:
+		let x = try through(edit m, s, other, sent, edit why)
+		if why != 0: return x
+	return go(edit m, s, sent, GO_NEXT, edit why)
+// A generator that sleeps in `yield*` has no part in the next step: what it goes over (t) is asked right here. why is 0 if that has come to its end or threw. The generator then has to wake up, and finds in the record what happened.
+fn through(edit m: Cage, s, t: u32, sent: u64, edit why: u32) -> u64 or Thrown:
+	ships
+	if ask_deep(edit m): return Thrown.Thrown
+	set_state(edit m.h, s, AT_WORK)
+	let x = handed_on(edit m, t, sent, edit why) else:
+		why = 0
+		return broke(edit m, s, t)
+	set_state(edit m.h, s, 0)
+	if why == 0: lay(edit m, t, BY_ENDED, x)
+	return x
+fn handed_on(edit m: Cage, t: u32, sent: u64, edit why: u32) -> u64 or Thrown:
+	if high_of(m.h, t, 0) != BY_GEN:
+		let x = try pull(edit m, t, false)
+		why = u32(x != HOLE)
+		return x if x != HOLE else TAGR
+	let y = try gen_on(edit m, low(m.h, t, 1) held by t, sent, edit why)
+	if why != 3: return y
+	let end = try field(edit m, y, T_done)              // each `yield*` that it goes through asks for itself
+	if not yes(m, end): return y
+	why = 0
+	return field(edit m, y, T_value)
+fn broke(edit m: Cage, s, t: u32) -> u64 or Thrown:
+	read run = m.h.b[RUN..+248] as Run
+	set_state(edit m.h, s, OVER if run.unwind != 1 else 0)
+	if run.unwind != 1: return Thrown.Thrown
+	let line = run.line
+	let e = e_s_caught(edit m)
+	edit notes = m.h.b[NOTES..+16] as Notes
+	notes.line = line
+	lay(edit m, t, BY_THREW, e)
+	return TAGR
+inline fn set_state(edit heap: Heap, s, x: u32):
+	edit state = heap.b[s +% 16..+4] as u32
+	state = x
+fn lay(edit m: Cage, t, by: u32, x: u64):
+	edit r = m.h.b[t..+24] as Record
+	r.by = by
+	r.val = x
+pub fn s_left(edit m: Cage, t: u32) -> u64:             // what `next` gives to that generator then
+	let x = word(m.h, t, 2)
+	if high_of(m.h, t, 0) == BY_ENDED: return s_result(edit m, x, true, 0)
+	let wrong = e_thrown_value(edit m, x)
+	read notes = m.h.b[NOTES..+16] as Notes
+	let line = notes.line
+	edit run = m.h.b[RUN..+248] as Run
+	run.line = line
+	return TAGR
+fn pull_far(edit m: Cage, t: u32, skip: bool) -> u64 or Thrown:
+	ships
+	let it = low(m.h, t, 1) held by t
+	match high_of(m.h, t, 0):
+		BY_TEXT: return along(edit m, it, 0)
+		BY_MAP, BY_SET: return entry_next(edit m, it, 0)
+		BY_LATER:
+			let o = try iterator_of(edit m, TAGR | it, false)
+			let next = try near(edit m, o, T_next, 1)
+			fill(edit m, t, o, next)
+			return pull(edit m, t, skip)
+		BY_NOBODY: return HOLE
+		BY_SLOW:
+			let y = f_slowly(edit m, TAGR | high_of(m.h, t, 1) held by t, TAGR | it)
+			let z = try asked(m, y)
+			return taken(edit m, z, skip)
+		_:
+			let before = hands(m.h)
+			let y = f_call_it(edit m, TAGR | high_of(m.h, t, 1) held by t, TAGR | it, 0, 0, 0)     // t leads to both, so nothing else has to hold them
+			if threw(m): return Thrown.Thrown
+			if hands(m.h) != before: gave_up(edit m, t)
+			return taken(edit m, y, skip)
+fn gave_up(edit m: Cage, t: u32):                       // the compiled copy of its `next`
+	let by = high_of(m.h, t, 0) +% BY_AGAIN
+	set_high(edit m.h, t, by)
+	if by != BY_SLOW or high_of(m.h, t, 1) == 0: return
+	edit slow = m.h.b[SLOW..+4] as u32
+	slow = sign(m, high_of(m.h, t, 1))
+inline fn hands(heap: Heap) -> u64:                     // how often compiled code has handed over to the interpreter
+	read run = heap.b[RUN..+248] as Run
+	return run.hands
+
+// The next thing of what `opened` gave, or HOLE. at: the place in it, if it has places.
+fn follow(edit m: Cage, t: u64, edit at: u32) -> u64 or Thrown:
+	let r = at_of(t)
+	let h = low(m.h, r, 0)
+	if h == G_ITREC or h -% G_IT0 <= 2: return pull(edit m, r, false)
+	let i = at
+	let x = look(m, r, i)
+	if x < HOLE:
+		at = i +% 1
+		return x
+	return follow_far(edit m, r, edit at)
+fn follow_far(edit m: Cage, t: u32, edit at: u32) -> u64 or Thrown:
+	ships
+	let r = settled(edit m, t)
+	let k = what(m, r)
+	if k == K_IT: return pull(edit m, r, false)
+	let i = at
+	if k == K_TEXT:
+		if i >= high_of(m.h, r, 0): return HOLE
+		let c = char_at(edit m, r, i)
+		at = i +% high_of(m.h, c, 0)
+		return TAGR | c
+	if k == K_TA and low(m.h, r, 1) == 0: return detached(edit m)
+	if i >= length_of(m, r): return HOLE
+	at = i +% 1
+	return element_of(edit m, r, i)
+
+// A whole turn of `for (… of …)` in the interpreter: ITSTEP, ITMORE, JF, ITAT and ITNEXT, which lie there one behind the other.
+// Gives where it goes on, which is odd if something was thrown. Functions by themselves, so that the loop has its registers for itself.
+fn turn_at(edit m: Cage, pc, base: u32) -> u32:
+	ships
+	read i = m.h.b[pc..+44] as u16[22]
+	let t = at_of(word(m.h, base, u32(i[2])))
+	let how = low(m.h, t, 0) -% G_IT0
+	if how > 1: return turn_far(edit m, pc, base)
+	let to = base +% u32(i[13]) *% 8
+	let end = pc +% 16 +% wide(i[10], i[11])
+	let n = step(edit m.h, t)
+	if guess(n == NONE): return turn_far(edit m, pc, base)
+	read all = m.h.b[high_of(m.h, t, 0)..+32] as Dict
+	if n >= all.len: return end
+	set(edit m.h, to, word(m.h, all.data.at +% n *% 16, how if all.hdr == G_MAP else 0))
+	return pc +% 44
+fn turn_far(edit m: Cage, pc, base: u32) -> u32:
+	ships
+	here(edit m.h, pc)
+	let i = m.h.b[pc..+44] as u16[22]
+	let k = word(m.h, base, u32(i[3]))
+	var at = plain(js_i32(of_bits(k))) if number(k) else 0
+	let x = follow(edit m, word(m.h, base, u32(i[2])) held by m, edit at) else: return pc | 1
+	if x == HOLE: return pc +% 16 +% wide(i[10], i[11])
+	set(edit m.h, base +% u32(i[13]) *% 8, x)
+	set(edit m.h, base +% u32(i[19]) *% 8, number_of(at))
+	return pc +% 44
+
+// ---- to open and to close
+
+// Whether this function of ours would take the object: only then nobody has to call it.
+fn takes(m: Cage, by, r: u32) -> bool:
+	let k = what(m, r)
+	match by:
+		BY_LIST: return k == K_AIT and high_of(m.h, r, 0) & 15 != 3
+		BY_TEXT: return k == K_AIT and high_of(m.h, r, 0) & 15 == 3
+		BY_GEN: return low(m.h, r, 0) == G_GEN and high_of(m.h, low(m.h, r, 3), 2) & S_ASYNC == 0
+		BY_MAP: return k == K_IT and what(m, high_of(m.h, r, 0)) == K_MAP
+		BY_SET: return k == K_IT and what(m, high_of(m.h, r, 0)) == K_SET
+		BY_BOTH: return k == K_IT
+		BY_HELP: return helper_of(m, r) != 0
+		_: return false
+fn sign(m: Cage, f: u32) -> u32:                        // stands for the function that all closures of it share
+	let h = low(m.h, f, 0)
+	return h if h >= KIND0 else high_of(m.h, f, 0)
+fn kind_of_slow(m: Cage, f: u64) -> u32: return BY_AGAIN if is_obj(f) and at_of(f) > 1 and sign(m, at_of(f)) == low(m.h, SLOW, 0) else BY_OTHER      // then once is enough
+fn fill(edit m: Cage, t: u32, it, next: u64):
+	let by = whose(m, next)
+	let r = body(edit m, it)
+	let ours = by -% 1 < BY_HELP and takes(m, by, r)
+	edit q = m.h.b[t..+24] as Record
+	q = Record(hdr: G_ITREC, by: by if ours else kind_of_slow(m, next), it: r if ours else at_of(it), next: at_of(next) if is_obj(next) and at_of(next) > 1 else 0, val: TAGR)
+fn record_of(edit m: Cage, it: u64) -> u32 or Thrown:   // asks an iterator for its `next`
+	let next = try near(edit m, it, T_next, 1)
+	let t = fresh(edit m, G_ITREC, 24)
+	fill(edit m, t, it, next)
+	return t
+fn iterator_of(edit m: Cage, x: u64, library: bool) -> u64 or Thrown:  // asks the program
+	let f = TAGR if nothing(x) else try near(edit m, x, iterator(m), 0)
+	if whose(m, f) == BY_SELF and is_object(edit m, x): return x
+	if not callable(m, f): return throws_of(edit m, "TypeError: ", 2, x, " is not iterable (cannot read property Symbol(Symbol.iterator))" if library else " is not iterable")
+	return result_of(edit m, f, x)
+fn result_of(edit m: Cage, f, x: u64) -> u64 or Thrown:
+	let it = try call_it(edit m, f, x)
+	if not is_object(edit m, it): return throws(edit m, "TypeError: Result of the Symbol.iterator method is not an object")
+	return it
+// What to step through to go over x. library: a built-in function asks.
+fn opened(edit m: Cage, x: u64, library: bool) -> u64 or Thrown:
+	let t = known(edit m, x)
+	if t != 0: return t
+	let it = try iterator_of(edit m, x, library)
+	return TAGR | try record_of(edit m, it)
+fn begun_by(edit m: Cage, x, f: u64) -> u64 or Thrown:          // the same if somebody has found f already, x's method for that. A getter can have given it, and what x has by now is another one
+	let t = known(edit m, x)
+	let usual = usual_way(edit m, x) if t != 0 else 0
+	if t != 0 and f == TAGR | built(m.h, usual): return t
+	let it = try result_of(edit m, f, x)
+	return TAGR | try record_of(edit m, it)
+
+// Tells an iterator that nobody wants the rest. at: the place where the loop is, if t has places. The program can put a `return` on the prototype in the middle of a loop, and that sees an iterator
+// which stands there. 0 for all that knows by itself where it is.
+fn shut(edit m: Cage, t: u64, at: u32) -> bool or Thrown:
+	let r = body(edit m, t)
+	var o = t
+	if r != 0 and low(m.h, r, 0) == G_ITREC:
+		if high_of(m.h, r, 0) == BY_LATER or high_of(m.h, r, 0) == BY_NOBODY: return true
+		o = TAGR | low(m.h, r, 1)
+	else if r == 0 or what(m, r) != K_REC:          // compiled code goes over the program's own iterators as they are
+		if unheard(edit m, r) or r == 0 and not is_text(m, t) or t == TAGR | EMPTY: return true
+		let q = at_of(stepper(edit m, t, at))
+		o = TAGR | low(m.h, q, 1)                       // the program has added a `return` in the middle of the loop
+	let was = m.held()
+	m.hold(o)
+	let ok = told_off(edit m, o)
+	m.drop(was)
+	return ok
+inline fn unheard(edit m: Cage, r: u32) -> bool:        // what is built in only hears of it if it has something of its own, or if a prototype has a `return`
+	return (r == 0 or not special(low(m.h, r, 0))) and calm(edit m)
+fn told_off(edit m: Cage, o: u64) -> bool or Thrown:    // `shut` holds o, and that leads to the generator or helper behind it
+	let f = try near(edit m, o, T_return, 2)
+	if nothing(f): return true
+	let by = whose(m, f)
+	let it = body(edit m, o)
+	if by == BY_RETURN and takes(m, BY_GEN, it): return gen_end(edit m, low(m.h, it, 3) held by it)
+	if by == BY_SHUT and takes(m, BY_HELP, it): return help_end(edit m, helper_of(m, it))
+	let y = try call_it(edit m, f, o)
+	if not is_object(edit m, y): return throws(edit m, "TypeError: iterator.return() did not return an object")
+	return true
+fn gen_end(edit m: Cage, s: u32) -> bool or Thrown:
+	let state = low(m.h, s, 2)
+	if state == AT_WORK: return at_work(edit m)
+	if state == OVER or not_begun(edit m, s): return true
+	var why: u32 = 0
+	let _ = try go(edit m, s, TAGR, GO_RETURN, edit why)
+	return true
+fn not_begun(edit m: Cage, s: u32) -> bool:             // a generator that has not started yet is over at once
+	if high_of(m.h, s, 2) & BEGUN != 0: return false
+	edit state = m.h.b[s +% 16..+4] as u32
+	state = OVER
+	return true
+// The same because of an exception. Whatever the iterator does then, only that one counts.
+fn shut_quietly(edit m: Cage, t: u64, at: u32):
+	if fine(shut(edit m, t, at)): return
+	edit run = m.h.b[RUN..+248] as Run
+	if run.unwind != 1: return
+	run.unwind = 0
+	run.what = 0
+	run.exc = TAGR
+// An exception ends going over something. The iterator hears about it, and the exception goes on.
+fn fail(edit m: Cage, t: u64, at: u32) -> Thrown:
+	read run = m.h.b[RUN..+248] as Run
+	if run.unwind != 1: return Thrown.Thrown
+	let line = run.line
+	let e = e_s_caught(edit m)
+	let was = m.held()
+	m.hold(e)
+	shut_quietly(edit m, t, at)
+	m.drop(was)
+	edit x = m.h.b[RUN..+248] as Run
+	if x.unwind == 0:
+		x.unwind = 1
+		x.what = 0
+		x.exc = e
+		x.line = line
+	return Thrown.Thrown
+
+// ---- all of it
+
+fn drain(edit m: Cage, t: u64) -> u32 or Thrown:
+	let l = list(edit m, 8)
+	let was = m.held()
+	m.hold_two(t, TAGR | l)
+	add_all(edit m, t, l, NONE)
+	m.drop(was)
+	if threw(m): return Thrown.Thrown
+	return l
+fn add_all(edit m: Cage, t: u64, l, most: u32):         // up to the end, or up to so many
+	var plain at: u32 = 0
+	for _ in 0..<most:
+		let x = follow(edit m, t, edit at) else: return
+		if x == HOLE: return
+		add(edit m, l, x)
+	let _ = shut(edit m, t, at) else: return
+// All that is in a list, if nothing of the program has to run for that. Else 0. An empty place that shows what a prototype has there, or has a getter, can change all that is behind it.
+inline fn far_apart(m: Cage, r, n: u32) -> bool:        // not all have a place in the list itself. It can say that it is very long, and be nearly empty
+	return m.kinds[kind_at(m, r)].form == 2 and low(m.h, low(m.h, r, 1), 3) < n
+// All elements of a list, one behind the other. false: one isn't there, and a prototype or a getter may have something to say about it.
+fn laid(edit m: Cage, r, n, to: u32) -> bool:
+	let h = low(m.h, r, 0)
+	let form = m.kinds[h & 0xfffff].form
+	if far_apart(m, r, n): return false
+	if n == 0: return true                              // an empty row ends before the place of its elements
+	let mem = 9 if form != 0 else m.kinds[h & 0xfffff].flat
+	let from = high_of(m.h, r, 1) if mem < 32 else 0    // a compiled pair has its elements in itself and can end before this place
+	var all = true
+	match mem:
+		2: all = laid_as(edit m.h, from, n, to, 1)
+		5: all = laid_as(edit m.h, from, n, to, 4)
+		8: all = laid_as(edit m.h, from, n, to, 7)
+		9: all = laid_as(edit m.h, from, n, to, 8)
+		10: all = laid_as(edit m.h, from, n, to, 9)
+		_:
+			for i in 0..<n:
+				var x = look(m, r, i)
+				if x == HOLE: x = rt_element_in(edit m, r, i)
+				all = all and x != HOLE
+				set(edit m.h, to +% i *% 8, x if x != HOLE else TAGR)
+	return all or form != 2 and behind(m.h) == 0
+inline fn laid_as(edit heap: Heap, from, n, to: u32, mem: u8) -> bool:
+	var all = true
+	for i in 0..<n:
+		let x = load(heap, from +% i *% SIZES[mem & 15], mem)
+		all = all and x != HOLE
+		set(edit heap, to +% i *% 8, x if x != HOLE else TAGR)
+	return all
+fn copied(edit m: Cage, r: u32) -> u32:
+	let n = length_of(m, r)
+	if far_apart(m, r, n): return 0
+	let l = list(edit m, n)
+	if not laid(edit m, r, n, l +% 16): return 0
+	edit o = m.h.b[l..+16] as Obj
+	o.n = n
+	return l
+fn all_of(edit m: Cage, t: u64, made: u64) -> u32 or Thrown:   // t: from `opened`
+	let r = settled(edit m, at_of(t))
+	match what(m, r):
+		K_ARR, K_ROW:
+			let l = copied(edit m, r)
+			if l != 0: return l
+		K_IT:
+			let l = list(edit m, low(m.h, high_of(m.h, r, 0), 2))
+			while true:
+				let x = try entry_next(edit m, r, made)
+				if x == HOLE: return l
+				add(edit m, l, x)
+		_: pass
+	return drain(edit m, t)
+fn all_by(edit m: Cage, x, f, made: u64) -> u32 or Thrown: return all_of(edit m, try begun_by(edit m, x, f), made)
+pub fn s_list_of(edit m: Cage, x, plain made: u64) -> u32:    // as an array that is new, or 0 if something was thrown
+	let t = opened(edit m, x, false) else: return 0
+	let l = all_of(edit m, t, made) else: return 0
+	return l
+pub fn s_list_with(edit m: Cage, x, f, plain made: u64) -> u32:   // all that the iterator gives that f makes for x
+	let t = begun_by(edit m, x, f) else: return 0
+	let l = all_of(edit m, t, made) else: return 0
+	return l
+pub fn s_take_first(edit m: Cage, x: u64, most: u32) -> u32:   // the first few things, after which the iterator hears that nobody wants the rest
+	let t = opened(edit m, x, most != 0) else: return 0
+	let l = list(edit m, min(most, 8))
+	let was = m.held()
+	m.hold_two(t, TAGR | l)
+	add_all(edit m, t, l, most)
+	m.drop(was)
+	return l
+pub fn s_for_each(edit m: Cage, x, plain f, plain to: u64):             // calls a function of C for each thing, until it says no
+	let t = opened(edit m, x, true) else: return
+	tell_all(edit m, t, f, to)
+// The same for entries that nobody keeps: those of a Map are laid into one list, again and again.
+pub fn s_each_entry(edit m: Cage, x, plain f, plain to: u64):
+	let t = opened(edit m, x, true) else: return
+	let r = settled(edit m, at_of(t))
+	if low(m.h, r, 0) != G_IT0 +% 2 or what(m, high_of(m.h, r, 0)) != K_MAP: return tell_all(edit m, t, f, to)
+	let p = fresh(edit m, G_ARR, 32)
+	let was = m.held()
+	m.hold(t)
+	m.hold(TAGR | p)
+	let own = m.held()
+	while true:
+		let i = s_it_step(edit m, r)
+		let map = high_of(m.h, r, 0)
+		if i >= high_of(m.h, map, 0): break
+		let e = high_of(m.h, map, 1) +% i *% 16
+		edit l = m.h.b[p..+32] as Two
+		l = Two(hdr: G_ARR, len: 2, cap: 2, data: p +% 16, a: word(m.h, e, 0), b: word(m.h, e, 1))
+		let more = c_tell(edit m, f, TAGR | p, to)
+		m.drop(own)
+		if threw(m):
+			let _ = fail(edit m, t, 0)
+			break
+		if not more: break
+	m.drop(was)
+pub fn s_each_with(edit m: Cage, x, g, plain f, plain to: u64):
+	let t = begun_by(edit m, x, g) else: return
+	tell_all(edit m, t, f, to)
+fn tell_all(edit m: Cage, t, f, to: u64):
+	var plain at: u32 = 0
+	let was = m.held()
+	m.hold(t)
+	let place = at_of(m.held())
+	m.hold(TAGR)                                        // here lies the thing: whoever is told counts on that
+	let own = m.held()
+	while true:
+		let y = follow(edit m, t, edit at) else: break
+		if y == HOLE: break
+		set(edit m.h, place, y)
+		let more = c_tell(edit m, f, y, to)
+		m.drop(own)                                     // also of what that function has left there after a throw
+		if threw(m):
+			let _ = fail(edit m, t, at)
+			break
+		if not more:
+			let _ = shut(edit m, t, at) else: break
+			break
+	m.drop(was)
+
+// ---- what the interpreter does step by step. A place is a number, or for a record whether there was something, which it keeps then.
+
+// Whether nobody but us has a say in it when something goes over a list. Then it can be one that others have as well.
+pub fn s_lists_plain(edit m: Cage) -> bool:
+	if low(m.h, WAYS, 0) != epoch(m.h): check(edit m)
+	return intact(m, ARRAYS) and behind(m.h) == 0
+// Whether `v.entries()` gives the places and elements of an ordinary list. Then a loop goes over the list itself.
+pub fn s_plain_pairs(edit m: Cage, v: u64) -> bool:
+	let r = body(edit m, v)
+	if r == 0 or what(m, r) != K_ARR and what(m, r) != K_ROW: return false
+	read k = m.kinds[kind_at(m, r)]
+	let mine = k.mine != 0
+	let own = low(m.h, r, 1) if k.form == 2 else 0
+	if not intact(m, STARTED): return mine
+	if low(m.h, WAYS, 0) != epoch(m.h): check(edit m)
+	return intact(m, PAIRS) and (mine or own == 0)
+pub fn s_it_open(edit m: Cage, x: u64) -> u64 or Thrown:
+	if is_plain(m, x) and low(m.h, WAYS, 0) == epoch(m.h) and intact(m, ARRAYS): return x
+	let t = try opened(edit m, x, false)
+	return t
+pub fn s_it_record(edit m: Cage, it: u64) -> u64 or Thrown:
+	let t = try record_of(edit m, it)
+	return TAGR | t
+fn stepper(edit m: Cage, t: u64, at: u32) -> u64:              // what `opened` gave, as something that knows by itself where it is
+	let r = body(edit m, t)
+	if r != 0 and low(m.h, r, 0) == G_ITREC: return t
+	var by = BY_LIST if r != 0 else BY_TEXT
+	var next = I_FARRAYNEXT if r != 0 else I_FSTRINGNEXT
+	var it = r
+	if r != 0 and what(m, r) == K_IT:
+		let set = what(m, high_of(m.h, r, 0)) == K_SET
+		by = BY_SET if set else BY_MAP
+		next = I_FSETNEXT if set else I_FMAPNEXT
+	else:
+		it = fresh(edit m, G_AIT, 16)
+		edit w = m.h.b[it..+16] as Walk
+		w = Walk(hdr: G_AIT, how: 1 if r != 0 else 3, of: at_of(t), pos: at)
+	let q = fresh(edit m, G_ITREC, 24)
+	edit rec = m.h.b[q..+24] as Record
+	rec = Record(hdr: G_ITREC, by:, it:, next: built(m.h, next), val: TAGR)
+	return TAGR | q
+fn keep(edit m: Cage, r: u32, x: u64) -> u64:
+	edit rec = m.h.b[r..+24] as Record
+	rec.val = x if x != HOLE else TAGR
+	return truth(x != HOLE)
+pub fn s_it_next(edit m: Cage, t: u64) -> u64 or Thrown:
+	held t
+	let r = body(edit m, t)
+	if r == 0: return 0
+	if low(m.h, r, 0) == G_ITREC:
+		let x = try pull(edit m, r, false)
+		return keep(edit m, r, x)
+	if not enough(edit m, 1): return TAGR
+	if what(m, r) == K_IT: return number_of(s_it_step(edit m, r))
+	let f = try near(edit m, t, T_next, 1)
+	let y = try call_it(edit m, f, t)
+	if is_object(edit m, y): return y
+	return throws_of(edit m, "TypeError: Iterator result ", 1, y, " is not an object")
+pub fn s_it_take(edit m: Cage, t: u32, skip: bool) -> u64:     // the next thing for a pattern, or HOLE. Then nobody tells the iterator that this was all
+	held t
+	let x = pull(edit m, t, skip) else: return let_go(edit m, t)
+	return x if x != HOLE else let_go(edit m, t)
+fn let_go(edit m: Cage, t: u32) -> u64:
+	if low(m.h, t, 0) == G_ITREC: set_high(edit m.h, t, BY_NOBODY)
+	return HOLE
+fn places_of(m: Cage, r: u32) -> u32:                   // how many there are, or NONE if it isn't something with places
+	let k = what(m, r)
+	if k == K_IT: return high_of(m.h, high_of(m.h, r, 0), 0)
+	return length_of(m, r) if k == K_TEXT or k == K_ARR or k == K_ROW or k == K_TA else NONE
+fn room_for(edit m: Cage, x: u64) -> u32:                  // for how many things to make room
+	let r = body(edit m, x)
+	let n = places_of(m, r) if r != 0 else 4
+	return max(4, n) if n <= 4096 else 4
+pub fn s_it_done(edit m: Cage, t, at: u64) -> bool:
+	if at >= TAGB: return at & 1 == 0
+	let r = settled(edit m, at_of(t))
+	if number(at):
+		if what(m, r) == K_TA and low(m.h, r, 1) == 0:
+			let _ = detached(edit m)
+			return true
+		return of_bits(at) >= f64(places_of(m, r))
+	let end = field(edit m, at, T_done) else: return true
+	return yes(m, end)
+pub fn s_it_value(edit m: Cage, t, at, made: u64) -> u64 or Thrown:
+	let r = settled(edit m, at_of(t))
+	if at >= TAGB: return word(m.h, r, 2)
+	if not number(at):
+		let x = try field(edit m, at, T_value)
+		return x
+	let i = plain(js_i32(of_bits(at)))
+	match what(m, r):
+		K_TEXT: return TAGR | char_at(edit m, r, i)
+		K_IT: return s_it_entry(edit m, r, i, made)
+		_: pass
+	if i >= length_of(m, r): return TAGR
+	let x = try element_of(edit m, r, i)
+	return x
+pub fn s_it_close(edit m: Cage, t: u64, quiet: bool):  // ITCLOSE and `q_close` don't say where a loop over a list or text is. So a `return` that came in the middle of it sees an iterator at its beginning
+	if not is_obj(t) or at_of(t) <= 1: return
+	if quiet: shut_quietly(edit m, t, 0)
+	else:
+		let _ = shut(edit m, t, 0) else: return
+pub fn s_it_fail(edit m: Cage, t: u64):
+	let _ = fail(edit m, t, 0)
+
+// ---- the same for compiled code. false: it has to ask the interpreter, and nothing has happened yet
+
+inline fn at_site(edit m: Cage, site: u32) -> plain u32:      // notes where the program is, and gives what the place expects
+	var pc: u32 = 0
+	let fit = c_site(m, site, edit pc)
+	edit run = m.h.b[RUN..+248] as Run
+	run.pc = pc <<% 1 | 1
+	return fit
+fn handed(edit m: Cage, x: u64):                        // compiled code can't go on with this: the interpreter does
+	edit run = m.h.b[RUN..+248] as Run
+	if run.unwind != 0: return
+	run.result = x
+	run.unwind = 3
+// A program's own iterable is only asked for its iterator in the first step: here nobody looks if something was thrown.
+pub fn s_q_open(edit m: Cage, v: u64, edit x: u64) -> bool:
+	if not intact(m, STARTED) or not is_obj(v) or at_of(v) <= 1: return false
+	let t = known(edit m, v)
+	if t != 0:
+		x = t
+		return true
+	if not is_object(edit m, v): return false
+	let r = fresh(edit m, G_ITREC, 24)
+	edit q = m.h.b[r..+24] as Record
+	q = Record(hdr: G_ITREC, by: BY_LATER, it: at_of(v), next: 0, val: TAGR)
+	x = TAGR | r
+	return true
+// The same for compiled code that goes over a Map or Set of its own itself.
+pub fn s_q_over(edit m: Cage, v: u64, edit x: u64) -> bool:
+	if not intact(m, STARTED) or not is_obj(v) or at_of(v) <= 1: return false
+	if low(m.h, WAYS, 0) != epoch(m.h): check(edit m)
+	let r = body(edit m, v)
+	if r == 0: return s_q_open(edit m, v, edit x)
+	let set = what(m, r) == K_SET
+	if m.kinds[kind_at(m, r)].mine == 0 or not set and what(m, r) != K_MAP or not intact(m, SETS if set else MAPS): return s_q_open(edit m, v, edit x)
+	x = TAGR | r
+	return true
+pub fn s_q_step(edit m: Cage, t, at: u64, site: u32, edit x: u64) -> bool:
+	if not is_obj(t) or at_of(t) <= 1: return false
+	let r = settled(edit m, at_of(t))
+	if low(m.h, r, 0) == G_ITREC:
+		if ask_near_stack(m): return false
+		let fit = at_site(edit m, site)
+		x = TAGR
+		let was = m.held()
+		m.hold(t)
+		let y = pull(edit m, r, false) else:
+			m.drop(was)
+			return true
+		m.drop(was)
+		let more = keep(edit m, r, y)
+		x = more
+		if broken(m.h) != 0 or not it_fits(edit m, more, fit): handed(edit m, more)
+		return true
+	let k = what(m, r)
+	var pc: u32 = 0
+	if k == K_IT:
+		let before = word(m.h, r, 1)                    // the place, and the entries that it is one of
+		let place = number_of(s_it_step(edit m, r))
+		x = place
+		if it_fits(edit m, place, c_site(m, site, edit pc)): return true
+		set(edit m.h, r +% 8, before)
+		return false
+	if k != K_TEXT and k != K_ARR and k != K_ROW and k != K_TA: return false
+	x = at
+	return number(at) and it_fits(edit m, at, c_site(m, site, edit pc))
+pub fn s_q_more(edit m: Cage, t, at: u64, edit x: u64) -> bool:
+	let r = settled(edit m, at_of(t))
+	if at >= TAGB:
+		x = at
+		return low(m.h, r, 0) == G_ITREC
+	let n = places_of(m, r)
+	if not number(at) or n == NONE or what(m, r) == K_TA and low(m.h, r, 1) == 0: return false
+	x = truth(of_bits(at) < f64(n))
+	return true
+pub fn s_q_at(edit m: Cage, t, at: u64, made: u32, edit x: u64) -> bool:
+	let r = settled(edit m, at_of(t))
+	if at >= TAGB:
+		x = word(m.h, r, 2)
+		return low(m.h, r, 0) == G_ITREC
+	if not number(at): return false
+	let i = plain(js_i32(of_bits(at)))
+	let k = what(m, r)
+	if k == K_IT:
+		x = s_it_entry(edit m, r, i, c_made_at(m, made))
+		return true
+	let n = places_of(m, r)
+	if n == NONE or i >= n: return false
+	if k == K_TEXT:
+		x = TAGR | char_at(edit m, r, i)
+		return true
+	let y = look(m, r, i)
+	x = y if y != HOLE else rt_element_in(edit m, r, i)
+	return x != HOLE
+pub fn s_q_next(edit m: Cage, t, at: u64, edit x: u64) -> bool:
+	if at >= TAGB:
+		x = 0
+		return true
+	let r = settled(edit m, at_of(t))
+	if not number(at) or places_of(m, r) == NONE: return false
+	var n: u32 = 1
+	if low(m.h, r, 0) == 1:
+		let c = char_at(edit m, r, plain(js_i32(of_bits(at))))
+		n = high_of(m.h, c, 0)
+	x = raw(of_bits(at) + f64(n))
+	return true
+pub fn s_q_close(edit m: Cage, t: u64, quiet: bool, site: u32, edit x: u64) -> bool:   // leaves a loop early
+	let r = body(edit m, t)
+	x = TAGR
+	if (r == 0 or low(m.h, r, 0) != G_ITREC and what(m, r) != K_REC) and unheard(edit m, r): return true
+	if ask_near_stack(m): return false
+	let _ = at_site(edit m, site)
+	if not enough(edit m, 1): return true
+	s_it_close(edit m, t, quiet)
+	if broken(m.h) != 0: handed(edit m, TAGR)
+	return true
+pub fn s_q_arr_spread(edit m: Cage, v: u64, made: u32, edit x: u64) -> bool:   // [...v] for an ordinary array
+	if not intact(m, STARTED) or broken(m.h) != 0 or behind(m.h) != 0: return false
+	let r = spread(edit m, v)
+	if r == 0: return false
+	let want = made_there(m, c_made_at(m, made), MADE_LIST)
+	let same = as_they_lie(edit m, r, want) if want != 0 else 0
+	let l = same if same != 0 else copied(edit m, r)
+	if l == 0: return false
+	x = TAGR | (l if same != 0 else as_kind(edit m, l, want))
+	return true
+// `[...a, b]`: for each part there is a value at `at`, and 1 if it is to be gone over. false: something of the program would have to run for that, and nothing has happened
+pub fn s_q_parts(edit m: Cage, plain at, plain many, plain made: u32, edit x: u64) -> bool:
+	if not intact(m, STARTED) or broken(m.h) != 0 or behind(m.h) != 0: return false
+	for i in 0..<many:                                  // what is stepped through takes the place of the value, where the collector finds it
+		if word(m.h, at, i *% 2 +% 1) == 0: continue
+		let v = word(m.h, at, i *% 2)
+		let r = spread(edit m, v)
+		let l = copied(edit m, r) if r != 0 else 0
+		let t = TAGR | l if l != 0 else 0 if r != 0 else known(edit m, v)
+		if t == 0: return false
+		set(edit m.h, at +% i *% 16, t)
+	let l = list(edit m, max(many, 8))
+	let was = m.held()
+	m.hold(TAGR | l)
+	for i in 0..<many:
+		let v = word(m.h, at, i *% 2) held by m
+		if word(m.h, at, i *% 2 +% 1) == 0: add(edit m, l, v)
+		else: add_all(edit m, v, l, NONE)
+	m.drop(was)
+	x = TAGR | as_kind(edit m, l, made_there(m, c_made_at(m, made), MADE_LIST))
+	return true
+// A copy in the kind that is wanted, if that keeps its elements just as this one does, and none can be missing. Else 0.
+fn as_they_lie(edit m: Cage, r, want: u32) -> u32:
+	let n = length_of(m, r)
+	let from = high_of(m.h, r, 1)
+	let mem = m.kinds[want & 0xfffff].mem
+	read k = m.kinds[kind_at(m, r)]
+	if k.what == K_ROW or k.form != 0 or k.mem != mem or mem -% 1 > 6: return 0        // numbers, truth values and references
+	let size = SIZES[mem & 15]
+	if was_kind(m, header(m.h, r)) != want:
+		let fit = m.kinds[want & 0xfffff].fit
+		if mem != 7 or m.kinds[want & 0xfffff].what != K_ARR or not refs_fit(edit m, from, n, fit): return 0
+	let l = fresh(edit m, want, 16 + up8(u64(n) *% u64(size)))
+	edit o = m.h.b[l..+16] as Obj
+	o.n = n
+	o.a = n
+	o.b = l +% 16
+	let words = u32(up8(u64(n) *% u64(size)) >> 3)
+	for i in 0..<words: set(edit m.h, l +% 16 +% i *% 8, word(m.h, from, i))
+	return l
+fn spread(edit m: Cage, v: u64) -> u32:                 // the list that can be laid out just so, or 0
+	if is_obj(v) and at_of(v) > 1 and what(m, at_of(v)) == K_ICE and m.kinds[kind_at(m, at_of(v))].row == 3:      // a frozen list. Whoever only reads it can take it as it is
+		return at_of(v) if s_lists_plain(edit m) else 0
+	let r = body(edit m, v)
+	if r == 0 or what(m, r) != K_ARR and what(m, r) != K_ROW or known(edit m, v) == 0: return 0
+	return r
+// String.fromCharCode(...l), without laying the elements out as arguments, as there can be very many. What isn't a character is left to the usual way.
+pub fn s_q_codes(edit m: Cage, l: u64, edit x: u64) -> bool:
+	let r = spread(edit m, l) if intact(m, STARTED) else 0
+	if r == 0 or behind(m.h) != 0: return false
+	let n = length_of(m, r)
+	var units: u16[+]
+	units.room(n)
+	for i in 0..<n:
+		let y = peek(m, r, i)
+		if not number(y): return false
+		let v = of_bits(y)
+		if not (v >= 0 and v < 65536): return false
+		units.add(u16(v))
+	x = TAGR | rt_new_text16(edit m, units)
+	return true
+// f(a, ...l): q_call with the elements of a list behind the other arguments. They lie on the stack of values.
+pub fn s_q_spread(edit m: Cage, f, self: u64, a: u64[], l: u64, site, made: u32, edit x: u64) -> bool:
+	let r = spread(edit m, l) if intact(m, STARTED) else 0
+	if r == 0 or behind(m.h) != 0: return false
+	let n = length_of(m, r)
+	read run = m.h.b[RUN..+248] as Run
+	let v = at_of(run.vsp)
+	if n > 65536 or u64(v) + (a.len + n + 1) * 8 > run.vs_end & LOW: return false
+	var p = v
+	for y in a:
+		set(edit m.h, p, y)
+		p +%= 8
+	if not laid(edit m, r, n, p): return false
+	x = TAGR
+	return with_stack(edit m, f, self, v, p +% n *% 8, site, made, edit x)
+fn with_stack(edit m: Cage, f, self: u64, from, plain end, plain site, plain made: u32, edit x: u64) -> bool:
+	edit run = m.h.b[RUN..+248] as Run
+	run.vsp = HEAP | end
+	let done = c_q_call(edit m, f, self, (end -% from) >> 3, from, site, made, edit x)
+	edit was = m.h.b[RUN..+248] as Run
+	was.vsp = HEAP | from
+	return done
+pub fn s_q_new(edit m: Cage, f: u64, a: u64[], site, made: u32, edit x: u64) -> bool:  // new f(…) for what only turns out to be a class when it runs
+	if not intact(m, STARTED) or not is_object(edit m, f) or not f_constructor(edit m, f): return false
+	read run = m.h.b[RUN..+248] as Run
+	let v = at_of(run.vsp)
+	if u64(v) + a.len * 8 + 16 > run.vs_end & LOW: return false
+	m.hold(f)                                           // the class is held by whoever constructs. It lies at v, and the arguments behind it
+	var p = v +% 8
+	for y in a:
+		set(edit m.h, p, y)
+		p +%= 8
+	let fit = at_site(edit m, site)
+	edit now = m.h.b[RUN..+248] as Run
+	now.vsp = HEAP | p
+	let y = f_make(edit m, f, f, HEAP | (v +% 8), u32(a.len & LOW), c_made_at(m, made) if broken(m.h) == 0 else 0) else: TAGR
+	edit was = m.h.b[RUN..+248] as Run
+	was.vsp = HEAP | v
+	x = y
+	if broken(m.h) != 0 or not it_fits(edit m, y, fit): handed(edit m, y)
+	return true
+
+// ---- what programs see: `next` of what is built in, and generators
+
+pub fn s_next(edit m: Cage, self: u64, by: u32, plain made: u64) -> u64 or Thrown:
+	let r = body(edit m, self)
+	if r == 0 or not takes(m, by, r): return wrong(edit m)
+	if by == BY_LIST or by == BY_TEXT:
+		let x = try along(edit m, r, made)
+		return end_or(edit m, x, made)
+	let x = try entry_next(edit m, r, made)
+	return end_or(edit m, x, made)
+fn wrong(edit m: Cage) -> u64:
+	let _ = throws(edit m, "TypeError: next method called on incompatible receiver")
+	return TAGR
+pub fn s_gen(edit m: Cage, self, x: u64, plain mode: u32, plain made: u64) -> u64 or Thrown:      // next, return and throw
+	held x
+	let r = body(edit m, self)
+	if r == 0 or not takes(m, BY_GEN, r): return wrong(edit m)
+	var why: u32 = 0
+	if mode == GO_NEXT:
+		let y = try gen_on(edit m, r, x, edit why)
+		return y if why == 3 else s_result(edit m, y, why == 0, made)
+	let s = low(m.h, r, 3) held by r
+	let state = low(m.h, s, 2)
+	if state == AT_WORK:
+		return at_work(edit m)
+	if state == OVER or not_begun(edit m, s):
+		if mode == GO_RETURN: return s_result(edit m, x, true, made)
+		let wrong = e_thrown_value(edit m, x)
+		return TAGR
+	let y = try go(edit m, s, x, mode, edit why)
+	return y if why == 3 else s_result(edit m, y, why == 0, made)
+
+// ---- Iterator.prototype: what every iterator can do
+
+const EACH = 0
+const SOME = 1
+const EVERY = 2
+const FIND = 3
+const REDUCE = 4
+// An iterator that a helper is called on, before anybody asks for its `next`. One whose helper doesn't get what it needs hears that nobody will go over it.
+fn unused(edit m: Cage, self: u64) -> u64:
+	let t = fresh(edit m, G_ITREC, 24)
+	edit it = m.h.b[t +% 8..+4] as u32
+	it = at_of(self)
+	return TAGR | t
+fn for_helper(edit m: Cage, self: u64) -> bool or Thrown:
+	if not is_object(edit m, self): return throws(edit m, "TypeError: Iterator helper called on non-object")
+	return true
+fn for_function(edit m: Cage, self, f: u64) -> bool or Thrown:
+	let _ = try for_helper(edit m, self)
+	if callable(m, f): return true
+	let _ = throws_of(edit m, "TypeError: ", 2, f, " is not a function")
+	return fail(edit m, unused(edit m, self), 0)
+fn over_all(edit m: Cage, self, f: u64, how: u32, start: u64) -> u64 or Thrown:       // start: HOLE if reduce is to begin with the first thing
+	let _ = try for_function(edit m, self, f)
+	let t = try record_of(edit m, self)
+	let was = m.held()
+	m.hold(TAGR | t)
+	let at = at_of(m.held())                            // here lies what the function is given, for `reduce` from the first one on, else from the second
+	m.hold(start)                                       // what has come out so far
+	m.hold(TAGR)                                        // the next thing
+	m.hold(0)                                           // its number
+	let y = ask_all(edit m, t, f, how, at)
+	m.drop(was)
+	return y
+fn ask_all(edit m: Cage, t: u32, f: u64, how, at: u32) -> u64 or Thrown:
+	var i: f64 = 0
+	var g: rt_Caller
+	if word(m.h, at, 0) == HOLE:
+		let x = try pull(edit m, t, false)
+		if x == HOLE: return throws(edit m, "TypeError: Reduce of a done iterator with no initial value")
+		set(edit m.h, at, x)
+		i = 1
+	while true:
+		var x = at_hand(edit m, t)
+		if x == HOLE: x = try pull(edit m, t, false)
+		if x == HOLE: return word(m.h, at, 0)
+		set(edit m.h, at +% 8, x)
+		set(edit m.h, at +% 16, raw(i))
+		let y = f_again(edit m, edit g, f, TAGR, HEAP | at, 3) if how == REDUCE else f_again(edit m, edit g, f, TAGR, HEAP | (at +% 8), 2)
+		g.env = g.env held by f                         // f itself, or what it leads to
+		if threw(m): return fail(edit m, TAGR | t, 0)
+		i += 1
+		if how == REDUCE: set(edit m.h, at, y)
+		else if how != EACH and yes(m, y) == (how != EVERY):
+			let _ = try shut(edit m, TAGR | t, 0)
+			return x if how == FIND else truth(how == SOME)
+pub fn s_over(edit m: Cage, self, f: u64, how: u32, start: u64) -> u64 or Thrown:
+	held f, start
+	let x = try over_all(edit m, self, f, how, start)
+	return x
+pub fn s_to_array(edit m: Cage, self: u64) -> u64 or Thrown:
+	if not is_object(edit m, self):
+		return throws(edit m, "TypeError: Iterator.prototype.toArray called on non-object")
+	let t = try record_of(edit m, self)
+	let l = try drain(edit m, TAGR | t)
+	return TAGR | l
+
+// ---- helpers: what map, filter and the like give
+
+fn helper(edit m: Cage, self: u64, kind: u32, f: u64, count: f64) -> u64 or Thrown:
+	let t = try record_of(edit m, self)
+	let l = list(edit m, WORDS)
+	edit n = m.h.b[l +% 4..+4] as u32
+	n = WORDS
+	edit h = m.h.b[l +% 16..+80] as Helper
+	h = Helper(kind: HOLE | kind, t: TAGR | t, f:, count:, inner: TAGR, at: 0, state: FRESH, copy: 0, env: 0, kept: 0)
+	return TAGR | plain_object(edit m, G_OTHER, built(m.h, I_WRAPIT), l)
+fn plain_object(edit m: Cage, hdr, proto, slot: u32) -> u32:   // without room for properties
+	let r = fresh(edit m, hdr, 32)
+	edit d = m.h.b[r..+32] as Dict
+	d = Dict(hdr:, len: 0, cap: 0, data: Entries(at: r +% 32), live: 0, proto:, slot:, inner: 0)
+	return r
+fn helper_of(m: Cage, r: u32) -> u32:                   // where its `Helper` is, or 0 if it is none
+	if low(m.h, r, 0) != G_OTHER: return 0
+	let l = low(m.h, r, 3)
+	if l == 0 or low(m.h, l, 0) != G_ARR or high_of(m.h, l, 0) != WORDS: return 0
+	let at = high_of(m.h, l, 1)
+	return (at if word(m.h, at, 0) >> 48 == HOLE >> 48 else 0) held by r
+// The next thing of a helper, or HOLE.
+fn help(edit m: Cage, at: u32) -> u64 or Thrown:
+	ships
+	if ask_deep(edit m): return Thrown.Thrown
+	edit h = m.h.b[at..+80] as Helper
+	if h.state == RUNNING: return at_work(edit m)
+	if h.t == TAGR: return HOLE
+	h.state = RUNNING
+	return counted(edit m, at) if h.kind & 7 >= TAKE else asking(edit m, at)
+inline fn told(edit m: Cage, at: u32, x: u64) -> u64:   // the helper has done its work
+	edit h = m.h.b[at..+80] as Helper
+	h.state = WAITING
+	if x == HOLE: h.t = TAGR
+	return x
+fn done_for(edit m: Cage, at: u32) -> Thrown:
+	let _ = told(edit m, at, HOLE)
+	return Thrown.Thrown
+fn counted(edit m: Cage, at: u32) -> u64 or Thrown:     // take and drop
+	ships
+	edit h = m.h.b[at..+80] as Helper
+	let t = at_of(h.t) held by at                       // as long as it is RUNNING nobody else writes into a helper
+	if h.count > 0:
+		if h.kind & 7 == TAKE: h.count -= 1
+		else:
+			hop(edit m, at, t)
+			while true:
+				edit left = m.h.b[at +% 24..+8] as f64
+				if left <= 0: break
+				left -= 1
+				let x = pull(edit m, t, true) else: return done_for(edit m, at)
+				if x == HOLE: return told(edit m, at, HOLE)
+	else if h.kind & 7 == TAKE:
+		let _ = shut(edit m, TAGR | t, 0) else: return done_for(edit m, at)
+		return told(edit m, at, HOLE)
+	let x = pull(edit m, t, false) else: return done_for(edit m, at)
+	return told(edit m, at, x)
+fn asking(edit m: Cage, at: u32) -> u64 or Thrown:      // those with a function
+	ships
+	let x = turn(edit m, at) else: return done_for(edit m, at)
+	return told(edit m, at, x)
+fn turn(edit m: Cage, at: u32) -> u64 or Thrown:
+	edit h = m.h.b[at..+80] as Helper
+	let t = at_of(h.t) held by at                       // as long as it is RUNNING nobody else writes into a helper
+	match h.kind & 7:
+		MAP_:
+			var x = at_hand(edit m, t)
+			if x == HOLE: x = try pull(edit m, t, false)
+			if x == HOLE: return HOLE
+			return ask(edit m, at, x)
+		FILTER:
+			while true:
+				var x = at_hand(edit m, t)
+				if x == HOLE: x = try pull(edit m, t, false)
+				if x == HOLE: return HOLE
+				let y = try ask(edit m, at, x)
+				if yes(m, y): return x
+		_:
+			while true:
+				let inner = word(m.h, at, 4) held by at
+				if inner != TAGR:
+					var plain place = low(m.h, at, 5)
+					let x = follow(edit m, inner, edit place) else: return fail(edit m, TAGR | t, 0)
+					set(edit m.h, at +% 40, place)
+					if x != HOLE: return x
+					set(edit m.h, at +% 32, TAGR)
+				let x = try pull(edit m, t, false)
+				if x == HOLE: return HOLE
+				let y = try ask(edit m, at, x)
+				let u = inner_of(edit m, y) else: return fail(edit m, TAGR | t, 0)
+				set(edit m.h, at +% 32, u)
+				set(edit m.h, at +% 40, 0)
+fn hop(edit m: Cage, at, t: u32):                       // drop goes over a plain list in one step: nobody can tell, unless an empty place shows what a prototype has there
+	let it = low(m.h, t, 1)
+	if high_of(m.h, t, 0) != BY_LIST or high_of(m.h, it, 0) & 15 != 1 or low(m.h, it, 1) == 0 or behind(m.h) != 0: return
+	let r = low(m.h, it, 1)
+	if m.kinds[kind_at(m, r)].flat == 0: return
+	let i = high_of(m.h, it, 1)
+	edit left = m.h.b[at +% 24..+8] as f64
+	let n = min(f64(length_of(m, r)) - f64(i), left)
+	if not (n > 0): return
+	left -= n
+	set_high(edit m.h, it +% 8, i +% u32(n))
+fn ask(edit m: Cage, at: u32, x: u64) -> u64 or Thrown:        // calls the function of a helper with x and the number of the call
+	edit h = m.h.b[at..+80] as Helper
+	let first = h.kept == 0
+	let i = h.count
+	let f = h.f held by at
+	h.count += 1
+	var g = rt_Caller(copy: h.copy, env: u32(h.env & LOW) held by at, fn: u32(h.env >> 32), tried: not first, direct: h.copy == 0 and h.env & LOW != 0)
+	let was = m.held()
+	m.hold_two(x, raw(i))
+	let y = f_again(edit m, edit g, f, TAGR, HEAP | at_of(was), 2)
+	m.drop(was)
+	if threw(m): return fail(edit m, word(m.h, at, 1), 0)
+	if first:
+		edit now = m.h.b[at..+80] as Helper
+		now.copy = g.copy
+		now.env = u64(g.fn) << 32 | g.env
+		now.kept = TAGR | g.env
+	return y
+fn inner_of(edit m: Cage, y: u64) -> u64 or Thrown:     // what flatMap goes over for what its function gave. That can be an iterator that isn't iterable
+	if not is_object(edit m, y): return throws_of(edit m, "TypeError: ", 1, y, " is not an object")
+	let t = known(edit m, y)
+	if t != 0: return t
+	let f = try method(edit m, y, iterator(m))
+	let it = y if f == TAGR else try result_of(edit m, f, y)
+	return TAGR | try record_of(edit m, it)
+fn help_end(edit m: Cage, at: u32) -> bool or Thrown:   // nobody wants the rest of a helper
+	edit h = m.h.b[at..+80] as Helper
+	if h.state == RUNNING: return at_work(edit m)
+	let t = h.t
+	let inner = h.inner
+	let place = low(m.h, at, 5)
+	if t == TAGR: return true
+	h.t = TAGR
+	if h.state != FRESH: h.state = RUNNING
+	let ok = both_shut(edit m, t, inner, place)
+	edit was = m.h.b[at..+80] as Helper
+	was.state = WAITING
+	return ok
+fn both_shut(edit m: Cage, t, inner: u64, at: u32) -> bool or Thrown:            // at: the place in `inner`
+	if ask_deep(edit m): return Thrown.Thrown
+	let was = m.held()
+	m.hold(t)                                           // the helper doesn't know it any more
+	let ok = fine(shut(edit m, inner, at))
+	m.drop(was)
+	if not ok: return fail(edit m, t, 0)
+	return shut(edit m, t, 0)
+fn receiver(edit m: Cage, self: u64, what: u8[]) -> u32 or Thrown:
+	let r = body(edit m, self)
+	if r != 0 and helper_of(m, r) != 0: return r
+	return throws_of(edit m, what, 1, self, "")
+pub fn s_help_next(edit m: Cage, self, plain made: u64) -> u64 or Thrown:
+	let r = try receiver(edit m, self, "TypeError: Method Iterator Helper.prototype.next called on incompatible receiver ")
+	let x = try help(edit m, helper_of(m, r))
+	return end_or(edit m, x, made)
+pub fn s_help_return(edit m: Cage, self, plain made: u64) -> u64 or Thrown:
+	let r = try receiver(edit m, self, "TypeError: Method Iterator Helper.prototype.return called on incompatible receiver ")
+	try help_end(edit m, helper_of(m, r))
+	return s_result(edit m, TAGR, true, made)
+pub fn s_with(edit m: Cage, self, f: u64, plain kind: u32) -> u64 or Thrown:     // map, filter and flatMap
+	held f
+	try for_function(edit m, self, f)
+	let x = try helper(edit m, self, kind, f, 0)
+	return x
+pub fn s_count(edit m: Cage, self, n: u64, plain kind: u32) -> u64 or Thrown:    // take and drop
+	held n
+	try for_helper(edit m, self)
+	let x = v_s_num(edit m, n) else: TAGR
+	let d = trunc(of_bits(x)) if not threw(m) else 0
+	if not threw(m) and not (d >= 0):
+		let wrong = throws_of(edit m, "RangeError: ", 1, n, " must be positive")
+	else if not threw(m) and d > 9007199254740991 and d < inf:     // newer than what Node has
+		let wrong = throws_of(edit m, "RangeError: ", 1, n, " is too large")
+	if threw(m):
+		return fail(edit m, unused(edit m, self), 0)
+	let y = try helper(edit m, self, kind, TAGR, d)
+	return y
+
+// ---- Iterator
+
+// Iterator.from. An iterator that does not inherit from Iterator gets an object around it that does.
+pub fn s_from(edit m: Cage, x: u64) -> u64 or Thrown:
+	let y = try iterator_from(edit m, x)
+	return y
+fn iterator_from(edit m: Cage, x: u64) -> u64 or Thrown:
+	if not is_text(m, x) and not is_object(edit m, x): return throws_of(edit m, "TypeError: ", 1, x, " is not an object")
+	let f = try method(edit m, x, iterator(m))
+	let it = x if f == TAGR else try call_it(edit m, f, x)
+	if not is_object(edit m, it): return throws_of(edit m, "TypeError: ", 1, it, " is not an object")
+	let t = try record_of(edit m, it)
+	let was = m.held()
+	m.hold_two(it, TAGR | t)                            // t can lead to what stands for `it` by now
+	let inherits = under_ours(edit m, it)
+	m.drop(was)
+	if try inherits: return it
+	return TAGR | plain_object(edit m, G_OTHER, built(m.h, I_WRAPVALID), t)
+fn under_ours(edit m: Cage, it: u64) -> bool or Thrown: // whether it inherits from Iterator
+	let top = settled(edit m, built(m.h, I_ITERATOR))
+	let was = m.held()
+	var q = it
+	while true:
+		q = rt_prototype(edit m, q) else: return Thrown.Thrown      // a proxy says what its prototype is, and nobody else has to know that one
+		if q == TAGR | 1: return false
+		if body(edit m, q) == top: return true
+fn wrapped(edit m: Cage, self: u64, what: u8[]) -> u32 or Thrown:
+	let r = body(edit m, self)
+	if r != 0 and low(m.h, r, 0) == G_OTHER:
+		let t = low(m.h, r, 3)
+		if t != 0 and low(m.h, t, 0) == G_ITREC and high_of(m.h, r, 2) & 0xfffffff8 != built(m.h, I_ASYNCFROMSYNC): return t held by self
+	return throws_of(edit m, what, 1, self, "")
+pub fn s_wrap_next(edit m: Cage, self: u64) -> u64 or Thrown:
+	let t = wrapped(edit m, self, "TypeError: Method %WrapForValidIteratorPrototype%.next called on incompatible receiver ") else: return Thrown.Thrown
+	return f_call_it(edit m, TAGR | high_of(m.h, t, 1) held by t, TAGR | low(m.h, t, 1) held by t, 0, 0, 0)     // `self` leads to both
+pub fn s_wrap_return(edit m: Cage, self, plain made: u64) -> u64 or Thrown:
+	let t = wrapped(edit m, self, "TypeError: Method %WrapForValidIteratorPrototype%.return called on incompatible receiver ") else: return Thrown.Thrown
+	let it = TAGR | low(m.h, t, 1)
+	let f = try method(edit m, it, T_return)
+	if f == TAGR: return s_result(edit m, TAGR, true, made)
+	let y = try call_it(edit m, f, it)
+	return y
+// Two properties of Iterator.prototype look as if they had a value. Setting one puts it on the object itself. `x` of the function is the name, or the value.
+inline fn carried(m: Cage) -> u64: return word(m.h, high_of(m.h, WORLD, 4), 2) held by m       // a text of the program, or a symbol that is built in
+pub fn s_weird_get(m: Cage) -> u64: return carried(m)
+pub fn s_weird_set(edit m: Cage, self, x: u64) -> u64 or Thrown:
+	held x
+	let key = carried(m)
+	if not is_object(edit m, self) or body(edit m, self) == settled(edit m, built(m.h, I_ITERATOR)):
+		return throws(edit m, "TypeError: Cannot assign to this property")
+	let has = rt_has_own(edit m, self, key) else: return Thrown.Thrown
+	if not has:
+		rt_must_create(edit m, self, key, x) else: return Thrown.Thrown
+	else: rt_put(edit m, self, key, x) else: return Thrown.Thrown
+	return TAGR
+pub fn s_new_iterator(edit m: Cage) -> u64 or Thrown:                 // new Iterator, which only a class that extends it may
+	let new = word(m.h, WORLD, 6)
+	if new == TAGR or new == TAGR | high_of(m.h, WORLD, 4):
+		return throws(edit m, "TypeError: Abstract class Iterator not directly constructable")
+	var p: u32 = 0
+	with m.hold(new): p = f_proto_for(edit m, new, I_ITERATOR) else: return Thrown.Thrown
+	return TAGR | plain_object(edit m, G_OBJ, p, 0)

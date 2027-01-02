@@ -1,0 +1,128 @@
+// The tables that the compiler has written for a program, and what is remembered about them: which places the objects of each kind have, what fits there, its classes and their methods.
+//
+// C copies them into the heap before anything is made (`tables_in` in layouts_doors.c), as nothing outside of the cage can be read here. A program without compiled code has only
+// its classes and their methods, and slots that forms.lsr writes. Behind the tables is room that stays, for what is worked out once: `lasting`.
+//
+// A kind of the program has up to four headers, `kinds` apart: as it was compiled, in the general form, as a list with names of its own, and frozen. `own_kind` leads back to the first.
+use cage
+use heap
+use forms
+use kept
+use names
+use props
+use loop
+use maps
+use rows
+use dict
+use objects
+use runtime
+
+record Slot:                                            // struct Slot in hand.h: a property of a record, a place in a row, a static property or a captured variable
+	name, off, fit: u32                                 // of a static property, `off` says which variable of the program it is
+	mem, absent: u8                                     // M_…, and how it says that there is nothing: UNDEFINED_IS_NONE, MAY_PAIR
+	rank: u16                                           // where in the object stands when it came, or 0 if nobody asks
+	known: u64                                          // what is in there if it always is the same, and lies nowhere
+const UNDEFINED_IS_NONE: u8 = 1                         // in the lower two bits of `absent`
+const MAY_PAIR: u8 = 4                                     // it can hold a getter and a setter
+
+record Fit:                                             // struct Fit in hand.h: what a place takes
+	bits, num: u8
+	n: u16
+	objs, text, _: u32                                  // which kinds of the program: `n` numbers of them in order, from `objs` on. text: the only one that it takes, or 0
+	lo, hi: f64
+const FOR_NOTHING: u8 = 3                               // in `bits`: undefined and null
+const FOR_TRUE: u8 = 4
+const FOR_FALSE: u8 = 8
+const FOR_TEXT: u8 = 16
+const FOR_NUMBER: u8 = 32
+const FOR_HOLE: u8 = 64
+const ONLY_WHOLE: u8 = 1                                // in `num`
+const ALSO_NAN: u8 = 2
+const ALSO_MINUS_0: u8 = 4
+const ALL_BUILT_IN: u8 = 8                              // what the interpreter makes
+const ALL_OBJECTS: u8 = 16
+const LATER_OBJECTS: u8 = 32                            // it opens for any other object, for any value, or for any reference, once only copies of functions that check everything go on
+const LATER_ALL: u8 = 64
+const LATER_REFS: u8 = 128
+
+record Class: plain ctor, plain methods, plain n, plain cell, plain inst, plain brand, plain private: u32        // struct Class. cell: the class itself, inst: the header of its objects, 0 if the compiler doesn't know it. brand: a name that marks its objects, if it has private methods
+record Method: plain key, plain function, plain kind, plain fixed, plain computed, plain caps: u32         // struct Method. kind: a method, a getter or a setter. fixed: it is static. key: its name, or which of the values that come with the class
+record Held:                                            // struct Held: what a training run found on the prototype of a function that is used as a class
+	name: u32
+	any, late: u8                                       // any: 1 whatever it is, 2 a getter or setter, 3 all that symbols name. late: it came after the first object
+	_: u16
+	val: u64
+const METHOD_ = 0
+const GETTER_ = 1
+
+const SLOTS_AT: u32 = 0xf2000000
+const FITS_AT: u32 = 0xf2400000
+const LASTING_ENDS: u32 = 0xf3000000
+
+inline fn nth(heap: Heap, at, i: u32) -> u32: return heap.b[u64(at) + u64(i) * 4..+4] as u32     // one of the numbers of 32 bits that stand from `at` on
+inline fn slot_there(heap: Heap, i: u32) -> Slot: return heap.b[SLOTS_AT + u64(i) * 24..+24] as Slot
+inline fn nth_slot(heap: Heap, from, i: u32) -> Slot: return heap.b[SLOTS_AT + (u64(from) + i) * 24..+24] as Slot      // number i of those that begin at `from`
+inline fn fit_there(heap: Heap, i: u32) -> Fit: return heap.b[FITS_AT + u64(i) * 32..+32] as Fit
+inline fn class_there(m: Cage, c: u32) -> Class: return m.h.b[u64(m.kept.layouts.classes) + u64(c) * 28..+28] as Class
+inline fn above_class(m: Cage, c: u32) -> plain u32: return nth(m.h, m.kept.layouts.parents, c)       // the class that it extends, or NONE
+inline fn is_old(m: Cage, c: u32) -> bool: return fn_at(m, class_there(m, c).ctor).sort & S_CLASS == 0         // a function that the program uses as a class
+
+inline fn is_broken(m: Cage) -> bool: return broken(m.h) != 0          // no compiled code is entered any more
+inline fn own_kind(m: Cage, plain h: u32) -> plain u32:                // the header as the compiler has written it, for one of the program
+	var k = h
+	while k >= KIND0 + m.kept.layouts.kinds and m.kept.layouts.kinds != 0: k -= m.kept.layouts.kinds
+	return k
+inline fn was_kind(m: Cage, plain h: u32) -> plain u32:                // what something was before it was frozen
+	read k = m.kinds[h & 0xfffff]
+	return h - u32(k.row) * m.kept.layouts.kinds if k.what == K_ICE else h
+
+pub fn s_lasting(edit m: Cage, much: u64) -> plain u32: return lasting(edit m, much)
+fn lasting(edit m: Cage, much: u64) -> plain u32:       // room that stays, all zeros. 0 if there is none left: then all goes the slow way
+	let at = m.kept.layouts.top
+	if at == 0 or up8(much) > u64(LASTING_ENDS - at): return 0
+	m.kept.layouts.top = u32(at + up8(much))
+	edit run = m.h.b[RUN..+248] as Run
+	run.side += up8(much)
+	return at
+// The same for what only makes something faster. There is always some room left for what can't do without: the list of what stands for something else.
+const SPARED: u32 = 0x200000
+fn lasting_if_spare(edit m: Cage, much: u64) -> plain u32:
+	let at = m.kept.layouts.top
+	return lasting(edit m, much) if at != 0 and up8(much) + SPARED <= u64(LASTING_ENDS - at) else 0
+
+// ---- where something is
+
+// The number of the place that objects with this header have for a property, or NONE. That never changes, so the last thousand are remembered.
+pub fn s_place_of(edit m: Cage, h: u32, key: u64) -> u32: return place_of(edit m, h, key)
+inline fn place_of(edit m: Cage, plain h: u32, key: u64) -> plain u32:
+	read s = m.kept.layouts.spots[(h *% 37 +% u32(key >> 3 & 0xffffff)) & 1023]
+	return s.at if s.key == key and s.h == h else place_far(edit m, h, key)
+fn place_far(edit m: Cage, plain h: u32, plain key: u64) -> plain u32:
+	ships
+	read k = m.kinds[h & 0xfffff]
+	let at = place_in(m, k.slots, k.n, k.form == FORMED, key)
+	m.kept.layouts.spots[(h *% 37 +% u32(key >> 3 & 0xffffff)) & 1023] = Spotted(key:, h:, at:)
+	return at
+fn place_in(m: Cage, from, plain n: u32, formed: bool, key: u64) -> plain u32:
+	if is_index(key):
+		for i in 0..<n:
+			if name_key(m, nth_slot(m.h, from, i).name) == key: return from + i
+		return NONE
+	// The compiler has a name for these two. A form has the symbol itself, or a text that happens to be the same.
+	let name = at_of(key) if formed else T_xiterator if key == symbol(m, SY_ITERATOR) else T_xtag if key == symbol(m, SY_TOSTRINGTAG) else at_of(key)
+	for i in 0..<n:
+		if nth_slot(m.h, from, i).name == name: return from + i
+	return NONE
+
+// What a place holds of a value, in the way `mem` says: M_….
+pub fn s_lay_down(edit m: Cage, at: u32, mem: u8, x: u64): lay_down(edit m.h, u64(at), mem, x)
+
+// ---- names as keys
+
+// The dictionary key for a text of any kind.
+fn text_key(edit m: Cage, s: u32) -> u64:
+	let n = name_key(m, s)
+	return n if is_index(n) else text_at(atom_of(edit m, s))
+// The key that a dictionary has for one of a compiled program: that has symbols as they are, and texts of any kind.
+inline fn key_there(edit m: Cage, key: u64) -> u64: return key if low(m.h, at_of(key), 0) > 1 else text_key(edit m, at_of(key))
+fn plain_key(edit m: Cage, key: u64) -> u64: return text_at(index_text(edit m, at_of(key))) if is_index(key) else key & ~FLAGS    // and the other way round

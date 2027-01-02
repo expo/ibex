@@ -1,0 +1,590 @@
+// Loops over the rows of a grid that go along each row with a value that comes from the element before, as solvers do that use new values at once:
+//	last = x[at] = (from[at] + a * (last + x[++at] + x[++above] + x[++below])) * c
+// Each element has to wait for the one before, so that a processor has little to do. The next row can start before this one is done though, as long as it stays behind it by an element.
+// Compiled code goes through several rows at once like that, if a look at the arrays, the places and the distances says that nothing can tell the difference. The loop itself stays as it
+// is, and does the rest.
+use single
+use body
+use map
+use sort
+use text
+use ir
+use names
+use number
+use value
+use sets
+use found
+use an
+use asked
+use laid
+use em
+use plans
+use conv
+use fits
+use fields
+use live
+use loops
+use runs
+
+record Spot: from: V, off: i64                            // a place in an array that moves on with the elements of a row: what the first row starts from, and so much further on
+sum Do: Read(v, o: V, at: Spot), Sum(v: V, how: Bin, x, y: V), Write(o: V, at: Spot, x: V)
+record Range:                                           // what counts, where it starts, and the last one or the one behind that
+	by, first, end: V
+	last: bool
+	yes, no: B
+record Kept: v, first, next: V                          // a value that goes from one element to the next, what it starts as, and what it is after an element
+record Seed: v, o, i: V                                 // an element that is read before a row
+record Grid:
+	rows, cells: Range
+	kept: Kept[+]
+	body: Do[+]
+	seeds: Seed[+]
+	met: Map[V, V]
+	inside: bool[+]                                 // by value: it is made in there
+	phis: V[+]                                      // of the loop over the rows
+fn head(edit g: Grid, s: Em, f: Func, b: B) -> Range or Missing: // the head of a loop has the condition, and reads the variables for that
+	read ins = f.blocks[b].ins
+	for v in ins: g.inside[v] = true
+	let Br(on, yes, no) = f.blocks[b].term else: return Missing.NotThere
+	let Bin(how) = f.vals[on].op else: return Missing.NotThere
+	if how != Bin.Lt and how != Bin.Le or ins.len == 0 or ins[ins.len - 1] != on: return Missing.NotThere
+	for v in ins[0..<ins.len - 1]:
+		match f.vals[v].op:
+			Phi: pass
+			CGet, Is, Check, Num:
+				if not s.does(v): return Missing.NotThere
+			_: return Missing.NotThere
+	let by = met_by(g.met, f, f.arg(on, 0))
+	if not is_phi(f, by) or not has(ins, by): return Missing.NotThere
+	return Range(by:, first: NONE, end: met_by(g.met, f, f.arg(on, 1)), last: how == Bin.Le, yes:, no:)
+fn does(s: Em, v: V) -> bool: return s.can_do(v) and not s.is_asked(v)
+record Steps: done: V[+], last, b: B                     // what is done on the way to block b, and the block before that
+fn along(edit g: Grid, s: Em, f: Func, start, first: B, to: B) -> Steps or Missing: // from one head to the next one or back, without a choice. `to`: NONE for the next block that has one
+	var w = Steps(done: [], last: start, b: first)
+	for _ in 0..<8:
+		let ends = w.b == to if to != NONE else is_choice(f.blocks[w.b].term)
+		if ends: return w
+		if not runs(s.an, s.c, w.b) or f.blocks[w.b].exc != NONE: return Missing.NotThere
+		for v in f.blocks[w.b].ins:
+			g.inside[v] = true
+			if not s.does(v): return Missing.NotThere
+			match f.vals[v].op:
+				Phi: g.met.set(v, try g.comes(f, v, w.last))
+				Is, Check, Num, CGet: pass
+				Un(how):                // what is not a number shows up when that runs
+					if how != Un.Numeric: return Missing.NotThere
+				Bin(how):
+					if how != Bin.Add and how != Bin.Sub and how != Bin.Mul and how != Bin.Div: return Missing.NotThere
+					w.done.add(v)
+				GetI, SetI: w.done.add(v)
+				_: return Missing.NotThere
+		let Jump(next) = f.blocks[w.b].term else: return Missing.NotThere
+		w.last = w.b
+		w.b = next
+	return Missing.NotThere
+fn is_choice(t: Term) -> bool:
+	match t:
+		Br: return true
+		_: return false
+fn comes(g: Grid, f: Func, phi: V, b: B) -> V or Missing: // what a phi is if the program comes from there
+	let x = from_block(f, phi, b)
+	if x == NONE: return Missing.NotThere
+	return met_by(g.met, f, x)
+fn step(g: Grid, f: Func, y: V, most: f64) -> i64 or Missing: // a small whole number
+	let Num(k) = f.vals[met_by(g.met, f, y)].op else: return Missing.NotThere
+	if not is_int(k) or abs(k) >= most: return Missing.NotThere
+	return i64(k)
+fn is_one_on(g: Grid, f: Func, next, p: V) -> bool:     // is it one more than p?
+	if f.vals[next].op != Op.Bin(Bin.Add) or met_by(g.met, f, f.arg(next, 0)) != p: return false
+	let k = g.step(f, f.arg(next, 1), 1e6) else: return false
+	return k == 1
+fn grid_at(s: Em, p: Program, h: B) -> Grid or Missing: // the loop over rows that has its head at the block h, if it is one of these
+	read f = p.funcs[s.f]
+	if not is_choice(f.blocks[h].term): return Missing.NotThere
+	var g = Grid()
+	g.inside = table(f.vals.len, false)
+	for v in f.blocks[h].ins:
+		if is_phi(f, v): g.phis.add(v)
+	g.rows = try head(edit g, s, f, h)
+	let before = try along(edit g, s, f, h, g.rows.yes, NONE)
+	let hi = before.b
+	if hi == h: return Missing.NotThere
+	g.cells = try head(edit g, s, f, hi)
+	let turn = try along(edit g, s, f, hi, g.cells.yes, hi)
+	// What goes on: places that move by one, what stays, and what comes from the element before.
+	var moves: Map[V, Spot]
+	var steps: Kept[+]
+	for v in f.blocks[hi].ins:
+		if not is_phi(f, v): break
+		let first = try g.comes(f, v, before.last)
+		let next = try g.comes(f, v, turn.last)
+		if next == v: g.met.set(v, first)
+		else: steps.add(Kept(v:, first:, next:))
+	let after = try along(edit g, s, f, hi, g.cells.no, h)
+	for v in g.phis:
+		let next = try g.comes(f, v, after.last)
+		if next != v and (v != g.rows.by or not g.is_one_on(f, next, v)) or next == v and v == g.rows.by: return Missing.NotThere
+	if after.done.len != 1: return Missing.NotThere
+	for x in steps:
+		if x.v == g.cells.by: g.cells.first = x.first
+		if g.is_one_on(f, x.next, x.v): moves.set(x.v, Spot(from: x.first, off: 0))
+		else: g.kept.add(x)
+	if g.kept.len == 0 or g.kept.len > 3 or not moves.has(g.cells.by): return Missing.NotThere
+	sort_with(edit g.kept, is_before)
+	for v in turn.done:
+		match f.vals[v].op:
+			Bin(how):
+				let x = met_by(g.met, f, f.arg(v, 0))
+				let y = met_by(g.met, f, f.arg(v, 1))
+				if how == Bin.Add and moves.has(x):
+					let k = g.step(f, y, 1e6) else: return Missing.NotThere
+					let a = try moves.get(x)
+					moves.set(v, Spot(from: a.from, off: a.off + k))
+					continue
+				if moves.has(x) or moves.has(y): return Missing.NotThere
+				g.body.add(Do.Sum(v:, how:, x:, y:))
+			GetI: g.body.add(Do.Read(v:, o: met_by(g.met, f, f.arg(v, 0)), at: try moves.get(met_by(g.met, f, f.arg(v, 1)))))
+			SetI:
+				let x = met_by(g.met, f, f.arg(v, 2))
+				if moves.has(x): return Missing.NotThere
+				g.body.add(Do.Write(o: met_by(g.met, f, f.arg(v, 0)), at: try moves.get(met_by(g.met, f, f.arg(v, 1))), x:))
+			_: return Missing.NotThere
+	for v in before.done:
+		if f.vals[v].op == Op.GetI: g.seeds.add(Seed(v:, o: met_by(g.met, f, f.arg(v, 0)), i: met_by(g.met, f, f.arg(v, 1))))
+	if not g.is_simple(f): return Missing.NotThere
+	return g
+fn is_before(a, b: Kept) -> bool: return a.v < b.v
+fn is_simple(g: Grid, f: Func) -> bool:                 // is everything in it worked out from the same arrays, and from what was there before the loop?
+	let writes = g.writes()
+	if writes == 0 or writes > 2 or g.body.len > 40: return false
+	for x in g.seeds:
+		if not g.is_outside(x.o): return false
+	for x in g.body:
+		match x:
+			Read(v, o, at):
+				if not g.is_outside(o): return false
+			Sum(v, how, a, b):
+				if not g.is_known(f, a) or not g.is_known(f, b): return false
+			Write(o, at, a):
+				if not g.is_outside(o) or not g.is_known(f, a): return false
+	for k in g.kept:
+		if not g.is_known(f, k.next) or g.seed_of(k.first) == NONE and (not g.is_known(f, k.first) or g.is_kept(k.first)): return false
+	return true
+fn writes(g: Grid) -> u32:
+	var n = 0
+	for x in g.body:
+		match x:
+			Write(o, at, v): n += 1
+			_: pass
+	return n
+fn is_outside(g: Grid, v: V) -> bool: return not g.inside[v] or has(g.phis, v) // the same for all rows
+fn is_kept(g: Grid, v: V) -> bool:
+	for k in g.kept:
+		if k.v == v: return true
+	return false
+fn seed_of(g: Grid, v: V) -> u32:                       // which of the seeds it is, or NONE
+	for x, i in g.seeds:
+		if x.v == v: return i
+	return NONE
+fn is_made(g: Grid, v: V) -> bool:                      // is it worked out for each element?
+	for x in g.body:
+		match x:
+			Read(y, o, at):
+				if y == v: return true
+			Sum(y, how, a, b):
+				if y == v: return true
+			_: pass
+	return g.is_kept(v)
+fn is_known(g: Grid, f: Func, v: V) -> bool:
+	if not g.inside[v] or has(g.phis, v) and v != g.rows.by: return true
+	match f.vals[v].op:
+		CGet, Num: return true
+		_: return g.is_made(v)
+
+// ---- numbers from outside, each in a new variable. If one isn't what it has to be, the loop goes on as it is
+
+fn leaf(edit s: Em, f: Func, v: V) -> Ex or Missing:    // or from a variable of a function around this one, as C that is only for this once
+	match f.vals[v].op:
+		CGet: pass
+		_: return s.ex(v)
+	let x = s.ex(f.arg(v, 0))
+	if x.rep != Rep.R and x.rep != Rep.V and x.rep != Rep.Z: return Missing.NotThere
+	let l = s.kinds(x.is)
+	if l.len != 1 or l[0] < KIND0 or not s.an.objs[l[0] - KIND0].has_elems(): return Missing.NotThere
+	let holds = s.laid.elems[l[0] - KIND0]
+	if holds.mem == Mem.Z: return known(holds.is)
+	let r = s.conv(x, Rep.R)
+	return Ex(e: s.e([s.mem_name(holds.mem), r], "((struct C$ *)(H + $ + 8))->v"), rep: rep_in(holds.mem), is: holds.is)
+fn int_leaf(edit s: Em, f: Func, v: V) -> Text or Missing: // an integer that is not far out
+	let x = try s.leaf(f, v)
+	let t = s.tmp()
+	match x.rep:
+		Z:
+			let c = x.is.constant() else: return Missing.NotThere
+			if not is_int(c) or abs(c) >= 33554432: return Missing.NotThere
+			s.w([t, s.whole(c)], "i64 $ = $ll;")
+		I: s.w([t, x.e], "i64 $ = $;")
+		O, U: s.w([t, x.e, t], "i64 $ = $; if ($ == NO_INT) break;")
+		D, N: s.w([t, x.e, t, t, t, t], "f64 d$ = $; i64 $ = sat(d$); if (bits((f64)$) != bits(d$)) break;")
+		V: s.w([t, x.e, t, t, t, t, t], "u64 d$ = $; if (!isnum(d$)) break; i64 $ = sat(dbl(d$)); if (bits((f64)$) != d$) break;")
+		_: return Missing.NotThere
+	s.w([t], "if ((u64)($ + 33554432) > 67108864) break;")
+	return t
+fn num_leaf(edit s: Em, f: Func, v: V) -> Text or Missing:
+	let x = try s.leaf(f, v)
+	let t = s.tmp()
+	match x.rep:
+		Z:
+			let c = x.is.constant() else: return Missing.NotThere
+			let e = s.conv(known(x.is), Rep.D)
+			if is_nan(c): return Missing.NotThere
+			s.w([t, e], "f64 $ = $;")
+		I: s.w([t, x.e], "f64 $ = (f64)($);")
+		O, U: s.w([t, x.e, t, t, t], "i64 n$ = $; if (n$ == NO_INT) break; f64 $ = (f64)n$;")
+		D: s.w([t, x.e], "f64 $ = canon($);")
+		N: s.w([t, x.e, t], "f64 $ = $; if (!isnum(bits($))) break;")
+		V: s.w([t, x.e, t, t, t], "u64 d$ = $; if (!isnum(d$)) break; f64 $ = dbl(d$);")
+		_: return Missing.NotThere
+	return t
+record Line:                                            // an integer as so much, and so much more with each row. `still`: that is nothing
+	at, by: Text
+	still: bool
+	sum: bool                                       // is there a sum in `at`, or a number below zero?
+	simple: bool                                    // is `by` 0 or 1?
+	products: u32                                   // in `at`
+fn line_of(edit s: Em, f: Func, g: Grid, given: V, edit ints: Map[u32, Text], deep: bool) -> Line or Missing:
+	let v = met_by(g.met, f, given)
+	let none = s.t("0ll")
+	if v == g.rows.by: return Line(at: none, by: s.t("1ll"), still: false, sum: false, simple: true, products: 0)
+	var key = v
+	match f.vals[v].op:
+		Num(k):
+			if is_int(k) and abs(k) < 33554432: return Line(at: s.e([s.whole(k)], "($ll)"), by: none, still: true, sum: k < 0 or is_minus_zero(k), simple: true, products: 0)
+			if g.inside[v]: return Missing.NotThere
+		Bin(how):
+			if g.inside[v]:
+				if how == Bin.Mul and not deep: return s.product(f, g, v, edit ints)
+				if how != Bin.Add and how != Bin.Sub: return Missing.NotThere
+				let a = try s.line_of(f, g, f.arg(v, 0), edit ints, deep)
+				let b = try s.line_of(f, g, f.arg(v, 1), edit ints, deep)
+				// Four products that stay below 2^50 and what comes to them can't get to 2^53, where doubles begin to round.
+				if a.at.width() + b.at.width() > 400 or a.products + b.products > 4: return Missing.NotThere
+				let o = s.t("+" if how == Bin.Add else "-")
+				return Line(at: s.e([a.at, o, b.at], "($ $ $)"), by: s.e([a.by, o, b.by], "($ $ $)"), still: false, sum: true, simple: false, products: a.products + b.products)
+		CGet: key = met_by(g.met, f, f.arg(v, 0)) | PAIR // the same variable is only read once
+		Phi: pass
+		_:
+			if g.inside[v]: return Missing.NotThere
+	let old = ints.get_or(key, Text.None)
+	if old != Text.None: return Line(at: old, by: none, still: true, sum: false, simple: true, products: 0)
+	let t = try s.int_leaf(f, v)
+	ints.set(key, t)
+	return Line(at: t, by: none, still: true, sum: false, simple: true, products: 0)
+fn product(edit s: Em, f: Func, g: Grid, v: V, edit ints: Map[u32, Text]) -> Line or Missing: // one of the two has to stay the same with each row
+	var a = try s.line_of(f, g, f.arg(v, 0), edit ints, true)
+	var k = try s.line_of(f, g, f.arg(v, 1), edit ints, true)
+	if not k.still:
+		if not a.still: return Missing.NotThere
+		let x = a
+		a = k
+		k = x
+	// Each part of a sum is below 2^25. The sum that is multiplied has to be as well, in the first row and in the last.
+	let row = Text.Var(g.rows.by)
+	if a.sum or not a.simple: s.w([a.at, a.by, row, a.at, a.by, row], "if ((u64)($ + $ * $ + 33554432) > 67108864 || (u64)($ + $ * ($ + rows - 1) + 33554432) > 67108864) break;")
+	if k.sum: s.w([k.at], "if ((u64)($ + 33554432) > 67108864) break;")
+	return Line(at: s.e([a.at, k.at], "($ * $)"), by: a.by if a.still else s.e([a.by, k.at], "($ * $)"), still: a.still, sum: a.sum or k.sum, simple: a.still, products: a.products + k.products + 1)
+fn width(t: Text) -> u32:                                // how long it is as C
+	var all: u8[20]
+	match t:
+		None: return 0
+		To: return 2
+		Piece(from, to): return to - from
+		N(x): return 20 - digits(edit all, x)
+		Var(x): return 21 - digits(edit all, x)
+		Tmp(x): return 21 - digits(edit all, x)
+
+// ---- in C
+
+record Table: v: V, any: bool                           // an array, and whether there can be more than numbers in it
+record Start:                                           // where a row starts in one of them, for what is read or written there or for a seed
+	o: V
+	at: Spot
+	writes, seed: bool
+	t: Text
+record AtOnce:                                            // the grid with what C calls everything
+	n: u32                                          // so many at once
+	tables: Table[+]
+	places: Start[+]
+	nums: Map[V, Text]                              // the numbers from outside
+fn has_grid_at(s: Em, p: Program, h: B) -> bool: return fine(s.grid_at(p, h))
+fn rows_of_grid(edit s: Em, p: Program, h: B):          // goes through several rows at once, as long as there are that many
+	let g = s.grid_at(p, h) else: return
+	let from = s.out.len
+	if not fine(s.write_grid(p.funcs[s.f], g)): s.out.cut(from)
+fn write_grid(edit s: Em, f: Func, g: Grid) or Missing:
+	if s.reps[g.rows.by] != Rep.I: return Missing.NotThere
+	var r = AtOnce(n: 8 if g.writes() == 1 else 4, tables: [], places: [], nums: Map())
+	let many = n(r.n)
+	let row = Text.Var(g.rows.by)
+	s.w([many], "do { // $ rows at once")
+	var ints: Map[u32, Text]
+	let end = try s.line_of(f, g, g.rows.end, edit ints, true)
+	s.w([end.at, row, n(u32(g.rows.last)), many, row], "i64 rows = $ - $ + $; if (rows < $ || (u64)($ + 33554432) > 67108864) break;")
+	let a = try s.line_of(f, g, g.cells.first, edit ints, false)
+	let b = try s.line_of(f, g, g.cells.end, edit ints, false)
+	if not a.still or not b.still: return Missing.NotThere
+	s.w([b.at, a.at, n(u32(g.cells.last)), n(2 * r.n)], "i64 wide = $ - $ + $; if (wide < $) break;")
+	try s.find_tables(g, edit r)
+	try s.find_places(f, g, edit r, edit ints)
+	s.find_clashes(r)
+	try s.find_nums(f, g, edit r)
+	let sticky = s.is_sticky(g, r)
+	s.look_at_tables(r, sticky)
+	s.w([many, many, many, n(s.line)], "for (; rows >= $; rows -= $) {\n#ifdef SHOW\nstatic bool said; if (!said) { said = true; fprintf(stderr, \"$ rows at once in line $\\n\"); }\n#endif")
+	for x in r.tables:
+		let o = n(x.v)
+		if r.looks(x, sticky): s.w([o, o, o, o, o, o, o, many, o, o, o, o], "if (!all_nums((u64 *)p$ + lo$, hi$ - lo$)) break; lo$ = hi$; hi$ += by * $; if (hi$ > len$) hi$ = len$;")
+	s.w([many], "#if FUEL\ni64 fuel = $ * (wide + 1); if (UNLIKELY(fuel > X.fuel) && fuel_for(fuel) < fuel) break; X.fuel -= fuel;\n#endif")
+	for m in 0..<r.n:
+		for k in g.kept:
+			let i = g.seed_of(k.first)
+			if i == NONE:
+				s.w([n(k.v), n(m), r.nums.get_or(k.first, Text.None)], "f64 k$_$ = $;")
+				continue
+			let x = g.seeds[i]
+			s.w([n(k.v), n(m), n(x.o), r.start_of(x.o, Spot(from: x.i, off: 0), false, true), n(m)], "f64 k$_$ = p$[$ + $ * by];")
+	s.line("i64 i = 0;")
+	let from = s.out.len
+	s.write_rows(g, r)
+	let rows = copy(s.out[from..<s.out.len])
+	s.out.cut(from)
+	// A factor of 1 is common in these, and leaving it out saves waiting for it with each element.
+	for x in g.factors(f, r):
+		let t = Text.Tmp(x)
+		s.w([t, t], "if ($ == 1.0) { const f64 $ = 1.0;")
+		s.out.add_all(rows)
+		s.line("} else")
+	s.line("{")
+	s.out.add_all(rows)
+	s.line("}")
+	if sticky: s.put_in_order(g, r)
+	s.w([row, many], "$ += $;")
+	for x in r.places: s.w([x.t, many], "$ += by * $;")
+	s.line("}\n} while (0);")
+fn find_tables(edit s: Em, g: Grid, edit r: AtOnce) or Missing:
+	var all: V[+]
+	for x in g.body:
+		match x:
+			Read(v, o, at): all.add(o)
+			Write(o, at, v): all.add(o)
+			_: pass
+	for x in g.seeds: all.add(x.o)
+	for o in all:
+		var had = false
+		for x in r.tables: had = had or x.v == o
+		if had: continue
+		let a = s.an.vals[s.an.copies[s.c].at + o]
+		if s.reps[o] != Rep.R or a.bits != 0 or a.objs == 0: return Missing.NotThere
+		var any = false
+		for k in s.an.sets.list(a.objs):
+			if s.an.sort_of(k) != Sort.Arr or s.an.objs[k].wild: return Missing.NotThere
+			let m = s.laid.elems[k].mem
+			if m != Mem.D and m != Mem.V: return Missing.NotThere
+			any = any or m == Mem.V
+		let x = s.raw_ex(o)
+		let v = Text.Var(o)
+		s.w([s.is_one(x, a), n(o), v, n(o), v], "if (!($)) break; f64 __attribute__((may_alias)) *p$ = (void *)(H + ARR($)->data); i64 len$ = LEN($);")
+		r.tables.add(Table(v: o, any:))
+fn find_places(edit s: Em, f: Func, g: Grid, edit r: AtOnce, edit ints: Map[u32, Text]) or Missing: // where the first row starts in each
+	var all: Start[+]
+	for x in g.body:
+		match x:
+			Read(v, o, at): all.add(Start(o:, at:, writes: false, seed: false, t: Text.None))
+			Write(o, at, v): all.add(Start(o:, at:, writes: true, seed: false, t: Text.None))
+			_: pass
+	for x in g.seeds: all.add(Start(o: x.o, at: Spot(from: x.i, off: 0), writes: false, seed: true, t: Text.None))
+	for x in all:
+		if r.start_of(x.o, x.at, x.writes, x.seed) != Text.None: continue
+		let l = try s.line_of(f, g, x.at.from, edit ints, false)
+		if l.still: return Missing.NotThere
+		let t = s.tmp()
+		s.w([l.by], "const i64 by = $; if (by < 1) break;" if r.places.len == 0 else "if ($ != by) break;")
+		s.w([t, l.at, Text.Var(g.rows.by), s.long(x.at.off), t, t, s.t("1" if x.seed else "wide"), n(x.o)], "i64 $ = $ + by * $ + $; if ($ < 0 || $ + by * (rows - 1) + $ > len$) break;")
+		var y = x
+		y.t = t
+		r.places.add(y)
+fn start_of(r: AtOnce, o: V, at: Spot, writes, seed: bool) -> Text: // the variable for that, or nothing
+	for x in r.places:
+		if x.o == o and x.at == at and x.writes == writes and x.seed == seed: return x.t
+	return Text.None
+fn find_clashes(edit s: Em, r: AtOnce):                   // whether a later row could get to something before an earlier one that has to come first
+	let many = n(r.n)
+	for w in r.places:
+		if not w.writes: continue
+		for x in r.places:
+			let same = Text.None if w.o == x.o else s.e([Text.Var(w.o), Text.Var(x.o)], "$ == $ && ")
+			if x.seed: s.w([same, x.t, w.t, many], "if ($row_starts($ - $, by, wide, $)) break;")
+			else: s.w([same, w.t, x.t, many, x.t, w.t, many], "if ($(rows_clash($ - $, by, wide, $) || rows_clash($ - $, by, wide, $))) break;")
+fn find_nums(edit s: Em, f: Func, g: Grid, edit r: AtOnce) or Missing:
+	var all: V[+]
+	for x in g.body:
+		match x:
+			Sum(v, how, a, b): all.add_all([a, b])
+			Write(o, at, a): all.add(a)
+			_: pass
+	for k in g.kept: all.add_all([k.first, k.next])
+	for v in all:
+		if g.is_made(v) or r.nums.has(v) or g.seed_of(v) != NONE: continue
+		var t = Text.None
+		match f.vals[v].op:
+			Num:
+				t = s.tmp()
+				let e = s.conv(known(s.an.vals[s.an.copies[s.c].at + v]), Rep.D)
+				s.w([t, e], "f64 $ = $;")
+			_: t = try s.num_leaf(f, v)
+		r.nums.set(v, t)
+// An element that was never set is a kind of NaN, and undefined in a sum or product gives NaN as well. It goes on to the end of the row if everything that is read there ends up in what
+// goes from one element to the next. So that is looked at instead, where the arrays have nothing but numbers besides. What such rows wrote is put in order.
+fn is_sticky(s: Em, g: Grid, r: AtOnce) -> bool:
+	if g.kept.len != 1: return false
+	var ends: V[+] = [g.kept[0].next]
+	for i in 0..<g.body.len:
+		match g.body[g.body.len - 1 - i]:
+			Sum(v, how, a, b):
+				if has(ends, v): ends.add_all([a, b])
+			_: pass
+	if not has(ends, g.kept[0].v): return false
+	for x in g.body:
+		match x:
+			Read(v, o, at):
+				if not has(ends, v): return false
+			Sum(v, how, a, b):
+				if not has(ends, v): return false
+			Write(o, at, v):
+				if not has(ends, v): return false
+	for x in r.tables:
+		if not x.any: continue
+		for k in s.an.sets.list(s.an.vals[s.an.copies[s.c].at + x.v].objs):
+			if s.laid.elems[k].mem != Mem.V or not s.laid.elems[k].is.only(NUM | UNSET): return false
+	return true
+fn looks(r: AtOnce, x: Table, sticky: bool) -> bool:      // does something that is read there have to be looked at?
+	if not x.any or sticky: return false
+	for y in r.places:
+		if y.o == x.v and not y.writes: return true
+	return false
+fn look_at_tables(edit s: Em, r: AtOnce, sticky: bool):   // for elements that are not numbers. What was looked at stays one
+	for x in r.tables:
+		if not r.looks(x, sticky): continue
+		let o = n(x.v)
+		var first = true
+		for y in r.places:
+			if y.o != x.v or y.writes: continue
+			if first: s.w([o, y.t, o, y.t], "i64 lo$ = $, hi$ = $;")
+			first = false
+		for y in r.places:
+			if y.o == x.v and not y.writes: s.w([y.t, o, o, y.t, y.t, o, o, y.t], "if ($ < lo$) lo$ = $; if ($ > hi$) hi$ = $;")
+		s.w([o, n(r.n - 1), o, o, o, o], "hi$ += by * $ + wide; if (hi$ > len$) hi$ = len$;")
+fn factors(g: Grid, f: Func, r: AtOnce) -> u32[+]:        // the first two numbers from outside that something is multiplied by
+	var l: u32[+]
+	for e in r.nums.entries:
+		match f.vals[e.key].op:
+			Num: continue
+			_: pass
+		var is = false
+		for x in g.body:
+			match x:
+				Sum(v, how, a, b): is = is or how == Bin.Mul and (a == e.key or b == e.key)
+				_: pass
+		let Tmp(t) = e.value else: continue
+		if is: l.add(t)
+	sort_with(edit l, is_first_as_text)
+	l.cut(min(l.len, 2))
+	return l
+fn is_first_as_text(a, b: u32) -> bool:
+	var x, y: u8[20]
+	let from = digits(edit x, a)
+	let to = digits(edit y, b)
+	return x[from..<20] < y[to..<20]
+fn write_rows(edit s: Em, g: Grid, r: AtOnce):            // the start, where not all rows have begun, the middle, and the end, where the first ones are done
+	let more = n(r.n - 1)
+	for part in 0..<3:
+		if part == 1: s.line("for (; i < wide; i++) {")
+		else: s.w([more], "for (; i < $; i++) {" if part == 0 else "for (; i < wide + $; i++) {")
+		for m in 0..<r.n:
+			if part != 1: add_c(edit s.out, s.texts, [n(m), n(m)], "if (i >= $ && i - $ < wide) ")
+			s.write_lane(g, r, m)
+		s.line("}")
+fn write_lane(edit s: Em, g: Grid, r: AtOnce, m: u32):    // one element of row m
+	s.out.add_all("{ ")
+	let row = n(m)
+	for x in g.body:
+		match x:
+			Read(v, o, at): add_c(edit s.out, s.texts, [n(v), n(o), r.start_of(o, at, false, false), row], "f64 x$ = p$[$ + $ * (by - 1) + i]; ")
+			Sum(v, how, a, b):
+				let l = s.of_lane(g, r, a, m)
+				let y = s.of_lane(g, r, b, m)
+				add_c(edit s.out, s.texts, [n(v), l, y], "f64 x$ = $ + $; " if how == Bin.Add else "f64 x$ = $ - $; " if how == Bin.Sub else "f64 x$ = $ * $; " if how == Bin.Mul else "f64 x$ = $ / $; ")
+			Write(o, at, a):
+				let y = s.of_lane(g, r, a, m)
+				add_c(edit s.out, s.texts, [n(o), r.start_of(o, at, true, false), row, y], "p$[$ + $ * (by - 1) + i] = $; ")
+	for k in g.kept:
+		let y = s.of_lane(g, r, k.next, m)
+		add_c(edit s.out, s.texts, [n(k.v), y], "f64 n$ = $; ")
+	for k in g.kept: add_c(edit s.out, s.texts, [n(k.v), row, n(k.v)], "k$_$ = n$; ")
+	s.line("}")
+fn of_lane(edit s: Em, g: Grid, r: AtOnce, v: V, m: u32) -> Text:
+	if g.is_kept(v): return s.e([n(v), n(m)], "k$_$")
+	return s.e([n(v)], "x$") if g.is_made(v) else r.nums.get_or(v, Text.None)
+fn put_in_order(edit s: Em, g: Grid, r: AtOnce):          // NaN looks the same everywhere else
+	var some = false
+	for x in r.tables: some = some or x.any
+	if not some: return
+	let many = n(r.n)
+	let k = n(g.kept[0].v)
+	var tests: Text[+]
+	for m in 0..<r.n: tests.add(s.e([k, n(m), k, n(m)], "k$_$ != k$_$"))
+	s.w([s.listed(tests, " || ")], "if (UNLIKELY($)) {")
+	for x in r.places:
+		if x.writes: s.w([many, n(x.o), x.t], "for (i64 m = 0; m < $; m++) for (i64 j = 0; j < wide; j++) { f64 *q = &p$[$ + m * by + j]; *q = canon(*q); }")
+	s.line("}")
+
+// ---- what the tests in front of such a loop have to be enough for. The two functions are in C, in the file that all programs are compiled with
+
+fn rows_clash(d, by, wide, many: i64) -> bool:
+	for m in 1..<u32(many):
+		let x = d - m * by
+		if x < -i64(m) and x > -wide: return true
+	return false
+fn row_starts(d, by, wide, many: i64) -> bool:
+	for m in 1..<u32(many):
+		let x = d + m * by
+		if x >= 0 and x < wide: return true
+	return false
+law all_elements_are_there(first: i32, by: u16, rows, wide: u8, len: u32, row, i: u8):
+	let last = i64(first) + i64(by) * (i64(rows) - 1) + wide
+	if first < 0 or by < 1 or last > len or row >= rows or i >= wide: return
+	assert i64(first) + i64(by) * row + i < len
+law rows_keep_their_order(d: i16, by, wide: u8, four: bool, early, late, i, j: u8): // element i of one row is written where element j of a later one is read. Row m is m elements behind the first one
+	let many = 4 if four else 8
+	if early >= late or late >= many or i >= wide or j >= wide or by == 0: return
+	if i64(d) + i64(by) * early + i != i64(by) * late + j: return
+	if u32(early) + i > u32(late) + j: assert rows_clash(d, by, wide, many)
+law no_row_starts_from_what_is_not_written_yet(d: i16, by, wide: u8, four: bool, early, late, i: u8): // d: from where the first row is written to what it starts from
+	let many = 4 if four else 8
+	if early >= late or late >= many or i >= wide or by == 0: return
+	if i64(by) * early + i == i64(d) + i64(by) * late: assert row_starts(d, by, wide, many)
+// JavaScript works out where a row starts in doubles, and this in whole numbers. Both are the same if a sum that is multiplied stays below 2^25 as well, and not only each of its
+// parts: `product` writes a test for that.
+law a_row_starts_where_doubles_say(a, b: u8[9], by, less, row, large: u8): // so many of the parts are close to 2^25, and so are the factors
+	var x, y: i64 = row
+	var p, q = f64(row)
+	for i in 0..<9:
+		let far: i64 = 1 << 25 if i < large else 0
+		x += abs(far - a[i])
+		y += abs(far - b[i])
+		p += f64(abs(far - a[i]))
+		q += f64(abs(far - b[i]))
+	if x > 1 << 25 or y > 1 << 25: return
+	let k: i64 = (1 << 25) - i64(by)
+	let l: i64 = (1 << 25) - i64(less)
+	assert f64(x * k - y * l) == p * f64(k) - q * f64(l)

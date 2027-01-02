@@ -1,0 +1,118 @@
+// Text for the runtime. Start with var b: Builder. b.byte('!') and b.bytes("abc") take Latin-1,
+// b.append(m, t) takes an engine text, b.character(c) one UTF-16 unit, b.decimal(x) a JS number.
+// b.finish(edit m) gives the text reference. The builder owns its storage, needs no GC roots and
+// goes away on every return, including a throw. For a number or date made of bytes alone, only
+// the first list grows. Once a wide unit arrives, the second list takes over.
+use cage
+use digits
+use runtime
+
+record Builder:
+	small: u8[+]
+	large: u16[+]
+
+inline fn length(b: Builder) -> u32: return b.small.len +% b.large.len
+
+inline fn byte(edit b: Builder, c: u8):
+	if b.large.len == 0: b.small.add(c)
+	else: b.large.add(c)
+
+fn widen(edit b: Builder):
+	ships
+	b.large.room(b.small.len)
+	for c in b.small: b.large.add(c)
+	b.small.cut(0)
+
+inline fn character(edit b: Builder, c: u16):
+	if b.large.len == 0:
+		if c < 256: return b.small.add(u8(c))
+		widen(edit b)
+	b.large.add(c)
+
+fn more_bytes(edit b: Builder, s: u8[]):
+	ships
+	let was = b.large.len
+	b.large.add_many(s.len, 0)
+	edit to = b.large[was..<b.large.len]
+	for c, i in s: to[i] = c
+
+inline fn bytes(edit b: Builder, s: u8[]):
+	if b.large.len == 0: b.small.add_all(s)
+	else: more_bytes(edit b, s)
+
+fn append(edit b: Builder, m: Cage, t: u32):
+	let n = count_of(m, t)
+	let a = u64(chars_at(m.h, t))
+	if low(m.h, t, 0) == 0:
+		b.bytes(m.h.b[a..+n])
+	else:
+		if b.large.len == 0: b.widen()
+		read units = m.h.b[a..+0x200000000] as u16[0x100000000]
+		b.large.add_all(units[0..<n])
+
+fn decimal(edit b: Builder, x: f64):
+	var d: u8[64] = unset
+	let n = s_num_text(x, edit d)
+	b.bytes(d[0..<n])
+
+fn finish(b: Builder, edit m: Cage) -> u32:
+	if b.large.len == 0: return new_text(edit m, b.small)
+	return new_text16(edit m, b.large)
+
+// The UTF-8 companion of finish for buffers filled by generated programs
+// and the console. Unquoted output may encode a lone UTF-16 surrogate.
+pub fn s_finish_utf8(edit m: Cage, bytes: u8[]) -> u32:
+	var all = u8x16(0)
+	var i = 0
+	while bytes.len - i >= 16:
+		all = all | u8x16(bytes[i..+16])
+		i += 16
+	var mask = all.most()
+	for c in bytes[i..<bytes.len]: mask |= c
+	if mask < 128: return new_text(edit m, bytes)
+	var units: u16[+]
+	units.room(bytes.len)
+	i = 0
+	while i < bytes.len:
+		if bytes.len - i >= 8:
+			let v = u8x8(bytes[i..+8])
+			if v.most() < 128:
+				if bytes.len - i >= 16:
+					let w = u8x8(bytes[i+8..+8])
+					if w.most() < 128:
+						var pair: u16[16] = unset
+						pair[0..+8] = u16x8(v)
+						pair[8..+8] = u16x8(w)
+						units.add_all(pair)
+						i += 16
+						continue
+				var block: u16[8] = unset
+				block[0..+8] = u16x8(v)
+				units.add_all(block)
+				i += 8
+				continue
+		let c = bytes[i]
+		i += 1
+		if c < 128:
+			units.add(c)
+			continue
+		// A byte-limited diagnostic may stop inside a character, even before
+		// an ASCII suffix. Replace the unfinished sequence and retry the suffix.
+		// Keep ED A0..BF here: the engine also transports unpaired surrogates.
+		if c < 194 or c > 244:
+			units.add(0xfffd)
+			continue
+		let n = 1 if c < 224 else 2 if c < 240 else 3
+		var x = u32(c) & (63 >> n)
+		for j in 0..<n:
+			let b = bytes[i] else: 0
+			if b & 192 != 128 or j == 0 and (c == 224 and b < 160 or c == 240 and b < 144 or c == 244 and b >= 144):
+				x = 0xfffd
+				break
+			x = x << 6 | (b & 63)
+			i += 1
+		if x >= 65536:
+			units.add(u16(0xd800 + ((x - 65536) >> 10)))
+			x = 0xdc00 | (x & 1023)
+		units.add(u16(x))
+	return new_text16(edit m, units)

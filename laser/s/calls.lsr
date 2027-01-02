@@ -1,0 +1,604 @@
+// Calling a function, whatever it is and whoever asks: a built-in one, the compiled copy, the loop, `new`, `super(…)`, and the methods of an iterator.
+//
+// There are two ways in. `again` is for whoever calls one function many times and has a `Caller` for it, and all others come to `call_it`. For a function of the program both
+// end in `run_fn`, which makes room for its registers and starts the loop. `make` is `new`, and `Reflect.construct`.
+//
+// Who holds what (RULE.md): whoever calls holds the function, `this`, `new.target` and the arguments, so nothing here holds them again. `args` is an address, since those of a compiled
+// program lie in its own frame. What is held here is only what is made here: the object of a constructor, a prototype that a getter gave, and a method that was read from an iterator.
+// What a function gives means nothing if something was thrown. So the quick ones give a plain word, and whoever wants to know asks `threw`.
+use cage
+use heap
+use dict
+use props
+use forms
+use fits
+use layouts
+use classes
+use loop
+use names
+use world as realm
+use runtime
+use objects
+use methods
+use promises as p
+use iter as i
+use proxies
+
+held f, self, newt, home, active, x                 // C holds these for each `pub fn` here
+
+// What only C can do. The address of a built-in function or of a compiled copy is only known when the program runs, and the tables of a compiled program lie outside of the heap.
+// The loop moves the end of the stack of values as it goes in and out of functions, and leaves it where it was. S can't follow that, and would believe that each callback lets go of everything.
+extern fn to_loop(edit m: Cage, plain pc, plain base, plain f, env: u32) -> u64
+extern fn to_native(edit m: Cage, f: u32, self: u64, plain args: u64, plain n: u32, made: u64) -> u64    // a built-in function looks at itself only before anything else runs
+extern fn to_copies(edit m: Cage, plain fn: u32, env: u32, self: u64, plain args: u64, plain n: u32) -> u64        // by the first compiled copy that takes these arguments, or HOLE if there is none
+extern fn copy_for(m: Cage, plain fn: u32, self: u64, plain args: u64, plain n: u32) -> plain u64: quiet    // which one that is, or 0
+extern fn copy_takes(m: Cage, plain copy: u64, plain fn: u32, self: u64, plain args: u64, plain n: u32) -> bool: quiet
+extern fn to_copy(edit m: Cage, plain copy: u64, env: u32, self: u64, plain args: u64, plain n: u32) -> u64
+extern fn brought(edit m: Cage, plain args: u64, plain n: u32) -> plain u64: quiet    // puts arguments on the stack of values, until whoever calls drops them. 0: there is no room
+extern fn copied(edit m: Cage, plain to: u32, plain args: u64, plain n: u32): quiet      // arguments that may lie outside of the heap
+extern fn more_fuel(edit m: Cage, plain fn: u32) -> bool: quiet         // false: the program has to end
+extern fn collects(edit m: Cage)                         // if it is time to
+extern fn shaken(edit m: Cage, x: u64) -> u64: quiet     // x. In a build for tests every object on the stack gets another form here, as a callback may do that
+extern fn is_maker(m: Cage, f: u32) -> bool: quiet         // whether a built-in function can be used with `new`
+extern fn is_stream(m: Cage, f: u32) -> bool: quiet     // whether it is the `next` of asynchronous generators
+extern fn noted_new(edit m: Cage, f: u32, newt: u64, p: u32): quiet    // for a training run
+const NOT_KNOWN: u32 = 0xfffffffe
+const S_DERIVED = 8                                     // what sort of function: hand.h
+const S_NEWT = 64                                       // it asks for `new.target`, so only the loop can do it
+record Calling: _: u32[9], f: u32, _: u32[2], newt: u64  // the start of struct World, as `World` in loop.lsr: the built-in function that runs, and `new.target` of the call that is about to be made
+record ItRec: hdr, by, it, next: u32, val: u64          // an iterator with its `next`, as in iter.lsr
+
+inline fn none(_: Thrown) -> u64: return UNDEFINED
+inline fn known_as(m: Cage, f: u32) -> u32:              // the reference to a function that the program has
+	if f == 0 or low(m.h, f, 0) != G_FUNC: return f
+	let was = low(m.h, f, 2) held by f
+	return was if was != 0 else f
+inline fn number_in(m: Cage, r: u32) -> plain u32:       // which function of the program it is, for a K_FUNC of either sort
+	read k = m.kinds[head(m, r)]
+	return k.id if k.mine != 0 else high_of(m.h, r, 0)
+
+// ---- The loop
+
+// Room for n registers. All of them hold something that the collector may look at. They are filled in pairs, and up to one more than there are. The first `k` are for whoever asks.
+inline fn registers(edit m: Cage, plain n, plain k: u32) -> u32:
+	edit run = m.h.b[RUN..+248] as Run
+	let base = at_of(run.vsp)
+	run.vsp +%= u64(n) * 8                              // below `vs_end`, as `deep` has just looked and there is room behind that for the registers of any function
+	let end = at_of(run.vsp)
+	var p = base +% k *% 8
+	while p < end:
+		edit two = m.h.b[p..+16] as u64[2]
+		two[0] = UNDEFINED
+		two[1] = UNDEFINED
+		p +%= 16
+	return base
+law registers_hold_nothing(edit m: Cage, n: u16, k: u8, seen: u64):
+	edit run = m.h.b[RUN..+248] as Run
+	run.vsp = HEAP | 8192
+	let own = u32(n % 700)
+	let given = min(k, own)
+	for i in 0..<own + 2: m.h.b[8192 + u64(i) * 8..+8] as u64 = seen ^ i
+	assert registers(edit m, own, given) == 8192
+	read after = m.h.b[RUN..+248] as Run
+	assert after.vsp == HEAP | 8192 + u64(own) * 8
+	for i in 0..<own + 2:
+		let x = word(m.h, 8192, i)
+		if i < given or i > own: assert x == seen ^ i   // what is there already, and what lies behind the one more that may be filled
+		else if i < own: assert x == UNDEFINED
+inline fn handed_on(edit h: Heap, plain to, plain from, plain n: u32):         // n values. Forward: they never lie over each other the other way round
+	for i in 0..<n: h.b[u64(to) + u64(i) * 8..+8] as u64 = h.b[u64(from) + u64(i) * 8..+8] as u64
+law all_of_them_in_order(edit h: Heap, xs: u64[], near: u8):
+	if xs.len > 512: return
+	let from = 40000 + u32(near) * 8                    // the arguments lie below, and can touch the registers
+	let to = from + xs.len * 8
+	for x, i in xs: h.b[from + u64(i) * 8..+8] as u64 = x
+	h.b[to + u64(xs.len) * 8..+8] as u64 = 77
+	handed_on(edit h, to, from, xs.len)
+	for x, i in xs: assert word(h, to, i) == x and word(h, from, i) == x
+	assert word(h, to, xs.len) == 77
+// Runs from `pc` on with the registers that lie at `base` and end where the stack of values does. The frame comes behind them. `args`: the address of the arguments, or 0 if nobody knows it
+// any more.
+inline fn run(edit m: Cage, plain pc, plain base, env: u32, self, args: u64, plain n: u32) -> u64:
+	let f = frame_for(edit m, self, args, n)
+	return to_loop(edit m, pc, base, f, env)
+inline fn frame_for(edit m: Cage, self, args: u64, plain n: u32) -> plain u32:
+	edit now = m.h.b[RUN..+248] as Run
+	let f = at_of(now.vsp)
+	now.vsp +%= 64
+	let pc = now.pc
+	edit to = m.h.b[f..+64] as Frame
+	to = Frame(up: 0, next: 0, regs: 0, me: self, args:, top: HEAP | f +% 64, env: 0, n:, from: pc, d: 0)
+	return f
+// A function of the program from its start. What this constructor begins with stands right in front of its registers, if whoever calls has put it there.
+fn run_fn(edit m: Cage, plain fn: u32, env: u32, self: u64, plain args: u64, plain n: u32) -> u64:
+	ships
+	if args >> 32 != HEAP >> 32 and n != 0: return run_far(edit m, fn, env, self, args, n)
+	if ask_deep(edit m): return UNDEFINED
+	if not unhurried(edit m.h) and not more_fuel(edit m, fn): return UNDEFINED
+	let was = m.held()
+	let g = fn_at(m, fn)
+	// The first registers of most functions are their arguments. Then those go straight there, and it begins behind the instructions that fetch them.
+	let plain k = min(n, g.nregs) if g.copies == 0 else 0
+	let base = registers(edit m, g.nregs, k)
+	handed_on(edit m.h, base, u32(args & LOW), k)
+	collects(edit m)
+	let x = run(edit m, CODE +% g.start *% 2, base, env, self, args, n)
+	m.drop(was)
+	return x
+// The loop finds arguments by a number of 32 bits, so they have to lie in the heap. What stands in front of the registers of a constructor has to be there behind them too, and `super(…)`
+// may change it.
+fn run_far(edit m: Cage, plain fn: u32, env: u32, self: u64, plain args: u64, plain n: u32) -> u64:
+	ships
+	let was = m.held()
+	let front = next_place(m) -% 8
+	let at = brought(edit m, args, n)
+	if at == 0: return UNDEFINED
+	let place = next_place(m)
+	m.hold(word(m.h, front, 0) held by m)
+	let x = run_fn(edit m, fn, env, self, at, n)
+	m.h.b[front..+8] as u64 = word(m.h, place, 0) held by m
+	m.drop(was)
+	return x
+
+// ---- One function again and again: a callback of `sort`, `map` or `replace`
+
+inline fn again(edit m: Cage, edit g: Caller, f, self: u64, plain args: u64, plain n: u32) -> u64:
+	if guess(not g.direct): return again_else(edit m, edit g, f, self, args, n)
+	set_new_target(edit m, UNDEFINED)
+	return shaken(edit m, run_fn(edit m, g.fn, g.env, self, args, n))
+fn again_else(edit m: Cage, edit g: Caller, f, self: u64, plain args: u64, plain n: u32) -> u64:
+	if g.copy != 0 and not is_broken(m) and in_place(edit m, g.fn, g.env) and copy_takes(m, g.copy, g.fn, self, args, n):
+		if ask_deep(edit m): return UNDEFINED
+		collects(edit m)                                // compiled code only does that itself where the compiler has seen who calls it
+		return shaken(edit m, to_copy(edit m, g.copy, g.env, self, args, n))
+	return again_far(edit m, edit g, f, self, args, n)
+fn again_far(edit m: Cage, edit g: Caller, f, self: u64, plain args: u64, plain n: u32) -> u64:
+	ships
+	if g.tried: return call_it(edit m, f, self, args, n, 0)
+	first_time(edit m, edit g, f, self, args, n)
+	if not g.direct: return again_else(edit m, edit g, f, self, args, n)
+	set_new_target(edit m, UNDEFINED)
+	return shaken(edit m, run_fn(edit m, g.fn, g.env, self, args, n))
+inline fn in_place(edit m: Cage, plain fn: u32, env: u32) -> bool:       // whether what it has captured still lies as its copies expect it
+	let g = fn_at(m, fn)
+	return low(m.h, env, 0) == g.hdr or g.env == 0 and (g.ncaps == 0 or low(m.h, env, 0) != G_FUNC or as_captured(edit m, fn, env))
+// Copies that ask for nothing captured know what that is, so it always is the same there. The interpreter makes the function with other values as well, and then no copy is right for it.
+fn as_captured(edit m: Cage, plain fn: u32, env: u32) -> bool:
+	ships
+	let g = fn_at(m, fn)
+	for i in 0..<g.ncaps:
+		if not it_fits(edit m, word(m.h, env, 3 + i), nth_slot(m.h, g.caps, i).fit): return false
+	return true
+pub fn s_as_captured(edit m: Cage, plain fn: u32, env: u32) -> bool: return as_captured(edit m, fn, env)
+fn first_time(edit m: Cage, edit g: Caller, f, self: u64, plain args: u64, plain n: u32):
+	g.tried = true
+	let r = body(edit m, f)
+	if r == 0 or what_at(m, r) != K_FUNC: return
+	let fn = number_in(m, r)
+	let p = fn_at(m, fn)
+	if p.sort & S_CLASS != 0: return
+	var env = r
+	if p.nclones == 0:
+		if low(m.h, r, 0) != G_FUNC: return
+		g.direct = true
+	else:
+		if is_broken(m): return
+		if not in_place(edit m, fn, r): env = high_of(m.h, r, 2) if low(m.h, r, 0) == G_FUNC else 0
+		g.copy = copy_for(m, fn, self, args, n) if env != 0 else 0
+		if g.copy == 0: return
+	g.fn = fn
+	g.env = env held by f
+
+// ---- Any function
+
+fn call_it(edit m: Cage, f, self: u64, plain args: u64, plain n: u32, plain made: u64) -> u64:
+	var r = ref(f) if thing(f) else 0
+	var what = what_at(m, r) if r != 0 else 0
+	if what >= K_LAZY:                                  // most built-in functions are made when the program first asks for them, somewhere else than their reference says
+		r = led_if(edit m, r) held by f
+		what = what_at(m, r) if r != 0 else 0
+	if what == K_FUNC:
+		let g = fn_at(m, number_in(m, r))
+		if g.sort & S_CLASS != 0: return no_call(edit m, g.name)
+		return run_best(edit m, number_in(m, r), g.nclones, r, self, UNDEFINED, args, n)
+	if what == K_NATIVE:
+		let x = built_in(edit m, r, self, UNDEFINED, args, n, made)
+		return x if made == 0 else as_expected(edit m, x, made)
+	if what != K_BOUND: return call_other(edit m, f, self, args, n, made)
+	let x = bound(edit m, text_at(r), UNDEFINED, args, n, made) else: UNDEFINED
+	return x
+fn no_call(edit m: Cage, name: u32) -> u64: return none(fail_key(edit m, "TypeError: Class constructor ", text_at(name) held by m, " cannot be invoked without 'new'"))
+fn call_other(edit m: Cage, f, self: u64, plain args: u64, plain n: u32, plain made: u64) -> u64:
+	ships
+	let r = body(edit m, f) held by f
+	match what_at(m, r) if r != 0 else 0:
+		K_CLASS:
+			let fn_ = class_there(m, m.kinds[head(m, r)].id).ctor
+			let g = fn_at(m, fn_)
+			if g.sort & S_CLASS != 0: return no_call(edit m, g.name)
+			return run_best(edit m, fn_, g.nclones, r, self, UNDEFINED, args, n)
+		K_PROXY:
+			if high_of(m.h, r, 0) & CALLS != 0:
+				let x = proxy_call(edit m, r, self, args, n, made) else: UNDEFINED
+				return x
+		_: pass
+	return none(fail_kind(edit m, "TypeError: ", f, " is not a function"))
+// By a compiled copy if one takes the arguments, and else by the loop.
+fn run_best(edit m: Cage, plain fn, plain copies, env: u32, self, newt: u64, plain args: u64, plain n: u32) -> u64:
+	if copies != 0 and not is_broken(m):
+		if ask_deep(edit m): return UNDEFINED
+		collects(edit m)
+		let x = to_copies(edit m, fn, env, self, args, n)
+		if x != HOLE: return shaken(edit m, x)
+	set_new_target(edit m, newt)
+	return shaken(edit m, run_fn(edit m, fn, env, self, args, n))
+inline fn built_in(edit m: Cage, r: u32, self, newt: u64, plain args: u64, plain n: u32, plain made: u64) -> u64:
+	if ask_deep(edit m): return UNDEFINED
+	edit w = m.h.b[WORLD..+56] as Calling
+	w.f = r
+	w.newt = newt
+	let was = m.held()
+	let x = to_native(edit m, r, self, args, n, made)
+	m.drop(was)
+	return x
+fn as_expected(edit m: Cage, x: u64, plain made: u64) -> u64:       // a list in the form that compiled code wants at this place
+	let h = made_there(m, made, MADE_LIST) if is_obj(x) and low(m.h, at_of(x), 0) == G_ARR else 0
+	return text_at(as_kind(edit m, at_of(x), h)) if h != 0 else x
+pub fn s_call(edit m: Cage, f, self: u64, plain args: u64, plain n: u32, plain made: u64) -> u64: return call_it(edit m, f, self, args, n, made)
+pub fn s_run_fn(edit m: Cage, plain fn: u32, env: u32, self: u64, plain args: u64, plain n: u32) -> u64:
+	held env
+	return run_fn(edit m, fn, env, self, args, n)
+// Without arguments, for a function whose compiled copy gives up each time. A short one is done by the loop from its start.
+fn slowly(edit m: Cage, f, self: u64) -> u64:
+	let r = body(edit m, f) held by f
+	if r != 0 and what_at(m, r) == K_FUNC:
+		let fn = number_in(m, r)
+		let g = fn_at(m, fn)
+		if g.nregs <= 16 and g.sort & S_CLASS == 0: return run_best(edit m, fn, 0, r, self, UNDEFINED, 0, 0)
+	return call_it(edit m, f, self, 0, 0, 0)
+
+// What `bind` made. One of another one is walked without using the stack of C. All arguments go on the stack of values in the order in which they were bound. It is held here:
+// a getter can delete itself, and then nobody else has what it is bound to.
+fn bound(edit m: Cage, f, newt: u64, plain args: u64, plain n: u32, plain made: u64) -> u64 or Thrown:
+	ships
+	with m.hold(f):
+		let first = ref(f) held by f                    // where it is: `call_it` and `make` have looked
+		var r = first
+		var plain count: u64 = n
+		var target = newt
+		var receiver = UNDEFINED
+		while header(m.h, r) == G_BOUND:
+			let b = m.h.b[r..+32] as Bound
+			count += b.n
+			if target == text_at(r): target = b.target held by f
+			receiver = b.receiver held by f
+			r = body(edit m, b.target) held by f
+		if not fits_stack(m, count): return full_stack(edit m)
+		let was = m.held()
+		let base = next_place(m)
+		let tail = u64(base) + (count - n) * 8
+		copied(edit m, u32(tail), args, n)
+		bound_args(edit m.h, first, u32(tail))
+		edit run = m.h.b[RUN..+248] as Run
+		run.vsp = was + count * 8
+		let to = text_at(r) held by f
+		if newt != UNDEFINED: return try make(edit m, to, target, HEAP | base, u32(count), made)
+		let x = call_it(edit m, to, receiver, HEAP | base, u32(count), made)
+		return asked(m, x)
+
+// ---- What a function is
+
+pub fn s_callable(m: Cage, f: u64) -> bool: return callable(m, f)
+inline fn new_works(m: Cage, r: u32) -> bool: return fn_at(m, number_in(m, r)).sort & (S_ARROW | S_METHOD | S_GEN | realm_S_ASYNC) == 0      // for a K_FUNC
+fn constructor(edit m: Cage, f: u64) -> bool:           // whether it can be used with `new`
+	var r = body(edit m, f)
+	while r != 0:
+		match what_at(m, r):
+			K_FUNC: return new_works(m, r)
+			K_NATIVE: return is_maker(m, r)
+			K_CLASS: return true
+			K_BOUND: r = body(edit m, word(m.h, r, 2))
+			K_PROXY: return high_of(m.h, r, 0) & MAKES != 0
+			_: return false
+	return false
+pub fn s_constructor(edit m: Cage, f: u64) -> bool: return constructor(edit m, f)
+// The name of a function for a message. No trap is asked for it.
+fn name_of(edit m: Cage, r: u32) -> u32:
+	let name = own_data(edit m, r, T_name)
+	return at_of(name) if name != HOLE and is_text(m, name) else EMPTY
+pub fn s_name_of(edit m: Cage, r: u32) -> u32: return name_of(edit m, r)
+fn method_of(edit m: Cage, x, key: u64) -> u64 or Thrown:    // GetMethod
+	let f = try get(edit m, x, key)
+	if nothing(f): return UNDEFINED
+	return f if callable(m, f) else fail_key(edit m, "TypeError: ", key, " is not a function")
+pub fn s_method_of(edit m: Cage, x, key: u64) -> u64 or Thrown: return try method_of(edit m, x, key)
+
+// ---- new
+
+// The prototype for something new: that of `new.target`, or the usual one if that has none. Whoever wants it after something of the program has run holds it.
+fn proto_for(edit m: Cage, newt: u64, plain usual: u32) -> u32 or Thrown:
+	if not is_object(edit m, newt): return built(m.h, usual) held by m
+	var p = s_proto_here(edit m, newt)
+	if p == HOLE: p = try get(edit m, newt, text_at(T_prototype))
+	if not is_object(edit m, p): return built(m.h, usual) held by m
+	is_inherited(edit m, ref(p))
+	return ref(p)
+
+fn begin_form(edit m: Cage, plain fn: u32, p: u32):
+	ships
+	let q = m.h.b[root_of(fn)..+16] as Root
+	if q.others >= 16: return
+	let form = form_new(edit m, text_at(p), q.hint)       // the collector looks at what forms remember
+	m.h.b[root_of(fn)..+16] as Root = Root(proto: p, form:, others: q.others + 1, hint: q.hint)
+inline fn new_self(edit m: Cage, plain fn: u32, p: u32) -> u64:         // the object that a constructor begins with
+	let hint = m.h.b[root_of(fn) +% 12..+4] as u32
+	if hint != 0 and high_of(m.h, WORLD, 2) != NONE:
+		if low(m.h, root_of(fn), 0) != p: begin_form(edit m, fn, p)
+		let q = m.h.b[root_of(fn)..+16] as Root
+		if q.proto == p and q.form != 0:
+			let r = room(edit m, m.kinds[q.form & 0xfffff].size)
+			m.h.b[r..+4] as u32 = q.form
+			return text_at(r)
+	return text_at(new_under(edit m, p, hint))
+inline fn count_made(edit m: Cage, plain fn: u32, r: u32):
+	if not general(m, r): return
+	let live = low(m.h, r, 1)
+	edit hint = m.h.b[root_of(fn) +% 12..+4] as u32
+	if live > hint: hint = min(live, 64)
+// Which function what is made is remembered by: the one behind `new`. A class with several that extend it makes objects of a different form for each of them.
+inline fn behind_new(edit m: Cage, newt: u64, plain fn: u32) -> plain u32:
+	let r = body(edit m, newt)
+	return high_of(m.h, r, 0) if r != 0 and low(m.h, r, 0) == G_FUNC else fn
+fn begins(edit m: Cage, f: u32) -> u64:                  // for the loop, where a function of the program is used with `new`
+	ships
+	let p = proto_for(edit m, text_at(f), I_OBJECT) else: return UNDEFINED
+	return new_self(edit m, high_of(m.h, f, 0), p)
+pub fn s_begins(edit m: Cage, f: u32) -> u64: return begins(edit m, f)
+
+fn make(edit m: Cage, f, newt: u64, plain args: u64, plain n: u32, plain made: u64) -> u64 or Thrown:
+	var r = body(edit m, f) held by f
+	var what = what_at(m, r) if r != 0 else 0
+	if what == K_CLASS:
+		let id = m.kinds[head(m, r)].id
+		if not is_broken(m) and (newt == f or is_old(m, id)): return make_known(edit m, id, newt == f, newt, args, n)
+		ask_loosen(edit m, r)                            // from now on it is a function like all others
+		r = body(edit m, f) held by f
+		what = what_at(m, r)
+	match what:
+		K_FUNC:
+			if new_works(m, r): return make_by(edit m, r, newt, args, n)
+		K_NATIVE:
+			if is_maker(m, r):
+				let x = built_in(edit m, r, UNDEFINED, newt, args, n, made)
+				set_new_target(edit m, UNDEFINED)
+				return asked(m, x)
+		K_BOUND:
+			if constructor(edit m, f): return bound(edit m, text_at(r), newt, args, n, made)
+		K_PROXY:
+			if high_of(m.h, r, 0) & MAKES != 0: return try proxy_make(edit m, r, newt, args, n, made)
+		_: pass
+	return fail_key(edit m, "TypeError: ", text_at(name_of(edit m, r)), " is not a constructor") if r != 0 and callable(m, f) else fail_kind(edit m, "TypeError: ", f, " is not a constructor")
+pub fn s_make(edit m: Cage, f, newt: u64, plain args: u64, plain n: u32, plain made: u64) -> u64 or Thrown: return make(edit m, f, newt, args, n, made)
+
+fn not_undefined(edit m: Cage) -> Thrown: return fail(edit m, "TypeError: Derived constructors may only return object or undefined")
+// A function of the program. One that extends another gets its object from there, and leaves it right in front of its registers.
+fn make_by(edit m: Cage, f: u32, newt: u64, plain args: u64, plain n: u32) -> u64 or Thrown:
+	var r = f
+	if m.kinds[head(m, f)].mine != 0: r = ask_loosen(edit m, f) held by f
+	let fn = high_of(m.h, r, 0)
+	let g = fn_at(m, fn)
+	let place = m.held()
+	if g.sort & S_DERIVED != 0:
+		with m.hold(HOLE):
+			set_new_target(edit m, newt)
+			let x = run_fn(edit m, fn, r, HOLE, args, n)
+			if threw(m): return Thrown.Thrown
+			if is_object(edit m, x): return x
+			if x != UNDEFINED: return not_undefined(edit m)
+			let self = m.h.b[ref(place)..+8] as u64
+			if self == HOLE: return fail(edit m, "ReferenceError: Must call super constructor in derived class before accessing 'this' or returning from derived constructor")
+			if thing(self): count_made(edit m, behind_new(edit m, newt, fn), at_of(self))
+			return self
+	let p = try proto_for(edit m, newt, I_OBJECT)
+	noted_new(edit m, r, newt, p)
+	let by = behind_new(edit m, newt, fn)
+	let self = new_self(edit m, by, p)
+	with m.hold(self):
+		let x = run_best(edit m, fn, g.nclones if g.sort & S_NEWT == 0 else 0, r, self, newt, args, n)
+		count_made(edit m, by, at_of(self))
+		if threw(m): return Thrown.Thrown
+		return x if is_object(edit m, x) else self
+// A class that compiled code knows, as it is written, or a function that is used as one, for an object of one that extends it (then `itself` is false) and that compiled code does not know.
+// What the parent gives in place of the object, `super_call` puts where that is held.
+fn make_known(edit m: Cage, plain id: u32, itself: bool, newt: u64, plain args: u64, plain n: u32) -> u64 or Thrown:
+	let c = class_there(m, id)
+	let g = fn_at(m, c.ctor)
+	var self = 0
+	if not itself: self = new_under(edit m, try proto_for(edit m, newt, I_OBJECT), 4)
+	else if c.inst != 0 and (g.sort & S_CLASS != 0 or old_live(edit m, id)):
+		let k = m.kinds[c.inst & 0xfffff]
+		self = room(edit m, k.size)
+		m.h.b[self..+4] as u32 = c.inst
+		for i in 0..<k.n:
+			let s = slot_at(m, k.slots + i)
+			if s.absent != 0: lay_down(edit m.h, u64(self) + s.off, s.mem, UNDEFINED)
+	else: self = new_under(edit m, class_proto(edit m, id), 4)
+	let place = ref(m.held())
+	with m.hold(text_at(self)):
+		let x = run_best(edit m, c.ctor, g.nclones if itself else 0, c.cell held by m, text_at(self), newt, args, n)
+		if threw(m): return Thrown.Thrown
+		if is_object(edit m, x): return x
+		if x != UNDEFINED and g.sort & S_DERIVED != 0: return not_undefined(edit m)
+		return m.h.b[place..+8] as u64
+
+// ---- instanceof
+
+fn is_instance(edit m: Cage, x, f: u64) -> bool or Thrown:
+	var c = f
+	while true:
+		if not is_object(edit m, c): return fail(edit m, "TypeError: Right-hand side of 'instanceof' is not an object")
+		let h = try get(edit m, c, symbol_key(m, SY_HASINSTANCE))
+		let usual = h == text_at(built(m.h, I_FHASINSTANCE))
+		if not nothing(h) and not usual:
+			let y = try call(edit m, h, c, [x])
+			return counts(m, y)
+		if not callable(m, c):
+			if usual: return false                      // an object that has this method from a function
+			return fail(edit m, "TypeError: Right-hand side of 'instanceof' is not callable")
+		let r = body(edit m, c)
+		if what_at(m, r) != K_BOUND: break
+		c = word(m.h, r, 2) held by f
+	if not is_object(edit m, x): return false
+	let p = try get(edit m, c, text_at(T_prototype))
+	if not is_object(edit m, p): return fail_at(edit m, "TypeError: Function has non-object prototype '", p, "' in instanceof check")
+	with m.hold(p):                                     // without `above` of methods.lsr, which counts each step as work that is done
+		var want = body(edit m, p)
+		var r = body(edit m, x)
+		var plain met: u32 = 0
+		while r != 0:
+			if what_at(m, r) == K_PROXY:
+				r = body(edit m, try above_proxy(edit m, r, edit met))
+				want = body(edit m, p)                      // what it ran may have given p another form
+			else: r = above_of(edit m, r)
+			if r == want: return true
+		return false
+pub fn s_is_instance(edit m: Cage, x, f: u64) -> bool:
+	let is = is_instance(edit m, x, f) else: false
+	return is
+
+// ---- super
+
+// What `super` stands for in a method: the prototype of the object that the method belongs to. `fixed`: of the class itself. Compiled methods have no home, and there the class says it.
+pub fn s_super_of(edit m: Cage, home: u64, plain id: u32, fixed: bool) -> u64:
+	var r = body(edit m, home) if is_object(edit m, home) else 0
+	if r == 0:
+		if class_above(m, id) == NOT_KNOWN: return UNDEFINED
+		// Not the class that it was written with: the program can have given it another parent.
+		let c = class_there(m, id)
+		r = body(edit m, text_at(c.cell if fixed else class_proto(edit m, id)))
+	let p = above_of(edit m, r)
+	return text_at(p) if p != 0 else NULL
+inline fn class_above(m: Cage, plain id: u32) -> plain u32: return NOT_KNOWN if m.kept.layouts.parents == 0 or id >= m.kept.layouts.n_classes else above_class(m, id)       // the class that it extends, or NONE, and NOT_KNOWN if compiled code doesn't know this one
+// Whether the object is there before the constructor runs, as for all classes that compiled code knows.
+fn made_before(edit m: Cage, self: u64, plain id: u32) -> bool: return self != HOLE and class_above(m, id) < NOT_KNOWN and is_object(edit m, self)
+// What `new` was used on. Compiled code does not say, but there it is always the class of the object.
+fn target_of(edit m: Cage, self, newt: u64) -> u64:
+	if newt != UNDEFINED: return newt
+	let r = body(edit m, self)
+	let k = m.kinds[head(m, r)]
+	var c = Class()
+	if head(m, r) >= KIND0 and k.what == K_REC and class_above(m, k.id -% 1) != NOT_KNOWN:
+		c = class_there(m, k.id - 1)
+		return text_at(c.cell) held by m
+	let p = above_of(edit m, r)
+	var id = 0
+	while class_above(m, id) != NOT_KNOWN:
+		if not is_old(m, id) and class_proto(edit m, id) == p:
+			c = class_there(m, id)
+			return text_at(c.cell) held by m
+		id += 1
+	return UNDEFINED
+// For an object that this constructor did not start with: the private names that it has are set, whatever form it had.
+fn finished(edit m: Cage, x: u64):
+	var r = body(edit m, x)
+	if m.kinds[head(m, r)].mine != 0: r = ask_loosen(edit m, r)
+	if not general(m, r): return
+	for i in 0..<count_of(m, r):
+		let at = u64(high_of(m.h, r, 1)) + u64(i) * 16
+		edit key = m.h.b[at..+8] as u64
+		let name = key & ~FLAGS
+		if is_obj(name) and name != HOLE and s_private_tail(m, at_of(name)): key &= ~(u64(F_HID) << 32)
+pub fn s_finished(edit m: Cage, x: u64): finished(edit m, x)
+// `super(…)`. active: the constructor that says so, id: the number of its class.
+pub fn s_super_call(edit m: Cage, self, newt, active: u64, plain id: u32, plain args: u64, plain n: u32, plain made: u64) -> u64 or Thrown:
+	if made_before(edit m, self, id):
+		let c = class_there(m, class_above(m, id))
+		let target = target_of(edit m, self, newt) held by m    // one of the program's classes, or what C holds
+		let place = ref(m.held())
+		with m.hold(self):
+			var x = run_best(edit m, c.ctor, fn_at(m, c.ctor).nclones, c.cell held by m, self, target, args, n)
+			if threw(m): return Thrown.Thrown
+			if not is_object(edit m, x): x = m.h.b[place..+8] as u64
+			if x != self: finished(edit m, x)
+			return x
+	let f = body(edit m, active) held by active
+	let p = (above_of(edit m, f) if f != 0 else 0) held by active
+	let usual = p != 0 and what_at(m, p) == K_FUNC and new_works(m, p)
+	if not usual and (p == 0 or not constructor(edit m, text_at(p))): return no_parent(edit m, p, f)
+	let x = try make(edit m, text_at(p), newt, args, n, made)
+	if class_above(m, id) != NOT_KNOWN and is_object(edit m, x):
+		let c = class_there(m, id)
+		if c.private != 0: finished(edit m, x)
+	return x
+fn no_parent(edit m: Cage, p, f: u32) -> Thrown:
+	let s = name_of(edit m, p) if p != 0 else EMPTY
+	let t = name_of(edit m, f) if f != 0 else EMPTY
+	let first = join(edit m, s if s != EMPTY else T_null, new_text(edit m, " of "))
+	return fail_key(edit m, "TypeError: Super constructor ", text_at(join(edit m, first, t if t != EMPTY else new_text(edit m, "anonymous class"))), " is not a constructor")
+
+// ---- Iterators as `yield*` and `for await` use them
+
+fn opened_by(edit m: Cage, x: u64, plain sym: u32) -> u64 or Thrown:    // the iterator that it gives, or HOLE if it can't be gone over like that
+	let f = try method_of(edit m, x, symbol_key(m, sym))
+	if f == UNDEFINED: return HOLE
+	let t = try call(edit m, f, x, [])
+	if is_object(edit m, t): return t
+	return fail(edit m, "TypeError: Result of the Symbol.iterator method is not an object") if sym == SY_ITERATOR else fail(edit m, "TypeError: Result of the Symbol.asyncIterator method is not an object")
+fn it_sync(edit m: Cage, x: u64) -> u64 or Thrown:      // GetIterator
+	let t = try opened_by(edit m, x, SY_ITERATOR)
+	if t == HOLE: return fail_kind(edit m, "TypeError: ", x, " is not iterable")
+	return try record_with(edit m, t)
+fn record_with(edit m: Cage, it: u64) -> u64 or Thrown:
+	let t = i_s_it_record(edit m, it) else: return Thrown.Thrown
+	return t
+fn it_async(edit m: Cage, x: u64) -> u64 or Thrown:
+	let t = try opened_by(edit m, x, SY_ASYNCITERATOR)
+	if t != HOLE:
+		return try record_with(edit m, t)
+	let s = try opened_by(edit m, x, SY_ITERATOR)
+	if s == HOLE: return fail_kind(edit m, "TypeError: ", x, " is not async iterable")
+	let inner = try record_with(edit m, s)
+	let q = table_new(edit m, G_OTHER, built(m.h, I_ASYNCFROMSYNC), 1)
+	m.h.b[q +% 24..+4] as u32 = at_of(inner)
+	return try record_with(edit m, text_at(q))
+pub fn s_it_sync(edit m: Cage, x: u64) -> u64 or Thrown: return it_sync(edit m, x)
+pub fn s_it_async(edit m: Cage, x: u64) -> u64 or Thrown: return it_async(edit m, x)
+
+const IT_NEXT = 0
+const IT_RETURN = 1
+const IT_THROW = 2
+// next(x), return(x) or throw(x) of an iterator, by its record. x: HOLE for no argument. HOLE if there is no such method. `yield*` looks at once afterwards which record gave this.
+fn it_call(edit m: Cage, t: u32, plain what: u32, x: u64) -> u64 or Thrown:
+	let c = m.h.b[t..+24] as ItRec
+	let o = text_at(c.it) held by t
+	let given = x if x != HOLE else UNDEFINED
+	var f = text_at(c.next) held by t
+	if what == IT_NEXT:
+		if c.by >= i_BY_ENDED: return i_s_left(edit m, t)
+		if c.by == i_BY_GEN:                             // a generator that hands this on lets whoever wants the next one ask here: `through` in iter.lsr
+			try deeper(edit m)
+			let y = i_s_gen(edit m, o, given held by t, realm_GO_NEXT, 0) else: return Thrown.Thrown
+			return came_from(edit m, t, y)
+		if c.next != 0 and low(m.h, c.next, 0) == G_NATIVE and is_stream(m, c.next):
+			try deeper(edit m)
+			let y = p_s_ask(edit m, o, given, realm_GO_NEXT)
+			return asked(m, y)
+	let place = HEAP | ref(m.held())
+	with m.hold(x):                                     // from here on: the method can come from a getter
+		if what != IT_NEXT:
+			f = try method_of(edit m, o, text_at(T_return if what == IT_RETURN else T_throw))
+			if f == UNDEFINED: return HOLE
+		with m.hold(f):
+			let y = call_it(edit m, f, o, place, u32(x != HOLE), 0)
+			if threw(m): return Thrown.Thrown
+			return came_from(edit m, t if c.by -% 1 < i_BY_HELP else 0, y)
+inline fn came_from(edit m: Cage, plain t: u32, y: u64) -> u64:
+	edit notes = m.h.b[realm_NOTES..+16] as i_Notes
+	notes.last = t
+	notes.gave = y held by m                            // only looked at right after this
+	return y
+pub fn s_it_call(edit m: Cage, t: u64, plain what: u32, x: u64) -> u64 or Thrown:
+	held t
+	return it_call(edit m, at_of(t), what, x)
+fn it_bad(edit m: Cage, x: u64) -> Thrown: return fail_at(edit m, "TypeError: Iterator result ", x, " is not an object")
+pub fn s_it_bad(edit m: Cage, x: u64): it_bad(edit m, x)

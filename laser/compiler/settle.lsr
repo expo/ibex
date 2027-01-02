@@ -1,0 +1,281 @@
+// What is left at the end: which globals something can read before they are set, and what goes to the interpreter because compiled code would have to look into
+// something that can have any form.
+use map
+use text
+use ir
+use value
+use sets
+use names
+use found
+use look
+use an
+use classes
+use calls
+use general
+
+// ---- globals that are read too early
+
+record Touch:                                           // a copy reads a global before it has set it itself, or sets it
+	g: u32
+	late: bool
+fn touches(p: Program, s: An, c: C) -> Touch[+]:        // of the globals, each kind once
+	var l: Touch[+]
+	read k = s.copies[c]
+	read f = p.funcs[k.f]
+	for b in f.order:
+		if s.went[k.blocks + b] & EXEC == 0: continue
+		for v in f.blocks[b].ins:
+			match f.vals[v].op:
+				GGet(g): l.add(Touch(g:, late: true))
+				GSet(g, unset): l.add(Touch(g:, late: unset != SURE))
+				_: pass
+	return l
+record Reach:                                           // for each copy: what a call of it can touch, with all that it calls
+	known: bool[+]
+	of: Touch[+][+]
+fn find_reach(edit r: Reach, p: Program, s: An, c: C):
+	if r.known[c]: return
+	r.known[c] = true
+	var is = table(s.copies.len, false)
+	var late = table(s.globals.len, false)
+	var early = table(s.globals.len, false)
+	var todo: C[+] = [c]
+	while todo.len > 0:
+		let x = todo.pop()
+		if is[x]: continue
+		is[x] = true
+		todo.add_called(s, x)
+		for t in touches(p, s, x):
+			if t.late and late[t.g] or not t.late and early[t.g]: continue
+			if t.late: late[t.g] = true
+			else: early[t.g] = true
+			r.of[c].add(t)
+// Globals that something may read before the program gets to where they are set.
+fn late_globals(p: Program, edit s: An) -> u32[+]:
+	read f = p.funcs[0]
+	var r: Reach
+	r.known.add_many(s.copies.len, false)
+	for _ in s.copies: r.of.add([])
+	var known = table(f.blocks.len, false)
+	var set: bool[+][+]                             // by block: the globals that are surely set at its end
+	for _ in f.blocks: set.add([])
+	var late: u32[+]
+	var is_late = table(s.globals.len, false)
+	var early = table(s.globals.len, false)
+	for _ in 0..<3:
+		for b in f.order:
+			if s.went[b] & EXEC == 0: continue
+			var now: bool[+]
+			for q in f.blocks[b].preds:
+				if b == 0 or not known[q]: continue
+				if now.len == 0: now = copy(set[q])
+				else:
+					for edit x, g in now: x = x and set[q][g]
+			if now.len == 0: now.add_many(s.globals.len, false)
+			for v in f.blocks[b].ins:
+				match f.vals[v].op:
+					GSet(g, unset):
+						if not now[g] and unset != SURE: include_new(edit late, edit is_late, g)
+						now[g] = true
+					GGet(g):
+						if not now[g]: include_new(edit late, edit is_late, g)
+					_:
+						let i = s.copies[0].calls.find(v) else: continue
+						var to: C[+]
+						to.add_targets(s.copies[0].calls.entries[i].value)
+						for c in to:
+							r.find_reach(p, s, c)
+							for t in r.of[c]:
+								if now[t.g]: continue
+								if t.late: include_new(edit late, edit is_late, t.g)
+								else: early[t.g] = true
+			known[b] = true
+			set[b] = take(edit now)
+	for edit g, i in s.globals: g.early = early[i]
+	var l: u32[+]
+	for g in late:
+		if not s.globals[g].unset: l.add(g)
+	return l
+fn include_new(edit l: u32[+], edit is: bool[], g: u32):
+	if is[g]: return
+	is[g] = true
+	l.add(g)
+
+// ---- what compiled code would have to look into
+
+const MAPPING = "Map.prototype. Set.prototype. WeakMap.prototype. WeakSet.prototype."
+fn only_puts(t: u8[]) -> bool:                          // does this built-in function only put its arguments somewhere, or look for the same thing?
+	var at = 0                                      // behind the last point
+	for x, i in t:
+		if x == '.': at = i + 1
+	read m = t[at..<t.len]
+	if t[0..<at] == "Array.prototype.": return is_word("push unshift", m)
+	return at > 0 and is_word(MAPPING, t[0..<at]) and is_word("get has set add delete", m)
+// The values that compiled code looks into for an operation. All others it only passes on.
+fn looked(p: Program, s: An, c: C, v: V) -> V[+]:
+	read f = p.funcs[s.copies[c].f]
+	read x = f.vals[v]
+	read a = f.args[x.from..+x.many]
+	var l: V[+]
+	match x.op:
+		Set, Def, Get, Del, CGet, CSet, Take, IterOpen: l.add(a[0].v)
+		SetI, GetI, IterStep, IterMore, IterAt, IterNext:
+			l.add(a[0].v)
+			l.add(a[1].v)
+		Bin(how):
+			if how == Bin.SEq or how == Bin.SNe: return l
+			let at = s.copies[c].at
+			if (how == Bin.Eq or how == Bin.Ne) and (s.vals[at + a[0].v].only(NULLISH) or s.vals[at + a[1].v].only(NULLISH)): return l
+			l.add(a[0].v)
+			l.add(a[1].v)
+		Un(how):
+			if how != Un.Not: l.add(a[0].v)
+		Obj:
+			for y in a:
+				if y.how == How.Spread or y.how == How.Key or y.how == How.Naming: l.add(y.v)
+		Arr:
+			for y in a:
+				if y.how == How.Spread: l.add(y.v)
+		Call, New: s.looked_in_call(f, c, v, edit l)
+		Class, Native: pass
+		_:
+			if askable(x.op):
+				for y in a: l.add(y.v)
+	return l
+fn looked_in_call(s: An, f: Func, c: C, v: V, edit l: V[+]):
+	read x = f.vals[v]
+	read all = f.args[x.from..+x.many]
+	let first = 2 if x.op == Op.Call else 1         // argument
+	var natives, puts, shift, apply = false
+	let i = s.copies[c].calls.find(v) else: NONE
+	if i != NONE:
+		read k = s.copies[c].calls.entries[i].value
+		natives = k.natives.len > 0
+		puts = natives
+		for n in k.natives: puts = puts and only_puts(s.names.texts.entries[n.name].key)
+		shift = k.shift
+		apply = k.apply
+	l.add(all[0].v)
+	if first == 2 and (natives or shift): l.add(all[1].v) // `call` and `apply` look at the function that they are called on, and the second one at its list
+	let end = all.len - 1 if s.is_each(f, c, v) else all.len
+	let every = natives and not puts or first == 2 and puts and (shift or apply)
+	for y in all[first..<end]:
+		if every or y.how == How.Spread: l.add(y.v)
+	if first == 2 and apply and not natives: l.add(all[3].v)
+fn is_each(s: An, f: Func, c: C, v: V) -> bool:         // whether the last argument stands for all that a copy got in place of its `...rest`
+	read x = f.vals[v]
+	if x.many <= (2 if x.op == Op.Call else 1) or not takes_rest(s.copies[c]): return false
+	let last = f.args[x.from + x.many - 1]
+	if f.passed != last.v: return false
+	if last.how == How.Spread: return true
+	for k in s.copies[c].calls.entries:
+		if not k.value.each: continue
+		read y = f.vals[k.key]
+		if y.op == Op.Call and y.many > 2 and f.args[y.from + y.many - 1].v == last.v and f.args[y.from + y.many - 1].how != How.Spread: return true
+	return false
+// Whether a built-in function goes into what its arguments lead to, and that can have any form.
+fn goes_deep(s: An, f: Func, c: C, v: V) -> bool:
+	let i = s.copies[c].calls.find(v) else: return false
+	read x = f.vals[v]
+	read natives = s.copies[c].calls.entries[i].value.natives
+	var deep = false
+	if x.op == Op.New: deep = natives.len > 0
+	else:
+		for n in natives:
+			read t = s.names.texts.entries[n.name].key
+			deep = deep or t == "JSON.stringify" or ends_with(t, ".flatMap")
+		if deep and s.softs: return true
+	if not deep: return false
+	for a in f.args[x.from + 1..+x.many - 1]:
+		if s.is_deep(s.vals[s.copies[c].at + a.v]): return true
+	return false
+fn is_deep(s: An, a: Value) -> bool:                    // whether anything that can have any form is found from here on
+	var seen = table(s.objs.len, false)
+	var todo = s.sets.list(a.objs)
+	while todo.len > 0:
+		let o = todo.pop()
+		if seen[o]: continue
+		seen[o] = true
+		let is = bit(s.sort_of(o))
+		if s.objs[o].wild or s.soft(o) and is & (FUNCS | CLASSES) == 0 and not s.holds(a, o): return true // the arguments themselves are looked at each time
+		if is & (FUNCS | CLASSES | NATIVES) == 0: s.add_inside(edit todo, o)
+	return false
+fn add_inside(s: An, edit l: O[+], o: O):               // the objects in its properties and elements
+	read b = s.objs[o]
+	for e in b.props.entries: l.add_all(s.sets.all.entries[e.value.is.objs].key)
+	l.add_all(s.sets.all.entries[b.elem.objs].key)
+	l.add_all(s.sets.all.entries[b.key.objs].key)
+
+// ---- the end
+
+fn settle(p: Program, edit s: An):
+	let is = live(p, s)
+	if s.frozen > 0: s.mark_unused(is)
+	s.softs = false
+	for k, c in s.copies:                           // only the copies that count say what the interpreter does
+		let end = s.copies[c + 1].at if c + 1 < s.copies.len else s.said.len
+		for at in k.at..<end:
+			if not is[c]:
+				s.said[at] = Said(error: 0, ask: 0)
+				s.fast.remove_unordered(at)
+			let x = s.said[at]
+			s.softs = s.softs or x.error != 0 or x.ask != 0
+	s.softs = s.softs or s.fast.entries.len > 0
+	// What a training run says about a value can turn out to be wrong as well, and the interpreter goes on with that value then.
+	for k, c in s.copies:
+		if s.softs: break
+		if not is[c]: continue
+		let end = s.copies[c + 1].at if c + 1 < s.copies.len else s.said.len
+		for at in k.at..<end: s.softs = s.softs or s.trusts.has(at)
+	if s.softs:                                     // this is for those too that are set where the analysis did not get to
+		for f, i in p.funcs:
+			for x, v in f.vals:
+				match x.op:
+					GSet(g, unset):
+						if not s.globals[g].soft: s.globals[g].soft = not sure(p, edit s, g, i, f.arg(v, 0))
+					_: pass
+	for c in 0..<s.copies.len:
+		if is[c]: settle_copy(p, edit s, c)
+fn mark_unused(edit s: An, is: bool[]):                 // what only copies have made that are not used after all is nothing that the interpreter should make
+	var seen = table(s.objs.len, false)
+	var todo: O[+]
+	for k, c in s.copies:
+		if not is[c]: continue
+		let end = s.copies[c + 1].at if c + 1 < s.copies.len else s.vals.len
+		for a in s.vals[k.at..<end]: todo.add_all(s.sets.all.entries[a.objs].key)
+		for a in k.params: todo.add_all(s.sets.all.entries[a.objs].key)
+		for a in [k.this, k.gives, k.rest]: todo.add_all(s.sets.all.entries[a.objs].key)
+	for g in s.globals: todo.add_all(s.sets.all.entries[g.is.objs].key)
+	while todo.len > 0:
+		let o = todo.pop()
+		if seen[o]: continue
+		seen[o] = true
+		s.add_inside(edit todo, o)
+		for a in s.objs[o].caps: todo.add_all(s.sets.all.entries[a.objs].key)
+	for o in 0..<s.objs.len:
+		let k = s.kind(o)
+		if k.sort == Sort.Func: s.objs[o].wild = s.objs[o].wild or not s.caught(k.n)
+		if bit(k.sort) & (LITS | ARRS | CELLS | MAPS | SETS | ITS | SYMS | RES) != 0 and o >= s.frozen and not seen[o]: s.objs[o].wild = true
+fn settle_copy(p: Program, edit s: An, c: C):
+	let at = s.copies[c].at
+	let i = s.copies[c].f
+	read f = p.funcs[i]
+	for b in f.order:
+		if s.went[s.copies[c].blocks + b] & EXEC == 0: continue
+		for v in f.blocks[b].ins:
+			read op = f.vals[v].op
+			match op:
+				GSet(g, unset):
+					let x = f.arg(v, 0)
+					if s.softs and not s.globals[g].soft: s.globals[g].soft = s.said[at + x].ask != 0 or s.fast.has(at + x) or not sure(p, edit s, g, i, x)
+				_: pass
+			if s.vals[at + v].is_none(): break
+			if s.said[at + v].error != 0 or s.said[at + v].ask != 0 or s.direct.has(at + v) or not askable(op): continue
+			var wild = false
+			for x in looked(p, s, c, v): wild = wild or s.has_wild(s.vals[at + x]) and not s.is_taken(at + v, x)
+			if wild or s.goes_deep(f, c, v): s.said[at + v].ask = s.says.entry("something that can have any form")
+fn is_taken(s: An, at: Place, x: V) -> bool:            // does compiled code look at x there?
+	let i = s.fast.find(at) else: return false
+	for t in s.fast.entries[i].value:
+		if t.v == x: return true
+	return false

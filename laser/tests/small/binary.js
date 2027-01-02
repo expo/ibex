@@ -1,0 +1,28 @@
+// Binary data by way of objects that only a training run knows, read and written in every way there is.
+class Box { constructor(bytes) { this.set(bytes) } set(b) { this.bytes = b; this.view = new DataView(b.buffer, b.byteOffset, b.byteLength); this.pos = 0 }
+  u8() { return this.view.getUint8(this.pos++) } w8(v) { this.view.setUint8(this.pos++, v) } f64() { const v = this.view.getFloat64(this.pos); this.pos += 8; return v } wf64(v) { this.view.setFloat64(this.pos, v); this.pos += 8 }
+  room() { return this.view.byteLength - this.pos } size() { return this.bytes.byteLength } at(i) { return this.bytes[i] } put(i, v) { this.bytes[i] = v } }
+const tries = f => { try { return f() } catch (e) { return e.name } };
+const b = new Box(new Uint8Array(new ArrayBuffer(64), 8, 40)); let h = 0;
+for (let r = 0; r < 200; r++) { b.pos = 0; b.w8(r); b.w8(r * 3.7); b.wf64(r / 3); b.pos = 0; h = (h * 31 + b.u8() + b.u8() + Math.floor(b.f64() * 100) + b.room() + b.size() + b.at(r % 40)) % 1000003; b.put(r % 40, r * 5 - 300) } console.log(h, b.bytes.join());
+for (const v of [-0, NaN, Infinity, -1, 255.9, 1e20, 2 ** 31, -(2 ** 31) - 1]) { b.pos = 0; b.w8(v); b.wf64(v); b.put(20, v); b.pos = 0; console.log(b.u8(), Object.is(b.f64(), v), b.at(20)) }
+console.log(b.at(40), b.at(-1), b.at(1.5), b.at(39), tries(() => { b.pos = 40; return b.u8() }), tries(() => { b.pos = 33; return b.f64() }), tries(() => { b.pos = -1; return b.u8() }), tries(() => { b.pos = 1.5; b.w8(7); return b.at(1) }), tries(() => { b.pos = 40; b.w8(1) }));
+b.put(40, 9); b.put(-1, 9); b.put("3", 77); b.put(2, "12"); b.put(4, null); b.put(5, undefined); b.put(6, true); console.log(b.bytes.join(), Object.keys(b.bytes).length);
+const kinds = [Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array, Int32Array, Uint32Array, Float32Array, Float64Array], names = ["Int8", "Uint8", "Int16", "Uint16", "Int32", "Uint32", "Float32", "Float64"];
+const vals = [0, 1, -1, 127, 128, 255.5, -129, 65535, 40000, 2 ** 31, 2 ** 32 - 1, 1.1, -0, NaN, 1e300];
+const each = { i8: a => { for (let i = 0; i < a.length; i++) a[i] = vals[i]; let s = ""; for (let i = 0; i <= a.length; i++) s += a[i] + " "; return s } };
+for (const K of kinds) console.log(K.name, each.i8(new K(new ArrayBuffer(vals.length * K.BYTES_PER_ELEMENT))), new K(new ArrayBuffer(16)).byteLength);
+const dv = { v: new DataView(new ArrayBuffer(24), 3, 17) };
+function rw(o, i, x) { const v = o.v; let s = ""; v.setInt8(i, x); s += v.getInt8(i) + " "; v.setUint8(i, x); s += v.getUint8(i) + " "; v.setInt16(i, x); s += v.getInt16(i) + " " + v.getInt16(i, true) + " "; v.setUint16(i, x, true); s += v.getUint16(i) + " " + v.getUint16(i, true) + " ";
+  v.setInt32(i, x, false); s += v.getInt32(i) + " " + v.getInt32(i, true) + " "; v.setUint32(i, x, true); s += v.getUint32(i, false) + " " + v.getUint32(i, true) + " "; v.setFloat32(i, x); s += v.getFloat32(i) + " "; v.setFloat64(i, x, true); s += v.getFloat64(i, true) + " " + v.getFloat64(i, i > 100); return s + "|" + v.byteLength + v.byteOffset }
+for (const x of vals) for (const i of [0, 5, 9]) h = (h * 31 + rw(dv, i, x).length) % 1000003; console.log(h); for (const x of vals) console.log(rw(dv, 1, x)); console.log(tries(() => rw(dv, 10, 1)), tries(() => rw(dv, 17, 1)));
+function decode(bytes, from, n) { const units = []; for (let i = from; i < from + n; i++) units.push(bytes[i]); return String.fromCharCode(...units) } const text = { b: Uint8Array.from({ length: 300 }, (_, i) => 65 + i % 26) }; for (let i = 0; i < 30; i++) h += decode(text.b, i, i).length; console.log(h, decode(text.b, 0, 5), decode(text.b, 0, 300).length, decode(text.b, 299, 3) === "N\0\0", String.fromCharCode(...[65, "66", 67.9, 65536 + 68]), decode(text.b, 0, 0) === "");
+const own = { b: new Uint8Array(8) }, sum = o => { let t = 0; for (let i = 0; i < o.b.length; i++) t += o.b[i]; return t + o.b.byteLength }; for (let i = 0; i < 20; i++) { own.b[i % 8] = i; sum(own); sum(text) } console.log(sum(own), sum(text), sum({ b: [1, 2] }), sum({ b: new Float32Array([1.5, 2]) }));
+dv.v.extra = 1; console.log(rw(dv, 1, 5)); class V2 extends DataView { getUint8(i) { return "mine" + super.getUint8(i) } } console.log(rw({ v: new V2(new ArrayBuffer(20)) }, 1, 5)); class U2 extends Uint8Array { get byteLength() { return -7 } } console.log(sum({ b: new U2(4) }));
+const old = DataView.prototype.getUint8; DataView.prototype.getUint8 = function (i) { return 1000 + old.call(this, i) }; console.log(rw(dv, 1, 5)); b.pos = 0; console.log(b.u8()); DataView.prototype.getUint8 = old; b.pos = 0; console.log(b.u8(), rw(dv, 1, 5));
+Object.defineProperty(DataView.prototype, "byteLength", { get() { return 99 }, configurable: true }); b.pos = 0; console.log(b.room()); Object.defineProperty(Uint8Array.prototype, "byteLength", { get() { return 98 }, configurable: true }); const patched = b.size() + " " + sum(own); delete Uint8Array.prototype.byteLength; console.log(patched, b.size(), sum(own)); // Node itself needs it to print.
+const gone = new Box(new Uint8Array(new ArrayBuffer(16))); gone.put(3, 3); structuredClone(gone.bytes.buffer, { transfer: [gone.bytes.buffer] }); console.log(gone.at(3), gone.size(), tries(() => gone.u8()), tries(() => gone.w8(1)), (gone.put(3, 1), gone.at(3)), gone.bytes.length);
+// The same array on every round, and different ones that meet.
+const mix = { a: new Uint8Array(new ArrayBuffer(8)), c: new Int16Array(new ArrayBuffer(8)), n: 0 };
+function meet(o, k) { let x = o.a, t = 0; for (let i = 0; i < 12; i++) { if (i === 4 && k) x = o.c; if (i === 6) x = k > 1 ? [9, 8, 7, 6, 5, 4, 3, 2] : o.a; x[i % 4] = i * 100; t += x[i % 4] + (x[i] ?? 0) } return t }
+for (let i = 0; i < 40; i++) mix.n += meet(mix, i % 3); console.log(mix.n, mix.a.join(), mix.c.join());

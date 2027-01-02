@@ -1,0 +1,1011 @@
+// BigInt: a sign and 32-bit limbs, the lowest first, without zeros at the top.
+// Ported from mine/vm/lib_big.c.
+use cage
+use heap
+use props
+use loop
+use names
+use runtime
+use limits
+use text
+held self, a1
+
+// Operation codes matching enum in vm.h: A_ADD..A_USHR
+const A_ADD: u32 = 0
+const A_SUB: u32 = 1
+const A_MUL: u32 = 2
+const A_DIV: u32 = 3
+const A_MOD: u32 = 4
+const A_POW: u32 = 5
+const A_AND: u32 = 6
+const A_OR: u32 = 7
+const A_XOR: u32 = 8
+const A_SHL: u32 = 9
+const A_SHR: u32 = 10
+
+const BIG_MAX_LIMBS: u64 = 1 << 25
+const ALPHA_BIG: u8[36] = "0123456789abcdefghijklmnopqrstuvwxyz"
+
+// ---- layout: struct Big { u32 hdr, len, neg, pad; u32 d[]; }
+
+record BigInt: at: u32                                  // leads to a big integer
+record Big: hdr, len, neg, _: u32                       // what it begins with. Its limbs follow
+
+inline fn big_len(h: Heap, r: u32) -> u32: return high_of(h, r, 0)
+inline fn big_neg(h: Heap, r: u32) -> bool: return low(h, r, 1) != 0
+inline fn big_set_len(edit h: Heap, r, n: u32):
+	edit w = h.b[u64(r) + 4..+4] as u32
+	w = n
+inline fn big_set_neg(edit h: Heap, r: u32, neg: bool):
+	edit w = h.b[u64(r) + 8..+4] as u32
+	w = 1 if neg else 0
+inline fn big_at(h: Heap, r, i: u32) -> u32: return h.b[u64(r) + 16 + u64(i) *% 4..+4] as u32
+inline fn big_put(edit h: Heap, r, i, x: u32):
+	edit w = h.b[u64(r) + 16 + u64(i) *% 4..+4] as u32
+	w = x
+inline fn big_word(h: Heap, r, i: u32) -> u64: return h.b[u64(r) + 16 + u64(i) *% 8..+8] as u64
+inline fn big_put_word(edit h: Heap, r, i: u32, x: u64):
+	edit w = h.b[u64(r) + 16 + u64(i) *% 8..+8] as u64
+	w = x
+
+fn big_new_slow(edit m: Cage, n: u64, neg: bool) -> u32:
+	ships
+	var k = n
+	if k > BIG_MAX_LIMBS:
+		let wrong = fail(edit m, "RangeError: Maximum BigInt size exceeded")
+		k = 0
+	let p = s_more(edit m, up8(16 + k *% 4), true)
+	edit run = m.h.b[RUN..+248] as Run
+	run.bigs = 1
+	edit hdr = m.h.b[u64(p)..+8] as u64
+	hdr = u64(G_BIG) | u64(u32(k)) << 32
+	edit ng = m.h.b[u64(p) + 8..+4] as u32
+	ng = 1 if neg else 0
+	return p
+
+inline fn big_new(edit m: Cage, n: u64, neg: bool) -> u32:
+	if guess(n > BIG_MAX_LIMBS): return big_new_slow(edit m, n, neg)
+	let sz = up8(16 + n *% 4)
+	edit run = m.h.b[RUN..+248] as Run
+	let p = run.top
+	if guess(sz > u64(run.end -% p)): return big_new_slow(edit m, n, neg)
+	run.top = p +% u32(sz)
+	run.bigs = 1
+	edit hdr = m.h.b[u64(p)..+8] as u64
+	hdr = u64(G_BIG) | u64(u32(n)) << 32
+	edit ng = m.h.b[u64(p) + 8..+4] as u32
+	ng = 1 if neg else 0
+	return p
+
+inline fn big_trim(edit m: Cage, r: u32) -> u32:
+	var n = big_len(m.h, r)
+	while n > 0 and big_at(m.h, r, n - 1) == 0: n -= 1
+	big_set_len(edit m.h, r, n)
+	if n == 0: big_set_neg(edit m.h, r, false)
+	return r
+
+inline fn big_zero(edit m: Cage) -> u32: return big_new(edit m, 0, false)
+
+inline fn big_of_u64(edit m: Cage, x: u64, neg: bool) -> u32:
+	if x == 0: return big_new(edit m, 0, false)
+	let hi = u32(x >> 32)
+	let n: u64 = 2 if hi != 0 else 1
+	let r = big_new(edit m, n, neg)
+	big_put_word(edit m.h, r, 0, x)
+	return r
+
+inline fn big_u64_abs(h: Heap, r, n: u32) -> u64:
+	return 0 if n == 0 else u64(big_at(h, r, 0)) if n == 1 else big_word(h, r, 0)
+
+pub fn s_big_from_u64(edit m: Cage, x: u64) -> u64: return text_at(big_of_u64(edit m, x, false))
+
+pub fn s_big_from_i64(edit m: Cage, x: i64) -> u64:
+	if x >= 0: return text_at(big_of_u64(edit m, u64(x), false))
+	read ux = x as u64
+	return text_at(big_of_u64(edit m, 0 -% ux, true))
+
+pub fn s_big_u64(m: Cage, r: u32) -> u64:
+	let n = big_len(m.h, r)
+	let x = big_u64_abs(m.h, r, n)
+	return 0 -% x if big_neg(m.h, r) else x
+
+pub fn s_big_from_num(edit m: Cage, x: f64) -> u64:
+	if x == 0: return text_at(big_zero(edit m))
+	let u = bits(x)
+	let neg = u >> 63 != 0
+	let be = i32(u >> 52 & 0x7ff)
+	if be < 1023: return text_at(big_zero(edit m))
+	let e = be - 1023
+	let mant = u & 0xfffffffffffff | u64(1) << 52
+	let sh = e - 52
+	if sh <= 0: return text_at(big_of_u64(edit m, mant >> u32(-sh), neg))
+	let w = u32(sh) >> 5
+	let b = u32(sh) & 31
+	let d0 = u32(mant <<% b & LOW)
+	let d1 = u32((mant >> (32 - b) if b > 0 else mant >> 32) & LOW)
+	let d2 = u32(mant >> (64 - b) if b > 0 else 0)
+	let top: u64 = 3 if d2 != 0 else 2 if d1 != 0 else 1
+	let r = big_new(edit m, u64(w) + top, neg)
+	if threw(m): return UNDEFINED
+	big_put(edit m.h, r, w, d0)
+	if top >= 2: big_put(edit m.h, r, w +% 1, d1)
+	if top == 3: big_put(edit m.h, r, w +% 2, d2)
+	return text_at(r)
+
+// ---- comparisons and conversion to f64
+
+fn cmp_abs(h: Heap, a, b: u32) -> i32:
+	let na = big_len(h, a)
+	let nb = big_len(h, b)
+	if na != nb: return -1 if na < nb else 1
+	var i = na
+	while i > 0:
+		i -= 1
+		let x = big_at(h, a, i)
+		let y = big_at(h, b, i)
+		if x != y: return -1 if x < y else 1
+	return 0
+
+pub fn s_big_cmp(m: Cage, a, b: u32) -> i32:
+	let pa = big_neg(m.h, a)
+	let pb = big_neg(m.h, b)
+	if pa != pb: return -1 if pa else 1
+	let c = cmp_abs(m.h, a, b)
+	return -c if pa else c
+
+pub fn s_big_eq(m: Cage, a, b: u32) -> bool:
+	if a == b: return true
+	let na = big_len(m.h, a)
+	if na != big_len(m.h, b) or big_neg(m.h, a) != big_neg(m.h, b): return false
+	for i in 0..<na:
+		if big_at(m.h, a, i) != big_at(m.h, b, i): return false
+	return true
+
+// Nearest f64, ties to even. Direct bit assembly without ldexp.
+pub fn s_big_num(m: Cage, r: u32) -> f64:
+	let n = big_len(m.h, r)
+	if n == 0: return 0
+	let neg = big_neg(m.h, r)
+	if n > 32: return -inf if neg else inf
+	let top = big_at(m.h, r, n - 1)
+	let lz = leading(top)
+	var nb = u32(n - 1) *% 32 +% (32 - lz)
+	var hi64 = u64(top) <<% (32 + lz)
+	if n >= 2: hi64 |= u64(big_at(m.h, r, n - 2)) <<% lz
+	if n >= 3 and lz > 0: hi64 |= u64(big_at(m.h, r, n - 3)) >> (32 - lz)
+	var rest = false
+	if n >= 3:
+		let third = big_at(m.h, r, n - 3)
+		if lz > 0: rest = third & (u32(1) <<% (32 - lz)) -% 1 != 0
+		else: rest = third != 0
+		var i = n - 3
+		while i > 0 and not rest:
+			i -= 1
+			if big_at(m.h, r, i) != 0: rest = true
+	var k = hi64 >> 11
+	let low11 = hi64 & 2047
+	if low11 > 1024 or low11 == 1024 and (rest or k & 1 != 0): k +%= 1
+	if k == u64(1) << 53:
+		k = k >> 1
+		nb +%= 1
+	let exp = nb -% 1 +% 1023
+	if exp >= 2047: return -inf if neg else inf
+	let sign: u64 = 0x8000000000000000 if neg else 0
+	return of_bits(sign | u64(exp) << 52 | k & 0xfffffffffffff)
+
+// Compares a BigInt with a non-NaN f64, without allocating.
+pub fn s_big_cmp_num(m: Cage, a: u32, y: f64) -> i32:
+	if not is_finite(y): return -1 if y > 0 else 1
+	let n = big_len(m.h, a)
+	let na = big_neg(m.h, a)
+	if y == 0:
+		if n == 0: return 0
+		return -1 if na else 1
+	if n == 0: return -1 if y > 0 else 1
+	let ny = y < 0
+	if na != ny: return -1 if na else 1
+	let u = bits(abs(y))
+	let exp = i32(u >> 52 & 0x7ff) - 1023
+	var c: i32 = 0
+	if exp < 0: c = 1
+	else:
+		let top = big_at(m.h, a, n - 1)
+		let lz = leading(top)
+		let nb = i64(n - 1) * 32 + i64(32 - lz)
+		if nb - 1 != i64(exp): c = -1 if nb - 1 < i64(exp) else 1
+		else:
+			var hi64 = u64(top) <<% (32 + lz)
+			if n >= 2: hi64 |= u64(big_at(m.h, a, n - 2)) <<% lz
+			if n >= 3 and lz > 0: hi64 |= u64(big_at(m.h, a, n - 3)) >> (32 - lz)
+			let a53 = hi64 >> 11
+			let ym = u & 0xfffffffffffff | u64(1) << 52
+			if a53 != ym: c = -1 if a53 < ym else 1
+			else if exp < 52: c = 0
+			else:
+				var rest = hi64 & 2047 != 0
+				if not rest and n >= 3:
+					let third = big_at(m.h, a, n - 3)
+					if lz > 0: rest = third & (u32(1) <<% (32 - lz)) -% 1 != 0
+					else: rest = third != 0
+					var i = n - 3
+					while i > 0 and not rest:
+						i -= 1
+						if big_at(m.h, a, i) != 0: rest = true
+				c = 1 if rest else 0
+	return -c if na else c
+
+// ---- arithmetic (64-bit word loops for long additions/subtractions, out-of-line slow paths for frameless 64-bit ops)
+
+fn add_abs_long(edit m: Cage, a, b, na, nb: u32, neg: bool) -> u32:
+	ships
+	if na >= 1024 and not enough(edit m, u64(na >> 5)): return 0
+	let r = big_new(edit m, u64(na) + 1, neg)
+	if threw(m): return r
+	// Process 64 bits (2 limbs) at a time while both operands have pairs of limbs
+	let pairs = nb >> 1
+	var c: u64 = 0
+	for w in 0..<pairs:
+		let x = big_word(m.h, a, w)
+		let y = big_word(m.h, b, w)
+		let s1 = x +% y
+		let s2 = s1 +% c
+		c = u64(s1 < x) | u64(s2 < s1)
+		big_put_word(edit m.h, r, w, s2)
+	var i = pairs << 1
+	while i < nb:
+		c +%= u64(big_at(m.h, a, i)) +% u64(big_at(m.h, b, i))
+		big_put(edit m.h, r, i, u32(c & LOW))
+		c = c >> 32
+		i += 1
+	while i < na:
+		c +%= u64(big_at(m.h, a, i))
+		big_put(edit m.h, r, i, u32(c & LOW))
+		c = c >> 32
+		i += 1
+	big_put(edit m.h, r, na, u32(c & LOW))
+	return big_trim(edit m, r)
+
+fn add_abs(edit m: Cage, p, q: u32, neg: bool) -> u32:
+	var a = p
+	var b = q
+	var na = big_len(m.h, a)
+	var nb = big_len(m.h, b)
+	if na < nb:
+		let t = a
+		a = b
+		b = t
+		let tn = na
+		na = nb
+		nb = tn
+	if na == 0: return big_zero(edit m)
+	if na <= 2:
+		let xa = big_u64_abs(m.h, a, na)
+		let xb = big_u64_abs(m.h, b, nb)
+		let s = xa +% xb
+		if s >= xa: return big_of_u64(edit m, s, neg)
+		let r = big_new(edit m, 3, neg)
+		big_put_word(edit m.h, r, 0, s)
+		big_put(edit m.h, r, 2, 1)
+		return r
+	return add_abs_long(edit m, a, b, na, nb, neg)
+
+// |a| >= |b|
+fn sub_abs_long(edit m: Cage, a, b, na, nb: u32, neg: bool) -> u32:
+	ships
+	if na >= 1024 and not enough(edit m, u64(na >> 5)): return 0
+	let r = big_new(edit m, u64(na), neg)
+	if threw(m): return r
+	let pairs = nb >> 1
+	var borrow: u64 = 0
+	for w in 0..<pairs:
+		let x = big_word(m.h, a, w)
+		let y = big_word(m.h, b, w)
+		let d1 = x -% y
+		let d2 = d1 -% borrow
+		borrow = u64(x < y) | u64(d1 < borrow)
+		big_put_word(edit m.h, r, w, d2)
+	var i = pairs << 1
+	while i < nb:
+		let x = u64(big_at(m.h, a, i))
+		let y = u64(big_at(m.h, b, i)) +% borrow
+		borrow = 1 if x < y else 0
+		big_put(edit m.h, r, i, u32(x -% y & LOW))
+		i += 1
+	while i < na:
+		let x = u64(big_at(m.h, a, i))
+		let y = borrow
+		borrow = 1 if x < y else 0
+		big_put(edit m.h, r, i, u32(x -% y & LOW))
+		i += 1
+	return big_trim(edit m, r)
+
+fn sub_abs(edit m: Cage, a, b: u32, neg: bool) -> u32:
+	let na = big_len(m.h, a)
+	let nb = big_len(m.h, b)
+	if na == 0: return big_zero(edit m)
+	if na <= 2:
+		return big_of_u64(edit m, big_u64_abs(m.h, a, na) -% big_u64_abs(m.h, b, nb), neg)
+	return sub_abs_long(edit m, a, b, na, nb, neg)
+
+fn big_add(edit m: Cage, a, b: u32, minus: bool) -> u32:
+	let p = big_neg(m.h, a)
+	let q = big_neg(m.h, b) != minus
+	if p == q: return add_abs(edit m, a, b, p)
+	return sub_abs(edit m, a, b, p) if cmp_abs(m.h, a, b) >= 0 else sub_abs(edit m, b, a, q)
+
+fn big_mul_long(edit m: Cage, a, b, na, nb: u32, neg: bool) -> u32:
+	ships
+	let r = big_new(edit m, u64(na) + u64(nb), neg)
+	if threw(m): return r
+	if nb == 1:
+		let x = u64(big_at(m.h, b, 0))
+		var c: u64 = 0
+		for i in 0..<na:
+			c +%= u64(big_at(m.h, a, i)) *% x
+			big_put(edit m.h, r, i, u32(c & LOW))
+			c = c >> 32
+		big_put(edit m.h, r, na, u32(c & LOW))
+		return big_trim(edit m, r)
+	if na == 1:
+		let x = u64(big_at(m.h, a, 0))
+		var c: u64 = 0
+		for i in 0..<nb:
+			c +%= u64(big_at(m.h, b, i)) *% x
+			big_put(edit m.h, r, i, u32(c & LOW))
+			c = c >> 32
+		big_put(edit m.h, r, nb, u32(c & LOW))
+		return big_trim(edit m, r)
+	let cost = u64(nb >> 5)
+	for i in 0..<na:
+		if (cost > 0 or i & 31 == 31) and not enough(edit m, cost if cost > 0 else 1): break
+		var c: u64 = 0
+		let x = u64(big_at(m.h, a, i))
+		for j in 0..<nb:
+			c +%= x *% u64(big_at(m.h, b, j)) +% u64(big_at(m.h, r, i +% j))
+			big_put(edit m.h, r, i +% j, u32(c & LOW))
+			c = c >> 32
+		big_put(edit m.h, r, i +% nb, u32(c & LOW))
+	return big_trim(edit m, r)
+
+fn big_mul(edit m: Cage, a, b: u32) -> u32:
+	let na = big_len(m.h, a)
+	let nb = big_len(m.h, b)
+	let neg = big_neg(m.h, a) != big_neg(m.h, b)
+	if na == 0 or nb == 0: return big_zero(edit m)
+	if na <= 2 and nb <= 2:
+		let xa = big_u64_abs(m.h, a, na)
+		let xb = big_u64_abs(m.h, b, nb)
+		let lo = xa *% xb
+		let hi = high(xa, xb)
+		if hi == 0: return big_of_u64(edit m, lo, neg)
+		let hi1 = u32(hi >> 32)
+		let n: u64 = 4 if hi1 != 0 else 3
+		let r = big_new(edit m, n, neg)
+		big_put_word(edit m.h, r, 0, lo)
+		big_put_word(edit m.h, r, 1, hi)
+		return r
+	return big_mul_long(edit m, a, b, na, nb, neg)
+
+// Divides d[0..<n] in place by a non-zero u32, returning the remainder.
+fn div_small_slice(edit d: u32[], n, by: u32) -> u32:
+	needs n <= d.len and by > 0
+	var c: u64 = 0
+	var i = n
+	while i > 0:
+		i -= 1
+		c = c <<% 32 | u64(d[i])
+		d[i] = u32(c / u64(by))
+		c %= u64(by)
+	return u32(c)
+
+fn div_small_heap(edit h: Heap, r, n, by: u32) -> u32:
+	needs by > 0
+	var c: u64 = 0
+	var i = n
+	while i > 0:
+		i -= 1
+		c = c <<% 32 | u64(big_at(h, r, i))
+		big_put(edit h, r, i, u32(c / u64(by)))
+		c %= u64(by)
+	return u32(c)
+
+// Knuth Algorithm D long division, using stack buffers for small bigints (<= 64 limbs) and u32[+] for large ones.
+fn divmod_work(edit m: Cage, a, b: u32, rem: bool, edit u: u32[], edit v: u32[]) -> u32:
+	needs big_len(m.h, b) >= 2 and big_len(m.h, a) >= big_len(m.h, b) and u.len >= big_len(m.h, a) + 2 and v.len >= big_len(m.h, b) + 1
+	let na = big_len(m.h, a)
+	let nb = big_len(m.h, b)
+	let sh = leading(big_at(m.h, b, nb - 1))
+	if sh == 0:
+		for i in 0..<nb: v[i] = big_at(m.h, b, i)
+		for i in 0..<na: u[i] = big_at(m.h, a, i)
+		u[na] = 0
+	else:
+		v[0] = big_at(m.h, b, 0) <<% sh
+		for i in 1..<nb: v[i] = big_at(m.h, b, i) <<% sh | big_at(m.h, b, i - 1) >> (32 - sh)
+		u[0] = big_at(m.h, a, 0) <<% sh
+		for i in 1..<na: u[i] = big_at(m.h, a, i) <<% sh | big_at(m.h, a, i - 1) >> (32 - sh)
+		u[na] = big_at(m.h, a, na - 1) >> (32 - sh)
+	let q = big_new(edit m, u64(na - nb + 1), big_neg(m.h, a) != big_neg(m.h, b)) if not rem else 0
+	if threw(m): return q
+	let vk1 = u64(v[nb - 1])
+	let vk2 = u64(v[nb - 2])
+	let cost = u64(nb >> 5)
+	var j: i64 = i64(na - nb)
+	while j >= 0:
+		let ju = u32(j)
+		if (cost > 0 or ju & 31 == 31) and not enough(edit m, cost if cost > 0 else 1): break
+		let t = u64(u[ju + nb]) <<% 32 | u64(u[ju + nb - 1])
+		var h = t / vk1
+		var l = t % vk1
+		while h >> 32 != 0 or h *% vk2 > (l <<% 32 | u64(u[ju + nb - 2])):
+			h -%= 1
+			l +%= vk1
+			if l >> 32 != 0: break
+		var borrow: u64 = 0
+		for i in 0..<nb:
+			let prod = h *% u64(v[i]) +% borrow
+			let lo = u32(prod & LOW)
+			borrow = prod >> 32
+			let ui = u[ju + i]
+			if ui < lo: borrow +%= 1
+			u[ju + i] = ui -% lo
+		let uhi = u64(u[ju + nb])
+		let under = uhi < borrow
+		u[ju + nb] = u32(uhi -% borrow & LOW)
+		if under:
+			h -%= 1
+			var carry: u64 = 0
+			for i in 0..<nb:
+				carry +%= u64(u[ju + i]) +% u64(v[i])
+				u[ju + i] = u32(carry & LOW)
+				carry = carry >> 32
+			u[ju + nb] +%= u32(carry & LOW)
+		if not rem: big_put(edit m.h, q, ju, u32(h & LOW))
+		j -= 1
+	if not rem: return big_trim(edit m, q)
+	let r = big_new(edit m, u64(nb), big_neg(m.h, a))
+	if threw(m): return r
+	if sh == 0:
+		for i in 0..<nb: big_put(edit m.h, r, i, u[i])
+	else:
+		for i in 0..<nb: big_put(edit m.h, r, i, u[i] >> sh | u[i + 1] <<% (32 - sh))
+	return big_trim(edit m, r)
+
+fn big_divmod_huge(edit m: Cage, a, b: u32, rem: bool) -> u32:
+	ships
+	let na = big_len(m.h, a)
+	let nb = big_len(m.h, b)
+	var u: u32[+]
+	var v: u32[+]
+	u.add_many(na + 2, 0)
+	v.add_many(nb + 1, 0)
+	return divmod_work(edit m, a, b, rem, edit u, edit v)
+
+fn big_divmod(edit m: Cage, a, b: u32, rem: bool) -> u32:
+	ships
+	let na = big_len(m.h, a)
+	let nb = big_len(m.h, b)
+	if nb == 0:
+		let _ = fail(edit m, "RangeError: Division by zero")
+		return 0
+	if cmp_abs(m.h, a, b) < 0: return a if rem else big_zero(edit m)
+	if na <= 2:
+		let xa = big_u64_abs(m.h, a, na)
+		let xb = big_u64_abs(m.h, b, nb)
+		if rem: return big_of_u64(edit m, xa % xb, big_neg(m.h, a))
+		return big_of_u64(edit m, xa / xb, big_neg(m.h, a) != big_neg(m.h, b))
+	if nb == 1:
+		let by = big_at(m.h, b, 0)
+		let q = big_new(edit m, u64(na), big_neg(m.h, a) != big_neg(m.h, b))
+		if threw(m): return q
+		for i in 0..<na: big_put(edit m.h, q, i, big_at(m.h, a, i))
+		let mod = div_small_heap(edit m.h, q, na, by)
+		if not rem: return big_trim(edit m, q)
+		return big_of_u64(edit m, u64(mod), big_neg(m.h, a))
+	if na <= 64:
+		var u: u32[66] = unset
+		var v: u32[65] = unset
+		return divmod_work(edit m, a, b, rem, edit u, edit v)
+	return big_divmod_huge(edit m, a, b, rem)
+
+// ---- bitwise and shifts
+
+fn big_logic_long(edit m: Cage, op, a, b, na, nb: u32, p, q, neg: bool) -> u32:
+	ships
+	let n = max(na, nb) + (1 if neg else 0)
+	if n >= 1024 and not enough(edit m, u64(n >> 5)): return 0
+	let r = big_new(edit m, u64(n), neg)
+	if threw(m): return r
+	var ca: u64 = 1
+	var cb: u64 = 1
+	var ce: u64 = 1
+	for i in 0..<n:
+		var x = big_at(m.h, a, i) if i < na else 0
+		if p:
+			ca +%= u64(~x)
+			x = u32(ca & LOW)
+			ca = ca >> 32
+		var y = big_at(m.h, b, i) if i < nb else 0
+		if q:
+			cb +%= u64(~y)
+			y = u32(cb & LOW)
+			cb = cb >> 32
+		var z = x & y if op == A_AND else x | y if op == A_OR else x ^ y
+		if neg:
+			ce +%= u64(~z)
+			z = u32(ce & LOW)
+			ce = ce >> 32
+		big_put(edit m.h, r, i, z)
+	return big_trim(edit m, r)
+
+fn big_logic(edit m: Cage, op, a, b: u32) -> u32:
+	let na = big_len(m.h, a)
+	let nb = big_len(m.h, b)
+	let p = big_neg(m.h, a)
+	let q = big_neg(m.h, b)
+	if not p and not q and na <= 2 and nb <= 2:
+		let xa = big_u64_abs(m.h, a, na)
+		let xb = big_u64_abs(m.h, b, nb)
+		let z = xa & xb if op == A_AND else xa | xb if op == A_OR else xa ^ xb
+		return big_of_u64(edit m, z, false)
+	let neg = p and q if op == A_AND else p or q if op == A_OR else p != q
+	return big_logic_long(edit m, op, a, b, na, nb, p, q, neg)
+
+fn big_shift(edit m: Cage, a, b: u32, go_left: bool) -> u32:
+	ships
+	let left = not go_left if big_neg(m.h, b) else go_left
+	let na = big_len(m.h, a)
+	let nb = big_len(m.h, b)
+	if na == 0 or nb == 0: return a
+	if nb > 1 or big_at(m.h, b, 0) > 1 << 30:
+		if left:
+			let _ = fail(edit m, "RangeError: Maximum BigInt size exceeded")
+			return a
+		return big_of_u64(edit m, 1, true) if big_neg(m.h, a) else big_zero(edit m)
+	let k = big_at(m.h, b, 0)
+	let w = k >> 5
+	let s = k & 31
+	let neg = big_neg(m.h, a)
+	if left:
+		let over = s > 0 and big_at(m.h, a, na - 1) >> ((32 - s) & 31) != 0        // only then is there one part more: the largest result has exactly as many as are allowed
+		let r = big_new(edit m, u64(na) + u64(w) + (1 if over else 0), neg)
+		if threw(m): return r
+		if s == 0:
+			for i in 0..<na: big_put(edit m.h, r, i +% w, big_at(m.h, a, i))
+			return r
+		var carry: u32 = 0
+		for i in 0..<na:
+			let x = big_at(m.h, a, i)
+			big_put(edit m.h, r, i +% w, x <<% s | carry)
+			carry = x >> (32 - s)
+		if over: big_put(edit m.h, r, na +% w, carry)
+		return big_trim(edit m, r)
+	var lost = false
+	if neg:
+		var i: u32 = 0
+		while i < na and i <= w and not lost:
+			if i < w: lost = big_at(m.h, a, i) != 0
+			else if s > 0: lost = big_at(m.h, a, i) & (u32(1) <<% s) -% 1 != 0
+			i += 1
+	if w >= na: return big_of_u64(edit m, 1, true) if neg and lost else big_zero(edit m)
+	let rn = na - w
+	let r = big_new(edit m, u64(rn) + (1 if neg and lost else 0), neg)
+	if threw(m): return r
+	if s == 0:
+		for i in 0..<rn: big_put(edit m.h, r, i, big_at(m.h, a, i + w))
+	else:
+		for i in 0..<rn:
+			let hi = big_at(m.h, a, i + w + 1) if i + w + 1 < na else 0
+			big_put(edit m.h, r, i, big_at(m.h, a, i + w) >> s | hi <<% (32 - s))
+	if neg and lost:
+		var c: u64 = 1
+		for i in 0..<rn:
+			c +%= u64(big_at(m.h, r, i))
+			big_put(edit m.h, r, i, u32(c & LOW))
+			c = c >> 32
+		big_put(edit m.h, r, rn, u32(c & LOW))
+	return big_trim(edit m, r)
+
+// Whether a ** e is clearly longer than allowed. The same steps as in big_pow, only with the leading digits, so that hours of work aren't begun for nothing.
+fn big_pow_far(m: Cage, a, na, e: u32) -> bool:
+	needs na > 0
+	let top = u64(big_at(m.h, a, na - 1)) << 32 | u64(big_at(m.h, a, na - 2) if na > 1 else 0)
+	let lz = leading(top)
+	if lz > 63: return false
+	var x = f64((top <<% lz) >> 11) / 4503599627370496.0                  // the leading 53 bits: from 1 to 2, times 2 ** xe
+	let least: f64 = 1 if x == 1 else 1.001                              // for a power of two this is exact, and else it is far better than that
+	var xe = u64(na) *% 32 -% 1 -% u64(lz)
+	var r: f64 = 1
+	var re: u64 = 0
+	var n = e
+	for i in 0..<32:
+		if n & 1 != 0:
+			r = r * x
+			re = re +% xe
+			if r >= 2:
+				r = r / 2
+				re = re +% 1
+		n = n >> 1
+		x = x * x
+		xe = xe *% 2
+		if x >= 2:
+			x = x / 2
+			xe = xe +% 1
+		if n == 0 or re > 1 << 30: break
+	return re > 1 << 30 or re == 1 << 30 and r >= least                   // 2 ** (2 ** 30) has one bit too many
+
+fn big_pow(edit m: Cage, a, b: u32) -> u32:
+	ships
+	if big_neg(m.h, b):
+		let _ = fail(edit m, "RangeError: Exponent must be non-negative")
+		return a
+	let nb = big_len(m.h, b)
+	if nb == 0: return big_of_u64(edit m, 1, false)
+	let na = big_len(m.h, a)
+	if na == 0: return big_zero(edit m)
+	if na == 1 and big_at(m.h, a, 0) == 1:
+		let odd = big_at(m.h, b, 0) & 1 != 0
+		return big_of_u64(edit m, 1, big_neg(m.h, a) and odd)
+	if nb > 1:
+		let _ = fail(edit m, "RangeError: Maximum BigInt size exceeded")
+		return a
+	var e = big_at(m.h, b, 0)
+	if big_pow_far(m, a, na, e):
+		let _ = fail(edit m, "RangeError: Maximum BigInt size exceeded")
+		return a
+	var x = a
+	var r = big_of_u64(edit m, 1, false)
+	while e > 0 and not threw(m):
+		if e & 1 != 0: r = big_mul(edit m, r, x)
+		e = e >> 1
+		if e > 0 and not threw(m): x = big_mul(edit m, x, x)
+	return r
+
+fn big_op_bad(edit m: Cage) -> u64:
+	ships
+	let _ = fail(edit m, "TypeError: BigInts have no unsigned right shift, use >> instead")
+	return UNDEFINED
+
+pub fn s_big_op(edit m: Cage, op: u32, p, q: u64) -> u64:
+	let a = ref(p)
+	let b = ref(q)
+	var r: u32 = 0
+	match op:
+		A_ADD: r = big_add(edit m, a, b, false)
+		A_SUB: r = big_add(edit m, a, b, true)
+		A_MUL: r = big_mul(edit m, a, b)
+		A_AND, A_OR, A_XOR: r = big_logic(edit m, op, a, b)
+		A_DIV, A_MOD: r = big_divmod(edit m, a, b, op == A_MOD)
+		A_POW: r = big_pow(edit m, a, b)
+		A_SHL: r = big_shift(edit m, a, b, true)
+		A_SHR: r = big_shift(edit m, a, b, false)
+		_: return big_op_bad(edit m)
+	if threw(m): return UNDEFINED
+	return text_at(r)
+
+// ---- text formatting and parsing
+
+fn big_text_pow2(edit m: Cage, r, bits_per: u32) -> u32:
+	ships
+	let n = big_len(m.h, r)
+	let neg = big_neg(m.h, r)
+	let mask = (u64(1) <<% bits_per) -% 1
+	if n > 1 and (u64(n) * 32 - u64(leading(big_at(m.h, r, n - 1))) + u64(bits_per) - 1) / u64(bits_per) > 536870888:       // longer than any other text can become
+		let _ = fail(edit m, "RangeError: Invalid string length")
+		return EMPTY
+	var rev: u8[+]
+	rev.room(n *% 32 / bits_per +% 4)
+	var buf: u64 = 0
+	var have: u32 = 0
+	for i in 0..<n:
+		buf |= u64(big_at(m.h, r, i)) <<% have
+		have += 32
+		while have >= bits_per:
+			rev.add(ALPHA_BIG[u32(buf & mask)])
+			buf = buf >> bits_per
+			have -= bits_per
+	if buf > 0: rev.add(ALPHA_BIG[u32(buf)])
+	while rev.len > 1 and rev[rev.len - 1] == '0': let _ = rev.pop()
+	if neg: rev.add('-')
+	var out: u8[+]
+	out.room(rev.len)
+	var j = rev.len
+	while j > 0:
+		j -= 1
+		out.add(rev[j])
+	return new_text_short(edit m, out)
+
+fn big_text_u64(edit m: Cage, x: u64, neg: bool, radix: u32) -> u32:
+	var b: u8[72] = unset
+	var at: u32 = 72
+	if radix == 10:
+		var tmp: u8[20] = unset
+		let from = digits(edit tmp, x)
+		let len = 20 - from
+		at -= len
+		for i in 0..<len: b[at + i] = tmp[from + i]
+	else:
+		var v = x
+		while true:
+			at -= 1
+			b[at] = ALPHA_BIG[u32(v % u64(radix))]
+			v /= u64(radix)
+			if v == 0: break
+	if neg:
+		at -= 1
+		b[at] = '-'
+	return new_text_short(edit m, b[at..<72])
+
+fn big_text_long(edit m: Cage, r, radix: u32) -> u32:
+	ships
+	let n0 = big_len(m.h, r)
+	let neg = big_neg(m.h, r)
+	if radix & (radix -% 1) == 0:
+		return big_text_pow2(edit m, r, trailing(radix))
+	var by: u32 = radix
+	var k: u32 = 1
+	while u64(by) *% u64(radix) < u64(1) << 32:
+		by *%= radix
+		k += 1
+	var d: u32[+]
+	d.room(n0)
+	for i in 0..<n0: d.add(big_at(m.h, r, i))
+	var rev: u8[+]
+	rev.room(n0 *% 10 +% 16 if radix >= 10 else n0 *% 21 +% 16)
+	var n = n0
+	while n > 0:
+		if n >= 32 and not enough(edit m, u64(n >> 5)): return EMPTY
+		var x = div_small_slice(edit d, n, by)
+		while n > 0 and d[n - 1] == 0: n -= 1
+		if radix == 10:
+			var j: u32 = 0
+			while j < k and (n > 0 or x > 0):
+				rev.add(u8('0' + x % 10))
+				x /= 10
+				j += 1
+		else:
+			var j: u32 = 0
+			while j < k and (n > 0 or x > 0):
+				rev.add(ALPHA_BIG[x % radix])
+				x /= radix
+				j += 1
+	if neg: rev.add('-')
+	var out: u8[+]
+	out.room(rev.len)
+	var j = rev.len
+	while j > 0:
+		j -= 1
+		out.add(rev[j])
+	return new_text_short(edit m, out)
+
+pub fn s_big_text(edit m: Cage, r, radix: u32) -> u32:
+	let n0 = big_len(m.h, r)
+	if n0 == 0: return CHARS +% 48 *% 16
+	if n0 <= 2: return big_text_u64(edit m, big_u64_abs(m.h, r, n0), big_neg(m.h, r), radix)
+	return big_text_long(edit m, r, radix)
+
+inline fn digit_val(c: u32) -> u32:
+	if c -% 48 < 10: return c -% 48
+	let lc = c | 32
+	if c < 128 and lc -% 97 < 26: return lc -% 97 +% 10
+	return 99
+
+// A whole number in text, or UNDEFINED.
+pub fn s_big_parse(edit m: Cage, s: u32) -> u64:
+	var a: u32 = 0
+	var b = count_of(m, s)
+	while a < b and is_js_space(text_unit(m, s, a)): a += 1
+	while b > a and is_js_space(text_unit(m, s, b - 1)): b -= 1
+	if a == b: return text_at(big_zero(edit m))
+	let n = b - a
+	var i = a
+	var radix: u32 = 10
+	var neg = false
+	let c0 = text_unit(m, s, i)
+	if n > 1 and c0 == '0' and (text_unit(m, s, i + 1) | 32) >= 'b':
+		let c1 = text_unit(m, s, i + 1) | 32
+		radix = 16 if c1 == 'x' else 8 if c1 == 'o' else 2 if c1 == 'b' else 0
+		if radix == 0 or n == 2: return UNDEFINED
+		i += 2
+	else if c0 == '-' or c0 == '+':
+		neg = c0 == '-'
+		if n == 1: return UNDEFINED
+		i += 1
+	while i < b and text_unit(m, s, i) == '0': i += 1
+	if i == b: return text_at(big_zero(edit m))
+	let rem = b - i
+	// Fast path for power-of-two radices (2, 8, 16): O(n) right-to-left bit packing
+	if radix != 10:
+		let bp: u32 = 4 if radix == 16 else 3 if radix == 8 else 1
+		let cap = (u64(rem) *% u64(bp) +% 31) >> 5
+		let r = big_new(edit m, cap, neg)
+		if threw(m): return UNDEFINED
+		var buf: u64 = 0
+		var have: u32 = 0
+		var li: u32 = 0
+		var j = b
+		while j > i:
+			j -= 1
+			let d = digit_val(text_unit(m, s, j))
+			if d >= radix: return UNDEFINED
+			buf |= u64(d) <<% have
+			have += bp
+			if have >= 32:
+				big_put(edit m.h, r, li, u32(buf & LOW))
+				li += 1
+				buf = buf >> 32
+				have -= 32
+		if buf > 0:
+			big_put(edit m.h, r, li, u32(buf & LOW))
+			li += 1
+		big_set_len(edit m.h, r, li)
+		return text_at(big_trim(edit m, r))
+	// Fast path for short base-10 strings (<= 19 digits, fits in u64!)
+	if rem <= 19:
+		var x: u64 = 0
+		for j in i..<b:
+			let c = text_unit(m, s, j)
+			if c < '0' or c > '9': return UNDEFINED
+			let d = u64(c - '0')
+			if x > (0xffffffffffffffff - d) / 10:
+				x = 0
+				break
+			x = x *% 10 +% d
+		if x != 0: return text_at(big_of_u64(edit m, x, neg))
+	// Chunked base-10 parsing: 9 digits at a time (10^9 < 2^30)
+	let cap = u64(rem) *% 107 / 1024 + 2
+	let r = big_new(edit m, cap, neg)
+	if threw(m): return UNDEFINED
+	var len: u32 = 0
+	var p = i
+	while p < b:
+		var chunk: u32 = 0
+		var mult: u32 = 1
+		var cnt: u32 = 0
+		while p < b and cnt < 9:
+			let c = text_unit(m, s, p)
+			if c < '0' or c > '9': return UNDEFINED
+			chunk = chunk *% 10 +% (c -% '0')
+			mult *%= 10
+			cnt += 1
+			p += 1
+		if len > 31 and not enough(edit m, u64(len >> 5)): return UNDEFINED
+		var k = u64(chunk)
+		for j in 0..<len:
+			k +%= u64(big_at(m.h, r, j)) *% u64(mult)
+			big_put(edit m.h, r, j, u32(k & LOW))
+			k = k >> 32
+		if k != 0:
+			big_put(edit m.h, r, len, u32(k & LOW))
+			len += 1
+	big_set_len(edit m.h, r, len)
+	return text_at(big_trim(edit m, r))
+
+// ---- conversions and JS built-ins
+
+fn to_big_val(edit m: Cage, v0: u64) -> u64 or Thrown:
+	let v = try primitive(edit m, v0, H_NUM)
+	if is_big(m, v): return v
+	if boolean(v): return s_big_from_u64(edit m, u64(v & 1))
+	if is_text(m, v):
+		let x = s_big_parse(edit m, ref(v))
+		if threw(m): return Thrown.Thrown
+		if x != UNDEFINED: return x
+		return fail_at(edit m, "SyntaxError: Cannot convert ", v, " to a BigInt")
+	return fail_at(edit m, "TypeError: Cannot convert ", v, " to a BigInt")
+
+pub fn s_to_big(edit m: Cage, v: u64) -> u64 or Thrown:
+	let r = try to_big_val(edit m, v)
+	return r
+
+fn this_big(edit m: Cage, self: u64) -> u64 or Thrown:
+	if is_big(m, self): return self
+	let r = body(edit m, self)
+	if r != 0 and low(m.h, r, 0) == G_BOX:
+		let x = unboxed(m, r)
+		if is_big(m, x): return x
+	return fail(edit m, "TypeError: BigInt.prototype.valueOf requires that 'this' be a BigInt")
+
+fn c_big_slow(edit m: Cage, a0: u64) -> u64:
+	ships
+	if new_target(m) != UNDEFINED:
+		let _ = fail(edit m, "TypeError: BigInt is not a constructor")
+		return UNDEFINED
+	let v = primitive(edit m, a0, H_NUM) else: return UNDEFINED
+	if not number(v):
+		let r = to_big_val(edit m, v) else: return UNDEFINED
+		return r
+	let x = of_bits(v)
+	if not is_finite(x) or x != trunc(x):
+		let _ = fail_at(edit m, "RangeError: The number ", v, " cannot be converted to a BigInt because it is not an integer")
+		return UNDEFINED
+	return s_big_from_num(edit m, x)
+
+pub fn s_c_big(edit m: Cage, a0: u64) -> u64:
+	// Fast path for BigInt(small_int), e.g. BigInt(i & 255) in loops
+	if guess(new_target(m) == UNDEFINED and number(a0)):
+		let x = of_bits(a0)
+		let iv = js_i32(x)
+		if f64(iv) == x: return s_big_from_i64(edit m, i64(iv))
+		if is_finite(x) and x == trunc(x): return s_big_from_num(edit m, x)
+	return c_big_slow(edit m, a0)
+
+// Direct bit-level BigInt.asIntN / BigInt.asUintN (1 allocation instead of 4-5)
+fn big_as_n(edit m: Cage, a0, a1: u64, signed: bool) -> u64 or Thrown:
+	let kf = try to_whole(edit m, a0)
+	if kf < 0 or kf > 9007199254740991:
+		return fail(edit m, "RangeError: Invalid value: not (convertible to) a safe integer")
+	let v = try to_big_val(edit m, a1)
+	let r0 = ref(v)
+	let len = big_len(m.h, r0)
+	let neg = big_neg(m.h, r0)
+	if kf == 0 or len == 0: return text_at(big_zero(edit m))
+	let k64 = u64(kf)
+	if k64 > u64(len) *% 32 and (signed or not neg): return v
+	if k64 > 1 << 30:
+		return fail(edit m, "RangeError: Maximum BigInt size exceeded")
+	let k = u32(k64)
+	let w = k >> 5
+	let b = k & 31
+	let out_n = w + (1 if b > 0 else 0)
+	let mask: u32 = (u32(1) <<% b) -% 1 if b > 0 else 0xffffffff
+	let out = big_new(edit m, u64(out_n), false)
+	if threw(m): return Thrown.Thrown
+	if not neg:
+		let copy_n = min(out_n, len)
+		for i in 0..<copy_n: big_put(edit m.h, out, i, big_at(m.h, r0, i))
+		big_put(edit m.h, out, out_n - 1, big_at(m.h, out, out_n - 1) & mask)
+	else:
+		var c: u64 = 1
+		for i in 0..<out_n:
+			let d = big_at(m.h, r0, i) if i < len else 0
+			c +%= u64(~d)
+			big_put(edit m.h, out, i, u32(c & LOW))
+			c = c >> 32
+		big_put(edit m.h, out, out_n - 1, big_at(m.h, out, out_n - 1) & mask)
+	if not signed: return text_at(big_trim(edit m, out))
+	let sb_w = (k - 1) >> 5
+	let sb_b = (k - 1) & 31
+	if big_at(m.h, out, sb_w) >> sb_b & 1 == 0: return text_at(big_trim(edit m, out))
+	var c: u64 = 1
+	for i in 0..<out_n:
+		let msk = mask if i == out_n - 1 else 0xffffffff
+		c +%= u64(~big_at(m.h, out, i) & msk)
+		big_put(edit m.h, out, i, u32(c & LOW))
+		c = c >> 32
+	big_set_neg(edit m.h, out, true)
+	return text_at(big_trim(edit m, out))
+
+pub fn s_big_asint(edit m: Cage, a0, a1: u64) -> u64 or Thrown:
+	let r = try big_as_n(edit m, a0, a1, true)
+	return r
+
+pub fn s_big_asuint(edit m: Cage, a0, a1: u64) -> u64 or Thrown:
+	let r = try big_as_n(edit m, a0, a1, false)
+	return r
+
+pub fn s_big_string(edit m: Cage, self, a0: u64) -> u64 or Thrown:
+	// `v` is either `self` or inside `self`'s immutable G_BOX cell; `self` is held by the caller.
+	let v = this_big(edit m, self) held by self else: return Thrown.Thrown
+	var k: f64 = 10.0
+	if a0 != UNDEFINED:
+		k = try to_whole(edit m, a0)
+	if k < 2 or k > 36:
+		return fail(edit m, "RangeError: toString() radix must be between 2 and 36")
+	return text_at(s_big_text(edit m, ref(v), u32(k)))
+
+pub fn s_big_value(edit m: Cage, self: u64) -> u64 or Thrown:
+	let v = try this_big(edit m, self)
+	return v
+
+pub fn s_big_locale(edit m: Cage, self: u64) -> u64 or Thrown:
+	let v = try this_big(edit m, self)
+	let s = s_big_text(edit m, ref(v), 10)
+	let k = count_of(m, s)
+	let from: u32 = 1 if k > 0 and text_unit(m, s, 0) == '-' else 0
+	var out: u8[+]
+	out.room(k + k / 3 + 1)
+	for i in 0..<k:
+		if i > from and (k - i) % 3 == 0: out.add(',')
+		out.add(u8(text_unit(m, s, i)))
+	return text_at(new_text_short(edit m, out))

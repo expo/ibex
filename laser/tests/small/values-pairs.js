@@ -1,0 +1,29 @@
+// Every operator, comparison and conversion on all pairs of awkward values. What the conversions of objects say while that runs is part of the answer.
+const log = [];
+const say = (x) => typeof x === "string" ? JSON.stringify(x) : typeof x === "bigint" ? x + "n" : typeof x === "symbol" ? x.toString() : Object.is(x, -0) ? "-0" : typeof x === "function" ? "function" : typeof x === "object" && x !== null ? "object" : String(x);
+const loud = (name, value, text) => ({ valueOf() { log.push(name + ".v"); if (value === "throw") throw new RangeError(name); return value; }, toString() { log.push(name + ".s"); return text; } });
+const prim = (name, by) => ({ [Symbol.toPrimitive](hint) { log.push(name + ":" + hint); return by(hint); } });
+const bare = Object.create(null), sym = Symbol("mark"), one = {}, f = Object.assign(function () {}, { toString() { return "function () {}"; } }), date = new Date(5e11);
+date.toString = function () { log.push("date.s"); return "a date"; };
+const values = [0, -0, 1, -1, 0.5, -7.25, 31, 32, 33, 2147483647, 2147483648, -2147483649, 4294967295, 4294967296, 9007199254740991, 9007199254740993, 1e21, 1e-7, 5e-324, 1.7976931348623157e308, Infinity, -Infinity, NaN,
+  "", " ", "0", "-0", "7", "007", " 0x1F ", "0X1f", "0b2", "0b11", "0o17", "-0x1", "1_0", "1e1000", "-1e1000", "1e-1000", ".5", "5.", ".", "+", "-", "+5", "--5", "1e3", "1E+3", "1e", "Infinity ", "-Infinity", "infinity", "inf", "nan", "NaN", "\t\n\v\f\r \u00a0\ufeff\u1680\u2000\u200a\u2028\u2029\u202f\u205f\u30003\u3000", "\u180e3", "\u200b3", "\u0085" + 3, "9007199254740993", "0.1", "123456789012345678901234567890", "0.30000000000000004", "abc", "abd", "ab\u0100", "\ud83d\ude00", "\uffff", "9n", "9", "10", "0x8000000000000400", "0x80000000000004000001", "1\u0000", "é", "true", "null",
+  undefined, null, true, false, 0n, 1n, -1n, 9n, 9007199254740993n, 2n ** 64n, -(2n ** 70n), sym, Symbol.iterator,
+  Object(1), Object("7"), Object(true), Object(9n), Object(sym), [], [5], [[7]], [1, 2], [[1, [2]], 3], [null], [undefined, 1], date, f, bare, one,
+  loud("num", 3, "4"), loud("text", "12", "13"), loud("big", 5n, "6"), loud("nothing", undefined, "x"), loud("null", null, "y"), loud("obj", {}, "8"), loud("both", {}, []), loud("throw", "throw", "z"),
+  prim("P", (h) => h === "number" ? 42 : h === "string" ? "str" : "def"), prim("Q", () => ({})), prim("R", () => sym), prim("S", () => 2n), prim("T", () => undefined), { [Symbol.toPrimitive]: null, valueOf: () => 11 }, { [Symbol.toPrimitive]: undefined, toString: () => "11" }, { [Symbol.toPrimitive]: 3 }, { valueOf: 1, toString: 2 }, { get valueOf() { log.push("get valueOf"); return () => 77; } }];
+let h = 0, count = 0;
+const note = (s) => { for (let i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 16777619) >>> 0; count++; };
+const attempt = (g, a, b) => { let r; try { r = say(g(a, b)); } catch (e) { r = e instanceof Error ? e.name + ": " + e.message.replace("\0", "").replace(/^'3' returned .*/, "number 3 is not a function") : "threw " + say(e); } if (log.length) { r += " [" + log.join() + "]"; log.length = 0; } return r; };
+const one_ = {
+  Number: (a) => Number(a), plus: (a) => +a, minus: (a) => -a, not: (a) => !a, flip: (a) => ~a, type: (a) => typeof a, String: (a) => String(a), template: (a) => `<${a}>`, concat: (a) => "" + a, concat2: (a) => a + "", Object: (a) => typeof Object(a) + Object.prototype.toString.call(Object(a)),
+  BigInt: (a) => BigInt(a), parseInt: (a) => parseInt(a), parseFloat: (a) => parseFloat(a), key: (a) => Object.keys({ [a]: 1 })[0], at: (a) => [10, 20, 30][a], has: (a) => a in [1, 2], Boolean: (a) => a ? "yes" : "no", inc: (a) => { let x = a; const y = x++; return say(y) + say(x); }, dec: (a) => { let x = a; return --x; }, max: (a) => Math.max(a), int: (a) => "abcdef".charAt(a), repeat: (a) => "ab".slice(a), date: (a) => new Date(a).getTime(), isNaN: (a) => isNaN(a), symbol: (a) => Symbol(a).toString(), length: (a) => new Array(3).fill(0).indexOf(0, a), join: (a) => [a, a].join("-"), num: (a) => (12.5).toFixed(a) };
+const two = {
+  "+": (a, b) => a + b, "-": (a, b) => a - b, "*": (a, b) => a * b, "/": (a, b) => a / b, "%": (a, b) => a % b, "**": (a, b) => { const r = typeof b === "bigint" && b > 100n ? 0 : a ** b; return typeof r === "number" && r ? Number(r.toPrecision(13)) : r; }, "&": (a, b) => a & b, "|": (a, b) => a | b, "^": (a, b) => a ^ b, "<<": (a, b) => typeof b === "bigint" && (b > 100n || b < -100n) ? 0 : a << b, ">>": (a, b) => a >> b, ">>>": (a, b) => a >>> b,
+  "<": (a, b) => a < b, ">": (a, b) => a > b, "<=": (a, b) => a <= b, ">=": (a, b) => a >= b, "==": (a, b) => a == b, "!=": (a, b) => a != b, "===": (a, b) => a === b, "!==": (a, b) => a !== b, is: (a, b) => Object.is(a, b), includes: (a, b) => [a].includes(b), indexOf: (a, b) => [a].indexOf(b),
+  "+=": (a, b) => { let x = a; x += b; x += "."; return x; }, template: (a, b) => `${a}|${b}`, case: (a, b) => { switch (a) { case b: return "same"; default: return "other"; } }, if: (a, b) => { if (a < b) return 1; return 2; }, unless: (a, b) => { if (!(a < b)) return 1; return 2; }, eq: (a, b) => { if (a == b) return 1; return 2; }, map: (a, b) => new Map([[a, 1]]).has(b) };
+for (const [name, g] of Object.entries(one_)) { console.log("== " + name); for (let i = 0; i < values.length; i++) console.log(i + " " + attempt(g, values[i])); }
+for (const [name, g] of Object.entries(two)) {
+  h = 2166136261; let seen = 0;
+  for (let i = 0; i < values.length; i++) { let row = 2166136261; for (let j = 0; j < values.length; j++) { const all = attempt(g, values[i], values[j]), r = all.replace(/^(\w*Error): .*?( \[|$)/, "$1$2"); note(r); for (let k = 0; k < r.length; k++) row = Math.imul(row ^ r.charCodeAt(k), 16777619) >>> 0; if ((i * 31 + j * 17) % 97 === 0) console.log(name + " " + i + " " + j + " " + all); } console.log(name + " row " + i + " " + row); }
+  console.log("== " + name + " " + h + " " + count);
+}

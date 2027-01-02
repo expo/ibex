@@ -1,0 +1,74 @@
+// The texts that name things, each once and with a number: those of the program first, and then those that the analysis needs besides.
+use map
+use text
+use ir
+
+const SECRET = 1                                        // the private name of a class that starts with PRIVATE
+const BRAND = 2                                         // or with BRANDED
+const PRIVATES = 3                                      // one of these
+const SYMBOLIC = 4                                      // or with @@
+const INHERITED = 8                                     // every object answers to it
+const DIGIT = 16                                        // it starts with a digit
+const SYMBOL = "\u{10fffe}@sym:"                         // before the number of a symbol that is the name of a property. No text of a program has this character alone (LONE in lexer.lsr)
+const OF_ALL = "constructor hasOwnProperty isPrototypeOf propertyIsEnumerable toLocaleString toString valueOf __proto__ __defineGetter__ __defineSetter__ __lookupGetter__ __lookupSetter__"
+
+record Names:
+	texts: Map[u8[+], bool]
+	marks: u8[+]
+	index: u32[+]                                   // the place of an element that it stands for, or NONE
+	numbers: Name[+]                                // the names of 0, 1, …, or NONE
+	own: bool[+]                                    // which classes have private names
+
+fn is_word(list, x: u8[]) -> bool: return place_among(list, x) != NONE // is it one of those, with spaces between?
+fn place_among(list, x: u8[]) -> u32:                   // which of those it is, or NONE
+	var at, i = 0
+	while at + x.len <= list.len:
+		var to = at
+		while to < list.len and list[to] != ' ': to += 1
+		if list[at..<to] == x: return i
+		at = to + 1
+		i += 1
+	return NONE
+fn index_in(t: u8[]) -> u32:
+	if t.len == 0 or t.len > 10 or t[0] < '0' or t[0] > '9' or t[0] == '0' and t.len > 1: return NONE
+	let n = to_u64(t) else: return NONE
+	return u32(min(n, NONE))
+const SYMBOLS = "\u{10fffe}@"                         // all that symbols name on the prototype of a function: `class_out` in s/olds.lsr
+fn symbolic(t: u8[]) -> bool: return starts_with(t, "@@") or starts_with(t, SYMBOL) // whether a name stands for a symbol
+fn marks_in(own: bool[], t: u8[]) -> u8:
+	if t.len == 0: return 0
+	var m: u8 = INHERITED if is_word(OF_ALL, t) else 0
+	match t[0]:
+		PRIVATE, BRANDED:
+			let class = looks_private(t)
+			if class < own.len and own[class]: m |= SECRET if t[0] == PRIVATE else BRAND
+		'0'..+10: m |= DIGIT
+		'@':
+			if starts_with(t, "@@"): m |= SYMBOLIC
+		_:
+			if starts_with(t, SYMBOL): m |= SYMBOLIC
+	return m
+fn name(edit n: Names, t: u8[]) -> Name:
+	let i = n.texts.entry(t)
+	if i == n.marks.len:
+		n.marks.add(marks_in(n.own, t))
+		n.index.add(index_in(t))
+	return i
+fn number_name(edit n: Names, i: u64) -> Name:          // of an element at a place
+	let few = i < 4096
+	let at = u32(i) if few else 0
+	while few and at >= n.numbers.len: n.numbers.add(NONE)
+	if few and n.numbers[at] != NONE: return n.numbers[at]
+	var t: u8[+]
+	t.add_number(i)
+	let is = n.name(t)
+	if few: n.numbers[at] = is
+	return is
+fn is(n: Names, x: Name, t: u8[]) -> bool: return n.texts.entries[x].key == t
+fn marked(n: Names, x: Name, marks: u8) -> bool: return n.marks[x] & marks != 0
+fn text_of(n: Names, x: Name) -> u8[+]: return copy(n.texts.entries[x].key)
+
+law words():
+	assert is_word("a bc d", "bc") and is_word("a bc d", "a") and is_word("a bc d", "d")
+	assert not is_word("a bc d", "b") and not is_word("a bc d", "") and not is_word("", "a")
+	assert index_in("0") == 0 and index_in("12") == 12 and index_in("012") == NONE and index_in("4294967295") == NONE and index_in("4294967294") == 4294967294 and index_in("1a") == NONE

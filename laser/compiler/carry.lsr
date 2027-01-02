@@ -1,0 +1,152 @@
+// Sums that one turn of a loop hands to the next, as in `sum = sum + a + b`. The next turn has to wait for them, so what comes from the turn before is added last, and what doesn't is put
+// together before that. These are sums of integers that stay exact, for which the order does not matter.
+use body
+use fields
+use map
+use sort
+use bits
+use ir
+use number
+use value
+use found
+use an
+use asked
+use loops
+use laid
+use em
+use conv
+use plans
+use live
+use single
+
+record Sum: a, b: V, minus: bool                        // b is taken away
+fn is_exact(s: Em, v: V) -> bool:                       // is it always an integer that is far from being too large?
+	let a = s.in_use(v)
+	return a.is_num() and a.num.int and not a.num.nan and a.num.lo >= -START and a.num.hi <= START and (s.reps[v] == Rep.I or s.reps[v] == Rep.Z and not a.num.nz)
+fn sum_of(s: Em, f: Func, v: V) -> Sum or Missing:
+	let Bin(how) = f.vals[v].op else: return Missing.NotThere
+	if how != Bin.Add and how != Bin.Sub: return Missing.NotThere
+	let x = f.arg(v, 0)
+	let y = f.arg(v, 1)
+	let at = s.an.copies[s.c].at + v
+	if s.reps[v] != Rep.I or not s.is_exact(v) or not s.is_exact(x) or not s.is_exact(y) or s.an.said[at].error != 0 or s.an.said[at].ask != 0 or s.an.fast.has(at) or s.an.trusts.has(at): return Missing.NotThere
+	let a = s.in_use(x).num
+	let b = s.in_use(y).num
+	if is_too_far(how, a, b): return Missing.NotThere
+	return Sum(a: x, b: y, minus: how == Bin.Sub)
+fn is_sum_here(s: Em, f: Func, v: V) -> bool:
+	let x = s.sum_of(f, v) else: return false
+	return x.a != NONE
+fn is_smaller(a, b: Loop) -> bool: return a.many < b.many
+fn find_carried(edit s: Em, p: Program):
+	read f = p.funcs[s.f]
+	s.carries = Map()
+	var some = false
+	for b in f.order:
+		if not runs(s.an, s.c, b): continue
+		for v in f.blocks[b].ins:
+			if some or not s.is_sum_here(f, v): continue
+			some = s.is_sum_here(f, f.arg(v, 0)) or s.is_sum_here(f, f.arg(v, 1))
+	if not some: return
+	let ways = ways_to(s.an, f, s.c)
+	var used = table(f.vals.len, 0)
+	for b in f.order:
+		if not runs(s.an, s.c, b): continue
+		for v in f.blocks[b].ins:
+			for a in f.args[f.vals[v].from..+f.vals[v].many]: used[a.v] += 1
+		if asked(f.blocks[b].term) != NONE: used[asked(f.blocks[b].term)] += 1
+	// Inner loops come first, and what is in one of those is left to that.
+	var all = loops(s.an, f, s.c, ways)
+	sort_with(edit all, is_smaller)
+	var taken = Bits()
+	for l in all:
+		s.carry_in(f, l, taken, used)
+		taken.join(l.all)
+fn carry_in(edit s: Em, f: Func, l: Loop, taken: Bits, used: u32[]):
+	var here: V[+]
+	var part = table(f.vals.len, false)             // it is only there for a longer sum, and so a part of that
+	var sums: V[+]
+	for b in f.order:
+		if not l.all.has(b) or not runs(s.an, s.c, b): continue
+		here.add_all(f.blocks[b].ins)
+		if taken.has(b): continue
+		for v in f.blocks[b].ins:
+			if not s.is_sum_here(f, v): continue
+			sums.add(v)
+			part[v] = used[v] == 1
+	if sums.len < 2: return
+	let round = cycles(f, here)
+	var inner = table(f.vals.len, false)
+	for v in sums:
+		for x in [f.arg(v, 0), f.arg(v, 1)]: inner[x] = inner[x] or part[x]
+	var within = table(f.vals.len, false)
+	for v in here: within[v] = true
+	for v in sums:
+		if inner[v] or round[v] == NONE: continue
+		var c: Carried
+		var todo: Summand[+] = [Summand(minus: false, v:)]
+		while todo.len > 0:
+			let x = todo.pop()
+			if x.v == v or part[x.v]:
+				let y = s.sum_of(f, x.v) else: continue
+				todo.add(Summand(minus: x.minus != y.minus, v: y.b))
+				todo.add(Summand(minus: x.minus, v: y.a))
+			else if round[x.v] == round[v]: c.old.add(x)
+			else: c.new.add(x)
+		// Something new in every turn, and not just a step.
+		var news = false
+		for x in c.new: news = news or within[x.v] and not s.in_use(x.v).num.is_one_number()
+		if news and c.new.len >= 2 and c.new.len + c.old.len <= 12: s.carries.set(v, c)
+fn is_one_number(n: Num) -> bool: return fine(n.one())
+fn cycles(f: Func, some: V[]) -> u32[+]:                // which of some values lead back to themselves, by value, with a number for all that do so together. Or NONE
+	var inside = table(f.vals.len, false)
+	for v in some: inside[v] = true
+	var round = table(f.vals.len, NONE)
+	var seen = table(f.vals.len, NONE)
+	var low = table(f.vals.len, 0)
+	var next = table(f.vals.len, 0)
+	var stack, path: V[+]
+	var open = table(f.vals.len, false)
+	var many = 0
+	for first in some:
+		if seen[first] != NONE: continue
+		path.add(first)
+		while path.len > 0:
+			let v = path[path.len - 1]
+			if seen[v] == NONE:
+				seen[v] = many
+				low[v] = many
+				many += 1
+				stack.add(v)
+				open[v] = true
+			if next[v] < f.vals[v].many:
+				let x = f.arg(v, next[v])
+				next[v] += 1
+				if not inside[x]: continue
+				if seen[x] == NONE: path.add(x)
+				else if open[x]: low[v] = min(low[v], seen[x])
+				continue
+			path.pop()
+			if path.len > 0: low[path[path.len - 1]] = min(low[path[path.len - 1]], low[v])
+			if low[v] != seen[v]: continue
+			let several = stack[stack.len - 1] != v
+			while open[v]:
+				let x = stack.pop()
+				open[x] = false
+				if several or uses_itself(f, x): round[x] = seen[v]
+	return round
+fn uses_itself(f: Func, v: V) -> bool:
+	for a in f.args[f.vals[v].from..+f.vals[v].many]:
+		if a.v == v: return true
+	return false
+fn sum_all(edit s: Em, l: Summand[]) -> Text:
+	var all: Text[+]
+	for x, i in l:
+		let y = s.ex(x.v)
+		let e = s.conv(y, Rep.I)
+		all.add(s.e([e], " - $") if x.minus else e if i == 0 else s.e([e], " + $"))
+	return s.listed(all, "")
+fn carry(edit s: Em, c: Carried, out: Value) -> Ex:
+	let new = s.sum_all(c.new)
+	let old = s.sum_all(c.old)
+	return int(s.e([new, s.t("" if c.old[0].minus else " + "), old], "(EARLY($)$$)"), no_minus_zero(out.num))

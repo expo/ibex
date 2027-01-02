@@ -1,0 +1,314 @@
+// All names of properties. Two texts with the same characters are one name: `one_name` gives it, so that whoever looks for a property compares places and no characters.
+// The table is a piece of the heap with places of 4 bytes, at least half of them empty, and nothing refers to it but `kept`: `names_swept` tells the collector of its lines, and
+// takes out the names that nobody else has. Numbers from 0 to 4294967294 are keys as they are (`index`), all others have a name.
+use cage
+use kept
+use heap
+use props
+use loop
+use maps
+use objects
+use digits
+use numbers
+use strings
+use runtime
+use names
+use layouts
+
+extern fn ask_first_names(edit m: Cage, more: u32): quiet      // calls `s_names_first` with the texts that came with the program. They lie outside of the cage
+
+inline fn name_in(heap: Heap, at, place: u32) -> u32: return heap.b[u64(at) + u64(place) * 4..+4] as u32      // 0: none
+inline fn set_name(edit heap: Heap, at, place, s: u32): heap.b[u64(at) + u64(place) * 4..+4] as u32 = s
+
+// Where a text stands that has the same characters, or the empty place where it belongs.
+inline fn place_for(heap: Heap, at, mask, s: u32) -> u32:
+	let text = Str(at: s)
+	let own = sought(heap, text)
+	var place = text_hash(heap, text) & mask
+	while true:
+		let a = name_in(heap, at, place)
+		if a == 0 or a == s or is_same_text(heap, text_at(a), text, own): return place
+		place = place +% 1 & mask
+// The same for a text of at most SHORT bytes. It calls nobody, so whoever asks needs hardly any registers of its own. That is nearly every name.
+const SHORT: u32 = 64
+inline fn place_short(heap: Heap, at, mask, s: u32) -> u32:
+	let text = Str(at: s)
+	let own = sought(heap, text)
+	let last = u64(own.n) -% 8                          // where its last 8 bytes begin, if there are more than that
+	let p = u64(chars_at(heap, s))
+	var place = text_hash(heap, text) & mask
+	while true:
+		let a = name_in(heap, at, place)
+		if a == 0 or a == s: return place
+		read k = overread(heap.b[u64(a)..+16] as u64[2])
+		if k[0] == own.head and k[1] == own.first:
+			if own.n <= 8: return place
+			let q = u64(a) + 8                          // a name is no view
+			var i: u64 = 8
+			while i < last and heap.b[p + i..+8] as u64 == heap.b[q + i..+8] as u64: i += 8
+			if i >= last and heap.b[p + last..+8] as u64 == heap.b[q + last..+8] as u64: return place
+		place = place +% 1 & mask
+// The same for one that is in none of them.
+fn put_new(edit heap: Heap, at, mask, s: u32):
+	var place = text_hash(heap, Str(at: s)) & mask
+	while name_in(heap, at, place) != 0: place = place +% 1 & mask
+	set_name(edit heap, at, place, s)
+
+// A table with at least so many places, and all names in it.
+fn lay_names(edit m: Cage, least: u64):
+	let mask = cap_for(least) - 1
+	let to = room(edit m, (u64(mask) + 1) * 4)
+	let from = m.kept.names.at
+	if from != 0:
+		for i in 0..<m.kept.names.mask + 1:
+			let s = name_in(m.h, from, i)
+			if s != 0: put_new(edit m.h, to, mask, s)
+	m.kept.names.at = to
+	m.kept.names.mask = mask
+	m.kept.names.few = 0
+// What every program has: the texts of one character, and those that came with it. No two of them are the same.
+pub fn s_names_first(edit m: Cage, program: u32[], more: u32):
+	let n = program.len + 256
+	lay_names(edit m, (u64(n) + more) * 2)
+	for i in 0..<256: put_new(edit m.h, m.kept.names.at, m.kept.names.mask, char8(i))
+	var hidden: u32 = 0
+	for s in program:
+		if s_private_tail(m, s): hidden += 1            // nobody finds a private name by its text
+		else: put_new(edit m.h, m.kept.names.at, m.kept.names.mask, s)
+	m.kept.names.n = n - hidden
+// Room for so many more names, so that the table stays where it is while the built-in objects are made: between those nothing else may lie.
+pub fn s_names_room(edit m: Cage, more: u32):
+	if m.kept.names.at == 0: return ask_first_names(edit m, more)
+	let least = (u64(m.kept.names.n) + more) * 2
+	if least > m.kept.names.mask: lay_names(edit m, least + 1)
+
+// The one text with these characters that is a name.
+inline fn one_name(edit m: Cage, s: u32) -> u32:
+	if s < m.gc.low: return s                           // what came with the program is one
+	read known = m.h.b[ATOMS +% (s >> 3 & 1023) *% 8..+8] as u32[2]
+	return known[1] if known[0] == s else s_name_far(edit m, s)
+// For whoever has looked there. Most are in the table, so what else can happen lies elsewhere: then this one needs few registers and calls nobody.
+pub fn s_name_far(edit m: Cage, s: u32) -> u32:
+	ships
+	let at = m.kept.names.at
+	if at == 0 or bytes_of(letters(m.h, Str(at: s)).h) > SHORT: return name_long(edit m, s)
+	let place = place_short(m.h, at, m.kept.names.mask, s)
+	let a = name_in(m.h, at, place)
+	if a == 0: return name_new(edit m, s, place)
+	m.h.b[ATOMS +% (s >> 3 & 1023) *% 8..+8] as u32[2] = [s, a]
+	return a
+fn name_long(edit m: Cage, s: u32) -> u32:              // the same for one of any length, and for the first of all
+	ships
+	if m.kept.names.at == 0: ask_first_names(edit m, 256)
+	let place = place_for(m.h, m.kept.names.at, m.kept.names.mask, s)
+	let a = name_in(m.h, m.kept.names.at, place)
+	if a == 0: return name_new(edit m, s, place)
+	m.h.b[ATOMS +% (s >> 3 & 1023) *% 8..+8] as u32[2] = [s, a]
+	return a
+fn name_new(edit m: Cage, s, free: u32) -> u32:         // one that isn't in there. free: where it belongs
+	ships
+	let n = m.kept.names.n
+	var place = free
+	if n >= m.kept.names.mask >> 1 or m.kept.names.few >= 4:       // it is full, or a large one has been nearly empty for a while
+		lay_names(edit m, (u64(n) + 1) * 4)
+		place = place_for(m.h, m.kept.names.at, m.kept.names.mask, s)
+	let a = whole_text(edit m, s)
+	took(edit m, count_of(m, s))
+	set_name(edit m.h, m.kept.names.at, place, a)
+	m.kept.names.n += 1
+	m.h.b[ATOMS +% (s >> 3 & 1023) *% 8..+8] as u32[2] = [s, a]
+	return a
+// The name with these characters. When a program starts the library asks for two thousand of them, and half are there already: for those no text is made.
+fn word_for(edit m: Cage, text: u8[]) -> u32:
+	if text.len -% 1 >= 32: return one_name(edit m, new_text(edit m, text))
+	var b: u8[32]
+	b[0..<text.len] = text
+	return word_in(edit m, b, text.len)
+fn word_in(edit m: Cage, b: u8[32], n: u32) -> u32:     // the same for the first n of 32 bytes, with zeros behind them
+	needs n > 0 and n <= 32
+	if m.kept.names.n >= m.kept.names.mask >> 1: return one_name(edit m, new_text(edit m, b[0..<n]))
+	read w = b[0..+32] as u64[4]
+	let words = (n + 7) >> 3
+	var h: u32 = 0
+	for x in w[0..<words]: h = crc32c(h, x)             // as `text_hash` does
+	let at = m.kept.names.at
+	let mask = m.kept.names.mask
+	var place = h & mask
+	while true:
+		let a = name_in(m.h, at, place)
+		if a == 0: break
+		if word(m.h, a, 0) == u64(n) << 32:
+			var same = true
+			for x, i in w[0..<words]:
+				if x != word(m.h, a, 1 + i): same = false
+			if same: return a
+		place = place +% 1 & mask
+	let r = room(edit m, 8 + u64(words) * 8)
+	m.h.b[r..+8] as u64 = u64(n) << 32
+	for x, i in w[0..<words]: m.h.b[u64(r) + 8 + u64(i) * 8..+8] as u64 = x
+	set_name(edit m.h, at, place, r)
+	m.kept.names.n += 1
+	return r
+fn whole_text(edit m: Cage, s: u32) -> u32:             // no view of another one: a name would keep all of that
+	if s -% SLICES_AT >= SLICES_SIZE: return s
+	let n = count_of(m, s)
+	let r = blank(edit m, n, width(m, s))
+	write_part(edit m, r, 0, width(m, s), s, 0, n)
+	return r
+
+// Called when all is marked that can be reached: forgets the names that nobody has. A name behind such a one moves to where a search finds it, and that is never
+// further on. So each stretch of names without a gap is gone through once, from its start, and nothing is made in the middle of a collection.
+fn names_swept(edit m: Cage):
+	clear(edit m.h.b[ATOMS..+8192])
+	clear(edit m.kept.names.minus)
+	if m.kept.names.at == 0: return
+	use_lines(edit m.gc, m.kept.names.at, (u64(m.kept.names.mask) + 1) * 4)
+	m.kept.names.n -= take_out(edit m.h, m.gc, m.kept.names.at, m.kept.names.mask)
+	m.kept.names.few = min(m.kept.names.few + 1, 4) if m.kept.names.n < m.kept.names.mask >> 5 else 0       // a program that fills it again and again keeps it
+fn take_out(edit heap: Heap, gc: Marks, at, mask: u32) -> u32:        // gives how many have gone
+	var gone = 0
+	var place = 0
+	while name_in(heap, at, place) != 0: place += 1      // at least half of them are empty
+	var gap = false                                     // whether one has gone since the last place that was empty all along
+	for _ in 0..<mask:
+		place = place +% 1 & mask
+		let s = name_in(heap, at, place)
+		if s == 0: gap = false
+		else if not is_marked(gc, s):
+			set_name(edit heap, at, place, 0)
+			gone += 1
+			gap = true
+		else if gap:
+			set_name(edit heap, at, place, 0)
+			put_new(edit heap, at, mask, s)
+	return gone
+
+// ---- values as keys
+
+// The key for a text of any kind.
+inline fn text_name(edit m: Cage, s: u32) -> u64:
+	let key = name_key(m, s)
+	return key if is_index(key) else text_at(one_name(edit m, s))
+fn number_name(edit m: Cage, x: f64) -> u64:
+	if x >= 0 and x < 4294967295.0 and x == trunc(x): return index(u32(x))        // -0 is 0
+	if x < 0 and x >= -256 and x == trunc(x): return small_name(edit m, u32(-x) - 1)
+	return written_name(edit m, x)
+fn written_name(edit m: Cage, x: f64) -> u64:
+	ships
+	return text_at(one_name(edit m, num_text_ref(edit m, x)))
+fn small_name(edit m: Cage, plain i: u32) -> u64:       // of -1 - i. Some programs count down with these, and to write a number takes long
+	needs i < 256
+	if m.kept.names.minus[i] == 0: m.kept.names.minus[i] = at_of(written_name(edit m, -1.0 - f64(i)))
+	return text_at(m.kept.names.minus[i])
+fn name_for(edit m: Cage, x: u64) -> u64 or Thrown:     // ToPropertyKey
+	if is_index(x): return x
+	if number(x): return number_name(edit m, of_bits(x))
+	if is_text(m, x): return text_name(edit m, at_of(x))
+	return try name_of_any(edit m, x)
+fn name_of_any(edit m: Cage, x: u64) -> u64 or Thrown:
+	ships
+	var y = x
+	with m.hold(x): y = try primitive(edit m, x, H_STR)
+	if is_symbol(m, y): return y
+	return text_name(edit m, try to_text(edit m, y))
+inline fn name_known(edit m: Cage, x: u64) -> u64 or Thrown:        // the same for what is no object
+	quiet                                               // so no `toString` of the program is asked
+	return try name_for(edit m, x)
+pub fn s_key_of(edit m: Cage, x: u64) -> u64:           // undefined if something was thrown
+	let key = name_for(edit m, x) else: return UNDEFINED
+	return key
+pub fn s_key_text(edit m: Cage, key: u64) -> u32: return at_of(plain_key(edit m, key))       // and the other way round
+
+// ---- laws
+
+// A table with 16 places, beside the slow and plain way: a list. The names are texts of one and two characters, so many of them want the same place.
+law names_are_found(edit h: Heap, edit gc: Marks, names: u8[], some: u64):
+	let table: u32 = 4096
+	let text: u32 = 8192
+	if names.len > 7: return
+	gc.low = 0
+	clear(edit h.b[table..+64])
+	clear(edit h.b[text..+256])
+	clear(edit gc.marks[0..<64])
+	for c, i in names:                                  // each a text of its own, also if there are two alike
+		h.b[text + i * 16..+4] as u32 = 0
+		h.b[text + i * 16 + 4..+4] as u32 = 1 + (u32(c) & 1)
+		h.b[text + i * 16 + 8] = 97 + (c >> 1 & 7)
+		if c & 1 != 0: h.b[text + i * 16 + 9] = 98
+	var first: u32[8]                                   // for each the first that is the same
+	for c, i in names:
+		first[i] = i
+		for d, j in names[0..<i]:
+			if d & 15 == c & 15 and first[i] == i: first[i] = j
+		let place = place_for(h, table, 15, text + i * 16)
+		let a = name_in(h, table, place)
+		assert a == (0 if first[i] == i else text + first[i] * 16)
+		if a == 0: set_name(edit h, table, place, text + i * 16)
+	var gone = 0
+	for i in 0..<names.len:
+		let r = text + i * 16
+		if some >> i & 1 != 0: gc.marks[r >> 9] |= u64(1) << (r >> 3 & 63)
+		else if first[i] == i: gone += 1
+	assert take_out(edit h, gc, table, 15) == gone
+	for i in 0..<names.len:
+		let there = first[i] == i and some >> i & 1 != 0
+		let a = name_in(h, table, place_for(h, table, 15, text + i * 16))
+		if there: assert a == text + i * 16
+		else if first[i] == i: assert a == 0
+
+// The search for short names finds the same place as the one for all. words: how long each is, up to 32, and where it has another character than the others.
+law short_as_long(edit h: Heap, words: u16[]):
+	let table: u32 = 4096
+	let text: u32 = 8192
+	if words.len > 7: return
+	clear(edit h.b[table..+64])
+	clear(edit h.b[text..+512])
+	for w, i in words:
+		let r = text + i * 64
+		let n = 1 + (u32(w) & 31)
+		h.b[r + 4..+4] as u32 = n
+		for j in 0..<n: h.b[r + 8 + j] = 97
+		h.b[r + 8 + u32(w >> 5 & 31) % n] = 97 + u8(w >> 10 & 1)
+		let place = place_short(h, table, 15, r)
+		assert place == place_for(h, table, 15, r)
+		for k in 0..<i:                                 // and it is found exactly if there is one like it
+			let o = text + k * 64
+			if h.b[o + 4..+36] == h.b[r + 4..+36]: assert name_in(h, table, place) != 0
+		if name_in(h, table, place) == 0: set_name(edit h, table, place, r)
+		else: assert h.b[name_in(h, table, place)..+40] == h.b[r..+40]
+
+// A number, its text, and another text with the same characters are one key: also the second time, for those that `minus` remembers, and after others have come in between.
+law a_number_has_one_name(edit m: Cage, xs: u64[], small: i16[]):
+	if xs.len > 6 or small.len > 6: return
+	clear(edit m.h.b[32768..+131072])
+	clear(edit m.h.b[ATOMS..+8192])
+	edit run = m.h.b[RUN..+248] as Run
+	run.top = 32768
+	run.end = 163840
+	run.fuel = 1 << 40
+	m.gc.low = 8192
+	clear(edit m.kept.names.minus)
+	m.kept.names.at = 0
+	m.kept.names.n = 0
+	lay_names(edit m, 8)                                // it has to grow on the way
+	var all: f64[+]
+	for x in xs:
+		all.add(of_bits(x))
+		all.add(trunc(of_bits(x)))
+	for i in small:
+		all.add(f64(i))
+		all.add(f64(i) / 16)
+		all.add(4294967295.0 + f64(i))
+	var keys: u64[+]
+	for x in all:
+		if is_nan(x) or not is_finite(x): return        // their texts came with the program
+		var d: u8[64] = unset
+		let n = s_num_text(x, edit d)
+		let key = number_name(edit m, x)
+		keys.add(key)
+		if n > 1: assert text_name(edit m, new_text_short(edit m, d[0..<n])) == key       // those of one character came with it, too
+		assert is_index(key) == (x >= 0 and x < 4294967295.0 and x == trunc(x))
+	for x, i in all:
+		assert number_name(edit m, x) == keys[i]
+		for y, j in all: assert (x == y) == (keys[i] == keys[j])
+	assert m.kept.names.n <= m.kept.names.mask / 2 + 1

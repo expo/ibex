@@ -1,0 +1,543 @@
+// Calls, and what is put together out of the properties and elements of something else.
+use say_conv
+use say_hand
+use say_calls
+use say
+use both
+use body
+use work
+use map
+use text
+use ir
+use names
+use number
+use value
+use sets
+use found
+use an
+use asked
+use apply
+use calls
+use classes
+use image
+use laid
+use em
+use conv
+use fields
+use going
+use live
+use plans
+use fits
+use hand
+use gc
+use lent
+use builtins
+
+fn node(s: Em) -> u32: return s.c * 2 + u32(s.solid) // this copy of the current function, in the graph of calls
+fn signature(edit s: Em, p: Program, c: C) -> Text:
+	var l: Text[+]
+	let f = s.an.copies[c].f
+	if s.laid.env[f]: l.add(s.t("u32 env"))
+	for x in s.taken_by(c):
+		if x.rep != Rep.Z: l.add(s.e([s.ctype(x.rep), x.e], "$ $"))
+	let rest = s.rep(s.an.copies[c].rest)
+	if rest != Rep.Z and not takes_rest(s.an.copies[c]): l.add(s.e([s.ctype(rest)], "$ rest"))
+	if s.counts[f]: l.add(s.t("i64 argc"))
+	// One long function that takes in others because it is the only one that calls them can keep the C compiler busy for minutes.
+	let begun = begun(s.an, p.funcs[f], f)
+	let apart = p.funcs[f].vals.len > 400 and begun != NONE and begun < 5000
+	let gives = s.ctype(s.rep(s.an.copies[c].gives))
+	return s.e([s.t("__attribute__((noinline)) " if apart else ""), gives, s.t("fn" if s.solid else "so"), n(c), s.listed(l, ", ") if l.len > 0 else s.t("void")], "static $$ $$($)")
+
+// ---- errors
+
+fn leave_for(edit s: Em, what: u8[]):                       // hands over to the interpreter, which does the current operation from its start
+	if s.say.speaks: return s.say_leave()
+	s.again = true
+	s.w([n(s.cur), s.t(what)], "goto h$; // $")
+fn no_call(edit s: Em, callee: Ex[]):                   // the error for something that is no function
+	if callee.len == 0: return s.leave_for("not a function")
+	let e = s.conv(callee[0], Rep.V)
+	s.leaves = true
+	s.w([n(s.line), e], "{ no_call($, $); goto out; }")
+
+// ---- one copy of a function
+
+fn one_call(edit s: Em, p: Program, c: C, env: Text, this: Ex, args, spread: Ex[], to: Text, out: Value):
+	let f = s.an.copies[c].f
+	if p.funcs[f].sort & GEN != 0: return s.leave_for("call of a generator") // only the interpreter makes one
+	var l: Text[+]
+	if s.laid.env[f]: l.add(env)
+	let r = s.rep(s.an.copies[c].this)
+	if r != Rep.Z: l.add(s.conv(this, r))
+	// Only an array has its elements at places that are known here. A text has pairs in it, and a set or map can have gaps.
+	if spread.len > 0 and s.takes_more(c, args.len):
+		for h in s.kinds(spread[0].is):
+			if s.goes(h) != Goes.Elems: return s.fail("something else than an array spread over parameters")
+	for a, i in copy(s.an.copies[c].params):
+		let rep = s.rep(a)
+		if rep == Rep.Z: continue
+		if i < args.len: l.add(s.conv(args[i], rep))
+		else if spread.len == 0: l.add(s.const_as(prim(UNDEF), rep))
+		else: l.add(s.from_list(spread[0], i - args.len, a, rep))
+	if s.rep(s.an.copies[c].rest) != Rep.Z and not takes_rest(s.an.copies[c]): l.add(s.rest_for(p, c, args, spread))
+	if s.counts[f]: l.add(n(args.len))
+	s.write_call(c, s.listed(l, ", "), to, out)
+fn takes_more(s: Em, c: C, n: u32) -> bool:             // does it use a parameter behind the first n?
+	for a, i in s.an.copies[c].params:
+		if i >= n and s.rep(a) != Rep.Z: return true
+	return false
+fn from_list(edit s: Em, list: Ex, i: u32, a: Value, rep: Rep) -> Text: // element i of what is spread, for a parameter
+	let t = s.tmp()
+	let r = s.conv(list, Rep.R)
+	let no = s.const_as(prim(UNDEF), rep)
+	if s.say.speaks:
+		s.say_def(t, rep, no)
+		s.say.out.add(Say.If(s.e([r, n(i)], "(len(m.h, $) > $)")))
+	else: s.w([s.ctype(rep), t, no, n(i), r], "$ $ = $; if ($ < LEN($)) {")
+	s.pick_elem(list.is, r, n(i), a.without(UNDEF), rep, t)
+	s.done()
+	return t
+fn pick_elem(edit s: Em, list: Value, r, i: Text, a: Value, rep: Rep, to: Text): // puts element i, which is there, into a variable
+	let l = s.kinds(list)
+	var keys: ElemKey[+]
+	for h in l: keys.add(s.elem_key(h))
+	let g = s.cases(r, l, keys)
+	for h, j in l:
+		if not s.case(g, j): continue
+		let x = s.elem(h, r, i, a)
+		let e = s.conv(x, rep)
+		s.set_to(to, rep, e)
+		s.case_end(g)
+	s.cases_end(g)
+fn rest_for(edit s: Em, p: Program, c: C, args, spread: Ex[]) -> Text: // the list for `...rest`. A general copy takes the values as the interpreter has them
+	let rest = s.an.copies[c].rest
+	let o = s.an.at(rest, 0)
+	let general = s.an.is_any(rest)
+	let m = Mem.V if general else s.laid.elems[o].mem
+	let first = s.an.copies[c].params.len
+	let many = args.len - min(first, args.len)
+	let t = s.tmp()
+	let there = s.lent(p, c, o + KIND0, m, args[first..<args.len]) if spread.len == 0 and many > 0 and not general else NONE
+	if there != NONE and s.say.speaks: return n(there)
+	if there != NONE: s.w([t, n(there)], "u32 $ = $u;")
+	else if general: s.set_up(t, Rep.R, s.two([n(many)], "list_new($)", "rt_list(edit m, $)"))
+	else: s.set_up(t, Rep.R, s.two([n(o + KIND0), n(many), n(size_of(m))], "arr_new($, 0, $, $)", "rt_arr(edit m, $, 0, $, $)"))
+	if there == NONE:
+		for x in args[args.len - many..<args.len]: s.push(t, m, x)
+	if spread.len > 0: s.push_all(p, t, m, spread[0], first - min(first, args.len))
+	return s.two([t], "REF($)", "(TAGR | $)") if general else t
+fn push_all(edit s: Em, p: Program, r: Text, m: Mem, from_list: Ex, from: u32):
+	let x = s.hold(from_list)
+	var g = s.going(p, x, from)
+	while s.next_elem(edit g): s.push(r, m, g.e)
+fn write_call(edit s: Em, c: C, args, to: Text, out: Value):
+	let firm = s.firm[c]
+	let up = s.an.copies[s.c].general and s.closer[c].len > 0
+	let ret = s.gives[c] if up else s.an.copies[c].gives
+	if up and not s.hand.ups[c]:
+		s.hand.ups[c] = true
+		s.protos([s.up_head(c)], "$;\n")
+	let call = s.e([s.t("up" if up else "so" if not firm else "fn" if s.solid else "sw"), n(c), args], "$$($)")
+	let r = s.rep(ret)
+	let there = s.rep(out) != Rep.Z and to != Text.None
+	if r == Rep.Z: s.w([call], "$;")
+	else if not there: s.w([call], "(void)$;")
+	else: s.w([to, s.conv(Ex(e: call, rep: r, is: ret), s.rep(out))], "$ = $;")
+	if r == Rep.Z and there and not ret.is_none(): s.w([to, s.const_as(ret, s.rep(out))], "$ = $;")
+	s.after_call(c, up, firm, ret, to if there else Text.None, out)
+	s.note_call(c, up)
+fn after_call(edit s: Em, c: C, up, firm: bool, ret: Value, to: Text, out: Value): // it can come back without having ended
+	if s.unwound == Text.None: s.called = true
+	let on = s.e([n(s.cur)], "a$") if s.unwound == Text.None else s.unwound
+	var l: Text[+] = [s.can_leave(c)]
+	if up:
+		for x in copy(s.closer[c]): l.add(s.e([n(x), n(x)], "U$ || W$") if s.firm[x] else s.e([n(x)], "W$"))
+	s.w([s.listed(l, " || "), on], "if (($) && UNWINDING) goto $;")
+	if s.solid and not firm and not ret.is_none():
+		// The other sort of copy goes on after an object has taken another form.
+		var e = s.t("TAGR")
+		if to != Text.None: e = s.conv(Ex(e: to, rep: s.rep(out), is: out), Rep.V)
+		else if fine(ret.constant()): e = s.const_as(ret, Rep.V)
+		s.w([n(c), e, on], "if (W$ && UNLIKELY(X.cracked)) { X.result = $; X.unwind = 3; goto $; }")
+	if ret.is_none(): s.line("__builtin_trap();")
+fn note_call(edit s: Em, c: C, up: bool):               // in the graph of calls
+	let at = s.node()
+	if s.firm[c]: s.calls[at].set(c * 2 + 1)
+	if not s.firm[c] or not s.solid: s.calls[at].set(c * 2)
+	if not up: return
+	for x in s.closer[c]:
+		s.calls[at].set(x * 2)
+		if s.firm[x]: s.calls[at].set(x * 2 + 1)
+fn can_leave(edit s: Em, c: C) -> Text:                 // whether it can come back without having ended, as C
+	if not s.firm[c]: return s.e([n(c)], "W$")
+	return s.e([n(c)], "U$") if s.solid else s.e([n(c), n(c)], "U$ || W$")
+fn up_head(edit s: Em, c: C) -> Text:                   // the C function that first tries copies that expect more than this general one
+	var l: Text[+]
+	if s.laid.env[s.an.copies[c].f]: l.add(s.t("u32 env"))
+	for x in s.taken_by(c):
+		if x.rep != Rep.Z: l.add(s.e([s.ctype(x.rep), x.e], "$ $"))
+	return s.e([s.ctype(s.rep(s.gives[c])), n(c), s.listed(l, ", ") if l.len > 0 else s.t("void")], "static $ up$($)")
+// Nothing counts on a global that is also set where the training run did not get to: the first time that happens, all of the program would have to go on in the copies that check everything.
+fn find_doubtful(edit s: Em, p: Program):
+	if not s.an.notes.some: return
+	for f, i in p.funcs:
+		for block, b in f.blocks:
+			for v in block.ins:
+				let GSet(g, unset) = f.vals[v].op else: continue
+				var known = s.is_live(i)
+				for c in s.an.copies_of[i]:
+					if not s.ran[c]: continue
+					let at = s.an.copies[c].at
+					let said = s.an.said[at + v]
+					known = known and s.runs_block(c, b) and not s.an.vals[at + f.arg(v, 0)].is_none() and said.error == 0 and said.ask == 0
+				if not known: s.shaky.globals[g] = true
+
+// ---- one of several functions
+
+// What a value can be. callee: what is called, or nothing if that is known and needs no look. spread: a list with more arguments, or nothing
+fn call(edit s: Em, p: Program, to: Target[], callee: Ex[], this: Ex, args, spread: Ex[], out: Value) -> Ex:
+	if s.say.speaks:
+		let said = s.say_call(p, to, callee, this, args, spread, out) else: s.no_ex()
+		return said
+	let rep = s.rep(out)
+	let t = s.tmp() if rep != Rep.Z else Text.None
+	if rep != Rep.Z: s.w([s.ctype(rep), t], "$ $ = 0;")
+	let env = s.conv(callee[0], Rep.R) if callee.len > 0 and callee[0].rep != Rep.Z else s.t("0")
+	var odd = false
+	for x in callee:
+		if x.is.bits & ~NULLISH != 0 and x.rep == Rep.V:
+			s.w([x.e, x.e], "if ($ < TAGR || $ >= TAGB)")
+			s.no_call(callee)
+		if x.is.bits != 0 and x.rep != Rep.Z:
+			s.w([env], "if ($ < 2)")
+			s.no_call(callee)
+		if x.is.bits != 0 and x.rep == Rep.Z or to.len == 0: s.no_call(callee)
+		odd = s.is_odd(x.is, to)
+	let many = to.len > 1 or odd and to.len > 0
+	let g = s.told_apart(to)
+	if many: s.w([env], "switch ($) {" if g.single else "switch (HDR($)) {")
+	for x, i in to:
+		if many: s.w([n(g.at[i])], "case $: {")
+		s.call_target(p, x, env, this, args, spread, t, out)
+		if many: s.line("break; }")
+	if many:
+		s.line("default:")
+		if odd: s.no_call(callee)
+		else: s.line("__builtin_unreachable();")
+		s.line("}")
+	return known(out) if rep == Rep.Z else Ex(e: t, rep:, is: out)
+record Apart:                                           // how one can tell which of some functions it is: by where it lies, or by its header
+	single: bool
+	at: u32[+]
+fn told_apart(edit s: Em, to: Target[]) -> Apart:
+	// A function that holds nothing is there once, so that the C compiler can tell from where it comes from which one it is.
+	var g = Apart(single: true)
+	for x in to: g.single = g.single and s.an.sort_of(x.obj) == Sort.Func and not s.laid.env[s.an.kind(x.obj).n]
+	for x in to: g.at.add(s.obj_const(x.obj) if g.single else x.obj + KIND0)
+	return g
+fn is_odd(s: Em, a: Value, to: Target[]) -> bool:       // can it be something else than one of these functions?
+	if a.may(STR): return true
+	for i in 0..<s.an.many(a):
+		if not is_target(to, s.an.at(a, i)): return true
+	return false
+fn is_target(to: Target[], o: O) -> bool:
+	for x in to:
+		if x.obj == o: return true
+	return false
+fn differing(s: Em, x: Target, many: u32) -> u32[+]:    // which of the arguments have to be integers for the fast copy. Copies that turned out to be for the same kinds of arguments need no test
+	var l: u32[+]
+	if x.fast == NONE: return l
+	for i in 0..<min(many, s.an.copies[x.fast].params.len):
+		if s.an.copies[x.fast].key[i] != s.an.copies[x.copy].key[i]: l.add(i)
+	return l
+fn call_target(edit s: Em, p: Program, x: Target, env: Text, this: Ex, args, spread: Ex[], to: Text, out: Value):
+	var tests: Text[+]
+	for i in s.differing(x, args.len): tests.add(s.e([s.conv(args[i], Rep.D)], "is_i32($)"))
+	if tests.len == 0: return s.one_call(p, x.copy, env, this, args, spread, to, out)
+	s.w([s.listed(tests, " && ")], "if (LIKELY($)) {")
+	s.one_call(p, x.fast, env, this, args, spread, to, out)
+	s.line("} else {")
+	s.one_call(p, x.copy, env, this, args, spread, to, out)
+	s.line("}")
+fn targets_by(s: Em, k: u32, o: O) -> Target[+]:        // the function of the program that the call k does for this kind of object, if there is one
+	let to = s.by_of(k, o) else: return []
+	return [to]
+
+// ---- built-in functions
+
+record MethodOf:                                          // what a method that is built in belongs to
+	sorts: u32
+	text, known: bool
+fn method_owner(name: u8[]) -> MethodOf:
+	let i = index_of(name, ".prototype.") else: return MethodOf(sorts: 0, text: false, known: false)
+	read type = name[0..<i]
+	if type == "Array": return MethodOf(sorts: ARRS, text: false, known: true)
+	if type == "TypedArray": return MethodOf(sorts: TAS, text: false, known: true)
+	if type == "Map": return MethodOf(sorts: MAPS, text: false, known: true)
+	if type == "Set": return MethodOf(sorts: SETS, text: false, known: true)
+	if type == "Iterator": return MethodOf(sorts: ITS, text: false, known: true)
+	if type == "String": return MethodOf(sorts: 0, text: true, known: true)
+	return MethodOf(sorts: 0, text: false, known: false)
+// What a built-in method is called on. The function came from there, so it says what kind of thing that is, unless an object of the program can have brought it along:
+// `o.slice = Array.prototype.slice`.
+fn receiver(edit s: Em, p: Program, b: Built, this: Ex, v: V) -> Ex:
+	if b.this == this.is: return this
+	let o = s.an.find(made(Sort.Native, b.name, 0))
+	read f = p.funcs[s.f]
+	// The name that it was read by, if that was from the same value.
+	var by = NONE
+	if f.vals[v].op == Op.Call:
+		let g = first_value(f, f.arg(v, 0))
+		match f.vals[g].op:
+			Get(name):
+				if first_value(f, f.arg(g, 0)) == first_value(f, f.arg(v, 1)): by = name
+			_: pass
+	var brought = false
+	for i in 0..<s.an.many(this.is):
+		let q = s.an.at(this.is, i)
+		brought = brought or not s.an.holds(b.this, q) and can_hold(p, s.an, q, o, by)
+	if brought:
+		let owner = method_owner(s.an.names.texts.entries[b.name].key)
+		if not owner.known:
+			s.leave_for("built-in method that another object can have brought along")
+			return known(none())
+		let good = s.an.picked(this.is, owner.sorts)
+		return s.only_these(this, STR if owner.text else 0, good, "built-in method that another object brought along")
+	let r = s.rep(b.this)
+	return known(b.this) if r == Rep.Z else Ex(e: s.conv(this, r), rep: r, is: b.this)
+fn any_call(edit s: Em, p: Program, v: V, k: Call, callee, this: Ex, args, spread: Ex[], same: bool, out: Value) -> Ex: // to one of several functions, some of them built in
+	for b in k.natives:
+		if not same and narrow(edit s.an, copy(s.an.names.texts.entries[b.name].key), this.is) != this.is:
+			s.fail("built-in method called on something it was not taken from")
+			return undef()
+	if callee.rep == Rep.Z and k.targets.len == 0 and k.natives.len == 1:
+		let t = s.receiver(p, k.natives[0], this, v)
+		if t.is.is_none() and not this.is.is_none(): return known(none())
+		return s.native(s.an.names.text_of(k.natives[0].name), v, t, args, spread, k.natives[0], out, p)
+	let rep = s.rep(out)
+	let to = s.tmp() if rep != Rep.Z else Text.None
+	if rep != Rep.Z: s.set_up(to, rep, s.say_const(none(), rep) if s.say.speaks else n(0))
+	let c = s.conv(callee, Rep.V)
+	for b in k.natives:
+		let w = s.obj_const(s.an.find(made(Sort.Native, b.name, 0)))
+		s.if_so([c, n(w)], "if ($ == (TAGR | $)) {", "($ == TAGR | $)")
+		s.any_native(p, v, b, this, args, spread, to, rep)
+		if s.say.speaks: s.say_else()
+		else: s.line("} else")
+	if not s.say.speaks: s.line("{")
+	if k.targets.len == 0: s.leave_for("not a function")
+	else:
+		// Built-in functions are done with, and what is left has to be a function of the program.
+		let x = s.call(p, k.targets, [callee], this, args, spread, out)
+		if rep != Rep.Z: s.set_to(to, rep, s.conv(x, rep))
+	if s.say.speaks:
+		for _ in k.natives: s.done()
+	else: s.line("}")
+	return known(out) if rep == Rep.Z else Ex(e: to, rep:, is: out)
+fn any_native(edit s: Em, p: Program, v: V, b: Built, this: Ex, args, spread: Ex[], to: Text, rep: Rep):
+	if b.bad != 0:
+		var why = copy(s.an.says.entries[b.bad].key)
+		for edit c in why:
+			if c == '"': c = '\''
+		return s.leave_for(why)
+	let t = s.receiver(p, b, this, v)
+	if t.is.is_none() and not this.is.is_none(): return
+	let x = s.native(s.an.names.text_of(b.name), v, t, args, spread, b, b.out, p)
+	if rep != Rep.Z and not b.out.is_none(): s.set_to(to, rep, s.conv(x, rep))
+	if b.out.is_none(): s.leave_for("call that was not expected to return")
+
+// ---- going through the properties of records, one kind at a time
+//
+//	var g = s.parts_of(x)
+//	while s.next_part(edit g): … g.name, g.x, and g.absent if it may be missing
+
+record Parts:
+	r: Text
+	is: Value
+	heads: u32[+]
+	of: Cases
+	at: u32                                         // the kind that is being written
+	open: bool
+	next: u32                                       // the property that comes next
+	ranked: bool                                    // the order is another one for each object, so a loop goes through them as they come
+	name: Name
+	x: Ex
+	absent: bool
+fn parts_of(edit s: Em, x: Ex) -> Parts:
+	s.shut(x.is)
+	let r = s.conv(x, Rep.R)
+	if x.is.may(NULLISH): s.if_so([r], "if ($ > 1) {", "($ > 1)")
+	var l = s.heads(x.is)
+	var of = s.cases(r, l, l)
+	var g = Parts(r:, is: x.is, of: take(edit of), at: 0, open: false, next: 0, ranked: false, name: 0, x: undef(), absent: false)
+	g.heads = take(edit l)
+	return g
+fn next_part(edit s: Em, edit g: Parts) -> bool:
+	while true:
+		if g.open and g.ranked and g.next > 0: s.does_end("break; }")
+		if not g.open:
+			if g.at == g.heads.len:
+				s.cases_end(g.of)
+				if g.is.may(NULLISH): s.done()
+				return false
+			s.case(g.of, g.at)
+			g.open = true
+			g.next = 0
+			g.ranked = s.an.objs[g.heads[g.at] - KIND0].ranked()
+			if g.ranked:
+				let o = s.tmp()
+				let i = s.tmp()
+				if s.say.speaks:
+					s.say.out.add(Say.For(i, s.e([g.r], "0..<rt_ordered(m, $)")))
+					s.say.out.add(Say.Match(s.e([i], "rt_nth(m, i64($))")))
+				else: s.w([o, n(s.an.objs[g.heads[g.at] - KIND0].props.entries.len), i, i, g.r, o, i, i, i, o, i], "u8 $[$]; for (u32 $ = 0, $n = in_order($, $); $ < $n; $++) switch ($[$]) {")
+		let o = g.heads[g.at] - KIND0
+		if g.next == s.an.objs[o].props.entries.len:
+			if g.ranked:
+				if s.say.speaks:
+					s.say.out.add(Say.Arm(s.t("_")))
+					for _ in 0..<2: s.say.out.add(Say.End)
+				s.done()
+			s.case_end(g.of)
+			g.open = false
+			g.at += 1
+			continue
+		let i = g.next
+		g.next += 1
+		let a = s.an.objs[o].props.entries[i].value
+		g.name = s.an.objs[o].props.entries[i].key
+		g.absent = a.absent and not g.ranked
+		let is = a.is.with(UNDEF) if g.absent else a.is
+		let f = s.laid.fields[s.laid.at[o] + i]
+		g.x = known_prop(is) if f.mem == Mem.Z else Ex(e: s.field_at(g.r, f), rep: rep_in(f.mem), is:)
+		if g.ranked:
+			if s.say.speaks: s.say.out.add(Say.Arm(n(i)))
+			else: s.w([n(i)], "case $: {")
+		return true
+fn is_secret(s: Em, name: Name) -> bool: return s.an.names.marked(name, SECRET)
+
+// ---- object literals
+
+record PartOf:                                           // a part of one: a name that is known, or a name that has to be made, or all that another object has
+	name: Name                                      // or NONE
+	key: Ex[+]                                      // or nothing
+	x: Ex
+fn parts_in(edit s: Em, f: Func, v: V) -> PartOf[+]:
+	var l: PartOf[+]
+	let from = f.vals[v].from
+	for i in from..<from + f.vals[v].many:
+		let a = f.args[i]
+		if a.how == How.Key or a.how == How.Naming: continue // the name of the next one
+		let x = s.ex(a.v)
+		if a.with != NONE:
+			l.add(PartOf(name: a.with, x:))
+			continue
+		let named = i > from and (f.args[i - 1].how == How.Key or f.args[i - 1].how == How.Naming)
+		if a.how == How.Spread or not named:
+			l.add(PartOf(name: NONE, x:))
+			continue
+		// A name that is only known from the analysis is as good as one in the program.
+		let k = s.ex(f.args[i - 1].v)
+		if k.is.text != NONE and k.is.only(STR): l.add(PartOf(name: k.is.text, x:))
+		else: l.add(PartOf(name: NONE, key: [k], x:))
+	return l
+fn comes_again(s: Em, l: PartOf[], name: Name) -> bool:  // does one of these set the same property for sure?
+	for a in l:
+		if a.name == name: return true
+		if a.name != NONE or a.x.is.bits != 0 or a.x.is.objs == 0: continue
+		var all = true
+		for i in 0..<s.an.many(a.x.is):
+			let o = s.an.at(a.x.is, i)
+			let at = s.an.prop(o, name)
+			all = all and at != NONE and not s.an.prop_is(o, at).absent
+		if all: return true
+	return false
+fn put_part(edit s: Em, t: Text, o: O, name: Name, x: Ex, again: bool):
+	if not again: return s.store(t, o, name, x)
+	let f = s.field_there(o, name) else: return
+	s.note_rank(t, f)
+fn literal(edit s: Em, p: Program, o: O, parts: PartOf[]) -> Ex:
+	if s.an.objs[o].general: return s.dictionary(p, o, parts)
+	let t = s.make(o)
+	for a, i in parts:
+		read rest = parts[i + 1..<parts.len]
+		if a.name != NONE:
+			s.put_part(t, o, a.name, a.x, s.comes_again(rest, a.name))
+			continue
+		if a.x.is.objs == 0: continue
+		let x = s.only_these(a.x, NULLISH, s.listable(a.x.is), "spread of this kind of object")
+		var g = s.parts_of(x)
+		while s.next_part(edit g):
+			if s.is_secret(g.name): continue
+			var y = g.x
+			if g.absent:
+				s.if_so([s.conv(y, Rep.V)], "if ($ != UNDEFV) {", "($ != UNDEFV)")
+				y.is = y.is.without(UNDEF)
+			s.put_part(t, o, g.name, y, s.comes_again(rest, g.name))
+			if g.absent: s.done()
+	return Ex(e: t, rep: Rep.R, is: s.an.of(o))
+fn dictionary(edit s: Em, p: Program, o: O, parts: PartOf[]) -> Ex:
+	let t = s.tmp()
+	// Names that come first are put in place at once, unless they are numbers.
+	var first = 0
+	var plain = true
+	while first < parts.len and parts[first].name != NONE:
+		for a in parts[0..<first]: plain = plain and a.name != parts[first].name
+		read name = s.an.names.texts.entries[parts[first].name].key
+		plain = plain and not (name.len > 0 and name[0] >= '0' and name[0] <= '9')
+		first += 1
+	if not plain: first = 0
+	let room = n(8 if first >= 4 else 4)
+	s.set_up(t, Rep.R, s.two([s.t("dict_new" if first == 0 else "map_new") if not s.say.speaks else s.t("dict" if first == 0 else "map"), n(o + KIND0), room], "$($, $)", "rt_$(edit m, $, $)"))
+	var had: u32 = 0                                // what dict_add() would have noted down for these names
+	for a, i in parts:
+		if a.name != NONE:
+			let c = s.str_const(a.name)
+			let e = s.conv(a.x, Rep.V)
+			if first > 8 or i >= first:
+				s.does([t, n(c), e], "dict_set($, $u, $);", "rt_dict_set(edit m, $, $, $)")
+				continue
+			if s.say.speaks:
+				s.say_line([t, n(32 + i * 16), n(c)], "put64(edit m.h, $, $, TAGR | $)")
+				s.say_line([t, n(40 + i * 16), e], "put64(edit m.h, $, $, $)")
+			else: s.w([t, n(i), n(c), t, n(i), e], "ENT($)[$].key = TAGR | $; ENT($)[$].val = $;")
+			had |= 1 << (c >> 3 & 31)
+			if i + 1 == first:
+				if s.say.speaks: s.say_line([t, n(first), n(had)], "has_names(edit m, $, $, $)")
+				else: s.w([t, t, n(first), t, n(had)], "LEN($) = MAP($)->live = $; MAP($)->proto = $u;")
+		else if a.key.len > 0:
+			let k = s.key_text(a.key[0])
+			s.does([t, k, s.conv(a.x, Rep.V)], "dict_set($, $, $);", "rt_dict_set(edit m, $, $, $)")
+		else: s.copy_into(t, a.x)
+	return Ex(e: t, rep: Rep.R, is: s.an.of(o))
+fn copy_into(edit s: Em, t: Text, given: Ex):           // copies the properties of an object, undefined or null into a dictionary
+	if given.is.objs == 0: return
+	let x = s.only_these(given, NULLISH, s.listable(given.is), "spread of this kind of object")
+	let r = s.conv(x, Rep.R)
+	if x.is.may(NULLISH): s.if_so([r], "if ($ > 1) {", "($ > 1)")
+	var dicts, rest: O[+]
+	for i in 0..<s.an.many(x.is):
+		let o = s.an.at(x.is, i)
+		if s.an.objs[o].is_dict(): dicts.add(o)
+		else: rest.add(o)
+	if dicts.len > 0:
+		let i = s.tmp()
+		if rest.len > 0:
+			var l: Text[+]
+			for o in dicts: l.add(s.two([r, n(o + KIND0)], "HDR($) == $", "hdr(m.h, $) == $"))
+			s.if_so([s.listed(l, " or " if s.say.speaks else " || ")], "if ($) {", "($)")
+		if s.say.speaks: s.say_line([t, r], "rt_dict_from(edit m, $, $)")
+		else: s.w([t, r, i, r, i, r, i, r, i, r, i, t, r, i, t, t, r, i], "if (!dict_all($, $)) for (i64 $ = map_next($, 0); $ < LEN($); $ = map_next($, $ + 1)) { u64 k_ = ENT($)[$].key; if (LIKELY(HDR((u32)k_) < 2)) dict_set($, (u32)k_, ENT($)[$].val); else map_put($, map_find($, k_), k_, ENT($)[$].val); }")
+		if rest.len > 0: s.or_else()
+	if rest.len > 0:
+		var g = s.parts_of(Ex(e: r, rep: Rep.R, is: s.an.these(rest)))
+		while s.next_part(edit g):
+			if s.is_secret(g.name): continue
+			let c = s.str_const(g.name)
+			let e = s.conv(g.x, Rep.V)
+			if g.absent: s.if_so([e], "if ($ != UNDEFV)", "($ != UNDEFV)")
+			s.does([t, n(c), e], "dict_set($, $u, $);", "rt_dict_set(edit m, $, $, $)")
+			if g.absent and s.say.speaks: s.done()
+		if dicts.len > 0: s.done()
+	if x.is.may(NULLISH): s.done()

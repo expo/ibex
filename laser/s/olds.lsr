@@ -1,0 +1,189 @@
+// For a training run: functions that a program uses as classes, with `new` and a prototype that it fills. The compiler makes a class of one if it always was the same function with the
+// same prototype, and says what stands on that prototype: a line `proto` for each.
+//
+// Which functions could be one the compiler knows (`Class`, whose_proto `ctor` is no class in the source). What happens to one is noted until something is not as a class has it: then it is `bad`.
+use map
+use text
+use cage
+use kept
+use heap
+use dict
+use props
+use names
+use loop
+use objects
+use classes
+use layouts
+use runtime
+use lines
+
+record Old:
+	plain f, plain proto: u32                       // the function, and its prototype when the first object was made
+	plain up: u32                                   // which one it extends, or NONE
+	old, bad: bool                                  // old: it is such a function at all, and no class of the source
+	_: u16
+	plain was: Ent[+]                               // what stood on the prototype then
+record Classes:
+	plain by: u32[+]                                // for each function of the program which class it is the constructor of, or NONE
+	of: Old[+]                                      // each class of the program
+	protos: Map[u32, u32]                           // which class has this prototype: of these, and of those of the source that were seen as a value
+
+fn begin_classes(edit m: Cage, edit k: Classes):
+	k.by.add_many(m.kept.layouts.functions, NONE)
+	for c in 0..<m.kept.layouts.n_classes:
+		let f = class_there(m, c).ctor
+		let old = fn_at(m, f).sort & S_CLASS == 0
+		k.of.add(Old(f: 0, proto: 0, up: NONE, old:, bad: false))
+		if k.by[f] == NONE: k.by[f] = c
+// Which function that is used as a class this could be, or NONE.
+inline fn old_class(k: Classes, f: u32) -> plain u32:
+	if f >= k.by.len or k.by[f] == NONE: return NONE    // `by` is empty until the program begins
+	return k.by[f] if k.of[k.by[f]].old else NONE
+// The prototype that it has now, or 0 if that isn't an ordinary object.
+fn proto_now(edit m: Cage, k: Classes, c: u32) -> plain u32:
+	quiet
+	if k.of[c].f == 0: return 0
+	let p = get(edit m, text_at(k.of[c].f), PROTOTYPE) else: return 0
+	let r = body(edit m, p)
+	return r if r != 0 and low(m.h, r, 0) == G_OBJ else 0
+fn settled_at(edit m: Cage, r: u32) -> plain u32:         // where the object is that this stands for
+	quiet
+	return led_if(edit m, r)
+// A prototype that several functions have says itself whose_proto it is: whether this is that of another one than c.
+fn of_other(edit m: Cage, k: Classes, p, plain c: u32) -> bool:
+	quiet
+	let i = prop_find(m, p, text_at(T_constructor))
+	if i < 0: return false
+	let f = body(edit m, entry(m.h, p, u32(i)).val)
+	if f == 0 or low(m.h, f, 0) != G_FUNC: return false
+	let d = old_class(k, high_of(m.h, f, 0))
+	return d != NONE and d != c and k.of[d].f != 0 and settled_at(edit m, k.of[d].f) == f and proto_now(edit m, k, d) == p
+fn whose_proto(edit m: Cage, k: Classes, p: u32) -> plain u32:
+	quiet
+	for o, c in k.of:
+		if o.old and o.f != 0 and proto_now(edit m, k, c) == p and not of_other(edit m, k, p, c): return c
+	return NONE
+// Something shows that it is used as a class. The first time it is noted how it looks, and how those that it extends do.
+fn look_at_class(edit m: Cage, edit k: Classes, first: u32):
+	quiet
+	var c = first
+	while k.of[c].proto == 0 and not k.of[c].bad:
+		let p = proto_now(edit m, k, c)
+		if p == 0 or k.protos.has(p) or of_other(edit m, k, p, c): return spoil(edit k, c)
+		k.of[c].proto = p
+		for i in 0..<count_of(m, p): k.of[c].was.add(entry(m.h, p, i))
+		k.protos.set(p, c)
+		let up = above_of(edit m, p)
+		if is_builtin(edit m, I_OBJECT, up): return
+		let next = whose_proto(edit m, k, up) if up != 0 else NONE
+		if next == NONE: return spoil(edit k, c)
+		k.of[c].up = next
+		c = next
+inline fn spoil(edit k: Classes, c: u32): k.of[c].bad = true
+fn same_function(edit m: Cage, edit k: Classes, c, f: u32):
+	quiet
+	if settled_at(edit m, k.of[c].f) != settled_at(edit m, f): spoil(edit k, c)
+
+// ---- what happens to them
+
+fn saw_function(edit k: Classes, fn_, r: u32):          // the program has made this function, and only one of each may be a class
+	let c = old_class(k, fn_)
+	if c == NONE: return
+	edit o = k.of[c]
+	if o.f != 0: o.bad = true
+	o.f = r
+fn saw_new(edit m: Cage, edit k: Classes, f, p: u32):    // `new` has made an object with the prototype p
+	quiet
+	let c = old_class(k, high_of(m.h, f, 0))
+	if c == NONE: return
+	same_function(edit m, edit k, c, f)
+	look_at_class(edit m, edit k, c)
+	if k.of[c].proto != settled_at(edit m, p): spoil(edit k, c)
+fn saw_under(edit m: Cage, edit k: Classes, r: u32):     // a class extends it, or its constructor runs for an object of such a class
+	quiet
+	if k.by.len == 0 or r == 0 or what_at(m, r) != K_FUNC: return
+	read its = m.kinds[head(m, r)]
+	let c = old_class(k, its.id if its.mine != 0 else high_of(m.h, r, 0))
+	if c == NONE: return
+	same_function(edit m, edit k, c, r)
+	look_at_class(edit m, edit k, c)
+
+// ---- what is written
+
+fn classes_out(edit m: Cage, edit k: Classes, edit out: u8[+]):
+	quiet
+	// Those that never made anything can still do that some other time.
+	for c in 0..<k.of.len:
+		if k.of[c].f == 0 or k.of[c].proto != 0 or k.of[c].bad: continue
+		let f = settled_at(edit m, k.of[c].f)
+		if low(m.h, f, 0) == G_FUNC and high_of(m.h, f, 0) == class_there(m, c).ctor: look_at_class(edit m, edit k, c)
+	for c in 0..<k.of.len:
+		if k.of[c].old and not still_one(edit m, k, c): spoil(edit k, c)
+	while spoil_more(edit k): pass
+	for o, c in k.of:
+		if o.old and not o.bad: class_out(edit m, k, edit out, c)
+fn spoil_more(edit k: Classes) -> bool:                     // what extends one that is bad is bad. Gives whether there is one more
+	var more = false
+	for c in 0..<k.of.len:
+		read o = k.of[c]
+		if o.old and not o.bad and o.up != NONE and k.of[o.up].bad:
+			spoil(edit k, c)
+			more = true
+	return more
+// Whether it still is what it was, and has only properties that a class can have.
+fn still_one(edit m: Cage, k: Classes, c: u32) -> bool:
+	quiet
+	read o = k.of[c]
+	let p = o.proto
+	if p == 0 or o.bad or proto_now(edit m, k, c) != p: return false
+	let up = above_of(edit m, p)
+	if not (is_builtin(edit m, I_OBJECT, up) if o.up == NONE else up == k.of[o.up].proto): return false
+	for i in 0..<count_of(m, p):
+		let key = entry(m.h, p, i).key
+		if key == HOLE or is_symbol(m, key & ~FLAGS): continue
+		if flags_of(key) & (F_RO | F_ACC) == F_RO or is_index(key) or not fits_line(m, at_of(key), 80): return false
+	for e in o.was:
+		if e.key != HOLE and prop_find(m, p, e.key & ~FLAGS) < 0: return false
+	return true
+// `proto CLASS UP`, and then for each property its name, what it is, a value and whether it came after the first object. F: a function that can be a method, N: a number, as its bits,
+// B: a truth value, U: undefined or null, A: a getter or a setter, O: anything else. All symbols are one, U+10FFFE and `@`, which no name of a program is (`write_name`).
+fn class_out(edit m: Cage, k: Classes, edit out: u8[+], c: u32):
+	quiet
+	read o = k.of[c]
+	out.add_all("proto ")
+	out.add_number(c)
+	out.add_all(" -1" if o.up == NONE else " ")
+	if o.up != NONE: out.add_number(o.up)
+	var symbols = false
+	for i in 0..<count_of(m, o.proto):
+		let e = entry(m.h, o.proto, i)
+		let key = e.key & ~FLAGS
+		if e.key == HOLE: continue
+		if is_symbol(m, key):
+			if not symbols: out.add_all(" \u{10fffe}@:A:0:1")
+			symbols = true
+			continue
+		var late = true
+		for w in o.was:
+			if w.key != HOLE and w.key & ~FLAGS == key: late = w.val != e.val
+		var is: u8 = 'O'
+		var v: u64 = 0
+		if flags_of(e.key) & F_ACC != 0: is = 'A'
+		else if number(e.val) or e.val >= TAGB or at_of(e.val) < 2:
+			is = 'N' if number(e.val) else 'B' if e.val >= TAGB else 'U'
+			v = e.val if number(e.val) else e.val & LOW
+		else:
+			let b = body(edit m, e.val)
+			if b != 0 and low(m.h, b, 0) == G_FUNC:
+				let f = high_of(m.h, b, 0)
+				if fn_at(m, f).ncaps == 0 and fn_at(m, f).sort & (S_HOME | S_CLASS) == 0 and old_class(k, f) == NONE:
+					is = 'F'
+					v = f
+		out.add(' ')
+		write_word(m, edit out, at_of(key))
+		out.add(':')
+		out.add(is)
+		out.add(':')
+		out.add_hex(v, 1)
+		out.add_all(":1" if late else ":0")
+	out.add('\n')

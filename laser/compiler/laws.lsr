@@ -1,0 +1,174 @@
+// Keep the branches, loops and handlers drawn by sound.lsr. Give their instructions real
+// arities, and names and function numbers that belong to the program under test.
+use ir
+use sound
+use enums
+use small
+use write
+use handed
+use map
+
+fn sample() -> Program:
+	var p: Program
+	p.names.entry("key")
+	p.globals.add(Global(name: 0, owner: 0, lexical: false, within: false))
+	return p
+fn emit(edit f: Func, b: B, op: Op, args: Arg[]) -> V:
+	let v = f.new(op, args, f.vals.len)
+	f.blocks[b].ins.add(v)
+	return v
+fn empty_graph(edit f: Func):
+	f.args.cut(0)
+	f.vals.cut(0)
+	f.passed = NONE
+	f.class = NONE
+	for edit b in f.blocks:
+		b.ins.cut(0)
+		b.term = asking(b.term, 0)
+	f.emit(0, Op.This, [])
+fn one_block() -> Func:
+	var f: Func
+	f.blocks.add(Block(term: Term.Ret(0), exc: NONE))
+	f.order.add(0)
+	empty_graph(edit f)
+	return f
+fn check_program(p: Program):
+	for f in p.funcs: sound(f)
+	let bytes = write_program(p)
+	let q = read_program(bytes) else: assert false
+	assert write_program(q) == bytes
+
+// Look backwards from the first read in a block. Could we have got there without checking?
+fn exposed(f: Func, tested: u32, b: B) -> bool:
+	var walk = walk_in(f)
+	walk.begin()
+	walk.visit(b)
+	while walk.todo.len > 0:
+		let x = walk.todo.pop()
+		if x == 0: return true
+		for p in f.blocks[x].preds:
+			if tested >> p & 1 == 0 or f.blocks[p].exc == x: walk.visit(p)
+	return false
+law folding_keeps_the_first_check(edit f: Func, mask: u32, value: f64, escape: bool):
+	var p = sample()
+	var init = one_block()
+	let k = init.emit(0, Op.Num(value), [])
+	let obj = init.emit(0, Op.Obj, [Arg(v: k, with: 0, how: How.Plain)])
+	init.emit(0, Op.GSet(g: 0, unset: SURE), [plain(obj)])
+	p.funcs.add(take(edit init))
+	empty_graph(edit f)
+	let tested = mask | u32(1) << f.order[f.order.len - 1]
+	var checks: Row[bool][+]
+	for b in f.order:
+		if tested >> b & 1 == 0: continue
+		for i in 0..<2:
+			let g = f.emit(b, Op.GGet(0), [])
+			let c = f.emit(b, Op.Check(NONE), [plain(g)])
+			let x = f.emit(b, Op.Get(0), [plain(c)])
+			checks.add(Row[bool](of: c, x: i == 0 and exposed(f, tested, b)))
+			f.blocks[b].term = asking(f.blocks[b].term, x)
+	if escape:
+		let g = f.emit(0, Op.GGet(0), [])
+		f.emit(0, Op.Arr, [plain(g)])
+	p.funcs.add(take(edit f))
+	fold(edit p)
+	check_program(p)
+	read vals = p.funcs[1].vals
+	for c in checks:
+		assert alike(vals[c.of + 1].op, Op.Get(0) if escape else Op.Num(value))
+		if escape: assert vals[c.of].op == Op.Check(NONE)
+		else if c.x: assert vals[c.of].op == Op.Check(0)
+		else: assert vals[c.of].op == Op.Undef(false) and vals[c.of - 1].op == Op.Undef(false)
+
+// Return either an argument, a captured value / this, or an omitted parameter.
+// A guarded call adds one more predecessor. The old call number must denote the join.
+fn inline_graph(edit f: Func, local, guard, branch: bool):
+	var p = sample()
+	empty_graph(edit f)
+	var h = one_block()
+	h.params = 2
+	if local: h.caps = 1
+	let a = 0
+	h.vals[a].op = Op.Param(0)
+	let absent = h.emit(0, Op.Param(1), [])
+	let x = h.emit(0, Op.Cap(0) if local else Op.This, [])
+	h.blocks[0].term = Term.Ret(x)
+	if branch:
+		h.blocks[0].term = Term.Br(on: a, yes: 1, no: 2)
+		h.blocks.add(Block(preds: [0], term: Term.Ret(x), exc: NONE))
+		h.blocks.add(Block(preds: [0], term: Term.Ret(absent), exc: NONE))
+		h.order.add_all([1, 2])
+	let read_global = h.emit(0, Op.GGet(1), [])
+	p.globals.add(Global(name: 0, owner: 0, lexical: false, within: false))
+	let k = f.emit(0, Op.Num(7), [])
+	f.emit(0, Op.GSet(g: 1, unset: SURE), [plain(k)])
+	var caps: Arg[+]
+	if local: caps.add(plain(0))
+	let fun = f.emit(0, Op.Fun(1), caps)
+	if not local:
+		if guard: f.emit(0, Op.Check(NONE), [plain(0)])
+		f.emit(0, Op.GSet(g: 0, unset: SURE), [plain(fun)])
+	var calls: V[+]
+	for b in f.order:
+		if f.blocks[b].exc != NONE:
+			f.emit(b, Op.Check(NONE), [plain(0)])
+			continue
+		let g = fun if local else f.emit(b, Op.GGet(0), [])
+		let v = f.emit(b, Op.Call, [plain(g), plain(0), plain(0)])
+		calls.add(v)
+		f.blocks[b].term = asking(f.blocks[b].term, v)
+	p.funcs.add(take(edit f))
+	p.funcs.add(take(edit h))
+	if local: inner(edit p)
+	else: small(edit p)
+	check_program(p)
+	assert p.funcs[1].vals[read_global].op == (Op.GGet(1) if local else Op.Num(7))
+	read result = p.funcs[0]
+	assert result.kept.len == (calls.len if guard else 0)
+	for v in calls:
+		assert is_phi(result, v)
+		assert result.vals[v].many == 1 + u32(branch) + u32(guard)
+		assert result.arg(v, 0) == 0
+		if branch: assert result.vals[result.arg(v, 1)].op == Op.Undef(false)
+law inner_closures_stay_sound(edit f: Func, branch: bool): inline_graph(edit f, true, false, branch)
+law small_calls_stay_sound(edit f: Func, guard, branch: bool): inline_graph(edit f, false, guard, branch)
+
+// fill(E || (E = {})) or E = fill(E || {}). Exercise the reverse numeric mapping
+// and signed 32-bit arithmetic, even when the shift distance is negative.
+law enum_values_are_signed(x, y: i32, back: bool):
+	var p = sample()
+	var f = one_block()
+	var h = one_block()
+	h.params = 1
+	h.vals[0].op = Op.Param(0)
+	let a = h.emit(0, Op.Num(f64(x)), [])
+	let b = h.emit(0, Op.Num(f64(y)), [])
+	let n = h.emit(0, Op.Bin(Bin.Shl), [plain(a), plain(b)])
+	let key = h.emit(0, Op.Str(0), [])
+	h.emit(0, Op.Set(0), [plain(0), plain(n)])
+	h.emit(0, Op.SetI, [plain(0), plain(n), plain(key)])
+	if not back: h.blocks[0].term = Term.Ret(h.emit(0, Op.Undef(false), []))
+	let fun = f.emit(0, Op.Fun(1), [])
+	let undef = f.emit(0, Op.Undef(false), [])
+	let old = f.emit(0, Op.GGet(0), [])
+	f.blocks[0].term = Term.Br(on: old, yes: 1, no: 2)
+	f.blocks.add(Block(term: Term.Jump(3), exc: NONE))
+	f.blocks.add(Block(term: Term.Jump(3), exc: NONE))
+	f.blocks.add(Block(term: Term.None, exc: NONE))
+	let obj = f.emit(2, Op.Obj, [])
+	if not back: f.emit(2, Op.GSet(g: 0, unset: SURE), [plain(obj)])
+	let phi = f.emit(3, Op.Phi, [Arg(v: old, with: 1, how: How.Plain), Arg(v: obj, with: 2, how: How.Plain)])
+	let call = f.emit(3, Op.Call, [plain(fun), plain(undef), plain(phi)])
+	if back: f.emit(3, Op.GSet(g: 0, unset: SURE), [plain(call)])
+	let g = f.emit(3, Op.GGet(0), [])
+	let c = f.emit(3, Op.Check(NONE), [plain(g)])
+	let result = f.emit(3, Op.Get(0), [plain(c)])
+	f.blocks[3].term = Term.Ret(result)
+	f.find_order()
+	p.funcs.add(take(edit f))
+	p.funcs.add(take(edit h))
+	fold(edit p)
+	check_program(p)
+	assert p.enums == [0]
+	assert p.funcs[0].vals[result].op == Op.Num(f64(x <<% u32(y & 31)))
+	assert p.funcs[0].vals[c].op == Op.Undef(false)

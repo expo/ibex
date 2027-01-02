@@ -1,0 +1,147 @@
+// What branches that the training run never got to put into properties, variables and globals, as far as the program says so right there. Something that was always
+// the same in training becomes one of a few then. If the analysis took it for the only one there is, each use would be handed over from the first time on that such a
+// branch runs.
+use map
+use ir
+use value
+use names
+use found
+use look
+use notes
+use an
+use builtin
+
+fn unchecked(f: Func, x: V) -> V:
+	match f.vals[x].op:
+		Check: return f.arg(x, 0)
+		_: return x
+fn native_of(s: An, f: Func, y: V) -> u8[+]:            // the built-in function or object that a value is, such as `Math.max`, or nothing
+	var t: u8[+]
+	let x = f.unchecked(y)
+	match f.vals[x].op:
+		Native(n): t = s.names.text_of(n)
+		Get(n):
+			match f.vals[f.unchecked(f.arg(x, 0))].op:
+				Native(o):
+					t = s.names.text_of(o)
+					t.add('.')
+					t.add_all(s.names.texts.entries[n].key)
+				_: pass
+		_: pass
+	if not is_known(t): t.cut(0)
+	return t
+fn find_vague_names(p: Program, edit s: An):            // the names of properties that such code puts something else into than a function that is built in and has a name
+	s.vague_names = table(p.names.entries.len, false)
+	for f, i in p.funcs:
+		for b in f.blocks:
+			var cold = not s.notes.ran[i]
+			for v in b.ins: cold = cold or s.never(i, v)
+			if not cold: continue
+			for v in b.ins:
+				let n = f.name_put(v)
+				if n != NONE and s.native_of(f, f.arg(v, 1)).len == 0: s.vague_names[n] = true
+fn name_put(f: Func, v: V) -> Name:                     // the property that it sets
+	match f.vals[v].op:
+		Set(n): return n
+		Def(n): return n
+		_: return NONE
+
+record Makers:
+	at: At[+]                                       // by function: the place that makes it, with f: NONE if there isn't exactly one
+	only: F[+]                                      // by global: the function that it always is, if that takes nothing from around it
+fn makers(p: Program) -> Makers:
+	var m: Makers
+	m.at.add_many(p.funcs.len, At(f: NONE, v: 0))
+	m.only.add_many(p.globals.len, NONE)
+	var times = table(p.funcs.len, 0)
+	var sets = table(p.globals.len, 0)
+	for f, i in p.funcs:
+		for x, v in f.vals:
+			match x.op:
+				Fun(g):
+					times[g] += 1
+					m.at[g] = At(f: i if times[g] == 1 else NONE, v:)
+				GSet(g, unset):
+					sets[g] += 1
+					m.only[g] = plain_function(f, f.arg(v, 0)) if sets[g] == 1 else NONE
+				_: pass
+	return m
+fn plain_function(f: Func, v: V) -> F:
+	match f.vals[v].op:
+		Fun(g): return g if f.vals[v].many == 0 else NONE
+		_: return NONE
+fn cell_of(p: Program, m: Makers, f: F, x: V, deep: u32) -> At: // the variable that a function has as x, if every place that makes the function gives it the same one
+	match p.funcs[f].vals[x].op:
+		NewCell: return At(f:, v: x)
+		Check: return cell_of(p, m, f, p.funcs[f].arg(x, 0), deep)
+		Cap(i):
+			let at = m.at[f]
+			if deep >= 20 or at.f == NONE or i >= p.funcs[at.f].vals[at.v].many: return At(f: NONE, v: 0)
+			return cell_of(p, m, at.f, p.funcs[at.f].arg(at.v, i), deep + 1)
+		_: return At(f: NONE, v: 0)
+fn find_unseen(p: Program, edit s: An):
+	if not s.notes.some: return
+	find_vague_names(p, edit s)
+	s.always_native = always_native(p)
+	let m = makers(p)
+	for f, i in p.funcs:
+		for x, v in f.vals:
+			if not s.never(i, v): continue
+			var y = NONE
+			var cell = NONE
+			match x.op:
+				Set, Def: y = f.arg(v, 1)
+				CSet:
+					let at = cell_of(p, m, i, f.arg(v, 0), 0)
+					if at.f == NONE: continue
+					cell = s.site(at.f, at.v)
+					y = f.arg(v, 1)
+				GSet: y = f.arg(v, 0)
+				_: continue
+			let t = s.native_of(f, y)
+			let native = s.names.name(t) if t.len > 0 else NONE
+			let op = f.vals[f.unchecked(y)].op
+			var g = NONE
+			match op:
+				Fun(k): g = plain_function(f, f.unchecked(y))
+				GGet(k): g = m.only[k]
+				_: pass
+			match x.op:
+				Set(n): note_unseen(edit s.unseen_props, n, native, g, written(op))
+				Def(n): note_unseen(edit s.unseen_props, n, native, g, written(op))
+				GSet(k, unset): note_unseen(edit s.unseen_globals, k, native, g, written(op))
+				_: note_unseen(edit s.unseen_cells, cell, native, g, written(op))
+	drop_many(edit s.unseen_props)
+	drop_many(edit s.unseen_globals)
+	drop_many(edit s.unseen_cells)
+fn note_unseen(edit all: Map[u32, Unseen], to: u32, native: Name, g: F, plain: Value):
+	let i = all.entry(to)
+	edit u = all.entries[i].value
+	if native != NONE and not has(u.natives, native): u.natives.add(native)
+	if g != NONE and not has(u.funs, g): u.funs.add(g)
+	if not plain.is_none(): u.plain.add(plain)
+fn drop_many(edit all: Map[u32, Unseen]):               // with many it is not worth it to look for which one it is
+	var few: Map[u32, Unseen]
+	for edit e in all.entries:
+		let n = e.value.natives.len + e.value.funs.len
+		if n >= 4 or n + e.value.plain.len == 0: continue
+		let i = few.entry(e.key)
+		few.entries[i].value = take(edit e.value)
+	all = take(edit few)
+fn always_native(p: Program) -> Name[+]:
+	var is = table(p.globals.len, NONE)
+	var set = table(p.globals.len, false)
+	for f in p.funcs:
+		for x, v in f.vals:
+			match x.op:
+				GSet(g, unset):
+					let n = f.native_read(f.arg(v, 0))
+					if n == NONE or set[g] and is[g] != n: is[g] = NONE
+					else: is[g] = n
+					set[g] = true
+				_: pass
+	return is
+fn native_read(f: Func, v: V) -> Name:
+	match f.vals[v].op:
+		Native(n): return n
+		_: return NONE

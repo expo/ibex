@@ -1,0 +1,51 @@
+// The stage of the compiler that finds out what a program does with its values. analysis.lsr begins, and found.lsr says what comes out.
+use text
+use ir
+use handed
+use found
+use analysis
+use report
+
+const SCRIPT = 1                                        // in `flags`. It changes nothing here
+const COUNTS = 2                                        // for the build that counts what gets lost
+const READY = 4                                         // only gets the program ready
+const NO_TEXT = 8                                       // gives only the number of objects
+
+sum Broken: TooShort
+record Input: program, notes, losses: u32               // where each of the three ends
+fn word(b: u8[], at: u32) -> u32 or Broken:
+	if at > b.len or b.len - at < 4: return Broken.TooShort
+	return u32(b[at]) | u32(b[at + 1]) << 8 | u32(b[at + 2]) << 16 | u32(b[at + 3]) << 24
+fn parts(b: u8[]) -> Input or Broken:                   // the program, two lengths, and texts that are so long
+	let words = u64(try word(b, 4))
+	let texts = u64(try word(b, 8))
+	let end = 12 + 4 * words + texts
+	if end + 8 > b.len: return Broken.TooShort
+	let notes = end + 8 + try word(b, u32(end))
+	let losses = notes + try word(b, u32(end) + 4)
+	if losses != b.len: return Broken.TooShort
+	return Input(program: u32(end), notes: u32(notes), losses: u32(losses))
+
+pub fn stage(input, name: u8[], flags, again: u32, edit out, edit why: u8[+]) -> bool:
+	out.cut(0)
+	why.cut(0)
+	let at = parts(input) else:
+		why.add_all("this is not what `--stages` writes")
+		return false
+	for _ in 0..<again:
+		let p = read_program(input[0..<at.program]) else:
+			why.add_all("this is not a program")
+			return false
+		if flags & READY != 0: continue
+		let r = analyzed(p, input[at.program + 8..<at.notes], input[at.notes..<at.losses], flags & COUNTS != 0) else:
+			why.add_all("the notes of the training run are not what a training run writes")
+			return false
+		out.cut(0)
+		if flags & NO_TEXT != 0: out.add_number(r.objs.len)
+		else: out.write(p, r)
+	return true
+
+// ---- for stage.c, which can't look into a list
+pub fn length(list: u8[+]) -> u32: return list.len
+pub fn copy_out(list: u8[+], edit to: u8[]):
+	for x, i in list: to[i] = x

@@ -1,0 +1,203 @@
+// Patterns, `{...x}` and `for (x in o)`: what goes over the parts of something.
+//
+// Who holds what: what a pattern is over lies in a register, `reg` of `step_more`, and so does what a loop over names is over. What is being made, a list or an object, is held here.
+use cage
+use heap
+use dict
+use props
+use loop
+use runtime
+use objects
+use elements
+use defining
+use names
+use maps
+use forms
+use fits
+use rare
+use proxies
+use iter as it
+use layouts
+use world as realm
+
+// ---- Lists
+
+// The first few things that a pattern takes, as a list: x itself if it is one and nobody but us has a say in how it is gone over. most: how many, or NONE for all
+fn taken(edit m: Cage, x: u64, plain most: u32) -> u64 or Thrown:
+	ships
+	if takes_itself(edit m, x, most): return x
+	let l = it_s_take_first(edit m, x, most)
+	return asked(m, text_at(l))
+inline fn takes_itself(edit m: Cage, x: u64, plain most: u32) -> bool:
+	let r = body(edit m, x)
+	return r != 0 and is_list(what_at(m, r)) and (is_mine(m, r) or low(m.h, r, 0) == G_ARR) and it_s_lists_plain(edit m) and not (most == NONE and s_gaps(m, r))
+pub fn s_q_take(edit m: Cage, x: u64, most: u32) -> bool: return started(m) and not is_broken(m) and is_obj(x) and takes_itself(edit m, x, most)      // the same for compiled code
+pub fn s_gaps(m: Cage, r: u32) -> bool:                // whether a list has holes
+	for j in 0..<list_long_as(m, r):
+		if element_here(m, r, j) == HOLE: return true
+	return false
+fn step_over(edit m: Cage, x: u64) -> u64 or Thrown:   // what a pattern goes over one by one: a list as it is, or an iterator
+	ships
+	let t = it_s_it_open(edit m, x) else: return Thrown.Thrown
+	let r = body(edit m, t)
+	if r != 0 and (is_list(what_at(m, r)) or what_at(m, r) == K_TA): return t
+	return it_stepper(edit m, t, 0)
+// The next thing, or HOLE. At the end, or once it has thrown, EMPTY takes the place of a list: nothing that is added then counts, and nobody closes it.
+fn step_more(edit m: Cage, base: u32, from: u16, which: u32) -> u64 or Thrown:
+	let t = reg(m, base, from)
+	let r = body(edit m, t) held by m
+	if r == 0: return HOLE
+	let w = what_at(m, r)
+	if w == K_IT or low(m.h, r, 0) == G_ITREC:
+		let x = it_s_it_take(edit m, r, which >> 31 != 0)   // a pattern can leave something out
+		return asked(m, x)
+	let i = which & 0x7fffffff
+	let gone = w == K_TA and low(m.h, r, 1) == 0        // its memory
+	if not gone and i < (high_of(m.h, r, 0) if w == K_TA else list_long_as(m, r)):
+		let x = element_in(edit m, r, i)
+		if x != HOLE: return x
+		let y = get(edit m, t, index(i)) else:
+			set(edit m.h, base +% u32(from) *% 8, text_at(EMPTY))
+			return Thrown.Thrown
+		return y
+	set(edit m.h, base +% u32(from) *% 8, text_at(EMPTY))
+	if gone: return fail(edit m, "TypeError: Cannot perform %ArrayIteratorPrototype%.next on a detached ArrayBuffer")
+	return HOLE
+fn step_rest(edit m: Cage, base: u32, from: u16, plain first: u32) -> u32 or Thrown:
+	ships
+	let l = new_list(edit m, 8)
+	var i = first
+	with m.hold(text_at(l)):
+		while true:
+			try turn(edit m)
+			let x = try step_more(edit m, base, from, i)
+			if x == HOLE: return l
+			push(edit m, l, x)
+			i +%= 1
+inline fn pair_at(m: Cage, t, plain i: u32) -> bool:    // whether a character that takes two places begins there
+	if low(m.h, t, 0) == 0 or i +% 1 >= count_of(m, t): return false
+	return text_unit(m, t, i) >> 10 == 0x36 and text_unit(m, t, i +% 1) >> 10 == 0x37
+
+// ---- Objects
+
+// `{...x}`, and what is left for `...rest`: takes over what anyone can see of x, but for the n keys in the registers that are listed at `not_`
+fn spread_into(edit m: Cage, d: u32, x: u64, base: u32, plain not_, plain n: u32) or Thrown:
+	ships
+	let r = body(edit m, x)
+	if r == 0 and not is_text(m, x): return             // undefined, null, and what has nothing of its own
+	if r != 0 and m.kinds[head(m, r)].form == FORMED:
+		let k = m.kinds[head(m, r)]
+		for j in 0..<k.n:
+			let key = text_at(slot_at(m, k.slots +% j).name)
+			if not hides(m, key) and not left_out(m, key, base, not_, n): s_d_put(edit m, d, key, word(m.h, r, j +% 1))
+		return
+	if r != 0 and low(m.h, r, 0) == G_OBJ and only_values(m, r):       // so nothing of the program runs
+		for j in 0..<high_of(m.h, r, 0):
+			let e = entry(m.h, r, j)
+			let key = e.key & ~FLAGS
+			if e.key != HOLE and flags_of(e.key) & F_HID == 0 and not hides(m, key) and not left_out(m, key, base, not_, n): s_d_put(edit m, d, key, e.val)
+		return
+	// A getter can hide a name that comes after its own, or show one: whether it counts is only known when it is its turn.
+	let l = try keys_there(edit m, x, KEYS_STR | KEYS_SYM | (KEYS_SHOWN if r == 0 else 0))
+	with m.hold(text_at(l)):
+		for j in 0..<count_of(m, l):
+			let key = try known_key(edit m, word(m.h, high_of(m.h, l, 1), j) held by l) held by l
+			if left_out(m, key, base, not_, n): continue
+			var p: Own
+			if not try own_at(edit m, x, key, edit p) or p.flags & F_HID != 0 and r != 0: continue
+			let y = try get(edit m, x, key)
+			s_d_put(edit m, d, key, y)
+fn only_values(m: Cage, r: u32) -> bool:                // no accessors, and no numbers, which come first
+	for j in 0..<high_of(m.h, r, 0):
+		let key = entry(m.h, r, j).key
+		if key != HOLE and (flags_of(key) & F_ACC != 0 or is_index(key & ~FLAGS)): return false
+	return true
+law one_is_enough(edit m: Cage, what: u8[], plain at: u32):    // each a text, a hole, an accessor, a number, or a hidden text
+	if what.len > 12 or at >= what.len: return
+	m.h.b[4096..+32] as Dict = Dict(hdr: G_OBJ, len: what.len, cap: 16, data: Entries(at: 4128), live: what.len, proto: 0, slot: 0, inner: 0)
+	for w, i in what:
+		let name = text_at(8192 + i * 16)
+		m.h.b[4128 + i * 16..+16] as Ent = Ent(key: HOLE if w % 8 == 1 else name | flag(F_ACC) if w % 8 == 2 else index(i) if w % 8 == 3 else name | flag(F_HID) if w % 8 == 4 else name, val: 0)
+	if what[at] % 8 == 2 or what[at] % 8 == 3: assert not only_values(m, 4096)
+	if not only_values(m, 4096):
+		var any = false
+		for w in what: any = any or w % 8 == 2 or w % 8 == 3
+		assert any
+fn left_out(m: Cage, key: u64, base: u32, plain not_, plain n: u32) -> bool:
+	for j in 0..<n:
+		if reg_at(m, base, not_ +% j *% 2) == key: return true
+	return false
+fn rest_of_object(edit m: Cage, pc, base: u32) -> u64 or Thrown: // d r made made n registers…
+	ships
+	read i = m.h.b[pc..+16] as Ins
+	let x = reg(m, base, i.b)
+	if nothing(x): return fail_missing(edit m, x, pc)
+	let d = new_object(edit m, 4)
+	with m.hold(text_at(d)): try spread_into(edit m, d, x, base, pc +% 12, u32(i.e))
+	return text_at(as_kind(edit m, d, made_of(m, long(i, 6), MADE_LIT)))
+
+// ---- Names
+
+// What is above an object, for whoever may ask a proxy.
+fn above_any(edit m: Cage, r: u32, edit met: u32) -> u32 or Thrown:
+	if what_at(m, r) != K_PROXY: return above_of(edit m, r)
+	return body(edit m, try above_proxy(edit m, r, edit met))
+// What `for (x in v)` goes through: what can be seen in the object and in what is above it, each name once. A name that is hidden below hides the one above, too. Whether a proxy
+// shows a name is only asked when it is its turn.
+fn names_in(edit m: Cage, v: u64) -> u32 or Thrown:
+	ships
+	let l = new_list(edit m, 8)
+	if nothing(v): return l
+	let r = body(edit m, v)
+	let first = r if r != 0 else led_if(edit m, built(m.h, I_STRING if is_text(m, v) else I_NUMBER if number(v) else I_BOOLEAN if v >= TAGB else I_SYMBOL if is_symbol(m, v) else I_BIGINT)) held by m
+	var proxies = false
+	var plain met: u32 = 0
+	var q = first
+	while q != 0:
+		proxies = proxies or what_at(m, q) == K_PROXY
+		q = above_of(edit m, q)
+	let all = new_map(edit m, G_SET, 8)                 // all names so far, if a proxy is among them: it isn't asked again
+	with m.hold_two(text_at(l), text_at(all)):
+		if r == 0 and is_text(m, v):
+			let own = try keys_there(edit m, v, KEYS_STR | KEYS_SHOWN)
+			for j in 0..<count_of(m, own): push(edit m, l, word(m.h, high_of(m.h, own, 1), j))
+		q = first
+		while q != 0:
+			try turn(edit m)
+			let names = try keys_there(edit m, text_at(q), KEYS_STR if proxies else KEYS_STR | KEYS_SHOWN)
+			for j in 0..<count_of(m, names):
+				let x = word(m.h, high_of(m.h, names, 1), j) held by names
+				let key = try known_key(edit m, x)
+				if not (is_known(edit m, key, x, q, all) if proxies else is_below(edit m, first, q, key)): push(edit m, l, x)
+			q = try above_any(edit m, q, edit met)
+	return l
+fn is_known(edit m: Cage, key, x: u64, r, all: u32) -> bool:   // whether it came before, or can't be seen
+	if find(m, Table(at: all), x) != NONE: return true
+	map_put(edit m, all, x, TAGR)
+	if what_at(m, r) == K_PROXY: return false
+	var p: Own
+	let there = find_own(edit m, r, key, edit p)
+	return there == Found.Later or there == Found.One and p.flags & F_HID != 0
+fn is_below(edit m: Cage, first, to: u32, key: u64) -> bool:
+	var p: Own
+	var q = first
+	while q != to and q != 0:
+		if find_own(edit m, q, key, edit p) != Found.None: return true
+		q = above_of(edit m, q)
+	return false
+// Whether a name is still there when its turn comes.
+fn still(edit m: Cage, v, key: u64) -> bool or Thrown:
+	var q = body(edit m, v)
+	if q == 0: return true
+	var p: Own
+	var plain met: u32 = 0
+	while q != 0:
+		try turn(edit m)
+		if what_at(m, q) != K_PROXY:
+			if find_own(edit m, q, key, edit p) != Found.None: return true
+			q = above_of(edit m, q)
+		else:
+			with m.hold(text_at(q)):                    // a trap can have just made it
+				if try look_own(edit m, q, key, edit p): return p.flags & F_HID == 0
+				q = try above_any(edit m, q, edit met)
+	return false

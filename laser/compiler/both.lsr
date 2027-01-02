@@ -1,0 +1,144 @@
+// Steps that the two writers share. What a built-in function does stands in one place, and only its smallest pieces are there in both languages: `c` and `lsr` have the same parts in
+// the same order. Where something can't be said in Laser S, `s.say.stuck` says so once all of the operation is written.
+use text
+use names
+use value
+use found
+use an
+use em
+use plans
+use conv
+use calling
+use fits
+use builtins
+use backs
+use laid
+use ir
+use fields
+use say_calls
+use say_fields
+use say
+use say_conv
+use say_hand
+
+fn unsaid(edit s: Em, why: u8[]):                       // while Laser S is written: this has to stay in C
+	if not s.say.stuck: s.say.why = copy(why)
+	s.say.stuck = true
+fn no_text(edit s: Em) -> Text:                         // in the place of something that can't be said
+	s.say.stuck = true
+	return Text.None
+fn no_ex(edit s: Em) -> Ex:
+	s.say.stuck = true
+	return known(none())
+fn two(edit s: Em, with: Text[], c, lsr: u8[]) -> Text: return s.e(with, lsr if s.say.speaks else c)
+fn does(edit s: Em, with: Text[], c, lsr: u8[]):        // a line
+	if s.say.speaks: s.say_line(with, lsr)
+	else: s.w(with, c)
+fn if_so(edit s: Em, with: Text[], c, lsr: u8[]):       // something that depends on a condition, up to `done`
+	if s.say.speaks: s.say.out.add(Say.If(s.e(with, lsr)))
+	else: s.w(with, c)
+fn or_else(edit s: Em):
+	if s.say.speaks: s.say_else()
+	else: s.line("} else {")
+fn done(edit s: Em):
+	if s.say.speaks: s.say.out.add(Say.End)
+	else: s.line("}")
+fn does_end(edit s: Em, c: u8[]):
+	if s.say.speaks: s.say.out.add(Say.End)
+	else: s.line(c)
+fn say_long(edit s: Em, n: Text): s.say_line([n], "long_step(edit m, $)") // a step that has gone over n elements costs fuel if that was a lot: LONG_STEP in rt.h
+fn done_all(edit s: Em, r: Text):                       // the end of a loop over all of an array
+	if not s.say.speaks: return s.w([r], "} LONG_STEP(LEN($))")
+	s.done()
+	s.say_long(s.e([r], "atu(m.h, $, 4)"))
+fn leave_if(edit s: Em, with: Text[], c, lsr, why: u8[]): // the interpreter does it if this is so
+	if not s.say.speaks:
+		s.w(with, c)
+		s.leave_for(why)
+		return
+	let at = s.say_rare(s.e(with, lsr))
+	s.say_leave()
+	s.say_end(at)
+fn set_up(edit s: Em, t: Text, r: Rep, e: Text):        // a new variable
+	if s.say.speaks: s.say_def(t, r, e)
+	else: s.w([s.ctype(r), t, e], "$ $ = $;")
+fn set_to(edit s: Em, t: Text, r: Rep, e: Text):        // another value for one
+	if s.say.speaks: s.say_def(t, r, e)
+	else: s.w([t, e], "$ = $;")
+fn throw_if(edit s: Em, p: Program, with: Text[], c, lsr, what: u8[]): // a TypeError
+	if not s.say.speaks:
+		s.w(with, c)
+		s.type_error(what)
+		return
+	let at = s.say_rare(s.e(with, lsr))
+	s.say_line([n(s.line), n(u32(what[0] == 'R'))], "rt_type_error(edit m, $, $)")
+	s.comes_out(p)
+	s.say_end(at)
+fn comes_out(edit s: Em, p: Program):                   // something was thrown, while Laser S is written
+	match s.say_gone(p):
+		Fine: pass
+		Failed: s.say.stuck = true
+fn put_elem(edit s: Em, m: Mem, r, i, e: Text):         // element i, which is there, of an array
+	if m == Mem.Z: return
+	if s.say.speaks: s.say_put(m, s.e([r, i, n(size_of(m))], "place(m.h, $, $, $)"), 0, e)
+	else: s.w([s.tag(m), r, i, e], "set_$(ARR($)->data, $, $);")
+fn say_over(edit s: Em, i, many, from, r: Text, calls: bool): // begins a loop over an array. calls: what it does can make the array shorter
+	s.say_def(many, Rep.I, s.e([r], "atu(m.h, $, 4)"))
+	s.say.out.add(Say.For(i, s.e([from, many], "$..<$")))
+	if not calls: return
+	let at = s.say_rare(s.e([i, r], "($ >= atu(m.h, $, 4))"))
+	s.say_line([], "break")
+	s.say_end(at)
+fn say_fill(edit s: Em, m: Mem, r, from, to, e: Text):  // puts the same into a part of an array
+	if m == Mem.Z: return
+	let x = s.say_held(rep_in(m), e)
+	let i = s.tmp()
+	s.say.out.add(Say.For(i, s.e([from, to], "$..<$")))
+	s.put_elem(m, r, i, x)
+	s.done()
+	s.say_long(s.e([to, from], "$ -% $"))
+fn made_text(edit s: Em, with: Text[], c, lsr: u8[]) -> Ex: // one that a function of the runtime makes
+	let x = str(s.two(with, c, lsr))
+	return s.hold(x) if s.say.speaks else x
+fn what_it_says(s: Em, e: Text) -> u8[+]:
+	let Piece(from, to) = e else: return []
+	return copy(s.texts[from..<to])
+// A callback of a built-in function, see `back` in backs.lsr. `on` is what the interpreter does if it ends otherwise: all that is left of the built-in function.
+fn say_back(edit s: Em, p: Program, b: Built, f, this: Ex, args: Ex[], on: Text) -> Ex or Not:
+	let ret = s.gives_back(b)
+	let before = s.say.given
+	let softs = s.an.softs and not ret.is_none()
+	let forms = s.say_held(Rep.I, s.t("i64(rt_loosened(m))")) if softs else Text.None
+	s.say.given = on
+	s.say.rests = true
+	let y = s.say_call(p, b.calls, [f], this, args, [], ret)
+	s.say.given = before
+	s.say.rests = false
+	let x = try y
+	if softs:
+		// What this goes over can have another form after the call.
+		let at = s.say_rare(s.e([forms], "(i64(rt_loosened(m)) != $)"))
+		let got = try s.say_conv(x, Rep.V)
+		s.say_rest_of(p, on, got)
+		s.say_end(at)
+	return x
+fn say_rest_of(edit s: Em, p: Program, on, got: Text):     // the interpreter does what is left, and goes on
+	let given = s.put_for(on, RESULT, got)
+	match s.say_go_on(p, given, true):
+		Fine: pass
+		Failed: s.say.stuck = true
+fn say_go_on(edit s: Em, p: Program, given: Text, rests: bool) or Not: // after an operation that the interpreter has ended, or with `rests` ends now: `given` is what it gives
+	if not rests:
+		try s.say_hand_over(given, p)
+		return
+	let t = s.say_held(Rep.V, given)
+	let at = s.say_rare(s.t("(unwound(m.h) != 0)"))
+	try s.say_gone(p)
+	s.say_end(at)
+	try s.say_hand_over(t, p)
+fn say_gap(edit s: Em, m: Mem) -> Text: return s.t("-0x80000000" if m == Mem.H else "2" if m == Mem.G else "HOLE") // what stands for nothing in an array
+fn say_ta_set(edit s: Em, h: u32, r, i: Text, x: Ex):    // element i, which is there, of binary data
+	let at = s.say_place(h, r, i)
+	match s.say_ta_put(s.an.kind(h - KIND0).n, at, x):
+		Fine: pass
+		Failed: s.say.stuck = true

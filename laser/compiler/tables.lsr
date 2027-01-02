@@ -1,0 +1,637 @@
+// What the interpreter has to know about compiled code: which kinds of objects there are, which functions have compiled copies, where it takes over and where it can hand back.
+use map
+use sort
+use bits
+use text
+use ir
+use names
+use number
+use value
+use sets
+use notes
+use found
+use an
+use asked
+use look
+use classes
+use general
+use props
+use laid
+use flow
+use code
+use image
+use em
+use plans
+use conv
+use fields
+use fits
+use hand
+use gc
+use calling
+use lent
+use ops
+use sections
+
+record Table: t: u8[+], many: u32                       // `{ …, … }` for C, one entry after the other
+fn next(edit t: Table):                                 // before each entry
+	if t.many > 0: t.t.add(',')
+	t.many += 1
+fn entry(edit s: Em, with: Text[], x: u8[], edit t: Table):  // one that is a record itself
+	t.next()
+	t.t.add('{')
+	add_c(edit t.t, s.texts, with, x)
+	t.t.add('}')
+fn add_num(edit t: Table, x: u64):
+	t.next()
+	t.t.add_number(x)
+fn less_one(edit t: Table, x: u32):                     // -1 for NONE
+	t.next()
+	if x == NONE: t.t.add_all("-1")
+	else: t.t.add_small(x)
+fn add_table(edit s: Em, type, name: u8[], t: Table, none: u8[]): // `none`: what stands there if it is empty, which C does not allow
+	s.text.add_all("static const ")
+	s.text.add_all(type)
+	s.text.add(' ')
+	s.text.add_all(name)
+	s.text.add_all("[] = {")
+	s.text.add_all(t.t)
+	if t.many == 0: s.text.add_all(none)
+	s.text.add_all("};\n")
+fn records(edit s: Em, type, name: u8[], t: Table): s.add_table(type, name, t, "{0}")
+fn numbers(edit s: Em, type, name: u8[], t: Table): s.add_table(type, name, t, "0")
+
+
+// ---- kinds of objects
+
+fn slot_in(edit s: Em, name: u32, off: u32, mem: Mem, given: Value, absent, rank, open: u32): // where a property is, or something captured
+	let is = given.with(UNDEF) if absent > 0 else given
+	let fit = s.fit_shut(is) if mem == Mem.Z else s.fit_in(is, open) if open != 0 else s.fit(is)
+	let always = s.always(is) if mem == Mem.Z else n(0)
+	var t: u8[+]
+	let type = s.mem_name(mem)
+	add_c(edit t, s.texts, [n(name), n(off), n(fit), type, n(absent), n(rank), always], "$, $, $, M_$, $, $, $")
+	s.hand.slots.add(take(edit t))
+fn slots_of(edit s: Em, o: O) -> u32:                   // the properties of an object. Says where they begin
+	var l: Name[+]
+	for e in s.an.objs[o].props.entries: l.add(e.key)
+	// The interpreter looks for names and what is expected first, and all of the places go in together after that.
+	var all: u8[+][+]
+	for name, i in l:
+		let x = s.an.prop_is(o, i)
+		let f = s.laid.fields[s.laid.at[o] + i]
+		let absent = 0 if not x.absent else 6 if s.an.objs[o].paired(name) else 2 if x.is.may(UNDEF) else 1
+		let at = s.str_const(name)
+		let open = 0 if not s.is_open_in(o, name) or s.hand.shut.has(o) else 64 if f.mem == Mem.V else 128
+		s.slot_in(at, f.off, f.mem, x.is, absent, f.rank, open)
+		all.add(s.hand.slots.pop())
+	let from = s.hand.slots.len
+	for edit x in all: s.hand.slots.add(take(edit x))
+	return from
+fn kind_entry(edit s: Em, p: Program, edit t: Table, o: O):
+	let k = s.an.kind(o)
+	let many = n(s.an.objs[o].props.entries.len)
+	let size = n(s.laid.sizes[o])
+	// 0: only the interpreter makes these. 1: they stay as they are. Others can take on another form, and nothing counts on them not to (2), or some copies do (3).
+	let soft = n(1) if not s.an.soft(o) else n(3) if s.any_firm and not s.shaky.objs[o] else n(2)
+	match k.sort:
+		// The real object is made with all others that are built in.
+		Native, Any, Odd: s.entry([], "K_FWD, 0, 0, 0, 0, 0, 0, 0, 8, 0, 0", edit t)
+		Func:
+			let from = s.hand.slots.len
+			var all: u8[+][+]
+			for is, i in copy(s.an.objs[o].caps):
+				let x = s.laid.caps[o][i]
+				s.slot_in(0, x.off, x.mem, is, 0, 0, 0)
+			s.hand.caps[k.n] = from
+			s.entry([soft, n(s.an.objs[o].caps.len), n(from), size, n(k.n)], "K_FUNC, 0, 0, $, $, $, 0, 0, $, $, 0", edit t)
+		Class:
+			let from = s.class_slots(p, o, k.n)
+			s.entry([soft, many, n(from), n(k.n)], "K_CLASS, 0, 0, $, $, $, 0, 0, 8, $, 0", edit t)
+		Inst: s.record_entry(o, soft, n(k.n + 1), edit t)
+		Err: s.record_entry(o, soft, s.t("P_ERR"), edit t)
+		Lit:
+			let id = s.t("P_BARE" if s.an.objs[o].bare else "0")
+			let elem = s.an.objs[o].elem
+			if not s.an.objs[o].general: return s.record_entry(o, soft, id, edit t)
+			s.entry([soft, n(s.fit(elem)), id], "K_DICT, M_V, 0, $, 0, 0, $, 0, 0, $, 0", edit t)
+		Arr, Cell:
+			if k.sort == Sort.Arr and not s.an.objs[o].general:
+				let from = s.hand.slots.len
+				for i in 0..<s.an.objs[o].props.entries.len:
+					let name = s.an.names.number_name(i)
+					let f = s.field_there(o, name) else: continue
+					s.slot_in(0, f.off, f.mem, s.an.prop_is(o, s.an.prop(o, name)).is, 0, 0, 0)
+				return s.entry([soft, many, n(from), size], "K_ROW, 0, 0, $, $, $, 0, 0, $, 0, 0", edit t)
+			let holds = s.laid.elems[o]
+			var is = s.an.objs[o].elem
+			if holds.mem == Mem.H: is.num.lo = max(is.num.lo, LOW32 + 1)
+			let fit = n(s.fit_shut(is) if holds.mem == Mem.Z else s.fit(is))
+			let always = s.always(holds.is) if holds.mem == Mem.Z else n(0)
+			s.entry([s.t("K_CELL" if k.sort == Sort.Cell else "K_ARR"), s.mem_name(holds.mem), soft, fit, always], "$, M_$, 0, $, 0, 0, $, 0, 0, 0, $", edit t)
+		Ta: s.entry([n(k.n), soft], "K_TA, 0, $, $, 0, 0, 0, 0, 0, 0, 0", edit t)
+		Map, Set:
+			let its = s.an.objs[o].key
+			let their = s.an.objs[o].elem
+			let key = n(s.fit(its))
+			let elem = n(s.fit(their))
+			s.entry([soft, elem, key], "K_MAP, M_V, 0, $, 0, 0, $, $, 0, 0, 0" if k.sort == Sort.Map else "K_SET, M_V, 0, $, 0, 0, $, $, 0, 0, 0", edit t)
+		It: s.entry([n(k.a)], "K_IT, 0, $, 1, 0, 0, 0, 0, 16, 0, 0", edit t)
+		Sym:
+			let at = s.obj_const(o) if fixed_symbol(p, s.an, o) else 0
+			s.entry([soft, n(at)], "K_SYM, 0, 0, $, 0, $, 0, 0, 8, 0, 0", edit t)
+		// The real object is made when the interpreter first gets to see it.
+		Re:
+			let text = n(s.str_const(k.a))
+			let flags = n(s.str_const(k.b))
+			s.entry([text, flags], "K_LAZY, 0, 0, 0, 0, $, $, 0, 8, 0, 0", edit t)
+fn record_entry(edit s: Em, o: O, soft, id: Text, edit t: Table):
+	let from = s.slots_of(o)
+	read b = s.an.objs[o]
+	let order = 1 if b.ranked() else 0 if b.ordered() else 2
+	s.entry([n(order), soft, n(b.props.entries.len), n(from), n(u32(b.pairs.len > 0)), n(s.laid.sizes[o]), id], "K_REC, 0, $, $, $, $, 0, $, $, $, 0", edit t)
+fn class_slots(edit s: Em, p: Program, o: O, class: u32) -> u32:
+	var names: Name[+]
+	for e in s.an.objs[o].props.entries: names.add(e.key)
+	let from = s.hand.slots.len
+	for name, i in names:
+		let x = s.an.prop_is(o, i)
+		let absent = 0 if not x.absent else 6 if s.an.objs[o].paired(name) else 2 if x.is.may(UNDEF) else 1
+		s.stat(class, name)
+		let at = s.str_const(name)
+		s.hand.stats.add(StaticAt(class:, n: name))
+		s.slot_in(at, p.globals.len + s.hand.stats.len - 1, Mem.V, x.is, absent, 0, 0)
+	return from
+fn add_tag(edit t: u8[+], k: Kind):                     // what a kind is called for people
+	match k.sort:
+		Native: t.add_all("Native")
+		Func: t.add_all("Func")
+		Class: t.add_all("Class")
+		Inst: t.add_all("Inst")
+		Lit: t.add_all("Lit")
+		Arr: t.add_all("Arr")
+		Ta: t.add_all("Ta")
+		Cell: t.add_all("Cell")
+		Map: t.add_all("Map")
+		Set: t.add_all("Set")
+		Sym: t.add_all("Sym")
+		Err: return t.add_all("Err")
+		Any: return t.add_all("Any")
+		Odd: return t.add_all("Odd")
+		It: return add_c(edit t, [], [n(k.a), n(k.n), n(k.v)], "It($,$,$)")
+		Re: return add_c(edit t, [], [n(k.a), n(k.b), n(k.n), n(k.v)], "Re($,$,$,$)")
+	match k.sort:
+		Native, Func, Class, Inst, Ta: add_c(edit t, [], [n(k.n)], "($)")
+		_: add_c(edit t, [], [n(k.n), n(k.v)], "($,$)")
+
+// ---- functions
+
+fn needs(p: Program, s: Em, live: bool[]) -> u32[+]:    // by copy: how many globals have to be set, in their order, before it can run
+	var rank = table(p.globals.len, 0)
+	for g, i in s.hand.order: rank[g] = i + 1
+	var need = table(live.len, 0)
+	var calls: C[+][+]
+	for c in 0..<live.len:
+		var l: C[+]
+		if live[c]:
+			read f = p.funcs[s.an.copies[c].f]
+			for b in f.order:
+				if not s.runs_block(c, b): continue
+				for v in f.blocks[b].ins:
+					match f.vals[v].op:
+						GGet(g): need[c] = max(need[c], rank[g])
+						_: pass
+			for e in s.an.copies[c].calls.entries: add_targets(edit l, e.value)
+		calls.add(take(edit l))
+	var more = true
+	while more:
+		more = false
+		for l, c in calls:
+			for t in l:
+				if not live[t] or need[t] <= need[c]: continue
+				need[c] = need[t]
+				more = true
+	return need
+fn is_ready(edit s: Em, need: u32) -> Text: return s.e([n(need), n(need)], "($ <= X.set || ready($))")
+fn copy_name(edit s: Em, c: C) -> Text: return s.e([n(c)], "sw$" if s.firm[c] else "so$") // the C function to call from outside
+fn thunk(edit s: Em, c: C):                             // a function that calls a compiled copy with values of any kind
+	let f = s.an.copies[c].f
+	var args: Text[+]
+	if s.laid.env[f]: args.add(s.t("env"))
+	let this = s.an.copies[c].this
+	if s.rep(this) != Rep.Z: args.add(s.conv(Ex(e: s.t("self"), rep: Rep.V, is: this), s.rep(this)))
+	for a, i in copy(s.an.copies[c].params):
+		if s.rep(a) == Rep.Z: continue
+		let e = s.e([n(i), n(i)], "(n > $ ? a[$] : UNDEFV)")
+		args.add(s.conv(Ex(e:, rep: Rep.V, is: a), s.rep(a)))
+	let rest = s.an.copies[c].rest
+	if s.rep(rest) != Rep.Z:
+		let e = s.e([n(s.an.copies[c].params.len), n(s.kind_of_rest(rest))], "rest_of(n, a, $, $)")
+		args.add(s.conv(Ex(e:, rep: Rep.V, is: rest), s.rep(rest)))
+	if s.counts[f]: args.add(s.t("(i64)n"))
+	let ret = s.an.copies[c].gives
+	let call = s.e([s.copy_name(c), s.listed(args, ", ")], "$($)")
+	let e = s.e([call, s.always(ret)], "$; return $") if s.rep(ret) == Rep.Z else s.e([s.conv(Ex(e: call, rep: s.rep(ret), is: ret), Rep.V)], "return $")
+	s.put([n(c), e], "static u64 th$(u32 env, u64 self, u32 n, const u64 *a) { $; }\n")
+fn copy_takes(s: Em, c: C) -> Value[+]:
+	var l: Value[+] = [s.an.copies[c].this]
+	l.add_all(s.an.copies[c].params)
+	return l
+fn aim(edit s: Em, f: F, own: C[], need: u32[]):        // calls the first copy that takes what there is, for a call that knows the function from a training run
+	s.put([n(f)], "static bool aim$(u32 env, u64 self, u32 n, const u64 *a, u64 *out) {\n")
+	// Where the others haven't taken them so many times in a row, the general one is asked first, but for now and then
+	let skips = not s.an.notes.some and own.len > 1 and own.len <= 6 and s.an.copies[own[own.len - 1]].general
+	if skips: s.text.add_all("static u8 no; if (no < 16 || !(++no & 31)) {\n")
+	for c, at in own[0..<min(own.len, 6)]:
+		let last = skips and at + 1 == own.len
+		if last: s.text.add_all("if (no < 16) no++;\n}\n")
+		var tests: Text[+] = [s.is_ready(need[c])]
+		var params: Text[+]
+		for a, i in s.copy_takes(c):
+			if i > 0: params.add(s.e([n(i - 1), n(i - 1), n(i - 1)], "u64 p$_ = n > $ ? a[$] : UNDEFV; "))
+			let fit = s.fit_shut(a)
+			if fit == 0: continue
+			let e = s.t("self") if i == 0 else s.e([n(i - 1)], "p$_")
+			tests.add(s.fits_shut(e, a, fit))
+		s.put([s.listed(params, ""), s.listed(tests, " && "), s.t("no = 0; ") if skips and not last else Text.None, n(c)], "{ $if ($) { $u64 r = th$(env, self, n, a); if (UNLIKELY(X.unwind == 3)) { X.unwind = 0; r = X.result; } *out = r; return true; } }\n")
+	s.text.add_all("return false;\n}\n")
+fn upward(edit s: Em, g: C, need: u32[]):               // a call from a general copy: the first copy that takes what there is, and the general one if none does
+	let ret = s.gives[g]
+	let r = s.rep(ret)
+	let fit = s.fit(ret)
+	let env = s.laid.env[s.an.copies[g].f]
+	let own = s.taken_by(g)
+	s.put([s.up_head(g)], "$ {\n")
+	let skips = not s.an.notes.some and s.closer[g].len > 0
+	if skips: s.text.add_all("  static u8 no; if (no < 16 || !(++no & 31)) {\n")      // as in `aim`
+	for c in copy(s.closer[g]): s.try_copy(g, c, own, ret, fit, need, skips)
+	if skips: s.text.add_all("  if (no < 16) no++;\n  }\n")
+	var args: Text[+]
+	if env: args.add(s.t("env"))
+	for x in own:
+		if x.rep != Rep.Z: args.add(x.e)
+	let its = s.an.copies[g].gives
+	let call = s.e([n(g), s.listed(args, ", ")], "so$($)")
+	if r == Rep.Z: s.put([call], "  $;\n}\n")
+	else if s.rep(its) == Rep.Z: s.put([call, s.t("0") if its.is_none() else s.const_as(its, r)], "  $; return $;\n}\n")
+	else: s.put([s.conv(Ex(e: call, rep: s.rep(its), is: its), r)], "  return $;\n}\n")
+fn try_copy(edit s: Em, g, c: C, own: Ex[], ret: Value, fit: u32, need: u32[], skips: bool):
+	let firm = s.firm[c]
+	let r = s.rep(ret)
+	var tests, args: Text[+]
+	if s.laid.env[s.an.copies[g].f]: args.add(s.t("env"))
+	if need[c] > need[g]: tests.add(s.is_ready(need[c]))
+	if not firm and s.hand.slips[c]: tests.add(s.e([n(c)], "sp$.bad != 1"))
+	let its = s.copy_takes(c)
+	for x, i in own:
+		let b = its[i]
+		let e = s.always(x.is) if x.rep == Rep.Z else s.conv(x, Rep.V)
+		let k = s.fit_shut(b)
+		if k != 0 and s.an.join(b, x.is) != b: tests.add(s.fits_shut(e, b, k))
+		if s.rep(b) != Rep.Z: args.add(s.conv(Ex(e:, rep: Rep.V, is: b), s.rep(b)))
+	let gives = s.an.copies[c].gives
+	let q = s.rep(gives)
+	let call = s.e([s.copy_name(c), s.listed(args, ", ")], "$($)")
+	let leave = s.e([n(c), n(c)], "U$ || W$") if firm else s.e([n(c)], "W$")
+	let back = s.t("return;") if r == Rep.Z else s.e([s.ctype(r), s.conv(Ex(e: s.t("X.result"), rep: Rep.V, is: ret), r)], "$ b_ = $; return b_;")
+	let look = Text.None if fit == 0 else s.e([n(fit)], " || !fits(X.result, $)")
+	var end = s.t("return;")
+	if gives.is_none(): end = s.t("__builtin_trap();")
+	else if r != Rep.Z: end = s.e([s.const_as(gives, r) if q == Rep.Z else s.conv(Ex(e: s.t("r_"), rep: q, is: gives), r)], "return $;")
+	let test = n(1) if tests.len == 0 else s.listed(tests, " && ")
+	let into = Text.None if q == Rep.Z else s.e([s.ctype(q)], "$ r_ = ")
+	s.put([test, s.t("no = 0; ") if skips else Text.None, into, call, leave, look, s.t("return;" if r == Rep.Z else "return 0;"), back, end], "  if ($) { $$$; if (($) && UNWINDING) { if (X.unwind != 3 || X.broken$) $ X.unwind = 0; $ } $ }\n")
+record Own: c: C, general: bool, expects: f64
+fn is_sooner(a, b: Own) -> bool: return b.general if a.general != b.general else a.expects < b.expects
+fn own_copies(s: Em, p: Program, f: F, live: bool[], seeds: bool[]) -> C[+]: // those that the interpreter can call: the ones that expect the least come first, and those that take anything last
+	var l: Own[+]
+	if f == 0 or not callable(p.funcs[f]): return []
+	for c in s.an.copies_of[f]:
+		if live[c] and (s.an.copies[c].general or s.an.copies[c].rest.is_none() or seeds[c]): l.add(Own(c:, general: s.an.copies[c].general, expects: expects(s.an, c)))
+	sort_with(edit l, is_sooner)
+	var all: C[+]
+	for x in l: all.add(x.c)
+	return all
+
+// ---- all tables, to come after the compiled functions, and the program as bytecode
+
+fn write_tables(edit s: Em, p: Program, live: bool[], edit blob: u8[+]): // adds the tables to `text`
+	// Kinds, first because they fill the other tables.
+	var kinds: Table
+	for o in 0..<s.an.objs.len: s.kind_entry(p, edit kinds, o)
+	let need = needs(p, s, live)
+	var more: More
+	var given: u8[+][+]
+	for e in s.an.given.entries: given.add(s.an.names.text_of(e.value))
+	var copies, aims, lists: Table
+	var bare = table(p.funcs.len, false)
+	var seeds = table(live.len, false)
+	for c in s.an.seeds: seeds[c] = true
+	for f, i in p.funcs:
+		let class = old_class(p, s.an, i)
+		var o = s.an.find(made(Sort.Func, i, 0) if class == NONE else made(Sort.Class, class, 0))
+		if o != NONE and s.an.objs[o].wild: o = NONE
+		let env = s.laid.env[i]
+		let cell = s.obj_const(o) if o != NONE and not env else 0
+		let own = s.own_copies(p, i, live, seeds)
+		var asks = false
+		for x in f.vals: asks = asks or x.op == Op.Callee or x.op == Op.Active
+		more.funcs.add(FuncMore(header: 0 if o == NONE else o + KIND0, cell:, caps: s.hand.caps[i], copies: copies.many, many: own.len, env: u32(env) + u32(env and asks)))
+		for c in own:
+			s.thunk(c)
+			s.entry([n(c), n(lists.many), n(need[c])], "th$, $, $", edit copies)
+			for a in s.copy_takes(c):
+				let at = s.fit_shut(a)
+				lists.add_num(at)
+		if own.len > 0: s.aim(i, own, need)
+		aims.next()
+		if aims.many > 1: aims.t.add(' ')
+		if own.len > 0: add_c(edit aims.t, [], [n(i)], "aim$")
+		else: aims.t.add('0')
+		bare[i] = own.len == 0
+	for g in 0..<live.len:
+		if s.hand.ups[g]: s.upward(g, need)
+	let held = s.write_classes(p, edit more)
+	let known = s.known_table()
+	let globs = s.write_globals(p)
+	var regs, sites: Table
+	for x in s.hand.sites:
+		s.entry([n(x.f), n(x.pc), n(regs.many), n(x.ret), n(x.to - x.from), n(u32(x.nogc)), n(x.many)], "$, $, $, $, $, $, $", edit sites)
+		for r in s.hand.regs[x.from..<x.to]: regs.add_num(r)
+	let gos = s.write_starts(copy(s.hand.gos), need, "go", edit regs, edit lists)
+	s.records("struct Go", "GOS", gos)
+	let loops = s.write_starts(copy(s.hand.loops), need, "ln", edit regs, edit lists)
+	s.records("struct Loop", "LOOPS", loops)
+	s.numbers("u16", "REGS", regs)
+	s.numbers("u32", "FITOBJS", list_table(s.hand.lists))
+	s.numbers("u32", "FITLISTS", lists)
+	s.numbers("u32", "GLOBS", globs)
+	s.numbers("u32", "ORDER", list_table(s.hand.order))
+	s.numbers("i32", "PARENT", held.parent)
+	s.numbers("i32", "OVER", held.over)
+	s.numbers("u32", "HELDAT", held.at)
+	s.protos([n(p.classes.len + 1), n(held.held.many + 1)], "static u8 LIVE[$], ISHELD[$];\n")
+	var fits, slots, mades: Table
+	for e in s.hand.fits.entries: add_text(edit fits, e.key)
+	for x in s.hand.slots: add_text(edit slots, x)
+	for x in s.hand.mades: add_text(edit mades, x)
+	s.records("struct Fit", "FITS", fits)
+	s.records("struct Slot", "SLOTS", slots)
+	s.records("struct Kind", "KINDS", kinds)
+	s.records("struct Made", "MADE", mades)
+	s.records("struct Site", "SITES", sites)
+	s.records("struct Clone", "CLONES", copies)
+	s.records("struct Known", "KNOWN", known)
+	s.records("struct Held", "HELD", held.held)
+	s.write_states(p)
+	let names = s.write_names(p)
+	// Big integers that the program writes down are there from the start.
+	var bigs = false
+	for f in p.funcs:
+		for x in f.vals:
+			match x.op:
+				BigInt: bigs = true
+				_: pass
+	// A call can name a function that the training run has seen there and that has no copies now. Then it goes the usual way.
+	for is, f in s.hand.aims:
+		if is and bare[f]: add_c(edit s.text, [], [n(f)], "static bool aim$(u32 env, u64 self, u32 n, const u64 *a, u64 *out) { return false; }\n")
+	s.text.add_all("static bool (*const AIMS[])(u32, u64, u32, const u64 *, u64 *) = {")
+	s.text.add_all(aims.t)
+	s.text.add_all("};\n")
+	s.write_setup(bigs, names, gos.many, loops.many, known.many)
+	for e, i in s.an.given.entries:
+		let at = s.hand.code.image.text(given[i])
+		more.names.set(e.key, at)
+	s.hand.code.write(p, more, edit blob)
+	// What the heap starts with. Whatever comes later is made while the program runs.
+	s.protos([n(s.hand.code.image.bytes.len)], "enum { IMAGE = $ };\n")
+fn add_text(edit t: Table, x: u8[]):
+	t.next()
+	t.t.add('{')
+	t.t.add_all(x)
+	t.t.add('}')
+fn list_table(l: u32[]) -> Table:
+	var t: Table
+	for x in l: t.add_num(x)
+	return t
+fn write_starts(edit s: Em, given: GoAt[+], need: u32[], name: u8[], edit regs, edit lists: Table) -> Table: // where generators go on, or loops. Those that expect the least come last
+	var order: Starting[+]
+	for g, i in given: order.add(Starting(pc: g.pc, general: s.an.copies[g.c].general, c: g.c, i:))
+	sort_with(edit order, is_before)
+	var t: Table
+	for x, i in order:
+		read g = given[x.i]
+		if name == "go": s.say.gos.set(StaticAt(class: g.c, n: g.v), i + 1)
+		if name == "go": s.protos([n(g.c), n(g.v), n(i + 1)], "enum { G$_$ = $ };\n")
+		s.entry([n(g.pc), n(g.v), s.t(name), n(g.c), n(regs.many), n(lists.many), n(g.regs.len), n(need[g.c])], "$, $, $$, $, $, $, $", edit t)
+		for r in g.regs: regs.add_num(r)
+		for f in g.fits: lists.add_num(f)
+	return t
+record Starting: pc: u32, general: bool, c: C, i: u32
+fn is_before(a, b: Starting) -> bool:
+	if a.pc != b.pc: return a.pc < b.pc
+	if a.general != b.general: return b.general
+	return a.c < b.c
+record Olds: parent, over, at, held: Table              // what is expected on the prototypes of functions that are used as classes
+fn write_classes(edit s: Em, p: Program, edit more: More) -> Olds:
+	var t: Olds
+	for c in 0..<p.classes.len:
+		let own = s.an.find(made(Sort.Class, c, 0))
+		let its = s.an.find(made(Sort.Inst, c, 0))
+		let cell = s.obj_const(own) if own != NONE else 0
+		more.classes.add(ClassMore(cell:, header: 0 if its == NONE or s.an.objs[its].wild else its + KIND0))
+		t.at.add_num(t.held.many)
+		if s.an.old_at[c] == NONE:
+			t.parent.less_one(parent_class(s.an, c))
+			t.over.less_one(NONE)
+			continue
+		let old = copy(s.an.old[s.an.old_at[c]])
+		t.parent.less_one(NONE)
+		t.over.less_one(old.parent)
+		for x in old.held: s.held_entry(edit t.held, x)
+	t.at.add_num(t.held.many)
+	return t
+fn held_entry(edit s: Em, edit t: Table, x: HeldAs):
+	var how = 0                                     // 1: only the interpreter knows it, 2: it is a getter
+	var is = n(0)
+	match x.is:
+		Fun(f):
+			let o = s.an.find(made(Sort.Func, f, 0))
+			if o == NONE or s.an.objs[o].wild or s.laid.env[f]: how = 1
+			else: is = s.as_long(TAGR | s.obj_const(o))
+		Val(a):
+			match a.bits:
+				NUM: is = s.as_long(as_bits(nan if a.num.nan else -0.0 if a.num.nz else a.num.lo))
+				UNDEF: is = s.as_long(TAGR)
+				NULL: is = s.as_long(TAGR | 1)
+				_: is = s.as_long(TAGB | u64(a.bits == TRUE))
+		Acc: how = 3 if s.an.name_is(x.name, SYMBOLS) else 2
+		Other: how = 1
+	s.entry([n(s.str_const(x.name)), n(how), n(u32(x.late)), is], "$, $, $, $u", edit t)
+record Native: name: u8[+], o: O
+fn comes_first(a, b: Native) -> bool: return a.name < b.name if a.name != b.name else a.o < b.o
+fn known_table(edit s: Em) -> Table:                    // built-in objects by their full names, for when the interpreter makes them
+	var l: Native[+]
+	for o in 0..<s.an.objs.len:
+		if s.an.sort_of(o) == Sort.Native: l.add(Native(name: s.an.names.text_of(s.an.kind(o).n), o:))
+	sort_with(edit l, comes_first)
+	var t: Table
+	for x in l:
+		let at = s.obj_const(x.o)
+		s.entry([s.t(x.name), n(at)], "\"$\", $", edit t)
+	return t
+
+// ---- variables of the program
+
+fn write_globals(edit s: Em, p: Program) -> Table:      // how the interpreter reads and sets them, and static properties. Gives what is expected of each global
+	var globs, gat: Table
+	var vars: Slot[+]
+	for g in 0..<p.globals.len:
+		let x = s.global(p, g)
+		let at = s.fit(x.is)
+		globs.add_num(at)
+		vars.add(x)
+	for x in copy(s.hand.stats): vars.add(s.stat(x.class, x.n))
+	// Bundlers make a function for each thing that a module exports, which only returns a variable. Those are read all the time, so the variables are in a table as well.
+	for is, g in only_returned(p):
+		if not is: continue
+		read x = vars[g]
+		match x.mem:
+			Z: s.quick_entry([n(g), s.always(x.is)], "[$] = { 0, $, 1 }", edit gat)
+			R: s.quick_entry([n(g), x.name], "[$] = { &$, TAGR, 2 }", edit gat)
+			V: s.quick_entry([n(g), x.name], "[$] = { &$, 0, 3 }", edit gat)
+			_: pass
+	s.text.add_all("#define GATP 0\n" if gat.many == 0 else "#define GATP GAT\n")
+	if gat.many > 0:
+		add_c(edit s.text, [], [n(vars.len + 1)], "static const struct GAt GAT[$] = { ")
+		s.text.add_all(gat.t)
+		s.text.add_all(" };\n")
+	s.text.add_all("static u64 glob_get(u32 i) {\nswitch (i) {\n")
+	var set: u8[+]
+	for x, i in vars:
+		if x.mem == Mem.Z:
+			s.put([n(i), s.always(x.is)], "case $: return $;\n")
+			continue
+		s.put([n(i), s.conv(Ex(e: x.name, rep: rep_in(x.mem), is: x.is), Rep.V)], "case $: return $;\n")
+		let v = s.conv(Ex(e: s.t("v"), rep: Rep.V, is: x.is), rep_in(x.mem))
+		add_c(edit set, s.texts, [n(i), x.name, v], "case $: $ = $; break;\n")
+	s.text.add_all("}\nreturn UNDEFV;\n}\nstatic void glob_set(u32 i, u64 v) {\nswitch (i) {\n")
+	s.text.add_all(set)
+	s.text.add_all("}\n}\n")
+	return globs
+fn quick_entry(edit s: Em, with: Text[], x: u8[], edit t: Table):
+	t.next()
+	if t.many > 1: t.t.add(' ')
+	add_c(edit t.t, s.texts, with, x)
+fn only_returned(p: Program) -> bool[+]:                // by global: does a function do nothing but give it?
+	var is = table(p.globals.len, false)
+	for f in p.funcs:
+		if f.order.len != 1 or f.blocks[f.order[0]].ins.len != 1: continue
+		read b = f.blocks[f.order[0]]
+		let v = b.ins[0]
+		let GGet(g) = f.vals[v].op else: continue
+		match b.term:
+			Ret(x):
+				if x == v: is[g] = true
+			_: pass
+	return is
+fn write_states(edit s: Em, p: Program):                // what changes while the program runs, and what says how that is read
+	var most = 0
+	for x in s.hand.sites: most = max(most, x.to - x.from)
+	s.protos([n(most + 1), n(p.globals.len + 1)], "static u64 SAVE[$]; static u8 GSET[$] = { ")
+	// A variable that can be read before it is set says itself whether it has been.
+	for x, i in s.an.globals: s.protos.add_all((", 1" if x.unset else ", 0")[0 if i > 0 else 2..<3])
+	s.protos([n(s.an.objs.len)], " };\nenum { NKINDS = $ };\n#ifdef LOSSES\nstatic const char *const KINDTAGS[] = { ")
+	for x in s.an.objs:
+		s.protos.add('"')
+		add_tag(edit s.protos, x.kind)
+		s.protos.add_all("\", ")
+	s.protos.add_all("0 };\n#endif\n")
+	s.write_sets()
+	var bits = table(s.hand.fits.entries.len + 1, 65535)
+	for e, i in s.hand.bits.entries: bits[e.key] = i & 65535
+	s.protos.add_all("static const u16 FITBIT[] = { ")
+	add_numbers(edit s.protos, bits)
+	s.protos([n(s.hand.bits.entries.len / 64 + 1)], " }; static u64 FITTED[$][KIND0 + 4 * NKINDS + 1]; static u8 DICTS_[KIND0 + 4 * NKINDS + 1];\n")
+fn add_numbers(edit t: u8[+], l: u32[]):
+	for x, i in l:
+		if i > 0: t.add_all(", ")
+		t.add_small(x)
+fn write_sets(edit s: Em):                              // for each kind one word that says in which of 64 sets it is
+	let sets = s.hand.sets.entries.len
+	for i in 0..<(sets + 63) / 64:
+		var words: u64[+]
+		words.add_many(KIND0 + s.an.objs.len * 4 + 1, 0)
+		for e, j in s.hand.sets.entries[i * 64..<min(sets, i * 64 + 64)]:
+			for k in e.key: words[k] |= 1 <<% j
+		s.protos([n(i)], "static const u64 KSETS$[] = { ")
+		for x, j in words:
+			if j > 0: s.protos.add_all(", ")
+			s.protos.add_number(x)
+			s.protos.add('u')
+		s.protos.add_all(" };\n")
+
+// ---- names
+
+record Counts: taken, added, lates, shared: u32
+record LateName: class: u32, name: u8[+], gets: u32
+fn is_earlier(a, b: LateName) -> bool:
+	if a.class != b.class: return a.class < b.class
+	if a.name != b.name: return a.name < b.name
+	return a.gets < b.gets
+fn write_names(edit s: Em, p: Program) -> Counts:
+	var soft: u8[+]
+	for g in 0..<p.globals.len: soft.add_all("0, " if not s.soft_global(p, g) else "2, " if s.any_firm and not s.shaky.globals[g] else "1, ")
+	// Names of globals that compiled code takes to be what they are at the start.
+	var taken, added, lates, shared: Table
+	for name in undeclared(p):
+		if not s.an.dynamic.has(name):
+			let at = s.str_const(name)
+			taken.add_num(at)
+	s.numbers("u32", "TAKEN", taken)
+	var l: LateName[+]
+	for e in s.an.notes.added.entries: l.add(LateName(class: 0, name: copy(e.key), gets: 0))
+	sort_with(edit l, is_earlier)
+	for x in l:
+		let name = s.an.names.name(x.name)
+		let at = s.str_const(name)
+		added.add_num(at)
+	s.numbers("u32", "ADDED", added)
+	l.cut(0)
+	for e in s.an.notes.added_to.entries:
+		for x in e.value.names.entries: l.add(LateName(class: e.key, name: copy(x.key), gets: u32(x.value)))
+		if e.value.symbols > 0: l.add(LateName(class: e.key, gets: e.value.symbols >> 1))
+	sort_with(edit l, is_earlier)
+	for x in l:
+		lates.add_num(x.class)
+		let at = s.late_name(p, x.name)
+		lates.add_num(at)
+		lates.add_num(x.gets)
+	s.numbers("u32", "LATES", lates)
+	var names: Name[+]
+	for e in s.an.shared.entries: names.add(e.key)
+	sort(edit names)
+	for x in names:
+		let kind = s.an.shared.get(x) else: continue
+		let o = s.an.find(kind)
+		if o != NONE:
+			let at = s.obj_const(o)
+			shared.add_num(at)
+	s.numbers("u32", "SHARED", shared)
+	s.protos.add_all("static const u8 GSOFT[] = { ")
+	s.protos.add_all(soft)
+	s.protos([n(p.globals.len + 1), n(s.hand.fits.entries.len + 1)], "0 }; static u8 GLOOSE[$]; static u8 *FITMAP[$];\n")
+	return Counts(taken: taken.many, added: added.many, lates: l.len, shared: shared.many)
+fn late_name(edit s: Em, p: Program, x: u8[]) -> u32:   // where that name is, or the symbol `@f:v`. 0 if nothing knows it
+	if x.len == 0: return 0
+	let colon = index_of(x, ":") else: 0
+	if x[0] != '@' or colon == 0:
+		let name = s.an.names.name(x)
+		return s.str_const(name)
+	let f = to_u64(x[1..<colon]) else: return 0
+	let v = to_u64(x[colon + 1..<x.len]) else: return 0
+	let o = s.an.find(made(Sort.Sym, u32(f), u32(v)))
+	return s.obj_const(o) if o != NONE and fixed_symbol(p, s.an, o) else 0
+fn write_setup(edit s: Em, bigs: bool, x: Counts, gos, loops, known: u32):
+	let kinds = n(s.an.objs.len)
+	s.put([s.yes(bigs), n(u32(not s.any_firm)), kinds, n(x.lates), n(x.added), n(loops), n(gos), n(x.taken), n(x.shared), kinds, n(known), n(s.hand.order.len)],
+		"static void tables(void) {\n  P.aims = AIMS;\n  X.bigs = $;\n  DICTS = DICTS_; P.fitmap = FITMAP; P.fitbit = FITBIT; P.fitted = FITTED[0]; X.cracked = $; P.nheads = KIND0 + 4 * NKINDS + 1; fits_start(sizeof FITMAP / sizeof *FITMAP, $); P.rxs = RXS; P.nrxs = NRXS; P.lates = LATES; P.nlates = $; P.added = ADDED; P.nadded = $; P.loops = LOOPS; P.nloops = $; P.gos = GOS; P.ngos = $; P.kinds = KINDS; P.fits = FITS; P.fitobjs = FITOBJS; P.fitlists = FITLISTS; P.slots = SLOTS; P.made = MADE; P.sites = SITES; P.regs = REGS; P.clones = CLONES; P.known = KNOWN; P.globs = GLOBS; P.order = ORDER; P.gsoft = GSOFT; P.gloose = GLOOSE; P.taken = TAKEN; P.ntaken = $; P.shared = SHARED; P.nshared = $;\n  P.nkinds = $; P.nknown = $; P.norder = $; P.glob_get = glob_get; P.glob_set = glob_set; P.gat = GATP; P.gset = GSET; P.parent = PARENT; P.held = HELD; P.heldat = HELDAT; P.over = OVER; P.live = LIVE; P.isheld = ISHELD; P.save = SAVE;\n#ifdef LOSSES\n  P.kindtags = KINDTAGS;\n#endif\n}\n")

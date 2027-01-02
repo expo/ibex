@@ -1,0 +1,123 @@
+// encodeURIComponent and its relatives, `escape` and `unescape`.
+use cage
+use heap
+use props
+use loop
+use runtime
+use show
+
+// Which characters below 128 stay as they are, a bit for each: letters, digits and these.
+const PLAIN: u64[2] = [0x03ff678200000000, 0x47fffffe87fffffe]       // -_.!~*'()
+const RESERVED: u64[2] = [0xac00985800000000, 0x0000000000000001]    // ;/?:@&=+$,#
+const ESCAPED: u64[2] = [0x03ffec0000000000, 0x07fffffe87ffffff]     // @*_+-./
+inline fn stays(set: u64[2], c: u32) -> bool: return c < 128 and set[c >> 6 & 1] >> (c & 63) & 1 != 0
+fn add_byte(edit to: u8[+], c: u32):
+	to.add('%')
+	to.add(HEX[c >> 4 & 15])
+	to.add(HEX[c & 15])
+pub fn s_g_encode(edit m: Cage, x: u64, whole: bool) -> u64 or Thrown:     // `whole`: a whole address, where reserved characters have a meaning and stay
+	let t = try to_text(edit m, x)
+	var set = PLAIN
+	if whole:
+		set[0] |= RESERVED[0]
+		set[1] |= RESERVED[1]
+	let n = count_of(m, t)
+	var i: u32 = 0
+	while i < n and stays(set, text_unit(m, t, i)): i += 1
+	if i == n: return text_at(t)
+	var out: u8[+]
+	out.room(n * 2)
+	add_part(m, edit out, t, 0, i)
+	while i < n:
+		let c = point(m, t, i, n)
+		i += 1
+		if stays(set, c): out.add(u8(c))
+		else if c < 0x80: add_byte(edit out, c)
+		else if c & 0xfffff800 == 0xd800:
+			return fail(edit m, "URIError: URI malformed")
+		else:
+			if c < 0x800: add_byte(edit out, 0xc0 | c >> 6)
+			else:
+				if c < 0x10000: add_byte(edit out, 0xe0 | c >> 12)
+				else:
+					i += 1
+					add_byte(edit out, 0xf0 | c >> 18)
+					add_byte(edit out, 0x80 | c >> 12 & 63)
+				add_byte(edit out, 0x80 | c >> 6 & 63)
+			add_byte(edit out, 0x80 | c & 63)
+	return text_at(new_text_short(edit m, out))
+fn digits_at(m: Cage, t, from, n, end: u32) -> u32:     // n hexadecimal digits as a number, or NONE
+	if u64(from) + u64(n) > u64(end): return NONE
+	var x: u32 = 0
+	for i in 0..<n:
+		let c = text_unit(m, t, from + i)
+		let d = c -% '0' if c -% '0' < 10 else (c | 32) -% 'a' +% 10 if (c | 32) -% 'a' < 6 else NONE
+		if d == NONE: return NONE
+		x = x << 4 | d
+	return x
+fn byte_at(m: Cage, t, i, end: u32) -> u32:             // of `%C3`, or NONE
+	return digits_at(m, t, i + 1, 2, end) if i < end and text_unit(m, t, i) == '%' else NONE
+pub fn s_g_decode(edit m: Cage, x: u64, whole: bool) -> u64 or Thrown:
+	let t = try to_text(edit m, x)
+	let n = count_of(m, t)
+	var i: u32 = 0
+	while i < n and text_unit(m, t, i) != '%': i += 1
+	if i == n: return text_at(t)
+	var out: u16[+]
+	out.room(n)
+	for j in 0..<i: out.add(u16(text_unit(m, t, j)))
+	while i < n:
+		let u = text_unit(m, t, i)
+		if u != '%':
+			out.add(u16(u))
+			i += 1
+			continue
+		let first = byte_at(m, t, i, n)
+		let size: u32 = 1 if first < 0x80 else 2 if first -% 0xc2 < 0x1e else 3 if first -% 0xe0 < 16 else 4 if first -% 0xf0 < 5 else 0
+		var c = first & 0x7f if size < 2 else first & 0x7f >> size
+		var ok = size > 0
+		for j in 1..<max(size, 1):
+			let b = byte_at(m, t, i + j * 3, n)
+			ok = ok and b < 0x100 and b & 0xc0 == 0x80
+			c = c << 6 | b & 63
+		// Not longer than it has to be, no half of a pair, and not behind the last character.
+		if not ok or size == 3 and (c < 0x800 or c & 0xfffff800 == 0xd800) or size == 4 and c -% 0x10000 >= 0x100000:
+			return fail(edit m, "URIError: URI malformed")
+		if whole and stays(RESERVED, c):
+			for j in 0..<3: out.add(u16(text_unit(m, t, i + j)))
+		else if c > 0xffff:
+			out.add(u16(0xd800 + ((c - 0x10000) >> 10)))
+			out.add(u16(0xdc00 + (c & 1023)))
+		else: out.add(u16(c))
+		i += size * 3
+	return text_at(new_text16(edit m, out))
+pub fn s_g_escape(edit m: Cage, x: u64) -> u64 or Thrown:
+	let t = try to_text(edit m, x)
+	var out: u8[+]
+	for i in 0..<count_of(m, t):
+		let c = text_unit(m, t, i)
+		if stays(ESCAPED, c): out.add(u8(c))
+		else if c < 256: add_byte(edit out, c)
+		else:
+			out.add_all("%u")
+			for j in 0..<4: out.add(HEX[c >> (12 - j * 4) & 15])
+	return text_at(new_text_short(edit m, out))
+pub fn s_g_unescape(edit m: Cage, x: u64) -> u64 or Thrown:
+	let t = try to_text(edit m, x)
+	let n = count_of(m, t)
+	var out: u16[+]
+	var i: u32 = 0
+	while i < n:
+		let c = text_unit(m, t, i)
+		var got = NONE
+		var size: u32 = 1
+		if c == '%':
+			if i + 1 < n and text_unit(m, t, i + 1) == 'u':
+				size = 6
+				got = digits_at(m, t, i + 2, 4, n)
+			else:
+				size = 3
+				got = digits_at(m, t, i + 1, 2, n)
+		out.add(u16(c if got == NONE else got))
+		i += 1 if got == NONE else size
+	return text_at(new_text16(edit m, out))

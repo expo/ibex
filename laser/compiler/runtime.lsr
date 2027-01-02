@@ -1,0 +1,118 @@
+// The runtime: its C is compiled once for each set of flags, and the result is kept beside the compiler. A compiled program is linked with it, and `vmrun` in there
+// is the interpreter for a program that has no compiled code.
+use text
+use commands
+
+// Its files with C, in `vm` beside the compiler. driver.sh looks if these are all
+const UNITS = "s_ibex main object objects_doors rare_doors values_doors layouts_doors calls_doors asks_doors run doors regexp_doors world_check proxy realm lib_object arrays_doors maps_doors lib_json text_doors numbers_doors dates_doors promise_doors typed_doors console_doors handed policy training runtime names_check"
+// Those where programs spend their time. With LIB=0 the others are compiled to be small, which makes the interpreter a fifth smaller and programs hardly slower
+const FAST = "s_ibex run object calls_doors asks_doors objects_doors layouts_doors maps_doors text_doors promise_doors lib_json doors"
+// For clang, in every call: what it is told everywhere, and what depends on where this runs
+const ALWAYS = "-O3 -ffp-contract=off -fno-math-errno -fno-strict-aliasing -fvisibility=hidden -fno-stack-protector -w -fno-caret-diagnostics -mllvm -vectorize-slp=false -fno-builtin-memset -DNO_SLP -Wl,-mllvm,-vectorize-slp=false"
+const ON_MAC = "-mcpu=apple-m1"
+const ON_LINUX = "-D_GNU_SOURCE -ffunction-sections -fdata-sections -fstack-clash-protection -fuse-ld=lld"
+fn here() -> u8[+]:
+	let kind = sys_kind()
+	if kind == 0: return copy(ON_MAC)
+	return text_of("-march=armv8-a+crc " if kind == 1 else "-march=x86-64-v2 ", ON_LINUX, "")
+// For the linker: nothing that isn't needed goes into the program. What follows is its name
+fn add_together(edit c: Command): c.add_words("-Wl,-dead_strip -o" if sys_kind() == 0 else "-Wl,--gc-sections -lm -o")
+
+record Ways:                                            // how it is built
+	level: u32                                      // LIB. 0: quickly. 1: all to be fast. 2: with a profile from the test programs. 3: small functions also go into other files, which takes twice as long
+	profiled: bool                                  // not with PGO=0, to see what the compiler does without any training
+	lto: u8[+]
+fn ways() -> Ways:
+	let level = setting("LIB")
+	let n = to_u64(level) else: 3
+	return Ways(level: u32(min(n, 3)), profiled: n >= 2 and not says("PGO", "0"), lto: copy("-flto=full" if says("LTO", "full") else "-flto=thin"))
+fn is_in(all, name: u8[]) -> bool:                      // of names with spaces between them
+	for w in split(all, " "):
+		if all[w.from..<w.to] == name: return true
+	return false
+fn any_starts(flags, with: u8[]) -> bool:               // each flag ends with 0
+	for f in split(flags, "\0"):
+		if starts_with(flags[f.from..<f.to], with): return true
+	return false
+
+fn compiles(w: Ways, home, unit, flags: u8[]) -> Command: // unit: one of UNITS, or "" to put them together
+	var c = Command()
+	let recording = any_starts(flags, "-fprofile-")
+	let small = w.level == 0 and not is_in(FAST, unit)
+	c.folder = text_of(home, "/vm", "")
+	c.add("clang")
+	c.add_words(ALWAYS)
+	c.add_words(here())
+	if small: c.add("-Oz")
+	else if w.level > 0: c.add("-mno-outline")
+	for f in split(flags, "\0"):
+		read flag = flags[f.from..<f.to]
+		if flag.len > 0 and not (small and starts_with(flag, "-fprofile")): c.add(flag)
+	if w.profiled and not small and not recording and unit.len > 0 and unit != "main": c.add("-fprofile-use=library.profdata")
+	if w.level >= 3 and not small and unit != "main": c.add(w.lto)
+	// No record of where indirect calls went: with it clang builds guesses at the next instruction into each one of the interpreter
+	if recording and unit.len > 0: c.add_words("-mllvm -disable-vp")
+	return c
+fn runtime(home, flags: u8[]) -> u8[+] or Stop:         // the folder where it is. It is built if it isn't there yet
+	let w = ways()
+	// What is in `vm`, as driver.sh has noted it, and how it is compiled. A profile of the program itself, from a training run, counts for the runtime, too
+	var h = marked(0xcbf29ce484222325, try file(text_of(home, "/vm/MARK", "")))
+	h = marked(h, ALWAYS)
+	h = marked(h, here())
+	h = marked(h, flags)
+	h = marked(h, w.lto)
+	h = marked(h, [u8(w.level), u8(w.profiled)])
+	for f in split(flags, "\0"):
+		read flag = flags[f.from..<f.to]
+		if starts_with(flag, "-fprofile-use="): h = marked(h, try file(flag[14..<flag.len]))
+	var to = text_of(home, "/vm-", "")
+	to.add_hex(h, 16)
+	if is_there(text_of(to, "/vmrun", "")): return to
+	// Under another name until it is complete, in case someone else does the same
+	let made = numbered(text_of(to, ".", ""), sys_id(), "")
+	if not sys_folder(made): return stopped("cannot make ", made)
+	try write_file(text_of(made, "/BUILT", ""), built(w, flags))
+	match build(w, home, made, flags):
+		Fine: pass
+		Failed(why):
+			sys_remove(made)
+			return why
+	if not sys_move(made, to): sys_remove(made)
+	return to
+fn built(w: Ways, flags: u8[]) -> u8[+]:                // what this is, for people and for tools/env.sh
+	var s = numbered("level ", w.level, "")
+	for f in split(flags, "\0"):
+		if f.from < f.to: s.said(" ", flags[f.from..<f.to], "")
+	s.add('\n')
+	return s
+fn build(w: Ways, home, made, flags: u8[]) or Stop:
+	var ids: i32[+]
+	for u in split(UNITS, " "):                     // all at the same time
+		read unit = UNITS[u.from..<u.to]
+		var c = compiles(w, home, unit, flags)
+		c.add("-c")
+		c.add(text_of(unit, ".c", ""))
+		c.add("-o")
+		c.add(text_of(made, "/", text_of(unit, ".o", "")))
+		ids.add(try c.start())
+	var bad = false
+	for id in ids: bad = sys_end(id) != 0 or bad
+	if bad: return stopped("cannot build the runtime", "")
+	var c = compiles(w, home, "", flags)
+	let folder = text_of(made, "/temp", "")
+	if not sys_folder(folder): return stopped("cannot make ", folder)
+	c.set("TMPDIR", folder)                         // with -flto clang leaves a folder there each time and never deletes it
+	c.add_library(home)
+	add_together(edit c)
+	c.add(text_of(made, "/vmrun", ""))
+	c.add_objects(made, true)
+	let code = try c.run()
+	sys_remove(folder)
+	if code != 0: return stopped("cannot put the runtime together", "")
+fn add_library(edit c: Command, home: u8[]):            // what the Node host needs, if the engine comes with one
+	let name = text_of(home, "/vm/libz5.a", "")
+	if is_there(name): c.add(name)
+fn add_objects(edit c: Command, folder: u8[], main: bool):
+	for u in split(UNITS, " "):
+		read unit = UNITS[u.from..<u.to]
+		if main or unit != "main": c.add(text_of(folder, "/", text_of(unit, ".o", "")))

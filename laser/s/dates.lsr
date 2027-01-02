@@ -1,0 +1,722 @@
+// ECMAScript Date. The slot holds a clipped integral millisecond or NaN.
+use cage
+use heap
+use dict
+use props
+use loop
+use maps
+use names
+use runtime
+held self, at
+
+const DAY = 86400000
+const LIMIT = 8640000000000000
+
+inline fn clip(t: f64) -> f64:
+	return trunc(t) + 0.0 if abs(t) <= LIMIT else nan
+
+// Start years in March so that the extra day is always last. Shift the epoch
+// by 680 Gregorian cycles plus the days from March 1 of year 0 to 1970.
+// This makes even the earliest *local* time positive. Add in integers, since
+// the biased timestamp no longer fits in the significand of a double.
+const BIAS = 680 * 146097 + 719468
+inline fn shifted(t: f64) -> u64: return u64(whole(t) + BIAS * DAY)
+record Civil: year: i32, month, day: u32
+inline fn civil(z: u32) -> Civil:
+	needs z <= BIAS + 100000001
+	// A century has four-year groups except for its last day. The +3
+	// puts the long century and the leap year at the ends of their cycles.
+	let q = z * 4 + 3
+	let c = q / 146097
+	let r = q % 146097 | 3
+	let y = r / 1461
+	let d = r % 1461 >> 2
+	let a = d * 5 + 2
+	let mon = a / 153
+	let year = i32(c * 100 + y) - 272000
+	return Civil(year: year + i32(mon >= 10), month: (mon + 2) % 12, day: a % 153 / 5 + 1)
+
+inline fn first_day(year: i32, month: u32) -> i32:
+	needs year >= -1000000 and year <= 1000000 and month < 12
+	let y = u32(year + 1000400 - i32(month < 2))
+	let mar = (month + 10) % 12
+	let start = y * 365 + y / 4 - y / 100 + y / 400 + (153 * mar + 2) / 5
+	return i32(start) - (2501 * 146097 + 719468)
+
+// Keep the two additions in MakeDay separate. Only the parser knows that
+// the day is small enough for the whole calculation to fit in an integer.
+inline fn midnight(year: i32, month, day: u32) -> f64:
+	needs year >= -1000000 and year <= 1000000 and month < 12 and day <= 31
+	return f64(first_day(year, month) + i32(day) - 1) * DAY
+
+fn other_month(year, mon: f64) -> f64:
+	// Normalize before narrowing. A very large year and month can cancel
+	// exactly. Split the rest into 400-year cycles, also for negative dates.
+	let months = fused(year, 12.0, mon)
+	if not is_finite(months): return nan
+	let part = months % 4800.0
+	let cycles = (months - part) / 4800
+	// The remainder is in (-4800, 4800). Bias it by one cycle before
+	// integer division so month zero follows December in both directions.
+	let n = u16(part + 4800) else: return nan
+	let first = first_day(i32(n / 12) - 400, n % 12)
+	return fused(cycles, 146097.0, f64(first))
+
+fn make(f: f64[7]) -> f64:
+	let year = trunc(f[0])
+	let mon = trunc(f[1])
+	var start: f64
+	if guess(abs(year) <= 1000000 and mon >= 0 and mon < 12):
+		start = f64(first_day(i32(year), u32(mon)))
+	else: start = other_month(year, mon)
+	let date = (start + trunc(f[2]) - 1) * DAY
+	let clock = trunc(f[3]) * 3600000 + trunc(f[4]) * 60000 + trunc(f[5]) * 1000 + trunc(f[6])
+	return date + clock
+
+inline fn offset(t: f64) -> f64:
+	return f64(ask_zone(whole(floor(t / 1000)))) * 1000
+
+fn utc(local: f64) -> f64:
+	if not (abs(local) <= LIMIT + DAY): return nan
+	// Try the earlier offset first. It wins in an overlap and carries a
+	// missing time forward by the gap. Otherwise verify the new offset.
+	let before = offset(local - DAY)
+	let first = local - before
+	let after = offset(first)
+	if before == after: return first
+	let second = local - after
+	return second if offset(second) == after else first
+
+// ---- Object and constructors
+
+inline fn receiver(edit m: Cage, self: u64) -> u32 or Thrown:
+	if thing(self):
+		let r = led_if(edit m, ref(self))
+		if low(m.h, r, 0) == G_DATE: return r
+	return fail(edit m, "TypeError: this is not a Date object.")
+
+pub fn s_date_time(m: Cage, r: u32) -> f64: return of_bits(unboxed(m, r))
+
+fn new_date(edit m: Cage, nt: u64, t: f64) -> u64 or Thrown:
+	let proto = try prototype_for(edit m, nt, I_DATE)
+	// obj_new(G_DATE, proto, 1) and cell_new in one allocation. The cell
+	// still has its own header and the dictionary can outgrow its entries.
+	let r = room(edit m, 112)
+	let cell = r + 96
+	edit o = m.h.b[r..+32] as Dict
+	o = Dict(hdr: G_DATE, len: 0, cap: 4, data: Entries(at: r + 32), live: 0, proto:, slot: cell, inner: 4)
+	set(edit m.h, cell, G_CELL)
+	set(edit m.h, cell + 8, number_value(t))
+	return text_at(r)
+
+inline fn full_year(value: f64) -> f64:
+	let y = trunc(value)
+	return 1900 + y if y >= 0 and y <= 99 else y
+
+fn from_parts(edit m: Cage, at, n: u32) -> f64 or Thrown:
+	var f: f64[7] = [nan, 0, 1, 0, 0, 0, 0]
+	for i in 0..<min(n, 7): f[i] = try number_of(edit m, arg(m, at, n, i))
+	f[0] = full_year(f[0])
+	return make(f)
+
+fn single(edit m: Cage, x: u64) -> f64 or Thrown:
+	if number(x): return clip(of_bits(x))
+	let r = body(edit m, x)
+	if r != 0 and low(m.h, r, 0) == G_DATE: return s_date_time(m, r)
+	let v = try primitive(edit m, x, H_ANY)
+	if is_text(m, v): return parse_date(edit m, ref(v))
+	return clip(try number_of(edit m, v))
+
+pub fn s_c_date(edit m: Cage, at, n: u32) -> u64 or Thrown:
+	// The construct caller holds nt even if conversion replaces W.newt.
+	let nt = new_target(m)
+	var t: f64
+	if nt == UNDEFINED or n == 0:
+		try may(edit m, MAY_CLOCK)
+		t = date_now()
+		if nt == UNDEFINED: return local_text(edit m, t, 3)
+	else if n == 1:
+		t = try single(edit m, arg(m, at, n, 0))
+	else:
+		let local = try from_parts(edit m, at, n)
+		t = clip(utc(local))
+	let v = try new_date(edit m, nt, t)
+	return v
+
+pub fn s_d_utc(edit m: Cage, at, n: u32) -> u64 or Thrown:
+	let t = try from_parts(edit m, at, n)
+	return number_value(clip(t))
+
+pub fn s_d_now(edit m: Cage) -> u64 or Thrown:
+	try may(edit m, MAY_CLOCK)
+	return bits(date_now())
+
+pub fn s_d_parse(edit m: Cage, x: u64) -> u64 or Thrown:
+	let s = try to_text(edit m, x)
+	let t = try parse_date(edit m, s)
+	return number_value(t)
+
+// ---- Getters and setters. The first seven indices are in constructor order.
+
+pub fn s_date_get(edit m: Cage, self: u64, which: u32, local: bool) -> u64 or Thrown:
+	let r = try receiver(edit m, self)
+	let v = unboxed(m, r)
+	let t = of_bits(v)
+	if which == 10 or is_nan(t): return v
+	let delta = offset(t) if local else 0.0
+	if which == 8: return bits(-delta / 60000 + 0.0)
+	let x = shifted(t + delta)
+	let z = u32(x / DAY)
+	let clock = u32(x % DAY)
+	match which:
+		3: return bits(f64(clock / 3600000))
+		4: return bits(f64(clock / 60000 % 60))
+		5: return bits(f64(clock / 1000 % 60))
+		6: return bits(f64(clock % 1000))
+		7: return bits(f64((z + 3) % 7))
+		_: pass
+	let p = civil(z)
+	if which == 1: return bits(f64(p.month))
+	if which == 2: return bits(f64(p.day))
+	return bits(f64(p.year) - (1900.0 if which == 9 else 0.0))
+
+fn replace(t: f64, first: u32, values: f64[], local: bool) -> f64:
+	let x = shifted(t)
+	let p = civil(u32(x / DAY))
+	let c = u32(x % DAY)
+	var f: f64[7] = [f64(p.year), f64(p.month), f64(p.day), f64(c / 3600000), f64(c / 60000 % 60), f64(c / 1000 % 60), f64(c % 1000)]
+	for v, i in values: f[first + i] = v
+	let result = make(f)
+	return clip(utc(result) if local else result)
+
+pub fn s_date_set(edit m: Cage, self: u64, at, n, first: u32, local: bool) -> u64 or Thrown:
+	let r = try receiver(edit m, self)
+	let t = s_date_time(m, r)
+	var next = nan
+	if first == 10:
+		let v = try number_of(edit m, arg(m, at, n, 0))
+		next = clip(v)
+	else:
+		// Annex B setYear takes only a year, with the constructor's 1900 adjustment.
+		let start = 0 if first == 9 else first
+		let k = min(n, 1 if first == 9 else (3 if first < 3 else 7) - first)
+		var values: f64[4] = unset
+		for i in 0..<k:
+			values[i] = number_of(edit m, arg(m, at, n, i)) else: return Thrown.Thrown
+		if is_nan(t) and start != 0: return NOT_A_NUMBER
+		if k != 0:
+			if first == 9: values[0] = full_year(values[0])
+			let base = 0.0 if is_nan(t) else t + offset(t) if local else t
+			next = replace(base, start, values[0..<k], local)
+	// Conversion can change the receiver, but the missing fields come from t.
+	let current = try receiver(edit m, self)
+	let v = number_value(next)
+	set(edit m.h, low(m.h, current, 3) +% 8, v)
+	return v
+
+// ---- Writing. Even the long form with a six-digit year and a host
+// zone name (at most 79 bytes) fits in 128 bytes.
+
+const MONTHS: u8[36] = "JanFebMarAprMayJunJulAugSepOctNovDec"
+const WEEK: u8[21] = "SunMonTueWedThuFriSat"
+
+record Output:
+	n: u32
+	b: u8[128]
+
+inline fn put_byte(edit out: Output, c: u8):
+	out.b[out.n] = c
+	out.n += 1
+
+inline fn write_text(edit out: Output, s: u8[]):
+	for c in s: put_byte(edit out, c)
+
+inline fn two(edit out: Output, x: u32):
+	put_byte(edit out, u8(x / 10 + '0'))
+	put_byte(edit out, u8(x % 10 + '0'))
+
+fn decimal(edit out: Output, x: u32, width: u32):
+	var v = x
+	var digits: u32 = 1
+	var k = v
+	while k >= 10:
+		k /= 10
+		digits += 1
+	let n = max(width, digits)
+	// A field of variable width is written from its last digit.
+	let start = out.n
+	out.n += n
+	var i = out.n
+	while i > start:
+		i -= 1
+		out.b[i] = u8(v % 10 + '0')
+		v /= 10
+
+inline fn write_year(edit out: Output, y: i32, iso: bool):
+	let a = u32(abs(y))
+	if iso and (y < 0 or y >= 10000):
+		put_byte(edit out, '-' if y < 0 else '+')
+		two(edit out, a / 10000)
+	else if y < 0 or y >= 10000:
+		if y < 0: put_byte(edit out, '-')
+		decimal(edit out, a, 4)
+		return
+	two(edit out, a / 100 % 100)
+	two(edit out, a % 100)
+
+inline fn write_clock(edit out: Output, c: u32, locale: bool):
+	let h = c / 3600000
+	if locale: decimal(edit out, (h + 11) % 12 + 1, 1)
+	else: two(edit out, h)
+	put_byte(edit out, ':')
+	two(edit out, c / 60000 % 60)
+	put_byte(edit out, ':')
+	two(edit out, c / 1000 % 60)
+	if locale:
+		put_byte(edit out, ' ')
+		put_byte(edit out, 'A' if h < 12 else 'P')
+		put_byte(edit out, 'M')
+
+inline fn finish(edit m: Cage, out: Output) -> u32:
+	return new_text_short(edit m, out.b[0..<out.n])
+
+fn date_text(edit m: Cage, r: u32) -> u32:              // 0 if it isn't valid
+	let t = s_date_time(m, r)
+	return s_date_iso(edit m, t) if t == t else 0
+pub fn s_date_iso(edit m: Cage, t: f64) -> u32:
+	let x = shifted(t)
+	let p = civil(u32(x / DAY))
+	let c = u32(x % DAY)
+	var out: Output
+	write_year(edit out, p.year, true)
+	put_byte(edit out, '-')
+	two(edit out, p.month + 1)
+	put_byte(edit out, '-')
+	two(edit out, p.day)
+	put_byte(edit out, 'T')
+	write_clock(edit out, c, false)
+	put_byte(edit out, '.')
+	put_byte(edit out, u8(c / 100 % 10 + '0'))
+	two(edit out, c % 100)
+	put_byte(edit out, 'Z')
+	return finish(edit m, out)
+
+fn local_text(edit m: Cage, t: f64, what: u32) -> u64:
+	let gmt = what == 4
+	let delta = 0.0 if gmt else offset(t)
+	let x = shifted(t + delta)
+	var out: Output
+	if what != 2:
+		let z = u32(x / DAY)
+		let p = civil(z)
+		write_text(edit out, WEEK[(z + 3) % 7 * 3..+3])
+		if gmt:
+			write_text(edit out, ", ")
+			two(edit out, p.day)
+		put_byte(edit out, ' ')
+		write_text(edit out, MONTHS[p.month * 3..+3])
+		put_byte(edit out, ' ')
+		if not gmt:
+			two(edit out, p.day)
+			put_byte(edit out, ' ')
+		write_year(edit out, p.year, false)
+		if what != 1: put_byte(edit out, ' ')
+	if what != 1:
+		write_clock(edit out, u32(x % DAY), false)
+		write_text(edit out, " GMT")
+		if not gmt:
+			let minutes = u32(trunc(abs(delta) / 60000))
+			put_byte(edit out, '-' if delta < 0 else '+')
+			two(edit out, minutes / 60)
+			two(edit out, minutes % 60)
+			write_text(edit out, " (")
+			let n = ask_zone_name(whole(floor(t / 1000)), edit out.b[out.n..+79])
+			out.n += n
+			put_byte(edit out, ')')
+	return text_at(finish(edit m, out))
+
+// The runtime's en-US subset supports local time and the UTC option.
+fn locale_text(edit m: Cage, t: f64, opts: u64, what: u32) -> u64 or Thrown:
+	var gmt = false
+	if opts != UNDEFINED:
+		let options = try object(edit m, opts)
+		let key = atom_of(edit m, new_text_short(edit m, "timeZone"))
+		let zone = try get(edit m, options, text_at(key))
+		if zone != UNDEFINED:
+			let z = try to_text(edit m, zone)
+			gmt = count_of(m, z) == 3 and text_unit(m, z, 0) | 32 == 'u' and
+				text_unit(m, z, 1) | 32 == 't' and text_unit(m, z, 2) | 32 == 'c'
+			if not gmt: return fail(edit m, "RangeError: Invalid time zone")
+	let x = shifted(t if gmt else t + offset(t))
+	var out: Output
+	if what & 1 != 0:
+		let p = civil(u32(x / DAY))
+		decimal(edit out, p.month + 1, 1)
+		put_byte(edit out, '/')
+		decimal(edit out, p.day, 1)
+		put_byte(edit out, '/')
+		decimal(edit out, u32(p.year if p.year > 0 else 1 - p.year), 1)
+	if what == 3: write_text(edit out, ", ")
+	if what & 2 != 0: write_clock(edit out, u32(x % DAY), true)
+	return text_at(finish(edit m, out))
+
+pub fn s_date_string(edit m: Cage, self, opts: u64, what: u32) -> u64 or Thrown:
+	let r = try receiver(edit m, self)
+	let t = s_date_time(m, r)
+	if is_nan(t):
+		if what != 0: return text_at(new_text_short(edit m, "Invalid Date"))
+		return fail(edit m, "RangeError: Invalid time value")
+	if what == 0: return text_at(s_date_iso(edit m, t))
+	if what <= 4: return local_text(edit m, t, what)
+	let v = locale_text(edit m, t, opts, what - 4) else: return Thrown.Thrown
+	return v
+
+// ---- Generic methods. The runtime holds the (possibly freshly boxed)
+// receiver during each call. Nothing can collect between the calls.
+
+pub fn s_d_json(edit m: Cage, self: u64) -> u64 or Thrown:
+	let o = try object(edit m, self)
+	let v = try primitive(edit m, o, H_NUM)
+	if number(v) and not is_finite(of_bits(v)): return NULL
+	let f = try field(edit m, o, T_toISOString)
+	if not callable(m, f):
+		return fail(edit m, "TypeError: toISOString is not a function")
+	let result = call(edit m, f, o, []) else: return Thrown.Thrown
+	return result
+
+pub fn s_d_prim(edit m: Cage, self, hint, value_def: u64) -> u64:
+	// Numeric comparisons of ordinary dates. No own keys, the original
+	// prototype, a current data property and exactly the native valueOf.
+	// An accessor, override or proxy must go through OrdinaryToPrimitive.
+	if hint == text_at(T_number) and thing(self):
+		let r = ref(self)
+		let p = built(m.h, I_DATE)
+		if word(m.h, r, 0) == G_DATE and proto_of(m.h, r, r) == p:
+			let i = prop_find(m, p, text_at(T_valueOf))
+			if i >= 0:
+				let e = high_of(m.h, p, 1) +% u32(i) *% 16
+				let f = word(m.h, e, 1)
+				if word(m.h, e, 0) & ACCESSOR == 0 and thing(f):
+					let fn = led_if(edit m, ref(f))
+					if low(m.h, fn, 0) == G_NATIVE and word(m.h, fn, 1) == value_def: return unboxed(m, r)
+	return ordinary(edit m, self, hint)
+
+fn ordinary(edit m: Cage, self, hint: u64) -> u64:
+	ships
+	if body(edit m, self) == 0:
+		let _ = fail(edit m, "TypeError: Date.prototype[Symbol.toPrimitive] called on non-object")
+		return UNDEFINED
+	let str = same_str(m.h, hint, Str(at: T_string)) or same_str(m.h, hint, Str(at: T_default))
+	if not str and not same_str(m.h, hint, Str(at: T_number)):
+		let _ = fail_at(edit m, "TypeError: Invalid hint: ", hint, "")
+		return UNDEFINED
+	for i in 0..<2:
+		let name: u32 = T_toString if (i == 0) == str else T_valueOf
+		let f = field(edit m, self, name) else: return UNDEFINED
+		if not callable(m, f): continue
+		let v = call(edit m, f, self, []) else: return UNDEFINED
+		if body(edit m, v) == 0: return v
+	let _ = fail(edit m, "TypeError: Cannot convert object to primitive value")
+	return UNDEFINED
+
+// ---- Reading. Work on the string's bytes directly in the usual case.
+// A failed read at the end is a terminator, never a byte past the string.
+inline fn peek(s: u8[], i: u32) -> u8:
+	let c = s[i] else: 0
+	return c
+
+inline fn digit(c: u8) -> bool: return c -% '0' < 10
+
+inline fn pair(s: u8[], i: u32) -> u32:
+	let a = s[i] -% '0' else: return 100
+	let b = s[i + 1] -% '0' else: return 100
+	return u32(a) * 10 + b if a <= 9 and b <= 9 else 100
+
+// Truncate after three digits without ever rounding through a double.
+fn fraction(s: u8[], edit i: u32, end_of_day: bool) -> u32:
+	gives result <= 1000
+	gives i >= old(i)
+	gives i <= s.len or i == old(i)
+	var ms: u32 = 0
+	var scale: u32 = 100
+	while digit(peek(s, i)):
+		keep scale <= 100 and ms + scale * 10 <= 1000
+		keep i >= old(i) and (i <= s.len or i == old(i))
+		let d = s[i] - '0'
+		if end_of_day and d != 0: return 1000
+		ms += u32(d) * scale
+		scale /= 10
+		i += 1
+	return ms
+
+// Hand the legacy scanner the complete numeric fields and the first unread
+// byte. A hyphen introducing a field is already consumed, even if the next
+// token has the wrong width. A digit run is never split between scanners.
+fn iso(s: u8[]) -> f64:
+	var i: u32 = 0
+	var year: i32 = 0
+	let sign = peek(s, 0)
+	if sign == '+' or sign == '-':
+		let a = pair(s, 1)
+		if a == 100: return legacy(s, 0, 0, [0, 0, 0])
+		year = i32(a)
+		i = 3
+	let b = pair(s, i)
+	let c = pair(s, i + 2)
+	if b == 100 or c == 100 or digit(peek(s, i + 4)): return legacy(s, 0, 0, [0, 0, 0])
+	year = year * 10000 + i32(100 * b + c)
+	if sign == '-':
+		if year == 0: return nan
+		year = -year
+	i += 4
+	var mon: u32 = 1
+	var day: u32 = 1
+	var fields: u32 = 1
+	if peek(s, i) == '-':
+		mon = pair(s, i + 1)
+		if mon < 1 or mon > 12 or digit(peek(s, i + 3)): return legacy(s, i + 1, 1, [year, 0, 0])
+		i += 3
+		fields = 2
+		if peek(s, i) == '-':
+			day = pair(s, i + 1)
+			if day < 1 or day > 31 or digit(peek(s, i + 3)): return legacy(s, i + 1, 2, [year, i32(mon), 0])
+			i += 3
+			fields = 3
+	let date = midnight(year, mon - 1, day)
+	if peek(s, i) == 0: return date
+	if peek(s, i) | 32 != 't': return legacy(s, i, fields, [year, i32(mon), i32(day)])
+
+	// T commits to the ISO grammar. Never let a malformed suffix fall
+	// back to the much more permissive legacy parser.
+	let h = pair(s, i + 1)
+	let min = pair(s, i + 4)
+	if h > 24 or min > 59 or peek(s, i + 3) != ':': return nan
+	i += 6
+	var sec, ms: u32
+	if peek(s, i) == ':':
+		sec = pair(s, i + 1)
+		if sec > 59: return nan
+		i += 3
+		if peek(s, i) == '.':
+			i += 1
+			if not digit(peek(s, i)): return nan
+			ms = fraction(s, edit i, h == 24)
+	if h == 24 and min + sec + ms != 0: return nan
+	let t = date + f64(((h * 60 + min) * 60 + sec) * 1000 + ms)
+	let z = peek(s, i)
+	if z == 0: return utc(t)
+	if z | 32 == 'z' and peek(s, i + 1) == 0: return t
+	if z != '+' and z != '-': return nan
+	let zh = pair(s, i + 1)
+	i += 3
+	if peek(s, i) == ':': i += 1
+	let zm = pair(s, i)
+	if zh > 23 or zm > 59 or peek(s, i + 2) != 0: return nan
+	let delta = f64(zh * 60 + zm) * 60000
+	return t + delta if z == '-' else t - delta
+
+inline fn word_char(c: u8) -> bool: return c >= 'A' and c != 160
+
+fn unsigned(s: u8[], edit i: u32) -> u32:
+	gives result < 10000000
+	gives i >= old(i) and (i > old(i) or not digit(peek(s, old(i))))
+	gives i <= s.len or i == old(i)
+	var x: u32 = 0
+	while digit(peek(s, i)):
+		keep x < 10000000
+		keep i >= old(i) and (i <= s.len or i == old(i))
+		if x < 1000000: x = x * 10 + u32(s[i] - '0')
+		i += 1
+	return x
+
+inline fn abbreviation(s: u8[], i: u32) -> u32:
+	needs i < s.len and i + 2 < s.len
+	return (u32(s[i]) << 16 | u32(s[i + 1]) << 8 | u32(s[i + 2])) | 0x202020
+
+inline fn named_month(name: u32) -> u32:
+	gives result <= 12
+	for j in 0..<12:
+		if abbreviation(MONTHS, j * 3) == name: return j + 1
+	return 0
+
+const ZONES: u8[24] = "ESTEDTCSTCDTMSTMDTPSTPDT"
+fn legacy(s: u8[], from, fields: u32, prefix: i32[3]) -> f64:
+	needs fields <= 3
+	var i = from
+	var nn = fields
+	var nums = prefix
+	var mon: i32 = 0
+	var clock: u32[4]
+	var nt: u32 = 0
+	var meridian: u8 = 0
+	var zoned = false
+	var delta, pending: f64
+	while i < s.len and s[i] != 0:
+		let ch = s[i]
+		let seen = nn != 0 or nt != 0
+		if ch == '(':
+			let opening = i
+			var depth: u32 = 1
+			i += 1
+			while depth != 0 and peek(s, i) != 0:
+				keep i > opening and i <= s.len
+				if s[i] == '(': depth += 1
+				if s[i] == ')': depth -= 1
+				i += 1
+		else if digit(ch):
+			let x = unsigned(s, edit i)
+			// A colon leaves the next clock field open across whitespace
+			// and comments. The fourth field is whole milliseconds.
+			if peek(s, i) == ':':
+				if nt == 4: return nan
+				clock[nt] = x
+				nt += 1
+				i += 1
+				if peek(s, i) == ':':
+					if nt != 1: return nan
+					nt = 2
+					i += 1
+				else if peek(s, i) == '.': i += 1
+				continue
+			let dot = peek(s, i) == '.'
+			if dot: i += 1
+			let next = nt > 0 and nt < 4 and x < (1000 if nt == 3 else 60)
+			if dot and next:
+				if not digit(peek(s, i)): return nan
+				clock[nt] = x
+				let frac = fraction(s, edit i, false)
+				if nt < 3: clock[nt + 1] = frac
+				nt = 4
+			else if pending != 0 and x < 60:
+				delta += pending * f64(x)
+				pending = 0
+			else if next:
+				clock[nt] = x
+				nt = 4
+				let sep = peek(s, i)
+				if sep != 0 and not is_js_space(sep) and sep != '+' and sep != '-' and sep | 32 != 'z': return nan
+			else:
+				if nn == 3: return nan
+				nums[nn] = i32(x)
+				nn += 1
+				if peek(s, i) == '-': i += 1
+		else if word_char(ch):
+			let start = i
+			i += 1
+			while i < s.len and word_char(s[i]):
+				keep i > start and i <= s.len
+				i += 1
+			let size = i - start
+			let lower = ch | 32
+			if seen and (size == 1 and lower == 'z' or size == 2 and lower == 'u' and s[start + 1] | 32 == 't'):
+				zoned = true
+				delta = 0
+				pending = 0
+				continue
+			if size == 2 and nt != 0 and (lower == 'p' or lower == 'a') and s[start + 1] | 32 == 'm':
+				meridian = lower
+				continue
+			if size >= 3:
+				let name = abbreviation(s, start)
+				let month = named_month(name)
+				if month != 0:
+					mon = i32(month)
+					if peek(s, i) == '-': i += 1
+					continue
+				if size == 3 and seen:
+					if name == abbreviation("gmt", 0) or name == abbreviation("utc", 0):
+						zoned = true
+						delta = 0
+						pending = 0
+						continue
+					var found = false
+					for j in 0..<8:
+						if name == abbreviation(ZONES, j * 3):
+							zoned = true
+							delta = -60.0 * f64(5 + j / 2 - (j & 1))
+							pending = 0
+							found = true
+							break
+					if found: continue
+			// A weekday or an unknown word can only precede all numbers.
+			if seen or digit(peek(s, i)): return nan
+		else if (ch == '+' or ch == '-') and (nt != 0 or zoned and delta == 0 and pending == 0):
+			i += 1
+			let start = i
+			let x = unsigned(s, edit i)
+			let size = i - start
+			let sign = -1.0 if ch == '-' else 1.0
+			zoned = true
+			if peek(s, i) == ':':
+				i += 1
+				delta = sign * f64(x) * 60
+				pending = sign
+			else:
+				if size == 0 or size > 4: return nan
+				delta = sign * f64(x * 60 if size <= 2 else x / 100 * 60 + x % 100)
+				pending = 0
+		else:
+			if seen and (ch == '-' or ch == '+' or ch == ')'): return nan
+			i += 1
+
+	var h = clock[0]
+	let minute = clock[1]
+	let sec = clock[2]
+	let ms = clock[3]
+	if nn == 0 or h > 24 or minute > 59 or sec > 59 or ms > 999: return nan
+	if meridian != 0:
+		if h > 12: return nan
+		h = h % 12 + (12 if meridian == 'p' else 0)
+	if h == 24 and minute + sec + ms != 0: return nan
+	var year: i32 = 2001
+	var day: i32 = 1
+	let year_first = nums[0] < 1 or nums[0] > 31
+	if mon == 0:
+		if year_first:
+			year = nums[0]
+			mon = nums[1] if nn >= 2 else 1
+			if nn == 3: day = nums[2]
+		else:
+			mon = nums[0]
+			if nn >= 2: day = nums[1]
+			if nn == 3: year = nums[2]
+	else if year_first:
+		year = nums[0]
+		if nn >= 2: day = nums[1]
+	else:
+		day = nums[0]
+		if nn >= 2: year = nums[1]
+	if year >= 0 and year < 100: year += 2000 if year < 50 else 1900
+	if year < -271821 or year > 275760 or mon < 1 or mon > 12 or day < 1 or day > 31: return nan
+	if abs(delta) * 60 > 2147483647: return nan
+	let t = midnight(year, u32(mon - 1), u32(day)) + f64(((h * 60 + minute) * 60 + sec) * 1000 + ms)
+	return t - delta * 60000 if zoned else utc(t)
+
+fn read_date(s: u8[]) -> f64:
+	// The usual toUTCString form has fixed columns. Take it only as a
+	// whole, with an initial word and a year outside the two-digit rule.
+	// All other inputs start at the ISO scanner, including expanded years.
+	if s.len == 29 and s[3..+2] == ", " and s[7] == ' ' and s[11] == ' ' and
+		s[16] == ' ' and s[19] == ':' and s[22] == ':' and s[25..+4] == " GMT" and
+		word_char(s[0]) and word_char(s[1]) and word_char(s[2]):
+		let day = pair(s, 5)
+		let mon = named_month(abbreviation(s, 8))
+		let a = pair(s, 12)
+		let b = pair(s, 14)
+		let h = pair(s, 17)
+		let minute = pair(s, 20)
+		let sec = pair(s, 23)
+		if day > 0 and day <= 31 and mon != 0 and a > 0 and a < 100 and b < 100 and h < 24 and minute < 60 and sec < 60:
+			return midnight(i32(a * 100 + b), mon - 1, day) + f64((h * 60 + minute) * 60 + sec) * 1000
+	return clip(iso(s))
+
+fn parse_date(edit m: Cage, s: u32) -> f64 or Thrown:
+	let n = count_of(m, s)
+	if low(m.h, s, 0) == 0: return read_date(m.h.b[u64(chars_at(m.h, s))..+n])
+	var b: u8[+]
+	let _ = b.room(n) else: return fail(edit m, "RangeError: Date buffer allocation failed")
+	for i in 0..<n:
+		let c = text_unit(m, s, i)
+		// Unicode line and paragraph separators are word characters here.
+		b.add(u8(c) if c <= 255 else ' ' if is_js_space(c) and c != 0x2028 and c != 0x2029 else 255)
+	return read_date(b)

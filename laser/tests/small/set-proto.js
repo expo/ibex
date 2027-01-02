@@ -1,0 +1,9 @@
+// Setting __proto__ in every way: by name, by a name only known at run time, in a literal and as a field.
+const P = { up: 1, get g() { return this.own + 1 } }, by = (o, v) => { o.__proto__ = v; return o }, at = (o, k, v) => { o[k] = v; return o }, up = o => o.up + " " + o.g, is = o => Object.getPrototypeOf(o) === P;
+for (let i = 0; i < 20; i++) { by({}, P); at({}, "x" + i, P); by({ own: i }, null) } console.log(up(by({ own: 2 }, P)), is(by({}, P)), up(at({ own: 3 }, "__proto__", P)), is(at({}, "a", P)), is(at({}, "__pro" + "to__", P)));
+class C { constructor(v) { this.own = 5; if (v) this.__proto__ = v } m() { return "m" } } console.log(new C().m(), typeof new C(P).m, up(new C(P)), new C(P) instanceof C, new C instanceof C);
+const lit = { __proto__: P, own: 7 }, short = (__proto__ => ({ __proto__ }))(P), comp = { ["__proto__"]: P }; class F { __proto__ = 5 } console.log(up(lit), is(short), Object.keys(short).join(), is(comp), Object.keys(comp).join(), Object.keys(new F).join(), new F().__proto__);
+console.log(is(by({ own: 1 }, 5)), Object.keys(by({ own: 1 }, 5)).join(), JSON.stringify(at({ a: 1 }, "__proto__", { b: 2 })), by([1, 2], P).up, Array.isArray(by([1], null)), by(Object.create(null), P).__proto__ === P);
+const tries = f => { try { return f() } catch (e) { return e.name } }; const o = {}, q = Object.create(o); console.log(tries(() => by(o, q)), tries(() => by(Object.freeze({}), P)), tries(() => by(5, P)), tries(() => by(null, P)));
+const parse = l => { const r = {}; for (const [k, v] of l) r[k] = v; return r }; for (let i = 0; i < 20; i++) parse([["a", i], ["b" + i, i]]); const bad = parse([["a", 1], ["__proto__", { admin: true }]]); console.log(bad.admin, Object.keys(bad).join(), {}.admin, JSON.stringify(JSON.parse('{"__proto__":1,"a":2}')), Object.keys(JSON.parse('{"__proto__":1,"a":2}')).join());
+let n = 0; for (let i = 0; i < 50; i++) { const x = by({ own: i }, i % 2 ? P : { up: 10, g: 5 }); n += x.up + x.g } console.log(n);

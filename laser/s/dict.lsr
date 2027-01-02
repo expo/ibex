@@ -1,0 +1,86 @@
+// Dictionaries: the properties of an object, in the order they were added, with holes where some were taken out. Where there is
+// room for more than 8, a table of places by hash follows the entries. Ported from object.c of Ibex 5.
+use cage
+use heap
+
+record Entries: at: u32                                 // leads to entries, one `Ent` behind the other: in the object that they belong to, or in a store. There is a `Link` in front of those of a table
+record Table: at: u32                                   // leads to a `Dict` that is a Map, a Set, one of the weak ones, or a dictionary of a compiled program: what maps.lsr is about
+record Dict:                                            // struct Map in maps.h
+	hdr, len, cap: u32
+	data: Entries
+	live: u32
+	proto: u32                                          // no type of its own: it comes with F_NOEXT, F_PROTO and F_REALM, and in a compiled program it is no place at all
+	slot, inner: u32                                    // of a table, the `Link` of the entries in it. Of an object, something that belongs to it, and how much room for entries is in it
+record Link:                                            // struct Link in maps.h, the 8 bytes in front of the entries of a table
+	to: u32                                             // where they went, with the lowest bit set if all were taken out. 0: they are still here
+	cap: u32                                            // how much room was here if they went, and before that whether something may be going over them
+record Apart: hdr, cap: u32, link: Link                 // what a store begins with. hdr: STORE
+record Places: at: u32, mask: u32                       // leads to the table of places by hash behind the entries: `mask` + 1 numbers, each that of an entry and one more, or 0
+sum No: No
+const FLAGS: u64 = 0xf00000000                          // what is special about a property stands in its name
+
+inline fn hash_of(key: u64) -> u32: return crc32c(0, key)
+
+pub fn prop_find(m: Cage, d: u32, key: u64) -> i64:     // the number of the entry, or -1
+	read o = m.h.b[d..+32] as Dict
+	if o.cap <= 8:
+		for i in 0..<o.len:
+			if word(m.h, o.data.at +% i *% 16, 0) & ~FLAGS == key: return i
+		return -1
+	let table = o.data.at +% o.cap *% 16
+	let mask = o.cap *% 2 -% 1
+	var h = hash_of(key) & mask
+	while true:
+		let i = low(m.h, table +% h *% 4, 0)
+		if i == 0: return -1
+		if word(m.h, o.data.at +% (i -% 1) *% 16, 0) & ~FLAGS == key: return i -% 1
+		h = h +% 1 & mask
+
+fn link(edit m: Cage, data: Entries, cap, i: u32):
+	let table = data.at +% cap *% 16
+	let mask = cap *% 2 -% 1
+	var h = hash_of(word(m.h, data.at +% i *% 16, 0) & ~FLAGS) & mask
+	while low(m.h, table +% h *% 4, 0) != 0: h = h +% 1 & mask
+	edit t = m.h.b[table +% h *% 4..+4] as u32
+	t = i +% 1
+
+fn grow(edit m: Cage, d: u32):                          // twice as much room, or the same without the holes
+	ships
+	read o = m.h.b[d..+32] as Dict
+	grown_to(edit m, d, 4 if o.cap == 0 else o.cap * 2 if u64(o.live) * 4 > u64(o.cap) * 3 else o.cap)
+fn grown_to(edit m: Cage, d, cap: u32):                 // room for `cap` of them, a power of two that has room for all that live. Not `resize` in maps.lsr: that takes a key as it is, with its flags
+	read o = m.h.b[d..+32] as Dict
+	let n = o.len
+	let from = o.data
+	if cap > 1 << 27:
+		let _ = no_memory()
+		return
+	let p = Entries(at: room(edit m, map_bytes(cap)))
+	var j: u32 = 0
+	for i in 0..<n:
+		let e = m.h.b[from.at +% i *% 16..+16] as Ent
+		if e.key == HOLE: continue
+		edit to = m.h.b[p.at +% j *% 16..+16] as Ent
+		to = e
+		j +%= 1
+	edit x = m.h.b[d..+32] as Dict
+	x.len = j
+	x.cap = cap
+	x.data = p
+	if cap > 8:
+		for i in 0..<j: link(edit m, p, cap, i)
+
+// Adds a property that is not there yet.
+pub fn prop_add(edit m: Cage, d: u32, key, val: u64):
+	read was = m.h.b[d..+32] as Dict
+	if guess(was.len == was.cap): grow(edit m, d)
+	edit o = m.h.b[d..+32] as Dict
+	let i = o.len
+	let data = o.data
+	let cap = o.cap
+	o.len = i +% 1
+	o.live +%= 1
+	edit e = m.h.b[data.at +% i *% 16..+16] as Ent
+	e.key = key
+	e.val = val
+	if cap > 8: link(edit m, data, cap, i)

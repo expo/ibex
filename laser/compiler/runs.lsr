@@ -1,0 +1,362 @@
+// Loops that go over a text or an array of bytes one by one, and do no more with what is below 128 than count it or put it into another array, as everything does that turns text into
+// UTF-8 or back. Or they go on while two such arrays have the same. Before each turn, compiled code takes as many of them as come in a row at once. The loop itself stays as it is, and
+// does the rest.
+use map
+use ir
+use names
+use number
+use value
+use sets
+use found
+use an
+use asked
+use laid
+use em
+use plans
+use conv
+use fits
+use fields
+use loops
+use hand
+use quick
+use single
+
+record Path:                                             // one turn of a loop, followed from its head
+	met: Map[V, V]                                  // what the values are on this way that depend on where the program comes from
+	phis: V[+]                                      // of the head
+	at, end: V                                      // it goes on while the first is less than the second
+	from, b: B                                      // the block that was left last, and where that led
+fn root(w: Path, f: Func, v: V) -> V: return met_by(w.met, f, v)
+fn met_by(met: Map[V, V], f: Func, given: V) -> V:      // the value itself, behind what only says something about it
+	var v = given
+	while true:
+		if is_same_value(f.vals[v].op): v = f.arg(v, 0)
+		else:
+			let x = met.get(v) else: return v
+			v = x
+	return v
+fn is_same_value(op: Op) -> bool:
+	match op:
+		Is, Check: return true
+		_: return op == Op.Un(Un.Numeric)
+fn arg(w: Path, f: Func, v: V, i: u32) -> V: return w.root(f, f.arg(v, i))
+fn is_const(w: Path, f: Func, v: V) -> bool:
+	match f.vals[w.root(f, v)].op:
+		Num: return true
+		_: return false
+fn num_at(w: Path, f: Func, v: V) -> f64:                // a constant, or NaN
+	match f.vals[w.root(f, v)].op:
+		Num(x): return x
+		_: return nan
+fn is_next(w: Path, f: Func, v: V, x: V) -> bool: return f.vals[v].op == Op.Bin(Bin.Add) and w.arg(f, v, 0) == x and w.num_at(f, f.arg(v, 1)) == 1 // is v one more than x?
+fn length_of_text(s: Em, w: Path, f: Func, v: V) -> V:   // the text that v is the length of, or NONE
+	match f.vals[v].op:
+		Get(name):
+			let t = w.arg(f, v, 0)
+			return t if s.an.name_is(name, "length") and s.in_use(t).only(STR) else NONE
+		_: return NONE
+fn is_int_in(s: Em, v: V) -> bool: return s.in_use(v).is_num() and s.in_use(v).num.int
+fn can_do(s: Em, v: V) -> bool:                         // compiled code does it, or asks before
+	return s.an.said[s.an.copies[s.c].at + v].error == 0
+fn is_certain(s: Em, v: V) -> bool:                     // compiled code does it without a look
+	let at = s.an.copies[s.c].at + v
+	return s.an.said[at].error == 0 and s.an.said[at].ask == 0 and not s.an.fast.has(at)
+fn is_function(s: Em, v: V) -> bool:                    // is it nothing but a built-in function, for the call that comes next?
+	let a = s.in_use(v)
+	return a.bits == 0 and s.an.all_are(a, NATIVES)
+fn calls_only(s: Em, v: V, name: u8[]) -> bool:
+	let i = s.an.copies[s.c].calls.find(v) else: return false
+	read k = s.an.copies[s.c].calls.entries[i].value
+	if k.targets.len > 0 or k.natives.len == 0: return false
+	for x in k.natives:
+		if not s.an.name_is(x.name, name): return false
+	return true
+fn begin_turn(s: Em, f: Func, h: B, text: bool) -> Path or Missing: // the head has the condition and nothing else. `text`: besides asking how long a text is
+	var w = Path(met: Map(), phis: [], at: NONE, end: NONE, from: h, b: NONE)
+	let Br(on, yes, no) = f.blocks[h].term else: return Missing.NotThere
+	if f.vals[on].op != Op.Bin(Bin.Lt): return Missing.NotThere
+	read ins = f.blocks[h].ins
+	for v in ins:
+		if not is_phi(f, v): break
+		w.phis.add(v)
+	if ins.len < w.phis.len + 1 or ins[ins.len - 1] != on: return Missing.NotThere
+	for v in ins[w.phis.len..<ins.len - 1]:
+		match f.vals[v].op:
+			Is, Check: pass
+			_:
+				if not text or s.length_of_text(w, f, v) == NONE: return Missing.NotThere
+	w.at = w.arg(f, on, 0)
+	w.end = w.arg(f, on, 1)
+	w.b = yes
+	if not has(w.phis, w.at): return Missing.NotThere
+	return w
+fn meets(edit w: Path, f: Func, v: V) -> bool:           // takes a phi for what it is on this way
+	let given = from_block(f, v, w.from)
+	if given == NONE: return false
+	let x = w.root(f, given)
+	w.met.set(v, x)
+	return true
+fn goes(edit w: Path, b: B):
+	w.from = w.b
+	w.b = b
+fn counts_in(s: Em, w: Path, f: Func) -> V[+] or Missing: // at the end of the way: what has gone up by one. Everything else has to be what it was
+	var l: V[+]
+	for p in w.phis:
+		let given = from_block(f, p, w.from)
+		if given == NONE: return Missing.NotThere
+		let next = w.root(f, given)
+		if next == p: continue
+		if not w.is_next(f, next, p) or not s.is_int_in(p): return Missing.NotThere
+		l.add(p)
+	return l
+fn has_bits(w: Path, f: Func, v: V, wide, want: u32) -> bool: // is it a constant with these bits among the last ones?
+	let x = w.num_at(f, v)
+	return is_int(x) and abs(x) <= 4294967296 and u32(i64(x) & 0xffffffff) & wide == want
+
+// ---- texts
+
+record Array: v: V, kind: u32                           // and which kind of binary data it is if only the training run says so, or NONE
+record Run:
+	text, at: V
+	end: V                                          // or NONE for the end of the text
+	counts: V[+]                                    // what goes up by one in each such turn
+	to: Array                                       // the array of bytes, or NONE, and the place in it
+	i: V
+fn run_at(s: Em, p: Program, h: B) -> Run or Missing:   // the loop of this sort that has its head at the block h
+	read f = p.funcs[s.f]
+	var w = try s.begin_turn(f, h, true)
+	var unit = NONE
+	var text = NONE
+	var below = false                               // it is known to be less than 128
+	var to = Array(v: NONE, kind: NONE)
+	var i = NONE
+	for _ in 0..<12:
+		if not runs(s.an, s.c, w.b) or f.blocks[w.b].exc != NONE: return Missing.NotThere
+		for v in f.blocks[w.b].ins:
+			var guess = NONE
+			if f.vals[v].op == Op.SetI and s.is_asked(v): guess = binary_at(s.an, f, s.f, f.arg(v, 0))
+			if guess >= 2: guess = NONE
+			if not s.is_certain(v) and guess == NONE: return Missing.NotThere
+			match f.vals[v].op:
+				Phi:
+					if not w.meets(f, v): return Missing.NotThere
+				Is, Check, Num: pass
+				Un(how):
+					if how != Un.Numeric or not s.in_use(f.arg(v, 0)).is_num(): return Missing.NotThere
+				Get:
+					if not s.is_function(v): return Missing.NotThere
+				Call:
+					if unit != NONE or not s.calls_only(v, "String.prototype.charCodeAt") or f.vals[v].many != 3 or not all_plain(f, v) or w.arg(f, v, 2) != w.at: return Missing.NotThere
+					unit = v
+					text = w.arg(f, v, 1)
+				Bin(how):
+					let one = f.arg(v, 0)
+					let two = f.arg(v, 1)
+					let good = has(w.phis, w.root(f, one)) and w.num_at(f, two) == 1 if how == Bin.Add else
+						unit != NONE and w.root(f, one) == unit and w.is_const(f, two) if how == Bin.And else
+						(how == Bin.SEq or how == Bin.Lt) and s.in_use(one).is_num() and s.in_use(two).is_num()
+					if not good: return Missing.NotThere
+				SetI:
+					let o = w.arg(f, v, 0)
+					i = w.arg(f, v, 1)
+					if not below or to.v != NONE or w.arg(f, v, 2) != unit or not has(w.phis, i) or not has(w.phis, o) or not s.is_bytes(o) and guess == NONE: return Missing.NotThere
+					to = Array(v: o, kind: guess)
+				_: return Missing.NotThere
+		match f.blocks[w.b].term:
+			Br(on, yes, no):
+				// The first question about the unit has to be whether it is below 128.
+				if below or unit == NONE or not w.asks_below(f, on, [unit], 0xffff, 0xff80): return Missing.NotThere
+				below = true
+				w.goes(yes)
+			Jump(b): w.goes(b)
+			_: return Missing.NotThere
+		if w.b == h: break
+	if w.b != h or not below: return Missing.NotThere
+	var counts = try s.counts_in(w, f)
+	if not has(counts, w.at) or not w.stays(counts, text) or not s.in_use(text).only(STR): return Missing.NotThere
+	let stays = w.stays(counts, w.end)
+	if s.length_of_text(w, f, w.end) != text and not (stays and s.is_int_in(w.end)): return Missing.NotThere
+	if to.v != NONE and (not w.stays(counts, to.v) or not has(counts, i)): return Missing.NotThere
+	return Run(text:, at: w.at, end: w.end if stays else NONE, counts: take(edit counts), to:, i:)
+fn stays(w: Path, counts: V[], v: V) -> bool: return has(w.phis, v) and not has(counts, v)
+fn asks_below(w: Path, f: Func, on: V, some: V[], wide, high: u32) -> bool: // whether one of these is below 128: as `(x & 0x80) === 0`, with `high` in place of that, or as `x < 128`
+	match f.vals[on].op:
+		Bin(how):
+			let a = f.arg(on, 0)
+			if how == Bin.Lt: return has(some, w.root(f, a)) and w.num_at(f, f.arg(on, 1)) == 128
+			return how == Bin.SEq and w.num_at(f, f.arg(on, 1)) == 0 and f.vals[a].op == Op.Bin(Bin.And) and has(some, w.arg(f, a, 0)) and w.has_bits(f, f.arg(a, 1), wide, high)
+		_: return false
+fn is_bytes(s: Em, v: V) -> bool:                       // an array of bytes
+	let a = s.in_use(v)
+	return a.bits == 0 and a.objs != 0 and s.all_bytes(a, 0)
+fn all_bytes(s: Em, a: Value, from: u32) -> bool:       // nothing but arrays of bytes? from: 1 for those that hold no negative numbers
+	for i in 0..<s.an.many(a):
+		let k = s.an.kind(s.an.at(a, i))
+		if k.sort != Sort.Ta or k.n < from or SIZES[k.n] != 1: return false
+	return true
+
+// ---- arrays of bytes
+
+record ByteRun:
+	from: Array
+	at, end: V
+	counts: V[+]
+	same: bool                                      // it goes on while another array has the same bytes, from `off` on. Otherwise bytes below 128 are put into an array of whole numbers,
+	other: Array
+	off: V
+	most: f64                                       // as long as that has less than so many elements
+record Read: v: V, of: Array, off: V                     // what was read, and how far on from the counter, or NONE
+fn bytes_at(s: Em, p: Program, h: B) -> ByteRun or Missing:
+	read f = p.funcs[s.f]
+	var w = try s.begin_turn(f, h, false)
+	var got: Read[+]
+	var got_vals: V[+]
+	var sums: Map[V, V]
+	var defined = copy(w.phis)
+	var units = NONE
+	var length = NONE
+	var most = nan
+	var same = false
+	var below = false
+	for _ in 0..<16:
+		if not runs(s.an, s.c, w.b): return Missing.NotThere
+		for v in f.blocks[w.b].ins:
+			defined.add(v)
+			match f.vals[v].op:
+				Phi:
+					if not w.meets(f, v): return Missing.NotThere
+				Is, Check, Num, GGet:
+					if not s.can_do(v): return Missing.NotThere
+				Un(how):
+					if how != Un.Numeric or not s.in_use(f.arg(v, 0)).is_num(): return Missing.NotThere
+				Bin(how):
+					if how == Bin.Add:
+						if not s.is_int_in(f.arg(v, 0)) or not s.is_int_in(f.arg(v, 1)): return Missing.NotThere
+						let x = w.arg(f, v, 0)
+						let y = w.arg(f, v, 1)
+						if w.num_at(f, y) == 1: continue
+						if x != w.at and y != w.at: return Missing.NotThere
+						sums.set(v, y if x == w.at else x)
+					else if how == Bin.And:
+						if not has(got_vals, w.arg(f, v, 0)) or not w.is_const(f, f.arg(v, 1)): return Missing.NotThere
+					else if how != Bin.SEq and how != Bin.SNe and how != Bin.Lt and how != Bin.Ge or not s.in_use(f.arg(v, 0)).is_num() or not s.in_use(f.arg(v, 1)).is_num():
+						return Missing.NotThere
+				GetI:
+					let o = w.arg(f, v, 0)
+					let k = w.arg(f, v, 1)
+					let a = s.in_use(o)
+					var kind = NONE
+					if s.is_certain(v):
+						if a.bits != 0 or a.objs == 0 or not s.all_bytes(a, 1): return Missing.NotThere
+					else:
+						kind = binary_at(s.an, f, s.f, f.arg(v, 0))
+						if kind != 1 and kind != 2: return Missing.NotThere
+					let off = NONE if k == w.at else sums.get_or(k, NONE)
+					if k != w.at and off == NONE or below or same: return Missing.NotThere
+					got.add(Read(v:, of: Array(v: o, kind:), off:))
+					got_vals.add(v)
+				Get(name):
+					if below and units != NONE and units == w.arg(f, v, 0) and s.an.name_is(name, "length"): length = v
+					else if s.in_use(v).objs == 0 or not s.is_function(v): return Missing.NotThere
+				Call:
+					if not below or units != NONE or f.vals[v].many != 3 or not all_plain(f, v) or w.arg(f, v, 2) != got[0].v or not s.calls_only(v, "Array.prototype.push"): return Missing.NotThere
+					units = w.arg(f, v, 1)
+				_: return Missing.NotThere
+		match f.blocks[w.b].term:
+			Jump(b): w.goes(b)
+			Br(on, yes, no):
+				let Bin(how) = f.vals[on].op else: return Missing.NotThere
+				let x = w.arg(f, on, 0)
+				let y = w.arg(f, on, 1)
+				if not below and got.len == 1 and w.asks_below(f, on, got_vals, 0xff, 0x80):
+					below = true
+					w.goes(yes)
+				else if not same and not below and got.len == 2 and x != y and has(got_vals, x) and has(got_vals, y) and (how == Bin.SEq or how == Bin.SNe):
+					same = true
+					w.goes(yes if how == Bin.SEq else no)
+				else if is_nan(most) and x == length and (how == Bin.Ge or how == Bin.SEq):
+					most = s.constant_at(w, f, y)
+					if is_nan(most): return Missing.NotThere
+					w.goes(no)
+				else: return Missing.NotThere
+			_: return Missing.NotThere
+		if w.b == h: break
+	if w.b != h: return Missing.NotThere
+	var counts = try s.counts_in(w, f)
+	var out = Outside(phis: take(edit w.phis), defined: take(edit defined), counts: take(edit counts))
+	if not has(out.counts, w.at) or not out.still(w.end) or not s.is_int_in(w.end): return Missing.NotThere
+	for x in got:
+		if not out.still(x.of.v) or x.off != NONE and not out.still(x.off): return Missing.NotThere
+	if same:
+		let i = 0 if got[0].off == NONE else 1
+		if got[i].off != NONE or got[1 - i].off == NONE: return Missing.NotThere
+		return ByteRun(from: got[i].of, at: w.at, end: w.end, counts: take(edit out.counts), same:, other: got[1 - i].of, off: got[1 - i].off, most:)
+	if units == NONE or not below or not out.still(units) or got[0].off != NONE: return Missing.NotThere
+	return ByteRun(from: got[0].of, at: w.at, end: w.end, counts: take(edit out.counts), same:, other: Array(v: units, kind: NONE), off: NONE, most:)
+record Outside: phis, defined, counts: V[+]
+fn still(o: Outside, v: V) -> bool: return not has(o.counts, v) and (has(o.phis, v) or not has(o.defined, v)) // the same in each turn
+fn constant_at(s: Em, w: Path, f: Func, v: V) -> f64:    // or NaN
+	if w.is_const(f, v): return w.num_at(f, v)
+	let a = s.in_use(w.root(f, v))
+	return a.num.lo if a.is_num() and a.num.lo == a.num.hi and not a.num.nan else nan
+
+// ---- in C
+
+fn has_run_at(s: Em, p: Program, h: B) -> bool: return fine(s.run_at(p, h)) or fine(s.bytes_at(p, h))
+fn take_runs(edit s: Em, p: Program, h: B):             // everything that comes in a row at once. It uses as much fuel as the turns that it stands for
+	match s.run_at(p, h):
+		Fine(r): s.take_text(p, r)
+		Failed: pass
+	match s.bytes_at(p, h):
+		Fine(r): s.take_bytes(p, r)
+		Failed: pass
+fn all_whole(s: Em, l: V[]) -> bool:                    // is each of these an integer in C?
+	for v in l:
+		if s.reps[v] != Rep.I: return false
+	return true
+fn go_on(edit s: Em, run: Text, counts: V[]):
+	s.w([run], "{ i64 k = $; USED(k)")
+	for v in counts: s.w([Text.Var(v)], "$ += k;")
+	s.line("}")
+fn is_view(edit s: Em, a: Array) -> Text:               // the test for that kind of binary data. Or nothing if C has it in another form
+	let v = Text.Var(a.v)
+	let rep = s.reps[a.v]
+	if rep != Rep.R and (a.kind == NONE or rep != Rep.V): return Text.None
+	// What it is was known when it got here, but it can have got another form since.
+	if a.kind == NONE: return s.e([v], "is_bytes((u32)$)")
+	return s.e([v if rep == Rep.V else s.e([v], "REF($)"), n(a.kind), s.ta_header(a.kind)], "b_is($, $, $)")
+fn take_text(edit s: Em, p: Program, r: Run):
+	if not s.all_whole(r.counts) or r.end != NONE and s.reps[r.end] != Rep.I or s.reps[r.text] != Rep.R: return
+	let text = Text.Var(r.text)
+	let end = s.e([text], "LEN($)") if r.end == NONE else Text.Var(r.end)
+	var to = s.t("0, 0, 0")
+	if r.to.v != NONE:
+		let a = Text.Var(r.to.v)
+		let is = s.is_view(r.to)
+		if is == Text.None: return
+		to = s.e([a, Text.Var(r.i), a], "TA((u32)$)->data, $, LEN((u32)$)")
+		s.w([is], "if (LIKELY($))" if r.to.kind == NONE else "if ($)")
+	s.go_on(s.e([text, Text.Var(r.at), end, to], "ascii_run($, $, $, $)"), r.counts)
+fn take_bytes(edit s: Em, p: Program, r: ByteRun):
+	if not s.all_whole(r.counts) or s.reps[r.end] != Rep.I: return
+	let from = Text.Var(r.from.v)
+	let at = Text.Var(r.at)
+	let end = Text.Var(r.end)
+	let other = Text.Var(r.other.v)
+	var tests: Text[+]
+	tests.add(s.is_view(r.from))
+	if tests[0] == Text.None: return
+	var run: Text
+	if r.same:
+		tests.add(s.is_view(r.other))
+		if tests[1] == Text.None or s.reps[r.off] != Rep.I: return
+		run = s.e([from, at, other, Text.Var(r.off), at, end, at], "same_bytes((u32)$, $, (u32)$, $ + $, $ - $)")
+	else:
+		let a = s.in_use(r.other.v)
+		let o = s.an.one(a)
+		if s.reps[r.other.v] != Rep.R or a.bits != 0 or o == NONE or not s.an.objs[o].is_array() or s.laid.elems[o].mem != Mem.I32: return
+		tests.add(s.e([other, n(o + KIND0)], "HDR($) == $"))
+		let most = s.whole(4294967295 if is_nan(r.most) else min(max(r.most, 0), 4294967295))
+		run = s.e([from, at, end, other, most], "ascii_units((u32)$, $, $, $, $ll)")
+	s.w([s.listed(tests, " && ")], "if (LIKELY($))")
+	s.go_on(run, r.counts)

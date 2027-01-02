@@ -1,0 +1,24 @@
+// What is thrown when a proxy, or something behind it, says no.
+const t = (n, f) => { try { const x = f(); console.log(n, "gave", typeof x === "object" || typeof x === "function" ? "object" : String(x)); } catch (e) { console.log(n, e.name + ": " + e.message); } };
+const no = { setPrototypeOf: () => false, preventExtensions: () => false, set: () => false, defineProperty: () => false, deleteProperty: () => false };
+const p = new Proxy({ a: 1 }, no), plain = new Proxy({ a: 1 }, {});
+t("setproto", () => Object.setPrototypeOf(p, null)); t("__proto__", () => { p.__proto__ = {}; }); t("prevent", () => Object.preventExtensions(p)); t("seal", () => Object.seal(p)); t("freeze", () => Object.freeze(p));
+t("set", () => { p.a = 1; }); t("set sym", () => { p[Symbol("q")] = 1; }); t("set 0", () => { p[0] = 1; }); t("define", () => Object.defineProperty(p, "x", { value: 1 })); t("defines", () => Object.defineProperties(p, { y: { value: 1 } })); t("delete", () => { delete p.a; });
+const inherits = Object.create(p); t("set inherited", () => { inherits.zz = 1; });
+const fz = Object.freeze({ a: 1 }), pf = new Proxy(fz, {}), ppf = new Proxy(pf, {});
+t("f set", () => { pf.a = 2; }); t("f add", () => { pf.b = 2; }); t("f delete", () => { delete pf.a; }); t("f define", () => Object.defineProperty(pf, "a", { value: 3 })); t("f define new", () => Object.defineProperty(pf, "b", { value: 3 })); t("f setproto", () => Object.setPrototypeOf(pf, {})); t("f __proto__", () => { pf.__proto__ = {}; });
+t("ff set", () => { ppf.a = 2; }); t("ff add", () => { ppf.b = 2; }); t("ff delete", () => { delete ppf.a; }); t("ff setproto", () => Object.setPrototypeOf(ppf, {}));
+const d = new Proxy({ a: 1 }, { defineProperty: () => false }); t("d set", () => { d.a = 2; }); t("d add", () => { d.b = 2; });
+const dd = new Proxy(d, {}); t("dd set", () => { dd.a = 2; }); t("dd add", () => { dd.b = 2; }); t("dd delete", () => { delete dd.a; }); 
+const getter = new Proxy({ get g() { return 1; } }, {}); t("getter only", () => { getter.g = 1; }); const below = Object.create(getter); t("getter above", () => { below.g = 1; });
+const ro = Object.create(pf); t("ro above", () => { ro.a = 1; }); const roo = Object.create(Object.freeze({ a: 1 })); t("ro above plain", () => { roo.a = 1; });
+const self = {}; const gone = new Proxy({ a: 1 }, { set() { delete this.set; return false; }, deleteProperty() { delete this.deleteProperty; return false; }, defineProperty() { delete this.defineProperty; return false; } });
+t("gone set", () => { gone.a = 1; }); t("gone delete", () => { delete gone.a; }); t("gone define", () => Object.defineProperty(gone, "a", {}));
+const h = new Proxy({}, { get: () => undefined }), ph = new Proxy(fz, h); t("h set", () => { ph.a = 1; }); t("h delete", () => { delete ph.a; }); t("h define", () => Object.defineProperty(ph, "a", { value: 5 }));
+t("fn frozen", () => { const f = new Proxy(Object.freeze(function f() {}), {}); f.a = 1; }); t("arr", () => { const f = new Proxy(Object.freeze([1]), {}); f[0] = 1; }); t("arr push", () => { const f = new Proxy(Object.freeze([1]), {}); f.push(1); }); t("arr length", () => { const f = new Proxy(Object.freeze([1]), {}); f.length = 0; });
+t("super set", () => { class A { } Object.setPrototypeOf(A.prototype, p); class B extends A { m() { super.q = 1; } } new B().m(); });
+t("super set ro", () => { class A { } class B extends A { m() { super.q = 1; } } Object.freeze(new B()).m(); });
+t("class field", () => { class A { constructor() { return p; } } class B extends A { q = 1; } new B(); }); t("Object.assign", () => Object.assign(p, { a: 1 })); t("Array.from", () => { function C() { return p; } Array.from.call(C, [1]); });
+t("define cfg", () => Object.defineProperty(Object.freeze([1]), "0", { value: 2 })); t("immutable", () => Object.setPrototypeOf(Object.prototype, {})); t("immutable2", () => { Object.prototype.__proto__ = {}; }); t("imm p", () => Object.setPrototypeOf(new Proxy(Object.prototype, {}), {}));
+t("cyc", () => { const a = {}; const b = Object.create(a); Object.setPrototypeOf(new Proxy(a, {}), b); }); t("Rcyc", () => { const a = {}; const b = Object.create(a); return Reflect.setPrototypeOf(new Proxy(a, {}), b); });
+t("isFrozen revoked", () => { const r = Proxy.revocable({}, {}); r.revoke(); return Object.isFrozen(r.proxy); }); t("freeze trap def", () => Object.freeze(new Proxy({ a: 1 }, { defineProperty: () => false }))); t("seal trap def", () => Object.seal(new Proxy({ a: 1 }, { defineProperty: () => false })));

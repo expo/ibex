@@ -1,0 +1,228 @@
+// The forms of the objects that the interpreter makes: which properties they have, in which order, and which prototype.
+// An object holds only its values then, and one compare of its header says where each of them is. A form is a kind like
+// those of compiled code, in the same table, but made while the program runs. It leads to others, by the name that is added.
+//
+// Only a program without compiled code has any (`forming`): compiled code has kinds of its own, and expects dictionaries of what it doesn't know.
+use cage
+use heap
+use layouts
+use kept
+use names
+use props
+use loop
+use maps
+use dict
+use objects
+use runtime
+use world as realm
+
+record Step: from, name, to, at: u32                    // `at`: where in the object the new property lies
+record Forms:                                           // at FORMS_AT
+	first, n, top, full: u32                            // the header of the first one, how many there are, how many slots they use, and how many objects found no room for one more property
+	steps: Step[0x4000]
+	up: u32[0x2000]                                     // the form that each comes from, 0 for one without properties
+// For each function that was used with `new`: how many properties its objects got, and the form that they begin with, by the prototype. It has one form for each prototype, but not for too
+// many of them. The table ends where the globals of the program begin, and goes down from there, behind the functions.
+record Root: plain proto, plain form, plain others, plain hint: u32    // struct Root in vm.h
+inline fn root_of(plain fn: u32) -> plain u32: return GLOBALS -% (fn +% 1) *% 16
+const FORMS: u32 = 0x2000
+const SLOTS: u32 = 0x10000
+const MADE: u8 = 2                                      // K_REC in hand.h
+const FORMED: u8 = 4
+const M_V: u8 = 8
+const CACHES_AT: u32 = 0xf0000000                       // struct Cache in hand.h, 24 bytes for each place in the code
+const MOST_IN_FORM: u32 = 64                            // properties
+
+inline fn first_form(m: Cage) -> plain u32: return low(m.h, FORMS_AT, 0)
+inline fn forming(m: Cage) -> bool: return first_form(m) != 0
+
+// A form without any properties yet, whose objects have room for `cap` of them. Never less than a dictionary needs for
+// itself, so that an object can become one where it is. 0 if there are too many forms.
+pub fn s_form_for(edit m: Cage, proto: u64, plain cap: u32) -> u32: return form_new(edit m, proto, cap)
+fn form_new(edit m: Cage, proto: u64, plain cap: u32) -> plain u32:
+	edit t = m.h.b[FORMS_AT..+size(Forms)] as Forms
+	if t.n == FORMS: return 0
+	let i = t.n
+	let h = t.first + i
+	let from = t.top
+	t.n = i + 1
+	t.up[i] = 0
+	let room = max(cap, 3)
+	m.kinds[h & 0xfffff] = Kind(what: MADE, mem: 0, sub: 0, mine: 1, n: 0, slots: from held by m, fit: 0, key: room, size: 8 + room * 8, id: 0, known: proto held by m, form: FORMED, flat: 0, row: 0)
+	return h
+// The form of an object of form `h` that gets the property `name` as well. 0 if there is no room for it.
+fn form_next(edit m: Cage, plain h, name: u32) -> plain u32:
+	read t = m.h.b[FORMS_AT..+size(Forms)] as Forms
+	var i = (h *% 0x9e3779b1 ^ (name >> 3) *% 0x85ebca6b) >> 18
+	while t.steps[i & 0x3fff].from != 0:
+		read s = t.steps[i & 0x3fff]
+		if s.from == h and s.name == name: return s.to
+		i = i + 1 & 0x3fff
+	return form_added(edit m, h, name, i)
+fn form_added(edit m: Cage, plain h, name, plain i: u32) -> plain u32:
+	ships
+	let k = m.kinds[h & 0xfffff]
+	let top = (m.h.b[FORMS_AT..+size(Forms)] as Forms).top
+	if k.n == k.key or top + k.n + 1 > SLOTS: return 0
+	let to = form_new(edit m, k.known, k.key)
+	if to == 0: return 0
+	// The slots of the form before are used again if they are the last ones, which they are along a chain.
+	let chained = k.slots + k.n == top
+	let from = k.slots if chained else top
+	if not chained: m.h.b[SLOTS_AT + top * 24..+k.n * 24] = m.h.b[SLOTS_AT + k.slots * 24..+k.n * 24]
+	m.h.b[SLOTS_AT + (from + k.n) * 24..+24] as Slot = Slot(name: name held by m, off: 8 + k.n * 8, fit: 0, mem: M_V, absent: 0, rank: 0, known: 0)
+	m.kinds[to & 0xfffff].slots = from held by m
+	m.kinds[to & 0xfffff].n = k.n + 1
+	edit t = m.h.b[FORMS_AT..+size(Forms)] as Forms
+	t.up[to - t.first] = h
+	t.top = from + k.n + 1
+	t.steps[i & 0x3fff] = Step(from: h, name: name held by m, to:, at: 8 + k.n * 8)
+	return to
+
+inline fn starts_digit(m: Cage, name: u32) -> bool: return overread(m.h.b[u64(name) + 8..+1] as u8) -% '0' < 10       // numbers come first when the names are listed, so no form has such a name. An empty text has a 0 there
+fn form_plain(edit m: Cage, plain cap: u32) -> plain u32:              // the one that `{}` has, with room for `cap`
+	let had = m.kept.layouts.plains[cap & 127]
+	if had != 0: return had
+	let h = form_new(edit m, text_at(built(m.h, I_OBJECT)), cap)
+	m.kept.layouts.plains[cap & 127] = h
+	return h
+// The form of an object that a program writes down. at: where its names stand in the code, in three units of 16 bits each: both halves of the name, and something else.
+pub fn s_form_literal(edit m: Cage, at, n, cap: u32) -> u32:
+	let much = max(cap, max(n, 3))
+	if much > MOST_IN_FORM: return 0
+	var h = form_plain(edit m, much)
+	for i in 0..<n:
+		if h == 0: return 0
+		h = form_next(edit m, h, m.h.b[u64(at) + u64(i) * 6..+4] as u32 held by m)
+	return h
+pub fn s_form_result(edit m: Cage) -> u32:              // that of what `next` gives: { value, done }
+	return form_next(edit m, form_next(edit m, form_plain(edit m, 3), T_value), T_done) if forming(m) else 0
+
+// The form for the objects of a JSON text: names and values by turns. The second object with the same names in the same order gets one, so that a text
+// that is used as a table of many different names makes none. 0: it is a dictionary.
+fn form_json(edit m: Cage, pairs: u64[]) -> plain u32:
+	let n = pairs.len / 2
+	if n == 0 or n > 32 or not forming(m): return 0
+	var sum = u64(n)
+	for i in 0..<n: sum = (sum ^ u64(at_of(pairs[i * 2]))) *% 0x9e3779b97f4a7c15
+	let at = u32(sum >> 56)
+	let had = m.kept.layouts.parsed[at]
+	if had.sum != sum:
+		m.kept.layouts.parsed[at] = Parsed(sum:, form: 0, cap: max(n, 3))
+		return 0
+	let h = had.form if had.form != 0 else form_parsed(edit m, pairs, at, had.cap)
+	if h == 0 or m.kinds[h & 0xfffff].n != n: return 0
+	for i in 0..<n:
+		if nth_slot(m.h, m.kinds[h & 0xfffff].slots, i).name != at_of(pairs[i * 2]): return 0
+	return h
+fn form_parsed(edit m: Cage, pairs: u64[], plain at, plain cap: u32) -> plain u32:
+	ships
+	if cap > MOST_IN_FORM: return 0
+	let n = pairs.len / 2
+	for i in 0..<n:
+		let name = at_of(pairs[i * 2])
+		if count_of(m, name) == 0 or not plain_name(m.h, name) or is_key(m, name, "__proto__"): return 0
+		for j in 0..<i:
+			if pairs[j * 2] == pairs[i * 2]: return 0
+	var h = form_plain(edit m, cap)
+	for i in 0..<n:
+		if h != 0: h = form_next(edit m, h, at_of(pairs[i * 2]))
+	edit x = m.kept.layouts.parsed[at & 255]
+	x.form = h
+	if h == 0: x.cap = NONE
+	return h
+
+// ---- objects that don't stay in their form
+
+// The object becomes a dictionary, where it is.
+fn unform(edit m: Cage, r: u32) -> u32:
+	ships
+	let h = head(m, r)
+	let k = m.kinds[h]
+	var vals: u64[MOST_IN_FORM] = unset
+	for i in 0..<k.n: vals[i & 63] = word(m.h, r, i + 1)
+	let cap = cap_for(u64(k.n) + 1)
+	let data = area(edit m, 0, cap)
+	m.h.b[r..+32] as u32[8] = [G_OBJ, 0, cap, data, 0, at_of(k.known), 0, 0]
+	for i in 0..<k.n: prop_add(edit m, r, text_at(nth_slot(m.h, k.slots, i).name), vals[i & 63])
+	// Places whose objects end up like this again and again make dictionaries at once.
+	if m.kinds[h].fit < 8:
+		m.kinds[h].fit += 1
+		if m.kinds[h].fit == 8: form_anew(edit m, h, 128)
+	return r
+// The places that make objects which come to have this form begin anew, with room for `cap` properties, or with dictionaries if that is more than 64.
+fn form_anew(edit m: Cage, plain h, plain cap: u32):
+	ships
+	edit t = m.h.b[FORMS_AT..+size(Forms)] as Forms
+	if t.full == 2049: return
+	t.full += 1
+	marked(edit m, h, 1)
+	let first = first_form(m)
+	for i in 0..<m.kept.layouts.caches + 1:
+		let c = m.h.b[CACHES_AT + u64(i) * 24..+16] as u32[4]
+		if c[0] < first or c[0] - first >= FORMS or m.kinds[c[0] & 0xfffff].row == 0: continue
+		m.h.b[CACHES_AT + u64(i) * 24..+12] as u32[3] = [NONE, 0 if cap > MOST_IN_FORM else NONE, cap]
+	for i in 0..<m.kept.layouts.functions:
+		edit q = m.h.b[root_of(i)..+16] as Root
+		if q.form == 0 or m.kinds[q.form & 0xfffff].row == 0: continue
+		q.form = 0
+		q.proto = 0
+		if cap > MOST_IN_FORM: q.others = NONE          // dictionaries, with as much room as the objects had until now
+		else: q.hint = cap
+	for edit x in m.kept.layouts.parsed:
+		if x.form == 0 or m.kinds[x.form & 0xfffff].row == 0: continue
+		x.form = 0
+		x.cap = cap
+	marked(edit m, h, 0)
+fn marked(edit m: Cage, plain h: u32, plain row: u16):  // this form and all that it comes from
+	var a = h
+	while a != 0:
+		m.kinds[a & 0xfffff].row = row
+		a = (m.h.b[FORMS_AT..+size(Forms)] as Forms).up[a - first_form(m) & 0x1fff]
+fn form_add(edit m: Cage, r, name: u32, x: u64) -> plain u32:         // the form that it has then, or 0
+	let h = head(m, r)
+	let to = form_next(edit m, h, name)
+	let n = m.kinds[h].n
+	if to == 0:                                         // the places that make such objects give them more from now on
+		if n == m.kinds[h].key: form_anew(edit m, h, n * 2)
+		return 0
+	m.h.b[u64(r) + 8 + u64(n) * 8..+8] as u64 = x
+	m.h.b[r..+4] as u32 = to
+	return to
+// Gives an object a property of its own, whatever its prototypes have. false if it has to become a dictionary for that.
+pub fn s_form_def(edit m: Cage, r, name: u32, x: u64) -> bool: return form_def(edit m, r, name, x)
+fn form_def(edit m: Cage, r, name: u32, x: u64) -> bool:
+	if starts_digit(m, name): return false
+	let i = place_of(edit m, head(m, r), text_at(name))
+	if i == NONE: return form_add(edit m, r, name, x) != 0
+	m.h.b[u64(r) + slot_there(m.h, i).off..+8] as u64 = x
+	return true
+// r.name = x. c: where the place in the code remembers what it found.
+pub fn s_form_set(edit m: Cage, r, name: u32, x: u64, c: u32) -> bool:
+	if starts_digit(m, name): return false
+	let h = head(m, r)
+	let key = text_at(name)
+	let i = place_of(edit m, h, key)
+	if i != NONE:
+		let off = slot_there(m.h, i).off
+		m.h.b[u64(r) + off..+8] as u64 = x
+		m.h.b[c..+8] as u32[2] = [h, off << 2 | 2]
+		return true
+	var q = above_of(edit m, r)
+	while q != 0:
+		if what_at(m, q) == K_PROXY or what_at(m, q) == K_TA and numbered(m, key): return false       // a typed array decides about `NaN` and the like
+		var p: Own
+		if find_own(edit m, q, key, edit p) != Found.None:
+			if p.flags & F_ACC != 0 or p.flags & F_RO != 0 and not stays(m, q): return false
+			break
+		q = above_of(edit m, q)
+	q = above_of(edit m, r)
+	while q != 0:
+		is_inherited(edit m, q)
+		q = above_of(edit m, q)
+	if head(m, r) != h: return false
+	let to = form_add(edit m, r, name, x)
+	if to == 0: return false
+	let now = epoch(m.h)
+	m.h.b[c..+16] as u32[4] = [h, (m.kinds[h].n + 1) << 5 | 3, to, now]
+	return true

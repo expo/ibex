@@ -1,0 +1,299 @@
+// What the analysis has found, as text with one thing in each line, so that `diff` shows the first difference. src/handed.rs writes the same.
+use map
+use sort
+use text
+use ir
+use number
+use value
+use sets
+use names
+use found
+
+fn put(edit t: u8[+], what: u8[], n: u64):              // `what 12`
+	t.add_all(what)
+	t.add_number(n)
+fn mark(edit t: u8[+], on: bool, what: u8[]):
+	if on: t.add_all(what)
+fn list(edit t: u8[+], l: u32[]):                       // `[1, 2]`
+	t.add('[')
+	for x, i in l:
+		if i > 0: t.add_all(", ")
+		t.add_number(x)
+	t.add(']')
+fn quoted(edit t: u8[+], x: u8[]):
+	t.add('"')
+	for c in x:
+		match c:
+			'"': t.add_all("\\\"")
+			'\\': t.add_all("\\\\")
+			'\n': t.add_all("\\n")
+			'\r': t.add_all("\\r")
+			'\t': t.add_all("\\t")
+			0: t.add_all("\\0")
+			_:
+				if c >= ' ' and c != 127:
+					t.add(c)
+					continue
+				t.add_all("\\u{")
+				t.add_hex(c, 1)
+				t.add('}')
+	t.add('"')
+// The kinds as bits, the numbers it can be, if any (both ends as their bits, and 1 if they are integers, 2 with NaN, 4 with -0), the objects and the text.
+fn value(edit t: u8[+], s: Sets, a: Value):
+	t.add_number(a.bits)
+	let n = a.num
+	if not n.is_empty():
+		t.add_all(" n")
+		t.add_hex(bits(n.lo), 1)
+		t.add(',')
+		t.add_hex(bits(n.hi), 1)
+		t.put(",", u32(n.int) + 2 * u32(n.nan) + 4 * u32(n.nz))
+	for o, i in s.all.entries[a.objs].key: t.put(" o" if i == 0 else ",", o)
+	if a.text != NONE: t.put(" t", a.text)
+fn line(edit t: u8[+], s: Sets, what: u8[], a: Value):  // `what`, and a value
+	t.add_all(what)
+	t.value(s, a)
+	t.add('\n')
+fn target(edit t: u8[+], x: Target):
+	t.put(" ", x.obj)
+	t.put(":", x.copy)
+	if x.fast != NONE: t.put(":", x.fast)
+
+const SORTS: u8[7][16] = ["native ", "func ", "class ", "inst ", "lit ", "arr ", "ta ", "cell ", "err", "map ", "set ", "it ", "sym ", "re ", "any", "odd"]
+const TWO = LITS | ARRS | CELLS | MAPS | SETS | ITS | SYMS | RES // those that a function makes at some place
+fn kind(edit t: u8[+], k: Kind):
+	for c in SORTS[u32(k.sort)]:
+		if c != 0: t.add(c)
+	if k.sort == Sort.Err or k.sort == Sort.Any or k.sort == Sort.Odd: return
+	if k.sort == Sort.It: t.put("", k.a)
+	if k.sort == Sort.Re:
+		t.put("", k.a)
+		t.put(" ", k.b)
+	if k.sort == Sort.It or k.sort == Sort.Re: t.add(' ')
+	t.add_number(k.n)
+	if bit(k.sort) & TWO != 0: t.put(" ", k.v)
+fn way(edit t: u8[+], w: Way):
+	match w:
+		U: t.add_all(" u")
+		I: t.add_all(" i")
+		D: t.add_all(" d")
+		N: t.add_all(" n")
+		B: t.add_all(" b")
+		F(o): t.put(" f", o)
+		T(n): t.put(" t", n)
+		O: t.add_all(" o")
+		A: t.add_all(" a")
+		G: t.add_all(" g")
+		Each: t.add_all(" each")
+fn object(edit t: u8[+], s: Sets, b: Obj):
+	t.kind(b.kind)
+	t.mark(b.general, " general")
+	t.mark(b.mixed, " mixed")
+	t.mark(b.bare, " bare")
+	t.mark(b.raw, " raw")
+	t.mark(b.wild, " wild")
+	if b.parent != NONE: t.put(" parent ", b.parent)
+	t.add('\n')
+	if not b.elem.is_none(): t.line(s, " elem ", b.elem)
+	if not b.key.is_none(): t.line(s, " key ", b.key)
+	for c in b.caps: t.line(s, " cap ", c)
+	for p in b.props.entries:
+		t.put(" prop ", p.key)
+		t.add(' ')
+		t.value(s, p.value.is)
+		t.mark(p.value.absent, " absent")
+		t.add('\n')
+	if b.pairs.len == 0: return
+	t.add_all(" pairs ")
+	t.list(b.pairs)
+	t.add('\n')
+fn call(edit t: u8[+], r: Found, v: V, k: Call):
+	t.put(" call ", v)
+	t.add(' ')
+	t.mark(k.shift, "s")
+	t.mark(k.apply, "a")
+	t.mark(k.each, "e")
+	for x in k.targets: t.target(x)
+	t.add('\n')
+	for x in k.by:
+		t.put("  by ", x.obj)
+		t.target(x.to)
+		t.add('\n')
+	for n in k.natives:
+		t.put("  native ", n.name)
+		t.add_all(" this ")
+		t.value(r.sets, n.this)
+		t.add_all(" out ")
+		t.value(r.sets, n.out)
+		if n.bad != 0:
+			t.add_all(" bad ")
+			t.add_all(r.says.entries[n.bad].key)
+		t.add('\n')
+		for x in n.calls:
+			t.add_all("   calls")
+			t.target(x)
+			t.add('\n')
+fn copy_of(edit t: u8[+], p: Program, r: Found, k: Copy):
+	read f = p.funcs[k.f]
+	t.put(" of ", k.f)
+	t.mark(k.general, " general")
+	for w in k.key: t.way(w)
+	t.add('\n')
+	t.line(r.sets, " this ", k.this)
+	t.line(r.sets, " rest ", k.rest)
+	t.line(r.sets, " gives ", k.gives)
+	for a in k.params: t.line(r.sets, " param ", a)
+	for v in 0..<f.vals.len:
+		let a = r.vals[k.at + v]
+		if a.is_none(): continue
+		t.put(" ", v)
+		t.line(r.sets, " ", a)
+	var blocks: B[+]
+	for b in 0..<f.blocks.len:
+		if r.went[k.blocks + b] & EXEC != 0: blocks.add(b)
+	t.add_all(" blocks ")
+	t.list(blocks)
+	t.add('\n')
+	for b in 0..<f.blocks.len:
+		let next = after(f.blocks[b])
+		var to: B[+]
+		for x, i in next.to[0..<next.many]:
+			if r.went[k.blocks + b] & LEFT << i != 0: include(edit to, x)
+		for x in to:
+			t.put(" edge ", b)
+			t.put(" ", x)
+			t.add('\n')
+	for v in keys_of(k.calls): t.call(r, v, k.calls.entries[k.calls.entry_of(v)].value)
+fn keys_of(m: Map[u32, X]) -> u32[+]:                   // the smallest first
+	var l: u32[+]
+	for e in m.entries: l.add(e.key)
+	sort(edit l)
+	return l
+fn entry_of(m: Map[u32, X], key: u32) -> u32:
+	let i = m.find(key) else: return NONE
+	return i
+
+fn at_place(edit t: u8[+], r: Found, what: u8[], at: Place): // `what`, the copy, and which of its values
+	var from = 0                                    // the last copy that begins there or before
+	var to = r.copies.len
+	while from + 1 < to:
+		let middle = (from + to) / 2
+		if r.copies[middle].at <= at: from = middle
+		else: to = middle
+	t.put(what, from)
+	t.put(" ", at - r.copies[from].at)
+fn places(edit t: u8[+], r: Found):                     // what is known about single operations
+	for x, at in r.said:
+		if x.error == 0: continue
+		t.at_place(r, "error ", at)
+		t.add(' ')
+		t.add_all(r.says.entries[x.error].key)
+		t.add('\n')
+	for x, at in r.said:
+		if x.ask == 0: continue
+		t.at_place(r, "asks ", at)
+		t.add(' ')
+		t.add_all(r.says.entries[x.ask].key)
+		t.add('\n')
+	for at in keys_of(r.fast):
+		for x in r.fast.entries[r.fast.entry_of(at)].value:
+			t.at_place(r, "fast ", at)
+			t.put(" ", x.v)
+			t.line(r.sets, " ", x.is)
+	for at in keys_of(r.trusts):
+		t.at_place(r, "trusts ", at)
+		t.line(r.sets, " ", r.trusts.entries[r.trusts.entry_of(at)].value)
+	for at in keys_of(r.lates):
+		t.at_place(r, "lates ", at)
+		t.add(' ')
+		t.list(r.lates.entries[r.lates.entry_of(at)].value)
+		t.add('\n')
+	for at in keys_of(r.direct):
+		t.at_place(r, "direct ", at)
+		t.put(" ", r.direct.entries[r.direct.entry_of(at)].value)
+		t.add('\n')
+fn sites(edit t: u8[+], p: Program, r: Found):
+	for f in 0..<p.funcs.len:
+		for x, v in r.sites[r.first[f]..<r.first[f + 1]]:
+			if x & HIDES == 0: continue
+			t.put("hidden ", f)
+			t.put(" ", v)
+			t.add('\n')
+	for f in 0..<p.funcs.len:
+		var l: V[+]
+		for x, v in r.sites[r.first[f]..<r.first[f + 1]]:
+			if x & ONCE != 0: l.add(v)
+		if l.len == 0: continue
+		t.put("once ", f)
+		t.add(' ')
+		t.list(l)
+		t.add('\n')
+fn held(edit t: u8[+], r: Found, h: HeldAs):
+	t.put(" holds ", h.name)
+	match h.is:
+		Fun(f): t.put(" fun ", f)
+		Val(is):
+			t.add_all(" value ")
+			t.value(r.sets, is)
+		Acc: t.add_all(" accessor")
+		Other: t.add_all(" other")
+	t.mark(h.late, " late")
+	t.add('\n')
+fn is_before(a, b: PropOf) -> bool: return a.obj < b.obj or a.obj == b.obj and a.name < b.name
+fn names_and_classes(edit t: u8[+], r: Found):
+	var l: PropOf[+]
+	for e in r.of_native.entries: l.add(e.key)
+	sort_with(edit l, is_before)
+	for x in l:
+		let i = r.of_native.find(x) else: continue
+		t.put("of-native ", x.obj)
+		t.put(" ", x.name)
+		t.line(r.sets, " ", r.of_native.entries[i].value)
+	for f in keys_of(r.given):
+		t.put("given ", f)
+		t.put(" ", r.given.entries[r.given.entry_of(f)].value)
+		t.add('\n')
+	for n in keys_of(r.dynamic):
+		t.put("dynamic ", n)
+		t.add('\n')
+	for n in keys_of(r.shared):
+		let k = r.shared.entries[r.shared.entry_of(n)].value
+		t.put("shared ", n)
+		t.put(" ", k.n)
+		t.put(" ", k.v)
+		t.add('\n')
+	for k in r.old:
+		t.put("old ", k.class)
+		t.put(" first ", k.first)
+		if k.parent != NONE: t.put(" parent ", k.parent)
+		t.add('\n')
+		for h in k.held: t.held(r, h)
+
+fn write(edit t: u8[+], p: Program, r: Found):
+	for e in r.names.texts.entries[p.names.entries.len - p.extra_names..<r.names.texts.entries.len]:
+		t.add_all("name ")
+		t.quoted(e.key)
+		t.add('\n')
+	t.put("failed ", u32(r.failed))
+	t.put("\nsofts ", u32(r.softs))
+	t.put("\nbigs ", u32(r.bigs))
+	t.put("\njoins ", u32(r.joins))
+	t.add('\n')
+	for g, i in r.globals:
+		t.put("global ", i)
+		t.add(' ')
+		t.value(r.sets, g.is)
+		t.mark(g.unset, " uninit")
+		t.mark(g.soft, " soft")
+		t.mark(g.early, " early")
+		t.add('\n')
+	for b, i in r.objs:
+		t.put("object ", i)
+		t.add(' ')
+		t.object(r.sets, b)
+	for k, i in r.copies:
+		t.put("copy ", i)
+		t.copy_of(p, r, k)
+	t.places(r)
+	t.sites(p, r)
+	t.names_and_classes(r)

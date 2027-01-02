@@ -1,0 +1,304 @@
+// Calls, and what is built in, in Laser S.
+use builtins
+use both
+use map
+use bits
+use text
+use ir
+use names
+use number
+use value
+use sets
+use found
+use an
+use calls
+use settle
+use lent
+use single
+use body
+use ops
+use apply
+use laid
+use em
+use plans
+use conv
+use hand
+use gc
+use fields
+use calling
+use going
+use say
+use say_conv
+use say_hand
+use say_fits
+use say_fields
+use say_over
+
+const RESULT = "result(m.h)"                            // what stands for the result of a call that the interpreter ended
+
+// Names of functions are only known in the end, see spoken.lsr. Until then `@so12` is copy 12, and `@fn12` the one of its two that counts on what it knows.
+fn say_call_of(edit s: Em, c: C, solid: bool, args: Text) -> Text: return s.e([n(c), args], "@fn$($)" if solid else "@so$($)")
+fn say_after_call(edit s: Em, p: Program, a, b: u32) or Not: // the call can come back without having ended if one of these two can. `s.say.given` is what the operation gives if the interpreter goes on after it
+	s.say.called = true
+	s.say.out.add(Say.When(a, b))
+	let at = s.say_rare(s.t("(unwound(m.h) != 0)"))
+	let given = s.say.given
+	let rests = s.say.rests
+	try s.say_ended(p, given, rests)
+	s.say_end(at)
+	s.say.out.add(Say.End)
+fn say_ended(edit s: Em, p: Program, given: Text, rests: bool) or Not: // something has thrown, or ended the program, or the interpreter has ended it: only then the function goes on
+	if not rests and p.funcs[s.f].blocks[s.say.b].exc == NONE and s.say.part != SayPart.Compares and s.what_it_says(given) == RESULT:
+		s.say.ends = true                       // what hands over looks at that by itself
+		let done = s.say_hand_over(given, p)
+		s.say.ends = false
+		try done
+		return
+	let over = s.say_if(s.t("(unwound(m.h) != 3)"))
+	try s.say_gone(p)
+	s.say_end(over)
+	s.say_line([], "goes_on(edit m.h)")
+	try s.say_go_on(p, given, rests)
+fn say_one_call(edit s: Em, p: Program, c: C, env: Text, this: Ex, args, spread: Ex[], to: Text, out: Value) or Not:
+	let f = s.an.copies[c].f
+	if p.funcs[f].sort & GEN != 0:          // only the interpreter makes one
+		s.say_leave()
+		return
+	var l: Text[+] = [s.t("edit m")]
+	if s.laid.env[f]: l.add(env)
+	let r_this = s.rep(s.an.copies[c].this)
+	if r_this != Rep.Z: l.add(try s.say_conv(this, r_this))
+	if spread.len > 0 and s.takes_more(c, args.len):
+		for h in s.kinds(spread[0].is):
+			if s.goes(h) != Goes.Elems: return s.no("something else than an array spread over parameters")
+	for a, i in copy(s.an.copies[c].params):
+		let rep = s.rep(a)
+		if rep == Rep.Z: continue
+		if i < args.len: l.add(try s.say_conv(args[i], rep))
+		else if spread.len == 0: l.add(s.say_const(prim(UNDEF), rep))
+		else: l.add(s.from_list(spread[0], i - args.len, a, rep))
+	if s.rep(s.an.copies[c].rest) != Rep.Z and not takes_rest(s.an.copies[c]):
+		let rest = s.rest_for(p, c, args, spread)
+		l.add(rest)
+	if s.counts[f]: l.add(n(args.len))
+	let list = s.listed(l, ", ")
+	let firm = s.firm[c]
+	let ret = s.an.copies[c].gives
+	let r = s.rep(ret)
+	let o = s.rep(out)
+	let there = o != Rep.Z and to != Text.None
+	if firm and not s.solid:
+		let at = s.say_if(s.t("cracked(m.h)"))
+		try s.say_result_of(s.say_call_of(c, false, list), ret, to, out)
+		s.say_else()
+		try s.say_result_of(s.say_call_of(c, true, list), ret, to, out)
+		s.say_end(at)
+	else: try s.say_result_of(s.say_call_of(c, firm, list), ret, to, out)
+	if r == Rep.Z and there: s.say_def(to, o, s.say_const(ret, o)) // if nothing ever comes back, a value that nobody sees
+	try s.say_after_call(p, c * 2 + u32(firm), c * 2 if firm and not s.solid else NONE)
+	if s.solid and not firm and not ret.is_none():
+		// The other sort of copy goes on after an object has taken another form.
+		var e = s.t("UNDEFV")
+		if there: e = try s.say_conv(Ex(e: to, rep: o, is: out), Rep.V)
+		else if fine(ret.constant()): e = s.say_const(ret, Rep.V)
+		let old = s.say.given
+		let given = s.put_for(old, RESULT, e)
+		s.say.out.add(Say.When(c * 2, NONE))
+		let at = s.say_rare(s.t("cracked(m.h)"))
+		let rests = s.say.rests
+		try s.say_go_on(p, given, rests)
+		s.say_end(at)
+		s.say.out.add(Say.End)
+	s.note_call(c, false)
+fn say_result_of(edit s: Em, call: Text, ret: Value, to: Text, out: Value) or Not:
+	let r = s.rep(ret)
+	let o = s.rep(out)
+	if r == Rep.Z or o == Rep.Z or to == Text.None: s.say_line([call], "$")
+	else: s.say_def(to, o, try s.say_conv(Ex(e: call, rep: r, is: ret), o))
+fn put_for(edit s: Em, t: Text, old: u8[], new: Text) -> Text: // t with `new` in the place of `old`, wherever that is
+	var all: u8[+]
+	put_text(edit all, s.texts, t)
+	let from = s.texts.len
+	var at = 0
+	while at < all.len:
+		let next = index_of(all[at..<all.len], old) else: all.len - at
+		s.texts.add_all(all[at..+next])
+		at += next
+		if at == all.len: break
+		match new:
+			Piece(a, b): s.texts.add_all(s.texts[a..<b])
+			_: put_text(edit s.texts, [], new)
+		at += old.len
+	return Text.Piece(from:, to: s.texts.len)
+fn say_call(edit s: Em, p: Program, to: Target[], callee: Ex[], this: Ex, args, spread: Ex[], out: Value) -> Ex or Not: // of one of several functions of the program, as `call` in calling.lsr
+	let rep = s.rep(out)
+	let t = s.tmp() if rep != Rep.Z else Text.None
+	var env = n(0)
+	if callee.len > 0 and callee[0].rep != Rep.Z: env = s.say_held(Rep.R, try s.say_conv(callee[0], Rep.R))
+	for x in callee:
+		if x.is.bits & ~NULLISH != 0 and x.rep == Rep.V:
+			let at = s.say_rare(s.e([x.e], "(not is_ref($))"))
+			try s.say_no_call(p, callee)
+			s.say_end(at)
+		if x.is.bits != 0 and x.rep != Rep.Z:
+			let at = s.say_rare(s.e([env], "($ < 2)"))
+			try s.say_no_call(p, callee)
+			s.say_end(at)
+		if x.is.bits != 0 and x.rep == Rep.Z or to.len == 0:
+			try s.say_no_call(p, callee)
+			return known(out) if rep == Rep.Z else Ex(e: s.say_const(none(), rep), rep:, is: out)
+	let odd = callee.len > 0 and s.is_odd(callee[0].is, to)
+	let g = s.told_apart(to)
+	let many = to.len + u32(odd) > 1
+	if many: s.say.out.add(Say.Match(env if g.single else s.e([env], "hdr(m.h, $)")))
+	for x, i in to:
+		if many: s.say.out.add(Say.Arm(s.t("_") if i + 1 == to.len and not odd else n(g.at[i])))
+		try s.say_target(p, x, env, this, args, spread, t, out)
+		if many: s.say.out.add(Say.End)
+	if odd:
+		s.say.out.add(Say.Arm(s.t("_")))
+		try s.say_no_call(p, callee)
+		s.say.out.add(Say.End)
+	if many: s.say.out.add(Say.End)
+	return known(out) if rep == Rep.Z else Ex(e: t, rep:, is: out)
+fn say_target(edit s: Em, p: Program, x: Target, env: Text, this: Ex, args, spread: Ex[], to: Text, out: Value) or Not:
+	var tests: Text[+]
+	for i in s.differing(x, args.len): tests.add(s.e([try s.say_conv(args[i], Rep.D)], "is_i32($)"))
+	if tests.len == 0:
+		try s.say_one_call(p, x.copy, env, this, args, spread, to, out)
+		return
+	let at = s.say_if(s.e([s.listed(tests, " and ")], "($)"))
+	try s.say_one_call(p, x.fast, env, this, args, spread, to, out)
+	s.say_else()
+	try s.say_one_call(p, x.copy, env, this, args, spread, to, out)
+	s.say_end(at)
+
+// ---- built-in functions
+
+fn say_native(edit s: Em, p: Program, name: u8[], this: Ex, args: Ex[], out: Value) -> Ex or Not:
+	if starts_with(name, "Math."): return s.say_math(p, name[5..<name.len], args, out)
+	if name == "String.prototype.charCodeAt" and this.is.only(STR):
+		let t = try s.say_conv(this, Rep.R)
+		let x = try s.say_num_of(args[0] if args.len > 0 else undef())
+		let given = try s.say_conv(x, Rep.I) if x.is_integer() else s.e([try s.say_conv(x, Rep.D)], "sat($)")
+		let i = s.say_held(Rep.I, given)
+		let is = s.in_use(s.cur)
+		if s.an.trusts.has(s.here()) and is.is_num() and not is.num.nan:
+			let at = s.say_rare(s.e([i, t], "(not inside($, len(m.h, $)))"))
+			try s.say_hand_over(Text.None, p)
+			s.say_end(at)
+			return int(s.e([t, i], "i64(unit(m.h, $, $))"), is.num)
+		return dbl(s.e([t, i, i, t], "(rounded(i64(unit(m.h, $, $))) if inside($, len(m.h, $)) else nan)"), out.num)
+	if name == "String.fromCharCode" and args.len == 1:
+		let e = try s.say_int32(args[0])
+		return s.say_hold(str(s.e([e], "rt_chr(edit m, plain($) & 65535)")))
+	var why = copy("built-in ")
+	why.add_all(name)
+	return s.no(why)
+const CALLS = "sin cos tan asin acos atan exp log log2 log10 cbrt log1p expm1 sinh cosh tanh" // by the number that the runtime has for each
+fn say_math(edit s: Em, p: Program, name: u8[], args: Ex[], out: Value) -> Ex or Not:
+	if out.is_num() and fine(out.num.one()): return known(out)
+	var l: Ex[+]
+	for a in args: l.add(try s.say_num_of(a))
+	let no = known(num(just(nan)))
+	let first = l[0] if l.len > 0 else no
+	let second = l[1] if l.len > 1 else no
+	let whole = first.is_integer()
+	if whole and is_word("floor ceil trunc round", name): return first
+	if name == "abs" and whole and first.rep == Rep.I: return int(s.e([first.e], "abs($)"), out.num)
+	if name == "max" or name == "min": return s.say_most(l, name == "max", out)
+	if name == "imul":
+		let a = try s.say_int32(first)
+		let b = try s.say_int32(second) if l.len > 1 else n(0)
+		return int(s.e([a, b], "i64(i32($) *% $)"), int32())
+	if name == "clz32": return int(s.e([try s.say_int32(first)], "i64(rt_clz(plain($)))"), out.num)
+	if name == "pow": return s.say_binary(p, Bin.Pow, first, second, out)
+	if name == "atan2":
+		let a = try s.say_conv(first, Rep.D)
+		return dbl(s.e([a, try s.say_conv(second, Rep.D)], "rt_atan2($, $)"), out.num)
+	let at = place_among(CALLS, name)
+	if at == NONE and not is_word("abs floor ceil trunc sqrt round sign fround", name):
+		var why = copy("built-in Math.")
+		why.add_all(name)
+		return s.no(why)
+	let d = try s.say_conv(first, Rep.D)
+	if at != NONE: return dbl(s.e([n(at), d], "rt_math($, $)"), out.num)
+	if name == "round": return dbl(s.e([d], "round_js($)"), out.num)
+	if name == "fround": return dbl(s.e([d], "f64(f32($))"), out.num)
+	if name != "sign": return dbl(s.e([s.t(name), d], "$($)"), out.num)
+	if out.num.int and not out.num.nan and not out.num.nz: return int(s.e([d, d], "(1 if $ > 0 else (-1 if $ < 0 else 0))"), out.num)
+	return dbl(s.e([d], "rt_math(16, $)"), out.num)
+fn say_most(edit s: Em, l: Ex[], max: bool, out: Value) -> Ex or Not: // the greatest of them, or the least
+	if l.len == 0: return known(num(just(-inf if max else inf)))
+	var ints = true
+	for x in l: ints = ints and x.is_integer()
+	let r = Rep.I if ints else Rep.D
+	var most = s.say_hold(l[0])
+	for given in l[1..<l.len]:
+		let x = s.say_hold(given)
+		let two = try s.say_two(most, x, r)
+		let a = most.is.num
+		let b = x.is.num
+		let plain = ints or not a.nan and not b.nan and not a.nz and not b.nz
+		if plain and s.are_the_same(two.a, two.b): continue
+		let known = s.known_order(two.a, two.b) if plain else 0
+		if known != 0:
+			if (known < 0) == max: most = x
+			continue
+		let e = s.e([two.a, two.a, s.t(">" if max else "<"), two.b, two.b], "($ if $ $ $ else $)") if plain else s.e([two.a, two.b], "rt_max($, $)" if max else "rt_min($, $)")
+		most = s.say_hold(Ex(e:, rep: r, is: num(number(out.num.lo, out.num.hi, ints, a.nan or b.nan, a.nz or b.nz))))
+	return most
+
+// ---- `...x` as an argument, and `...rest` as a parameter
+
+fn say_rest(edit s: Em, p: Program, v: V) or Not:       // what `...rest` is in the function itself, see `op_rest`
+	let a = s.an.copies[s.c].rest
+	if takes_rest(s.an.copies[s.c]):
+		if s.gc.reaches[s.c]:
+			for x in s.extras():
+				if not x.is.may(STR) and x.is.objs == 0: continue
+				let at = s.slot()
+				s.say_root(at, x)
+		if s.listed == NONE: try s.say_set_val(v, Ex(e: try s.say_extras(), rep: Rep.R, is: a), p)
+		return
+	let r = s.rep(a)
+	var e = s.t("rest")
+	// A general copy gets a plain list. Copies for certain objects that it hands that to take the kind they know.
+	let o = s.an.find(made(Sort.Arr, s.f, v))
+	if r == Rep.V and s.an.is_any(a) and o != NONE and not s.an.objs[o].wild and not s.an.objs[o].is_row(): e = s.say_held(Rep.V, s.e([n(o + KIND0)], "(TAGR | rt_as_kind(edit m, ref(rest), $))"))
+	try s.say_set_val(v, Ex(e:, rep: r, is: a), p)
+fn say_extras(edit s: Em) -> Text or Not:               // the list of what this copy got one by one
+	var l: Text[+]
+	for x in s.extras(): l.add(try s.say_conv(x, Rep.V))
+	let k = s.kind_of_rest(s.an.copies[s.c].rest)
+	return s.e([s.t("[]") if l.len == 0 else s.e([s.listed(l, ", ")], "[$]"), n(k)], "rt_rest_of(edit m, $, $)")
+fn say_arg_at(edit s: Em, p: Program, v: V, out: Value) or Not: // one of the arguments by its number, see `arg_at`
+	read f = p.funcs[s.f]
+	var r = s.reps[v]
+	if r == Rep.Z:
+		if not s.an.trusts.has(s.here()): return
+		r = Rep.V
+	let many = f.vals[v].many - 2
+	let which = s.ex(f.arg(v, 0))
+	let c = which.is.constant() else: -1
+	if c >= 0 and c < f64(many) and c == trunc(c): return s.say_set_val(v, s.ex(f.arg(v, 1 + u32(c))), p)
+	let at = s.say_held(Rep.I, try s.say_index(which))
+	let t = s.tmp()
+	s.say_def(t, r, s.say_const(prim(UNDEF), r))
+	s.say.out.add(Say.Match(at))
+	for k in 0..<many:
+		if which.is.num.lo > f64(k) or f64(k) > which.is.num.hi: continue
+		s.say.out.add(Say.Arm(n(k)))
+		s.say_def(t, r, try s.say_conv(s.ex(f.arg(v, 1 + k)), r))
+		s.say.out.add(Say.End)
+	s.say.out.add(Say.Arm(s.t("_")))
+	let rest = s.ex(f.arg(v, 1 + many))
+	if rest.rep != Rep.Z and which.is.num.hi >= f64(many) and not s.is_huge(at):
+		let l = s.say_held(Rep.R, try s.say_conv(rest, Rep.R))
+		let k = s.e([at, n(many)], "($ -% $)") if many > 0 else at
+		let there = s.say_if(s.e([at, n(many), k, l], "($ >= $ and $ < len(m.h, $))"))
+		s.pick_elem(rest.is, l, k, out.without(UNDEF), r, t)
+		s.say_end(there)
+	s.say.out.add(Say.End)
+	s.say.out.add(Say.End)
+	try s.say_set_val(v, Ex(e: t, rep: r, is: out), p)

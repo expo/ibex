@@ -1,0 +1,516 @@
+// From the text of a program to its tokens, one at a time, when the parser asks for it: only that knows if a / starts a regular expression or divides.
+// Here is all of the state of the parser too, so that it can look ahead: it keeps a `Mark` and goes back to it.
+use ir
+use letters
+use text
+use tree
+use words
+
+const LONE = 0x10fffe                                   // half of a surrogate pair is this character and one from U+E000 on in a text. Twice it is itself
+
+record Token:
+	tok: Tok
+	line: bool                                      // the end of a line stands before it
+	split: bool                                     // a number with a _ in it
+	_: u8
+	from, to: u32
+	last: u32                                       // where the token before it ended
+	atom: Atom                                      // of a name, a string, a big integer. Of a piece of a template or a regular expression what it says, or NONE if that is no valid text
+	raw: Atom                                       // that piece as it is written, or the flags
+	num: f64
+record Label: name: Atom, loop: bool, _: u8[3]
+record Around:                                          // what is allowed where the parser is
+	waits, gives: bool                              // await and yield
+	function: bool                                  // return
+	params: bool                                    // of a function, where nothing can wait
+	in_: bool                                       // the operator `in`
+	between: bool                                   // between the ? and the : of a condition
+	between_types: bool                             // between `extends` and the ? of a type
+	loop, switch: bool                              // continue and break
+	fixed: bool                                     // a static block or the value of a field, where nobody has `arguments`
+	home, heir, new_target: bool                    // super.x, super() and new.target
+	ambient: bool                                   // TypeScript only declares something here
+	barred: bool                                    // a static block, where even a program that is no module has no name `await`
+	_: u8[1]
+	labels: u32                                     // labels[labels..] are those of this function
+	waited, gave: u32                               // where the last await and the last yield of this function were, or 0
+record Parser:
+	text: u8[+]                                     // the program, and 64 zeros behind it
+	end: u32                                        // where it ends
+	now: Token                                      // what comes next
+	at: Around
+	tree: Tree
+	inner: u32                                      // how many blocks are around it
+	labels: Label[+]
+	stack: u32[+]                                   // the nodes of lists that aren't at their end yet
+	marks: u32[+]                                   // the same for decorators
+	props: u32[+]                                   // the same for the fields that are parameters of a constructor
+	told: u32[+]                                    // the variables for enums and namespaces
+	covers: u32[+]                                  // where there is something like `{a = 1}`, which has to become a pattern
+	groups: u32[+]                                  // where a parenthesis stands that starts no arrow function, as was found out by trying
+	start: u32                                      // where the last assignment started: only there can be an arrow function
+	arrow: N                                        // the last arrow function. Nothing can follow it but what follows an assignment
+	typed, jsx: bool                                // the program is written in TypeScript, and has tags in it
+	script: bool                                    // it is no module
+	made: u8[+]                                     // a text that isn't in the source as it is meant
+	high: u32                                       // where in there the upper half of a surrogate pair ends
+	starts, goes_on: u32[+]                         // letters.lsr, once the program has such a name
+	why: u8[+]                                      // the first mistake, and where
+	wrong: u32
+
+// There is nothing more to read behind a mistake. So everybody just goes on, comes to the end, and nobody has to ask.
+fn fail(edit p: Parser, at: u32, why: u8[]):
+	ships
+	if p.why.len == 0:
+		p.wrong = at
+		p.why.add_all(why)
+	p.now.tok = Tok.End
+	p.now.from = p.end
+	p.now.to = p.end
+
+sum Sign: Other, Letter, Digit
+inline fn sign(c: u8) -> Sign:
+	match c:
+		'a'..+26, 'A'..+26, '_', '$': return Sign.Letter
+		'0'..+10: return Sign.Digit
+		_: return Sign.Other
+
+record Char: c, size: u32
+fn char_at(text: u8[], at: u32) -> Char:
+	let c = u32(text[at])
+	if c < 0x80: return Char(c:, size: 1)
+	let d = u32(text[at + 1]) & 63
+	if c < 0xe0: return Char(c: (c & 31) << 6 | d, size: 2)
+	let e = u32(text[at + 2]) & 63
+	if c < 0xf0: return Char(c: (c & 15) << 12 | d << 6 | e, size: 3)
+	return Char(c: (c & 7) << 18 | d << 12 | e << 6 | u32(text[at + 3]) & 63, size: 4)
+fn ends_line(text: u8[], at: u32) -> u32:               // how long the end of a line is that stands here, or 0
+	match text[at]:
+		'\n': return 1
+		'\r': return 2 if text[at + 1] == '\n' else 1
+		0xe2: return 3 if text[at + 1] == 0x80 and text[at + 2] & 0xfe == 0xa8 else 0
+		_: return 0
+fn is_gap(c: u32) -> bool:                            // beyond ASCII
+	return c == 0xa0 or c == 0xfeff or c == 0x1680 or c >= 0x2000 and c <= 0x200a or c == 0x202f or c == 0x205f or c == 0x3000
+fn letter(edit p: Parser, c: u32, first: bool) -> bool: // can it be in a name?
+	if c < 0x80: return sign(u8(c)) == Sign.Letter or not first and sign(u8(c)) == Sign.Digit
+	if p.starts.len == 0:
+		p.starts = places(STARTS)
+		p.goes_on = places(GOES_ON)
+	return among(p.starts, c) or not first and among(p.goes_on, c)
+
+fn comment(edit p: Parser, at: u32) -> u32:             // where the comment ends that starts here
+	var to = at + 2
+	if p.text[at + 1] == '/':
+		while to < p.end and ends_line(p.text, to) == 0: to += 1
+		return to
+	while p.text[to] != '*' or p.text[to + 1] != '/':
+		if to >= p.end:
+			fail(edit p, at, "This comment has no end")
+			return p.end
+		if ends_line(p.text, to) > 0: p.now.line = true
+		to += 1
+	return to + 2
+
+fn next(edit p: Parser):
+	p.now.last = p.now.to
+	p.now.line = false
+	var at = p.now.to
+	while true:
+		match p.text[at]:
+			' ', '\t', 11, 12: at += 1
+			'\n', '\r':
+				p.now.line = true
+				at += 1
+			'/':
+				if p.text[at + 1] != '/' and p.text[at + 1] != '*': break
+				at = comment(edit p, at)
+			0xc2, 0xe1, 0xe2, 0xe3, 0xef:
+				let x = char_at(p.text, at)
+				if ends_line(p.text, at) > 0: p.now.line = true
+				else if not is_gap(x.c): break
+				at += x.size
+			_: break
+	p.now.from = at
+	let c = p.text[at]
+	if sign(c) == Sign.Letter: return name(edit p, at)
+	token(edit p, at, c)
+fn name(edit p: Parser, at: u32):
+	var to = at
+	while sign(p.text[to]) != Sign.Other: to += 1
+	if p.text[to] >= 0x80 or p.text[to] == '\\': return odd_name(edit p, at)
+	p.now.to = to
+	p.now.atom = find(edit p.tree.atoms, p.text, at, to - at)
+	p.now.tok = TOKS[p.now.atom] if p.now.atom < TOKS.len else Tok.Name
+fn odd_name(edit p: Parser, from: u32):                 // with escapes or letters beyond ASCII
+	var at = from
+	var escaped = false
+	p.made.cut(0)
+	while true:
+		var x = char_at(p.text, at)
+		if x.c == '\\':
+			x = code(p.text, at + 2) if p.text[at + 1] == 'u' else Char(c: 0, size: 0)
+			if x.size == 0 or not letter(edit p, x.c, at == from): return fail(edit p, at, "Invalid escape in a name")
+			x.size += 2
+			escaped = true
+		else if not letter(edit p, x.c, at == from): break
+		p.made.add_char(x.c)
+		at += x.size
+	if at == from: return fail(edit p, at, "Unexpected character")
+	p.now.to = at
+	p.now.atom = atom(edit p.tree.atoms, p.made)
+	p.now.tok = TOKS[p.now.atom] if p.now.atom < TOKS.len else Tok.Name
+	if escaped: p.now.tok = Tok.Name if is_name(p.now.tok) or p.now.tok == Tok.Await and p.script and not p.at.waits and not p.at.barred else Tok.Escaped
+fn is(edit p: Parser, tok: Tok, size: u32):
+	p.now.tok = tok
+	p.now.to = p.now.from + size
+fn assigns(edit p: Parser, tok: Tok, size: u32, with: Tok): // `with` if there is a = behind it
+	if p.text[p.now.from + size] == '=': is(edit p, with, size + 1)
+	else: is(edit p, tok, size)
+fn token(edit p: Parser, at: u32, c: u8):
+	let d = p.text[at + 1]
+	let e = p.text[at + 2] if d != 0 else 0
+	match c:
+		'(': is(edit p, Tok.LParen, 1)
+		')': is(edit p, Tok.RParen, 1)
+		'{': is(edit p, Tok.LBrace, 1)
+		'}': is(edit p, Tok.RBrace, 1)
+		'[': is(edit p, Tok.LBracket, 1)
+		']': is(edit p, Tok.RBracket, 1)
+		';': is(edit p, Tok.Semi, 1)
+		',': is(edit p, Tok.Comma, 1)
+		':': is(edit p, Tok.Colon, 1)
+		'@': is(edit p, Tok.At, 1)
+		'~': is(edit p, Tok.Tilde, 1)
+		'`': is(edit p, Tok.Template, 1)
+		'"', '\'': string(edit p, c)
+		'0'..+10: number(edit p)
+		'.':
+			if sign(d) == Sign.Digit: number(edit p)
+			else if d == '.' and e == '.': is(edit p, Tok.Dots, 3)
+			else: is(edit p, Tok.Dot, 1)
+		'?':
+			if d == '?': assigns(edit p, Tok.Coalesce, 2, Tok.CoalesceAssign)
+			else if d == '.' and sign(e) != Sign.Digit: is(edit p, Tok.QuestDot, 2)
+			else: is(edit p, Tok.Quest, 1)
+		'=':
+			if d == '=': assigns(edit p, Tok.Eq, 2, Tok.SEq)
+			else if d == '>': is(edit p, Tok.Arrow, 2)
+			else: is(edit p, Tok.Assign, 1)
+		'!':
+			if d == '=': assigns(edit p, Tok.Ne, 2, Tok.SNe)
+			else: is(edit p, Tok.Not, 1)
+		'+':
+			if d == '+': is(edit p, Tok.Inc, 2)
+			else: assigns(edit p, Tok.Add, 1, Tok.AddAssign)
+		'-':
+			if d == '-': is(edit p, Tok.Dec, 2)
+			else: assigns(edit p, Tok.Sub, 1, Tok.SubAssign)
+		'*':
+			if d == '*': assigns(edit p, Tok.Pow, 2, Tok.PowAssign)
+			else: assigns(edit p, Tok.Mul, 1, Tok.MulAssign)
+		'/': assigns(edit p, Tok.Div, 1, Tok.DivAssign)
+		'%': assigns(edit p, Tok.Mod, 1, Tok.ModAssign)
+		'^': assigns(edit p, Tok.Xor, 1, Tok.XorAssign)
+		'&':
+			if d == '&': assigns(edit p, Tok.AndAnd, 2, Tok.AndAndAssign)
+			else: assigns(edit p, Tok.And, 1, Tok.AndAssign)
+		'|':
+			if d == '|': assigns(edit p, Tok.OrOr, 2, Tok.OrOrAssign)
+			else: assigns(edit p, Tok.Or, 1, Tok.OrAssign)
+		'<':
+			if d == '<': assigns(edit p, Tok.Shl, 2, Tok.ShlAssign)
+			else: assigns(edit p, Tok.Lt, 1, Tok.Le)
+		'>':
+			if d == '>' and e == '>': assigns(edit p, Tok.Ushr, 3, Tok.UshrAssign)
+			else if d == '>': assigns(edit p, Tok.Shr, 2, Tok.ShrAssign)
+			else: assigns(edit p, Tok.Gt, 1, Tok.Ge)
+		'#':
+			name(edit p, at + 1)
+			if p.why.len == 0: p.now.tok = Tok.Hash
+			if p.now.to == at + 1 or d >= '0' and d <= '9': fail(edit p, at, "There is no name behind this #")
+		0:
+			if at < p.end: return fail(edit p, at, "Unexpected character")
+			p.now.tok = Tok.End
+			p.now.to = p.end
+		'\\', 0x80..<256: odd_name(edit p, at)
+		_: fail(edit p, at, "Unexpected character")
+fn one_angle(edit p: Parser):                           // takes the first > of something like >> by itself, which ends a list of types
+	match p.now.tok:
+		Shr, Ushr, Ge, ShrAssign, UshrAssign: is(edit p, Tok.Gt, 1)
+		_: pass
+
+// ---- texts
+
+fn hex(c: u8) -> u32:                                   // or 16
+	match c:
+		'0'..+10: return c - '0'
+		'a'..+6: return c - 'a' + 10
+		'A'..+6: return c - 'A' + 10
+		_: return 16
+fn code(text: u8[], at: u32) -> Char:                   // what stands behind \u. Its size is 0 if it isn't valid
+	let none = Char(c: 0, size: 0)
+	var c: u32 = 0
+	if text[at] == '{':
+		var to = at + 1
+		while hex(text[to]) < 16:
+			c = c * 16 + hex(text[to])
+			if c > 0x10ffff: return none
+			to += 1
+		return Char(c:, size: to + 1 - at) if text[to] == '}' and to > at + 1 else none
+	for i in at..<at + 4:
+		if hex(text[i]) == 16: return none
+		c = c * 16 + hex(text[i])
+	return Char(c:, size: 4)
+fn unit(edit p: Parser, c: u32):                        // puts a character into `made`, or half of one
+	if c >= 0xd800 and c < 0xe000:
+		if c >= 0xdc00 and p.high == p.made.len and p.high > 0:
+			let high = char_at(p.made, p.made.len - 3).c - 0xe000
+			p.made.cut(p.made.len - 7)
+			return unit(edit p, 0x10000 + (high << 10) + c - 0xdc00)
+		p.made.add_char(LONE)
+		p.made.add_char(c + 0x800)
+		if c < 0xdc00: p.high = p.made.len
+		return
+	if c == LONE: p.made.add_char(c)
+	p.made.add_char(c)
+fn escape(edit p: Parser, at: u32) -> u32:              // puts into `made` what the \ here means, and gives where that ends, or NONE if it isn't valid
+	let c = p.text[at + 1]
+	let line = ends_line(p.text, at + 1)
+	if line > 0: return at + 1 + line
+	match c:
+		'b': p.made.add(8)
+		'f': p.made.add(12)
+		'n': p.made.add(10)
+		'r': p.made.add(13)
+		't': p.made.add(9)
+		'v': p.made.add(11)
+		'x':
+			let x = hex(p.text[at + 2])
+			if x == 16 or hex(p.text[at + 3]) == 16: return NONE
+			unit(edit p, x * 16 + hex(p.text[at + 3]))
+			return at + 4
+		'u':
+			let x = code(p.text, at + 2)
+			if x.size == 0: return NONE
+			unit(edit p, x.c)
+			return at + 2 + x.size
+		'0'..+10:
+			if c != '0' or sign(p.text[at + 2]) == Sign.Digit: return NONE
+			p.made.add(0)
+		0x80..<256: return at + 1
+		_: p.made.add(c)
+	return at + 2
+fn string(edit p: Parser, quote: u8):
+	var at = p.now.from + 1
+	while true:
+		let c = p.text[at]
+		if c == quote or c == '\\' or c == 0xf4 or c < 32 and (c == '\n' or c == '\r' or at >= p.end): break
+		at += 1
+	p.now.tok = Tok.Str
+	p.now.to = at + 1
+	if p.text[at] == quote:
+		p.now.atom = find(edit p.tree.atoms, p.text, p.now.from + 1, at - p.now.from - 1)
+		return
+	at = p.now.from + 1
+	p.made.cut(0)
+	p.high = 0
+	while p.text[at] != quote:
+		match p.text[at]:
+			'\\':
+				let to = escape(edit p, at)
+				if to == NONE: return fail(edit p, at, "Invalid escape in a string")
+				at = to
+			'\n', '\r': return fail(edit p, p.now.from, "This string has no end")
+			0xf4:
+				unit(edit p, char_at(p.text, at).c)
+				at += 4
+			_:
+				p.made.add(p.text[at])
+				at += 1
+		if at >= p.end: return fail(edit p, p.now.from, "This string has no end")
+	p.now.to = at + 1
+	p.now.atom = atom(edit p.tree.atoms, p.made)
+fn piece(edit p: Parser) -> bool:                       // of a template, from here to the next ${ or the last `. Is it the last one?
+	let from = p.now.to
+	var at = from
+	var odd, wrong = false
+	p.made.cut(0)
+	p.high = 0
+	while p.text[at] != '`' and (p.text[at] != '$' or p.text[at + 1] != '{'):
+		if at >= p.end:
+			fail(edit p, from, "This template has no end")
+			return true
+		match p.text[at]:
+			'\\':
+				odd = true
+				let to = escape(edit p, at)
+				wrong = wrong or to == NONE
+				at = at + 2 if to == NONE else to
+			'\r':
+				odd = true
+				p.made.add('\n')
+				at += ends_line(p.text, at)
+			0xf4:
+				unit(edit p, char_at(p.text, at).c)
+				at += 4
+			_:
+				p.made.add(p.text[at])
+				at += 1
+	p.now.atom = NONE if wrong else atom(edit p.tree.atoms, p.made)
+	p.now.raw = p.now.atom
+	if odd:
+		p.made.cut(0)
+		for i in from..<at:
+			if p.text[i] != '\r': p.made.add(p.text[i])
+			else if p.text[i + 1] != '\n': p.made.add('\n')
+		p.now.raw = atom(edit p.tree.atoms, p.made)
+	p.now.to = at + (1 if p.text[at] == '`' else 2)
+	return p.text[at] == '`'
+fn regex(edit p: Parser):                               // the token that starts here is a regular expression
+	let from = p.now.from + 1
+	var at = from
+	var set = false
+	while p.text[at] != '/' or set:
+		if p.text[at] == '\\': at += 1
+		else if p.text[at] == '[': set = true
+		else if p.text[at] == ']': set = false
+		if at >= p.end or ends_line(p.text, at) > 0: return fail(edit p, p.now.from, "This regular expression has no end")
+		at += 1
+	p.now.atom = find(edit p.tree.atoms, p.text, from, at - from)
+	at += 1
+	var flags: u32 = 0
+	while sign(p.text[at]) != Sign.Other:
+		let i = index_of("dgimsuvy", p.text[at..+1]) else: 8
+		if i == 8 or flags >> i & 1 == 1: return fail(edit p, at, "A regular expression can't have this flag, or not twice")
+		flags |= u32(1) << i
+		at += 1
+	if flags >> 5 & 3 == 3: return fail(edit p, at, "A regular expression can't have both u and v")
+	p.made.cut(0)
+	for c, i in "dgimsuvy":
+		if flags >> i & 1 == 1: p.made.add(c)
+	p.now.raw = atom(edit p.tree.atoms, p.made)
+	p.now.to = at
+
+// ---- numbers
+
+fn digits(edit p: Parser, from, base: u32) -> u32:      // where they end. A single _ may stand between two of them
+	var at = from
+	while hex(p.text[at]) < base or p.text[at] == '_':
+		if p.text[at] == '_':
+			p.now.split = true
+			if at == from or hex(p.text[at - 1]) >= base or hex(p.text[at + 1]) >= base:
+				fail(edit p, at, "A _ has to stand between two digits")
+				return at
+		at += 1
+	if at == from: fail(edit p, at, "There is a digit missing")
+	return at
+fn number(edit p: Parser):
+	let from = p.now.from
+	var base: u32 = 10
+	p.now.split = false
+	p.now.tok = Tok.Num
+	if p.text[from] == '0':
+		match p.text[from + 1] | 32:
+			'x': base = 16
+			'o': base = 8
+			'b': base = 2
+			_: pass
+	var at = from
+	if base != 10: at = digits(edit p, from + 2, base)
+	else:
+		if p.text[at] != '.': at = digits(edit p, at, 10)
+		if at > from + 1 and p.text[from] == '0': return fail(edit p, from, "A number can't start with 0 here")
+	let whole = at
+	if p.text[at] == 'n':
+		p.now.tok = Tok.BigInt
+		at += 1
+	else if base == 10:
+		if p.text[at] == '.':
+			at += 1
+			if sign(p.text[at]) == Sign.Digit or p.text[at] == '_': at = digits(edit p, at, 10)
+		if p.text[at] | 32 == 'e':
+			at += 2 if p.text[at + 1] == '+' or p.text[at + 1] == '-' else 1
+			at = digits(edit p, at, 10)
+	if p.why.len > 0: return
+	if sign(p.text[at]) != Sign.Other or p.text[at] == '\\' or p.text[at] >= 0x80 and letter(edit p, char_at(p.text, at).c, false):
+		return fail(edit p, at, "A name can't follow a number directly")
+	p.now.to = at
+	if p.now.tok == Tok.Num and base == 10 and at == whole and at - from <= 15 and not p.now.split:
+		var x: u64 = 0
+		for c in p.text[from..<at]: x = x * 10 + (c - '0')
+		p.now.num = f64(x)
+		return
+	p.made.cut(0)
+	for c in p.text[(from if base == 10 else from + 2)..<(whole if p.now.tok == Tok.BigInt else at)]:
+		if c != '_': p.made.add(c)
+	if p.now.tok == Tok.BigInt:
+		if base != 10: p.made = in_tens(p.made, base)
+		p.now.atom = atom(edit p.tree.atoms, p.made)
+	else if base != 10: p.now.num = by_bits(p.made, base)
+	else:
+		p.now.num = to_f64(p.made) else: nan
+fn by_bits(digits: u8[], base: u32) -> f64:             // the nearest one, for a base that is a power of two
+	var x: u64 = 0
+	var more: u32 = 0                               // how many bits come behind those in x
+	var rest = false                                // and whether there is a one among them
+	for c in digits:
+		if x < u64(1) << 54: x = x * base + hex(c)
+		else:
+			more += trailing(base)
+			rest = rest or c != '0'
+			if more > 1023: return inf
+	return rounded(x | u64(rest)) * of_bits(u64(more + 1023) << 52)
+fn in_tens(digits: u8[], base: u32) -> u8[+]:           // a whole number of any size, with ten as its base
+	var parts: u32[+] = [0]                         // nine digits each, the lowest ones first
+	for c in digits:
+		var over: u64 = hex(c)
+		for edit x in parts:
+			over += u64(x) * base
+			x = u32(over % 1000000000)
+			over /= 1000000000
+		if over > 0: parts.add(u32(over))
+	var all: u8[+]
+	all.add_number(parts[parts.len - 1])
+	for i in 1..<parts.len: all.add_number(1000000000 + u64(parts[parts.len - 1 - i]))
+	var out: u8[+]                                  // without the 1 before each part
+	let first = all.len - (parts.len - 1) * 10
+	for c, i in all:
+		if i < first or (i - first) % 10 != 0: out.add(c)
+	return out
+
+fn parser(text: u8[]) -> Parser:
+	var p = Parser(end: text.len, now: Token(tok: Tok.End, line: false, split: false, from: 0, to: 0, last: 0, atom: NONE, raw: NONE, num: 0), inner: 0, start: 0, arrow: NONE, high: 0, wrong: 0,
+		at: Around(), typed: false, jsx: false, script: false, tree: Tree(atoms: atoms(), body: List(at: 0, many: 0)))
+	p.text.room(text.len + 64)
+	p.text.add_all(text)
+	p.text.add_many(64, 0)
+	p.tree.nodes.room(text.len / 4)                 // most programs have fewer, and what isn't used costs nothing
+	p.tree.kids.room(text.len / 8)
+	return p
+fn tokens(text: u8[]) -> u8[+]:                         // for laws: what each token is, and what is wrong
+	var p = parser(text)
+	var out: u8[+]
+	next(edit p)
+	while p.now.tok != Tok.End and p.why.len == 0:
+		match p.now.tok:
+			Num: out.add_number(p.now.num)
+			Str, BigInt, Hash: spell(p.tree.atoms, p.now.atom, edit out)
+			_:
+				if is_word(p.now.tok): spell(p.tree.atoms, p.now.atom, edit out)
+				else: out.add_all(p.text[p.now.from..<p.now.to])
+		out.add(' ')
+		next(edit p)
+	out.add_all(p.why)
+	return out
+law numbers():
+	assert tokens("0 7 1_000 0x1F 0b101 0o17 1.5 .5 5. 1e3 1E-2 0.1e+1") == "0 7 1000 31 5 15 1.5 0.5 5 1000 0.01 1 "
+	assert tokens("0xffffffffffffffffffffn 0n 12n 0x10000000000000801") == "1208925819614629174706175 0 12 18446744073709556000 "
+	assert tokens("9007199254740993 123456789012345678901234567890") == "9007199254740992 1.2345678901234568e29 "
+	assert ends_with(tokens("1_"), "two digits") and ends_with(tokens("08"), "here") and ends_with(tokens("1a"), "directly") and ends_with(tokens("0x"), "missing")
+law texts():
+	assert tokens("'a\\n\\x41\\u{1F600}\\uD83D\\uDE00\\\n' \"\"") == "a\nA😀😀  "
+	assert tokens("'\\uD800'") == "\xf4\x8f\xbf\xbe\xee\x80\x80 " and ends_with(tokens("'\\8'"), "string")
+	assert tokens("a\\u0062c /* x */ é // y\n#in >>>= ?.5 ?.a...") == "abc é in >>>= ? 0.5 ?. a ... "
+law nothing_stops_it(text: u8[]):
+	if is_utf8(text): tokens(text)

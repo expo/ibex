@@ -1,0 +1,657 @@
+// The program between JavaScript and C: functions of basic blocks in SSA form. Nothing here knows a type.
+// NOTES.md says why it lies in memory like this. A pass goes over the operations of a block, and over what each of them uses:
+//	for v in f.blocks[b].ins:
+//		read x = f.vals[v]
+//		for a in f.args[x.from..+x.many]: …            // a.v is the value that it uses
+use map
+use sort
+use sound                                               // for `tidy`, so only for laws
+
+type V = u32                                            // the number of a value, which is that of the operation that makes it, in `vals`
+type B = u32                                            // of a block, in `blocks`
+type F = u32                                            // of a function, in `funcs`
+type Name = u32                                         // of a text, in `names`
+const NONE = 0xffffffff                                 // no value, no block, …
+const NO_THIS = 0xffffffff                              // the name of a variable that is `this`
+const SURE = 0xfffffffe                                 // in place of such a name: it is certain that the variable is set
+
+sum Bin: Add, Sub, Mul, Div, Mod, Pow, And, Or, Xor, Shl, Shr, Ushr, Lt, Le, Gt, Ge, Eq, Ne, SEq, SNe, In, InstOf
+sum Un: Neg, Plus, Not, BitNot, Typeof, Str, Numeric    // Numeric is for ++ and --: a number, but one of any size stays what it is
+
+// What a branch has just established about the first value. Those with an `other` compare it with a second one.
+sum Fact:
+	Cmp(how: Bin, sure: bool),                      // other. `sure` is false on the side where a NaN would also have come
+	Truthy, Falsy, Nullish, NotNullish, TypeIs(name: Name), TypeNot(name: Name),
+	InstIs, InstNot                                 // other: the class
+
+// What an operation is, without the values that it uses. Those are its `args`, in the order that stands behind it here.
+sum Op:
+	Undef(hole: bool),                              // hole: it stands for a variable that is not set yet
+	Null, Bool(is: bool), Num(x: f64), Str(name: Name), BigInt(digits: Name), Regex(text, flags: Name),
+	Template(n: u32),                               // the texts of a tagged template, in `templates`
+	// What a call hands over. `Rest` is a list of what comes from this parameter on.
+	Param(n: u32), Rest(from: u32), This, Callee, Cap(n: u32), Args, Argc,
+	ArgAt,                                          // which, all parameters, a list with the others
+	// The function that runs, the object that `super` starts from, and `new.target`. Only the interpreter hands them over.
+	Active, Home, Newt,
+	Phi,                                            // one for each block that leads here, which is its `with`
+	Is(fact: Fact),                                 // value, other: the same value, and more is known about it
+	Check(sought: Name),                            // value: the same, and an error if it is null or undefined. `sought`: a property that it was asked for, or NONE
+	Bin(how: Bin), Un(how: Un), Cat,                // left, right. value. texts
+	IsFn(f: F),                                     // value: is it this function? Only a branch right behind it asks
+	// Variables. `unset` is the name for the error if it is not set yet, or SURE.
+	Native(name: Name),                             // a global that the program does not declare
+	TypeofGlobal(name: Name), SetGlobal(name: Name), // -. value
+	GGet(g: u32), GSet(g: u32, unset: Name),        // -. value
+	NewCell, CGet(unset: Name), CSet(unset: Name),  // value. cell. cell, value
+	Early(unset: Name), Const,                      // value: an error if it is not set. An assignment to a constant
+	SetThis,                                        // cell, value: only if the cell is empty
+	// Properties
+	Get(name: Name), Set(name: Name), Del(name: Name), // object. object, value. object
+	GetI, SetI, DelAt,                              // object, name. object, name, value. object, name
+	Def(name: Name), DefAt,                         // object, value. object, name, value: puts a field on a new object or a class
+	HasPrivate(name: Name), Key,                    // object. A value as the name of a property
+	Brand(class: u32),                              // object, methods: marks it as one that has the private methods of the class
+	Obj, Lit,                                       // parts, see How. `Lit` may have more in it than names and values
+	Arr, Holey,                                     // elements. `Holey` has gaps
+	Omit,                                           // object, and the names that are left out: the rest of it
+	CopyIn,                                         // x, o, names: `for (k in o) if (k !== a) x[k] = o[k]` in one go, if all of it is plain. Was it done?
+	// Functions and classes. `fixed`: a static one
+	Fun(f: F), Class(class: u32, heir: bool),       // captured. The parent if it is an heir, captured variables and computed names
+	Call, New,                                      // callee, this, arguments. callee, arguments
+	SuperCall(class: u32, own, all: bool),          // this, new.target, the function that runs, arguments. own: by the constructor itself. all: all that it got
+	Super(class: u32, name: Name), SuperFixed(class: u32, name: Name), // home, name, this
+	SuperGet(class: u32, fixed: bool),              // home, name, this
+	SuperSet(class: u32, fixed: bool),              // home, name, this, value
+	ArgCut(from: bool),                             // `call`, f, k, how many, parameters, the rest: `f.call(arguments, k)`. Without k that is 0
+	Settled(n: u32),                                // the function, Promise, x: `Promise.resolve(x)` that is awaited at once, with n arguments
+	// Going over things. A place in an array is an index, and in an iterator what `next` gave.
+	Take(n: u32),                                   // value: an array as it is, or one of the first n elements of something else
+	IterOpen, IterStep, IterMore, IterAt, IterNext, // value. iterator, place: is there one, which, and where it goes on
+	IterClose(quiet: bool),                         // iterator: leaves it before its end, `quiet` because of an exception
+	ForIn, Still, Pairs,                            // object: its names. object, name: is it still there? value: an ordinary array?
+	StepOver, Step(n: u32), Steps(n: u32),          // as patterns do it: a start, the next one, which is the nth, and all from there on
+	AsyncIter, IterRec, IterCall(what: u32),        // as `yield*` and `for await` do it. what: next, return, throw
+	Missing, IterRes,
+	// Exceptions, generators and what waits
+	Try, Caught,                                    // the start of a `try`. What was thrown, first thing in the block that catches it
+	Gen(kind: u32), Yield(plain: bool), Resumed, Await,
+	Unsup(why: Name)                                // nothing translates this. Who gets there stops
+
+// What a value is for in a call, an array or an object. A part of an object has its name in `with`. If the name is computed or `...x`, that is NONE.
+sum How:
+	Plain, Spread, Method, Get, Set, Proto,
+	Key, Naming                                     // the name of the next one. Naming: the function that comes next is called so, too
+
+sum Term: None, Jump(to: B), Br(on: V, yes, no: B), Ret(x: V), Throw(x: V)
+
+record Arg:
+	v: V
+	with: u32                                       // the block that a phi has it from, or the name of a part of an object
+	how: How
+record Val:
+	op: Op
+	pos: u32                                        // where in the source
+	from, many: u32                                 // what it uses: args[from..+many]
+record Block:
+	ins: V[+]                                       // phis first
+	preds: B[+]                                     // all that lead here, each once
+	term: Term
+	exc: B                                          // where an exception goes that comes up in here. A phi there takes what is made before all that can throw, or a Check of that
+
+// What sort of function it is, with the numbers that the interpreter uses
+const ARROW = 1
+const METHOD = 2
+const CLASS = 4
+const DERIVED = 8
+const GEN = 16
+const ASYNC = 32
+const NEWT = 64
+const FIELDS = 128
+const HOME = 256                                        // it needs the object that it is a method of
+
+record Func:
+	former: Row[Name][+]                            // sought names of checks since replaced by Undef, still in the file
+	vals: Val[+]
+	args: Arg[+]                                    // of all operations. What a change leaves behind stays here, and nothing leads to it
+	blocks: Block[+]
+	order: B[+]                                     // those that can be reached, in reverse postorder
+	aside: B[+]                                     // those that go behind all others: what is left of calls that something else took the place of
+	kept: V[+]                                      // and those calls
+	name: Name
+	js: Name                                        // what the program sees
+	length, sort, params, caps: u32
+	class: u32                                      // its number among the classes, if it makes objects with `new` as before there were classes, or NONE
+	passed: V                                       // the list for `...rest` or `arguments`, if all it is for is one call with what is in it, or NONE
+	listed: bool                                    // its Rest stands for `arguments`, and only goes to `apply`
+
+sum MKind: Method, Get, Set
+record Method:
+	key: Name
+	at: u32                                         // which of the values that come with the class is its name, if that is computed, or NONE
+	f: F
+	kind: MKind
+	fixed: bool
+	caps: u32                                       // where in those values the variables start that it captures
+record Class:
+	methods: Method[+]
+	ctor: F
+	simple, brand, private: bool                    // needs nothing from around it, has private methods, has private names at all
+record Global:
+	name: Name
+	owner: F                                        // the function that it is declared in, or NONE
+	lexical, within: bool                           // an error before it is set. Belongs to a function in `once`
+record Cooked: text, raw: Name                          // of a template: as it is meant, or NONE if that is not valid, and as it is written
+
+record Program:
+	extra_names: u32                                // trailing names interned only to hold texts outside the name table
+	names: Map[u8[+], bool]                         // each text once: `p.names.entry(text)` is its Name, and `p.names.entries[name].key` the text
+	funcs: Func[+]
+	classes: Class[+]
+	globals: Global[+]
+	once: F[+]                                      // functions that run at most once
+	templates: Cooked[+][+]
+	lines: u32[+]                                   // where each line of the source starts
+	starts: u32[+]                                  // if the program has several files, two numbers for each: where it starts, and how many lines are before its first one
+	enums: Name[+]                                  // names of constants that have been put where they are used
+	policy: u8[+]                                   // what it may do, for the interpreter
+
+sum Refused: NotOne, LatePhi, MisplacedCheck, MisplacedHole
+
+const PRIVATE = 1                                       // the first byte of a private name. The number of its class and `:#` follow. Ask `own_mark` or the marks in names.lsr
+const BRANDED = 2                                       // the same for methods and accessors, which are not properties of the objects that have them
+fn looks_private(t: u8[]) -> u32:                       // of which class it could be such a name, or NONE. A program can have it as a text, but not together with private names of that class: nothing tells them apart
+	if t.len < 3 or t[0] != PRIVATE and t[0] != BRANDED: return NONE
+	var i: u32 = 1
+	var class: u32 = 0
+	while i < t.len and t[i] >= '0' and t[i] <= '9':
+		if class >= 65536: return NONE
+		class = class * 10 + u32(t[i] - '0')
+		i += 1
+	return class if i > 1 and i < t.len and t[i] == ':' and (i + 1 == t.len or t[i + 1] == '#') else NONE
+fn own_mark(classes: Class[], t: u8[]) -> u8:           // PRIVATE or BRANDED for the private name of one of them, or 0. One that only looks like that is a text like any other
+	let class = looks_private(t)
+	return t[0] if class < classes.len and classes[class].private else 0
+
+// ---- to look at
+
+fn arg(f: Func, v: V, i: u32) -> V:
+	read x = f.vals[v]
+	assert i < x.many
+	return f.args[x.from + i].v
+fn is_phi(f: Func, v: V) -> bool:
+	match f.vals[v].op:
+		Phi: return true
+		_: return false
+fn table(n: u32, x: T) -> T[+]:                         // something for each value or block: `var seen = table(f.vals.len, false)`
+	var t: T[+]
+	t.add_many(n, x)
+	return t
+fn asked(t: Term) -> V:                                 // the value that the end of a block needs, or NONE
+	match t:
+		Br(x, yes, no): return x
+		Ret(x): return x
+		Throw(x): return x
+		None, Jump: return NONE
+fn from_block(f: Func, phi: V, b: B) -> V:              // what a phi is if the program comes from there, or NONE
+	read x = f.vals[phi]
+	for a in f.args[x.from..+x.many]:
+		if a.with == b: return a.v
+	return NONE
+fn first_value(f: Func, v: V) -> V:                     // the one that all these facts and checks are about
+	var x = v
+	while true:
+		match f.vals[x].op:
+			Is(fact): x = f.arg(x, 0)
+			Check(sought): x = f.arg(x, 0)
+			_: return x
+fn file_at(p: Program, pos: u32) -> u32:                // in which file that is, if there are several
+	var k: u32 = 0
+	while 2 * k + 2 < p.starts.len and p.starts[2 * k + 2] <= pos: k += 1
+	return k
+fn lines_to(p: Program, pos: u32) -> u32:               // so many lines start up to there
+	var from = 0
+	var to = p.lines.len
+	while from < to:
+		let mid = (from + to) / 2
+		if p.lines[mid] <= pos: from = mid + 1
+		else: to = mid
+	return from
+fn line_in_file(p: Program, pos: u32) -> u32:           // which line of its file that is in
+	let n = lines_to(p, pos)
+	return n - p.starts[2 * file_at(p, pos) + 1] if p.starts.len > 0 else n
+fn has(all: u32[], x: u32) -> bool:
+	for y in all:
+		if x == y: return true
+	return false
+fn all_plain(f: Func, v: V) -> bool:                    // nothing is spread, and no name is computed
+	read x = f.vals[v]
+	for a in f.args[x.from..+x.many]:
+		if a.how != How.Plain: return false
+	return true
+
+fn throws(f: Func, v: V) -> bool:                       // can a program catch something here?
+	match f.vals[v].op:
+		Undef, Null, Bool, Num, Str, BigInt, Regex, Template, Param, Rest, This, Callee, Cap, Args, Argc, ArgAt, Active, Home, Newt,
+			Phi, Is, Cat, IsFn, NewCell, Fun, Missing, Try, Caught, Gen, Resumed: return false
+		Un(how): return how != Un.Not and how != Un.Typeof
+		Bin(how): return how != Bin.SEq and how != Bin.SNe
+		GSet(g, unset): return unset != SURE
+		CGet(unset): return unset != SURE
+		CSet(unset): return unset != SURE
+		Obj, Arr: return not all_plain(f, v)
+		_: return true
+fn acts(f: Func, v: V) -> bool:                         // does it anything besides giving a value?
+	match f.vals[v].op:
+		GSet, CSet, Try, Caught, Gen: return true
+		_: return throws(f, v)
+fn every(f: Func, v: V) -> u32: return f.vals[v].many
+fn needed(f: Func, takes: fn(Func, V) -> u32) -> bool[+]: // what has to be done: what does something, and what that needs. `takes` says how many of its args an operation really asks for, like `every`
+	var is = table(f.vals.len, false)
+	var todo: V[+]
+	for b in f.order:
+		let x = asked(f.blocks[b].term)
+		if x != NONE: todo.add(x)
+		for v in f.blocks[b].ins:
+			if acts(f, v): todo.add(v)
+	while todo.len > 0:
+		let v = todo.pop()
+		if is[v]: continue
+		is[v] = true
+		for a in f.args[f.vals[v].from..+takes(f, v)]:
+			if not is[a.v]: todo.add(a.v)
+	return is
+
+// Which blocks can come after this one, also where exceptions go: `for t in after.to[0..<after.many]`
+record After:
+	to: B[3]
+	many: u32
+fn after(b: Block) -> After:
+	var a: After
+	match b.term:
+		Jump(to): a = After(to: [to, 0, 0], many: 1)
+		Br(on, yes, no): a = After(to: [yes, no, 0], many: 2)
+		None, Ret, Throw: pass
+	if b.exc != NONE:
+		a.to[a.many] = b.exc
+		a.many += 1
+	return a
+
+record Walk:                                            // from block to block, each once. `seen` has the number of the last walk that came there
+	seen: u32[+]
+	turn: u32
+	todo: B[+]
+fn begin(edit w: Walk):
+	w.turn += 1
+	w.todo.cut(0)
+fn visit(edit w: Walk, n: u32):
+	if w.seen[n] == w.turn: return
+	w.seen[n] = w.turn
+	w.todo.add(n)
+fn walk_in(f: Func) -> Walk: return Walk(seen: table(f.blocks.len, 0), turn: 0)
+
+// A list for each value or block, all in one piece: `for x in rows.items[rows.from[v]..<rows.from[v + 1]]`
+record Rows[T]:
+	from: u32[+]
+	items: T[+]
+record Row[T]:
+	of: u32
+	x: T
+fn rows(n: u32, all: Row[T][]) -> Rows[T]:              // of 0 up to n. Each has its elements in the order in which they stand in `all`
+	needs each a in all: a.of < n
+	var r: Rows[T]
+	var none: T
+	r.from.add_many(n + 2, 0)
+	r.items.add_many(all.len, none)
+	for a in all: r.from[a.of + 2] += 1
+	for i in 2..<n + 2: r.from[i] += r.from[i - 1]
+	for a in all:
+		r.items[r.from[a.of + 1]] = a.x
+		r.from[a.of + 1] += 1
+	r.from.pop()
+	return r
+fn many(r: Rows[T], of: u32) -> u32: return r.from[of + 1] - r.from[of]
+law rows_are_lists(all: Row[u16][], of: u32):
+	for a in all:
+		if a.of > 9: return
+	if of > 9: return
+	let r = rows(10, all)
+	var want: u16[+]
+	for a in all:
+		if a.of == of: want.add(a.x)
+	assert r.items[r.from[of]..<r.from[of + 1]] == want and r.many(of) == want.len
+
+// Two different questions. users includes every Val, even one no longer in a block.
+// used asks what the instructions and ends of blocks still mention.
+record Users:
+	by: Rows[V]
+	out: bool[+]                                    // returned, thrown, or passed on
+fn users(f: Func) -> Users:
+	var all: Row[V][+]
+	all.room(f.args.len)
+	for x, v in f.vals:
+		for a in f.args[x.from..+x.many]: all.add(Row[V](of: a.v, x: v))
+	var out = table(f.vals.len, false)
+	for b in f.blocks:
+		match b.term:
+			Ret(v): out[v] = true
+			Throw(v): out[v] = true
+			_: pass
+	if f.passed != NONE: out[f.passed] = true
+	return Users(by: rows(f.vals.len, all), out: take(edit out))
+fn used(f: Func) -> bool[+]:
+	var seen = table(f.vals.len, false)
+	for b in f.blocks:
+		for v in b.ins:
+			read x = f.vals[v]
+			for a in f.args[x.from..+x.many]: seen[a.v] = true
+		let v = asked(b.term)
+		if v != NONE: seen[v] = true
+	return seen
+
+fn constant(op: Op) -> bool:
+	match op:
+		Undef, Null, Bool, Num, Str: return true
+		_: return false
+fn unset_name(op: Op) -> Name:
+	match op:
+		GSet(g, n): return n
+		CGet(n): return n
+		CSet(n): return n
+		_: return SURE
+fn ordinary(f: Func, captures: bool) -> bool:            // no special entry or checks for uninitialized variables
+	if f.sort & (CLASS | DERIVED | GEN | ASYNC | NEWT | FIELDS | HOME) != 0 or f.listed or f.passed != NONE or f.caps > 0 and not captures: return false
+	for x in f.vals:
+		if unset_name(x.op) != SURE: return false
+		match x.op:
+			Undef(hole):
+				if hole: return false
+			_: pass
+	return true
+
+// ---- to change
+
+fn put(edit f: Func, v: V, op: Op, args: Arg[]):        // another operation in the place of this one, whose value it gives from now on
+	edit x = f.vals[v]
+	x.op = op
+	if args.len > x.many: x.from = f.args.len
+	x.many = args.len
+	if x.from == f.args.len: f.args.add_all(args)
+	else: f.args[x.from..+args.len] = args
+fn new(edit f: Func, op: Op, args: Arg[], pos: u32) -> V: // a new one. It is done once somebody puts it into a block
+	f.vals.add(Val(op: Op.Null, pos:, from: 0, many: 0))
+	put(edit f, f.vals.len - 1, op, args)
+	return f.vals.len - 1
+fn plain(v: V) -> Arg: return Arg(v:, with: NONE, how: How.Plain)
+fn insert(edit all: u32[+], at, x: u32):                // for a block: `f.blocks[b].ins.insert(i, v)`
+	all.add(x)
+	for i in 1..<all.len - at: all[all.len - i] = all[all.len - i - 1]
+	all[at] = x
+fn asking(t: Term, x: V) -> Term:                       // the same end of a block, and this is the value that it needs
+	match t:
+		Br(on, yes, no): return Term.Br(on: x, yes:, no:)
+		Ret: return Term.Ret(x)
+		Throw: return Term.Throw(x)
+		None, Jump: return t
+fn rename(edit f: Func, to: V[]):                       // to[v] takes the place of v wherever that is used
+	for edit a in f.args: a.v = to[a.v]
+	for edit b in f.blocks:
+		let x = asked(b.term)
+		if x != NONE: b.term = asking(b.term, to[x])
+// Moves the tail and its outgoing edges. The caller connects the two halves and orders the blocks.
+fn split_block(edit f: Func, b: B, at: u32) -> B:
+	let behind = f.blocks.len
+	var x = Block(term: f.blocks[b].term, exc: f.blocks[b].exc)
+	x.ins.add_all(f.blocks[b].ins[at..<f.blocks[b].ins.len])
+	f.blocks[b].ins.cut(at)
+	var throws = false                              // if not, no exception leaves the first one any more
+	if x.exc != NONE:
+		for v in f.blocks[b].ins: throws = throws or f.throws(v)
+	let next = after(x)
+	for t in next.to[0..<next.many]:
+		let both = t == x.exc and throws
+		if both: f.blocks[t].preds.add(behind)
+		else:
+			for edit p in f.blocks[t].preds: p = behind if p == b else p
+		for i in 0..<f.blocks[t].ins.len:
+			let v = f.blocks[t].ins[i]
+			if not is_phi(f, v): break
+			let y = f.vals[v]
+			if not both:
+				for edit a in f.args[y.from..+y.many]:
+					if a.with == b: a.with = behind
+				continue
+			var held = from_block(f, v, b)
+			while has(x.ins, held): held = f.arg(held, 0) // a Check that is behind the cut now
+			var args = copy(f.args[y.from..+y.many])
+			for edit a in args: a.with = behind if a.with == b else a.with
+			args.add(Arg(v: held, with: b, how: How.Plain))
+			put(edit f, v, Op.Phi, args)
+	if not throws: f.blocks[b].exc = NONE
+	f.blocks.add(take(edit x))
+	return behind
+fn cut_block(edit f: Func, b: B, at: u32) -> B:         // cuts a block in two, before its operation `at`, which is no phi. Gives the second one, which comes right behind the first
+	let behind = split_block(edit f, b, at)
+	f.blocks[b].term = Term.Jump(behind)
+	f.blocks[behind].preds.add(b)
+	for n, i in f.order:
+		if n != b: continue
+		f.order.insert(i + 1, behind)
+		break
+	return behind
+record Turn: b: B, seen: u32                            // so many of those behind b
+fn reverse_postorder(edit f: Func, rebuild: bool) -> bool[+]:
+	var found = table(f.blocks.len, false)
+	var path: Turn[+] = [Turn(b: 0, seen: 0)]
+	if rebuild:
+		for edit b in f.blocks: b.preds.cut(0)
+	f.order.cut(0)
+	found[0] = true
+	while path.len > 0:
+		edit last = path[path.len - 1]
+		let b = last.b
+		let next = after(f.blocks[b])
+		last.seen += 1
+		if last.seen > next.many:
+			f.order.add(b)
+			path.pop()
+			continue
+		let t = next.to[next.many - last.seen]  // where a branch leaves a loop comes first here, so that in the end what is in the loop stays together
+		if rebuild and not has(f.blocks[t].preds, b): f.blocks[t].preds.add(b)
+		if not found[t]: path.add(Turn(b: t, seen: 0))
+		found[t] = true
+	reverse(edit f.order)
+	return found
+fn find_order(edit f: Func):                            // for whoever has changed where blocks lead: finds `order` and `preds` anew, and takes from phis what doesn't come there any more
+	reverse_postorder(edit f, true)
+	for b in f.order:
+		for i in 0..<f.blocks[b].ins.len:
+			let v = f.blocks[b].ins[i]
+			if not is_phi(f, v): break
+			var args: Arg[+]
+			for a in f.args[f.vals[v].from..+f.vals[v].many]:
+				if has(f.blocks[b].preds, a.with): args.add(a)
+			put(edit f, v, Op.Phi, args)
+
+// ---- copying a body into a caller
+
+// The call stays first in the tail of its block, now a phi over the returns and any fallback.
+// Only instructions in blocks have their operands translated. The other vals are still copied.
+fn splice(edit f: Func, b: B, at: u32, body: Func, closure: V, guard: F):
+	needs f.blocks[b].exc == NONE
+	let v = f.blocks[b].ins[at]
+	let call = f.vals[v]
+	let g = f.arg(v, 0)
+	let rest = f.split_block(b, at)
+	let none = f.new(Op.Undef(false), [], call.pos)
+	f.blocks[b].ins.add(none)
+	var to: V[+]
+	to.room(body.vals.len)
+	for x in body.vals:
+		match x.op:
+			Param(i): to.add(f.arg(v, i + 2) if i < call.many - 2 else none)
+			This: to.add(f.arg(v, 1))
+			Cap(i): to.add(f.arg(closure, i))
+			_: to.add(f.new(x.op, body.args[x.from..+x.many], x.pos))
+	for x in body.former: f.former.add(Row[Name](of: to[x.of], x: x.x))
+
+	let first = f.blocks.len
+	var returns: Arg[+]
+	for k, i in body.blocks:
+		var copy = Block(term: Term.None, exc: NONE)
+		copy.ins.room(k.ins.len)
+		for x in k.ins:
+			match body.vals[x].op:
+				Param, This, Cap: continue
+				_: pass
+			let u = to[x]
+			copy.ins.add(u)
+			read y = f.vals[u]
+			let phi = is_phi(f, u)
+			for edit a in f.args[y.from..+y.many]:
+				a.v = to[a.v]
+				if phi: a.with += first
+		match k.term:
+			Ret(x):
+				if has(body.order, i): returns.add(Arg(v: to[x], with: first + i, how: How.Plain))
+				copy.term = Term.Jump(rest)
+			Jump(t): copy.term = Term.Jump(first + t)
+			Br(on, yes, no): copy.term = Term.Br(on: to[on], yes: first + yes, no: first + no)
+			Throw(x): copy.term = Term.Throw(to[x])
+			None: pass
+		f.blocks.add(take(edit copy))
+	for i in first..<f.blocks.len:
+		let next = after(f.blocks[i])
+		for t in next.to[0..<next.many]:
+			if t != rest: f.blocks[t].preds.add(i)
+	let begin = first + body.order[0]
+	f.blocks[begin].preds.add(b)
+	if guard == NONE: f.blocks[b].term = Term.Jump(begin)
+	else:
+		let test = f.new(Op.IsFn(guard), [plain(g)], call.pos)
+		f.blocks[b].ins.add(test)
+		let slow = f.blocks.len
+		var fallback = Block(term: Term.Jump(rest), exc: NONE)
+		fallback.preds.add(b)
+		// Move the old call's arguments to the fallback. A global is read again there.
+		match f.vals[g].op:
+			GGet(i):
+				let again = f.new(Op.GGet(i), [], call.pos)
+				f.args[call.from].v = again
+				fallback.ins.add(again)
+			_: pass
+		let kept = f.vals.len
+		f.vals.add(call)
+		f.vals[v].many = 0
+		fallback.ins.add(kept)
+		f.blocks.add(take(edit fallback))
+		f.blocks[b].term = Term.Br(on: test, yes: begin, no: slow)
+		f.kept.add(kept)
+		f.aside.add(slow)
+		returns.add(Arg(v: kept, with: slow, how: How.Plain))
+	for a in returns: f.blocks[rest].preds.add(a.with)
+	f.put(v, Op.Phi, returns)
+
+// ---- finish a batch of changes, keeping the order of predecessors and the numbers of unused phis
+
+fn prune_phi(edit f: Func, v: V, seen: bool[], remove: B):
+	edit x = f.vals[v]
+	var n = 0
+	for i in x.from..<x.from + x.many:
+		let a = f.args[i]
+		if a.with == remove or seen.len > 0 and not seen[a.with]: continue
+		f.args[x.from + n] = a
+		n += 1
+	x.many = n
+fn prune_edges(edit f: Func):
+	for i in 0..<f.blocks.len:
+		let h = f.blocks[i].exc
+		if h == NONE: continue
+		match f.blocks[i].term:
+			Throw: continue
+			_: pass
+		var can = false
+		for v in f.blocks[i].ins: can = can or throws(f, v)
+		if can: continue
+		f.blocks[i].exc = NONE
+		for j in 0..<f.blocks[h].preds.len:
+			if f.blocks[h].preds[j] == i:
+				f.blocks[h].preds.remove(j)
+				break
+		for j in 0..<f.blocks[h].ins.len:
+			let v = f.blocks[h].ins[j]
+			if is_phi(f, v): f.prune_phi(v, [], i)
+
+fn representative(edit to: V[], v: V) -> V:
+	var x = v
+	while to[x] != x:
+		to[x] = to[to[x]]
+		x = to[x]
+	return x
+fn collapse(f: Func, phis: V[]) -> V[+]:
+	var to: V[+]
+	to.room(f.vals.len)
+	for v in 0..<f.vals.len: to.add(v)
+	var more = true
+	while more:
+		more = false
+		for v in phis:
+			if to[v] != v: continue
+			read x = f.vals[v]
+			var only = NONE
+			for a in f.args[x.from..+x.many]:
+				let u = representative(edit to, a.v)
+				if u == v or u == only: continue
+				if only != NONE:
+					only = NONE
+					break
+				only = u
+			if only != NONE:
+				to[v] = only
+				more = true
+	for v in phis: to[v] = representative(edit to, v)
+	return to
+fn entry_value(op: Op) -> bool:
+	match op:
+		Param, Rest, This, Callee, Cap, Active, Home, Newt, Args, Argc: return true
+		_: return false
+fn finish(edit f: Func):
+	f.prune_edges()
+	let seen = f.reverse_postorder(false)
+	var phis: V[+]
+	for v in 0..<f.vals.len:
+		if is_phi(f, v):
+			f.prune_phi(v, seen, NONE)
+			phis.add(v)
+	let to = collapse(f, phis)
+	f.rename(to)
+	for edit b in f.blocks:
+		var count = 0
+		for i in 0..<b.preds.len:
+			let p = b.preds[i]
+			if seen[p]:
+				b.preds[count] = p
+				count += 1
+		b.preds.cut(count)
+		// Stable order: phis, call inputs, everything else. Normally already in that order.
+		var front = 0
+		var inputs = 0
+		count = 0
+		for i in 0..<b.ins.len:
+			let v = b.ins[i]
+			if to[v] != v: continue
+			var at = count
+			match f.vals[v].op:
+				Phi:
+					at = front
+					front += 1
+				_:
+					if entry_value(f.vals[v].op):
+						at = front + inputs
+						inputs += 1
+			for j in 0..<count - at: b.ins[count - j] = b.ins[count - j - 1]
+			b.ins[at] = v
+			count += 1
+		b.ins.cut(count)
+
+fn tidy(edit f: Func): draw(edit f)                     // a law is given only functions that are in order

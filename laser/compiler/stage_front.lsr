@@ -1,0 +1,156 @@
+// The first stage of the compiler: from the text of a program to its functions. NOTES-front.md says how, and tree.lsr is where to begin.
+use handed
+use ir
+use lower
+use lexer
+use linked
+use scopes
+use sound
+use statements
+use text
+use tree
+use uses
+use words
+use write
+
+fn line_of(text: u8[], at: u32) -> u32:
+	var n: u32 = 1
+	for c in text[0..<min(at, text.len)]: n += u32(c == '\n')
+	return n
+fn broken_line(text: u8[]) -> u32:                      // the first one that is no UTF-8
+	var n: u32 = 1
+	var from: u32 = 0
+	for c, i in text:
+		if c != '\n': continue
+		if not is_utf8(text[from..<i]): return n
+		from = i + 1
+		n += 1
+	return n
+const SCRIPT = 1                                        // in `flags`: this is no module, so `this` outside of functions is the global object
+const SEVERAL = 2                                       // there are several files, and `name` is the list of them, see linked.lsr
+const READY = 4                                         // only get everything ready, so that the work can be timed without that
+fn front(input, name: u8[], flags: u32, edit why: u8[+]) -> Program: // of no use if `why` isn't empty behind it
+	if flags & SEVERAL > 0: return front_of_all(input, name, edit why)
+	if not is_utf8(input):
+		why.add_all("line ")
+		why.add_number(broken_line(input))
+		why.add_all(": This is no UTF-8")
+		return Program()
+	var p = parser(input)
+	p.typed = is_typed(name)
+	p.jsx = has_tags(name)
+	p.script = flags & SCRIPT > 0
+	program(edit p)
+	if p.why.len == 0:
+		var s = scopes_of(p.tree, p.typed, p.script)
+		if s.why.len == 0:
+			var u = uses_of(edit s, p.tree, input)
+			return lowered(edit p.tree, edit u, input, flags & SCRIPT > 0, edit why)
+		p.why = take(edit s.why)
+		p.wrong = s.wrong
+	why.add_all("line ")
+	why.add_number(line_of(input, p.wrong))
+	why.said(": ", p.why, "")
+	return Program()
+fn lowered(edit t: Tree, edit u: Uses, input: u8[], script: bool, edit why: u8[+]) -> Program:
+	var like: u32[+]
+	for x in t.atoms.all:
+		let class = looks_private(t.atoms.text[x.from..+x.len])
+		if class != NONE: like.add(class)
+	let made = lower(edit t, edit u, input, script)
+	for class in like:
+		if class >= made.classes.len or not made.classes[class].private: continue
+		why.add_all("not supported: a text that looks like the private name of a class")
+		break
+	return made
+fn front_of_all(input, table: u8[], edit why: u8[+]) -> Program:
+	var files = files_of(table)
+	var p = parser(input)
+	parse_all(edit p, edit files)
+	while p.why.len == 0:
+		var s = scopes_of_all(p.tree, edit files)
+		if s.why.len == 0:
+			var u = uses_of(edit s, p.tree, input)
+			if u.s.why.len == 0:
+				if u.plain.len + u.whole.len == 0:
+					leave_out(edit p.tree, u.s.files)
+					return lowered(edit p.tree, edit u, input, false, edit why)
+				// Now that is known which names of other files the program means, they get imports of their own, and all is looked at again
+				files = copy(u.s.files)
+				say_plainly(edit p.tree, u.s, edit files, u.plain)
+				for k in u.whole: make_object(edit p.tree, u.s, edit files[k], k)
+				all_bodies(edit p.tree, files)
+				continue
+			files = take(edit u.s.files)
+			p.why = take(edit u.s.why)
+			p.wrong = u.s.wrong
+			break
+		if s.files.len > 0: files = take(edit s.files)
+		p.why = take(edit s.why)
+		p.wrong = s.wrong
+	var from: u32 = 0
+	for f in files:
+		if f.from > p.wrong: break
+		from = f.from
+		why.cut(0)
+		why.add_all(f.name)
+	why.add_all(", line ")
+	why.add_number(line_of(input[from..<input.len], p.wrong - from))
+	why.said(": ", p.why, "")
+	return Program()
+// The files that a program names, in the order of the source, each with a 0 behind it. Nothing if it is no program
+pub fn names(input, name: u8[], edit out: u8[+]):
+	out.cut(0)
+	if not is_utf8(input): return
+	var p = parser(input)
+	p.typed = is_typed(name)
+	p.jsx = has_tags(name)
+	program(edit p)
+	if p.why.len > 0: return
+	for n in p.tree.kids[p.tree.body.at..+p.tree.body.many]:
+		let of = aimed(p.tree, n)
+		if of == NONE: continue
+		spell(p.tree.atoms, of, edit out)
+		out.add(0)
+pub fn stage(input, name: u8[], flags, again: u32, edit out, edit why: u8[+]) -> bool:
+	why.cut(0)
+	out.cut(0)
+	var all: Program[+]
+	if flags & READY > 0: return true
+	for _ in 0..<again:
+		all.add(front(input, name, flags, edit why))
+		if why.len > 0: return false
+	out = write_program(all[0])                     // once, so that it is no part of what is timed: that is the difference between many rounds and one
+	return true
+
+const PLAIN = "a = b + 1;\nlet c = a, [d, ...e] = b;\nvar a = () => [a, this];\nb?.c(a, ...b).d ??= { a, [b]: c, ...a };\nreturn a;\nbreak;\ncontinue;\nyield* a;\nawait b;\nthrow a;\na && b || (c = a ? b : c);\n({ a, b: [c = 1], ...d } = b);"
+const OPENS = "if (a) {\nif (a) {} else {\nwhile (a()) {\ndo {\nfor (let a = 0; a < b; a++) {\nfor (const [a, b] of c) {\nfor await (a.b of c) {\nfor (var a in b) {\ntry {\ntry {\ntry { a(); } catch (b) {\ntry { a(); } finally {\nswitch (a) { case 1: b(); default:\na: {\nfunction a(b, c = d, ...e) {\na = async function* b() {\na = async (b) => {\nclass a extends b { #c = a; static { this.d = a; } constructor() { super(a);\na = { async c() { super.d; } , get b() {"
+const CLOSES = "}\n}\n}\n} while (b);\n}\n}\n}\n}\n} catch {}\n} finally { a(); }\n}\n}\n}\nbreak a; }\n}\n};\n};\n} }\n} };"
+fn line(edit to: u8[+], all: u8[], n: u32) -> u32:       // adds one of these lines, and says which
+	let lines = split(all, "\n")
+	let part = lines[n % lines.len]
+	to.add_all(all[part.from..<part.to])
+	return n % lines.len
+law what_it_makes_is_sound(picks: u8[]):                // and what is written reads the same
+	var text: u8[+]
+	var open: u32[+]
+	for x in picks:
+		let n = u32(x) / 3
+		if x % 3 == 0 and open.len > 0:
+			let last = open.pop()
+			line(edit text, CLOSES, last)
+		else if x % 3 == 1: open.add(line(edit text, OPENS, n))
+		else: line(edit text, PLAIN, n)
+	for i in 0..<open.len: line(edit text, CLOSES, open[open.len - 1 - i])
+	var why: u8[+]
+	let p = front(text, "", 0, edit why)
+	if why.len > 0: return
+	for f in p.funcs: sound(f)
+	let out = write_program(p)
+	let back = read_program(out) else: assert false
+	assert out == write_program(back)
+
+// ---- for stage.c, which can't look into a list
+pub fn length(list: u8[+]) -> u32: return list.len
+pub fn copy_out(list: u8[+], edit to: u8[]):
+	for x, i in list: to[i] = x

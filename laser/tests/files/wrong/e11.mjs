@@ -1,0 +1,1 @@
+import { x } from "./s1.js"; console.log(x);

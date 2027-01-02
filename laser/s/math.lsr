@@ -1,0 +1,710 @@
+// The functions of Math that a processor doesn't have. They say the same to the last bit on every system, and the same as V8, whose
+// `base/ieee754.cc` they follow step by step. V8 on macOS is compiled so that a product and a sum are rounded once together, where the
+// processor can, and so Node differs there in the last digit from Node elsewhere, and from this. `pow` is still C's.
+//
+// The following is adapted from fdlibm (http://www.netlib.org/fdlibm).
+//
+// ====================================================
+// Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+//
+// Developed at SunSoft, a Sun Microsystems, Inc. business.
+// Permission to use, copy, modify, and distribute this
+// software is freely granted, provided that this notice
+// is preserved.
+// ====================================================
+//
+// The original source code covered by the above license above has been
+// modified significantly by Google Inc.
+// Copyright 2016 the V8 project authors. All rights reserved.
+
+// By the number in the table of Math (numbers_doors.c), and by that of the interpreter: loop.lsr and vm.h
+fn by_number(which: u32, x: f64) -> f64:
+	match which:
+		0: return s_cbrt(x)
+		1: return s_log(x)
+		2: return s_log2(x)
+		3: return s_log10(x)
+		4: return s_log1p(x)
+		5: return s_exp(x)
+		6: return s_expm1(x)
+		7: return s_sin(x)
+		8: return s_cos(x)
+		9: return s_tan(x)
+		10: return s_asin(x)
+		11: return s_acos(x)
+		12: return s_atan(x)
+		13: return s_sinh(x)
+		14: return s_cosh(x)
+		15: return s_tanh(x)
+		16: return s_asinh(x)
+		17: return s_acosh(x)
+		_: return s_atanh(x)
+const IN_LOOP: u8[] = [7, 8, 9, 5, 1, 12, 15, 2, 0]      // NF_SIN and those behind it
+fn in_loop(nf: u32, x: f64) -> f64: return by_number(IN_LOOP[min(nf -% 31, 8)], x)
+
+const PI = 3.14159265358979311600e+00
+const PI_LO = 1.2246467991473531772e-16
+const PIO2_HI = 1.57079632679489655800e+00
+const PIO2_LO = 6.12323399573676603587e-17
+const PIO4_HI = 7.85398163397448278999e-01
+const PIO4_LO = 3.06161699786838301793e-17
+const LN2 = 6.93147180559945286227e-01
+const LN2_HI = 6.93147180369123816490e-01
+const LN2_LO = 1.90821492927058770002e-10
+const TWO24 = 1.67772160000000000000e+07
+const TWON24 = 5.96046447753906250000e-08
+const TWO54 = 1.80143985094819840000e+16
+const TWO1023 = 8.988465674311579539e+307
+
+// Raw IEEE-754 bits without NaN canonicalization; `bits(x)` adds an fcmp+csel on every call.
+// Safe because every caller filters NaN via exponent == 0x7ff (true for all NaN payloads) or holds a finite value.
+inline fn bits_of(x: f64) -> u64:
+	read w = x as u64
+	return w
+inline fn hi32(w: u64) -> u32: return u32(w >> 32) & 0x7fffffff
+inline fn trunc_u32(x: f64) -> u32: return u32((whole(x) as u64) & 0xffffffff)
+
+// Exact 2^e for e in [-1022, 1023]; `as u64` avoids a signed-to-unsigned check Clang cannot drop across `whole()`.
+inline fn pow2(e: i64) -> f64:
+	needs e >= -1022 and e <= 1023
+	return of_bits(((e +% 1023) as u64) <<% 52)
+
+// Loop-free Horner evaluation for 2..7 coefficients; inlines to the exact chain with zero checks.
+inline fn poly(x: f64, c: f64[]) -> f64:
+	needs c.len >= 2 and c.len <= 7
+	let n = c.len
+	var r = c[n - 1]
+	if n >= 7: r = c[5] + x * r
+	if n >= 6: r = c[4] + x * r
+	if n >= 5: r = c[3] + x * r
+	if n >= 4: r = c[2] + x * r
+	if n >= 3: r = c[1] + x * r
+	return c[0] + x * r
+
+// The same for two lists at once, side by side. The shorter one has a 0 at its end, which changes nothing: c + x * 0 is c.
+inline fn abreast(x: f64, a, b: f64[]) -> f64x2:
+	needs a.len == b.len and a.len >= 4 and a.len <= 6
+	let z = f64x2(x)
+	let n = a.len
+	var r = f64x2([a[n - 1], b[n - 1]])
+	if n >= 6: r = f64x2([a[4], b[4]]) + z * r
+	if n >= 5: r = f64x2([a[3], b[3]]) + z * r
+	r = f64x2([a[2], b[2]]) + z * r
+	r = f64x2([a[1], b[1]]) + z * r
+	return f64x2([a[0], b[0]]) + z * r
+
+// ---- Trigonometric reduction and kernels ----
+// 396 hex digits of 2/pi, 24 bits per entry.
+const TWO_OVER_PI: u32[] = [
+	0xA2F983, 0x6E4E44, 0x1529FC, 0x2757D1, 0xF534DD, 0xC0DB62, 0x95993C, 0x439041, 0xFE5163, 0xABDEBB, 0xC561B7,
+	0x246E3A, 0x424DD2, 0xE00649, 0x2EEA09, 0xD1921C, 0xFE1DEB, 0x1CB129, 0xA73EE8, 0x8235F5, 0x2EBB44, 0x84E99C,
+	0x7026B4, 0x5F7E41, 0x3991D6, 0x398353, 0x39F49C, 0x845F8B, 0xBDF928, 0x3B1FF8, 0x97FFDE, 0x05980F, 0xEF2F11,
+	0x8B5A0A, 0x6D1F6D, 0x367ECF, 0x27CB09, 0xB74F46, 0x3F669E, 0x5FEA2D, 0x7527BA, 0xC7EBE5, 0xF17B3D, 0x0739F7,
+	0x8A5292, 0xEA6BFB, 0x5FB11F, 0x8D5D08, 0x560330, 0x46FC7B, 0x6BABF0, 0xCFBC20, 0x9AF436, 0x1DA9E3, 0x91615E,
+	0xE61B08, 0x659985, 0x5F14A0, 0x68408D, 0xFFD880, 0x4D7327, 0x310606, 0x1556CA, 0x73A8C9, 0x60E27B, 0xC08C6B]
+const NPIO2_HW: u32[] = [
+	0x3FF921FB, 0x400921FB, 0x4012D97C, 0x401921FB, 0x401F6A7A, 0x4022D97C, 0x4025FDBB, 0x402921FB,
+	0x402C463A, 0x402F6A7A, 0x4031475C, 0x4032D97C, 0x40346B9C, 0x4035FDBB, 0x40378FDB, 0x403921FB,
+	0x403AB41B, 0x403C463A, 0x403DD85A, 0x403F6A7A, 0x40407E4C, 0x4041475C, 0x4042106C, 0x4042D97C,
+	0x4043A28C, 0x40446B9C, 0x404534AC, 0x4045FDBB, 0x4046C6CB, 0x40478FDB, 0x404858EB, 0x404921FB]
+const PIO2_CHUNKS: f64[] = [1.57079625129699707031e+00, 7.54978941586159635335e-08, 5.39030252995776476554e-15, 3.28200341580791294123e-22, 1.27065575308067607349e-29]
+const PIO2_1 = 1.57079632673412561417e+00
+const PIO2_1T = 6.07710050650619224932e-11
+const PIO2_2 = 6.07710050630396597660e-11
+const PIO2_2T = 2.02226624879595063154e-21
+const PIO2_3 = 2.02226624871116645580e-21
+const PIO2_3T = 8.47842766036889956997e-32
+record Split:
+	n: i64
+	hi, lo: f64
+
+inline fn rem_dot(p0, p1, p2: f64, f: f64[20], jx, i: u32) -> f64:
+	needs jx <= 2 and i <= 17
+	var fw = p0 * f[i + jx]
+	if jx >= 1: fw += p1 * f[i + (jx - 1)]
+	if jx == 2: fw += p2 * f[i]
+	return fw
+
+// Payne-Hanek long reduction for |x| > 2^19 * pi/2 (precision = 2, jk = jp = 4).
+fn rem_pio2_large(x: f64, neg: bool) -> Split:
+	ships
+	let w = bits_of(x)
+	let e0 = i32((w >> 52) & 0x7ff) - 1046
+	var z = of_bits((w & 0x000fffffffffffff) | (u64(1046) <<% 52))
+	let p0 = rounded(whole(z))
+	z = (z - p0) * TWO24
+	let p1 = rounded(whole(z))
+	let p2 = (z - p1) * TWO24
+	let jx: u32 = 2 if p2 != 0.0 else (1 if p1 != 0.0 else 0)
+	let jv: u32 = u32((e0 - 3) / 24) if e0 >= 3 else 0
+	var q0 = i64(e0) - 24 * (i64(jv) + 1)
+	var f, q, fq: f64[20]
+	var iq: u32[20]
+	for i in 0..<jx + 5:
+		let j = i32(jv) -% i32(jx) +% i32(i)
+		f[i] = 0.0 if j < 0 else f64(TWO_OVER_PI[u32(j)])
+	for i in 0..<5: q[i] = rem_dot(p0, p1, p2, f, jx, i)
+	var jz: u32 = 4
+	var n: i64 = 0
+	var ih: u32 = 0
+	while true:
+		z = q[jz]
+		for i in 0..<jz:
+			let fw = rounded(whole(TWON24 * z))
+			iq[i] = trunc_u32(z - TWO24 * fw)
+			z = q[jz - 1 - i] + fw
+		z *= pow2(q0)
+		z -= 8.0 * floor(z * 0.125)
+		n = whole(z)
+		z -= rounded(n)
+		ih = 0
+		if q0 > 0:
+			let sh = u32((24 -% q0) as u64) & 31
+			let top = iq[jz - 1] >> sh
+			n +%= i64(top)
+			iq[jz - 1] -%= top <<% sh
+			ih = iq[jz - 1] >> ((sh -% 1) & 31)
+		else if q0 == 0: ih = iq[jz - 1] >> 23
+		else if z >= 0.5: ih = 2
+		if ih > 0:
+			n +%= 1
+			var carry: u32 = 0
+			for i in 0..<jz:
+				let v = iq[i]
+				if carry != 0: iq[i] = 0xffffff -% v
+				else if v != 0:
+					carry = 1
+					iq[i] = 0x1000000 -% v
+			if q0 == 1: iq[jz - 1] &= 0x7fffff
+			else if q0 == 2: iq[jz - 1] &= 0x3fffff
+			if ih == 2: z = (1.0 - z) - (pow2(q0) if carry != 0 else 0.0)
+		if z == 0.0:
+			var any: u32 = 0
+			for i in 4..<jz: any |= iq[i]
+			if any == 0:
+				var extra: u32 = 1
+				while extra <= 4 and iq[4 - extra] == 0: extra += 1
+				for i in jz + 1..<jz + extra + 1:
+					f[jx + i] = f64(TWO_OVER_PI[jv + i])
+					q[i] = rem_dot(p0, p1, p2, f, jx, i)
+				jz += extra
+				continue
+		break
+	if z == 0.0:
+		while true:
+			jz -= 1
+			q0 -= 24
+			if iq[jz] != 0: break
+	else:
+		z *= pow2(-q0)
+		if z >= TWO24:
+			let fw = rounded(whole(TWON24 * z))
+			iq[jz] = trunc_u32(z - TWO24 * fw)
+			jz += 1
+			q0 += 24
+			iq[jz] = trunc_u32(fw)
+		else: iq[jz] = trunc_u32(z)
+	var scale = pow2(q0)
+	for step in 0..<jz + 1:
+		q[jz - step] = scale * f64(iq[jz - step])
+		scale *= TWON24
+	for step in 0..<jz + 1:
+		var fw = 0.0
+		for k in 0..<min(4, step) + 1: fw += PIO2_CHUNKS[k] * q[jz - step + k]
+		fq[step] = fw
+	var hi = 0.0
+	for step in 0..<jz + 1: hi += fq[jz - step]
+	var lo = fq[0] - hi
+	for i in 1..<jz + 1: lo += fq[i]
+	let flip = (ih != 0) != neg
+	let q_n = n & 7
+	return Split(n: -q_n if neg else q_n, hi: -hi if flip else hi, lo: -lo if flip else lo)
+
+fn rem_pio2(x: f64) -> Split:
+	let w = bits_of(x)
+	let neg = w >> 63 == 1
+	let hi = hi32(w)
+	if hi <= 0x3fe921fb: return Split(n: 0, hi: x, lo: 0.0)
+	if hi < 0x4002d97c:
+		let s = -1.0 if neg else 1.0
+		let near = hi == 0x3ff921fb
+		let z = (x - s * PIO2_1) - (s * PIO2_2 if near else 0.0)
+		let c = PIO2_2T if near else PIO2_1T
+		let y0 = z - s * c
+		return Split(n: -1 if neg else 1, hi: y0, lo: (z - y0) - s * c)
+	if hi <= 0x413921fb:
+		var t = abs(x)
+		let n = u32((whole(t * 6.36619772367581382433e-01 + 0.5) as u64) & 0x7fffffff)
+		let fn_ = f64(n)
+		var r = t - fn_ * PIO2_1
+		var ww = fn_ * PIO2_1T
+		var y0 = r - ww
+		if n >= 32 or n == 0 or hi == NPIO2_HW[n -% 1]:
+			let exp_x = i32(hi >> 20)
+			if exp_x - i32((bits_of(y0) >> 52) & 0x7ff) > 16:
+				t = r
+				ww = fn_ * PIO2_2
+				r = t - ww
+				ww = fn_ * PIO2_2T - ((t - r) - ww)
+				y0 = r - ww
+				if exp_x - i32((bits_of(y0) >> 52) & 0x7ff) > 49:
+					t = r
+					ww = fn_ * PIO2_3
+					r = t - ww
+					ww = fn_ * PIO2_3T - ((t - r) - ww)
+					y0 = r - ww
+		let y1 = (r - y0) - ww
+		return Split(n: -i64(n), hi: -y0, lo: -y1) if neg else Split(n: i64(n), hi: y0, lo: y1)
+	return Split(n: 0, hi: x - x, lo: x - x) if hi >= 0x7ff00000 else rem_pio2_large(x, neg)
+
+const SIN_C: f64[] = [8.33333333332248946124e-03, -1.98412698298579493134e-04, 2.75573137070700676789e-06, -2.50507602534068634195e-08, 1.58969099521155010221e-10, 0]
+const COS_C: f64[] = [4.16666666666666019037e-02, -1.38888888888741095749e-03, 2.48015872894767294178e-05, -2.75573143513906633035e-07, 2.08757232129817482790e-09, -1.13596475577881948265e-11]
+const TAN_ODD: f64[] = [1.33333333333201242699e-01, 2.18694882948595424599e-02, 3.59207910759131235356e-03, 5.88041240820264096874e-04, 7.81794442939557092300e-05, -1.85586374855275456654e-05]
+const TAN_EVEN: f64[] = [5.39682539762260521377e-02, 8.86323982359930005737e-03, 1.45620945432529025516e-03, 2.46463134818469906812e-04, 7.14072491382608190305e-05, 2.59073051863633712884e-05]
+
+inline fn recip_neg(x, r, w: f64) -> f64:
+	let z = of_bits(bits_of(w) & 0xffffffff00000000)
+	let a = -1.0 / w
+	let t = of_bits(bits_of(a) & 0xffffffff00000000)
+	return t + a * ((1.0 + t * z) + t * (r - (z - x)))
+
+fn kernel_tan(x_in, y_in: f64, invert: bool) -> f64:
+	let w0 = bits_of(x_in)
+	let neg = w0 >> 63 == 1
+	let hi = hi32(w0)
+	if hi < 0x3e300000:
+		if w0 & 0x7fffffffffffffff == 0 and invert: return 1.0 / abs(x_in)
+		return x_in if not invert else recip_neg(x_in, y_in, x_in + y_in)
+	let big = hi >= 0x3fe59428
+	let x = (PIO4_HI - (-x_in if neg else x_in)) + (PIO4_LO - (-y_in if neg else y_in)) if big else x_in
+	let y = 0.0 if big else y_in
+	let z = x * x
+	let zz = z * z
+	let s = z * x
+	let p = abreast(zz, TAN_ODD, TAN_EVEN)
+	let r = y + z * (s * (p[0] + z * p[1]) + y) + 3.33333333333334091986e-01 * s
+	let w = x + r
+	if big:
+		let k = -1.0 if invert else 1.0
+		let val = k - 2.0 * (x - (w * w / (w + k) - r))
+		return -val if neg else val
+	return w if not invert else recip_neg(x, r, w)
+
+// Less than a quarter turn from the nearest multiple of pi/2, for a number from pi/4 to 2^19 * pi/2. What lies so close to one that two more digits
+// of pi are needed, and what is larger, goes the long way. No branch here depends on the sign or on the quarter: the processor can't foresee those.
+inline fn reduced(x: f64, hi: u32) -> Split:
+	if hi <= 0x413921fb:
+		let t = abs(x)
+		let n = u32((whole(t * 6.36619772367581382433e-01 + 0.5) as u64) & 0x7fffffff)
+		let turns = f64(n)
+		let r = t - turns * PIO2_1
+		let w = turns * PIO2_1T
+		let y = r - w
+		if n -% 1 < 32 and hi != NPIO2_HW[n -% 1] or i32(hi >> 20) - i32((bits_of(y) >> 52) & 0x7ff) <= 16 and hi != 0x3ff921fb: return Split(n: i64(n), hi: y, lo: (r - y) - w)
+	return rem_pio2(abs(x))
+
+// The sine of `n` quarter turns and x + y: both kernels, and one of them
+inline fn quarters(n: i64, x, y: f64) -> f64:
+	let hi = hi32(bits_of(x))
+	if hi < 0x3e400000:
+		let w = 1.0 if n & 1 == 1 else x
+		return -w if n & 2 != 0 else w
+	let z = x * x
+	let v = z * x
+	let p = abreast(z, SIN_C, COS_C)
+	let s = x - ((z * (0.5 * y - v * p[0]) - y) - v * -1.66666666666666324348e-01)
+	let high = 0.28125 if hi > 0x3fe90000 else of_bits(u64(hi -% 0x00200000) <<% 32)
+	let qx = 0.0 if hi < 0x3fd33333 else high
+	let c = (1.0 - qx) - ((0.5 * z - qx) - (z * (z * p[1]) - x * y))
+	let w = c if n & 1 == 1 else s
+	return -w if n & 2 != 0 else w
+
+pub fn s_sin(x: f64) -> f64:
+	let w = bits_of(x)
+	let hi = hi32(w)
+	if hi <= 0x3fe921fb:
+		if hi < 0x3e400000: return x
+		let z = x * x
+		return x + z * x * (-1.66666666666666324348e-01 + z * poly(z, SIN_C))
+	if hi >= 0x7ff00000: return x - x
+	let r = reduced(x, hi)
+	return quarters(r.n +% i64((w >> 63) << 1), r.hi, r.lo)
+pub fn s_cos(x: f64) -> f64:
+	let hi = hi32(bits_of(x))
+	if hi <= 0x3fe921fb: return quarters(1, x, 0.0)
+	if hi >= 0x7ff00000: return x - x
+	let r = reduced(x, hi)
+	return quarters(r.n +% 1, r.hi, r.lo)
+pub fn s_tan(x: f64) -> f64:
+	let w = bits_of(x)
+	let hi = hi32(w)
+	if hi <= 0x3fe921fb: return kernel_tan(x, 0.0, false)
+	if hi >= 0x7ff00000: return x - x
+	let r = reduced(x, hi)
+	let y = kernel_tan(r.hi, r.lo, r.n & 1 == 1)
+	return -y if w >> 63 == 1 else y
+
+// ---- Inverse trigonometric functions ----
+const ASIN_P: f64[] = [1.66666666666666657415e-01, -3.25565818622400915405e-01, 2.01212532134862925881e-01, -4.00555345006794114027e-02, 7.91534994289814532176e-04, 3.47933107596021167570e-05]
+const ASIN_Q: f64[] = [-2.40339491173441421878e+00, 2.02094576023350569471e+00, -6.88283971605453293030e-01, 7.70381505559019352791e-02]
+inline fn asin_ratio(z: f64) -> f64: return z * poly(z, ASIN_P) / (1.0 + z * poly(z, ASIN_Q))
+
+pub fn s_asin(x: f64) -> f64:
+	let w = bits_of(x)
+	let neg = w >> 63 == 1
+	let hi = hi32(w)
+	if hi >= 0x3ff00000: return x * PIO2_HI + x * PIO2_LO if w & 0x7fffffffffffffff == 0x3ff0000000000000 else nan
+	if hi < 0x3fe00000: return x if hi < 0x3e400000 else x + x * asin_ratio(x * x)
+	let t = (1.0 - abs(x)) * 0.5
+	let s = sqrt(t)
+	let r = asin_ratio(t)
+	var out = 0.0
+	if hi >= 0x3fef3333: out = PIO2_HI - (2.0 * (s + s * r) - PIO2_LO)
+	else:
+		let df = of_bits(bits_of(s) & 0xffffffff00000000)
+		out = PIO4_HI - ((2.0 * s * r - (PIO2_LO - 2.0 * ((t - df * df) / (s + df)))) - (PIO4_HI - 2.0 * df))
+	return -out if neg else out
+
+pub fn s_acos(x: f64) -> f64:
+	let w = bits_of(x)
+	let neg = w >> 63 == 1
+	let hi = hi32(w)
+	if hi >= 0x3ff00000: return (PI + 2.0 * PIO2_LO if neg else 0.0) if w & 0x7fffffffffffffff == 0x3ff0000000000000 else nan
+	if hi < 0x3fe00000: return PIO2_HI + PIO2_LO if hi <= 0x3c600000 else PIO2_HI - (x - (PIO2_LO - x * asin_ratio(x * x)))
+	if neg:
+		let z = (1.0 + x) * 0.5
+		let s = sqrt(z)
+		return PI - 2.0 * (s + (asin_ratio(z) * s - PIO2_LO))
+	let z = (1.0 - x) * 0.5
+	let s = sqrt(z)
+	let df = of_bits(bits_of(s) & 0xffffffff00000000)
+	return 2.0 * (df + (asin_ratio(z) * s + (z - df * df) / (s + df)))
+
+const ATAN_HI: f64[] = [4.63647609000806093515e-01, 7.85398163397448278999e-01, 9.82793723247329054082e-01, 1.57079632679489655800e+00]
+const ATAN_LO: f64[] = [2.26987774529616870924e-17, 3.06161699786838301793e-17, 1.39033110312309984516e-17, 6.12323399573676603587e-17]
+const ATAN_EVEN: f64[] = [3.33333333333329318027e-01, 1.42857142725034663711e-01, 9.09088713343650656196e-02, 6.66107313738753120669e-02, 4.97687799461593236017e-02, 1.62858201153657823623e-02]
+const ATAN_ODD: f64[] = [-1.99999999998764832476e-01, -1.11111104054623557880e-01, -7.69187620504482999495e-02, -5.83357013379057348645e-02, -3.65315727442169155270e-02, 0]
+
+pub fn s_atan(x_in: f64) -> f64:
+	let w = bits_of(x_in)
+	let neg = w >> 63 == 1
+	let hi = hi32(w)
+	if hi >= 0x44100000: return x_in + x_in if w & 0x7fffffffffffffff > 0x7ff0000000000000 else (-PIO2_HI if neg else PIO2_HI)
+	var x = x_in
+	var id: u32 = 4
+	if hi < 0x3fdc0000:
+		if hi < 0x3e400000: return x
+	else:
+		x = abs(x)
+		if hi >= 0x40038000:
+			id = 3
+			x = -1.0 / x
+		else if hi >= 0x3ff30000:
+			id = 2
+			x = (x - 1.5) / (1.0 + 1.5 * x)
+		else if hi >= 0x3fe60000:
+			id = 1
+			x = (x - 1.0) / (x + 1.0)
+		else:
+			id = 0
+			x = (2.0 * x - 1.0) / (2.0 + x)
+	let z = x * x
+	let zz = z * z
+	let p = abreast(zz, ATAN_EVEN, ATAN_ODD)
+	let s = z * p[0] + zz * p[1]
+	if id == 4: return x - x * s
+	let r = ATAN_HI[id] - ((x * s - ATAN_LO[id]) - x)
+	return -r if neg else r
+
+pub fn s_atan2(y, x: f64) -> f64:
+	let wx = bits_of(x)
+	let wy = bits_of(y)
+	let mx = wx & 0x7fffffffffffffff
+	let my = wy & 0x7fffffffffffffff
+	if mx > 0x7ff0000000000000 or my > 0x7ff0000000000000: return x + y
+	if wx == 0x3ff0000000000000: return s_atan(y)
+	let x_neg = wx >> 63 == 1
+	let y_neg = wy >> 63 == 1
+	var q = (u32(x_neg) << 1) | u32(y_neg)
+	if my == 0: return y if not x_neg else (-PI if y_neg else PI)
+	if mx == 0: return -PIO2_HI if y_neg else PIO2_HI
+	if mx == 0x7ff0000000000000:
+		if my == 0x7ff0000000000000: return -(3.0 * PIO4_HI if x_neg else PIO4_HI) if y_neg else (3.0 * PIO4_HI if x_neg else PIO4_HI)
+		return (-0.0 if y_neg else 0.0) if not x_neg else (-PI if y_neg else PI)
+	if my == 0x7ff0000000000000: return -PIO2_HI if y_neg else PIO2_HI
+	let k = (i32(my >> 32) - i32(mx >> 32)) >> 20
+	var z = 0.0
+	if k > 60:
+		z = PIO2_HI + 0.5 * PI_LO
+		q &= 1
+	else if not (x_neg and k < -60): z = s_atan(abs(y / x))
+	match q:
+		0: return z
+		1: return -z
+		2: return PI - (z - PI_LO)
+		_: return (z - PI_LO) - PI
+
+// ---- Exponential and logarithmic functions ----
+const EXP_P: f64[] = [1.66666666666666019037e-01, -2.77777777770155933842e-03, 6.61375632143793436117e-05, -1.65339022054652515390e-06, 4.13813679705723846039e-08]
+const EXPM1_Q: f64[] = [-3.33333333333331316428e-02, 1.58730158725481460165e-03, -7.93650757867487942473e-05, 4.00821782732936239552e-06, -2.01099218183624371326e-07]
+const EXP_OVER = 7.09782712893383973096e+02
+
+inline fn exp_split(x: f64, hi: u32, neg: bool) -> Split:
+	if hi < 0x3ff0a2b2: return Split(n: -1 if neg else 1, hi: x + LN2_HI if neg else x - LN2_HI, lo: -LN2_LO if neg else LN2_LO)
+	let k = whole(1.44269504088896338700e+00 * x + (-0.5 if neg else 0.5))
+	let t = rounded(k)
+	return Split(n: k, hi: x - t * LN2_HI, lo: t * LN2_LO)
+
+pub fn s_exp(x_in: f64) -> f64:
+	let w = bits_of(x_in)
+	let neg = w >> 63 == 1
+	let hi = hi32(w)
+	if hi >= 0x40862e42:
+		if hi >= 0x7ff00000: return x_in + x_in if w & 0x7fffffffffffffff > 0x7ff0000000000000 else (0.0 if neg else x_in)
+		if x_in > EXP_OVER: return inf
+		if x_in < -7.45133219101941108420e+02: return 0.0
+	var x = x_in
+	var sp = Split()
+	if hi > 0x3fd62e42:
+		if hi < 0x3ff0a2b2 and x == 1.0: return 2.718281828459045
+		sp = exp_split(x, hi, neg)
+		x = sp.hi - sp.lo
+	else if hi < 0x3e300000: return 1.0 + x
+	let t = x * x
+	let c = x - t * poly(t, EXP_P)
+	if sp.n == 0: return 1.0 - ((x * c) / (c - 2.0) - x)
+	let y = 1.0 - ((sp.lo - (x * c) / (2.0 - c)) - sp.hi)
+	if sp.n >= -1021: return y * 2.0 * TWO1023 if sp.n == 1024 else y * pow2(sp.n)
+	return y * pow2(sp.n +% 1000) * 9.33263618503218878990e-302
+
+pub fn s_expm1(x_in: f64) -> f64:
+	let w = bits_of(x_in)
+	let neg = w >> 63 == 1
+	let hi = hi32(w)
+	if hi >= 0x4043687a:
+		if hi >= 0x40862e42:
+			if hi >= 0x7ff00000: return x_in + x_in if w & 0x7fffffffffffffff > 0x7ff0000000000000 else (-1.0 if neg else x_in)
+			if x_in > EXP_OVER: return inf
+		if neg: return -1.0
+	var x = x_in
+	var c = 0.0
+	var k: i64 = 0
+	if hi > 0x3fd62e42:
+		let sp = exp_split(x, hi, neg)
+		k = sp.n
+		x = sp.hi - sp.lo
+		c = (sp.hi - x) - sp.lo
+	else if hi < 0x3c900000: return x
+	let hfx = 0.5 * x
+	let hxs = x * hfx
+	let r1 = 1.0 + hxs * poly(hxs, EXPM1_Q)
+	let t = 3.0 - r1 * hfx
+	var e = hxs * ((r1 - t) / (6.0 - x * t))
+	if k == 0: return x - (x * e - hxs)
+	e = (x * (e - c) - c) - hxs
+	if k == -1: return 0.5 * (x - e) - 0.5
+	if k == 1: return -2.0 * (e - (x + 0.5)) if x < -0.25 else 1.0 + 2.0 * (x - e)
+	if k <= -2 or k > 56:
+		let y = 1.0 - (e - x)
+		return y * 2.0 * TWO1023 - 1.0 if k == 1024 else y * pow2(k) - 1.0
+	let twopk = pow2(k)
+	if k < 20: return (of_bits(u64(0x3ff00000 -% (0x200000 >> u32((k as u64) & 31))) <<% 32) - (e - x)) * twopk
+	return ((x - (e + pow2(-k))) + 1.0) * twopk
+
+const LOG_ODD: f64[] = [6.666666666666735130e-01, 2.857142874366239149e-01, 1.818357216161805012e-01, 1.479819860511658591e-01]
+const LOG_EVEN: f64[] = [3.999999999940941908e-01, 2.222219843214978396e-01, 1.531383769920937332e-01, 0]
+const LOG_ALL: f64[] = [6.666666666666735130e-01, 3.999999999940941908e-01, 2.857142874366239149e-01, 2.222219843214978396e-01, 1.818357216161805012e-01, 1.531383769920937332e-01, 1.479819860511658591e-01]
+record Norm:
+	k: i32
+	w: u64
+sum LogEdge: Zero, Neg, NonFinite
+
+inline fn log_norm(x: f64) -> Norm or LogEdge:
+	let w0 = bits_of(x)
+	if (w0 as i64) < 0x0010000000000000:
+		if w0 & 0x7fffffffffffffff == 0: return LogEdge.Zero
+		if w0 >> 63 == 1: return LogEdge.Neg
+		let w = bits_of(x * TWO54)
+		return Norm(k: i32(w >> 52) - 1077, w:)
+	if w0 >= 0x7ff0000000000000: return LogEdge.NonFinite
+	return Norm(k: i32(w0 >> 52) - 1023, w: w0)
+inline fn log_edge(x: f64) -> f64: return -inf if x == 0.0 else (nan if x < 0.0 else x + x)
+
+pub fn s_log(x: f64) -> f64:
+	let nm = log_norm(x) else: return log_edge(x)
+	let mant = u32(nm.w >> 32) & 0x000fffff
+	let bump = (mant +% 0x95f64) & 0x100000
+	let k = nm.k + i32(bump >> 20)
+	let f = of_bits((nm.w & 0x000fffffffffffff) | (u64(bump ^ 0x3ff00000) <<% 32)) - 1.0
+	if (2 +% mant) & 0x000fffff < 3:
+		if f == 0.0: return 0.0 if k == 0 else f64(k) * LN2_HI + f64(k) * LN2_LO
+		let r = f * f * (0.5 - 0.33333333333333333 * f)
+		return f - r if k == 0 else f64(k) * LN2_HI - ((r - f64(k) * LN2_LO) - f)
+	let s = f / (2.0 + f)
+	let dk = f64(k)
+	let z = s * s
+	let zz = z * z
+	let p = abreast(zz, LOG_ODD, LOG_EVEN)
+	let r = z * p[0] + zz * p[1]
+	if mant >= 0x6147a and mant <= 0x6b851:
+		let hfsq = 0.5 * f * f
+		return f - (hfsq - s * (hfsq + r)) if k == 0 else dk * LN2_HI - ((hfsq - (s * (hfsq + r) + dk * LN2_LO)) - f)
+	return f - s * (f - r) if k == 0 else dk * LN2_HI - ((s * (f - r) - dk * LN2_LO) - f)
+
+pub fn s_log1p(x: f64) -> f64:
+	let w = bits_of(x)
+	let neg = w >> 63 == 1
+	let hi = hi32(w)
+	var k: i32 = 1
+	var f, c: f64
+	var hu: u32 = 0
+	if neg or hi < 0x3fda827a:
+		if hi >= 0x3ff00000: return -inf if x == -1.0 else nan
+		if hi < 0x3e200000: return x if hi < 0x3c900000 else x - x * x * 0.5
+		if not neg or hi <= 0x3fd2bec4:
+			k = 0
+			f = x
+			hu = 1
+	if not neg and hi >= 0x7ff00000: return x + x
+	if k != 0:
+		var wu = w
+		if neg or hi < 0x43400000:
+			let u = 1.0 + x
+			wu = bits_of(u)
+			k = i32(wu >> 52) - 1023
+			c = (1.0 - (u - x) if k > 0 else x - (u - 1.0)) / u
+		else: k = i32(w >> 52) - 1023
+		hu = u32(wu >> 32) & 0x000fffff
+		if hu < 0x6a09e: f = of_bits((wu & 0x000fffffffffffff) | 0x3ff0000000000000) - 1.0
+		else:
+			k += 1
+			f = of_bits((wu & 0x000fffffffffffff) | 0x3fe0000000000000) - 1.0
+			hu = (0x00100000 -% hu) >> 2
+	let hfsq = 0.5 * f * f
+	if hu == 0:
+		if f == 0.0: return 0.0 if k == 0 else f64(k) * LN2_HI + (c + f64(k) * LN2_LO)
+		let r = hfsq * (1.0 - 0.66666666666666666 * f)
+		return f - r if k == 0 else f64(k) * LN2_HI - ((r - (f64(k) * LN2_LO + c)) - f)
+	let s = f / (2.0 + f)
+	let z = s * s
+	let r = z * poly(z, LOG_ALL)
+	return f - (hfsq - s * (hfsq + r)) if k == 0 else f64(k) * LN2_HI - ((hfsq - (s * (hfsq + r) + (f64(k) * LN2_LO + c))) - f)
+
+pub fn s_log2(x: f64) -> f64:
+	let nm = log_norm(x) else: return log_edge(x)
+	if nm.w == 0x3ff0000000000000 and nm.k == 0: return 0.0
+	let bump = ((u32(nm.w >> 32) & 0x000fffff) +% 0x95f64) & 0x100000
+	let y = f64(nm.k + i32(bump >> 20))
+	let f = of_bits((nm.w & 0x000fffffffffffff) | (u64(bump ^ 0x3ff00000) <<% 32)) - 1.0
+	let hfsq = 0.5 * f * f
+	let s = f / (2.0 + f)
+	let z = s * s
+	let zz = z * z
+	let p = abreast(zz, LOG_ODD, LOG_EVEN)
+	let r = s * (hfsq + (z * p[0] + zz * p[1]))
+	let hi = of_bits(bits_of(f - hfsq) & 0xffffffff00000000)
+	let lo = (f - hi) - hfsq + r
+	let val_hi = hi * 1.44269504072144627571e+00
+	let val_lo = (lo + hi) * 1.67517131648865118353e-10 + lo * 1.44269504072144627571e+00
+	let sum = y + val_hi
+	return (val_lo + ((y - sum) + val_hi)) + sum
+
+pub fn s_log10(x: f64) -> f64:
+	let nm = log_norm(x) else: return log_edge(x)
+	if nm.w == 0x3ff0000000000000 and nm.k == 0: return 0.0
+	let adj: i32 = 1 if nm.k < 0 else 0
+	let y = f64(nm.k + adj)
+	let scaled = of_bits((nm.w & 0x000fffffffffffff) | (u64(u32(0x3ff - adj)) <<% 52))
+	return (y * 3.69423907715893078616e-13 + 4.34294481903251816668e-01 * s_log(scaled)) + y * 3.01029995663611771306e-01
+
+// ---- Cube root ----
+pub fn s_cbrt(x: f64) -> f64:
+	let w = bits_of(x)
+	let sign = u32(w >> 32) & 0x80000000
+	let hi = hi32(w)
+	if hi >= 0x7ff00000: return x + x
+	var t = 0.0
+	if hi < 0x00100000:
+		if w & 0x7fffffffffffffff == 0: return x
+		t = of_bits(u64(sign | (hi32(bits_of(x * TWO54)) / 3 +% 696219795)) <<% 32)
+	else: t = of_bits(u64(sign | (hi / 3 +% 715094163)) <<% 32)
+	let r = (t * t) * (t / x)
+	t *= (1.87595182427177009643 + r * (-1.88497979543377169875 + r * 1.621429720105354466140)) + ((r * r) * r) * (-0.758397934778766047437 + r * 0.145996192886612446982)
+	t = of_bits((bits_of(t) +% 0x80000000) & 0xffffffffc0000000)
+	let q = x / (t * t)
+	return t + t * ((q - t) / ((t + t) + q))
+
+// ---- Hyperbolic and inverse hyperbolic functions ----
+const HYPER_OVER = 710.4758600739439
+
+pub fn s_sinh(x: f64) -> f64:
+	let h = -0.5 if x < 0.0 else 0.5
+	let ax = abs(x)
+	if ax < 22.0:
+		if ax < 3.725290298461914e-9: return x
+		let t = s_expm1(ax)
+		return h * (2.0 * t - t * t / (t + 1.0)) if ax < 1.0 else h * (t + t / (t + 1.0))
+	if ax < 709.7822265625: return h * s_exp(ax)
+	if ax <= HYPER_OVER:
+		let w = s_exp(0.5 * ax)
+		return (h * w) * w
+	return x * 1.0e307
+
+pub fn s_cosh(x: f64) -> f64:
+	let hi = hi32(bits_of(x))
+	if hi < 0x3fd62e43:
+		let t = s_expm1(abs(x))
+		let w = 1.0 + t
+		return w if hi < 0x3c800000 else 1.0 + (t * t) / (w + w)
+	if hi < 0x40360000:
+		let t = s_exp(abs(x))
+		return 0.5 * t + 0.5 / t
+	if hi < 0x40862e42: return 0.5 * s_exp(abs(x))
+	let ax = abs(x)
+	if ax <= HYPER_OVER:
+		let w = s_exp(0.5 * ax)
+		return (0.5 * w) * w
+	return x * x if hi >= 0x7ff00000 else inf
+
+pub fn s_tanh(x: f64) -> f64:
+	let w = bits_of(x)
+	let neg = w >> 63 == 1
+	let hi = hi32(w)
+	if hi >= 0x7ff00000: return 1.0 / x - 1.0 if neg else 1.0 / x + 1.0
+	var z = 1.0
+	if hi < 0x40360000:
+		if hi < 0x3e300000: return x
+		if hi >= 0x3ff00000: z = 1.0 - 2.0 / (s_expm1(2.0 * abs(x)) + 2.0)
+		else:
+			let t = s_expm1(-2.0 * abs(x))
+			z = -t / (t + 2.0)
+	return -z if neg else z
+
+pub fn s_asinh(x: f64) -> f64:
+	let w = bits_of(x)
+	let hi = hi32(w)
+	if hi >= 0x7ff00000: return x + x
+	if hi < 0x3e300000: return x
+	let ax = abs(x)
+	let out = s_log(ax) + LN2 if hi > 0x41b00000 else (s_log(2.0 * ax + 1.0 / (sqrt(x * x + 1.0) + ax)) if hi > 0x40000000 else s_log1p(ax + (x * x) / (1.0 + sqrt(1.0 + x * x))))
+	return -out if w >> 63 == 1 else out
+
+pub fn s_acosh(x: f64) -> f64:
+	let w = bits_of(x)
+	if (w as i64) < 0x3ff0000000000000: return nan
+	if w >= 0x41b0000000000000: return x + x if w >= 0x7ff0000000000000 else s_log(x) + LN2
+	if w == 0x3ff0000000000000: return 0.0
+	if w >= 0x4000000100000000: return s_log(2.0 * x - 1.0 / (x + sqrt(x * x - 1.0)))
+	let t = x - 1.0
+	return s_log1p(t + sqrt(2.0 * t + t * t))
+
+pub fn s_atanh(x: f64) -> f64:
+	let w = bits_of(x)
+	let neg = w >> 63 == 1
+	let mag = w & 0x7fffffffffffffff
+	if mag > 0x3ff0000000000000: return nan
+	if mag == 0x3ff0000000000000: return -inf if neg else inf
+	if mag < 0x3e30000000000000: return x
+	let ax = abs(x)
+	let t = 0.5 * s_log1p((ax + ax) + (ax + ax) * ax / (1.0 - ax)) if mag < 0x3fe0000000000000 else 0.5 * s_log1p((ax + ax) / (1.0 - ax))
+	return -t if neg else t

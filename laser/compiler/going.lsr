@@ -1,0 +1,388 @@
+// Going over things: loops of the program, and what built-in functions do with each element.
+use say_going
+use say_over
+use both
+use builtins
+use fits
+use work
+use body
+use calling
+use calls
+use plans
+use map
+use ir
+use number
+use value
+use found
+use an
+use builtin
+use laid
+use em
+use conv
+use fields
+use gc
+
+sum Goes:                                               // what a piece of C that goes over something steps through
+	Elems, Chars,
+	Map(what: u8), It(what: u8),                    // what: 0 the keys, 1 the values, 2 both
+	Inst                                            // what a class of the program gives
+// Which values of a function are only ever iterated over in that function, and only once: an iterator goes on where it was left, so each use but the last matters to the next one.
+fn find_walked(p: Program, s: An, i: F) -> bool[+]:
+	read f = p.funcs[i]
+	var ok = table(f.vals.len, true)
+	var home = table(f.vals.len, NONE)
+	for b in f.order:
+		for v in f.blocks[b].ins: home[v] = b
+	var used = table(f.vals.len, false)
+	for b in f.order:
+		for v in f.blocks[b].ins:
+			match f.vals[v].op:
+				IterStep, IterMore, IterAt, IterNext: continue
+				_: pass
+			for a in f.args[f.vals[v].from..+f.vals[v].many]:
+				if used[a.v] or home[a.v] != b: ok[a.v] = false
+				used[a.v] = true
+		let end = asked(f.blocks[b].term)
+		if end != NONE: ok[end] = false
+	// Its header would be that of the Map, so nothing else can come from the same call.
+	for c in s.copies_of[i]:
+		for x, v in s.vals[s.copies[c].at..+f.vals.len]:
+			if s.some_is(x, ITS) and (s.many(x) > 1 or x.bits != 0 or s.said[s.copies[c].at + v].ask != 0): ok[v] = false
+	var more = true
+	while more:
+		more = false
+		for b in f.order:
+			for v in f.blocks[b].ins:
+				for a, k in f.args[f.vals[v].from..+f.vals[v].many]:
+					if ok[a.v] and not only_walks(s, f, ok, v, k, a.v):
+						ok[a.v] = false
+						more = true
+	return ok
+fn only_walks(s: An, f: Func, ok: bool[], v: V, k: u32, u: V) -> bool: // is this all that operation v does with u, which is its kth one?
+	match f.vals[v].op:
+		Check, IterOpen: return ok[v]
+		IterStep, IterMore, IterAt, IterNext: return f.arg(v, 0) == u
+		Call:
+			if f.vals[v].many != 3 or k != 2 or f.arg(v, 0) == u or f.arg(v, 1) == u: return false
+			match f.vals[f.arg(v, 0)].op:
+				Get(n): return s.name_is(n, "from")
+				_: return false
+		_: return false
+fn is_borrowed(s: Em, o: O) -> bool:                    // is an iterator only used by a loop in the same function? Then there is no object for it, and the value is the Map or Set itself
+	let k = s.an.kind(o)
+	return k.sort == Sort.It and k.n < s.walked.len and s.walked[k.n].len > 0 and s.walked[k.n][k.v]
+fn goes(s: Em, h: u32) -> Goes:
+	if h == 0: return Goes.Chars
+	let k = s.an.kind(h - KIND0)
+	match k.sort:
+		Map: return Goes.Map(2)
+		Set: return Goes.Map(0)
+		It: return Goes.Map(u8(k.a)) if s.is_borrowed(h - KIND0) else Goes.It(u8(k.a))
+		Inst: return Goes.Inst
+		_: return Goes.Elems
+fn over_map(g: Goes) -> bool:
+	match g:
+		Map: return true
+		_: return false
+fn is_it(g: Goes) -> bool:
+	match g:
+		It: return true
+		_: return false
+fn gives_to_loop(s: Em, h: u32) -> Value:               // what iterating over a Map, a Set or an iterator gives
+	read b = s.an.objs[h - KIND0]
+	if b.kind.sort == Sort.Set: return b.key
+	if b.kind.sort != Sort.Map: return b.elem.seen()
+	let o = s.an.find(made(Sort.Arr, s.an.copies[s.c].f, s.cur | PAIR))
+	return none() if o == NONE else s.an.of(o)
+fn entry_at(edit s: Em, m, i: Text, what: u8, out: Value) -> Ex: // what entry i of a Map or Set gives to a loop
+	if s.say.speaks:
+		let said = s.say_entry_at(m, i, what, out) else: s.no_ex()
+		return said
+	let is = out if out.only(UNDEF) else out.without(UNDEF)
+	let key = s.e([m, i], "ENT($)[$].key")
+	let val = s.e([m, i], "ENT($)[$].val")
+	if what == 0: return Ex(e: key, rep: Rep.V, is:)
+	if what == 1: return Ex(e: val, rep: Rep.V, is:)
+	let o = s.an.at(is, 0)
+	let w = s.halves(o)
+	return s.row_of(o, [Ex(e: key, rep: Rep.V, is: w.key), Ex(e: val, rep: Rep.V, is: w.val)])
+record Halves: key, val: Value
+fn halves(s: Em, o: O) -> Halves:                       // of an entry that is a small array
+	read b = s.an.objs[o]
+	return Halves(key: b.elem if b.general else b.props.entries[0].value.is, val: b.elem if b.general else b.props.entries[1].value.is)
+
+// ---- a piece of C for each thing that iterating over a built-in object gives, from the one with number `from` on
+
+//	var g = s.going(p, x, 0)
+//	while s.next_elem(edit g): … g.e …
+record Going:
+	r: Text
+	from: u32
+	heads: u32[+]
+	ways: Goes[+]
+	of: Cases
+	at: u32                                         // the kind that is being written: a place in `heads`
+	elems: u32[+]                                   // arrays, which all have one loop
+	inner: Cases                                    // and in that each sort of them its own way to read an element
+	in: u32
+	open: bool
+	live: bool                                      // what is done with an element can change the array
+	i, map, ep, k: Text                             // k: how many there were already, where only the text in Laser S needs to count
+	e: Ex                                           // the element
+fn goes_nowhere(edit s: Em, from: u32) -> Going:
+	s.say.stuck = true
+	return Going(r: n(0), from:, of: Cases(many: 0), at: 0, inner: Cases(many: 0), in: 0, open: false, live: false, i: Text.None, map: Text.None, ep: Text.None, k: Text.None, e: undef())
+fn going(edit s: Em, p: Program, x: Ex, from: u32) -> Going:
+	if s.say.speaks:
+		let g = s.say_going_over(x, from) else: s.goes_nowhere(from)
+		return g
+	let good = s.an.picked(x.is, ITERABLE)
+	let y = s.only_these(x, STR, good, "iterating over something that cannot be")
+	let r = s.conv(y, Rep.R)
+	var g = Going(r:, from:, of: Cases(many: 0), at: 0, inner: Cases(many: 0), in: 0, open: false, live: false, i: Text.None, map: Text.None, ep: Text.None, k: Text.None, e: undef(), heads: s.kinds(y.is))
+	// Nothing has been done with the elements yet, so the interpreter can begin anew. It throws.
+	s.alive(y.is, r)
+	for h in g.heads:
+		g.ways.add(s.goes(h))
+		if s.goes(h) == Goes.Elems: g.elems.add(h)
+	g.of = s.cases(r, g.heads, g.ways)
+	return g
+fn next_elem(edit s: Em, edit g: Going) -> bool:
+	if s.say.speaks:
+		if s.say.stuck: return false
+		match s.say_next_elem(edit g):
+			Fine(some): return some
+			Failed:
+				s.say.stuck = true
+				return false
+	while true:
+		if g.open:                              // ends the last one
+			match g.ways[g.at]:
+				Chars: s.line("}")
+				Elems:
+					s.case_end(g.inner)
+					g.in += 1
+					if s.next_sort(edit g): return true
+					s.cases_end(g.inner)
+					s.line("}")
+				Map, It:
+					s.w([g.map, g.ep, g.i, g.map, g.ep, g.i, g.ep, g.map], "if (UNLIKELY(MAP($)->data != $)) { $ = map_moved($, $, $ + 1) - 1; $ = MAP($)->data; } }")
+					if is_it(g.ways[g.at]): s.w([g.r, g.r, g.map], "IT($)->pos = 0xFFFFFFFFu; IT($)->data = MAP($)->data;")
+				Inst: pass
+			s.case_end(g.of)
+			g.open = false
+			g.at += 1
+		while g.at < g.heads.len and not s.case(g.of, g.at): g.at += 1
+		if g.at == g.heads.len:
+			s.cases_end(g.of)
+			return false
+		g.open = true
+		if s.first_elem(edit g): return true
+fn next_sort(edit s: Em, edit g: Going) -> bool:        // of arrays
+	while g.in < g.elems.len and not s.case(g.inner, g.in): g.in += 1
+	if g.in == g.elems.len: return false
+	let h = g.elems[g.in]
+	let is = s.laid.elems[h - KIND0].is
+	let x = s.elem(h, g.r, g.i, is)
+	g.e = s.hold(x)
+	return true
+fn first_elem(edit s: Em, edit g: Going) -> bool:       // for this kind. False if there is nothing to write
+	let h = g.heads[g.at]
+	let r = g.r
+	let from = n(g.from)
+	g.i = s.tmp()
+	let i = g.i
+	match g.ways[g.at]:
+		Chars:
+			let k = s.tmp()
+			s.w([i, k, i, r, i, r, i, k, k, from], "for (i64 $ = 0, $ = 0; $ < LEN($); $ += point_len($, $), $++) { if ($ < $) continue;")
+			g.e = s.hold(str(s.e([r, i], "point($, $)")))
+			s.left = s.e([r, i, r, i], "left_of(TAGR | (u64)$, $ + point_len($, $))")
+			return true
+		Elems:
+			s.left = s.e([r, i], "left_of(TAGR | (u64)$, $ + 1)")
+			if g.live: s.w([i, from, i, r, i], "for (i64 $ = $; $ < LEN($); $++) {")
+			else: s.w([i, from, r, i, i], "for (i64 $ = $, n = LEN($); $ < n; $++) {")
+			var keys: ElemKey[+]
+			for x in g.elems: keys.add(s.elem_key(x))
+			g.inner = s.cases(r, g.elems, keys)
+			g.in = 0
+			return s.next_sort(edit g)
+		Map(what):
+			g.map = r
+			let start = s.t("0")
+			s.over_entries(edit g, h, start, what)
+			return true
+		It(what):
+			g.map = s.tmp()
+			s.w([g.map, r, g.map, r, r], "u32 $ = IT($)->map; if (UNLIKELY(MAP($)->data != IT($)->data)) it_moved($);")
+			let start = s.e([r], "IT($)->pos")
+			s.over_entries(edit g, h, start, what)
+			return true
+		Inst:
+			s.fail("iterating over a class instance here")
+			return false
+fn over_entries(edit s: Em, edit g: Going, h: u32, start: Text, what: u8):
+	let out = s.gives_to_loop(h)
+	g.ep = s.tmp()
+	let kept = s.kept_slot()
+	let m = g.map
+	let i = g.i
+	s.w([g.ep, m, i, m, start, i, m, i, m, i, n(g.from)], "u32 $ = map_over($); for (i64 $ = map_next($, $), k = 0; $ < LEN($); $ = map_next($, $ + 1), k++) { if (k < $) continue;")
+	s.keep_store(kept, m, g.ep)
+	let e = s.entry_at(m, i, what, out)
+	g.e = s.hold(e)
+	s.left = s.e([m, n(what), g.ep, i], "left_in($, $, $, $ + 1)")
+
+// ---- `for (… of x)` in the program
+
+record IterKey:
+	goes: Goes
+	h, key: u32
+fn walk_key(s: Em, h: u32) -> u32:                      // kinds that the same code can read from
+	match s.goes(h):
+		Elems:
+			let k = s.elem_key(h)
+			return 1 << 30 | k.n if k.sort == 3 else u32(k.sort) * 256 + k.n
+		Map(what): return 1001 + h if what == 2 else 1000
+		It(what): return 1001 + h if what == 2 else 1000
+		Chars, Inst: return 1000
+record Step:                                            // of a loop
+	v, open: V                                      // the operation, and the one that has opened the loop
+	at: Ex                                          // where it is now
+	k: u32                                          // the call, or NONE
+	kept: u32                                       // where the entries of a Map are kept, or NONE
+	out: Value
+fn iterate_op(edit s: Em, p: Program, op: Op, given: Ex, z: Step):
+	var x = given
+	let opens = op == Op.IterOpen
+	if opens:
+		let good = s.an.picked(x.is, ITERABLE)
+		x = s.only_these(x, STR, good, "iterating over something that cannot be")
+	let r = s.conv(x, Rep.R)
+	let l = s.kinds(x.is)
+	if opens:
+		add_c(edit s.decl, s.texts, [n(z.v), n(z.v)], "  u32 ep$ = 0; i64 ip$ = 0;\n")
+		s.begun.set(z.v, true)
+		var maps = false
+		for h in l: maps = maps or over_map(s.goes(h))
+		if maps:
+			let k = s.kept_slot()
+			if k != NONE: s.eps.set(z.v, k)
+	let step = Step(v: z.v, open: z.open, at: z.at, k: z.k, kept: s.eps.get_or(z.open, NONE), out: z.out)
+	var keys: IterKey[+]
+	for h in l: keys.add(IterKey(goes: s.goes(h), h: h if s.goes(h) == Goes.Inst else 0, key: s.walk_key(h) if op == Op.IterAt else 0))
+	let g = s.cases(r, l, keys)
+	for h, i in l:
+		if not s.case(g, i): continue
+		let one = Ex(e: r, rep: Rep.R, is: s.of_head(h))
+		match op:
+			IterOpen: s.iter_open(p, step, keys[i].goes, one)
+			IterStep: s.iter_step(p, step, keys[i].goes, one)
+			IterMore: s.iter_more(p, step, keys[i].goes, one, h)
+			IterAt: s.iter_at(p, step, keys[i].goes, one, h)
+			_: s.iter_next(p, step, keys[i].goes, one)
+		s.case_end(g)
+	s.cases_end(g)
+fn ask_inst(edit s: Em, p: Program, z: Step, one: Ex):  // the class of the program does it
+	let to = s.targets_by(z.k, s.an.at(one.is, 0))
+	let y = s.call(p, to, [], one, [], [], z.out)
+	s.set_val(z.v, y, p)
+fn iter_open(edit s: Em, p: Program, z: Step, w: Goes, one: Ex):
+	if w == Goes.Inst: return s.ask_inst(p, z, one)
+	if over_map(w):
+		s.w([n(z.v), one.e, n(z.v)], "ep$ = map_over($); ip$ = 0;")
+		s.keep_store(z.kept, one.e, s.e([n(z.v)], "ep$"))
+	s.set_val(z.v, one, p)
+fn iter_step(edit s: Em, p: Program, z: Step, w: Goes, one: Ex): // is there one more, and where?
+	let r = one.e
+	match w:
+		Inst: s.ask_inst(p, z, one)
+		Elems, Chars:                           // a place that is always the same is not in a variable
+			let y = int(s.conv(z.at, Rep.I), z.out.num) if z.at.rep == Rep.Z else Ex(e: z.at.e, rep: z.at.rep, is: z.out)
+			s.set_val(z.v, y, p)
+		It:
+			let t = s.tmp()
+			s.conv(z.at, Rep.I)
+			s.w([r, r, r, t, r, r], "if (UNLIKELY(MAP(IT($)->map)->data != IT($)->data)) it_moved($); i64 $ = map_next(IT($)->map, IT($)->pos);")
+			s.w([r, t, r, t], "IT($)->pos = $ < LEN(IT($)->map) ? (u32)$ + 1 : 0xFFFFFFFFu;")
+			s.set_val(z.v, int(t, lengths()), p)
+		Map:                                    // or only the interpreter begins this one, so it has the place
+			if not s.begun.has(z.open): return s.leave_for("a loop over a map that the interpreter goes through")
+			let t = s.tmp()
+			let from = s.conv(z.at, Rep.I)
+			let ep = s.e([n(z.open)], "ep$")
+			s.w([t, from, r, ep, t, r, ep, t, ep, r], "i64 $ = $; if (UNLIKELY(MAP($)->data != $)) { $ = map_moved($, $, $); $ = MAP($)->data;")
+			s.keep_store(z.kept, r, ep)
+			s.w([t, r, t, n(z.open), t], "} $ = map_next($, $); ip$ = $ + 1;")
+			s.set_val(z.v, int(t, lengths()), p)
+fn iter_more(edit s: Em, p: Program, z: Step, w: Goes, one: Ex, h: u32):
+	if w == Goes.Inst:
+		let y = s.prop_of(p, z.at, "done")
+		return s.set_val(z.v, bool_of(s.e([s.truthy_of(y)], "!$")), p)
+	let e = s.conv(z.at, Rep.I)
+	// At the end of a list whose memory was given away the interpreter throws.
+	if h != 0 and s.an.sort_of(h - KIND0) == Sort.Ta:
+		s.w([e, one.e, one.e], "if (UNLIKELY($ >= LEN($) && !TA($)->data))")
+		s.leave_for("a loop over a list whose memory is gone")
+	s.set_val(z.v, bool_of(s.e([e, one.e], "($ < LEN(IT($)->map))" if is_it(w) else "($ < LEN($))")), p)
+fn iter_at(edit s: Em, p: Program, z: Step, w: Goes, one: Ex, h: u32):
+	match w:
+		Inst:
+			let y = s.prop_of(p, z.at, "value")
+			s.set_val(z.v, y, p)
+		Chars: s.set_val(z.v, str(s.e([one.e, s.conv(z.at, Rep.I)], "point($, $)")), p)
+		Elems: s.get_index(p, z.v, one, z.at, z.out)
+		Map(what): s.iter_entry(p, z, one.e, what, h)
+		It(what):
+			let map = s.e([one.e], "IT($)->map")
+			s.iter_entry(p, z, map, what, h)
+fn iter_entry(edit s: Em, p: Program, z: Step, m: Text, what: u8, h: u32):
+	let e = s.conv(z.at, Rep.I)
+	let y = s.entry_at(m, e, what, s.gives_to_loop(h))
+	s.set_val(z.v, y, p)
+fn iter_next(edit s: Em, p: Program, z: Step, w: Goes, one: Ex):
+	if w == Goes.Inst: return s.set_val(z.v, known(num(just(0))), p)
+	let e = s.conv(z.at, Rep.I)
+	s.set_val(z.v, int(s.e([e, one.e, e], "($ + point_len($, $))") if w == Goes.Chars else s.e([e], "($ + 1)"), z.out.num), p)
+fn prop_of(edit s: Em, p: Program, given: Ex, name: u8[]) -> Ex: // a property that no accessor or method stands for, read from records
+	if s.say.speaks:
+		let said = s.say_prop_of(p, given, name) else: s.no_ex()
+		return said
+	let n = s.an.names.name(name)
+	let x = Ex(e: given.e, rep: given.rep, is: given.is.without(0xff))
+	s.shut(x.is)
+	let is = s.prop_in_all(x.is, n)
+	let rep = s.rep(is)
+	if rep == Rep.Z: return known(is)
+	let r = s.conv(x, Rep.R)
+	let t = s.tmp()
+	s.w([s.ctype(rep), t], "$ $ = 0;")
+	let l = s.kinds(x.is)
+	var from: Src[+]
+	for h in l: from.add(s.src(p, h, n, is))
+	let g = s.cases(r, l, from)
+	for h, i in l:
+		if not s.case(g, i): continue
+		var y = undef()
+		match from[i]:
+			Field(f, absent): y = Ex(e: s.field_at(r, f), rep: rep_in(f.mem), is:) if f.mem != Mem.Z else known(s.an.prop_is(h - KIND0, s.an.prop(h - KIND0, n)).is)
+			Known(a): y = known(a)
+			Dict:
+				let k = s.str_const(n)
+				y = Ex(e: s.e([r, n(k)], "dict_get($, $u)"), rep: Rep.V, is:)
+			_: s.fail("this kind of iterator result")
+		let e = s.conv(y, rep)
+		s.w([t, e], "$ = $;")
+		s.case_end(g)
+	s.cases_end(g)
+	return Ex(e: t, rep:, is:)
+fn prop_in_all(edit s: Em, a: Value, name: Name) -> Value: // what all of these together can have there
+	var is = none()
+	for i in 0..<s.an.many(a):
+		let o = s.an.at(a, i)
+		let at = s.an.prop(o, name)
+		let one = own_value(s.an.prop_is(o, at)) if at != NONE else s.an.objs[o].elem
+		is = s.an.join(is, one)
+		if at == NONE: is = is.with(UNDEF)
+	return is

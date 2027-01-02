@@ -1,0 +1,754 @@
+// The parser for expressions, and for patterns. `f(a, b)` can still become `f(a, b) => …`, `[a, b]` can become `[a, b] = …` and so on, so what turns out to be a pattern
+// is read as an expression first, and `to_pattern` makes a pattern of it once the => or = is there. TypeScript has more before its =>, so it is tried there: types.lsr.
+use functions
+use ir
+use jsx
+use lexer
+use regexp
+use statements
+use text
+use tree
+use types
+use words
+
+// ---- for all of the parser
+
+fn node(edit p: Parser, from: u32, what: What) -> N:    // it ends where the last token did
+	p.tree.nodes.add(Node(from:, to: max(from, p.now.last), what:))
+	return p.tree.nodes.len - 1
+fn list(edit p: Parser, base: u32) -> List:             // what the stack has from there on
+	let l = List(at: p.tree.kids.len, many: p.stack.len - base)
+	p.tree.kids.add_all(p.stack[base..<p.stack.len])
+	p.stack.cut(base)
+	return l
+fn unexpected(edit p: Parser): fail(edit p, p.now.from, "Something else has to stand here")
+fn eat(edit p: Parser, t: Tok) -> bool:                 // goes on if it is there
+	if p.now.tok != t: return false
+	next(edit p)
+	return true
+fn expect(edit p: Parser, t: Tok):
+	if p.now.tok != t: return unexpected(edit p)
+	next(edit p)
+record Here: now: Token, why: u32                       // for looking ahead over a few tokens. mark in types.lsr is for going back over all sorts of things
+fn here(p: Parser) -> Here: return Here(now: p.now, why: p.why.len)
+fn again(edit p: Parser, h: Here):                      // back there. What seemed wrong on the way comes up when it is its turn, or it was the inside of a template or a regex
+	p.now = h.now
+	p.why.cut(h.why)
+fn peek(edit p: Parser) -> Token:                       // the token behind the next one
+	let was = here(p)
+	next(edit p)
+	let then = p.now
+	again(edit p, was)
+	return then
+fn forbid(edit p: Parser, no: bool, why: u8[]):
+	if no: fail(edit p, p.now.from, why)
+
+// ---- names and patterns
+
+fn soften(edit p: Parser):                              // where nothing can wait, `await` is a name like others in a program that is no module
+	if p.script and p.now.tok == Tok.Await and not p.at.waits and not p.at.barred: p.now.tok = Tok.Name
+fn is_free(edit p: Parser) -> bool:                     // can the next token be the name of a variable?
+	soften(edit p)
+	if is_name(p.now.tok): return true
+	return p.at.ambient and is_word(p.now.tok) and u32(p.now.tok) >= u32(Tok.Await)
+fn name_here(edit p: Parser) -> Atom:                   // of a variable or a label
+	let a = p.now.atom
+	if is_free(edit p): next(edit p)
+	else: fail(edit p, p.now.from, "A name has to stand here, and no word that means something")
+	return a
+fn variable(edit p: Parser) -> Atom:                    // its name, where it is used
+	forbid(edit p, p.at.fixed and p.now.atom == word(Tok.Arguments) and is_name(p.now.tok), "There are no `arguments` in a field or static block of a class")
+	return name_here(edit p)
+fn binding(edit p: Parser) -> N:                        // the name of a new variable
+	let from = p.now.from
+	forbid(edit p, (p.now.atom == word(Tok.Eval) or p.now.atom == word(Tok.Arguments)) and is_word(p.now.tok) and not p.at.ambient, "No variable can be called `eval` or `arguments`")
+	let name = name_here(edit p)
+	return node(edit p, from, What.Bound(name))
+fn type_name(edit p: Parser) -> N:                      // that of a class, an interface, a parameter of a type
+	forbid(edit p, p.typed and p.now.atom == word(Tok.Undefined) and is_name(p.now.tok), "No type can be called `undefined`")
+	return binding(edit p)
+fn pattern(edit p: Parser) -> N:                        // what is declared: a name, [a, b] or {a, b}
+	let from = p.now.from
+	let base = p.stack.len
+	var rest = NONE
+	match p.now.tok:
+		LBracket:
+			next(edit p)
+			while p.now.tok != Tok.RBracket and rest == NONE and p.why.len == 0:
+				if p.now.tok == Tok.Comma: p.stack.add(node(edit p, p.now.from, What.Gap))
+				else if eat(edit p, Tok.Dots): rest = pattern(edit p)
+				else: p.stack.add(with_default(edit p))
+				if p.now.tok != Tok.RBracket and rest == NONE: expect(edit p, Tok.Comma)
+			expect(edit p, Tok.RBracket)
+			return node(edit p, from, What.ArrayPattern(items: list(edit p, base), rest:))
+		LBrace:
+			next(edit p)
+			while p.now.tok != Tok.RBrace and rest == NONE and p.why.len == 0:
+				if eat(edit p, Tok.Dots): rest = binding(edit p)
+				else: p.stack.add(pattern_part(edit p))
+				if p.now.tok != Tok.RBrace and rest == NONE: expect(edit p, Tok.Comma)
+			expect(edit p, Tok.RBrace)
+			return node(edit p, from, What.ObjectPattern(parts: list(edit p, base), rest:))
+		_: return binding(edit p)
+fn pattern_part(edit p: Parser) -> N:
+	let from = p.now.from
+	let named = is_free(edit p)
+	forbid(edit p, p.now.tok == Tok.Hash, "Only classes have private names")
+	let k = key(edit p)
+	if eat(edit p, Tok.Colon):
+		let value = with_default(edit p)
+		return node(edit p, from, What.Prop(access: Access.Plain, computed: k.computed, short: false, method: false, key: k.n, value:))
+	if not named:
+		unexpected(edit p)
+		return k.n
+	let name = key_name(p, k.n)
+	forbid(edit p, name == word(Tok.Eval) or name == word(Tok.Arguments), "No variable can be called `eval` or `arguments`")
+	let value = default_of(edit p, from, node(edit p, from, What.Bound(name)))
+	return node(edit p, from, What.Prop(access: Access.Plain, computed: false, short: true, method: false, key: k.n, value:))
+fn default_of(edit p: Parser, from: u32, target: N) -> N:
+	if not eat(edit p, Tok.Assign): return target
+	return node(edit p, from, What.Default(target:, value: one_inside(edit p)))
+fn with_default(edit p: Parser) -> N:
+	let from = p.now.from
+	let target = pattern(edit p)
+	return default_of(edit p, from, target)
+
+fn simple(edit p: Parser, n: N) -> N:                   // fails if this is nothing that can be set. Parentheses stay: `(a) = function() {}` gives no name, and no parameter has any
+	match p.tree.nodes[n].what:
+		Paren(of): simple(edit p, of)
+		Name(name):
+			if name == word(Tok.Eval) or name == word(Tok.Arguments): fail(edit p, p.tree.nodes[n].from, "`eval` and `arguments` can't be set")
+		Member, Index, Private: pass
+		Typed(of): simple(edit p, of)
+		NotNull(of): simple(edit p, of)
+		_: fail(edit p, p.tree.nodes[n].from, "This is nothing that can be set")
+	return n
+fn covered(edit p: Parser, n: N):                       // it has become a pattern
+	for i in 0..<p.covers.len:
+		if p.covers[p.covers.len - 1 - i] != n: continue
+		p.covers.remove(p.covers.len - 1 - i)
+		return
+fn to_pattern(edit p: Parser, n: N, new: bool) -> N:    // new: the variables are declared by it. Else something is set, which can also be a property
+	let x = p.tree.nodes[n]
+	match x.what:
+		Name(name):
+			simple(edit p, n)
+			if new: p.tree.nodes[n].what = What.Bound(name)
+		ArrayPattern(items, rest):                  // of an assignment. A parameter declares what is in it
+			if not new: return n
+			for i in items.at..<items.at + items.many: to_pattern(edit p, p.tree.kids[i], new)
+			if rest != NONE: to_pattern(edit p, rest, new)
+		ObjectPattern(parts, rest):
+			if not new: return n
+			for i in parts.at..<parts.at + parts.many: part_to_pattern(edit p, p.tree.kids[i], new)
+			if rest != NONE: to_pattern(edit p, rest, new)
+		Assign(left, right): p.tree.nodes[n].what = What.Default(target: to_pattern(edit p, left, new), value: right)
+		Default(target, value): p.tree.nodes[n].what = What.Default(target: to_pattern(edit p, target, new), value:)
+		Array(items):
+			let rest = rest_of(edit p, items, new, true)
+			let l = List(at: items.at, many: items.many if rest == NONE else items.many - 1)
+			for i in l.at..<l.at + l.many: p.tree.kids[i] = to_pattern(edit p, p.tree.kids[i], new)
+			p.tree.nodes[n].what = What.ArrayPattern(items: l, rest:)
+		Object(parts):
+			let rest = rest_of(edit p, parts, new, false)
+			let l = List(at: parts.at, many: parts.many if rest == NONE else parts.many - 1)
+			for i in l.at..<l.at + l.many: part_to_pattern(edit p, p.tree.kids[i], new)
+			p.tree.nodes[n].what = What.ObjectPattern(parts: l, rest:)
+		Bound, Gap: pass
+		_:
+			if new: fail(edit p, x.from, "This can't be a parameter")
+			return simple(edit p, n)
+	return n
+fn part_to_pattern(edit p: Parser, n: N, new: bool):
+	covered(edit p, n)
+	match p.tree.nodes[n].what:
+		Prop(access, computed, short, method, key, value):
+			covered(edit p, value)
+			if method or access != Access.Plain: return fail(edit p, p.tree.nodes[n].from, "A pattern can't have methods")
+			p.tree.nodes[n].what = What.Prop(access:, computed:, short:, method:, key:, value: to_pattern(edit p, value, new))
+		_: fail(edit p, p.tree.nodes[n].from, "Nothing can follow the `...` of a pattern")
+fn rest_of(edit p: Parser, all: List, new, array: bool) -> N: // what stands behind ... at the end of it
+	if all.many == 0: return NONE
+	let last = p.tree.kids[all.at + all.many - 1]
+	match p.tree.nodes[last].what:
+		Spread(of, comma):
+			if comma: fail(edit p, p.tree.nodes[last].from, "Nothing can follow the `...` of a pattern")
+			let to = to_pattern(edit p, of, new)
+			match p.tree.nodes[to].what:
+				ArrayPattern, ObjectPattern:
+					if not array: fail(edit p, p.tree.nodes[to].from, "The rest of an object needs a name")
+				Default: fail(edit p, p.tree.nodes[to].from, "The rest can't have a value of its own")
+				_: pass
+			return to
+		_: return NONE
+
+// ---- objects
+
+record Named: n: N, computed: bool, _: u8[3]
+fn key(edit p: Parser) -> Named:                        // the name of a property
+	let from = p.now.from
+	let atom = p.now.atom
+	match p.now.tok:
+		Str:
+			next(edit p)
+			return Named(n: node(edit p, from, What.Str(atom)), computed: false)
+		Num:
+			let x = p.now.num
+			next(edit p)
+			return Named(n: node(edit p, from, What.Num(x)), computed: false)
+		BigInt:
+			next(edit p)
+			return Named(n: node(edit p, from, What.BigInt(atom)), computed: false)
+		Hash:
+			next(edit p)
+			return Named(n: node(edit p, from, What.PrivateKey(atom)), computed: false)
+		LBracket:
+			next(edit p)
+			let n = one_inside(edit p)
+			expect(edit p, Tok.RBracket)
+			return Named(n:, computed: true)
+		_:
+			if not is_word(p.now.tok): unexpected(edit p)
+			else: next(edit p)
+			return Named(n: node(edit p, from, What.Key(atom)), computed: false)
+fn key_name(p: Parser, n: N) -> Atom:                   // of one that is written as a name or a string, or NONE
+	match p.tree.nodes[n].what:
+		Key(name): return name
+		Str(text): return text
+		_: return NONE
+fn ends_key(t: Tok) -> bool:                            // what stands before it is the name of a property, and no `get`, `async` or the like
+	match t:
+		Comma, Colon, LParen, RBrace, Assign, Semi, End, Lt, Quest, Not: return true
+		_: return false
+fn object(edit p: Parser) -> N:
+	let from = p.now.from
+	let base = p.stack.len
+	var proto = false
+	next(edit p)
+	while p.now.tok != Tok.RBrace and p.why.len == 0:
+		if p.now.tok == Tok.Dots: p.stack.add(spread(edit p, Tok.RBrace))
+		else:
+			let n = property(edit p)
+			p.stack.add(n)
+			match p.tree.nodes[n].what:
+				Prop(access, computed, short, method, key, _):
+					if not computed and not short and not method and access == Access.Plain and key_name(p, key) == word(Tok.Proto):
+						if proto: p.covers.add(n)
+						proto = true
+				_: pass
+			if p.now.tok != Tok.RBrace: expect(edit p, Tok.Comma)
+	expect(edit p, Tok.RBrace)
+	return node(edit p, from, What.Object(list(edit p, base)))
+fn spread(edit p: Parser, end: Tok) -> N:               // `...x` and the comma behind it, if there is one
+	let from = p.now.from
+	next(edit p)
+	let of = one_inside(edit p)
+	let n = node(edit p, from, What.Spread(of:, comma: p.now.tok == Tok.Comma))
+	if p.now.tok != end: expect(edit p, Tok.Comma)
+	return n
+fn property(edit p: Parser) -> N:
+	let from = p.now.from
+	var access = Access.Plain
+	var waits, starred = false
+	if p.now.tok == Tok.Async or p.now.tok == Tok.Get or p.now.tok == Tok.Set:
+		let then = peek(edit p)
+		if not ends_key(then.tok) and not (p.now.tok == Tok.Async and then.line):
+			if p.now.tok == Tok.Async: waits = true
+			else: access = Access.Get if p.now.tok == Tok.Get else Access.Set
+			next(edit p)
+	if access == Access.Plain: starred = eat(edit p, Tok.Mul)
+	let named = is_free(edit p)
+	let at = p.now
+	let k = key(edit p)
+	forbid(edit p, at.tok == Tok.Hash, "Only classes have private names")
+	if access != Access.Plain or waits or starred or p.now.tok == Tok.LParen or p.now.tok == Tok.Lt:
+		let value = method(edit p, access, waits, starred, false, true)
+		if p.tree.functions[p.tree.functions.len - 1].bodiless: unexpected(edit p)
+		return node(edit p, from, What.Prop(access:, computed: k.computed, short: false, method: access == Access.Plain, key: k.n, value:))
+	if named and p.now.tok != Tok.Colon:
+		forbid(edit p, p.at.fixed and at.atom == word(Tok.Arguments), "There are no `arguments` in a field or static block of a class")
+		let name = node(edit p, from, What.Name(at.atom))
+		let value = default_of(edit p, from, name)
+		if value != name: p.covers.add(value)
+		return node(edit p, from, What.Prop(access:, computed: false, short: true, method: false, key: k.n, value:))
+	expect(edit p, Tok.Colon)
+	return node(edit p, from, What.Prop(access:, computed: k.computed, short: false, method: false, key: k.n, value: one_inside(edit p)))
+
+// ---- operators
+
+fn binds(t: Tok) -> u32:                                // how tightly an operator binds, or 0 if it is none
+	match t:
+		Coalesce: return 1
+		OrOr: return 2
+		AndAnd: return 3
+		Or: return 4
+		Xor: return 5
+		And: return 6
+		Eq, Ne, SEq, SNe: return 7
+		Lt, Gt, Le, Ge, In, Instanceof, As, Satisfies: return 8
+		Shl, Shr, Ushr: return 9
+		Add, Sub: return 10
+		Mul, Div, Mod: return 11
+		Pow: return 12
+		_: return 0
+fn bin(t: Tok) -> Bin:                                  // what an operator does, also one with a = behind it
+	match t:
+		Or, OrAssign: return Bin.Or
+		Xor, XorAssign: return Bin.Xor
+		And, AndAssign: return Bin.And
+		Eq: return Bin.Eq
+		Ne: return Bin.Ne
+		SEq: return Bin.SEq
+		SNe: return Bin.SNe
+		Lt: return Bin.Lt
+		Gt: return Bin.Gt
+		Le: return Bin.Le
+		Ge: return Bin.Ge
+		In: return Bin.In
+		Instanceof: return Bin.InstOf
+		Shl, ShlAssign: return Bin.Shl
+		Shr, ShrAssign: return Bin.Shr
+		Ushr, UshrAssign: return Bin.Ushr
+		Sub, SubAssign: return Bin.Sub
+		Mul, MulAssign: return Bin.Mul
+		Div, DivAssign: return Bin.Div
+		Mod, ModAssign: return Bin.Mod
+		Pow, PowAssign: return Bin.Pow
+		_: return Bin.Add
+fn expression(edit p: Parser) -> N:                     // with commas
+	let from = p.now.from
+	let first = assignment(edit p)
+	if p.now.tok != Tok.Comma: return first
+	let base = p.stack.len
+	p.stack.add(first)
+	while eat(edit p, Tok.Comma): p.stack.add(assignment(edit p))
+	return node(edit p, from, What.Sequence(list(edit p, base)))
+fn inside(edit p: Parser) -> N:                         // the same between brackets of some sort, where `in` is an operator
+	let was = p.at.in_
+	p.at.in_ = true
+	let n = expression(edit p)
+	p.at.in_ = was
+	return n
+fn one_inside(edit p: Parser) -> N:                     // and that without commas
+	let was = p.at.in_
+	p.at.in_ = true
+	let n = assignment(edit p)
+	p.at.in_ = was
+	return n
+fn assignment(edit p: Parser) -> N:                     // without commas
+	let from = p.now.from
+	if p.now.tok == Tok.Yield and p.at.gives: return yields(edit p)
+	let between = p.at.between
+	if p.typed:
+		let n = typed_arrow(edit p)
+		if n != NONE: return n
+		p.at.between = false
+	p.start = from
+	let left = binary(edit p, 1)
+	if p.arrow == left: return left
+	match p.now.tok:
+		Quest:
+			next(edit p)
+			let was = p.at
+			p.at.in_ = true
+			p.at.between = true
+			let yes = assignment(edit p)
+			p.at.in_ = was.in_
+			p.at.between = between
+			expect(edit p, Tok.Colon)
+			let no = assignment(edit p)
+			return node(edit p, from, What.Cond(test: left, yes:, no:))
+		Assign:
+			let to = to_pattern(edit p, left, false) if is_open(p, left) else simple(edit p, left)
+			next(edit p)
+			let right = assignment(edit p)
+			return node(edit p, from, What.Assign(left: to, right:))
+		_: pass
+	if u32(p.now.tok) < u32(Tok.Assign) or u32(p.now.tok) > u32(Tok.PowAssign): return left
+	let t = p.now.tok
+	let to = simple(edit p, left)
+	next(edit p)
+	let right = assignment(edit p)
+	match t:
+		CoalesceAssign: return node(edit p, from, What.ChangeIf(how: Logic.Coalesce, left: to, right:))
+		OrOrAssign: return node(edit p, from, What.ChangeIf(how: Logic.Or, left: to, right:))
+		AndAndAssign: return node(edit p, from, What.ChangeIf(how: Logic.And, left: to, right:))
+		_: return node(edit p, from, What.Change(how: bin(t), left: to, right:))
+fn is_open(p: Parser, n: N) -> bool:                    // [a, b] or {a, b}, without parentheses around it
+	match p.tree.nodes[n].what:
+		Array, Object: return true
+		_: return false
+fn yields(edit p: Parser) -> N:
+	let from = p.now.from
+	forbid(edit p, p.at.params, "Nothing can be yielded in the parameters of a function")
+	p.at.gave = from + 1
+	next(edit p)
+	var all = false
+	var of = NONE
+	if not p.now.line:
+		all = eat(edit p, Tok.Mul)
+		match p.now.tok:
+			RParen, RBracket, RBrace, Comma, Semi, Colon, End, In:
+				if all: of = assignment(edit p)
+			_: of = assignment(edit p)
+	return node(edit p, from, What.Yield(of:, all:))
+fn binary(edit p: Parser, least: u32) -> N:             // operators that bind at least so tightly
+	let from = p.now.from
+	var left = NONE
+	var mixed: u32 = 0                              // 1: the last one was ??, and 2: it was && or ||. They can't stand side by side
+	if p.now.tok == Tok.Hash:
+		let name = p.now.atom
+		next(edit p)
+		if p.now.tok != Tok.In or not p.at.in_ or least > 8:
+			fail(edit p, from, "A private name alone can only stand before `in`")
+			return node(edit p, from, What.Null)
+		next(edit p)
+		let right = binary(edit p, 9)
+		left = node(edit p, from, What.HasPrivate(name:, right:))
+	else: left = unary(edit p)
+	if p.arrow == left: return left
+	while true:
+		let t = p.now.tok
+		let power = binds(t)
+		if power < least or power == 0: return left
+		if power == 8 and not is_operator(edit p, t): return left
+		next(edit p)
+		match t:
+			As, Satisfies:
+				left = node(edit p, from, What.Typed(cast(edit p, left)))
+				continue
+			Coalesce, OrOr, AndAnd:
+				let right = binary(edit p, power + 1)
+				let sort = 1 if t == Tok.Coalesce else 2
+				if mixed == 3 - sort or sort == 1 and is_and_or(p, right): fail(edit p, from, "`??` needs parentheses beside `&&` or `||`")
+				mixed = sort
+				left = node(edit p, from, What.Logical(how: Logic.Coalesce if t == Tok.Coalesce else (Logic.Or if t == Tok.OrOr else Logic.And), left:, right:))
+			_:
+				let right = binary(edit p, power if t == Tok.Pow else power + 1)
+				left = node(edit p, from, What.Binary(how: bin(t), left:, right:))
+fn is_operator(edit p: Parser, t: Tok) -> bool:
+	match t:
+		In: return p.at.in_
+		As, Satisfies: return p.typed and not p.now.line
+		_: return true
+fn is_and_or(p: Parser, n: N) -> bool:
+	let Logical(how, _, _) = p.tree.what(n) else: return false
+	return how != Logic.Coalesce
+fn unary(edit p: Parser) -> N:
+	soften(edit p)
+	let from = p.now.from
+	let t = p.now.tok
+	match t:
+		Not, Tilde, Add, Sub, Typeof, Void, Delete:
+			next(edit p)
+			let of = unary(edit p)
+			forbid(edit p, p.now.tok == Tok.Pow, "This needs parentheses before `**`")
+			match t:
+				Not: return node(edit p, from, What.Unary(how: Un.Not, of:))
+				Tilde: return node(edit p, from, What.Unary(how: Un.BitNot, of:))
+				Add: return node(edit p, from, What.Unary(how: Un.Plus, of:))
+				Sub: return node(edit p, from, What.Unary(how: Un.Neg, of:))
+				Typeof: return node(edit p, from, What.Unary(how: Un.Typeof, of:))
+				Void: return node(edit p, from, What.Void(of))
+				_:
+					match p.tree.nodes[untyped(p.tree, of)].what:
+						Name: fail(edit p, from, "A variable can't be deleted")
+						Private: fail(edit p, from, "A private field can't be deleted")
+						Chain(all):
+							if ends_private(p, all): fail(edit p, from, "A private field can't be deleted")
+						_: pass
+					return node(edit p, from, What.Delete(of))
+		Inc, Dec:
+			next(edit p)
+			let of = simple(edit p, unary(edit p))
+			return node(edit p, from, What.Update(add: t == Tok.Inc, before: true, of:))
+		Await:
+			if p.at.ambient: pass
+			else:
+				forbid(edit p, not p.at.waits, "`await` can only stand in asynchronous functions and outside of functions")
+				forbid(edit p, p.at.params, "Nothing can be awaited in the parameters of a function")
+				p.at.waited = from + 1
+				next(edit p)
+				let of = unary(edit p)
+				forbid(edit p, p.now.tok == Tok.Pow, "This needs parentheses before `**`")
+				return node(edit p, from, What.Await(of))
+		Lt:
+			if p.jsx: return element(edit p)
+			if p.typed: return assertion(edit p)
+		_: pass
+	let x = left_side(edit p)
+	if p.arrow == x or p.now.line: return x
+	if p.now.tok != Tok.Inc and p.now.tok != Tok.Dec: return x
+	let of = simple(edit p, x)
+	let add = p.now.tok == Tok.Inc
+	next(edit p)
+	return node(edit p, from, What.Update(add:, before: false, of:))
+fn ends_private(p: Parser, n: N) -> bool:
+	match p.tree.nodes[n].what:
+		Private: return true
+		_: return false
+
+// ---- calls and members
+
+fn left_side(edit p: Parser) -> N:
+	let from = p.now.from
+	let x = primary(edit p)
+	if p.arrow == x: return x
+	return behind(edit p, x, from, true)
+fn behind(edit p: Parser, first: N, from: u32, calls: bool) -> N: // everything like .b, [c] and (d) that follows. Without calls it is what stands behind `new`
+	var x = first
+	var chain = false
+	while true:
+		var optional = false
+		if p.now.tok == Tok.QuestDot:
+			forbid(edit p, not calls, "`?.` can't stand behind `new`")
+			next(edit p)
+			optional = true
+			chain = true
+			forbid(edit p, p.now.tok == Tok.Template, "A template can't stand behind `?.`")
+		match p.now.tok:
+			Dot:
+				if optional: unexpected(edit p)
+				next(edit p)
+				x = member(edit p, x, from, false)
+			LBracket:
+				next(edit p)
+				let at = inside(edit p)
+				expect(edit p, Tok.RBracket)
+				x = node(edit p, from, What.Index(of: x, at:, optional:))
+			LParen:
+				if not calls: break
+				let args = arguments(edit p)
+				x = node(edit p, from, What.Call(callee: x, args:, optional:))
+			Template:
+				forbid(edit p, chain, "A template can't stand behind `?.`")
+				let t = template(edit p, true)
+				x = node(edit p, from, What.Tagged(tag: x, template: t))
+			Not:
+				if not p.typed or p.now.line or optional: break
+				next(edit p)
+				x = node(edit p, from, What.NotNull(x))
+			Lt, Shl:
+				if not p.typed or not type_arguments(edit p):
+					if optional: unexpected(edit p)
+					break
+				if p.now.tok != Tok.LParen and p.now.tok != Tok.Template: x = node(edit p, from, What.Typed(x))
+				else if optional:
+					let args = arguments(edit p)
+					x = node(edit p, from, What.Call(callee: x, args:, optional:))
+			_:
+				if not optional: break
+				x = member(edit p, x, from, true)
+	return node(edit p, from, What.Chain(x)) if chain else x
+fn member(edit p: Parser, of: N, from: u32, optional: bool) -> N: // the name behind a dot
+	let name = p.now.atom
+	if p.now.tok == Tok.Hash:
+		match p.tree.nodes[of].what:
+			Super: fail(edit p, p.now.from, "`super` has no private names")
+			_: pass
+		next(edit p)
+		return node(edit p, from, What.Private(of:, name:, optional:))
+	if is_word(p.now.tok): next(edit p)
+	else: unexpected(edit p)
+	return node(edit p, from, What.Member(of:, name:, optional:))
+fn arguments(edit p: Parser) -> List:
+	let base = p.stack.len
+	let was = p.at.in_
+	p.at.in_ = true
+	expect(edit p, Tok.LParen)
+	while p.now.tok != Tok.RParen and p.why.len == 0:
+		if p.now.tok == Tok.Dots: p.stack.add(spread(edit p, Tok.RParen))
+		else:
+			p.stack.add(assignment(edit p))
+			if p.now.tok != Tok.RParen: expect(edit p, Tok.Comma)
+	expect(edit p, Tok.RParen)
+	p.at.in_ = was
+	return list(edit p, base)
+fn template(edit p: Parser, tagged: bool) -> N:         // a tagged one may have escapes that aren't valid
+	let from = p.now.from
+	let texts = p.stack.len
+	while p.why.len == 0:                           // both the texts and the values are on the stack, by turns
+		let at = p.now.to
+		let last = piece(edit p)
+		if p.now.atom == NONE and not tagged: fail(edit p, at, "Invalid escape in a template")
+		p.now.last = p.now.to
+		p.stack.add(node(edit p, at, What.Text(cooked: p.now.atom, raw: p.now.raw)))
+		next(edit p)
+		if last: break
+		p.stack.add(inside(edit p))
+		if p.now.tok != Tok.RBrace: unexpected(edit p)
+	let many = (p.stack.len - texts + 1) / 2
+	let l = List(at: p.tree.kids.len, many:)
+	for i in 0..<many: p.tree.kids.add(p.stack[texts + i * 2])
+	for i in 1..<many: p.tree.kids.add(p.stack[texts + i * 2 - 1])
+	p.stack.cut(texts)
+	return node(edit p, from, What.Template(texts: l, values: List(at: l.at + many, many: many - min(many, 1))))
+fn news(edit p: Parser) -> N:
+	let from = p.now.from
+	next(edit p)
+	if eat(edit p, Tok.Dot):
+		forbid(edit p, not p.at.new_target, "`new.target` can only stand in functions")
+		expect(edit p, Tok.Target)
+		return node(edit p, from, What.NewTarget)
+	forbid(edit p, p.now.tok == Tok.Import and peek(edit p).tok != Tok.Dot, "`import()` can't stand behind `new`")
+	let at = p.now.from
+	let first = news(edit p) if p.now.tok == Tok.New else primary(edit p)
+	match p.tree.nodes[first].what:
+		Import: fail(edit p, at, "`import()` can't stand behind `new`")
+		_: pass
+	let callee = behind(edit p, first, at, false)
+	let args = arguments(edit p) if p.now.tok == Tok.LParen else List(at: 0, many: 0)
+	return node(edit p, from, What.New(callee:, args:))
+fn imports(edit p: Parser) -> N:                        // import(x), import.meta
+	let from = p.now.from
+	var how = Import.Plain
+	next(edit p)
+	if eat(edit p, Tok.Dot):
+		match p.now.tok:
+			Meta:
+				next(edit p)
+				return node(edit p, from, What.ImportMeta)
+			Source: how = Import.Source
+			Defer: how = Import.Defer
+			_: unexpected(edit p)
+		next(edit p)
+	let args = arguments(edit p)
+	forbid(edit p, args.many == 0 or args.many > 2, "`import()` takes a name and maybe options")
+	for i in args.at..<args.at + args.many:
+		match p.tree.nodes[p.tree.kids[i]].what:
+			Spread: fail(edit p, from, "`import()` can't take `...`")
+			_: pass
+	return node(edit p, from, What.Import(how:, args:))
+fn supers(edit p: Parser) -> N:
+	let from = p.now.from
+	next(edit p)
+	match p.now.tok:
+		LParen: forbid(edit p, not p.at.heir, "`super()` can only stand in the constructor of a class with a parent")
+		Dot, LBracket: forbid(edit p, not p.at.home, "`super` can only stand in methods")
+		_: unexpected(edit p)
+	return node(edit p, from, What.Super)
+
+fn primary(edit p: Parser) -> N:
+	let from = p.now.from
+	let atom = p.now.atom
+	match p.now.tok:
+		Num:
+			let x = p.now.num
+			next(edit p)
+			return node(edit p, from, What.Num(x))
+		Str:
+			next(edit p)
+			return node(edit p, from, What.Str(atom))
+		BigInt:
+			next(edit p)
+			return node(edit p, from, What.BigInt(atom))
+		Template: return template(edit p, false)
+		True, False:
+			let is = p.now.tok == Tok.True
+			next(edit p)
+			return node(edit p, from, What.Bool(is))
+		Null:
+			next(edit p)
+			return node(edit p, from, What.Null)
+		This:
+			next(edit p)
+			return node(edit p, from, What.This)
+		LParen: return group(edit p)
+		LBracket: return array(edit p)
+		LBrace: return object(edit p)
+		Function: return function(edit p, Sort.Expression, false)
+		Class: return class(edit p, false, p.marks.len)
+		At:
+			let marks = p.marks.len
+			decorators(edit p)
+			return decorated(edit p, false, from, marks)
+		New: return news(edit p)
+		Super: return supers(edit p)
+		Import: return imports(edit p)
+		Div, DivAssign:
+			regex(edit p)
+			let what = What.Regex(text: p.now.atom, flags: p.now.raw)
+			let at = p.now.to
+			if p.why.len == 0: check_regex(edit p, from + 1)
+			next(edit p)
+			return node(edit p, from, what)
+		Async: return async(edit p)
+		_: pass
+	let name = variable(edit p)
+	if p.now.tok == Tok.Arrow and not p.now.line and p.start == from:
+		forbid(edit p, name == word(Tok.Eval) or name == word(Tok.Arguments), "No variable can be called `eval` or `arguments`")
+		p.stack.add(node(edit p, from, What.Bound(name)))
+		return arrow(edit p, from, p.stack.len - 1, NONE, false)
+	return node(edit p, from, What.Name(name))
+fn array(edit p: Parser) -> N:
+	let from = p.now.from
+	let base = p.stack.len
+	let was = p.at.in_
+	p.at.in_ = true
+	next(edit p)
+	while p.now.tok != Tok.RBracket and p.why.len == 0:
+		match p.now.tok:
+			Comma:
+				p.stack.add(node(edit p, p.now.from, What.Gap))
+				next(edit p)
+			Dots: p.stack.add(spread(edit p, Tok.RBracket))
+			_:
+				p.stack.add(assignment(edit p))
+				if p.now.tok != Tok.RBracket: expect(edit p, Tok.Comma)
+	expect(edit p, Tok.RBracket)
+	p.at.in_ = was
+	return node(edit p, from, What.Array(list(edit p, base)))
+fn group(edit p: Parser) -> N:                          // what stands in parentheses, or the parameters of an arrow function
+	let from = p.now.from
+	let base = p.stack.len
+	let may = p.start == from
+	let was = p.at.in_
+	var rest = NONE
+	var comma = false                               // the last thing before the ), which only parameters can have
+	p.at.in_ = true
+	next(edit p)
+	while p.now.tok != Tok.RParen and rest == NONE and p.why.len == 0:
+		if eat(edit p, Tok.Dots): rest = pattern(edit p)
+		else:
+			p.stack.add(assignment(edit p))
+			comma = p.now.tok == Tok.Comma
+			if p.now.tok != Tok.RParen: expect(edit p, Tok.Comma)
+	let end = p.now.from
+	expect(edit p, Tok.RParen)
+	p.at.in_ = was
+	if p.now.tok == Tok.Arrow and may and not p.now.line: return arrow(edit p, from, base, rest, false)
+	if rest != NONE or comma or p.stack.len == base: fail(edit p, end, "Only the parameters of a function can end like this")
+	if p.stack.len == base + 1:
+		let of = p.stack.pop()
+		return node(edit p, from, What.Paren(of))
+	let first = p.tree.nodes[p.stack[base]].from if p.stack.len > base else from
+	let last = p.tree.nodes[p.stack[p.stack.len - 1]].to if p.stack.len > base else from
+	let of = node(edit p, first, What.Sequence(list(edit p, base)))
+	p.tree.nodes[of].to = max(first, last)
+	return node(edit p, from, What.Paren(of))
+fn async(edit p: Parser) -> N:                          // a name, or what starts an asynchronous function
+	let from = p.now.from
+	let may = p.start == from
+	next(edit p)
+	if not p.now.line:
+		if p.now.tok == Tok.Function:
+			let f = function(edit p, Sort.Expression, true)
+			p.tree.nodes[f].from = from
+			return f
+		soften(edit p)
+		if may and is_name(p.now.tok) and peek(edit p).tok == Tok.Arrow:
+			p.stack.add(binding(edit p))
+			return arrow(edit p, from, p.stack.len - 1, NONE, true)
+	let name = node(edit p, from, What.Name(word(Tok.Async)))
+	if p.now.tok == Tok.Arrow and not p.now.line and may:
+		p.tree.nodes[name].what = What.Bound(word(Tok.Async))
+		p.stack.add(name)
+		return arrow(edit p, from, p.stack.len - 1, NONE, false)
+	if p.now.tok != Tok.LParen or p.now.line or not may: return name
+	let args = arguments(edit p)
+	if p.now.tok != Tok.Arrow or p.now.line: return node(edit p, from, What.Call(callee: name, args:, optional: false))
+	let rest = rest_of(edit p, args, true, true)
+	let base = p.stack.len
+	p.stack.add_all(p.tree.kids[args.at..+(args.many if rest == NONE else args.many - 1)])
+	return arrow(edit p, from, base, rest, true)
+

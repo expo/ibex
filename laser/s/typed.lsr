@@ -1,0 +1,1362 @@
+// ArrayBuffer, the typed arrays and DataView. What turns text into bytes and back is in codes.lsr.
+//
+// A typed array has two forms. What the interpreter makes is a view of a buffer (struct View in vm.h), whose elements can also lie right behind
+// it, and then it has no buffer until somebody asks. Compiled programs have kinds of their own (struct Ta in rt.h, `mine` in Kind): they have
+// no properties, and `pad` stands in the place of the buffer. Both say in the same places how many elements there are, where, and what stands
+// behind that. So nearly everything here is the same for both. Where the memory has been given away, the elements lie at 0 and there are none.
+//
+// Whatever runs the program can take the memory away, and can give the array its other form. So after such a call `led_if` says where the
+// array is now, and place and length are read again.
+use cage
+use heap
+use dict
+use props
+use loop
+use names
+use runtime
+use objects as o
+use world as realm
+use sort
+use build
+use big
+use numbers
+use kept
+held self, at, order, x, f, with, on, from, to, start, count, how, y, z, o    // whoever calls a built-in function holds what it is handed
+
+record View: hdr, len, data, buf, props, pad: u32       // struct View in vm.h. `props`: a dictionary with what it has of its own, or 0
+record Buffer: hdr, len, data, owner, props, view: u32  // struct Buf there. `owner`: whose memory it is, if not its own. `view`: the only view of it, or NONE for several
+const MOST: u64 = 0xe0000000                            // bytes
+const INT8 = 0                                          // what the elements are
+const CLAMPED = 2
+const INT32 = 5
+const UINT32 = 6
+const FLOAT32 = 7
+const FLOAT64 = 8
+const BIG64 = 9
+const BIGU64 = 10
+const HALF = 11
+const NO_KIND = 12
+
+inline fn kind_in(m: Cage, r: u32) -> plain u32: return u32(m.kinds[low(m.h, r, 0) & 0xfffff].sub)
+inline fn mine(m: Cage, r: u32) -> bool: return m.kinds[low(m.h, r, 0) & 0xfffff].mine != 0
+inline fn holds_big(t: u32) -> bool: return t -% BIG64 < 2
+inline fn data_of(m: Cage, r: u32) -> plain u32: return low(m.h, r, 1)      // of a buffer, a typed array or a DataView. 0: it is gone
+inline fn has_own(m: Cage, r: u32) -> bool: return not mine(m, r) and low(m.h, r, 2) != 0       // whether a typed array may have properties or another prototype
+inline fn broken(m: Cage) -> bool:
+	read run = m.h.b[RUN..+248] as Run
+	return run.broken != 0
+inline fn typed(edit m: Cage, x: u64) -> u32:           // where the typed array is, or 0 if it is none
+	if is_obj(x) and is_typed(m, ref(x)): return ref(x)
+	return typed_elsewhere(edit m, x)
+inline fn is_typed(m: Cage, r: u32) -> bool: return m.kinds[low(m.h, r, 0) & 0xfffff].what == K_TA
+fn typed_elsewhere(edit m: Cage, x: u64) -> u32:
+	ships
+	let r = body(edit m, x)
+	return r if r != 0 and is_typed(m, r) else 0
+
+// ---- failures
+
+inline fn thrown(_: Thrown) -> u64: return UNDEFINED         // for a door, whose result nobody looks at then
+fn add_kind(edit out: u8[+], t: u32):
+	match t:
+		0: out.add_all("Int8")
+		1: out.add_all("Uint8")
+		2: out.add_all("Uint8Clamped")
+		3: out.add_all("Int16")
+		4: out.add_all("Uint16")
+		5: out.add_all("Int32")
+		6: out.add_all("Uint32")
+		7: out.add_all("Float32")
+		8: out.add_all("Float64")
+		9: out.add_all("BigInt64")
+		10: out.add_all("BigUint64")
+		_: out.add_all("Float16")
+fn fail_named(edit m: Cage, before: u8[], t: u32, after: u8[]) -> Thrown:   // with the name of a constructor in the middle
+	ships
+	var s: u8[+]
+	s.add_all(before)
+	add_kind(edit s, t)
+	s.add_all("Array")
+	s.add_all(after)
+	return fail(edit m, s)
+fn fail_count(edit m: Cage, before: u8[], x: u64, after: u8[]) -> Thrown:   // with a number
+	ships
+	return fail_at(edit m, before, raw(rounded(x)), after)
+fn gone(edit m: Cage, what: u8[]) -> Thrown:
+	ships
+	var s: u8[+]
+	s.add_all("TypeError: Cannot perform ")
+	s.add_all(what)
+	s.add_all(" on a detached ArrayBuffer")
+	return fail(edit m, s)
+fn gone_here(edit m: Cage) -> Thrown:                   // in the method that was called last
+	ships
+	var s: u8[+]
+	s.add_all("%TypedArray%.prototype.")
+	running(m, edit s)
+	return gone(edit m, s)
+fn no_typed(edit m: Cage) -> Thrown: return fail(edit m, "TypeError: this is not a typed array.")
+fn mixed(edit m: Cage) -> Thrown: return fail(edit m, "TypeError: Cannot mix BigInt and other types, use explicit conversions")
+fn out_of_bounds(edit m: Cage) -> Thrown: return fail(edit m, "RangeError: offset is out of bounds")
+fn wrong_self(edit m: Cage, what: u8[], self: u64) -> Thrown:
+	ships
+	var s: u8[+]
+	s.add_all("TypeError: Method ")
+	s.add_all(what)
+	s.add_all(".prototype.")
+	running(m, edit s)
+	s.add_all(" called on incompatible receiver ")
+	return fail_at(edit m, s, self, "")
+fn not_a_function(edit m: Cage, f: u64) -> u64: return thrown(fail_kind(edit m, "TypeError: ", f, " is not a function"))
+
+// For the methods, which want one that still has its memory.
+inline fn this_typed(edit m: Cage, self: u64) -> u32 or Thrown:
+	let r = typed(edit m, self)
+	if r == 0: return no_typed(edit m)
+	if data_of(m, r) == 0: return gone_here(edit m)
+	return r
+inline fn this_buffer(edit m: Cage, self: u64) -> u32 or Thrown:
+	let r = at_of(self)
+	if not is_obj(self) or low(m.h, r, 0) != G_BUF: return wrong_self(edit m, "ArrayBuffer", self)
+	return r
+inline fn this_view(edit m: Cage, self: u64) -> u32 or Thrown:
+	let r = at_of(self)
+	if not is_obj(self) or low(m.h, r, 0) != G_VIEW: return wrong_self(edit m, "DataView", self)
+	return r
+
+// ---- numbers as arguments
+
+inline fn to_index(edit m: Cage, x: u64, before, after: u8[]) -> plain u64 or Thrown:       // ToIndex, and what to say if it is none: x stands behind a space
+	let i = whole(of_bits(x))                           // what isn't a number is a NaN, and equal to nothing
+	if rounded(i) == of_bits(x) and i >= 0 and i < 1 << 53: return i as u64
+	return index_slowly(edit m, x, before, after)
+fn index_slowly(edit m: Cage, x: u64, before, after: u8[]) -> plain u64 or Thrown:
+	ships
+	if x == UNDEFINED: return 0
+	let d = try to_whole(edit m, x)
+	if d < 0 or d > 9007199254740991.0: return no_index(edit m, before, x, after)
+	return u64(whole(d))
+fn no_index(edit m: Cage, before: u8[], x: u64, after: u8[]) -> Thrown:
+	ships
+	return fail_at(edit m, before, x, after) if before[before.len - 1] == ' ' else fail(edit m, before)
+inline fn place(edit m: Cage, x: u64, plain len, plain none: u32) -> plain u32 or Thrown:     // a place in something so long, counted from the end if it is negative
+	if x == UNDEFINED: return none
+	let i = whole(of_bits(x))
+	if rounded(i) == of_bits(x): return clipped(i, len)
+	return clipped(whole(try to_whole(edit m, x)), len)
+inline fn clipped(i: i64, plain len: u32) -> plain u32: return u32(max(i +% i64(len), 0) if i < 0 else min(i, i64(len)))
+
+// ---- elements. On their way they are 64 bits: those of a number as an f64, or those of a big integer. So nobody has to hold them.
+
+inline fn get_raw(h: Heap, t, data, i: u32) -> plain u64:
+	match t:
+		BIG64, BIGU64: return word(h, data, i)
+		HALF: return bits(f64(of_bits16(h.b[data +% i *% 2..+2] as u16)))
+		_: return element(h, G_TA0 +% t, data, i)
+inline fn put_raw(edit h: Heap, t, data, i: u32, x: u64):
+	match t:
+		CLAMPED: h.b[data +% i] = clamped(of_bits(x))
+		BIG64, BIGU64: h.b[data +% i *% 8..+8] as u64 = x
+		HALF: h.b[data +% i *% 2..+2] as u16 = halved(of_bits(x))
+		_: store(edit h, G_TA0 +% (0 if t == 1 else t), data, i, of_bits(x))
+inline fn clamped(x: f64) -> u8: return u8(whole(nearest(min(max_number(x, 0), 255))))
+inline fn halved(x: f64) -> u16: return bits16(f32(js_f16round_num(x)))         // rounded once: what comes out is exact as an f32
+inline fn as_value(edit m: Cage, t: u32, x: u64) -> u64:
+	if not holds_big(t): return x
+	return s_big_from_i64(edit m, x as i64) if t == BIG64 else s_big_from_u64(edit m, x)
+inline fn value_in(edit m: Cage, r, t, i: u32) -> u64:  // element i as a program sees it, and undefined behind the end
+	if i >= count_of(m, r): return UNDEFINED
+	return as_value(edit m, t, get_raw(m.h, t, data_of(m, r), i))
+inline fn taken(edit m: Cage, plain t: u32, x: u64) -> plain u64 or Thrown:       // what a program puts there: ToNumber or ToBigInt
+	if holds_big(t): return big_bits(edit m, x)
+	return raw(try number_of(edit m, x))
+fn big_bits(edit m: Cage, x: u64) -> plain u64 or Thrown:
+	let y = try to_big_val(edit m, x)
+	return s_big_u64(m, ref(y))
+
+// ---- many elements at once
+
+inline fn move_over(edit h: Heap, to, from: u32, n: u64): h.b[u64(to)..+n] = h.b[u64(from)..+n]      // becomes memmove, so the two may lie over each other
+
+// From one kind to another it goes by way of f64, which has room for each number of all of them: a block at a time, so that both halves are plain loops.
+const BLOCK = 256
+inline fn widened(edit to: f64[], xs: T[]):
+	for x, i in xs: to[i] = f64(x)
+fn lift(h: Heap, t, data, n: u32, edit to: f64[BLOCK]):
+	needs n <= BLOCK
+	let p = u64(data)
+	let k = u64(n)
+	match t:
+		0: widened(edit to[0..<n], h.b[p..+k] as i8[])
+		1, 2: widened(edit to[0..<n], h.b[p..+k])
+		3: widened(edit to[0..<n], h.b[p..+k * 2] as i16[])
+		4: widened(edit to[0..<n], h.b[p..+k * 2] as u16[])
+		5: widened(edit to[0..<n], h.b[p..+k * 4] as i32[])
+		6: widened(edit to[0..<n], h.b[p..+k * 4] as u32[])
+		7: widened(edit to[0..<n], h.b[p..+k * 4] as f32[])
+		8: widened(edit to[0..<n], h.b[p..+k * 8] as f64[])
+		_:
+			for i in 0..<n: to[i] = of_bits(get_raw(h, HALF, data, i))
+fn lower(edit h: Heap, t, data: u32, xs: f64[]):
+	let p = u64(data)
+	match t:
+		0, 1:
+			for x, i in xs: h.b[p + u64(i)] = u8(plain(js_i32(x)) & 255)
+		2:
+			for x, i in xs: h.b[p + u64(i)] = clamped(x)
+		3, 4:
+			for x, i in xs: h.b[p + u64(i) * 2..+2] as u16 = u16(plain(js_i32(x)) & 0xffff)
+		5, 6:
+			for x, i in xs: h.b[p + u64(i) * 4..+4] as i32 = js_i32(x)
+		7:
+			for x, i in xs: h.b[p + u64(i) * 4..+4] as f32 = f32(x)
+		8:
+			for x, i in xs: h.b[p + u64(i) * 8..+8] as f64 = x
+		_:
+			for x, i in xs: h.b[p + u64(i) * 2..+2] as u16 = halved(x)
+inline fn same_bits(t, s: u32) -> bool:                 // whether an element of kind s is the same bytes as one of kind t
+	if t == s: return true
+	return TA_SHIFT[t] == TA_SHIFT[s] and (t < FLOAT32 and s < FLOAT32 and not (t == CLAMPED and s == INT8) or holds_big(t) and holds_big(s))
+// n elements of kind s, as kind t. Either both hold big integers or neither does. The two may lie over each other.
+fn convert(edit m: Cage, t, to, s, from, n: u32):
+	needs t < 12 and s < 12
+	let much = u64(n) <<% TA_SHIFT[s]
+	if same_bits(t, s): return move_over(edit m.h, to, from, much)
+	var at = from
+	if u64(to) < u64(from) + much and u64(from) < u64(to) + (u64(n) <<% TA_SHIFT[t]):
+		at = room(edit m, up8(much))
+		move_over(edit m.h, at, from, much)
+	var some: f64[BLOCK] = unset
+	var i = 0
+	while i < n:
+		let k = min(n - i, BLOCK)
+		lift(m.h, s, at +% (i <<% TA_SHIFT[s]), k, edit some)
+		lower(edit m.h, t, to +% (i <<% TA_SHIFT[t]), some[0..<k])
+		i += k
+
+fn all_numbers(h: Heap, data, n: u32) -> bool:
+	var i = 0
+	while i < n:
+		let k = min(n - i, 512)
+		var odd: u32 = 0
+		for x in h.b[u64(data) + u64(i) * 8..+u64(k) * 8] as u64[]: odd |= u32(x >= TAGR)
+		if odd != 0: return false
+		i += k
+	return true
+// A list that has nothing but numbers, as elements of one of the kinds above. NO_KIND if it isn't as simple.
+record Numbers: plain kind, plain data, plain n: u32
+fn numbers_of(edit m: Cage, x: u64) -> Numbers:
+	let none = Numbers(kind: NO_KIND, data: 0, n: 0)
+	if not thing(x): return none
+	let r = led_if(edit m, ref(x))
+	if r == 0: return none
+	let h = low(m.h, r, 0)
+	read k = m.kinds[h & 0xfffff]
+	if k.what == K_TA and not holds_big(k.sub): return Numbers(kind: k.sub, data: data_of(m, r), n: count_of(m, r))
+	if h != G_ARR and (k.what != K_ARR or k.mine == 0 or k.flat -% 1 >= 32): return none
+	let n = count_of(m, r)
+	let data = high_of(m.h, r, 1)
+	let how = M_V if h == G_ARR else u32(k.flat) -% 1
+	match how:
+		M_I32: return Numbers(kind: INT32, data:, n:)
+		M_U32: return Numbers(kind: UINT32, data:, n:)
+		M_D: return Numbers(kind: FLOAT64, data:, n:)
+		M_V: return Numbers(kind: FLOAT64, data:, n:) if all_numbers(m.h, data, n) else none
+		_: return none
+const M_V = 8
+
+// ---- making them
+
+inline fn space(edit m: Cage, size: u64, zeros: bool) -> u32:         // `zeros`: or else whoever asks writes all but the last word
+	if zeros or size <= 8192: return room(edit m, size)
+	let r = s_more(edit m, size, false)
+	set(edit m.h, r +% u32(size - 8), 0)
+	return r
+// In the form that compiled programs know, if there is one.
+inline fn own_form(m: Cage, t, proto: u32) -> u32:
+	let h = m.h.b[realm_KINDS_OF +% t *% 4..+4] as u32
+	return h if h != 0 and proto == built(m.h, I_TA0 +% t) and not broken(m) else 0
+fn make(edit m: Cage, t: u32, n: u64, proto: u32, zeros: bool) -> u32 or Thrown:
+	needs t < 12
+	let much = n <<% TA_SHIFT[t]
+	if much > MOST: return fail_count(edit m, "RangeError: Invalid typed array length: ", n, "")
+	let own = own_form(m, t, proto)
+	let head: u32 = 16 if own != 0 else 24
+	let r = space(edit m, u64(head) + up8(much), zeros)
+	set(edit m.h, r, n <<% 32 | u64(own if own != 0 else G_TA0 +% t))
+	set(edit m.h, r +% 8, u64(r +% head))
+	if own == 0:
+		set(edit m.h, r +% 16, 0)
+		if proto != built(m.h, I_TA0 +% t): give_proto(edit m, r, proto)
+	return r
+inline fn make_usual(edit m: Cage, t: u32, n: u64, zeros: bool) -> u32 or Thrown: return make(edit m, t, n, built(m.h, I_TA0 +% t), zeros)
+pub fn s_ta_make(edit m: Cage, t: u32, n: u64, proto: u32) -> u32:
+	let r = make(edit m, t, n, proto, true) else: return 0
+	return r
+fn make_buffer(edit m: Cage, n: u64, proto: u32, zeros: bool) -> u32 or Thrown:
+	if n > MOST: return fail(edit m, "RangeError: Array buffer allocation failed")
+	let r = space(edit m, 24 + up8(n), zeros)
+	m.h.b[r..+24] as Buffer = Buffer(hdr: G_BUF, len: u32(n), data: r +% 24, owner: 0, props: 0, view: 0)
+	if proto != built(m.h, I_BUFFER): give_proto(edit m, r, proto)
+	return r
+
+// The buffer behind a typed array. One that has its own memory gets a buffer that stands for it. In the form that compiled programs know,
+// `pad` is the buffer, or the array that the memory belongs to as long as nobody has asked for a buffer. Such parts are not counted, so there
+// can always be more views than the one.
+pub fn s_buf_of(edit m: Cage, r: u32) -> u32:
+	let o = high_of(m.h, r, 1)
+	let own = mine(m, r)
+	if o != 0 and (not own or low(m.h, o, 0) == G_BUF): return o
+	var b: u32
+	if o != 0: b = s_buf_of(edit m, led_if(edit m, o))
+	else:
+		b = room(edit m, 24)
+		let n = count_of(m, r) <<% TA_SHIFT[kind_in(m, r)]
+		m.h.b[b..+24] as Buffer = Buffer(hdr: G_BUF, len: n, data: data_of(m, r), owner: r, props: 0, view: r)
+	if own: m.h.b[b +% 20..+4] as u32 = NONE
+	m.h.b[r +% 12..+4] as u32 = b
+	return b
+pub fn s_more_views(edit m: Cage, b: u32):              // there is one more view of a buffer, if this is one
+	if low(m.h, b, 0) == G_BUF: m.h.b[b +% 20..+4] as u32 = NONE
+// While something is collected: the memory of what `lost` is has gone to somebody else.
+pub fn s_lost_view(edit m: Cage, r, lost: u32):
+	var o = high_of(m.h, r, 1)
+	if o != 0 and o != lost and low(m.h, o, 0) != G_BUF:
+		o = led_if(edit m, o)
+		o = high_of(m.h, o, 1)
+	if o == lost:
+		if high_of(m.h, r, 0) != 0: m.gc.found += 1
+		m.h.b[r +% 4..+8] as u64 = 0
+// `hdr`: G_VIEW, or G_TA0 and the kind
+fn view_on(edit m: Cage, hdr, b, from, n, proto: u32) -> u32:
+	let own = 0 if hdr == G_VIEW else own_form(m, hdr -% G_TA0, proto)
+	let r = room(edit m, 16 if own != 0 else 24)
+	let data = data_of(m, b) +% from
+	set(edit m.h, r, u64(n) << 32 | u64(own if own != 0 else hdr))
+	set(edit m.h, r +% 8, u64(b) << 32 | u64(data))
+	m.h.b[b +% 20..+4] as u32 = NONE if high_of(m.h, b, 2) != 0 else r
+	if own == 0 and proto != built(m.h, I_VIEW if hdr == G_VIEW else I_TA0 +% (hdr -% G_TA0)): give_proto(edit m, r, proto)
+	return r
+
+// Copies of a buffer and of a view of one, for structuredClone. `b`: the copy of its buffer, or 0
+pub fn s_buf_copy(edit m: Cage, r: u32) -> u32:
+	let from = data_of(m, r)
+	if from == 0:
+		let _ = fail(edit m, "DataCloneError: An ArrayBuffer is detached and could not be cloned.")
+		return 0
+	let n = u64(count_of(m, r))
+	let t = make_buffer(edit m, n, built(m.h, I_BUFFER), false) else: return 0
+	move_over(edit m.h, data_of(m, t), from, n)
+	return t
+fn twin(edit m: Cage, r: u32) -> u32 or Thrown:       // a new one of the same kind
+	let t = kind_in(m, r)
+	let n = u64(count_of(m, r))
+	let q = try make_usual(edit m, t, n, false)
+	move_over(edit m.h, data_of(m, q), data_of(m, r), n <<% TA_SHIFT[t])
+	return q
+pub fn s_view_copy(edit m: Cage, r, b: u32) -> u32:
+	let view = low(m.h, r, 0) == G_VIEW
+	if b == 0 and not view:
+		let q = twin(edit m, r) else: return 0
+		return q
+	let of = high_of(m.h, r, 1) if view else s_buf_of(edit m, r)
+	let t = kind_in(m, r)
+	return view_on(edit m, G_VIEW if view else G_TA0 +% t, b, data_of(m, r) -% data_of(m, of), count_of(m, r), built(m.h, I_VIEW if view else I_TA0 +% t))
+
+// ---- the constructor for what a method makes
+
+// Whether every prototype still names its constructor, and those give themselves as the species. Then nobody has to ask. All that this depends
+// on is noted as a prototype, so that the epoch changes with it.
+inline fn as_ever(edit m: Cage) -> bool:
+	read s = m.kept.typed
+	return s.usual != 0 if s.epoch == epoch(m.h) else looked(edit m)
+fn looked(edit m: Cage) -> bool:
+	ships
+	let s = m.kept.typed
+	let key = symbol_key(m, SY_SPECIES) held by m
+	var ok = gives(edit m, I_CTYPED, key, s.species) and gives(edit m, I_CBUFFER, key, s.buffers) and names_it(edit m, I_BUFFER, I_CBUFFER)
+	for t in 0..<12:
+		let c = built(m.h, I_CTA0 +% t) held by m
+		var p = Own()
+		let own = own_at(edit m, text_at(c), key, edit p) else: return false
+		ok = ok and names_it(edit m, I_TA0 +% t, I_CTA0 +% t) and not own and o_above_of(edit m, led_if(edit m, c)) == built(m.h, I_CTYPED)
+	edit to = m.kept.typed
+	to.epoch = epoch(m.h)
+	to.usual = u32(ok)
+	return ok
+fn gives(edit m: Cage, i: u32, key: u64, getter: u32) -> bool:        // whether something that is built in has this getter
+	watch(edit m, built(m.h, i))
+	var p = Own()
+	let ok = own_at(edit m, text_at(built(m.h, i)), key, edit p) else: return false
+	return ok and p.flags & F_ACC != 0 and p.get == getter
+fn names_it(edit m: Cage, proto, maker: u32) -> bool:
+	watch(edit m, built(m.h, proto))
+	watch(edit m, built(m.h, maker))
+	var p = Own()
+	let ok = own_at(edit m, text_at(built(m.h, proto)), key_of(T_constructor), edit p) else: return false
+	return ok and p.flags & F_ACC == 0 and p.val == text_at(built(m.h, maker))
+inline fn key_of(t: u32) -> u64: return text_at(t)        // a name as a key
+
+
+// Which kind a constructor makes that is built in, or more than 11 if it is none
+inline fn maker_of(m: Cage, c: u64) -> u32: return u32x16(m.h.b[realm_MAKERS..+48] as u32[], 0).eq(u32x16(ref(c))).first() if is_obj(c) else NO_KIND
+// What a constructor gives, which has to be a typed array that is long enough.
+fn made_by(edit m: Cage, c: u64, args: u64[]) -> u32 or Thrown:
+	if args.len == 1:                                   // one that is built in has nothing to ask the program
+		let t = maker_of(m, c)
+		if t < 12: return make_usual(edit m, t, u64(whole(of_bits(args[0]))), true)
+	let o = try construct(edit m, c, args)
+	let r = typed(edit m, o)
+	if r == 0: return no_typed(edit m)
+	if data_of(m, r) == 0: return gone(edit m, "%TypedArray%.prototype.constructor")
+	if args.len == 1 and f64(count_of(m, r)) < of_bits(args[0]): return fail(edit m, "TypeError: Derived TypedArray constructor created an array which was too small")
+	return r
+// What `slice` and the like make: the same kind, unless the program has its own class of them. `r` is held by whoever calls.
+fn like(edit m: Cage, r: u32, args: u64[], zeros: bool) -> u32 or Thrown:
+	let t = kind_in(m, r)
+	let usual = built(m.h, I_CTA0 +% t) held by m
+	let c = text_at(usual) if not has_own(m, r) and as_ever(edit m) else try species_or(edit m, text_at(r), usual)
+	if args.len == 1 and c == text_at(usual): return make_usual(edit m, t, u64(whole(of_bits(args[0]))), zeros)
+	let o = try made_by(edit m, c, args)
+	if holds_big(t) != holds_big(kind_in(m, o)): return mixed(edit m)
+	return o
+inline fn like_n(edit m: Cage, r, n: u32, zeros: bool) -> u32 or Thrown:
+	let k: u64[1] = [raw(f64(n))]
+	return like(edit m, r, k, zeros)
+
+// ---- ArrayBuffer
+
+pub fn s_c_buffer(edit m: Cage, x, how: u64) -> u64:
+	let new = new_target(m)
+	if new == UNDEFINED: return thrown(fail(edit m, "TypeError: Constructor ArrayBuffer requires 'new'"))
+	let k = to_index(edit m, x, "RangeError: Invalid array buffer length", "") else: return UNDEFINED
+	if body(edit m, how) != 0:
+		let most = get(edit m, how, named(edit m, "maxByteLength")) else: return UNDEFINED
+		if most != UNDEFINED: return thrown(lacks(edit m, "an ArrayBuffer that can grow"))
+	let p = prototype_for(edit m, new, I_BUFFER) else: return UNDEFINED
+	let r = make_buffer(edit m, k, p, true) else: return UNDEFINED
+	return text_at(r)
+pub fn s_b_isview(edit m: Cage, x: u64) -> u64:
+	let r = body(edit m, x)
+	if r == 0: return truth(false)
+	let what = m.kinds[low(m.h, r, 0) & 0xfffff].what
+	return truth(what == K_TA or what == K_VIEW)
+pub fn s_b_length(edit m: Cage, self: u64) -> u64:
+	let r = this_buffer(edit m, self) else: return UNDEFINED
+	return raw(f64(count_of(m, r)))
+pub fn s_b_gone(edit m: Cage, self: u64) -> u64:
+	let r = this_buffer(edit m, self) else: return UNDEFINED
+	return truth(data_of(m, r) == 0)
+pub fn s_b_fixed(edit m: Cage, self: u64) -> u64:
+	let _ = this_buffer(edit m, self) else: return UNDEFINED
+	return truth(false)
+pub fn s_b_slice(edit m: Cage, self, from, to: u64) -> u64:
+	let t = buffer_part(edit m, self, from, to) else: return UNDEFINED
+	return text_at(t)
+fn buffer_part(edit m: Cage, self, from, to: u64) -> u32 or Thrown:
+	let r = try this_buffer(edit m, self)
+	if data_of(m, r) == 0: return gone(edit m, "ArrayBuffer.prototype.slice")
+	let len = count_of(m, r)
+	let p = try place(edit m, from, len, 0)
+	let q = try place(edit m, to, len, len)
+	let k = q - p if q > p else 0
+	let usual = built(m.h, I_CBUFFER) held by m
+	let c = text_at(usual) if low(m.h, r, 2) == 0 and as_ever(edit m) else try species_or(edit m, self, usual)
+	var t: u32
+	if c == text_at(usual): t = try make_buffer(edit m, u64(k), built(m.h, I_BUFFER), false)
+	else:
+		let args: u64[1] = [raw(f64(k))]
+		let o = try construct(edit m, c, args)
+		t = body(edit m, o)
+		if t == 0 or low(m.h, t, 0) != G_BUF: return fail_at(edit m, "TypeError: Method ArrayBuffer.prototype.slice called on incompatible receiver ", o, "")
+		if data_of(m, t) == 0: return gone(edit m, "ArrayBuffer.prototype.slice")
+		if t == r: return fail(edit m, "TypeError: ArrayBuffer subclass returned this from species constructor")
+		if count_of(m, t) < k: return fail(edit m, "TypeError: Derived ArrayBuffer constructor created a buffer which was too small")
+	if data_of(m, r) == 0: return gone(edit m, "ArrayBuffer.prototype.slice")
+	move_over(edit m.h, data_of(m, t), data_of(m, r) +% p, u64(k))
+	return t
+pub fn s_b_transfer(edit m: Cage, self, x: u64) -> u64:
+	let r = this_buffer(edit m, self) else: return UNDEFINED
+	let len = u64(count_of(m, r))
+	let k = to_index(edit m, x, "RangeError: Invalid array buffer length", "") else: return UNDEFINED
+	let new = len if x == UNDEFINED else k
+	if data_of(m, r) == 0: return thrown(gone(edit m, "ArrayBuffer.prototype.transfer"))
+	let t = make_buffer(edit m, new, built(m.h, I_BUFFER), true) else: return UNDEFINED
+	move_over(edit m.h, data_of(m, t), data_of(m, r), min(len, new))
+	with m.hold(text_at(t)): ask_detach(edit m, r)      // which collects, if there are several views
+	return text_at(t)
+
+// ---- the constructors of typed arrays
+
+pub fn s_typed_new(edit m: Cage, plain t: u32, x, start, count: u64) -> u64:
+	let r = typed_new(edit m, t, x, start, count) else: return UNDEFINED
+	return text_at(r)
+fn typed_new(edit m: Cage, plain t: u32, x, start, count: u64) -> u32 or Thrown:
+	needs t < 12
+	let new = new_target(m)
+	if new == UNDEFINED: return fail_named(edit m, "TypeError: Constructor ", t, " requires 'new'")
+	// Whoever is built in can't get another prototype
+	let own = new == text_at(built(m.h, I_CTA0 +% t))
+	let r = body(edit m, x)
+	if r == 0:
+		let d = 0.0 if x == UNDEFINED else try to_whole(edit m, x)
+		if d < 0 or d > 9007199254740991.0: return fail_at(edit m, "RangeError: Invalid typed array length: ", x, "")
+		let p = built(m.h, I_TA0 +% t) if own else try prototype_for(edit m, new, I_TA0 +% t)
+		return make(edit m, t, u64(whole(d)), p, true)
+	let p = built(m.h, I_TA0 +% t) if own else try prototype_for(edit m, new, I_TA0 +% t)
+	with m.hold(text_at(p)):                            // a getter can have made it just now
+		if low(m.h, r, 0) == G_BUF: return typed_over(edit m, t, r, p, start, count)
+		let s = typed(edit m, x)
+		if s != 0: return typed_from(edit m, t, s, p)
+		return typed_list(edit m, t, x, p)
+fn typed_over(edit m: Cage, plain t, b, proto: u32, start, count: u64) -> u32 or Thrown:       // a view of a buffer
+	needs t < 12
+	let size = u64(1) <<% TA_SHIFT[t]
+	let from = try to_index(edit m, start, "RangeError: Start offset ", " is outside the bounds of the buffer")
+	if from % size != 0: return fail_named(edit m, "RangeError: start offset of ", t, multiple(t))
+	let asked = try to_index(edit m, count, "RangeError: Invalid typed array length: ", "")
+	if data_of(m, b) == 0: return gone(edit m, "Construct")
+	let all = u64(count_of(m, b))
+	if count != UNDEFINED:
+		if from + asked * size > all: return fail_count(edit m, "RangeError: Invalid typed array length: ", asked, "")
+		return view_on(edit m, G_TA0 +% t, b, u32(from), u32(asked), proto)
+	if all % size != 0: return fail_named(edit m, "RangeError: byte length of ", t, multiple(t))
+	if from > all: return fail_count(edit m, "RangeError: Start offset ", from, " is outside the bounds of the buffer")
+	return view_on(edit m, G_TA0 +% t, b, u32(from), u32((all - from) / size), proto)
+fn typed_from(edit m: Cage, t, s, proto: u32) -> u32 or Thrown:       // from another one
+	needs t < 12
+	if data_of(m, s) == 0: return gone(edit m, "Construct")
+	let k = kind_in(m, s)
+	if holds_big(t) != holds_big(k): return mixed(edit m)
+	let n = count_of(m, s)
+	let r = try make(edit m, t, u64(n), proto, false)
+	convert(edit m, t, data_of(m, r), k, data_of(m, s), n)
+	return r
+fn typed_list(edit m: Cage, plain t: u32, x: u64, proto: u32) -> u32 or Thrown:     // from what gives its elements one by one, or has a length. `x` and `proto` are held
+	needs t < 12
+	if not holds_big(t) and goes_as_ever(edit m, x):
+		let q = numbers_of(edit m, x)
+		if q.kind < 12:
+			let r = try make(edit m, t, u64(q.n), proto, false)
+			convert(edit m, t, data_of(m, r), q.kind, q.data, q.n)
+			return r
+	let f = try method(edit m, x, symbol_key(m, SY_ITERATOR))
+	if f != UNDEFINED:
+		let l = try list_with(edit m, x, f)
+		let r = try make(edit m, t, u64(count_of(m, l)), proto, true)
+		try fill_from(edit m, t, r, l)
+		return r
+	let o = try object(edit m, x)                       // `from` takes a number, too
+	m.hold(o)
+	let len = try length_of(edit m, o)
+	var r = try make(edit m, t, u64(len), proto, true)
+	with m.hold(text_at(r)):
+		for i in 0..<u32(len):
+			let y = try taken(edit m, t, try element_at(edit m, o, i64(i)))
+			r = led_if(edit m, r)
+			put_raw(edit m.h, t, data_of(m, r), i, y)
+	return r
+fn fill_from(edit m: Cage, plain t, r, l: u32) or Thrown:     // the elements of a list that nobody else has
+	let n = count_of(m, l)
+	let data = high_of(m.h, l, 1)
+	if not holds_big(t) and all_numbers(m.h, data, n): return convert(edit m, t, data_of(m, r), FLOAT64, data, n)
+	with m.hold(text_at(l)), m.hold(text_at(r)):
+		for i in 0..<n:
+			let y = try taken(edit m, t, item_of(m, l, i))
+			let q = led_if(edit m, r)
+			if i < count_of(m, q): put_raw(edit m.h, t, data_of(m, q), i, y)      // the program can know it, if its own constructor has made it
+inline fn item_of(m: Cage, l, i: u32) -> u64:           // of such a list
+	let x = word_at(m, high_of(m.h, l, 1) +% i *% 8)
+	return UNDEFINED if x == HOLE else x
+fn multiple(t: u32) -> u8[+]:
+	var s: u8[+]
+	s.add_all(" should be a multiple of ")
+	s.add('0' + (u8(1) <<% TA_SHIFT[t]))
+	return s
+pub fn s_c_typed(edit m: Cage) -> u64:
+	return thrown(fail(edit m, "TypeError: Abstract class TypedArray not directly constructable"))
+
+// o[i] = x, for an `o` from a constructor. It can also be one of the program's.
+inline fn placed(edit m: Cage, o, i: u32, x: u64) or Thrown:
+	if number(x):
+		let r = led_if(edit m, o)
+		let t = kind_in(m, r)
+		if not holds_big(t):
+			if i < count_of(m, r): put_raw(edit m.h, t, data_of(m, r), i, x)
+			return
+	try put(edit m, text_at(o), index(i), x)
+pub fn s_t_of(edit m: Cage, self: u64, at, plain n: u32, made: u64) -> u64:
+	let o = typed_of(edit m, self, at, n) else: return UNDEFINED
+	return text_at(o)
+fn typed_of(edit m: Cage, self: u64, at, plain n: u32) -> u32 or Thrown:
+	if not is_constructor(edit m, self): return fail_at(edit m, "TypeError: ", self, " is not a constructor")
+	let k: u64[1] = [raw(f64(n))]
+	let o = try made_by(edit m, self, k)
+	let t = kind_in(m, o)
+	if not holds_big(t) and n > 0 and count_of(m, o) == n and all_numbers(m.h, at, n):
+		convert(edit m, t, data_of(m, o), FLOAT64, at, n)
+		return o
+	for i in 0..<n: try placed(edit m, o, i, arg(m, at, n, i))        // only `put` runs the program here, and that holds what it gets
+	return o
+pub fn s_t_from(edit m: Cage, self, x, f, with: u64) -> u64:
+	let o = typed_of_all(edit m, self, x, f, with) else: return UNDEFINED
+	return text_at(o)
+fn typed_of_all(edit m: Cage, self, x, f, with: u64) -> u32 or Thrown:
+	if not is_constructor(edit m, self): return fail_at(edit m, "TypeError: ", self, " is not a constructor")
+	if f != UNDEFINED and not callable(m, f): return fail_kind(edit m, "TypeError: ", f, " is not a function")
+	if nothing(x): return fail_kind(edit m, "TypeError: ", x, " is not iterable (cannot read property Symbol(Symbol.iterator))")
+	let t = maker_of(m, self)
+	if f == UNDEFINED and t < 12: return typed_list(edit m, t, x, built(m.h, I_TA0 +% t) held by m)      // just as the constructor does it
+	let g = try method(edit m, x, symbol_key(m, SY_ITERATOR))
+	let l = 0 if g == UNDEFINED else try list_with(edit m, x, g)
+	let o = text_at(l) if l != 0 else try object(edit m, x)
+	with m.hold(o):
+		let len = try length_of(edit m, o)
+		let k: u64[1] = [raw(rounded(len))]
+		let r = try made_by(edit m, self, k)
+		with m.hold(text_at(r)):
+			var again = Caller()
+			for i in 0..<u32(len):
+				var y = item_of(m, l held by o, i) if l != 0 else try element_at(edit m, o, i64(i))
+				if f != UNDEFINED: y = try call_two(edit m, edit again, f, with, y, raw(f64(i)))
+				try placed(edit m, r, i, y)
+		return r
+inline fn call_two(edit m: Cage, edit again: Caller, f, self, x, y: u64) -> u64 or Thrown:
+	let was = m.held()
+	m.hold_two(x, y)
+	let z = call_there(edit m, edit again, f, self, 2, ref(was))
+	m.drop(was)
+	return asked(m, z)
+
+// ---- what a typed array says of itself
+
+pub fn s_t_buffer(edit m: Cage, self: u64) -> u64:
+	let r = typed(edit m, self)
+	if r == 0: return thrown(no_typed(edit m))
+	return text_at(s_buf_of(edit m, r))
+pub fn s_t_length(edit m: Cage, self: u64, bytes: bool) -> u64:
+	let r = typed(edit m, self)
+	if r == 0: return thrown(no_typed(edit m))
+	let n = count_of(m, r)
+	return raw(f64(n <<% TA_SHIFT[kind_in(m, r)] if bytes else n))
+pub fn s_t_offset(edit m: Cage, self: u64) -> u64:
+	let r = typed(edit m, self)
+	if r == 0: return thrown(no_typed(edit m))
+	if high_of(m.h, r, 1) == 0 or data_of(m, r) == 0: return 0
+	let b = s_buf_of(edit m, r)
+	return raw(f64(data_of(m, r) -% data_of(m, b)))
+pub fn s_t_tag(edit m: Cage, self: u64) -> u64:
+	let r = typed(edit m, self)
+	if r == 0: return UNDEFINED
+	read s = m.kept.typed
+	return text_at(s.names[kind_in(m, r)])
+// An iterator over it: struct Ait in vm.h. `what`: 0 keys, 1 values, 2 both
+pub fn s_t_over(edit m: Cage, self: u64, what: u32) -> u64:
+	let _ = this_typed(edit m, self) else: return UNDEFINED
+	let p = room(edit m, 16)
+	set(edit m.h, p, u64(what) << 32 | realm_G_AIT)
+	set(edit m.h, p +% 8, u64(ref(self)))
+	return text_at(p)
+pub fn s_t_check(edit m: Cage, self: u64):
+	let _ = this_typed(edit m, self) else: return
+
+// ---- methods that call nothing of the program but for their arguments
+
+pub fn s_t_at(edit m: Cage, self, x: u64) -> u64:
+	let r = this_typed(edit m, self) else: return UNDEFINED
+	let len = f64(count_of(m, r))
+	let d = to_whole(edit m, x) else: return UNDEFINED
+	let i = d + len if d < 0 else d
+	if i < 0 or i >= len: return UNDEFINED
+	let q = led_if(edit m, r)
+	return value_in(edit m, q, kind_in(m, q), u32(whole(i)))
+
+inline fn fill_up(edit h: Heap, data, p, q: u32, x: T):      // elements p to q. No piece has 2^31 or more, and an array of bytes can be longer
+	var i = p
+	while i < q:
+		let k = min(q - i, 0x40000000)
+		for edit y in h.b[u64(data +% i *% size(T))..+u64(k) * size(T)] as T[]: y = x
+		i += k
+pub fn s_t_fill(edit m: Cage, self, v, from, to: u64) -> u64:
+	var r = this_typed(edit m, self) else: return UNDEFINED
+	let t = kind_in(m, r)
+	let len = count_of(m, r)
+	let x = taken(edit m, t, v) else: return UNDEFINED
+	let p = place(edit m, from, len, 0) else: return UNDEFINED
+	let q = place(edit m, to, len, len) else: return UNDEFINED
+	r = led_if(edit m, r)
+	if data_of(m, r) == 0: return thrown(gone(edit m, "%TypedArray%.prototype.fill"))
+	if p >= q: return self
+	took(edit m, q - p)
+	// The first one says what bytes all of them get
+	let data = data_of(m, r)
+	put_raw(edit m.h, t, data, p, x)
+	match TA_SHIFT[t]:
+		0: fill_up(edit m.h, data, p, q, m.h.b[data +% p])
+		1: fill_up(edit m.h, data, p, q, m.h.b[data +% p *% 2..+2] as u16)
+		2: fill_up(edit m.h, data, p, q, m.h.b[data +% p *% 4..+4] as u32)
+		_: fill_up(edit m.h, data, p, q, m.h.b[data +% p *% 8..+8] as u64)
+	return self
+
+// From both ends, 16 bytes at a time, which one table turns round for every size of an element.
+const ROUND: u8[64] = [
+	15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0,
+	14, 15, 12, 13, 10, 11, 8, 9, 6, 7, 4, 5, 2, 3, 0, 1,
+	12, 13, 14, 15, 8, 9, 10, 11, 4, 5, 6, 7, 0, 1, 2, 3,
+	8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7]
+fn turn_round(edit m: Cage, r: u32):
+	let shift = TA_SHIFT[kind_in(m, r)]
+	let order = u8x16(ROUND[u32(shift) * 16..+16])
+	let data = data_of(m, r)
+	var i = u64(data)
+	var j = i + (u64(count_of(m, r)) <<% shift)
+	while j - i >= 32:
+		j -= 16
+		let a = u8x16(m.h.b[i..+16]).look(order)
+		let b = u8x16(m.h.b[j..+16]).look(order)
+		m.h.b[i..+16] = b
+		m.h.b[j..+16] = a
+		i += 16
+	// What is left is short: at most 31 bytes
+	let size = u64(1) <<% shift
+	while j - i >= 2 * size:
+		j -= size
+		for k in 0..<size:
+			let a = m.h.b[i + k]
+			m.h.b[i + k] = m.h.b[j + k]
+			m.h.b[j + k] = a
+		i += size
+pub fn s_t_reverse(edit m: Cage, self: u64) -> u64:
+	let r = this_typed(edit m, self) else: return UNDEFINED
+	took(edit m, count_of(m, r))
+	turn_round(edit m, r)
+	return self
+pub fn s_t_toreversed(edit m: Cage, self: u64) -> u64:
+	let r = this_typed(edit m, self) else: return UNDEFINED
+	let q = twin(edit m, r) else: return UNDEFINED
+	turn_round(edit m, q)
+	return text_at(q)
+
+pub fn s_t_within(edit m: Cage, self, x, y, z: u64) -> u64:
+	var r = this_typed(edit m, self) else: return UNDEFINED
+	let len = count_of(m, r)
+	let to = place(edit m, x, len, 0) else: return UNDEFINED
+	let from = place(edit m, y, len, 0) else: return UNDEFINED
+	let end = place(edit m, z, len, len) else: return UNDEFINED
+	if end <= from or to >= len: return self
+	r = led_if(edit m, r)
+	if data_of(m, r) == 0: return thrown(gone(edit m, "%TypedArray%.prototype.copyWithin"))
+	let shift = TA_SHIFT[kind_in(m, r)]
+	took(edit m, min(end - from, len - to))
+	move_over(edit m.h, data_of(m, r) +% (to <<% shift), data_of(m, r) +% (from <<% shift), u64(min(end - from, len - to)) <<% shift)
+	return self
+
+pub fn s_t_set(edit m: Cage, self, x, start: u64) -> u64:
+	set_from(edit m, self, x, start) else: return UNDEFINED
+	return UNDEFINED
+fn set_from(edit m: Cage, self, x, start: u64) or Thrown:
+	var r = typed(edit m, self)
+	if r == 0: return no_typed(edit m)
+	let off = 0.0 if start == UNDEFINED else try to_whole(edit m, start)
+	if off < 0: return out_of_bounds(edit m)
+	r = led_if(edit m, r)
+	if data_of(m, r) == 0: return gone(edit m, "%TypedArray%.prototype.set")
+	let t = kind_in(m, r)
+	let most = f64(count_of(m, r))
+	let s = typed(edit m, x)
+	var q = Numbers(kind: NO_KIND, data: 0, n: 0)
+	if s != 0:
+		if data_of(m, s) == 0: return gone(edit m, "%TypedArray%.prototype.set")
+		q = Numbers(kind: kind_in(m, s), data: data_of(m, s), n: count_of(m, s))
+		if off + f64(q.n) > most: return out_of_bounds(edit m)
+		if holds_big(t) != holds_big(q.kind): return mixed(edit m)
+	else if not holds_big(t): q = numbers_of(edit m, x)
+	if q.kind < 12:
+		if off + f64(q.n) > most: return out_of_bounds(edit m)
+		took(edit m, q.n)
+		return convert(edit m, t, data_of(m, r) +% (u32(whole(off)) <<% TA_SHIFT[t]), q.kind, q.data, q.n)
+	let o = try object(edit m, x)
+	with m.hold(o):
+		let len = try length_of(edit m, o)
+		if off + rounded(len) > most: return out_of_bounds(edit m)
+		for i in 0..<u32(len):
+			let y = try taken(edit m, t, try element_at(edit m, o, i64(i)))
+			r = led_if(edit m, r)
+			let j = u32(whole(off)) + i
+			if j < count_of(m, r): put_raw(edit m.h, t, data_of(m, r), j, y)
+
+pub fn s_t_slice(edit m: Cage, self, from, to: u64) -> u64:
+	let o = typed_part(edit m, self, from, to) else: return UNDEFINED
+	return text_at(o)
+fn typed_part(edit m: Cage, self, from, to: u64) -> u32 or Thrown:
+	var r = try this_typed(edit m, self)
+	let len = count_of(m, r)
+	let p = try place(edit m, from, len, 0)
+	let q = try place(edit m, to, len, len)
+	let k = q - p if q > p else 0
+	r = led_if(edit m, r)
+	let o = try like_n(edit m, r, k, false)
+	if k == 0: return o
+	r = led_if(edit m, r)
+	let data = data_of(m, r)
+	if data == 0: return gone(edit m, "%TypedArray%.prototype.slice")
+	let s = kind_in(m, r)
+	let t = kind_in(m, o)
+	let at = data +% (p <<% TA_SHIFT[s])
+	let new = data_of(m, o)
+	let much = u64(k) <<% TA_SHIFT[s]
+	if t == s and new > at and u64(new) < u64(at) + much:       // it goes byte by byte from the start, which shows if both look at the same buffer
+		for i in 0..<much: m.h.b[u64(new) + i] = m.h.b[u64(at) + i]
+	else if t != s and u64(new) < u64(at) + much and u64(at) < u64(new) + (u64(k) <<% TA_SHIFT[t]):      // and so does one element after the other
+		for i in 0..<k: put_raw(edit m.h, t, new, i, get_raw(m.h, s, at, i))
+	else: convert(edit m, t, new, s, at, k)
+	return o
+pub fn s_t_subarray(edit m: Cage, self, from, to: u64) -> u64:
+	let o = typed_view(edit m, self, from, to) else: return UNDEFINED
+	return text_at(o)
+fn typed_view(edit m: Cage, self, from, to: u64) -> u32 or Thrown:
+	var r = typed(edit m, self)
+	if r == 0: return no_typed(edit m)
+	let t = kind_in(m, r)
+	let len = count_of(m, r)
+	let whole = led_if(edit m, high_of(m.h, r, 1))      // the buffer, or the array that this is a part of
+	let start = data_of(m, r) -% data_of(m, whole) if data_of(m, r) != 0 and whole != 0 else 0
+	let p = try place(edit m, from, len, 0)
+	let q = try place(edit m, to, len, len)
+	let k = q - p if q > p else 0
+	r = led_if(edit m, r)
+	let usual = data_of(m, r) != 0 and not has_own(m, r) and as_ever(edit m)
+	if usual and mine(m, r) and not broken(m):          // a part belongs to the whole as long as nobody has asked for a buffer
+		let o = room(edit m, 16)
+		let of = high_of(m.h, r, 1) if high_of(m.h, r, 1) != 0 else r
+		set(edit m.h, o, u64(k) << 32 | u64(low(m.h, r, 0)))
+		set(edit m.h, o +% 8, u64(of) << 32 | u64(data_of(m, r) +% (p <<% TA_SHIFT[t])))
+		s_more_views(edit m, of)
+		return o
+	let b = s_buf_of(edit m, r) held by r
+	// Where it starts was asked for before anything could take the memory away
+	let at = (data_of(m, r) -% data_of(m, b) if data_of(m, r) != 0 else start) +% (p <<% TA_SHIFT[t])
+	if usual: return view_on(edit m, G_TA0 +% t, b, at, k, built(m.h, I_TA0 +% t))
+	let args: u64[3] = [text_at(b), raw(f64(at)), raw(f64(k))]
+	return like(edit m, r, args, true)                  // `r` leads to the buffer
+pub fn s_t_with(edit m: Cage, self, where, y: u64) -> u64:
+	var r = this_typed(edit m, self) else: return UNDEFINED
+	let t = kind_in(m, r)
+	let len = f64(count_of(m, r))
+	let d = to_whole(edit m, where) else: return UNDEFINED
+	let i = d + len if d < 0 else d
+	let x = taken(edit m, t, y) else: return UNDEFINED
+	r = led_if(edit m, r)
+	if i < 0 or i >= f64(count_of(m, r)): return thrown(fail(edit m, "RangeError: Invalid typed array index"))
+	let q = twin(edit m, r) else: return UNDEFINED
+	put_raw(edit m.h, t, data_of(m, q), u32(whole(i)), x)
+	return text_at(q)
+
+// ---- looking for something
+
+// The first place, or how many there are. Whether one of 64 is the one is a loop that needs no jumps.
+fn first_of(xs: T[], x: T) -> u32:
+	var i = 0
+	while xs.len - i >= 64:
+		var hit: u32 = 0
+		for y in xs[i..+64]: hit |= u32(y == x)
+		if hit != 0: break
+		i += 64
+	while i < xs.len and xs[i] != x: i += 1
+	return i
+fn last_of(xs: T[], x: T) -> u32:                       // the last place and 1, or 0
+	var i = xs.len
+	while i >= 64:
+		var hit: u32 = 0
+		for y in xs[i - 64..+64]: hit |= u32(y == x)
+		if hit != 0: break
+		i -= 64
+	while i > 0 and xs[i - 1] != x: i -= 1
+	return i
+inline fn seek(xs: T[], x: T, back: bool) -> i64:       // -1 if there is none
+	if back: return i64(last_of(xs, x)) - 1
+	let i = first_of(xs, x)
+	return i64(i) if i < xs.len else -1
+// Between p and q, one after the other for those that no loop above fits: NaN, and the two zeros of Float16Array.
+fn seek_slowly(m: Cage, t, data, p, q: u32, x: f64, back: bool) -> i64:
+	for j in p..<q:
+		let i = p + (q - 1 - j) if back else j
+		let y = of_bits(get_raw(m.h, t, data, i))
+		if y == x or x != x and y != y: return i64(i)
+	return -1
+fn seek_in(m: Cage, t, data, p, q: u32, at: u32, back: bool) -> i64:     // what lies at `at`, as an element
+	let n = u64(q - p)
+	match t:
+		0, 1, 2: return seek(m.h.b[u64(data +% p)..+n], m.h.b[at], back)
+		3, 4: return seek(m.h.b[u64(data +% p *% 2)..+n * 2] as u16[], m.h.b[at..+2] as u16, back)
+		5, 6: return seek(m.h.b[u64(data +% p *% 4)..+n * 4] as u32[], m.h.b[at..+4] as u32, back)
+		7: return seek(m.h.b[u64(data +% p *% 4)..+n * 4] as f32[], m.h.b[at..+4] as f32, back)
+		8: return seek(m.h.b[u64(data +% p *% 8)..+n * 8] as f64[], m.h.b[at..+8] as f64, back)
+		_: return seek(m.h.b[u64(data +% p *% 8)..+n * 8] as u64[], word(m.h, at, 0), back)
+const FIRST = 0
+const LAST = 1
+const INCLUDES = 2
+pub fn s_t_seek(edit m: Cage, self, x, start: u64, n, how: u32) -> u64:
+	var r = this_typed(edit m, self) else: return UNDEFINED
+	let none = truth(false) if how == INCLUDES else raw(-1)
+	let len = count_of(m, r)
+	if len == 0: return none
+	var p = 0
+	var q = len
+	if how != LAST:
+		p = place(edit m, start, len, 0) else: return UNDEFINED
+	else if n > 1:
+		let d = to_whole(edit m, start) else: return UNDEFINED
+		if d < 0:
+			q = u32(whole(d + f64(len) + 1)) if d + f64(len) >= 0 else 0
+		else if d < f64(len): q = u32(whole(d)) + 1
+	r = led_if(edit m, r)
+	let now = min(q, count_of(m, r))                    // it can be shorter by now
+	let i = place_of(edit m, r, p, now, x, how)
+	if p < now and now - p >= LONG_WAY: took(edit m, now - p if i < 0 else now - u32(i) if how == LAST else u32(i) - p)
+	if i >= 0: return truth(true) if how == INCLUDES else raw(rounded(i))
+	return truth(true) if how == INCLUDES and x == UNDEFINED and p < q and now < q else none
+fn place_of(edit m: Cage, r, p, end: u32, x: u64, how: u32) -> i64:
+	let at = ref(m.held())
+	with m.hold(0): return place_like(edit m, r, p, end, x, how, at)
+inline fn place_like(edit m: Cage, r, p, end: u32, x: u64, how, at: u32) -> i64:
+	let t = kind_in(m, r)
+	let data = data_of(m, r)
+	if p >= end: return -1
+	// As an element at `at`, on the stack of values. If it isn't the same there any more, no element is like it.
+	if holds_big(t):
+		if not is_big(m, x): return -1
+		set(edit m.h, at, s_big_u64(m, ref(x)))
+		let y = as_value(edit m, t, word(m.h, at, 0))
+		if not s_big_eq(m, ref(y), ref(x)): return -1
+	else:
+		if not number(x): return -1
+		let d = of_bits(x)
+		if d != d and (how != INCLUDES or t < FLOAT32): return -1
+		if d != d or t == HALF: return seek_slowly(m, t, data, p, end, d, how == LAST)
+		put_raw(edit m.h, t, at, 0, x)
+		if of_bits(get_raw(m.h, t, at, 0)) != d: return -1
+	// No piece has 2^31 elements or more, and an array of bytes can be longer
+	var from = p
+	var to = end
+	while from < to:
+		let k = min(to - from, 0x40000000)
+		if how == LAST:
+			let i = seek_in(m, t, data, to - k, to, at, true)
+			if i >= 0: return i + i64(to - k)
+			to -= k
+		else:
+			let i = seek_in(m, t, data, from, from + k, at, false)
+			if i >= 0: return i + i64(from)
+			from += k
+	return -1
+
+pub fn s_t_join(edit m: Cage, self, by: u64) -> u64:
+	var r = this_typed(edit m, self) else: return UNDEFINED
+	let t = kind_in(m, r)
+	let len = count_of(m, r)
+	let s = CHARS +% ',' *% 16 if by == UNDEFINED else to_text(edit m, by) else: return UNDEFINED
+	r = led_if(edit m, r)
+	let now = count_of(m, r)
+	let data = data_of(m, r)
+	let one = count_of(m, s) == 1 and low(m.h, s, 0) == 0
+	let c = m.h.b[chars_at(m.h, s)]
+	took(edit m, u64(len) * 8)                          // a number takes longer than a character
+	var b: Builder
+	b.small.room(min(len, 0x1000000) * 3)
+	for i in 0..<len:
+		if i > 0:
+			if one: b.byte(c)
+			else: b.append(m, s)
+		if i < now:
+			let x = get_raw(m.h, t, data, i)
+			if t == BIG64: b.integer(x as i64)
+			else if t == BIGU64: b.integer(x)
+			else if t < FLOAT32: b.integer(whole(of_bits(x)))
+			else: b.decimal(of_bits(x))
+		if b.length() > 536870888:                      // MAX_TEXT in strings.lsr
+			return thrown(fail(edit m, "RangeError: Invalid string length"))
+	return text_at(b.finish(edit m))
+inline fn integer(edit b: Builder, x: T):
+	if b.large.len == 0: return b.small.add_number(x)
+	var d: u8[+]
+	d.add_number(x)
+	b.bytes(d)
+
+// ---- methods that call a function for each element
+
+const IN_ALL = 0
+const IN_SOME = 1
+const IN_EACH = 2
+const SEEK = 3
+const SEEK_INDEX = 4
+const SEEK_LAST = 5
+const SEEK_LAST_INDEX = 6
+// The element, its number, the array, and once more the element for `find`, as a function can write to its arguments. They lie on the stack of values.
+inline fn hand_over(edit m: Cage, args: u32, x: u64, i: u32, self: u64):
+	m.h.b[args..+32] as u64[4] = [x, raw(f64(i)), self, x]
+pub fn s_t_walk(edit m: Cage, self, f, on: u64, how: u32) -> u64:
+	var r = this_typed(edit m, self) else: return UNDEFINED
+	if not callable(m, f): return not_a_function(edit m, f)
+	let t = kind_in(m, r)
+	let len = count_of(m, r)
+	var again = Caller()
+	let was = m.held()
+	let args = ref(was)
+	m.hold_two(UNDEFINED, UNDEFINED)
+	m.hold_two(UNDEFINED, UNDEFINED)
+	for j in 0..<len:
+		let i = len - 1 - j if how >= SEEK_LAST else j
+		hand_over(edit m, args, value_in(edit m, r, t, i), i, self)
+		let y = call_there(edit m, edit again, f, on, 3, args)
+		if threw(m): return UNDEFINED
+		r = led_if(edit m, r)
+		if how == IN_EACH or counts(m, y) == (how == IN_ALL): continue
+		let found = word_at(m, args +% 24)
+		m.drop(was)
+		return truth(how == IN_SOME) if how <= IN_SOME else found if how & 1 != 0 else raw(f64(i))
+	m.drop(was)
+	return truth(how == IN_ALL) if how <= IN_SOME else UNDEFINED if how == IN_EACH or how & 1 != 0 else raw(-1)
+inline fn word_at(m: Cage, at: u32) -> u64: return m.h.b[at..+8] as u64
+pub fn s_t_fold(edit m: Cage, self, f, start: u64, n: u32, back: bool) -> u64:
+	var r = this_typed(edit m, self) else: return UNDEFINED
+	if not callable(m, f): return not_a_function(edit m, f)
+	let t = kind_in(m, r)
+	let len = count_of(m, r)
+	var from = 0
+	var sum = start
+	if n < 2:
+		if len == 0: return thrown(fail(edit m, "TypeError: Reduce of empty array with no initial value"))
+		sum = value_in(edit m, r, t, len - 1 if back else 0)
+		from = 1
+	var again = Caller()
+	let was = m.held()
+	let args = ref(was)
+	m.hold_two(UNDEFINED, UNDEFINED)
+	m.hold_two(UNDEFINED, UNDEFINED)
+	for j in from..<len:
+		let i = len - 1 - j if back else j
+		m.h.b[args..+32] as u64[4] = [sum, value_in(edit m, r, t, i), raw(f64(i)), self]
+		sum = call_there(edit m, edit again, f, UNDEFINED, 4, args)
+		if threw(m): return UNDEFINED
+		r = led_if(edit m, r)
+	m.drop(was)
+	return sum
+pub fn s_t_map(edit m: Cage, self, f, on: u64) -> u64:
+	var r = this_typed(edit m, self) else: return UNDEFINED
+	if not callable(m, f): return thrown(fail_at(edit m, "TypeError: ", f, " is not a function"))
+	let t = kind_in(m, r)
+	let len = count_of(m, r)
+	let o = like_n(edit m, r, len, true) else: return UNDEFINED
+	var again = Caller()
+	let was = m.held()
+	let args = ref(was)
+	m.hold_two(UNDEFINED, UNDEFINED)
+	m.hold_two(UNDEFINED, UNDEFINED)
+	m.hold(text_at(o))
+	for i in 0..<len:
+		r = led_if(edit m, r)
+		hand_over(edit m, args, value_in(edit m, r, t, i), i, self)
+		let y = call_there(edit m, edit again, f, on, 3, args)
+		if threw(m): return UNDEFINED
+		placed(edit m, o, i, y) else: return UNDEFINED
+	m.drop(was)
+	return text_at(o)
+pub fn s_t_filter(edit m: Cage, self, f, on: u64) -> u64:
+	var r = this_typed(edit m, self) else: return UNDEFINED
+	if not callable(m, f): return not_a_function(edit m, f)
+	let t = kind_in(m, r)
+	let len = count_of(m, r)
+	var kept: u64[+]
+	var lost: u32 = NONE                                // the first one that was no longer there
+	var again = Caller()
+	let was = m.held()
+	let args = ref(was)
+	m.hold_two(UNDEFINED, UNDEFINED)
+	m.hold_two(UNDEFINED, UNDEFINED)
+	for i in 0..<len:
+		let there = i < count_of(m, r)
+		let x = get_raw(m.h, t, data_of(m, r), i) if there else bits(nan)
+		hand_over(edit m, args, as_value(edit m, t, x) if there else UNDEFINED, i, self)
+		let y = call_there(edit m, edit again, f, on, 3, args)
+		if threw(m): return UNDEFINED
+		r = led_if(edit m, r)
+		if counts(m, y):
+			kept.add(x)
+			if not there: lost = min(lost, kept.len - 1)
+	m.drop(was)
+	let o = like_n(edit m, r, kept.len, true) else: return UNDEFINED
+	let q = kind_in(m, o)
+	let data = data_of(m, o)
+	for x, i in kept:
+		if i == lost and holds_big(t):                  // undefined is no big integer
+			let _ = big_bits(edit m, UNDEFINED) else: return UNDEFINED
+			return UNDEFINED                            // it always fails
+		put_raw(edit m.h, q, data, i, x)
+	return text_at(o)
+
+// ---- sorting
+
+pub fn s_t_sort(edit m: Cage, self, f: u64, new: bool) -> u64:
+	if f != UNDEFINED and not callable(m, f): return thrown(fail_at(edit m, "TypeError: The comparison function must be either a function or undefined: ", f, ""))
+	let r = this_typed(edit m, self) else: return UNDEFINED
+	var q = r
+	if new:
+		q = twin(edit m, r) else: return UNDEFINED
+	if f == UNDEFINED: in_order(edit m, q)
+	else:
+		with m.hold(text_at(q)): sort_by_function(edit m, q, f) else: return UNDEFINED
+	return text_at(q) if new else self
+fn in_order(edit m: Cage, r: u32):                      // as numbers: -0 before 0, and NaN at the end
+	let t = kind_in(m, r)
+	let p = u64(data_of(m, r))
+	let n = u64(count_of(m, r))
+	took(edit m, n * 32)
+	match t:
+		0, 1, 2:
+			if n > 48: count_bytes(edit m, u32(p), u32(n), 128 if t == INT8 else 0)
+			else if t == INT8: sort(edit m.h.b[p..+n] as i8[])
+			else: sort(edit m.h.b[p..+n])
+		3: sort(edit m.h.b[p..+n * 2] as i16[])
+		4: sort(edit m.h.b[p..+n * 2] as u16[])
+		5: sort(edit m.h.b[p..+n * 4] as i32[])
+		6: sort(edit m.h.b[p..+n * 4] as u32[])
+		7: by_bits(edit m.h.b[p..+n * 4] as i32[], 31, 0x7f800000, 0x7fffffff)
+		8: by_bits(edit m.h.b[p..+n * 8] as i64[], 63, 0x7ff0000000000000, 0x7fffffffffffffff)
+		9: sort(edit m.h.b[p..+n * 8] as i64[])
+		10: sort(edit m.h.b[p..+n * 8] as u64[])
+		_: by_bits(edit m.h.b[p..+n * 2] as i16[], 15, 0x7c00, 0x7fff)
+// The bits of floats as whole numbers: then the positive ones are in order already, and the negative ones are with all bits but the first turned
+// over. `sort` alone won't do, because 0 and -0 are equal there. A NaN loses its sign, or some would be first.
+fn by_bits(edit xs: T[], top: u32, infinite, most: T):
+	flip(edit xs, top, infinite, most)
+	sort(edit xs)
+	flip(edit xs, top, most, most)
+fn flip(edit xs: T[], top: u32, infinite, most: T):
+	for edit x in xs:
+		let y = x & most if x & most > infinite else x
+		x = y ^ y >> top & most
+fn count_bytes(edit m: Cage, data, n: u32, first: u8):  // `first`: the byte of the smallest one
+	var many: u32[256]
+	for i in 0..<n: many[m.h.b[data +% i]] +%= 1
+	var at = u64(data)
+	for j in 0..<256:
+		let c = u8(j) ^ first
+		let k = u64(many[c])
+		for i in 0..<k: m.h.b[at + i] = c
+		at += k
+// By merging, so that equal ones keep their order. What is sorted is a copy, which the function can't see: it may change the array, or give it away.
+fn sort_by_function(edit m: Cage, r: u32, f: u64) or Thrown:
+	let t = kind_in(m, r)
+	let n = count_of(m, r)
+	var from, to: u64[+]
+	from.room(n)
+	for i in 0..<n: from.add(get_raw(m.h, t, data_of(m, r), i))
+	to.add_many(n, 0)
+	var again = Caller()
+	let was = m.held()
+	let args = ref(was)
+	m.hold_two(UNDEFINED, UNDEFINED)
+	var w = 1
+	while w < n:
+		var lo = 0
+		while lo < n:
+			let mid = min(lo + w, n)
+			let hi = min(mid + w, n)
+			var i = lo
+			var j = mid
+			var k = lo
+			// For long ones it pays to ask first if they are in order already
+			let ready = w >= 8 and mid < hi and not try after(edit m, edit again, f, t, args, from[mid - 1], from[mid])
+			while i < mid and j < hi and not ready:
+				if try after(edit m, edit again, f, t, args, from[i], from[j]):
+					to[k] = from[j]
+					j += 1
+				else:
+					to[k] = from[i]
+					i += 1
+				k += 1
+			while i < mid:
+				to[k] = from[i]
+				i += 1
+				k += 1
+			while j < hi:
+				to[k] = from[j]
+				j += 1
+				k += 1
+			lo = hi
+		for i in 0..<n: from[i] = to[i]                 // nothing beside n calls
+		w *= 2
+	m.drop(was)
+	let q = led_if(edit m, r)
+	for i in 0..<min(n, count_of(m, q)): put_raw(edit m.h, t, data_of(m, q), i, from[i])
+inline fn after(edit m: Cage, edit again: Caller, f: u64, t, args: u32, x, y: u64) -> bool or Thrown:      // whether the function wants x behind y
+	m.h.b[args..+16] as u64[2] = [as_value(edit m, t, x), as_value(edit m, t, y)]
+	let z = call_there(edit m, edit again, f, UNDEFINED, 2, args)
+	if threw(m): return Thrown.Thrown
+	return try number_of(edit m, z) > 0
+
+// ---- DataView
+
+pub fn s_c_view(edit m: Cage, x, start, count: u64) -> u64:
+	let r = view_new(edit m, x, start, count) else: return UNDEFINED
+	return text_at(r)
+fn view_new(edit m: Cage, x, start, count: u64) -> u32 or Thrown:
+	let new = new_target(m)
+	if new == UNDEFINED: return fail(edit m, "TypeError: Constructor DataView requires 'new'")
+	let b = body(edit m, x)
+	if b == 0 or low(m.h, b, 0) != G_BUF: return fail(edit m, "TypeError: First argument to DataView constructor must be an ArrayBuffer")
+	let from = try to_index(edit m, start, "RangeError: Start offset ", " is outside the bounds of the buffer")
+	if data_of(m, b) == 0: return gone(edit m, "DataView constructor")
+	let all = u64(count_of(m, b))
+	if from > all: return fail_count(edit m, "RangeError: Start offset ", from, " is outside the bounds of the buffer")
+	var len = all - from
+	if count != UNDEFINED:
+		len = try to_index(edit m, count, "RangeError: Invalid DataView length ", "")
+		if from + len > all: return fail_count(edit m, "RangeError: Invalid DataView length ", len, "")
+	let p = try prototype_for(edit m, new, I_VIEW)
+	if data_of(m, b) == 0: return gone(edit m, "DataView constructor")
+	return view_on(edit m, G_VIEW, b, u32(from), u32(len), p)
+pub fn s_v_buffer(edit m: Cage, self: u64) -> u64:
+	let r = this_view(edit m, self) else: return UNDEFINED
+	return text_at(high_of(m.h, r, 1))
+pub fn s_v_bytes(edit m: Cage, self: u64) -> u64:
+	let r = this_view(edit m, self) else: return UNDEFINED
+	if data_of(m, r) != 0: return raw(f64(count_of(m, r)))
+	return thrown(gone(edit m, "get DataView.prototype.byteLength"))
+pub fn s_v_offset(edit m: Cage, self: u64) -> u64:
+	let r = this_view(edit m, self) else: return UNDEFINED
+	if data_of(m, r) != 0: return raw(f64(data_of(m, r) -% data_of(m, high_of(m.h, r, 1))))
+	return thrown(gone(edit m, "get DataView.prototype.byteOffset"))
+const OUTSIDE: u8[56] = "RangeError: Offset is outside the bounds of the DataView"
+fn outside(edit m: Cage, r, t: u32, puts: bool) -> Thrown:    // why nothing can be read or written there
+	ships
+	if data_of(m, r) != 0: return fail(edit m, OUTSIDE)
+	var s: u8[+]
+	s.add_all("DataView.prototype.set" if puts else "DataView.prototype.get")
+	add_kind(edit s, t)
+	return gone(edit m, s)
+inline fn turned(x: T, little: bool) -> T: return x if little else reverse_bytes(x)
+pub fn s_v_get(edit m: Cage, self, start, order: u64, plain t: u32) -> u64:
+	let r = this_view(edit m, self) else: return UNDEFINED
+	let i = to_index(edit m, start, OUTSIDE, "") else: return UNDEFINED
+	let little = counts(m, order)
+	if i +% (u64(1) <<% TA_SHIFT[t]) > u64(count_of(m, r)):     // a view without memory has no bytes
+		return thrown(outside(edit m, r, t, false))
+	let at = data_of(m, r) +% u32(i & LOW)
+	match t:
+		0: return raw(f64(m.h.b[at..+1] as i8))
+		1, 2: return raw(f64(m.h.b[at]))
+		3: return raw(f64(turned(m.h.b[at..+2] as u16, little) as i16))
+		4: return raw(f64(turned(m.h.b[at..+2] as u16, little)))
+		5: return raw(f64(turned(m.h.b[at..+4] as u32, little) as i32))
+		6: return raw(f64(turned(m.h.b[at..+4] as u32, little)))
+		7: return bits(f64(turned(m.h.b[at..+4] as u32, little) as f32))
+		8: return bits(of_bits(turned(m.h.b[at..+8] as u64, little)))
+		HALF: return bits(f64(of_bits16(turned(m.h.b[at..+2] as u16, little))))
+		_: return as_value(edit m, t, turned(m.h.b[at..+8] as u64, little))
+pub fn s_v_set(edit m: Cage, self, start, x, order: u64, plain t: u32) -> u64:
+	let r = this_view(edit m, self) else: return UNDEFINED
+	let i = to_index(edit m, start, OUTSIDE, "") else: return UNDEFINED
+	let y = taken(edit m, t, x) else: return UNDEFINED
+	let little = counts(m, order)
+	if i +% (u64(1) <<% TA_SHIFT[t]) > u64(count_of(m, r)): return thrown(outside(edit m, r, t, true))
+	let at = data_of(m, r) +% u32(i & LOW)
+	let d = of_bits(y)
+	match t:
+		0, 1, 2: m.h.b[at] = u8(plain(js_i32(d)) & 255)
+		3, 4: m.h.b[at..+2] as u16 = turned(u16(plain(js_i32(d)) & 0xffff), little)
+		5, 6: m.h.b[at..+4] as u32 = turned(plain(js_i32(d)), little)
+		7: m.h.b[at..+4] as u32 = turned(bits(f32(d)), little)
+		HALF: m.h.b[at..+2] as u16 = turned(halved(d), little)
+		_: m.h.b[at..+8] as u64 = turned(y, little)
+	return UNDEFINED
+
+// ---- whether what is built in is still as it was
+
+// Once everything built in is there. `species`, `buffers`: see kept.lsr.
+pub fn s_typed_begin(edit m: Cage, species, buffers: u32):
+	var s = TypedKept()
+	s.species = species
+	s.buffers = buffers
+	for t in 0..<12:
+		var name: u8[+]
+		add_kind(edit name, t)
+		name.add_all("Array")
+		s.names[t] = ref(named(edit m, name))
+	m.kept.typed = s
+fn has_begun(m: Cage) -> bool: return m.h.b[realm_HAS_BEGUN] != 0
+// For what compiled programs do with binary data: DataView still has all of its methods, and `byteLength` gives what it gave.
+pub fn s_bin_look(edit m: Cage) -> bool:
+	let now = epoch(m.h)
+	edit s = m.kept.typed
+	if not has_begun(m) or s.bad == now: return false
+	s.bad = now
+	let key = text_at(built(m.h, I_TBYTES))
+	if not gives(edit m, I_VIEW, key, built(m.h, I_GVBYTES)) or not gives(edit m, I_TYPED, key, built(m.h, I_GTBYTES)): return false
+	var p = Own()
+	for t in 0..<12:
+		let q = text_at(built(m.h, I_TA0 +% t))
+		let own = own_at(edit m, q, key, edit p) else: return false
+		if own or o_above_of(edit m, body(edit m, q)) != built(m.h, I_TYPED): return false
+		watch(edit m, ref(q))
+	for i in 0..<18:
+		let f = built(m.h, I_DV0 +% i) held by m
+		if f == 0: continue
+		var name: u8[+]
+		name.add_all("get" if i & 1 == 0 else "set")
+		add_kind(edit name, i / 2)
+		let there = own_at(edit m, text_at(built(m.h, I_VIEW)), named(edit m, name), edit p) else: return false
+		if not there or p.flags & F_ACC != 0 or p.val != text_at(f): return false
+	m.h.b[realm_BIN_SEEN..+4] as u32 = epoch(m.h)
+	edit to = m.kept.typed
+	to.bad = 0
+	return true
+// Whether a typed array still gets `length` or `byteLength` from what all typed arrays have, also if it is of a class of the program, as every Buffer is.
+pub fn s_ta_usual(edit m: Cage, r: u32, key: u64) -> bool:
+	held r                                              // whoever asks for a property holds what it is of
+	let own = mine(m, r)                                // those that compiled programs make have no properties, and no place for that
+	if not has_begun(m) or not own and data_of(m, r) == 0: return false
+	let d = 0 if own else low(m.h, r, 2)
+	let p = high_of(m.h, d, 2) & 0xfffffff8 if d != 0 else built(m.h, I_TA0 +% kind_in(m, r))
+	let i = u32(key != key_of(T_length))
+	if d != 0 and count_of(m, d) != 0 and prop_find(m, d, key) >= 0: return false
+	read s = m.kept.typed
+	if s.protos[i] == p and s.epochs[i] == epoch(m.h): return true
+	return ways_are_usual(edit m, p held by r, key, i)
+fn ways_are_usual(edit m: Cage, p: u32, key: u64, i: u32) -> bool:
+	needs i < 2
+	ships
+	var q = Own()
+	var o = p
+	var n = 0
+	while o != built(m.h, I_TYPED):
+		if o == 0 or n > 8: return false
+		n += 1
+		let b = led_if(edit m, o)
+		if low(m.h, b, 0) == G_PROXY: return false
+		let there = own_at(edit m, text_at(o), key, edit q) else: return false
+		if there: return false
+		watch(edit m, o)
+		o = o_above_of(edit m, b)
+	let there = own_at(edit m, text_at(o), key, edit q) else: return false
+	if not there or q.flags & F_ACC == 0 or q.get == 0: return false
+	let g = led_if(edit m, q.get)
+	if low(m.h, g, 0) != G_NATIVE or low(m.h, g, 3) != (NF_TALEN if i == 0 else NF_TABYTES): return false      // struct Nat in vm.h
+	watch(edit m, o)
+	edit s = m.kept.typed
+	s.protos[i] = p
+	s.epochs[i] = epoch(m.h)
+	return true
+pub fn s_q_bytes(edit m: Cage, o: u64, edit x: u64) -> bool:      // `byteLength`, if it is still the one that is built in
+	if not has_begun(m) or not thing(o): return false
+	let r = body(edit m, o)
+	if r == 0: return false
+	let what = m.kinds[low(m.h, r, 0) & 0xfffff].what
+	if what != K_TA and what != K_VIEW: return false
+	let shift = TA_SHIFT[kind_in(m, r)] if what == K_TA else 0
+	if what != K_TA or mine(m, r) or not s_ta_usual(edit m, r, text_at(built(m.h, I_TBYTES))):
+		if not mine(m, r) and (low(m.h, r, 2) != 0 or data_of(m, r) == 0): return false
+		if m.h.b[realm_BIN_SEEN..+4] as u32 != epoch(m.h) and not s_bin_look(edit m): return false
+	x = raw(f64(count_of(m, r) <<% shift))
+	return true

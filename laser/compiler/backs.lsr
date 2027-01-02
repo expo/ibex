@@ -1,0 +1,208 @@
+// Built-in functions that call the program back, and those that go over arrays.
+use say_calls
+use say_hand
+use say
+use both
+use map
+use bits
+use text
+use ir
+use names
+use number
+use value
+use sets
+use found
+use an
+use laid
+use em
+use plans
+use conv
+use fields
+use fits
+use going
+use calling
+use live
+use gc
+use builtins
+
+fn may_collect(s: Em, b: Built) -> bool:                // can a collection happen in what it calls?
+	for t in b.calls:
+		if s.gc.reaches[t.copy]: return true
+	return false
+fn keep_meanwhile(edit s: Em, b: Built, x: Ex):         // keeps an object that only this piece of C knows about while callbacks run
+	if s.may_collect(b): s.keep_in(s.slot(), x)
+fn gives_back(edit s: Em, b: Built) -> Value:
+	var a = none()
+	for t in b.calls:
+		let its = s.an.copies[t.copy].gives
+		a = s.an.join(a, its)
+	return a
+// Calls a callback and gives what it returned. `on`: C that does the rest of the current operation in the interpreter, for when that is not what is expected here.
+fn back(edit s: Em, p: Program, b: Built, f, this: Ex, args: Ex[], on: Text) -> Ex:
+	if s.say.speaks:
+		let said = s.say_back(p, b, f, this, args, on) else: s.no_ex()
+		return said
+	let ret = s.gives_back(b)
+	s.temps += 1
+	let label = n(s.temps)
+	let before = s.unwound
+	s.unwound = s.e([label], "b$")
+	let y = s.call(p, b.calls, [f], this, args, [], ret)
+	s.unwound = before
+	// What this goes over can have another form after the call.
+	if s.an.softs and not y.is.is_none(): s.w([n(s.cur), s.conv(y, Rep.V), label], "if (UNLIKELY(X.loose != lo$)) { X.result = $; X.unwind = 3; goto b$; }")
+	s.called = true
+	s.w([label, on, n(s.cur)], "if (0) { b$: if (X.unwind != 3) goto out; X.unwind = 0; X.result = $; if (X.unwind) goto out; goto a$x; }")
+	s.last_back = label
+	return y
+record Over:                                            // a method that goes over an array
+	what: Text                                      // what the runtime calls it
+	list: Ex
+	at, many, so_far: Text                          // the place and the length, and what there is so far
+	keeps, looks: bool                              // the element is still needed after the call. It goes on where the array has nothing any more
+fn back_over(edit s: Em, p: Program, b: Built, o: Over, args: Ex[], x: Ex, sum: Ex[]) -> Ex: // calls the callback for element x. `sum`: for `reduce`, what it gets first
+	let t = nth(args, 1) if sum.len == 0 else undef()
+	let l = s.conv(o.list, Rep.V)
+	let f = s.conv(args[0], Rep.V)
+	let on = s.conv(t, Rep.V)
+	var kept = s.t("UNDEFV")
+	if o.keeps:
+		s.keep_meanwhile(b, x)
+		kept = s.conv(x, Rep.V)
+	var all: Ex[+]
+	all.add_all(sum)
+	all.add_all([x, int(o.at, lengths()), o.list])
+	let what = n(place_among("EACH MAP FILTER REDUCE SOME EVERY FIND FINDINDEX FLATMAP", s.what_it_says(o.what))) if s.say.speaks else o.what
+	let rest = s.two([what, l, f, on, o.so_far, o.at, o.many, kept], "over_on(O_$, $, $, $, $, $, $, $, X.result)", "rt_over_on(edit m, $, $, $, $, $, $, $, $, result(m.h))")
+	let y = s.back(p, b, args[0], t, all, rest)
+	if o.looks and s.say.speaks:
+		let at = s.say_rare(s.e([l, o.many], "(atu(m.h, ref($), 4) < $)"))
+		let got = s.conv(y, Rep.V)
+		s.say_rest_of(p, rest, got)
+		s.say_end(at)
+	else if o.looks: s.w([l, o.many, s.conv(y, Rep.V), s.last_back], "if (UNLIKELY((i64)LEN((u32)$) < $)) { X.result = $; X.unwind = 3; goto b$; }")
+	return y
+
+// Something with elements, or with only a length: how many there are, and element i, for one sort of object after the other:
+//	var g = s.source(x, r, i)
+//	while s.next_source(edit g): … g.x …
+record Source:
+	r, i: Text
+	heads: u32[+]
+	of: Cases
+	at: u32
+	once, open: bool
+	x: Ex
+fn source(edit s: Em, x: Ex, r, i: Text) -> Source:
+	var g = Source(r:, i:, of: Cases(many: 0), at: 0, once: s.is_len_only(x), open: false, x: undef())
+	if g.once: return g
+	for j in 0..<s.an.many(x.is):
+		let o = s.an.at(x.is, j)
+		// A function has a length as well, but nothing in it.
+		if s.goes(o + KIND0) == Goes.Elems and (s.an.sort_of(o) == Sort.Ta or s.an.objs[o].has_elems()): continue
+		s.fail("elements of this kind of object")
+		return g
+	g.heads = s.kinds(x.is)
+	var keys: ElemKey[+]
+	for h in g.heads: keys.add(elem_key(s, h))
+	g.of = s.cases(r, g.heads, keys)
+	return g
+fn next_source(edit s: Em, edit g: Source) -> bool:
+	if g.once:
+		g.at += 1
+		return g.at == 1
+	if g.open: s.case_end(g.of)
+	g.open = false
+	while g.at < g.heads.len:
+		let i = g.at
+		g.at += 1
+		if not s.case(g.of, i): continue
+		let h = g.heads[i]
+		let is = none() if h == 0 else s.laid.elems[h - KIND0].is
+		g.x = s.hold(s.elem(h, g.r, g.i, is))
+		g.open = true
+		return true
+	if g.heads.len > 0: s.cases_end(g.of)
+	return false
+fn source_len(edit s: Em, x: Ex, r: Text) -> Text:
+	if not s.is_len_only(x):
+		s.alive(x.is, r)
+		return s.two([r], "LEN($)", "atu(m.h, $, 4)")
+	let o = s.first_of(x.is)
+	let name = s.an.names.name("length")
+	s.shut(x.is)
+	let f = s.field_there(o, name) else: return n(0)
+	let is = s.an.prop_is(o, s.an.prop(o, name)).is
+	let many = known(is) if f.mem == Mem.Z else Ex(e: s.field_at(r, f), rep: rep_in(f.mem), is:)
+	if many.is_integer():
+		let e = s.conv(many, Rep.I)
+		return s.e([e, e], "($ if $ > 0 else 0)" if s.say.speaks else "($ > 0 ? $ : 0)")
+	let d = s.conv(many, Rep.D)
+	if s.say.speaks: return s.e([d, d], "rel(($ if $ > 0 else 0), 4294967295)")
+	return s.e([d, d], "rel($ > 0 ? $ : 0, 4294967295ll)")
+
+// ---- sorting
+
+record Greater: name, with: Text                        // a C function that says whether its first argument sorts after its second, and what it has to know
+fn greater(edit s: Em, p: Program, b: Built, args: Ex[], type: Text, rep: Rep, is: Value) -> Greater:
+	s.temps += 1
+	let name = s.e([s.t("f" if s.solid else ""), n(s.c), n(s.helpers.len + s.say.moved)], "gt$$_$")
+	var before = take(edit s.out)
+	// Integers are smaller in memory than in variables.
+	let x = Ex(e: s.t("(i64)a" if rep == Rep.I else "a"), rep:, is:)
+	let y = Ex(e: s.t("(i64)b" if rep == Rep.I else "b"), rep:, is:)
+	var e: Text
+	if args.len > 0:
+		let f = Ex(e: s.t("ctx"), rep: Rep.Z if args[0].rep == Rep.Z else Rep.R, is: args[0].is)
+		let v = s.conv(f, Rep.V)
+		let a = s.conv(x, Rep.V)
+		s.w([s.may_unwind(b), s.t(" | X.cracked" if s.solid else ""), v, a, s.conv(y, Rep.V)], "if (($) && UNLIKELY(X.unwind | X.broken$)) return !X.unwind && compare($, $, $) > 0;")
+		let ret = s.gives_back(b)
+		let to = s.unwound
+		s.unwound = s.t("un")
+		let got = s.call(p, b.calls, [f], undef(), [x, y], [], ret)
+		s.unwound = to
+		let d = s.num_of(got)
+		e = s.e([s.conv(d, Rep.I if d.is_integer() else Rep.D)], "$ > 0")
+	else if is.only(STR): e = s.t("str_cmp(a, b) > 0")
+	else: e = s.t("a > b || (a != a && b == b) || (a == 0 && b == 0 && signbit((f64)b) && !signbit((f64)a))")
+	add_c(edit s.helpers, s.texts, [name, type, type], "static inline bool $(u32 ctx, $ a, $ b) {\n")
+	s.helpers.add_all(s.out)
+	add_c(edit s.helpers, s.texts, [e], "return $;\nun: return compared() > 0;\nout: return 0;\n}\n")
+	s.out = take(edit before)
+	return Greater(name:, with: s.conv(args[0], Rep.R) if args.len > 0 and args[0].rep != Rep.Z else n(0))
+fn may_unwind(edit s: Em, b: Built) -> Text:
+	var l: Text[+]
+	for t in b.calls: l.add(s.can_leave(t.copy))
+	return n(0) if l.len == 0 else s.listed(l, " || ")
+fn watches(s: Em, p: Program, b: Built) -> bool:        // can a comparison see the array that is being sorted, or leave the sort? Not if all it does is to count with numbers
+	for t in b.calls:
+		if not s.only_calculates(p.funcs[s.an.copies[t.copy].f], t.copy): return true
+	return false
+fn only_calculates(s: Em, f: Func, c: C) -> bool:
+	if stops(f) or f.order.len > 8: return false
+	let places = places_of(f)
+	let vals = s.an.copies[c].at
+	for b, i in f.order:
+		// Every loop has a block that goes to an earlier one, whatever their order is.
+		match f.blocks[b].term:
+			Jump(to):
+				if places[to] <= i: return false
+			Br(on, yes, no):
+				if places[yes] <= i or places[no] <= i: return false
+			Ret: pass
+			_: return false
+		if f.blocks[b].exc != NONE: return false
+		for v in f.blocks[b].ins:
+			match f.vals[v].op:
+				Undef, Null, Bool, Num, Param, This, Callee, Phi, Is: pass
+				Bin:
+					if not s.an.vals[vals + f.arg(v, 0)].only(NUM) or not s.an.vals[vals + f.arg(v, 1)].only(NUM): return false
+				Un(how):
+					if how == Un.Str or not s.an.vals[vals + f.arg(v, 0)].only(NUM): return false
+				_: return false
+	return true
+fn after_sort(edit s: Em, b: Built, r: Text):
+	if b.calls.len == 0: return
+	s.called = true
+	s.w([s.may_unwind(b), s.t(" | X.cracked" if s.solid else ""), r, n(s.cur)], "if (($) && UNLIKELY(X.unwind | X.broken$)) { if (X.unwind) goto out; X.result = TAGR | $; goto a$x; }")

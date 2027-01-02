@@ -1,0 +1,171 @@
+// What a compiled program did not keep to. `TYPES=notes cc X.js -O1 -DLOSSES` builds one that counts where a value was not what the notes of its training run had said, and what it was instead.
+// At the end it writes a line for each, and the next build makes room for these from the start (src/facts.rs, src/widened.rs):
+//   form TIMES HEADER 0 KIND                                objects of this kind lost the form that compiled code knows
+//   glob TIMES NUMBER 0                                     and so did this global
+//   wide TIMES WHAT OF BITS LO HI FLAGS ODD KINDS NAME      a value that didn't fit. WHAT: into a property p, an element e, a key k or a global g of OF, or as what an operation t gave
+//
+// Only a build with -DLOSSES calls this. C has the one record there is, all zeros at first (vm/training.c).
+use text
+use cage
+use heap
+use layouts
+use loop
+use runtime
+use lines
+
+const MOST_MISSES = 8192                                // what comes after that is not told
+const MOST_MISSED = 8                                   // kinds of objects at one place. If there are more it can be anything
+const MOST_COUNTED = 0x10000
+record Miss:                                            // what didn't fit at one place
+	plain times: u64                                // 0: there is none here
+	lo, hi: f64                                     // of all numbers
+	plain of, plain name: u32                       // the header of the object, the number of the global, or a function with the number of a value in there
+	what: u8
+	bits: u8                                        // FOR_TRUE and so on in layouts.lsr, 1 for undefined and 2 for null
+	real, odd: bool                                 // no whole number, and something that `kinds` doesn't say
+	plain n: u32
+	plain kinds: u32[MOST_MISSED]
+record Losses:
+	plain forms, plain globs: u32[+]                // how often, by the header and by the number of the global
+	misses: Miss[+]                                 // a table: each stands behind the place that its hash says, or as soon after it as there was room
+
+// The object with this header, or this global, has just lost its form. True the first time: then C sees to it that `s_loss_forms_out` is called at the end.
+pub fn s_lost_form(edit l: Losses, i: u32, global: bool) -> bool:
+	let new = l.forms.len == 0
+	if new:
+		l.forms.add_many(MOST_COUNTED, 0)
+		l.globs.add_many(MOST_COUNTED, 0)
+	if i < MOST_COUNTED:
+		if global: l.globs[i] +%= 1
+		else: l.forms[i] +%= 1
+	return new
+// The value x didn't fit. True the first time, as above.
+pub fn s_lost_value(m: Cage, edit l: Losses, of: u32, what: u8, name: u32, x: u64) -> bool:
+	if x == HOLE or what != 'g' and what != 't' and not is_kind(m, of): return false
+	if what != 't' and name != 0 and not lasts(m, name): return false
+	let new = l.misses.len == 0
+	if new: l.misses.add_many(MOST_MISSES, Miss())
+	let at = miss_at(l, of, what, name)
+	if at == NONE: return new
+	edit s = l.misses[at]
+	if s.times == 0:
+		s.of = of
+		s.name = name
+		s.what = what
+	s.times += 1
+	if number(x): missed_number(edit s, of_bits(x))
+	else if x >= TAGB: s.bits |= FOR_TRUE if x & LOW != 0 else FOR_FALSE
+	else if at_of(x) < 2: s.bits |= 2 if at_of(x) == 1 else 1
+	else if low(m.h, at_of(x), 0) < 2: s.bits |= FOR_TEXT
+	else: missed_object(m, edit s, low(m.h, at_of(x), 0))
+	return new
+inline fn is_kind(m: Cage, h: u32) -> bool: return h -% KIND0 < m.kept.layouts.kinds
+// Only names that the program itself has say anything to the next build, and only they are there until the end.
+fn lasts(m: Cage, name: u32) -> bool:
+	if name < 2 or name >= (m.h.b[RUN..+248] as Run).low or low(m.h, name, 0) != 0 or count_of(m, name) == 0: return false
+	for c in m.h.b[u64(chars_at(m.h, name))..+u64(count_of(m, name))]:
+		if c <= ' ' or c > '~': return false
+	return true
+fn miss_at(l: Losses, of: u32, what: u8, name: u32) -> u32:    // where it is, or where there is room for it. NONE if all is full
+	var at = (of *% 31 +% name *% 7 +% what) & (MOST_MISSES - 1)
+	for _ in 0..<MOST_MISSES:
+		read s = l.misses[at]
+		if s.times == 0 or s.of == of and s.name == name and s.what == what: return at
+		at = (at + 1) & (MOST_MISSES - 1)
+	return NONE
+fn missed_number(edit s: Miss, x: f64):
+	let first = s.bits & FOR_NUMBER == 0
+	s.bits |= FOR_NUMBER
+	if x != trunc(x) or x == 0 and bits(x) != 0: s.real = true             // NaN isn't like itself either
+	let y = x if x == x else 0.0
+	if first or y < s.lo: s.lo = y
+	if first or y > s.hi: s.hi = y
+fn missed_object(m: Cage, edit s: Miss, h: u32):
+	// One that has lost its form is still the same kind of thing, and may keep that in the next build.
+	let lost = h >= KIND0 + m.kept.layouts.kinds
+	let k = h - m.kept.layouts.kinds if lost else h
+	if lost or not is_kind(m, k): s.odd = true
+	if not is_kind(m, k): return
+	for y in s.kinds[0..<s.n]:
+		if y == k: return
+	if s.n == MOST_MISSED: s.odd = true
+	else:
+		s.kinds[s.n] = k
+		s.n += 1
+
+// ---- the end
+
+extern fn ask_kind(i: u32, edit name: u8[]) -> u32: quiet      // what the compiler calls the kind number i, as Lit(12,34), which is the same in every build. It gives the length
+fn write_kind(m: Cage, edit out: u8[+], h: u32):
+	if not is_kind(m, h): return out.add('-')
+	var name: u8[64]
+	let n = ask_kind(h - KIND0, edit name)
+	out.add_all(name[0..<n])
+fn add_numbers(edit out: u8[+], what: u8[], a, b: u32): // as most lines begin
+	out.add_all(what)
+	out.add_number(a)
+	out.add(' ')
+	out.add_number(b)
+pub fn s_loss_forms_out(m: Cage, l: Losses):
+	var out: u8[+]
+	for i in 0..<l.forms.len:
+		if l.forms[i] != 0:
+			add_numbers(edit out, "form ", l.forms[i], i)
+			out.add_all(" 0 ")
+			write_kind(m, edit out, i)
+			out.add('\n')
+		if l.globs[i] != 0:
+			add_numbers(edit out, "glob ", l.globs[i], i)
+			out.add_all(" 0\n")
+	ask_out(out)
+pub fn s_loss_values_out(m: Cage, l: Losses):
+	var out: u8[+]
+	for s in l.misses:
+		if s.times != 0: write_miss(m, edit out, s)
+	ask_out(out)
+fn write_miss(m: Cage, edit out: u8[+], s: Miss):
+	out.add_all("wide ")
+	out.add_number(s.times)
+	out.add(' ')
+	out.add(s.what)
+	out.add(' ')
+	if s.what == 'g': out.add_number(s.of)
+	else if s.what == 't':
+		out.add_number(s.of)
+		out.add(':')
+		out.add_number(s.name)
+	else: write_kind(m, edit out, s.of)
+	out.add(' ')
+	out.add_number(s.bits)
+	out.add(' ')
+	write_g17(edit out, s.lo)
+	out.add(' ')
+	write_g17(edit out, s.hi)
+	out.add_all(" 1" if s.real else " 0")
+	out.add_all(" 1 " if s.odd else " 0 ")
+	for k, i in s.kinds[0..<s.n]:
+		if i > 0: out.add(';')
+		write_kind(m, edit out, k)
+	out.add_all(" " if s.n > 0 else "- ")
+	if s.what == 't' or s.name == 0: out.add('-')
+	else: write_word(m, edit out, s.name)
+	out.add('\n')
+
+// The same place is always found again, and two places are never taken for one, also if they begin at the same place in the table, as these do.
+law finds_each(edit m: Cage, x: u32[40]):
+	var l: Losses
+	l.misses.add_many(MOST_MISSES, Miss())
+	for i in 0..<40:
+		let of = (x[i] & 3) * 7
+		let name = (x[i] >> 2 & 3) * 31
+		let at = miss_at(l, of, 't', name)
+		edit s = l.misses[at]
+		if s.times == 0:
+			s.of = of
+			s.name = name
+			s.what = 't'
+		s.times += 1
+		assert s.of == of and s.name == name
+	var all: u64 = 0
+	for s in l.misses: all += s.times
+	assert all == 40

@@ -1,0 +1,191 @@
+// Whether a value is what it is expected to be, in Laser S, and what happens to what an operation gives.
+use map
+use text
+use ir
+use number
+use value
+use sets
+use found
+use an
+use em
+use plans
+use conv
+use chain
+use fits
+use hand
+use fields
+use facts
+use body
+use gc
+use laid
+use going
+use say
+use say_conv
+use say_hand
+use again
+
+fn say_is_num(edit s: Em, t: Text, x: Num) -> Text:     // whether a value is one of some numbers
+	if x == any_number(): return s.e([t], "number($)")
+	if x.int and (x.lo < -FAR or x.hi > FAR): return s.says(false)
+	return s.say_num_in(t, x)
+fn say_num_in(edit s: Em, t: Text, x: Num) -> Text: return s.e([t, s.say_num(x.lo), s.say_num(x.hi), s.says(x.int), s.says(x.nz)], "num_in($, $, $, $, $)")
+fn say_fits(edit s: Em, t: Text, v: V, ret: u32) -> Text: // whether t is what the value v is taken to be. ret: what `fit` gave for that
+	let a = s.in_use(v)
+	let one = s.an.one(a) if a.bits == 0 else NONE
+	if one != NONE and bit(s.an.sort_of(one)) & (NATIVES | RES) != 0: return s.e([n(s.obj_const(one)), t], "rt_stands(m, $, $)")
+	let all = s.e([t, n(ret)], "rt_fits(edit m, $, $)")
+	if a.may(NUM) and a.objs == 0 and not (a.may(STR) and a.num != any_number()): return s.e([s.say_is_num(t, a.num), all], "($ or $)")
+	let kinds = s.tame(a)
+	if kinds.len == 1 or kinds.len == 2:
+		let r = s.e([t], "ref($)")
+		return s.e([t, s.say_kinds(r, kinds), all], "(refers($) and $ or $)")
+	if a.objs != 0:
+		let seen = s.e([t, n(s.hand.bits.entry(ret))], "rt_fitted(m, hdr(m.h, ref($)), $)")
+		if a.may(NUM): return s.e([t, seen, s.say_is_num(t, a.num), all], "((refers($) and $) or $ or $)")
+		return s.e([t, seen, all], "(refers($) and $ or $)")
+	if a.may(STR) and a.text == NONE: return s.e([t, all], "(is_text(m.h, $) or $)")
+	if a.bits & BOOL == BOOL: return s.e([t, all], "($ >> 48 == 0xfffb or $)")
+	return all
+fn say_sort_test(edit s: Em, t: Text, x, is: Value) -> Text:
+	var l: Text[+]
+	for how in s.sorts(x, is):
+		match how:
+			Direct: l.add(s.e([t], "(not is_ref($))"))
+			Number: l.add(s.e([t], "number($)"))
+			Boolean: l.add(s.e([t], "$ >= TAGB"))
+			NoNumber: l.add(s.e([t], "$ >= TAGR"))
+			NoBoolean: l.add(s.e([t], "$ -% TAGB >= HOLE - TAGB"))
+			NoText: l.add(s.e([t, t], "(not refers($) or hdr(m.h, ref($)) > 1)"))
+	return Text.None if l.len == 0 else s.e([s.listed(l, " and ")], "($)")
+fn say_is_one(edit s: Em, x: Ex, a: Value) -> Text or Not: // is it something that compiled code can look into?
+	var its, kinds: u32[+]
+	for h in s.tame(a):
+		if s.an.sort_of(h - KIND0) == Sort.It: its.add(h)
+		else: kinds.add(h)
+	if x.rep == Rep.Z:
+		if x.is.objs == 0: return s.says(true)
+		let o = s.an.at(x.is, 0)
+		return s.e([n(s.obj_const(o)), n(o + KIND0)], "(hdr(m.h, $) == $)")
+	// A number or nothing, where only one of them is expected.
+	if x.rep == Rep.N and x.is.may(NULLISH) and x.is.may(NUM) and a.may(NUM) != a.may(NULLISH):
+		return s.e([x.e], "(raw($) != UNDEFV)" if a.may(NUM) else "(raw($) == UNDEFV)")
+	if x.rep != Rep.R and x.rep != Rep.V: return s.says(true)
+	let r = x.e if x.rep == Rep.R else s.e([x.e], "ref($)")
+	var refs: Text[+]
+	if a.may(STR) and x.is.may(STR): refs.add(s.e([r], "hdr(m.h, $) < 2"))
+	if kinds.len < 4:
+		for h in kinds: refs.add(s.e([r, n(h)], "hdr(m.h, $) == $"))
+	else: refs.add(s.e([r, n(s.hand.sets.entry(kinds))], "rt_set(hdr(m.h, $), $)"))
+	// What an iterator gives is as expected if what it goes over still has the form that says so.
+	for h in its:
+		let mine = s.e([r, n(KIND0), n(s.an.objs.len)], "hdr(m.h, $) -% $ < $" if s.is_borrowed(h - KIND0) else "hdr(m.h, at32(m.h, $, 4)) -% $ < $")
+		refs.add(mine if s.is_borrowed(h - KIND0) else s.e([r, n(h), mine], "(hdr(m.h, $) == $ and $)"))
+	var e = s.says(false)
+	if refs.len > 0: e = s.together(refs, " or ")
+	if x.is.may(NULLISH):
+		if a.may(NULLISH): e = s.e([r], "$ < 2") if s.is_false(e) else s.e([r, e], "($ < 2 or $)")
+		else if not s.is_false(e): e = s.e([r, e], "($ > 1 and $)")
+	if x.rep == Rep.R: return e
+	var l: Text[+]
+	if a.may(NUM) and x.is.may(NUM): l.add(s.e([x.e], "number($)"))
+	if a.may(BOOL) and x.is.may(BOOL): l.add(s.e([x.e], "$ >= TAGB"))
+	if not s.is_false(e): l.add(s.e([x.e, e], "(is_ref($) and $)"))
+	return s.says(false) if l.len == 0 else s.together(l, " or ")
+fn together(edit s: Em, l: Text[], between: u8[]) -> Text: // in parentheses, if they are not there already
+	if l.len > 1: return s.e([s.listed(l, between)], "($)")
+	let Piece(from, to) = l[0] else: return l[0]
+	return l[0] if is_whole_one(s.texts[from..<to]) else s.e([l[0]], "($)")
+fn say_in_range(edit s: Em, x: Ex, a: Value) -> Text:   // is a number one of those that are expected?
+	if not a.is_num() or not x.is.may(NUM) or either(a.num, x.is.num) == a.num: return s.says(true)
+	match x.rep:
+		I: return s.e([x.e, s.whole(a.num.lo), x.e, s.whole(a.num.hi)], "($ >= $ and $ <= $)")
+		D, N: return s.e([x.e, s.say_num(a.num.lo), x.e, s.say_num(a.num.hi), x.e], "($ >= $ and $ <= $ and is_i32($))")
+		V: return s.say_num_in(x.e, a.num)
+		_: return s.says(false)                     // a constant that isn't one of them
+
+// ---- what an operation gives
+
+fn say_put_val(edit s: Em, v: V, x: Ex) or Not:
+	if s.reps[v] != Rep.Z: s.say_def(Text.Var(v), s.reps[v], try s.say_conv(x, s.reps[v]))
+fn say_set_val(edit s: Em, v: V, x: Ex, p: Program) or Not:
+	let is = s.in_use(v)
+	if v != s.cur or not s.an.trusts.has(s.here()) or x.is == is:
+		try s.say_put_val(v, x)
+		return
+	if is_plain_whole(is) and x.is.only(NUM | NULLISH) and (x.rep == Rep.D or x.rep == Rep.N or x.rep == Rep.V):
+		try s.say_set_whole(p, v, x, is)
+		return
+	let e = try s.say_conv(x, Rep.V)
+	// Nothing that a training run has seen: the interpreter does the rest.
+	if s.never_seen(x.is, is):
+		try s.say_hand_over(e, p)
+		return
+	let t = s.say_held(Rep.V, e)
+	var test = s.say_sort_test(t, x.is, is)
+	if test == Text.None:
+		let fit = s.fit(is)
+		test = s.say_fits(t, v, fit)
+	let at = s.say_rare(s.e([test], "(not $)"))
+	try s.say_hand_over(t, p)
+	s.say_end(at)
+	try s.say_put_val(v, Ex(e: t, rep: Rep.V, is:))
+fn say_set_whole(edit s: Em, p: Program, v: V, x: Ex, is: Value) or Not: // for what has to be an integer
+	// The same bits again say that it is one, and neither missing, null, nor a negative zero.
+	let d = s.say_held(x.rep, x.e)
+	let t = s.tmp()
+	let far = Text.None if x.is.num.lo >= is.num.lo and x.is.num.hi <= is.num.hi else s.e([t, s.whole(is.num.lo), t, s.whole(is.num.hi)], " or $ < $ or $ > $")
+	s.say_def(t, Rep.I, s.e([d], "whole(of_bits($))" if x.rep == Rep.V else "whole($)"))
+	let e = try s.say_conv(Ex(e: d, rep: x.rep, is: x.is), Rep.V)
+	let at = s.say_rare(s.e([t, d, far], "(raw(rounded($)) != $$)" if x.rep == Rep.V else "(raw(rounded($)) != raw($)$)"))
+	try s.say_hand_over(e, p)
+	s.say_end(at)
+	try s.say_put_val(v, int(t, is.num))
+fn say_given(edit s: Em, p: Program) or Not:            // before the first thing that a function does: are its arguments what they are taken to be?
+	var tests, held: Text[+]
+	let all = copy(s.taken)
+	for x in all.entries:
+		let t = s.say_held(Rep.V, try s.say_conv(x.value, Rep.V))
+		let fit = s.fit(s.in_use(x.key))
+		tests.add(s.say_fits(t, x.key, fit))
+		held.add(t)
+	let fine = s.together(tests, " and ")
+	let at = s.say_rare(s.not_so(fine))
+	try s.say_hand_over(Text.None, p)
+	s.say_end(at)
+	s.taken = Map()
+	for x, i in all.entries:
+		try s.say_put_val(x.key, Ex(e: held[i], rep: Rep.V, is: s.in_use(x.key)))
+		s.say_root_of(x.key)
+		s.say_shut(x.key)
+fn say_shut(edit s: Em, v: V):
+	if s.is_shut(v): s.say_line([n(v)], "rt_shut(edit m, v$)" if s.reps[v] == Rep.R else "rt_shut_v(edit m, v$)")
+fn say_root(edit s: Em, slot: u32, x: Ex):              // for the collector
+	if x.rep == Rep.R: s.say_line([n(slot), x.e], "root(edit m, fp, $, $)")
+	if x.rep == Rep.V: s.say_line([n(slot), x.e], "root(edit m, fp, $, ref_of($))")
+fn say_root_of(edit s: Em, v: V):
+	if s.roots.len > 0 and s.roots[v] != NONE: s.say_root(s.roots[v], s.ex(v))
+
+// ---- looks at what later parts rely on
+
+fn say_result(edit s: Em, v: V) -> Text or Not:         // of an operation, as the interpreter needs it
+	return s.say_conv(s.raw_ex(v), Rep.V) if s.live.used[v] else n(0)
+fn is_left_out(s: Em, p: Program, v: V) -> bool:        // what nobody needs is not made at all: it may be made of something that is not there
+	return not s.flows[s.f].of[v].needed and not is_entry(p.funcs[s.f].vals[v].op) and not s.in_use(v).is_none()
+fn say_look_again(edit s: Em, p: Program, v: V, ahead: bool) or Not:
+	var tests: Text[+]
+	for x in s.relied_on(v, ahead):
+		if s.is_left_out(p, x.v): continue
+		let is = try s.say_is_one(s.raw_ex(x.v), x.is)
+		if not s.is_true(is): tests.add(is)
+	if tests.len == 0: return
+	let e = try s.say_result(v)
+	let fine = s.together(tests, " and ")
+	let at = s.say_rare(s.not_so(fine))
+	try s.say_hand_over(e, p)
+	s.say_end(at)
+fn say_crack_test(edit s: Em, p: Program, v: V) or Not: // has the operation ended the use of this copy?
+	if not s.solid: return
+	let e = try s.say_result(v)
+	let at = s.say_rare(s.t("cracked(m.h)"))
+	try s.say_hand_over(e, p)
+	s.say_end(at)

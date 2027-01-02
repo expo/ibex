@@ -1,0 +1,713 @@
+// What JavaScript has to know of Unicode 17: case, the four normal forms, which characters a name may have, the properties for regular expressions,
+// and how many columns a character takes. The tables are in unicode_data.lsr, which tools/unicode.py writes. Nobody asks the system for any of this.
+use unicode_data
+
+const U_NONE: u32 = 0xffffffff
+const MAX_CP = 0x10ffff
+const HANGUL_S = 0xac00
+const HANGUL_L = 0x1100
+const HANGUL_V = 0x1161
+const HANGUL_T = 0x11a7
+record Reached: i, out: u32
+
+// --- Trie & table lookups ---
+fn in_spans(sp: u32[], c: u32) -> bool:
+	var i: u32 = 0
+	while i + 1 < sp.len:
+		if c >= sp[i] and c <= sp[i + 1]: return true
+		i += 2
+	return false
+inline fn name_bits(c: u32) -> u32:
+	if c >= 0x40000: return 1 if in_spans(HI_IDC, c) else 0
+	let q = c >> 2
+	return (u32(NM_D[u32(NM_S1[(u32(NM_S0[q >> 8]) << 4) | ((q >> 4) & 15)]) + (q & 15)]) >> ((c & 3) << 1)) & 3
+fn u_name(c: u32, first: bool) -> bool: return name_bits(c) >= (2 if first else 1)
+fn u_columns(c: u32) -> u32:
+	if c >= 0x40000: return 0 if in_spans(CASE_HI_IGN, c) else 1
+	let q = c >> 2
+	return (u32(CL_D[(u32(CL_S1[(u32(CL_S0[q >> 8]) << 5) | ((q >> 3) & 31)]) << 3) | (q & 7)]) >> ((c & 3) << 1)) & 3
+inline fn case_id(c: u32) -> u32:
+	if c < 0x500: return u32(CA_FAST[c])
+	if c >= 0x20000: return 0
+	let x = c - 0x500
+	return u32(CA_D[u32(CA_S1[(u32(CA_S0[x >> 8]) << 4) | ((x >> 4) & 15)]) + (x & 15)])
+inline fn is_case_ign(c: u32) -> bool: return (CASE_FLG[case_id(c)] & 2) != 0 if c < 0x20000 else in_spans(CASE_HI_IGN, c)
+inline fn is_cased(c: u32) -> bool: return c < 0x20000 and (CASE_FLG[case_id(c)] & 1) != 0
+inline fn norm_id(c: u32) -> u32:
+	if c >= 0x30000: return 0
+	return u32(NO_D[u32(NO_S1[(u32(NO_S0[c >> 8]) << 4) | ((c >> 4) & 15)]) + (c & 15)])
+inline fn fast_dirty(form_off, u: u32) -> bool:
+	return ((FAST_W[u32(FAST_S1[(form_off & 3072) | ((u & 0xffff) >> 6)])] >> (u & 63)) & 1) != 0
+
+// --- UTF-16 helpers ---
+inline fn emit_u16(edit dest: u16[], edit out: u32, u: u16):
+	if out < dest.len: dest[out] = u
+	out +%= 1
+inline fn emit_cp(edit dest: u16[], edit out: u32, cp: u32):
+	if cp < 0x10000: emit_u16(edit dest, edit out, u16(cp))
+	else:
+		emit_u16(edit dest, edit out, u16(0xd800 + ((cp - 0x10000) >> 10)))
+		emit_u16(edit dest, edit out, u16(0xdc00 + ((cp - 0x10000) & 0x3ff)))
+inline fn copy_slice(src: u16[], from, n: u32, edit dest: u16[], edit out: u32):
+	if out < dest.len: dest[out..+min(n, dest.len - out)] = src[from..+min(n, dest.len - out)]
+	out +%= n
+inline fn read_cp(src: u16[], edit i: u32) -> u32:
+	let u = u32(src[i])
+	i +%= 1
+	if u >= 0xd800 and u <= 0xdbff and i < src.len and u32(src[i]) >= 0xdc00 and u32(src[i]) <= 0xdfff:
+		let lo = u32(src[i])
+		i +%= 1
+		return 0x10000 + ((u - 0xd800) << 10) + (lo - 0xdc00)
+	return u
+inline fn read_cp_back(src: u16[], edit i: u32) -> u32:
+	i -= 1
+	let u = u32(src[i])
+	if u >= 0xdc00 and u <= 0xdfff and i > 0 and u32(src[i - 1]) >= 0xd800 and u32(src[i - 1]) <= 0xdbff:
+		i -= 1
+		return 0x10000 + ((u32(src[i]) - 0xd800) << 10) + (u - 0xdc00)
+	return u
+inline fn is_clean_sur(src: u16[], i: u32) -> bool:
+	let u = u32(src[i])
+	if u < 0xd800 or u > 0xdbff or i + 1 >= src.len: return false
+	let lo = u32(src[i + 1])
+	return lo >= 0xdc00 and lo <= 0xdfff and norm_id(0x10000 + ((u - 0xd800) << 10) + (lo - 0xdc00)) == 0
+
+// --- Case conversion (how = 0 lower, 1 upper) ---
+fn final_sigma(src: u16[], pos: u32) -> bool:
+	ships
+	var j = pos
+	var before = false
+	while j > 0:
+		let c = read_cp_back(src, edit j)
+		if not is_case_ign(c):
+			before = is_cased(c)
+			break
+	if not before: return false
+	var k = pos + 1
+	while k < src.len:
+		let c = read_cp(src, edit k)
+		if not is_case_ign(c): return not is_cased(c)
+	return true
+fn emit_special_case(cp: u32, edit dest: u16[], out0: u32) -> u32:
+	ships
+	var out = out0
+	var lo: u32 = 0
+	var hi = CASE_SPEC_KEY.len
+	while lo < hi:
+		let mid = lo + ((hi - lo) >> 1)
+		if u32(CASE_SPEC_KEY[mid]) < cp: lo = mid + 1
+		else: hi = mid
+	if lo < CASE_SPEC_KEY.len and u32(CASE_SPEC_KEY[lo]) == cp:
+		for k in 0..<3:
+			if CASE_SPEC_VAL[lo * 3 + k] != 0: emit_u16(edit dest, edit out, CASE_SPEC_VAL[lo * 3 + k])
+	return out
+inline fn apply_sup_delta(cp, d: u32) -> u32: return cp if d == 0 else (cp +% d if d < 0x8000 else cp -% (0x10000 - d))
+fn case_apply_sup(upper: bool, cp: u32, edit dest: u16[], out0: u32) -> u32:
+	ships
+	var out = out0
+	emit_cp(edit dest, edit out, apply_sup_delta(cp, u32(CASE_UPP[case_id(cp)] if upper else CASE_LOW[case_id(cp)])))
+	return out
+inline fn convert_case_body(upper: bool, src: u16[], edit dest: u16[]) -> u32:
+	let n = src.len
+	let lim = min(n, dest.len)
+	var i: u32 = 0
+	let va = u16x8('a') if upper else u16x8('A')
+	let vz = u16x8('z') if upper else u16x8('Z')
+	while lim - i >= 8:
+		let v = u16x8(src[i..+8])
+		if not v.lt(u16x8(0x80)).all():
+			let ok = v.lt(u16x8(0x80)) | (v -% u16x8(0x300)).lt(u16x8(0x45)) | (v -% u16x8(0x2000)).lt(u16x8(0x71)) | (v -% u16x8(0x2d2e)).lt(u16x8(0x7912)) | (v -% u16x8(0xabc0)).lt(u16x8(0x2c41)) | (v -% u16x8(0xd83b)).lt(u16x8(0x22c5))
+			if not ok.all(): break
+		let hit = v.ge(va) & v.le(vz) & u16x8(32)
+		dest[i..+8] = (v ^ hit) if upper else (v | hit)
+		i +%= 8
+	var out = i
+	while i < n and out < dest.len:
+		let u = u32(src[i])
+		if guess(u < 0x500):
+			let d = u32(CASE_UPP[u32(CA_FAST[u])] if upper else CASE_LOW[u32(CA_FAST[u])])
+			if guess(d != 0x8000 and (upper or d != 0x8001)):
+				dest[out] = u16((u +% d) & 0xffff)
+				i +%= 1
+				out +%= 1
+				continue
+			if not upper and d == 0x8001:
+				dest[out] = u16(0x03c2 if final_sigma(src, i) else 0x03c3)
+				out +%= 1
+			else: out = emit_special_case(u, edit dest, out)
+			i +%= 1
+		else if u >= 0xd800 and u <= 0xdbff and i + 1 < n and u32(src[i + 1]) >= 0xdc00 and u32(src[i + 1]) <= 0xdfff:
+			out = case_apply_sup(upper, read_cp(src, edit i), edit dest, out)
+		else:
+			let d = u32(CASE_UPP[case_id(u)] if upper else CASE_LOW[case_id(u)])
+			if guess(d != 0x8000):
+				dest[out] = u16((u +% d) & 0xffff)
+				out +%= 1
+			else: out = emit_special_case(u, edit dest, out)
+			i +%= 1
+	while i < n:
+		let cp = read_cp(src, edit i)
+		if u32(CASE_UPP[case_id(cp)] if upper else CASE_LOW[case_id(cp)]) == 0x8000: out = emit_special_case(cp, edit dest, out)
+		else: out +%= (2 if cp >= 0x10000 else 1)
+	return out
+fn convert_lower(src: u16[], edit dest: u16[]) -> u32:
+	ships
+	return convert_case_body(false, src, edit dest)
+fn convert_upper(src: u16[], edit dest: u16[]) -> u32:
+	ships
+	return convert_case_body(true, src, edit dest)
+
+// --- Normalization (how = 2 NFC, 3 NFD, 4 NFKC, 5 NFKD) ---
+inline fn decomp_rank(cp: u32) -> u32:
+	let blk = cp >> 6
+	let idx = u32(DECOMP_S1[(u32(DECOMP_S0[blk >> 5]) << 5) | (blk & 31)])
+	return u32(DECOMP_BASE[idx]) + u32(ones(DECOMP_BMAP[idx] & ((u64(1) <<% (cp & 63)) -% 1)))
+fn decomp_run_target(cp: u32) -> u32:
+	var lo: u32 = 0
+	var hi = DECOMP_RUN_M.len
+	while lo < hi:
+		let mid = lo + ((hi - lo) >> 1)
+		if (DECOMP_RUN_M[mid] & 0x3ffff) <= cp: lo = mid + 1
+		else: hi = mid
+	return u32(DECOMP_RUN_D[lo - 1]) + (cp - (DECOMP_RUN_M[lo - 1] & 0x3ffff))
+fn compose_pair(a, b: u32) -> u32:
+	if a >= HANGUL_L and a <= 0x1112 and b >= HANGUL_V and b <= 0x1175: return HANGUL_S + ((a - HANGUL_L) * 21 + (b - HANGUL_V)) * 28
+	if a >= HANGUL_S and a <= 0xd7a3 and b >= 0x11a8 and b <= 0x11c2 and (a - HANGUL_S) % 28 == 0: return a + (b - HANGUL_T)
+	if a < 0x10000 and b < 0x10000:
+		let k = (a << 16) | b
+		let sl = (((k *% 0x27d4eb2d) >> 22) +% u32(COMP_DISP[(k *% 0x9e3779b1) >> 24])) & 1023
+		return u32(COMP_VAL[sl]) if COMP_KEY[sl] == k else 0
+	var i: u32 = 0
+	while i + 2 < COMP_SUP.len:
+		if COMP_SUP[i] == a and COMP_SUP[i + 1] == b: return COMP_SUP[i + 2]
+		i += 3
+	return 0
+fn add_cp(edit buf: u32[], edit cbuf: u8[], edit blen: u32, cp: u32, compat: bool, edit ov: bool):
+	if compat and u32((NORM_FLG[norm_id(cp)] >> 4) & 7) >= 5:
+		expand_raw(cp, true, edit buf, edit cbuf, edit blen, edit ov)
+		return
+	if blen < buf.len:
+		buf[blen] = cp
+		cbuf[blen] = NORM_CCC[norm_id(cp)]
+		blen +%= 1
+	else: ov = true
+fn expand_raw(cp: u32, compat: bool, edit buf: u32[], edit cbuf: u8[], edit blen: u32, edit ov: bool):
+	ships
+	if cp >= HANGUL_S and cp <= 0xd7a3:
+		let s = cp - HANGUL_S
+		add_cp(edit buf, edit cbuf, edit blen, HANGUL_L + s / 588, false, edit ov)
+		add_cp(edit buf, edit cbuf, edit blen, HANGUL_V + (s % 588) / 28, false, edit ov)
+		if s % 28 != 0: add_cp(edit buf, edit cbuf, edit blen, HANGUL_T + (s % 28), false, edit ov)
+		return
+	let fl = NORM_FLG[norm_id(cp)]
+	let dk = u32((fl >> 4) & 7)
+	if dk == 0 or (not compat and dk >= 5):
+		add_cp(edit buf, edit cbuf, edit blen, cp, false, edit ov)
+		return
+	let sub_k = compat and dk <= 4 and (fl & 0x80) != 0
+	if dk == 1 or dk == 5 or dk == 4 or dk == 7:
+		add_cp(edit buf, edit cbuf, edit blen, u32(DECOMP_VAL[decomp_rank(cp)]) if (dk == 1 or dk == 5) else decomp_run_target(cp), sub_k, edit ov)
+		return
+	let pv = u32(DECOMP_VAL[decomp_rank(cp)])
+	if dk == 2:
+		add_cp(edit buf, edit cbuf, edit blen, COMP_KEY[pv] >> 16, sub_k, edit ov)
+		add_cp(edit buf, edit cbuf, edit blen, COMP_KEY[pv] & 0xffff, sub_k, edit ov)
+		return
+	let off = (pv >> 3) + (1 if (pv & 7) == 7 else 0)
+	let ulen = u32(DECOMP_POOL[pv >> 3]) if (pv & 7) == 7 else ((pv & 7) + 2)
+	var j: u32 = 0
+	while j < ulen:
+		add_cp(edit buf, edit cbuf, edit blen, read_cp(DECOMP_POOL[off..+ulen], edit j), sub_k, edit ov)
+fn flush_seg(edit buf: u32[], edit cbuf: u8[], n: u32, compose: bool, edit dest: u16[], edit out: u32):
+	ships
+	for i in 1..<n:
+		let cc = cbuf[i]
+		if cc != 0 and cbuf[i - 1] > cc:
+			let cp = buf[i]
+			var j = i
+			while j > 0 and cbuf[j - 1] > cc:
+				buf[j] = buf[j - 1]
+				cbuf[j] = cbuf[j - 1]
+				j -= 1
+			buf[j] = cp
+			cbuf[j] = cc
+	var wr = n
+	if compose:
+		var si = U_NONE
+		var last_cc: u32 = 0
+		wr = 0
+		for k in 0..<n:
+			let ch = buf[k]
+			let cc = u32(cbuf[k])
+			if si != U_NONE and (last_cc < cc or last_cc == 0):
+				let comp = compose_pair(buf[si], ch)
+				if comp != 0:
+					buf[si] = comp
+					continue
+			if cc == 0: si = wr
+			last_cc = cc
+			buf[wr] = ch
+			wr +%= 1
+	for k in 0..<wr: emit_cp(edit dest, edit out, buf[k])
+// Zero-allocation fallback for extraordinarily long combining sequences (>128 cps)
+fn norm_huge_seg(src: u16[], from, to: u32, compat, compose: bool, edit dest: u16[], edit out: u32):
+	ships
+	var tmp: u32[32]
+	var tcc: u8[32]
+	var starter, final_s: u32
+	var has_s = false
+	var i = from
+	while i < to:
+		var tl: u32 = 0
+		var ov = false
+		expand_raw(read_cp(src, edit i), compat, edit tmp, edit tcc, edit tl, edit ov)
+		for k in 0..<tl:
+			if tcc[k] != 0: continue
+			let c2 = compose_pair(starter, tmp[k]) if (compose and has_s) else 0
+			if c2 != 0: starter = c2
+			else:
+				if has_s: emit_cp(edit dest, edit out, starter)
+				starter = tmp[k]
+				has_s = true
+	final_s = starter
+	for phase in (0 if (compose and has_s) else 1)..<2:
+		if phase == 1 and has_s: emit_cp(edit dest, edit out, final_s)
+		var cur_s = starter
+		var cc_it: u32 = 1
+		var blk: u32 = 0
+		while cc_it <= 254:
+			var nxt: u32 = 255
+			var p = from
+			while p < to:
+				var tl: u32 = 0
+				var ov = false
+				expand_raw(read_cp(src, edit p), compat, edit tmp, edit tcc, edit tl, edit ov)
+				for k in 0..<tl:
+					let c = u32(tcc[k])
+					if c == cc_it:
+						let c2 = compose_pair(cur_s, tmp[k]) if (compose and has_s and blk < c) else 0
+						if c2 != 0: cur_s = c2
+						else:
+							blk = c
+							if phase == 1: emit_cp(edit dest, edit out, tmp[k])
+					else if c > cc_it and c < nxt: nxt = c
+			cc_it = nxt
+		if phase == 0: final_s = cur_s
+fn norm_dirty_seg(src: u16[], i0, out0, form_off: u32, compat, compose: bool, edit dest: u16[]) -> Reached:
+	ships
+	var i = i0
+	var out = out0
+	var buf: u32[128]
+	var cbuf: u8[128]
+	var seg_start = i
+	var blen: u32 = 0
+	var ov = false
+	while i < src.len:
+		let cp_start = i
+		if blen > 0 and not fast_dirty(form_off, u32(src[i])): break
+		let cp = read_cp(src, edit i)
+		let fl = NORM_FLG[norm_id(cp)]
+		let dk = u32((fl >> 4) & 7)
+		let qc = u32((fl >> 2) & 3) if compat else u32(fl & 3)
+		if blen > 0 and NORM_CCC[norm_id(cp)] == 0 and (not compose or qc == 0):
+			if (dk == 0 or (not compat and dk >= 5)) and (compose or cp < HANGUL_S or cp > 0xd7a3):
+				i = cp_start
+				break
+			if (fl & 0x80) == 0:
+				if ov: norm_huge_seg(src, seg_start, cp_start, compat, compose, edit dest, edit out)
+				else: flush_seg(edit buf, edit cbuf, blen, compose, edit dest, edit out)
+				seg_start = cp_start
+				blen = 0
+				ov = false
+		if not ov: expand_raw(cp, compat, edit buf, edit cbuf, edit blen, edit ov)
+	if ov: norm_huge_seg(src, seg_start, i, compat, compose, edit dest, edit out)
+	else: flush_seg(edit buf, edit cbuf, blen, compose, edit dest, edit out)
+	return Reached(i:, out:)
+fn convert_nfd(compat: bool, src: u16[], edit dest: u16[]) -> u32:
+	ships
+	let form_off: u32 = 3072 if compat else 1024
+	let vlim = u16x8(0xa0) if compat else u16x8(0xc0)
+	let n = src.len
+	var i, prev_cc: u32
+	while min(n, dest.len) - i >= 8:
+		let v = u16x8(src[i..+8])
+		if not v.lt(vlim).all(): break
+		dest[i..+8] = v
+		i +%= 8
+	var out = i
+	while i < n:
+		let run_s = i
+		while i < n and out < dest.len:
+			let u = u32(src[i])
+			if fast_dirty(form_off, u): break
+			dest[out] = u16(u)
+			i +%= 1
+			out +%= 1
+		if i > run_s: prev_cc = 0
+		if i >= n: break
+		let u = u32(src[i])
+		if not fast_dirty(form_off, u):
+			i +%= 1
+			out +%= 1
+			prev_cc = 0
+			continue
+		if u >= HANGUL_S and u <= 0xd7a3:
+			let s = u - HANGUL_S
+			emit_u16(edit dest, edit out, u16(HANGUL_L + s / 588))
+			emit_u16(edit dest, edit out, u16(HANGUL_V + (s % 588) / 28))
+			if s % 28 != 0: emit_u16(edit dest, edit out, u16(HANGUL_T + (s % 28)))
+			i +%= 1
+			prev_cc = 0
+			continue
+		if is_clean_sur(src, i):
+			copy_slice(src, i, 2, edit dest, edit out)
+			i +%= 2
+			prev_cc = 0
+			continue
+		if u < 0xd800 or u > 0xdfff:
+			let id = norm_id(u)
+			let cc = u32(NORM_CCC[id])
+			let fl = NORM_FLG[id]
+			let dk = u32((fl >> 4) & 7)
+			if (dk == 0 or (not compat and dk >= 5)) and cc >= prev_cc:
+				emit_u16(edit dest, edit out, u16(u))
+				i +%= 1
+				prev_cc = cc
+				continue
+			if prev_cc == 0 and (fl & 0x80) == 0 and (i + 1 >= n or not fast_dirty(form_off, u32(src[i + 1]))):
+				if dk == 2 or dk == 3 or (compat and dk == 6):
+					let pv = u32(DECOMP_VAL[decomp_rank(u)])
+					if dk == 2:
+						emit_u16(edit dest, edit out, u16(COMP_KEY[pv] >> 16))
+						emit_u16(edit dest, edit out, u16(COMP_KEY[pv] & 0xffff))
+						i +%= 1
+						continue
+					if (pv & 7) < 7:
+						for j in 0..<((pv & 7) + 2): emit_u16(edit dest, edit out, DECOMP_POOL[(pv >> 3) + j])
+						i +%= 1
+						continue
+		if prev_cc > 0:
+			while i > 0 and NORM_CCC[norm_id(u32(src[i - 1]))] != 0:
+				i -= 1
+				out -= 1
+			prev_cc = 0
+		let pos = norm_dirty_seg(src, i, out, form_off, compat, false, edit dest)
+		i = pos.i
+		out = pos.out
+	return out
+fn convert_nfc(compat: bool, src: u16[], edit dest: u16[]) -> u32:
+	ships
+	let form_off: u32 = 2048 if compat else 0
+	let vlim = u16x8(0xa0) if compat else u16x8(0x300)
+	let n = src.len
+	var i, out: u32
+	while i < n:
+		let start = i
+		while n - i >= 8:
+			if not u16x8(src[i..+8]).lt(vlim).all(): break
+			i +%= 8
+		while i < n:
+			if fast_dirty(form_off, u32(src[i])):
+				if is_clean_sur(src, i):
+					i +%= 2
+					continue
+				break
+			i +%= 1
+		if i == n:
+			copy_slice(src, start, n - start, edit dest, edit out)
+			break
+		var clean_end = i
+		if clean_end > start: let _ = read_cp_back(src, edit clean_end)
+		if clean_end > start: copy_slice(src, start, clean_end - start, edit dest, edit out)
+		let pos = norm_dirty_seg(src, clean_end, out, form_off, compat, true, edit dest)
+		i = pos.i
+		out = pos.out
+	return out
+fn u_convert(how: u32, src: u16[], edit dest: u16[]) -> u32:
+	match how:
+		0: return convert_lower(src, edit dest)
+		1: return convert_upper(src, edit dest)
+		2: return convert_nfc(false, src, edit dest)
+		3: return convert_nfd(false, src, edit dest)
+		4: return convert_nfc(true, src, edit dest)
+		5: return convert_nfd(true, src, edit dest)
+		_: return 0
+
+// --- u_cases ---
+fn u_cases(u: bool, edit to: u32[]) -> u32:
+	var n, di: u32
+	let lim: u32 = 0x20000 if u else 0x10000
+	for c in 0..<lim:
+		var dst = c
+		if not u:
+			let d = u32(CASE_UPP[case_id(c)])
+			let up = (c +% d) & 0xffff
+			if d != 0 and d != 0x8000 and not (c > 127 and up < 128): dst = up
+		else:
+			let d = u32(CASE_LOW[case_id(c)])
+			dst = 0x03c3 if d == 0x8001 else (c if (d == 0 or d == 0x8000) else (((c +% d) & 0xffff) if c < 0x10000 else apply_sup_delta(c, d)))
+			if di < CF_DIFF_CP.len and u32(CF_DIFF_CP[di]) == c:
+				dst = u32(CF_DIFF_TO[di])
+				di += 1
+		if dst != c and n + 1 < to.len:
+			to[n] = c
+			to[n + 1] = dst
+			n += 2
+	return n
+
+// --- u_property ---
+fn find_alias(tbl: u8[], key: u8[]) -> u32:
+	var i: u32 = 0
+	while i < tbl.len:
+		let klen = u32(tbl[i])
+		if klen == key.len and tbl[i + 2..+klen] == key: return u32(tbl[i + 1])
+		i += 2 + klen
+	return U_NONE
+fn read_vi(data: u8[], edit i: u32) -> u32:
+	var v, sh: u32
+	while i < data.len:
+		let b = u32(data[i])
+		i += 1
+		v |= (b & 127) <<% sh
+		if (b & 128) == 0: break
+		sh += 7
+	return v
+fn emit_span(edit to: u32[], edit n: u32, a, b: u32):
+	if n >= 2 and to[n - 1] + 1 >= a:
+		if b > to[n - 1]: to[n - 1] = b
+		return
+	if n + 1 < to.len:
+		to[n] = a
+		to[n + 1] = b
+		n += 2
+fn decode_prop_list(pid: u32, edit to: u32[]) -> u32:
+	var i = u32(PROP_OFF[pid])
+	var prev, n: u32
+	while i < u32(PROP_OFF[pid + 1]):
+		let b = u32(PROP_DATA[i])
+		i += 1
+		var g = (b & 127) if (b & 0x80) != 0 else (b >> 3)
+		if (b & 0x80) != 0 and g == 127: g += read_vi(PROP_DATA, edit i)
+		let l = read_vi(PROP_DATA, edit i) if (b & 0x80) != 0 else (b & 7)
+		emit_span(edit to, edit n, prev + g, prev + g + l)
+		prev += g + l + 1
+	return n
+fn decode_gc_mask(mask: u32, edit to: u32[]) -> u32:
+	var i, cp, n: u32
+	while i < GC_RLE.len:
+		let b = u32(GC_RLE[i])
+		i += 1
+		let g = b & 31
+		let cnt = ((b >> 5) + 1) if (b >> 5) < 7 else (8 + read_vi(GC_RLE, edit i))
+		if g == 30:
+			let hu = (mask & (u32(1) <<% GC_LU)) != 0
+			let hl = (mask & (u32(1) <<% GC_LL)) != 0
+			if hu and hl: emit_span(edit to, edit n, cp, cp + cnt * 2 - 1)
+			else if hu or hl:
+				for k in 0..<cnt: emit_span(edit to, edit n, cp + k * 2 + (0 if hu else 1), cp + k * 2 + (0 if hu else 1))
+			cp += cnt * 2
+		else:
+			if (mask & (u32(1) <<% g)) != 0: emit_span(edit to, edit n, cp, cp + cnt - 1)
+			cp += cnt
+	return n
+fn spans_op(a, b: u32[], op: u32, edit out: u32[]) -> u32:
+	var ia, ib, n, pos: u32
+	var in_a, in_b: bool
+	while ia < a.len or ib < b.len:
+		let ev_a = ((a[ia + 1] + 1) if in_a else a[ia]) if ia < a.len else 0x110000
+		let ev_b = ((b[ib + 1] + 1) if in_b else b[ib]) if ib < b.len else 0x110000
+		let nxt = min(ev_a, ev_b)
+		if nxt > pos:
+			if ((in_a or in_b) if op == 0 else ((in_a != in_b) if op == 1 else (in_a and not in_b))): emit_span(edit out, edit n, pos, nxt - 1)
+			pos = nxt
+		if ev_a == nxt:
+			if in_a: ia += 2
+			in_a = not in_a
+		if ev_b == nxt:
+			if in_b: ib += 2
+			in_b = not in_b
+	return n
+fn decode_script(sid: u32, ext: bool, edit to: u32[]) -> u32:
+	var sc_n, i, cp: u32
+	while i < SC_RLE.len:
+		let s = u32(SC_RLE[i])
+		i += 1
+		let cnt = read_vi(SC_RLE, edit i) + 1
+		if s == sid: emit_span(edit to, edit sc_n, cp, cp + cnt - 1)
+		cp += cnt
+	if not ext: return sc_n
+	var ov_rm, ov_add: u32[512]
+	var rm_n, add_n, p, prev: u32
+	while p < SCX_DATA.len:
+		let a = prev + read_vi(SCX_DATA, edit p)
+		let b = a + read_vi(SCX_DATA, edit p)
+		prev = a
+		let cnt = u32(SCX_DATA[p])
+		p += 1
+		var has = false
+		for k in 0..<cnt: has = has or u32(SCX_DATA[p + k]) == sid
+		p += cnt
+		emit_span(edit ov_rm, edit rm_n, a, b)
+		if has: emit_span(edit ov_add, edit add_n, a, b)
+	var tmp: u32[2048]
+	return spans_op(tmp[0..<spans_op(to[0..<sc_n], ov_rm[0..<rm_n], 2, edit tmp)], ov_add[0..<add_n], 0, edit to)
+fn scan_pred(kind: u32, edit to: u32[]) -> u32:
+	var n, from: u32
+	var on = false
+	let lim: u32 = 0x30000 if kind == 6 else (0x20000 if (kind == 2 or kind == 4 or kind == 5) else 0x110000)
+	for c in 0..<lim:
+		let h = (name_bits(c) >= 2) if kind == 0 else ((name_bits(c) >= 1) if kind == 1 else (is_cased(c) if kind == 2 else (is_case_ign(c) if kind == 3 else ((CASE_LOW[case_id(c)] != 0) if kind == 4 else ((CASE_UPP[case_id(c)] != 0) if kind == 5 else (((NORM_FLG[norm_id(c)] >> 2) & 3) == 2))))))
+		if h and not on:
+			from = c
+			on = true
+		else if not h and on:
+			emit_span(edit to, edit n, from, c - 1)
+			on = false
+	if on: emit_span(edit to, edit n, from, lim - 1)
+	return n
+fn binary_prop(pid: u32, edit to: u32[]) -> u32:
+	if pid < 32: return decode_prop_list(pid, edit to)
+	if pid == 32 or pid == 33:
+		var n: u32 = 0
+		emit_span(edit to, edit n, 0, MAX_CP if pid == 32 else 0x7f)
+		return n
+	if pid == 34: return decode_gc_mask(~(u32(1) <<% GC_CN), edit to)
+	if pid == 38 or pid == 39: return scan_pred(pid - 36, edit to)
+	if pid == 43 or pid == 44 or pid == 47 or pid == 48: return scan_pred(pid - 43, edit to)
+	var a, b: u32[2200]
+	match pid:
+		35, 36, 37, 40, 41:
+			let gm: u32 = GC_L_NL_MASK if pid == 35 else ((u32(1) <<% GC_LL) if pid == 36 else ((u32(1) <<% GC_LU) if pid == 37 else ((u32(1) <<% GC_SM) if pid == 40 else ((u32(1) <<% GC_ME) | (u32(1) <<% GC_MN)))))
+			return spans_op(a[0..<decode_gc_mask(gm, edit a)], b[0..<decode_prop_list(32 if pid == 35 else (33 if pid == 36 else (34 if pid == 37 else (35 if pid == 40 else 36))), edit b)], 0, edit to)
+		42: return spans_op(a[0..<decode_gc_mask(~GC_GB_EXCL, edit a)], b[0..<binary_prop(41, edit b)], 2, edit to)
+		45, 46, 49, 50:
+			return spans_op(a[0..<scan_pred(0 if pid == 45 else (1 if pid == 46 else (5 if pid == 49 else 4)), edit a)], b[0..<decode_prop_list(37 if pid == 45 else (38 if pid == 46 else (39 if pid == 49 else 40)), edit b)], 1, edit to)
+		51:
+			let n1 = spans_op(a[0..<scan_pred(4, edit a)], b[0..<scan_pred(5, edit b)], 0, edit to)
+			b[0..<n1] = to[0..<n1]
+			return spans_op(b[0..<n1], a[0..<binary_prop(49, edit a)], 0, edit to)
+		52:
+			let n1 = spans_op(a[0..<scan_pred(6, edit a)], b[0..<binary_prop(50, edit b)], 0, edit to)
+			b[0..<n1] = to[0..<n1]
+			let n2 = spans_op(b[0..<n1], a[0..<decode_prop_list(4, edit a)], 0, edit to)
+			let ndf = decode_prop_list(41, edit a)
+			if ndf == 0: return n2
+			b[0..<n2] = to[0..<n2]
+			return spans_op(b[0..<n2], a[0..<ndf], 1, edit to)
+		_: return U_NONE
+fn u_property(name, value: u8[], edit to: u32[]) -> u32:
+	if value.len == 0:
+		let gid = find_alias(GA_TBL, name)
+		if gid != U_NONE: return decode_gc_mask(GC_MASK[gid], edit to)
+		let bid = find_alias(BA_TBL, name)
+		return U_NONE if bid == U_NONE else binary_prop(bid, edit to)
+	if name == "gc" or name == "General_Category":
+		let gid = find_alias(GA_TBL, value)
+		return U_NONE if gid == U_NONE else decode_gc_mask(GC_MASK[gid], edit to)
+	if name == "sc" or name == "Script" or name == "scx" or name == "Script_Extensions":
+		let sid = find_alias(SA_TBL, value)
+		return U_NONE if sid == U_NONE else decode_script(sid, name == "scx" or name == "Script_Extensions", edit to)
+	return U_NONE
+
+// --- u_string (v-mode emoji string properties) ---
+fn nth_dv(data: u8[], idx: u32) -> u32:
+	var p, v: u32
+	for _ in 0..<(idx + 1): v += read_vi(data, edit p)
+	return v
+fn emit_str_val(edit to: u32[], idx, cp: u32):
+	if idx < to.len: to[idx] = cp
+fn zwj_nth(idx: u32, edit to: u32[]) -> u32:
+	var p, cur: u32
+	while p < ZWJ_TPL.len:
+		let hdr = u32(ZWJ_TPL[p])
+		p += 1
+		let mode = hdr >> 4
+		let tlen = hdr & 15
+		let cnt: u32 = 1 if mode == 0 else (5 if mode == 1 else (20 if mode == 2 else 25))
+		if idx < cur + cnt:
+			let off = idx - cur
+			let t0: u32 = off if mode == 1 else (off / 4 if mode == 2 else (off / 5 if mode == 3 else 0))
+			let r1: u32 = off % 4 if mode == 2 else (off % 5 if mode == 3 else 0)
+			let t1 = r1 + (1 if mode == 2 and r1 >= t0 else 0)
+			var seen_t, wr: u32
+			for j in 0..<tlen:
+				let raw_t = u32(ZWJ_TPL[p + j])
+				let tok = raw_t & 127
+				emit_str_val(edit to, wr, (0x1f3fb + (t0 if seen_t == 0 else t1)) if tok == 127 else ZWJ_PAL[tok])
+				if tok == 127: seen_t += 1
+				wr += 1
+				if (raw_t & 128) != 0:
+					emit_str_val(edit to, wr, 0x200d)
+					wr += 1
+			return wr
+		cur += cnt
+		p += tlen
+	return U_NONE
+fn string_by_kind(kind, i: u32, edit to: u32[]) -> u32:
+	let lims: u32[6] = [BE_COUNT, KC_COUNT, FL_COUNT, MS_COUNT, TAG_COUNT, ZWJ_COUNT]
+	if kind >= 6 or i >= lims[kind]: return U_NONE
+	if kind == 5: return zwj_nth(i, edit to)
+	if kind == 1:
+		emit_str_val(edit to, 0, u32(KC_B[i]))
+		emit_str_val(edit to, 1, 0xfe0f)
+		emit_str_val(edit to, 2, 0x20e3)
+		return 3
+	if kind == 4:
+		emit_str_val(edit to, 0, 0x1f3f4)
+		for j in 0..<5: emit_str_val(edit to, 1 + j, 0xe0000 + u32(TAG_B[i * 5 + j]))
+		emit_str_val(edit to, 6, 0xe007f)
+		return 7
+	emit_str_val(edit to, 0, nth_dv(BE_DV, i) if kind == 0 else ((0x1f1e6 + u32(FL_B[i * 2])) if kind == 2 else nth_dv(MS_DV, i / 5)))
+	emit_str_val(edit to, 1, 0xfe0f if kind == 0 else ((0x1f1e6 + u32(FL_B[i * 2 + 1])) if kind == 2 else (0x1f3fb + (i % 5))))
+	return 2
+fn u_string(name: u8[], i: u32, edit to: u32[]) -> u32:
+	let k = find_alias(STR_TBL, name)
+	if k < 6: return string_by_kind(k, i, edit to)
+	if k != 6: return U_NONE
+	var rem = i
+	let counts: u32[6] = [BE_COUNT, KC_COUNT, FL_COUNT, MS_COUNT, TAG_COUNT, ZWJ_COUNT]
+	for kind in 0..<6:
+		if rem < counts[kind]: return string_by_kind(kind, rem, edit to)
+		rem -= counts[kind]
+	return U_NONE
+
+// And its single characters, as `u_property` gives them. Of all these, only the emoji that are shown as such by themselves have any, without the letters for flags.
+fn u_singles(name: u8[], edit to: u32[]) -> u32:
+	let k = find_alias(STR_TBL, name)
+	if k == U_NONE: return U_NONE
+	if k != 0 and k != 6: return 0
+	let n = u_property("Emoji_Presentation", "", edit to)
+	var out, i: u32
+	while i + 1 < n:
+		if to[i] != 0x1f1e6:
+			to[out] = to[i]
+			to[out + 1] = to[i + 1]
+			out += 2
+		i += 2
+	return out
+
+// --- Laws ---
+law convert_buffer_invariance(how: u32, src: u16[], cap: u32):
+	if how > 5 or src.len > 64 or cap > 128: return
+	var full: u16[512]
+	let need = u_convert(how, src, edit full)
+	var small: u16[130]
+	for j in 0..<small.len: small[j] = 0x5a5a
+	assert u_convert(how, src, edit small[0..<cap]) == need
+	for j in 0..<min(need, min(cap, full.len)): assert small[j] == full[j]
+	for j in cap..<small.len: assert small[j] == 0x5a5a
+law norm_idempotent_and_huge_marks(how: u32, src: u16[]):
+	if how < 2 or how > 5 or src.len > 32: return
+	var a, b: u16[256]
+	let na = u_convert(how, src, edit a)
+	if na <= a.len:
+		let nb = u_convert(how, a[0..<na], edit b)
+		assert nb == na and (nb > b.len or b[0..<nb] == a[0..<na])
+	var big: u16[145]
+	big[0] = 'e'
+	for j in 1..<143: big[j] = 0x0302
+	big[143] = 0x0323
+	big[144] = '!'
+	var out: u16[200]
+	let k = u_convert(how, big, edit out)
+	assert (k == 143 and out[0] == 0x1ec7 and out[1] == 0x0302 and out[142] == '!') if (how == 2 or how == 4) else (k == 145 and out[0] == 'e' and out[1] == 0x0323 and out[2] == 0x0302 and out[144] == '!')

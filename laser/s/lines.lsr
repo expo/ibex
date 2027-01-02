@@ -1,0 +1,93 @@
+// How the notes of a training run are worded: names and numbers. training.lsr, olds.lsr and losses.lsr write such lines, and the compiler reads them (compiler/notes.lsr, src/facts.rs).
+// A line ends with \n and its parts stand one space apart, so no name may have either in it.
+use text
+use cage
+use runtime
+use numbers
+use values
+
+// A name as UTF-8. The compiler takes the whole file for damaged if anything in it is not, and then the training is lost. What would end the line becomes a space, so that only this
+// line is left out, and so does half of a pair that is alone. The character that the compiler writes such a half with (LONE in compiler/lexer.lsr) stands twice, as in its own texts.
+fn write_name(m: Cage, edit out: u8[+], s: u32):
+	let n = count_of(m, s)
+	var i = 0
+	while i < n:
+		var c = text_unit(m, s, i)
+		i += 1
+		if c & 0xf800 == 0xd800:
+			let next = text_unit(m, s, i) if i < n else 0
+			if c < 0xdc00 and next & 0xfc00 == 0xdc00:
+				c = 0x10000 + ((c & 0x3ff) << 10) + (next & 0x3ff)
+				i += 1
+			else: c = ' '
+		out.add_char(c if c != '\n' and c != '\r' and c != 0 else ' ')
+		if c == 0x10fffe: out.add_char(c)
+// Whether a name is one that stands in a line as it is: a word of ASCII, with at most so many letters.
+fn fits_line(m: Cage, s, most: u32) -> bool:
+	let n = count_of(m, s)
+	if low(m.h, s, 0) != 0 or n == 0 or n > most: return false
+	for c, i in m.h.b[u64(chars_at(m.h, s))..+u64(n)]:
+		if not (c == '_' or c == '$' or (c | 32) -% 'a' < 26 or i > 0 and c -% '0' < 10): return false
+	return true
+inline fn write_word(m: Cage, edit out: u8[+], s: u32): out.add_all(m.h.b[u64(chars_at(m.h, s))..+u64(count_of(m, s))])     // one of these
+
+// A float with 17 digits, as %.17g of C has it. That many always read back as the same float.
+fn write_g17(edit out: u8[+], x: f64):
+	if bits(x) >> 63 != 0: out.add('-')
+	let y = abs(x)
+	if not is_finite(y): return out.add_all("inf" if y == y else "nan")
+	if y < 9007199254740992 and y == trunc(y): return out.add_number(u64(y))
+	var d: u8[128] = unset
+	var e = digits_of(y, 17, edit d)
+	// digits_of goes up if y is just in the middle, as JavaScript does it, and C takes the one that is even. Such a number has 18 digits and no more.
+	if d[16] & 1 != 0:
+		var all: u8[128] = unset
+		let at = digits_of(y, 60, edit all)
+		if all[17] == '5' and all[18..<60] == ZEROS[0..<42]:
+			d[0..<17] = all[0..<17]
+			e = at
+	var n: u32 = 17
+	while n > 1 and d[n - 1] == '0': n -= 1
+	if e < -4 or e >= 17:
+		out.add(d[0])
+		if n > 1: out.add('.')
+		out.add_all(d[1..<n])
+		out.add_all("e-" if e < 0 else "e+")
+		let far = abs(e)
+		if far < 10: out.add('0')
+		out.add_number(far)
+	else if e < 0:
+		out.add_all("0.")
+		out.add_many(u32(-1 - e), '0')
+		out.add_all(d[0..<n])
+	else:
+		let whole = u32(e) + 1
+		out.add_all(d[0..<min(n, whole)])
+		if n < whole: out.add_many(whole - n, '0')
+		if n > whole: out.add('.')
+		if n > whole: out.add_all(d[whole..<n])
+const ZEROS = "000000000000000000000000000000000000000000"
+fn g17(x: f64) -> u8[+]:
+	var out: u8[+]
+	write_g17(edit out, x)
+	return out
+law as_c_writes_it():                                   // what printf gave
+	assert g17(0.1) == "0.10000000000000001" and g17(-0.0) == "-0" and g17(1e16) == "10000000000000000" and g17(1e17) == "1e+17" and g17(-inf) == "-inf"
+	assert g17(0.0001) == "0.0001" and g17(0.00001) == "1.0000000000000001e-05" and g17(5e-324) == "4.9406564584124654e-324" and g17(1.5e300) == "1.5000000000000001e+300"
+	assert g17(2.98023223876953125e-8) == "2.9802322387695312e-08" and g17(8.94069671630859375e-8) == "8.9406967163085938e-08"
+law reads_back_from_17(x: f64):
+	if not is_finite(x): return
+	let t = g17(x)
+	assert fine(to_f64(t))
+	let back = to_f64(t) else: return
+	assert bits(back) == bits(x)
+law never_ends_a_line(edit m: Cage, units: u16[], wide: bool):
+	if units.len > 200: return
+	var some: u16[+]
+	for c in units: some.add(c if wide else c & 255)
+	lay_text(edit m.h, 0x10000, some, wide)
+	var out: u8[+]
+	write_name(m, edit out, 0x10000)
+	assert is_utf8(out)
+	for c in out: assert c != '\n' and c != '\r' and c != 0
+extern fn ask_out(some: u8[]): quiet                   // writes this behind what is in the file already: vm/training.c has opened it

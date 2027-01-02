@@ -1,0 +1,28 @@
+// What the interpreter can do, and the texts that it refers to. lists.py wrote this from ops.txt and words.txt. Change those, and run it again.
+sum Ins:
+	K, MOV, MOVS, PARAM, REST, ARGS, ARGC, ARGAT, THIS, ENTRY, CALLEE, CAP, FUN, CLASS, SUPERCALL, SUPERGET,
+	SUPERSET, GLOBAL, GTYPE, GPUT, CAT, GGET, GSET, GSETT, CELL, CGET, CGETT, CSET, CSETT, SETTHIS, EARLY, RDONLY,
+	GET, LEN, SET, GETP, SETP, BRAND, DEF, DEL, DELI, GETI, SETI, OBJ, OBJN, LIT, OMIT, ARR,
+	TEMPL, REGEX, CALL, CALLU, APPLY, NEWA, NEW, CHECK, CHECKN, TAKE, STEPOVER, STEP, STEPS, ITOPEN, ITREC, ITSTEP,
+	ITMORE, ITAT, ITNEXT, ITCLOSE, AITER, ITCALL, MISSING, ITRES, FORIN, STILL, PAIRS, COPYIN, SETTLED, ARGCUT, CAUGHT, GEN,
+	YIELD, RESUMED, AWAIT, KEY, HASP, UNSUP, LOOP, JMP, JT, JF, RET, THROW, NOP, ADD, GROW, SHUT,
+	CPEEK, CJOIN, GPEEK, GJOIN, SUB, MUL, DIV, MOD, POW, AND, OR, XOR, SHL, SHR, USHR, LT,
+	LE, GT, GE, EQ, NE, SEQ, SNE, HAS, INSTOF, NEG, PLUS, NUMERIC, NOT, BITNOT, TYPEOF, STR,
+	INC, ADDK, SUBK, MULK, DIVK, MODK, ANDK, ORK, XORK, SHLK, SHRK, USHRK, JSEQ, JSNE, JSEQK, JSNEK,
+	JLT, JLTK, JNLT, JNLTK, JLE, JLEK, JNLE, JNLEK, JGT, JGTK, JNGT, JNGTK, JGE, JGEK, JNGE, JNGEK,
+	JNUL, JNNUL, RETK, CALLS, JTYPE, JNTYPE, ITFOR, SWITCH, JSEQG, JSNEG, CAPS, JFN, JNFN, JGFN, JNGFN, LOOPL,
+	LOOPX, NOTE, NOTED, NOTEF
+// The operands of each. d, r: a register that is set or read. p: the same, or 0xffff for none. i: a number. w: one with 32 bits. s: a text. j: a place in the code.
+// How many follow, and then so many times l: a register, M: 2, N: 3, O: 4, T: 5, E: 8 numbers.
+const OPERANDS: u8[8][180] = [
+	"dw", "dr", "M", "di", "diw", "d", "d", "drl", "d", "di", "d", "di", "dwl", "dipl", "drrriiwl", "drrrii", "rrrrii", "dsw", "ds", "rs",
+	"dl", "di", "ir", "ir", "drw", "dr", "drs", "rr", "rrs", "rr", "rs", "", "drsw", "dr", "rrsw", "drsws", "rrss", "rrs", "risr", "drs",
+	"drr", "drr", "rrr", "dwO", "dwwN", "dT", "drwl", "dwl", "dw", "dssw", "drrwl", "drwl", "drrwl", "drwl", "drwl", "r", "rs", "drww", "dr", "drw",
+	"drw", "dr", "dr", "drr", "drr", "drrw", "drr", "ri", "dr", "drir", "dr", "r", "drw", "drr", "dr", "drrl", "drrri", "drrrriwl", "d", "iwr",
+	"idr", "d", "dr", "dr", "drss", "s", "j", "j", "rj", "rj", "r", "r", "", "drr", "drr", "r", "drrs", "rrrr", "dir", "irrr",
+	"drr", "drr", "drr", "drr", "drr", "drr", "drr", "drr", "drr", "drr", "drr", "drr", "drr", "drr", "drr", "drr", "drr", "drr", "drr", "drr",
+	"drr", "dr", "dr", "dr", "dr", "dr", "dr", "dr", "dri", "drw", "drw", "drw", "drw", "drw", "drw", "drw", "drw", "drw", "drw", "drw",
+	"rrj", "rrj", "rwj", "rwj", "rrj", "rwj", "rrj", "rwj", "rrj", "rwj", "rrj", "rwj", "rrj", "rwj", "rrj", "rwj", "rrj", "rwj", "rrj", "rwj",
+	"rj", "rj", "w", "drrwl", "rwj", "rwj", "drr", "rE", "rij", "rij", "M", "rwj", "rwj", "iwj", "iwj", "jl", "jl", "w", "rrrs", "dwl"]
+const WORDS = "__proto__ add apply arguments bigint boolean callee caller cause configurable construct constructor default defineProperty deleteProperty done entries enumerable Error errors exec exitCode false flags fulfilled function get getOwnPropertyDescriptor getPrototypeOf groups has id index indices input isExtensible join keys lastIndex length maximumFractionDigits message minimumFractionDigits name next null number object ownKeys parseFloat parseInt preventExtensions promise prototype proxy raw reason reject rejected resolve return revoke set setPrototypeOf size source stack status string symbol then throw toISOString toJSON toLocaleString toString trimEnd trimStart true undefined value valueOf values writable @@iterator @@toStringTag"
+const OPS = "K MOV MOVS PARAM REST ARGS ARGC ARGAT THIS ENTRY CALLEE CAP FUN CLASS SUPERCALL SUPERGET SUPERSET GLOBAL GTYPE GPUT CAT GGET GSET GSETT CELL CGET CGETT CSET CSETT SETTHIS EARLY RDONLY GET LEN SET GETP SETP BRAND DEF DEL DELI GETI SETI OBJ OBJN LIT OMIT ARR TEMPL REGEX CALL CALLU APPLY NEWA NEW CHECK CHECKN TAKE STEPOVER STEP STEPS ITOPEN ITREC ITSTEP ITMORE ITAT ITNEXT ITCLOSE AITER ITCALL MISSING ITRES FORIN STILL PAIRS COPYIN SETTLED ARGCUT CAUGHT GEN YIELD RESUMED AWAIT KEY HASP UNSUP LOOP JMP JT JF RET THROW NOP ADD GROW SHUT CPEEK CJOIN GPEEK GJOIN SUB MUL DIV MOD POW AND OR XOR SHL SHR USHR LT LE GT GE EQ NE SEQ SNE HAS INSTOF NEG PLUS NUMERIC NOT BITNOT TYPEOF STR INC ADDK SUBK MULK DIVK MODK ANDK ORK XORK SHLK SHRK USHRK JSEQ JSNE JSEQK JSNEK JLT JLTK JNLT JNLTK JLE JLEK JNLE JNLEK JGT JGTK JNGT JNGTK JGE JGEK JNGE JNGEK JNUL JNNUL RETK CALLS JTYPE JNTYPE ITFOR SWITCH JSEQG JSNEG CAPS JFN JNFN JGFN JNGFN LOOPL LOOPX NOTE NOTED NOTEF" // the names of `Ins`, for the header that the C of the runtime gets

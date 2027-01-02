@@ -1,0 +1,134 @@
+// What object literals and tagged templates make.
+//
+// Who holds what: values and keys come out of registers. The object that is being made is held here as long as something can run: a key that has to become a text first, a getter of
+// what is spread. The strings of a template are held by the table that C keeps of them (W.templates).
+use cage
+use heap
+use dict
+use props
+use ops
+use loop
+use runtime
+use objects
+use defining
+use names
+use forms
+use fits
+use classes
+use rare
+use patterns
+use iter as it
+
+extern fn ask_template_text(m: Cage, plain id, plain i: u32) -> u32: quiet     // how many there are, and then for each what it says, or 0, and how it is written
+const L_METHOD = 1                                      // what an entry of LIT is, and 0 a value
+const L_GET = 2
+const L_SET = 3
+const L_SPREAD = 4
+const L_PROTO = 5
+
+// d made made n, then for each {kind, name name or register, register}. kind: 0 with a name, 1 with a register for the key, 3 the same for a function that gets it as its name, 2 `...x`
+fn object_of(edit m: Cage, pc, base: u32) -> u64 or Thrown:
+	ships
+	read i = m.h.b[pc..+16] as Ins
+	let n = u32(i.d)
+	let d = new_object(edit m, n)
+	with m.hold(text_at(d)):
+		for j in 0..<n:
+			let at = pc +% 10 +% j *% 8
+			let kind = word16(m.h, at)
+			let x = reg_at(m, base, at +% 6)
+			if kind == 2: try spread_into(edit m, d, x, base, 0, 0)
+			else:
+				let key = name_key(m, low(m.h, at +% 2, 0)) if kind == 0 else try key_of(edit m, reg_at(m, base, at +% 2))
+				if kind == 3: named_by(edit m, x, key)
+				s_d_put(edit m, d, key, x)
+	return text_at(as_kind(edit m, d, made_of(m, long(i, 4), MADE_LIT)))
+// The function or class x gets this name. But what is static in a class has been made by then, and a `name` among that, or one taken away, is what counts.
+fn named_by(edit m: Cage, x, key: u64):
+	let r = body(edit m, x)
+	var kind: Look
+	look(edit m, r, edit kind)
+	if kind.sort & S_CLASS != 0:
+		var p: Own
+		if find_own(edit m, r, NAME, edit p) != Found.One or p.flags != (F_RO | F_HID) or p.val != text_at(EMPTY): return
+	s_name_fn(edit m, x, key, "")
+// d made made cache cache n, then {name name r} for each: all names are plain and differ. The place remembers the layout. Its `at` is 0 if there will never be one here
+fn object_plain(edit m: Cage, pc, base: u32) -> u64 or Thrown:
+	ships
+	quiet
+	read i = m.h.b[pc..+16] as Ins
+	let n = u32(i.f)
+	let from = pc +% 14
+	edit c = m.h.b[long(i, 8)..+24] as Place
+	if c.hdr == NONE and n != 0 and c.at != 0:
+		let h = s_form_literal(edit m, from, n, c.proto) if first_form(m) != 0 else NONE
+		edit new = m.h.b[long(i, 8)..+24] as Place
+		if h != 0: new.hdr = h
+		if h != NONE: new.at = m.kinds[h].size if h != 0 else 0
+	let h = low(m.h, long(i, 8), 0)
+	var r: u32 = 0
+	if h != NONE:
+		r = room(edit m, u64(high_of(m.h, long(i, 8), 0)))
+		m.h.b[r..+8] as u64 = h
+		for j in 0..<n: set(edit m.h, r +% 8 +% j *% 8, reg_at(m, base, from +% 4 +% j *% 6))
+	else:
+		r = new_object(edit m, n)
+		for j in 0..<n: prop_add(edit m, r, text_at(low(m.h, from +% j *% 6, 0)), reg_at(m, base, from +% 4 +% j *% 6))
+		r = as_kind(edit m, r, made_of(m, long(i, 4), MADE_LIT))
+	return text_at(r)
+// d n, then for each {L_…, how it is named, name name or register, register}: 0 with a name, 1 with a register for the key, 2 the same for a value that gets it as its name
+fn literal(edit m: Cage, pc, base: u32) -> u64 or Thrown:
+	ships
+	read i = m.h.b[pc..+16] as Ins
+	let n = u32(i.b)
+	let d = new_object(edit m, n)
+	with m.hold(text_at(d)):
+		for j in 0..<n: try literal_part(edit m, base, d, pc +% 6 +% j *% 10)
+	return text_at(d)
+fn literal_part(edit m: Cage, base: u32, d: u32, plain at: u32) or Thrown:
+	read e = m.h.b[at..+10] as u16[5]
+	var x = reg(m, base, e[4])
+	let key = reg(m, base, e[2]) if e[1] != 0 else name_key(m, low(m.h, at +% 4, 0))
+	match e[0]:
+		L_SPREAD: return spread_into(edit m, d, x, base, 0, 0)
+		L_PROTO:                                        // anything else leaves it as it is
+			let r = body(edit m, x)
+			if r != 0: is_inherited(edit m, at_of(x))
+			if r != 0 or x == NULL: m.h.b[d +% 20..+4] as u32 = at_of(x) if r != 0 else 0
+			return
+		0:
+			if e[1] == 2: named_by(edit m, x, key)
+			return s_d_put(edit m, d, key, x)
+		_: pass
+	var f = body(edit m, x)
+	if is_mine(m, f) and function_of(m, f).sort & S_HOME != 0:
+		f = s_fun_copy(edit m, f)
+		x = text_at(f)
+	if low(m.h, f, 0) == G_FUNC: m.h.b[f +% 12..+4] as u32 = d
+	let kind = e[0]
+	if e[1] != 0: s_name_fn(edit m, x, key, "get " if kind == L_METHOD + 1 else "set " if kind == L_METHOD + 2 else "")
+	if kind == L_METHOD: return s_d_put(edit m, d, key, x)
+	var g = x if kind == L_GET else UNDEFINED
+	var t = x if kind == L_SET else UNDEFINED
+	var p: Own
+	if from_table(m, d, key, edit p) and p.flags & F_ACC != 0:
+		if kind == L_GET and p.set != 0: t = text_at(p.set)
+		if kind == L_SET and p.get != 0: g = text_at(p.get)
+	s_d_put(edit m, d, key | flag(F_ACC), text_at(s_pair_new(edit m, g, t)))
+// The strings that a function before a template gets: always the same array at one place of the program
+fn template(edit m: Cage, plain id: u32) -> u64 or Thrown:
+	let known = word(m.h, m.kept.realm.templates, id) held by m
+	if known != UNDEFINED: return known
+	let n = ask_template_text(m, id, 0)
+	let l = new_list(edit m, n)
+	let raws = new_list(edit m, n)
+	for j in 0..<n:
+		let t = ask_template_text(m, id, j *% 2 +% 1)
+		push(edit m, l, text_at(t) if t != 0 else UNDEFINED)
+		push(edit m, raws, text_at(ask_template_text(m, id, j *% 2 +% 2)))
+	m.h.b[u64(m.kept.realm.templates) + u64(id) * 8..+8] as u64 = text_at(l)
+	let kept = text_at(l) held by m                     // roots.lsr marks it there
+	s_d_put(edit m, extras(edit m, l), text_at(T_raw) | flag(F_RO | F_HID | F_FIX), text_at(raws))
+	let _ = try make_fixed(edit m, text_at(raws) held by kept, true)
+	let _ = try make_fixed(edit m, kept, true)
+	return kept

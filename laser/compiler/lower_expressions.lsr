@@ -1,0 +1,852 @@
+// What becomes of an expression.
+use ir
+use lower
+use lower_functions
+use lower_patterns
+use scopes
+use text
+use tree
+use uses
+use words
+
+// ---- what can be seen of an expression
+
+fn is_anonymous(t: Tree, n: N) -> bool:                 // a function or a class that gets its name from where it goes
+	match t.nodes[n].what:
+		Function(f): return t.functions[f].name == NONE
+		Class(c): return t.classes[c].name == NONE
+		Paren(of): return is_anonymous(t, of)
+		_: return false
+fn is_constant(t: Tree, n: N) -> bool:                  // it has the same value whenever it is worked out
+	match t.nodes[n].what:
+		Bool, Null, Num, Str, BigInt, Function: return true
+		Template(_, values): return values.many == 0
+		_: return false
+fn is_quiet(t: Tree, n: N) -> bool:                     // nothing else runs or could notice while it is worked out
+	match t.nodes[n].what:
+		Bool, Null, Num, Str, BigInt, Regex, Name, This, Function: return true
+		Paren(of): return is_quiet(t, of)
+		Unary(_, of): return is_literal(t, of)
+		Void(of): return is_literal(t, of)
+		Template(_, values): return values.many == 0
+		Member(of, _, _): return is_quiet(t, of)
+		Array(items):
+			for i in t.kids[items.at..+items.many]:
+				if not is_quiet(t, i): return false
+			return true
+		Gap: return true
+		Object(parts):
+			for p in t.kids[parts.at..+parts.many]:
+				let Prop(_, computed, _, _, _, value) = t.what(p) else: return false
+				if computed or not is_quiet(t, value): return false
+			return true
+		_: return false
+fn is_literal(t: Tree, n: N) -> bool:
+	match t.nodes[n].what:
+		Num, Str: return true
+		_: return false
+fn is_spread(t: Tree, n: N) -> bool:
+	match t.nodes[n].what:
+		Spread: return true
+		_: return false
+fn is_steady(l: Lower, n: N, spread: bool) -> bool:     // it changes nothing and has the same value before and after other code runs. spread: a `...x` can be so too
+	match l.t.nodes[n].what:
+		Paren(of): return is_steady(l, of, false)
+		Name(name):
+			let y = l.s.of[n]
+			return is_value(l.s, y) or not changes(l.s, y) if y != NONE else name == word(Tok.Undefined)
+		This: return not l.f.boxed
+		Unary(how, of):
+			match l.t.nodes[of].what:
+				Num: return how == Un.Neg
+				_: return false
+		Array(items): return all_steady(l, items, 0, false)
+		Gap: return true
+		Object(parts): return all_steady(l, parts, 0, false)
+		Prop(_, computed, _, _, _, value): return not computed and is_steady(l, value, false)
+		Spread(of, _): return spread and is_steady(l, of, false)
+		_: return is_constant(l.t, n)
+fn all_steady(l: Lower, all: List, from: u32, spread: bool) -> bool:
+	for n in l.t.kids[all.at + from..<all.at + all.many]:
+		if not is_steady(l, n, spread): return false
+	return true
+fn is_super(t: Tree, n: N) -> bool:
+	match t.nodes[n].what:
+		Super: return true
+		_: return false
+fn uses_super(t: Tree, n: N) -> bool:                   // and not only in a function or class in it
+	match t.nodes[n].what:
+		Super: return true
+		Class(c): return t.classes[c].parent != NONE and uses_super(t, t.classes[c].parent)
+		Function(f):
+			if t.functions[f].sort != Sort.Arrow: return false
+		_: pass
+	return parts_use_super(t, n)
+fn parts_use_super(t: Tree, n: N) -> bool:
+	var all: N[+]
+	parts(t, n, edit all)
+	for x in all:
+		if uses_super(t, x): return true
+	return false
+
+// ---- conditions
+
+fn negated(how: Bin) -> Bin:                            // the comparison that holds when this one does not, if neither side is NaN
+	match how:
+		Lt: return Bin.Ge
+		Le: return Bin.Gt
+		Gt: return Bin.Le
+		Ge: return Bin.Lt
+		Eq: return Bin.Ne
+		Ne: return Bin.Eq
+		SEq: return Bin.SNe
+		SNe: return Bin.SEq
+		_: return how
+fn swapped(how: Bin) -> Bin:
+	match how:
+		Lt: return Bin.Gt
+		Le: return Bin.Ge
+		Gt: return Bin.Lt
+		Ge: return Bin.Le
+		_: return how
+fn cond(edit l: Lower, n: N, yes, no: B):               // goes on in one of the two
+	match l.t.nodes[n].what:
+		Paren(of): l.cond(of, yes, no)
+		Unary(how, of):
+			if how == Un.Not: l.cond(of, no, yes)
+			else: l.truth(n, yes, no)
+		Logical(how, left, right):
+			if how == Logic.Coalesce: return l.truth(n, yes, no)
+			let middle = l.block()
+			if how == Logic.And: l.cond(left, middle, no)
+			else: l.cond(left, yes, middle)
+			l.into(middle)
+			l.cond(right, yes, no)
+		Sequence(parts):
+			for i in 0..<parts.many - 1: l.effect(l.t.kids[parts.at + i])
+			l.cond(l.t.kids[parts.at + parts.many - 1], yes, no)
+		Binary(how, left, right):
+			match how:
+				Lt, Le, Gt, Ge, Eq, Ne, SEq, SNe:
+					l.f.pos = l.t.nodes[n].from
+					if not l.type_test(how, left, right, yes, no): l.compare(how, left, right, yes, no)
+				InstOf:
+					l.f.pos = l.t.nodes[n].from
+					let x = l.expr(left)
+					let who = var_of(l, left)
+					let y = l.expr(right)
+					let two = l.branch(l.op(Op.Bin(how), [x, y]))
+					l.at(two.yes)
+					l.learn(who, x, Fact.InstIs, y)
+					l.jump(yes)
+					l.at(two.no)
+					l.learn(who, x, Fact.InstNot, y)
+					l.jump(no)
+				_: l.truth(n, yes, no)
+		_: l.truth(n, yes, no)
+fn truth(edit l: Lower, n: N, yes, no: B):
+	let v = l.expr(n)
+	let who = var_of(l, n)
+	let two = l.branch(v)
+	l.at(two.yes)
+	l.learn(who, v, Fact.Truthy, NONE)
+	l.jump(yes)
+	l.at(two.no)
+	l.learn(who, v, Fact.Falsy, NONE)
+	l.jump(no)
+fn compare(edit l: Lower, how: Bin, left, right: N, yes, no: B):
+	let x = l.expr(left)
+	let var_x = var_of(l, left)
+	let y = l.expr(right)
+	let var_y = var_of(l, right)
+	let two = l.branch(l.op(Op.Bin(how), [x, y]))
+	let ordered = how == Bin.Lt or how == Bin.Le or how == Bin.Gt or how == Bin.Ge
+	l.at(two.yes)
+	l.learn(var_x, x, Fact.Cmp(how:, sure: true), y)
+	if x != y: l.learn(var_y, y, Fact.Cmp(how: swapped(how), sure: true), x)
+	l.jump(yes)
+	l.at(two.no)
+	l.learn(var_x, x, Fact.Cmp(how: negated(how), sure: not ordered), y)
+	if x != y: l.learn(var_y, y, Fact.Cmp(how: swapped(negated(how)), sure: not ordered), x)
+	l.jump(no)
+fn type_test(edit l: Lower, how: Bin, left, right: N, yes, no: B) -> bool: // `typeof x === "…"` tells what x is. Was it that?
+	var of = NONE
+	var kind = NONE
+	match l.t.nodes[left].what:
+		Unary(un, x):
+			if un == Un.Typeof: of = x
+		_: pass
+	match l.t.nodes[right].what:
+		Str(text): kind = text
+		_: pass
+	if of == NONE or kind == NONE or l.undeclared(of) != NONE or has_half(l, kind): return false
+	var is = how == Bin.SEq or how == Bin.Eq
+	if how != Bin.SEq and how != Bin.Eq and how != Bin.SNe and how != Bin.Ne:
+		// `typeof x > "u"` is short for `typeof x === "undefined"`: no other type has a name behind that
+		if how != Bin.Gt and how != Bin.Lt or not is_text(l.t.atoms, kind, "u"): return false
+		is = how == Bin.Gt
+		kind = word(Tok.Undefined)
+	let v = l.expr(of)
+	let name = l.name(kind)
+	let type_of = l.op(Op.Un(Un.Typeof), [v])
+	let c = l.op(Op.Bin(Bin.SEq), [type_of, l.op(Op.Str(name), [])])
+	let same = l.block()
+	let other = l.block()
+	l.end(Term.Br(on: c, yes: same if is else other, no: other if is else same))
+	let who = var_of(l, of)
+	l.into(same)
+	l.learn(who, v, Fact.TypeIs(name) if is else Fact.TypeNot(name), NONE)
+	l.jump(yes)
+	l.into(other)
+	l.learn(who, v, Fact.TypeNot(name) if is else Fact.TypeIs(name), NONE)
+	l.jump(no)
+	return true
+fn has_half(l: Lower, x: Atom) -> bool:                 // is there half of a surrogate pair in it?
+	let s = l.t.atoms.all[x]
+	let at = index_of(l.t.atoms.text[s.from..+s.len], "\u{10fffe}") else: return false
+	return at < s.len
+fn undeclared(edit l: Lower, n: N) -> Name:             // the name of a variable that the program doesn't declare, or NONE
+	match l.t.nodes[n].what:
+		Name(name): return NONE if l.s.of[n] != NONE or name == word(Tok.Undefined) or name == word(Tok.Arguments) else l.name(name)
+		Paren(of): return l.undeclared(of)
+		_: return NONE
+
+// ---- values
+
+fn effect(edit l: Lower, n: N):                         // an expression whose value nobody looks at
+	match l.t.nodes[n].what:
+		Sequence(parts):
+			for i in 0..<parts.many: l.effect(l.t.kids[parts.at + i])
+		Paren(of): l.effect(of)
+		Update(add, before, of): l.update(add, before, of, false)
+		Assign(left, right): l.assign(n, left, right, false)
+		Change(how, left, right): l.change(how, left, right)
+		ChangeIf(how, left, right): l.change_if(n, how, left, right)
+		Logical(how, left, right):
+			if how == Logic.Coalesce:
+				l.expr(n)
+				return
+			let go = l.block()
+			let end = l.block()
+			if how == Logic.And: l.cond(left, go, end)
+			else: l.cond(left, end, go)
+			l.into(go)
+			l.effect(right)
+			l.jump(end)
+			l.into(end)
+		_: l.expr(n)
+fn expr(edit l: Lower, n: N) -> V:
+	let was = l.f.pos
+	l.f.pos = l.t.nodes[n].from
+	let v = l.value(n)
+	l.f.pos = was
+	return v
+fn named_expr(edit l: Lower, n: N, name, debug: Atom) -> V: // name: what an anonymous function is called. debug: the same for the compiler's own messages
+	match l.t.nodes[n].what:
+		Function(f): return l.arrow(n, f, name, debug) if l.t.functions[f].sort == Sort.Arrow else l.function(n, f, name, debug)
+		Class(c): return l.class(n, c, name)
+		Paren(of):
+			if is_anonymous(l.t, of): return l.named_expr(of, name, debug)
+			return l.expr(n)
+		_: return l.expr(n)
+fn value(edit l: Lower, n: N) -> V:
+	match l.t.nodes[n].what:
+		Name(name):
+			let y = l.s.of[n]
+			if y != NONE: return l.get_var(y)
+			if name == word(Tok.Undefined): return l.undef()
+			if name == word(Tok.Nan): return l.num(nan)
+			if name == word(Tok.Infinity): return l.num(inf)
+			if name == word(Tok.Arguments) and l.has_arguments(): return l.read(OF_ARGS)
+			return l.op(Op.Native(l.name(name)), [])
+		Str(text): return l.str(text)
+		Num(x): return l.num(x)
+		Bool(is): return l.op(Op.Bool(is), [])
+		Null: return l.op(Op.Null, [])
+		This: return l.this()
+		Member, Private, Index: return l.member(n).value
+		Call(callee, args, _): return l.call(n, callee, args)
+		Binary(how, left, right):
+			let x = l.expr(left)
+			let y = l.expr(right)
+			return l.op(Op.Bin(how), [x, y])
+		Logical(how, left, right):
+			let x = l.expr(left)
+			let s = l.short(how, x, var_of(l, left))
+			return l.long(s, l.expr(right))
+		Assign(left, right): return l.assign(n, left, right, true)
+		Change(how, left, right): return l.change(how, left, right)
+		ChangeIf(how, left, right): return l.change_if(n, how, left, right)
+		Function, Class: return l.named_expr(n, EMPTY, EMPTY)
+		Cond(test, yes, no):
+			let one = l.block()
+			let other = l.block()
+			let end = l.block()
+			let both = l.temp()
+			l.cond(test, one, other)
+			l.into(one)
+			l.write(both, l.expr(yes))
+			l.jump(end)
+			l.into(other)
+			l.write(both, l.expr(no))
+			l.jump(end)
+			l.into(end)
+			return l.read(both)
+		Paren(of): return l.expr(of)
+		Object(parts): return l.object(parts)
+		Array(items): return l.array(items)
+		New(callee, args):
+			let base = l.stack.len
+			l.push(l.expr(callee), How.Plain, NONE)
+			l.arguments(args)
+			return l.op_of(Op.New, base)
+		Template(texts, values):
+			let base = l.stack.len
+			for i in 0..<texts.many:
+				match l.t.nodes[l.t.kids[texts.at + i]].what:
+					Text(cooked, _):
+						if cooked != NONE and cooked != EMPTY: l.push(l.str(cooked), How.Plain, NONE)
+					_: pass
+				if i < values.many: l.push(l.op(Op.Un(Un.Str), [l.expr(l.t.kids[values.at + i])]), How.Plain, NONE)
+			return l.op_of(Op.Cat, base)
+		Tagged(tag, template): return l.tagged(tag, template)
+		Unary(how, of): return l.unary(how, of)
+		Void(of):
+			l.effect(of)
+			return l.undef()
+		Delete(of): return l.delete(of)
+		Update(add, before, of): return l.update(add, before, of, true)
+		Sequence(parts):
+			for i in 0..<parts.many - 1: l.effect(l.t.kids[parts.at + i])
+			return l.expr(l.t.kids[parts.at + parts.many - 1])
+		Regex(text, flags): return l.op(Op.Regex(text: l.name(text), flags: l.name(flags)), [])
+		BigInt(digits): return l.op(Op.BigInt(l.name(digits)), [])
+		Chain(of): return l.chain(of).value
+		NewTarget:
+			// Compiled code doesn't know it
+			if l.f.sort & ARROW == 0: l.f.sort |= NEWT
+			else:
+				var i = l.outer.len
+				while i > 1:
+					i -= 1
+					if l.outer[i].sort & ARROW > 0: continue
+					l.outer[i].sort |= NEWT
+					break
+			return l.read(OF_NEWT)
+		HasPrivate(name, right):
+			let v = l.expr(right)
+			return l.op(Op.HasPrivate(l.private(name)), [v])
+		Yield(of, all): return l.yields(of, all)
+		Await(of):
+			let settled = l.settled(of)
+			return l.op(Op.Await, [settled if settled != NONE else l.expr(of)])
+		Typed(of): return l.expr(of)
+		NotNull(of): return l.expr(of)
+		Import: return l.unsup("import()")
+		ImportMeta: return l.unsup("import.meta")
+		_: return l.unsup("expression of this kind")
+fn has_arguments(l: Lower) -> bool:                     // is there a function around it that isn't an arrow function?
+	if l.outer.len == 1: return false
+	if l.f.sort & ARROW == 0: return true
+	for i in 2..<l.outer.len:
+		if l.outer[i].sort & ARROW == 0: return true
+	return false
+fn settled(edit l: Lower, n: N) -> V:                   // `Promise.resolve(x)` that is about to be awaited, or NONE
+	let call = bare(l.t, n)
+	let Call(callee, args, optional) = l.t.what(call) else: return NONE
+	if optional or args.many > 1 or args.many == 1 and is_spread(l.t, l.t.kids[args.at]): return NONE
+	let Member(of, name, maybe) = l.t.what(callee) else: return NONE
+	if maybe or name != word(Tok.Resolve): return NONE
+	let object = l.undeclared(of)
+	if object != l.word_name(Tok.Promise): return NONE
+	let f = l.callee(callee)
+	let x = l.expr(l.t.kids[args.at]) if args.many == 1 else l.undef()
+	return l.op(Op.Settled(args.many), [f.value, f.this, x])
+fn tagged(edit l: Lower, tag, template: N) -> V:
+	let f = l.callee(tag)
+	let base = l.stack.len
+	l.push(f.value, How.Plain, NONE)
+	l.push(f.this, How.Plain, NONE)
+	match l.t.nodes[template].what:
+		Template(texts, values):
+			var all: Cooked[+]
+			for i in 0..<texts.many:
+				let Text(cooked, raw) = l.t.what(l.t.item(texts, i)) else: continue
+				let text = l.name(cooked) if cooked != NONE else NONE
+				all.add(Cooked(text:, raw: l.name(raw)))
+			l.p.templates.add(take(edit all))
+			l.push(l.op(Op.Template(l.p.templates.len - 1), []), How.Plain, NONE)
+			for i in 0..<values.many: l.push(l.expr(l.t.kids[values.at + i]), How.Plain, NONE)
+		_: pass
+	return l.op_of(Op.Call, base)
+fn unary(edit l: Lower, how: Un, of: N) -> V:
+	match l.t.nodes[of].what:
+		Num(x):
+			if how == Un.Neg: return l.num(-x)
+		_: pass
+	if how == Un.Typeof:
+		let name = l.undeclared(of)
+		if name != NONE: return l.op(Op.TypeofGlobal(name), [])
+	return l.op(Op.Un(how), [l.expr(of)])
+
+// Several values in a row, for a call or an array. All of the list is put together once every part of it is worked out, so what is spread in it is gone through at
+// once, unless that makes no difference to the rest, nor the rest to it.
+fn spread(edit l: Lower, of: N, all: List, behind: u32) -> V: // behind: the first one behind it
+	let v = l.expr(of)
+	var steady = true
+	for i in all.at + behind..<all.at + all.many:
+		let n = l.t.kids[i]
+		match l.t.nodes[n].what:
+			Spread(x, _): steady = steady and is_steady(l, x, false)
+			_: steady = steady and is_steady(l, n, false)
+	if steady: return v
+	let base = l.stack.len
+	l.push(v, How.Spread, NONE)
+	return l.op_of(Op.Arr, base)
+fn several(edit l: Lower, all: List):
+	for i in 0..<all.many:
+		let n = l.t.kids[all.at + i]
+		match l.t.nodes[n].what:
+			Spread(of, _): l.push(l.spread(of, all, i + 1), How.Spread, NONE)
+			Gap: l.push(l.hole(), How.Plain, NONE)
+			_: l.push(l.expr(n), How.Plain, NONE)
+fn arguments(edit l: Lower, all: List):
+	let base = l.stack.len
+	l.several(all)
+	// Calls know one spread, at the end. `f(...a, b)` is the same as `f(...[...a, b])`
+	for i in base + 1..<l.stack.len:
+		if l.stack[i - 1].how != How.Spread: continue
+		l.push(l.op_of(Op.Arr, base), How.Spread, NONE)
+		return
+fn array(edit l: Lower, items: List) -> V:
+	let base = l.stack.len
+	l.several(items)
+	for n in l.t.kids[items.at..+items.many]:
+		match l.t.nodes[n].what:
+			Gap: return l.op_of(Op.Holey, base)
+			_: pass
+	return l.op_of(Op.Arr, base)
+fn is_proto(l: Lower, key: N) -> bool:
+	match l.t.nodes[key].what:
+		Key(name): return name == word(Tok.Proto)
+		Str(text): return text == word(Tok.Proto)
+		_: return false
+fn is_odd(l: Lower, parts: List) -> bool:               // is there more in an object than names and values?
+	for p in l.t.kids[parts.at..+parts.many]:
+		let Prop(access, computed, short, method, key, value) = l.t.what(p) else: continue
+		if access != Access.Plain or not computed and not short and not method and is_proto(l, key) or method and (computed or parts_use_super(l.t, value)): return true
+	return false
+fn object(edit l: Lower, parts: List) -> V:
+	let odd = is_odd(l, parts)
+	let base = l.stack.len
+	var plain = true                                // there are only names in it so far
+	for i in 0..<parts.many:
+		let n = l.t.kids[parts.at + i]
+		match l.t.nodes[n].what:
+			Prop(access, computed, short, method, key, value):
+				let name = NONE if computed else l.static_key(key)
+				let function = method or access != Access.Plain
+				let proto = not function and name != NONE and not short and l.names[name] == word(Tok.Proto)
+				let own = is_anonymous(l.t, value)
+				if name == NONE:
+					let k = l.key(key) if odd or not is_constant(l.t, value) and not own else l.key_value(key)
+					l.push(k, How.Naming if own and not (odd and function) else How.Key, NONE)
+				let shown = l.names[name] if name != NONE else EMPTY
+				var how = How.Plain
+				var v: V
+				if function:
+					how = How.Method if method else (How.Get if access == Access.Get else How.Set)
+					let js = shown if name == NONE or method else l.text_atom("get " if access == Access.Get else "set ", shown)
+					v = l.closure(l.func(value, js, method_of(NONE, false, shown)))
+				else if proto:
+					how = How.Proto
+					v = l.expr(value)
+				else: v = l.named_expr(value, shown, shown)
+				// A name that is given twice keeps its place and gets the later value
+				var twice = NONE
+				if not odd and name != NONE and plain:
+					for j in base..<l.stack.len:
+						if l.stack[j].with == name: twice = j
+				if twice != NONE: l.stack[twice].v = v
+				else: l.push(v, how if odd else How.Plain, name)
+				plain = plain and name != NONE
+			Spread(of, _):
+				var v = l.expr(of)
+				if not all_steady(l, parts, i + 1, true):
+					let own = l.stack.len
+					l.push(v, How.Spread, NONE)
+					v = l.op_of(Op.Obj, own)
+				l.push(v, How.Spread, NONE)
+				plain = false
+			_: pass
+	return l.op_of(Op.Lit if odd else Op.Obj, base)
+fn delete(edit l: Lower, n: N) -> V:
+	match l.t.nodes[n].what:
+		Paren(of): return l.delete(of)
+		Member(of, name, _):
+			if is_super(l.t, of): return l.delete_super()
+			let o = l.checked(l.expr(of), of)
+			return l.op(Op.Del(l.name(name)), [o])
+		Index(of, at, _):
+			if is_super(l.t, of): return l.delete_super()
+			return l.delete_at(l.expr(of), at)
+		Chain(of):
+			let none = l.block()
+			let end = l.block()
+			let gone = l.temp()
+			let v = l.delete_in_chain(of, none)
+			l.write(gone, v)
+			l.jump(end)
+			l.into(none)
+			l.write(gone, l.op(Op.Bool(true), []))
+			l.jump(end)
+			l.into(end)
+			return l.read(gone)
+		_:
+			l.effect(n)
+			return l.op(Op.Bool(true), [])
+fn delete_super(edit l: Lower) -> V:
+	l.throw(Tok.ReferenceError, "Unsupported reference to 'super'")
+	return l.undef()
+fn delete_in_chain(edit l: Lower, n: N, none: B) -> V:
+	match l.t.nodes[n].what:
+		Member(of, name, optional):
+			let o = l.object_in_chain(of, optional, none)
+			return l.op(Op.Del(l.name(name)), [o])
+		Index(of, at, optional): return l.delete_at(l.object_in_chain(of, optional, none), at)
+		Private(of, _, optional):
+			l.object_in_chain(of, optional, none)
+			return l.unsup("delete of this kind")
+		_:
+			l.chain(n)
+			return l.op(Op.Bool(true), [])
+fn object_in_chain(edit l: Lower, of: N, optional: bool, none: B) -> V:
+	let o = l.chained(of, none)
+	return l.unless_nullish(o, none) if optional else l.op(Op.Check(NONE), [o])
+fn delete_at(edit l: Lower, o: V, at: N) -> V:
+	match l.t.nodes[at].what:
+		Str(text):
+			let name = l.name(text)
+			return l.op(Op.Del(name), [l.op(Op.Check(NONE), [o])])
+		_:
+			let k = l.expr(at)
+			return l.op(Op.DelAt, [l.op(Op.Check(NONE), [o]), k])
+
+record Short: both: Var, end: B                         // `x && y`, `x || y` and `x ?? y` once x is known: `short` goes to where y is worked out, and `long` puts both together
+fn short(edit l: Lower, how: Logic, x: V, who: Var) -> Short:
+	let keep = l.block()
+	let go = l.block()
+	let end = l.block()
+	let both = l.temp()
+	var kept = Fact.Falsy
+	var gone = Fact.Truthy
+	match how:
+		And: l.end(Term.Br(on: x, yes: go, no: keep))
+		Or:
+			l.end(Term.Br(on: x, yes: keep, no: go))
+			kept = Fact.Truthy
+			gone = Fact.Falsy
+		Coalesce:
+			let none = l.op(Op.Null, [])
+			l.end(Term.Br(on: l.op(Op.Bin(Bin.Eq), [x, none]), yes: go, no: keep))
+			kept = Fact.NotNullish
+			gone = Fact.Nullish
+	l.into(keep)
+	let k = l.op(Op.Is(kept), [x])
+	l.write(both, k)
+	if who != NONE and l.read(who) == x: l.note(l.f.now, who, k)
+	l.jump(end)
+	l.into(go)
+	l.learn(who, x, gone, NONE)
+	return Short(both:, end:)
+fn long(edit l: Lower, s: Short, y: V) -> V:
+	l.write(s.both, y)
+	l.jump(s.end)
+	l.into(s.end)
+	return l.read(s.both)
+
+// ---- members and calls
+
+record Found: this, value: V                            // what a property is taken from, and what is there. For `super.x` that is `this`
+fn checked(edit l: Lower, v: V, n: N) -> V:             // the value of n, which is about to have a property taken from it
+	let c = l.op(Op.Check(NONE), [v])
+	let who = var_of(l, n)
+	if who != NONE and l.read(who) == v: l.note(l.f.now, who, c)
+	return c
+fn object_of(l: Lower, n: N) -> N:                      // of a member
+	match l.t.nodes[n].what:
+		Member(of, _, _): return of
+		Private(of, _, _): return of
+		Index(of, _, _): return of
+		_: return NONE
+fn member(edit l: Lower, n: N) -> Found:
+	let of = object_of(l, n)
+	if not is_super(l.t, of): return l.part_of(n, l.expr(of), false)
+	let value = l.super_get(n)
+	return Found(value:, this: l.this())
+fn part_of(edit l: Lower, n: N, o: V, sure: bool) -> Found: // the same once the object is known. sure: it is not null or undefined
+	match l.t.nodes[n].what:
+		Member(of, name, _):
+			let this = o if sure else l.checked(o, of)
+			return Found(this:, value: l.op(Op.Get(l.name(name)), [this]))
+		Private(of, name, _):
+			let this = o if sure else l.checked(o, of)
+			return Found(this:, value: l.op(Op.Get(l.private(name)), [this]))
+		Index(of, at, _):
+			let k = l.expr(at)
+			let this = o if sure else l.checked(o, of)
+			return Found(this:, value: l.op(Op.GetI, [this, k]))
+		_: assert false
+fn callee(edit l: Lower, n: N) -> Found:                // a function to call, and its `this`
+	match l.t.nodes[n].what:
+		Paren(of): return l.callee(of)
+		Member, Index, Private: return l.member(n)
+		Chain(of): return l.chain(of)
+		_:
+			let value = l.expr(n)
+			return Found(value:, this: l.undef())
+// What makes functions gets a copy for each call at the top of the program. So whatever is known about the arguments of one call is known in the function
+// that it gives. `this` is NONE if there is nothing of the kind.
+fn copy_of(edit l: Lower, n: N, at: u32) -> Found:
+	let none = Found(this: NONE, value: NONE)
+	if l.outer.len != 1: return none
+	match l.t.nodes[n].what:
+		Member(of, name, _):
+			// A method of an object that nothing changes, if it makes something that the program uses as a class
+			let y = meant(l.s, l.t, of)
+			if y == NONE: return none
+			var maker = NONE
+			for m, i in l.makers:
+				if m.y == y and m.name == name: maker = i
+			if maker == NONE: return none
+			let m = l.makers[maker]
+			read v = l.s.vars[y]
+			if not has(l.old_calls, at) or l.t.nodes[of].from < m.from or not is_fixed(l.s, y) or v.sets or v.uses > 0 and (v.reads != v.uses or v.since != l.cleared): return none
+			let this = l.expr(of)
+			l.ahead = 2
+			let value = l.named_expr(m.f, name, EMPTY)
+			l.ahead = 0
+			return Found(this:, value:)
+		Name(name):
+			let y = l.s.of[n]
+			if y == NONE or l.s.vars[y].maker == NONE: return none
+			let i = l.s.vars[y].maker
+			let m = l.makers[i]
+			if m.copies == 60 or l.t.nodes[n].from < m.from: return none
+			l.makers[i].copies += 1
+			match l.t.nodes[m.f].what:
+				Function(f):
+					read x = l.t.functions[f]
+					if has(l.old_calls, at) and (x.body.many == 1 or x.value != NONE): l.ahead = 1 if x.sort == Sort.Arrow else 2
+				_: pass
+			let value = l.named_expr(m.f, name, EMPTY)
+			l.ahead = 0
+			return Found(value:, this: l.undef())
+		_: return none
+fn call(edit l: Lower, n, callee: N, args: List) -> V:
+	if is_super(l.t, callee):
+		let base = l.stack.len
+		l.arguments(args)
+		return l.super_call(base, false)
+	var f = Found(this: NONE, value: NONE)
+	let module = module_of(l.t, n)
+	let helper = helper(l.helpers, meant(l.s, l.t, callee)) if module != NONE and l.s.scopes[l.s.of[module]].once else NONE
+	if helper != NONE:
+		f.value = l.named_expr(helper, name_at(l.t, callee), EMPTY)
+		f.this = l.undef()
+	else: f = l.copy_of(callee, l.t.nodes[n].from)
+	if f.value == NONE: f = l.callee(callee)
+	let base = l.stack.len
+	l.push(f.value, How.Plain, NONE)
+	l.push(f.this, How.Plain, NONE)
+	l.arguments(args)
+	return l.op_of(Op.Call, base)
+
+// An optional chain leaves as soon as something before a `?.` is null or undefined, and is undefined then
+fn chain(edit l: Lower, n: N) -> Found:
+	let none = l.block()
+	let end = l.block()
+	let value = l.temp()
+	let this = l.temp()
+	var x = Found(this: NONE, value: NONE)
+	match l.t.nodes[n].what:
+		Member, Index, Private: x = l.chained_member(n, none)
+		Call:
+			x.this = l.undef()
+			x.value = l.chained(n, none)
+		NotNull(of):
+			x.this = l.undef()
+			x.value = l.chained(of, none)
+		_: assert false
+	l.write(value, x.value)
+	l.write(this, x.this)
+	l.jump(end)
+	l.into(none)
+	let u = l.undef()
+	l.write(value, u)
+	l.write(this, u)
+	l.jump(end)
+	l.into(end)
+	let was = l.read(this)
+	return Found(this: was, value: l.read(value))
+fn chained(edit l: Lower, n: N, none: B) -> V:          // a part of one
+	match l.t.nodes[n].what:
+		Call(callee, args, optional): return l.chained_call(n, callee, args, optional, none)
+		Member, Index, Private: return l.chained_member(n, none).value
+		NotNull(of): return l.chained(of, none)
+		_: return l.expr(n)
+fn unless_nullish(edit l: Lower, v: V, none: B) -> V:
+	let go = l.block()
+	let null = l.op(Op.Null, [])
+	l.end(Term.Br(on: l.op(Op.Bin(Bin.Eq), [v, null]), yes: none, no: go))
+	l.into(go)
+	return l.op(Op.Is(Fact.NotNullish), [v])
+fn is_optional(l: Lower, n: N) -> bool:
+	match l.t.nodes[n].what:
+		Member(_, _, optional): return optional
+		Private(_, _, optional): return optional
+		Index(_, _, optional): return optional
+		_: return false
+fn chained_member(edit l: Lower, n: N, none: B) -> Found:
+	let of = object_of(l, n)
+	if is_super(l.t, of): return l.member(n)
+	let o = l.chained(of, none)
+	if not is_optional(l, n): return l.part_of(n, o, false)
+	let sure = l.unless_nullish(o, none)
+	let who = var_of(l, of)
+	if who != NONE and l.read(who) == o: l.note(l.f.now, who, sure)
+	return l.part_of(n, sure, true)
+fn chained_call(edit l: Lower, n, callee: N, args: List, optional: bool, none: B) -> V:
+	if is_super(l.t, callee): return l.call(n, callee, args)
+	var f = Found(this: NONE, value: NONE)
+	match l.t.nodes[callee].what:
+		Member, Index, Private: f = l.chained_member(callee, none)
+		Paren: f = l.callee(callee)
+		_:
+			f.value = l.chained(callee, none)
+			f.this = l.undef()
+	if optional: f.value = l.unless_nullish(f.value, none)
+	let base = l.stack.len
+	l.push(f.value, How.Plain, NONE)
+	l.push(f.this, How.Plain, NONE)
+	l.arguments(args)
+	return l.op_of(Op.Call, base)
+
+// ---- assignments
+
+sum Place:                                              // something that can be read and set, with the parts of it that are worked out only once
+	Var(y: Y), Free(name: Name),
+	Prop(o: V, name: Name, of: N), Elem(o, k: V, of: N), // of: the expression that gave o
+	Super(k: V), Bad,
+	Pattern                                         // nothing yet: each part of a pattern has one of its own
+fn place(edit l: Lower, n: N) -> Place:
+	match l.t.nodes[n].what:
+		Name(name): return Place.Var(l.s.of[n]) if l.s.of[n] != NONE else Place.Free(l.name(name))
+		Member(of, name, _):
+			if is_super(l.t, of):
+				l.this()
+				return Place.Super(l.str(name))
+			let o = l.expr(of)
+			return Place.Prop(o:, name: l.name(name), of:)
+		Private(of, name, _):
+			let o = l.expr(of)
+			return Place.Prop(o:, name: l.private(name), of:)
+		Index(of, at, _):
+			if is_super(l.t, of):
+				l.this()
+				return Place.Super(l.expr(at))
+			let o = l.expr(of)
+			return Place.Elem(o:, k: l.expr(at), of:)
+		Paren(of): return l.place(of)
+		Typed(of): return l.place(of)
+		NotNull(of): return l.place(of)
+		_: return Place.Bad
+record Loaded: v: V, place: Place
+fn load(edit l: Lower, p: Place) -> Loaded:             // what is there, and the place, in which the object is checked now
+	match p:
+		Var(y): return Loaded(v: l.get_var(y), place: p)
+		Free(name): return Loaded(v: l.op(Op.Native(name), []), place: p)
+		Prop(o, name, of):
+			let c = l.checked(o, of)
+			return Loaded(v: l.op(Op.Get(name), [c]), place: Place.Prop(o: c, name:, of:))
+		Elem(o, k, of):
+			let c = l.checked(o, of)
+			return Loaded(v: l.op(Op.GetI, [c, k]), place: Place.Elem(o: c, k:, of:))
+		Super(k):
+			let s = l.super_at()
+			return Loaded(v: l.op(Op.SuperGet(class: s.class, fixed: s.fixed), [s.home, k, s.this]), place: p)
+		Bad, Pattern: return Loaded(v: l.unsup("assignment target of this kind"), place: p)
+fn store(edit l: Lower, p: Place, v: V):
+	match p:
+		Var(y): l.assign_var(y, v)
+		Free(name): l.op(Op.SetGlobal(name), [v])
+		Prop(o, name, of): l.op(Op.Set(name), [l.checked(o, of), v])
+		Elem(o, k, of): l.op(Op.SetI, [l.checked(o, of), k, v])
+		Super(k):
+			let s = l.super_at()
+			l.op(Op.SuperSet(class: s.class, fixed: s.fixed), [s.home, k, s.this, v])
+		Bad, Pattern: l.unsup("assignment target of this kind")
+fn update(edit l: Lower, add, before: bool, of: N, wanted: bool) -> V:
+	let p = l.load(l.place(of))
+	let old = l.op(Op.Un(Un.Numeric), [p.v])
+	let new = l.op(Op.Bin(Bin.Add if add else Bin.Sub), [old, l.num(1)])
+	l.store(p.place, new)
+	return new if before or not wanted else old
+fn name_for(l: Lower, left: N) -> Atom:                 // what an anonymous function is called that is assigned here
+	let name = name_at(l.t, left)
+	return name if name != NONE else EMPTY
+fn debug_for(l: Lower, left: N) -> Atom:
+	let Member(_, name, _) = l.t.what(bare(l.t, left)) else: return name_for(l, left)
+	return name
+fn assign(edit l: Lower, n, left, right: N, wanted: bool) -> V: // wanted: somebody looks at the value
+	let to = bare(l.t, left)
+	match l.t.nodes[to].what:
+		ArrayPattern(items, rest):
+			if not wanted and rest == NONE:
+				match l.t.nodes[right].what:
+					Array(values):
+						if is_plain_list(l.t, values): return l.exchange(items, values)
+					_: pass
+			let v = l.expr(right)
+			l.assign_to(to, v)
+			return v
+		ObjectPattern:
+			let v = l.expr(right)
+			l.assign_to(to, v)
+			return v
+		_: pass
+	let p = l.place(to)
+	let v = l.named_expr(right, name_for(l, left), debug_for(l, left))
+	l.store(p, v)
+	return v
+fn is_plain_list(t: Tree, all: List) -> bool:
+	for n in t.kids[all.at..+all.many]:
+		match t.nodes[n].what:
+			Gap, Spread: return false
+			_: pass
+	return true
+fn exchange(edit l: Lower, to, values: List) -> V:      // [a, b] = [b, a] needs no array
+	let base = l.stack.len
+	for i in 0..<values.many: l.push(l.expr(l.t.kids[values.at + i]), How.Plain, NONE)
+	for i in 0..<to.many:
+		let n = l.t.kids[to.at + i]
+		match l.t.nodes[n].what:
+			Gap: pass
+			_:
+				let v = l.stack[base + i].v if i < values.many else l.undef()
+				l.assign_to(n, v)
+	let first = l.stack[base].v if values.many > 0 else 0
+	l.stack.cut(base)
+	return first
+fn change(edit l: Lower, how: Bin, left, right: N) -> V: // `x += y`: the target is read once, combined with the right side, and written back
+	let p = l.load(l.place(left))
+	let r = l.expr(right)
+	let v = l.op(Op.Bin(how), [p.v, r])
+	l.store(p.place, v)
+	return v
+fn change_if(edit l: Lower, n: N, how: Logic, left, right: N) -> V: // `x ??= y`
+	let p = l.load(l.place(left))
+	let s = l.short(how, p.v, NONE)
+	let v = l.named_expr(right, name_for(l, left), debug_for(l, left))
+	l.store(p.place, v)
+	return l.long(s, v)

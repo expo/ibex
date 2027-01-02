@@ -1,0 +1,702 @@
+// In which order the properties of a record came, which names it shows, and copies of objects for compiled code: `{ ...a, x }`, `{ a, ...rest }` and `for (k in a) b[k] = a[k]`.
+//
+// What compiled code asks for here (`q_…` in layouts_doors.c) works on objects without anything special. Each function says no if there is something: then the interpreter does all of it,
+// and nothing has happened yet. None of them runs anything of the program, and none collects.
+use cage
+use heap
+use layouts
+use kept
+use names
+use props
+use loop
+use maps
+use dict
+use rows
+use forms
+use objects
+use elements
+use runtime
+use iter as i
+use asks as q
+use fits
+use world as realm
+
+// Some records note when each of their properties came: a byte for each, at `rank`, and in the place of a length how many there were. Those that got the same ones in the same order share a `Listing`.
+record Listing:
+	h, n, names: u32                                    // of which kind, how many places, and how many names Object.keys gives
+	key, at, name: u32                                  // where these are: the bytes that say what came when, as words; the places in order, a byte each; and the names
+	next: u32                                           // another one that is found at the same place, or 0
+	pairs: u32                                          // whether one of them can be a getter
+	tab: u32                                            // `struct Tab` in vm.h for those names, or 0
+	list, list_h, _: u32                                // a list of the names that nobody changes, and its header. It is there until `runs` changes, as nobody may hold it
+	runs: u64
+record Mask: bits: u64, at, _: u32                      // where those bytes are: a word of the object, and which bytes of it
+record Masks: n, _: u32                                 // so many of them follow. NONE: this kind has too many, or doesn't note it
+const MOST_MASKS = 64
+const MOST_ORDERS: u32 = 1 << 15                        // compiled code may still look at any of them, so they stay, but not without end
+
+fn masks_of(edit m: Cage, plain h: u32) -> plain u32:   // where they are, or 0
+	let place = m.kept.layouts.masks + (h - KIND0) * 4
+	let had = low(m.h, place, 0)
+	return had if had != 0 else masks_made(edit m, h, place)
+fn masks_made(edit m: Cage, plain h, place: u32) -> plain u32:
+	ships
+	read k = m.kinds[h & 0xfffff]
+	let from = k.slots
+	let n = k.n
+	var words: u64[8192]
+	var most: u32 = 0
+	var bad = n > 255 or n == 0
+	if not bad:
+		for i in 0..<n:
+			let rank = u32(nth_slot(m.h, from, i).rank)
+			bad = bad or rank == 0
+			words[rank >> 3] |= u64(255) <<% ((rank & 7) * 8)
+			most = max(most, rank >> 3)
+	var all: u32 = 0
+	for w in words[0..<most + 1]: all += u32(w != 0)
+	if bad or all > MOST_MASKS: all = 0
+	let at = lasting_if_spare(edit m, 8 + u64(all) * 16)
+	if at == 0: return 0
+	m.h.b[at..+8] as Masks = Masks(n: all if all != 0 else NONE)
+	var to = at + 8
+	if all != 0:
+		for w, i in words[0..<most + 1]:
+			if w == 0: continue
+			m.h.b[to..+16] as Mask = Mask(bits: w, at: i * 8)
+			to += 16
+	m.h.b[place..+4] as u32 = at
+	return at
+// What objects like this one have in common, or 0 if nobody knows: too many places, or no more room.
+fn order_of(edit m: Cage, r: u32) -> plain u32:
+	let h = was_kind(m, head(m, r))
+	if h < KIND0 or h - KIND0 >= m.kept.layouts.kinds: return 0
+	let masks = masks_of(edit m, h)
+	if masks == 0: return 0
+	let n = low(m.h, masks, 0)
+	if n > MOST_MASKS: return 0
+	// Each word times a number of its own, so that none has to wait for the one before.
+	var words: u64[MOST_MASKS] = unset
+	var sum = u64(h)
+	var by: u64 = 0x9e3779b97f4a7c15
+	for i in 0..<n:
+		read w = m.h.b[u64(masks) + 8 + u64(i) * 16..+16] as Mask
+		let x = m.h.b[u64(r) + w.at..+8] as u64 & w.bits
+		words[i & 63] = x
+		sum +%= (x ^ x >> 32) *% by
+		by +%= 0xd1b54a32d192ed02
+	let first = u32((sum ^ sum >> 27) *% 0x9e3779b97f4a7c15 >> 54)
+	var at = m.kept.layouts.orders[first]
+	while at != 0:
+		read e = m.h.b[at..+56] as Listing
+		if e.h == h:
+			var other: u64 = 0
+			for i in 0..<n: other |= words[i & 63] ^ word(m.h, e.key, i)
+			if other == 0: return at
+		at = e.next
+	return order_made(edit m, r, h, words[0..<n], first)
+fn order_made(edit m: Cage, r, plain h: u32, words: u64[], plain first: u32) -> plain u32:
+	ships
+	if m.kept.layouts.n_orders == MOST_ORDERS: return 0
+	var places: u8[256] = unset
+	let n = put_in_order(m, r, h, edit places)
+	let at = lasting_if_spare(edit m, 56 + u64(words.len) * 8 + u64(n) * 5)
+	if at == 0: return 0
+	let key = at + 56
+	let name = key + words.len * 8
+	var o = Listing(h:, n:, names: 0, key:, at: name + n * 4, name:, next: m.kept.layouts.orders[first & 1023], pairs: 0, tab: 0, list: 0, list_h: 0, runs: 0)
+	for w, i in words: m.h.b[key + i * 8..+8] as u64 = w
+	for i in 0..<n:
+		let s = nth_slot(m.h, m.kinds[h & 0xfffff].slots, u32(places[i & 255]))
+		m.h.b[o.at + i] = places[i & 255]
+		if s.absent & MAY_PAIR != 0: o.pairs = 1
+		if not is_shown(m, s.name): continue
+		m.h.b[name + o.names * 4..+4] as u32 = s.name
+		o.names += 1
+	m.h.b[at..+56] as Listing = o
+	m.kept.layouts.orders[first & 1023] = at
+	m.kept.layouts.n_orders += 1
+	return at
+inline fn is_shown(m: Cage, name: u32) -> bool:         // whether Object.keys would give this name of a kind of the program
+	return not names_sign(name) and low(m.h, name, 0) < 2 and not hides(m, text_at(name))
+// The places of the properties that an object has, in the order in which it got them. Names that are numbers come first, from the smallest on: hardly any kind has such.
+fn put_in_order(m: Cage, r, plain h: u32, edit out: u8[256]) -> plain u32:
+	read k = m.kinds[h & 0xfffff]
+	var came: u8[256]                                   // which place came at this turn, and one more
+	for i in 0..<min(k.n, 255):
+		let rank = u32(nth_slot(m.h, k.slots, i).rank)
+		let turn = m.h.b[u64(r) + rank]
+		if turn != 0: came[turn] = u8(i + 1)
+	var n = 0
+	var numbers = 0
+	for c in came:
+		if c == 0: continue
+		let key = name_key(m, nth_slot(m.h, k.slots, c - 1).name)
+		var to = n
+		if is_index(key):
+			while to > 0 and (to > numbers or name_key(m, nth_slot(m.h, k.slots, out[to - 1]).name) > key): to -= 1
+			for j in 0..<n - to: out[n - j] = out[n - j - 1]
+			numbers += 1
+		out[to & 255] = c - 1
+		n += 1
+	return n
+law turns_in_order(edit m: Cage, came: u8[], digits: u16, plain at: u32):       // a turn for each place, or 0, and which of the first ten have a number as their name
+	if came.len == 0 or came.len > 40: return
+	m.kinds[KIND0] = Kind(what: K_REC, mem: 0, sub: 1, mine: 2, n: came.len, slots: 5, fit: 0, key: 0, size: 0, id: 0, known: 0, form: 0, flat: 0, row: 0)
+	var there: u32 = 0
+	var turns: u8[40]                                   // none twice
+	for w, i in came:
+		var c = w
+		for d in turns[0..<i]:
+			if c == d: c = 0
+		turns[i] = c
+		let number = i < 10 and digits >> i & 1 != 0
+		m.h.b[8192 + i * 16..+16] as u32[4] = [0, 1, '0' + i if number else 'a', 0]
+		m.h.b[SLOTS_AT + 120 + u64(i) * 24..+24] as Slot = Slot(name: 8192 + i * 16, off: 0, fit: 0, mem: 0, absent: 0, rank: u16(8 + i), known: 0)
+		m.h.b[4096 + 8 + i] = c
+		there += u32(c != 0)
+	var out: u8[256]
+	assert put_in_order(m, 4096, KIND0, edit out) == there
+	if at >= 40 or at + 1 >= there: return
+	let a = u32(out[at])
+	let b = u32(out[at + 1])
+	assert a < came.len and b < came.len and turns[a] != 0 and turns[b] != 0
+	let first = a < 10 and digits >> a & 1 != 0
+	let second = b < 10 and digits >> b & 1 != 0
+	assert (a < b if first and second else turns[a] < turns[b]) if first == second else first
+// The same for whoever asks: gives how many there are. For a kind that doesn't note it, they are as they stand in the layout.
+pub fn s_in_order(edit m: Cage, r: u32, edit out: u8[256]) -> plain u32: return order_in(edit m, r, edit out)
+fn order_in(edit m: Cage, r: u32, edit out: u8[256]) -> plain u32:
+	ships
+	let at = order_of(edit m, r)
+	if at == 0: return put_in_order(m, r, was_kind(m, head(m, r)), edit out)
+	let o = m.h.b[at..+56] as Listing
+	for i in 0..<o.n: out[i & 255] = m.h.b[u64(o.at) + i]
+	return o.n
+pub fn s_ranks_again(edit m: Cage, r: u32): ranks_again(edit m, r)
+fn ranks_again(edit m: Cage, r: u32):                   // counts from 1 on again, once there were 255 turns
+	ships
+	var order: u8[256] = unset
+	let n = order_in(edit m, r, edit order)
+	let from = m.kinds[head(m, r)].slots
+	for i in 0..<n: m.h.b[u64(r) + nth_slot(m.h, from, u32(order[i & 255])).rank] = u8(i + 1 & 255)
+	m.h.b[u64(r) + 4..+4] as u32 = n
+
+// ---- the names that an object shows, as a list
+
+// A `Listing` for a kind whose objects all have the same names, or 0.
+fn names_of(edit m: Cage, plain h: u32) -> plain u32:
+	let place = m.kept.layouts.named + (h - KIND0) * 4
+	let had = low(m.h, place, 0)
+	if had != 0: return had if had != NONE else 0
+	read k = m.kinds[h & 0xfffff]
+	let from = k.slots
+	let n = k.n
+	var usual = n != 0
+	for i in 0..<n:
+		let s = nth_slot(m.h, from, i)
+		usual = usual and s.absent == 0 and s.rank == 0 and is_shown(m, s.name)
+	let at = lasting_if_spare(edit m, 56 + u64(n) * 4) if usual else 0
+	m.h.b[place..+4] as u32 = at if at != 0 else NONE
+	if at == 0: return 0
+	m.h.b[at..+56] as Listing = Listing(h:, n:, names: n, key: 0, at: 0, name: at + 56, next: 0, pairs: 0, tab: 0, list: 0, list_h: 0, runs: 0)
+	for i in 0..<n: m.h.b[at + 56 + i * 4..+4] as u32 = nth_slot(m.h, from, i).name
+	return at
+record Tab: hdr, n: u32                                 // struct Tab in vm.h: where objects with this header have what a list names. So many `Pos` follow
+record Pos:
+	off, rank: u16
+	mem, _: u8
+const NOT_THERE: u8 = 255                               // `mem` of one that has to be looked for
+fn tab_made(edit m: Cage, o: u32) -> plain u32:
+	ships
+	let e = m.h.b[o..+56] as Listing
+	let at = lasting_if_spare(edit m, 8 + u64(e.names) * 6)
+	if at == 0: return 0
+	m.h.b[at..+8] as Tab = Tab(hdr: e.h, n: e.names)
+	for i in 0..<e.names:
+		let j = place_of(edit m, e.h, text_at(nth(m.h, e.name, i)))
+		let s = slot_there(m.h, j) if j != NONE else Slot()
+		let odd = j == NONE or s.off > 65535 or s.rank == 0 and s.absent != 0
+		// One that is always there: some part of the header that isn't 0.
+		m.h.b[at + 8 + i * 6..+6] as Pos = Pos(off: u16(s.off & 65535), rank: s.rank if s.rank != 0 else u16(e.h & 255 == 0), mem: NOT_THERE if odd else s.mem)
+	m.h.b[o + u32(offset_of(Listing.tab))..+4] as u32 = at
+	return at
+
+inline fn list_for(edit m: Cage, plain h, n: u32) -> Row: return row_with(edit m, h, n, M_R) if h != 0 else row_with(edit m, G_ARR, n, VALUES)    // h: a kind of lists with references, or 0 for an ordinary one
+inline fn put_name(edit heap: Heap, l: Row, i, name: u32): lay(edit heap, place(l, i), 2 if l.mem == M_R else 3, text_at(name) if l.mem != M_R else u64(name))
+inline fn cut_to(edit m: Cage, l: Row, n: u32) -> u32:
+	m.h.b[u64(l.r) + 4..+4] as u32 = n
+	return l.r
+fn names_listed(edit m: Cage, o: u32, plain h: u32, shared: bool) -> u32:
+	read e = m.h.b[o..+56] as Listing
+	read run = m.h.b[RUN..+248] as Run
+	if shared and e.list != 0 and e.list_h == h and e.runs == run.runs: return e.list held by m
+	let n = e.names
+	let l = list_for(edit m, h, n)
+	let from = (m.h.b[o..+56] as Listing).name
+	if l.mem == M_R: m.h.b[u64(l.data)..+u64(n) * 4] = m.h.b[u64(from)..+u64(n) * 4]
+	else:
+		for i in 0..<n: put_name(edit m.h, l, i, nth(m.h, from, i))
+	if shared:
+		let runs = (m.h.b[RUN..+248] as Run).runs
+		edit x = m.h.b[o..+56] as Listing
+		x.list = l.r held by m
+		x.list_h = h
+		x.runs = runs
+	return l.r
+// The names that object r shows, in a new list of the kind h, or 0 if there is something special about it. shared: whoever gets the list only reads it, and `tab` says where all of it lies.
+fn names_shown(edit m: Cage, r: u32, plain h: u32, shared: bool) -> u32:
+	let now = head(m, r)
+	let was = was_kind(m, now)
+	read k = m.kinds[was & 0xfffff]
+	if k.mine != 0 and k.what == K_DICT and h != 0: return names_in_dictionary(edit m, r, h)
+	if low(m.h, r, 0) == G_OBJ or k.mine != 0 and k.what == K_DICT: return names_in_table(edit m, r, k.mine != 0, h)
+	if k.mine == 0 or k.what != K_REC or k.sub == 2 or k.id == P_ERR: return 0
+	let o = names_of(edit m, was) if k.sub == 0 else order_of(edit m, r)
+	if o == 0 or (m.h.b[o..+56] as Listing).pairs != 0: return names_one_by_one(edit m, r, h)
+	if shared and now == was:
+		let tab = (m.h.b[o..+56] as Listing).tab
+		m.kept.layouts.tab = tab if tab != 0 else tab_made(edit m, o)
+	return names_listed(edit m, o, h, shared)
+fn names_in_dictionary(edit m: Cage, r: u32, plain h: u32) -> u32:       // what compiled code mostly asks for: its own sort of dictionary, and a list of references
+	let all = high_of(m.h, r, 0)
+	let from = high_of(m.h, r, 1)
+	let l = row_with(edit m, h, all, M_R)
+	var plain n: u32 = 0
+	for i in 0..<all:
+		let key = m.h.b[u64(from) + u64(i) * 16..+8] as u64
+		if key == HOLE or low(m.h, at_of(key), 0) > 1 or hides_text(m, at_of(key)): continue
+		m.h.b[u64(l.data) + u64(n) * 4..+4] as u32 = at_of(key)
+		n += 1
+	return cut_to(edit m, l, n)
+fn names_in_table(edit m: Cage, r: u32, texts: bool, plain h: u32) -> u32:      // texts: it is one of a compiled program, where a key is only its text
+	let all = high_of(m.h, r, 0)
+	if not texts:
+		for i in 0..<all:
+			if is_index(entry(m.h, r, i).key & ~FLAGS): return 0
+	let l = list_for(edit m, h, all)
+	var plain n: u32 = 0
+	for i in 0..<all:
+		let key = entry(m.h, r, i).key
+		if key == HOLE or not texts and key & flag(F_HID) != 0 or low(m.h, at_of(key), 0) > 1 or hides(m, key & ~FLAGS): continue
+		put_name(edit m.h, l, n, at_of(key))
+		n += 1
+	return cut_to(edit m, l, n)
+fn names_one_by_one(edit m: Cage, r: u32, plain h: u32) -> u32:         // not all of the kind have the same ones
+	var order: u8[256] = unset
+	var w = walks(edit m, r, edit order)
+	if w.how == SOMETHING_ELSE: return 0
+	let l = list_for(edit m, h, w.n)
+	var plain n: u32 = 0
+	while true:
+		let e = next_in(m, edit w, order)
+		if e.key == HOLE: break
+		if e.key & flag(F_ACC) != 0: return 0
+		if names_symbol(m, e.key) or hides(m, e.key): continue
+		put_name(edit m.h, l, n, at_of(e.key))
+		n += 1
+	return cut_to(edit m, l, n)
+// Object.keys(v), for one without anything special.
+pub fn s_keys_at(edit m: Cage, v: u64, plain h: u32, shared: bool, edit out: u64) -> bool:
+	m.kept.layouts.tab = 0
+	if not started(m) or is_broken(m) or h != 0 and m.kinds[h & 0xfffff].mem != M_R: return false
+	let r = as_it_lies(edit m, v)
+	if r == 0: return false
+	// Whoever goes over a list in its own way could get hold of it.
+	let l = names_shown(edit m, r, h, shared and i_s_lists_plain(edit m))
+	out = text_at(l)
+	return l != 0
+// for (… in v)
+pub fn s_names_in(edit m: Cage, v: u64, plain h: u32, shared: bool, edit out: u64) -> bool:
+	m.kept.layouts.tab = 0
+	if not started(m) or is_broken(m) or h == 0 or m.kinds[h & 0xfffff].mem != M_R: return false
+	if nothing(v):
+		out = text_at(list_for(edit m, h, 0).r)
+		return true
+	let r = as_it_lies(edit m, v)
+	if r == 0: return false
+	let l = names_shown(edit m, r, h, shared) if only_own(edit m, r) else 0
+	out = text_at(l)
+	return l != 0
+inline fn as_it_lies(edit m: Cage, v: u64) -> u32:      // for whoever only reads: a frozen record or dictionary is where it was. 0 if it isn't an object
+	if not thing(v): return 0
+	read k = m.kinds[head(m, at_of(v))]
+	return at_of(v) if k.what == K_ICE and k.row != 3 else body(edit m, v)
+// Whether what an object inherits from has nothing for `for (… in …)`. What was found out holds as long as no prototype changes.
+fn only_own(edit m: Cage, r: u32) -> bool:
+	let first = above_of(edit m, r)
+	let usual = first == led_if(edit m, built(m.h, I_OBJECT))
+	if usual and m.kept.layouts.own_epoch == epoch(m.h): return true
+	var p = first
+	while p != 0:
+		if low(m.h, p, 0) != G_OBJ or not shows_nothing(edit m, p): return false
+		p = above_of(edit m, p)
+	if usual: m.kept.layouts.own_epoch = epoch(m.h)
+	return true
+fn shows_nothing(edit m: Cage, p: u32) -> bool:
+	let i = p >> 4 & 15
+	if m.kept.layouts.quiet_at[i] == p and m.kept.layouts.quiet_epoch[i] == epoch(m.h): return true
+	for j in 0..<high_of(m.h, p, 0):
+		let key = entry(m.h, p, j).key
+		if key != HOLE and key & flag(F_HID) == 0 and (is_index(key & ~FLAGS) or low(m.h, at_of(key), 0) < 2 and not hides(m, key & ~FLAGS)): return false
+	is_inherited(edit m, p)                             // from now on the epoch changes with it
+	m.kept.layouts.quiet_at[i] = p held by m            // only a number to compare: the epoch changes with each collection
+	m.kept.layouts.quiet_epoch[i] = epoch(m.h)
+	return true
+
+// ---- going over what an object shows
+
+// A dictionary of either sort, or a record. Nothing may be added to it meanwhile.
+record Walk: plain r, plain n, plain i, plain slots, plain how: u32     // whoever goes over something holds it
+const OF_TABLE: u32 = 0                                 // the interpreter's own: a key stands there with its flags
+const OF_TEXTS: u32 = 1                                 // of a compiled program: texts of any kind, symbols, and no flags
+const AS_LAID_OUT: u32 = 2
+const IN_TURN: u32 = 3                                  // `order` says which place comes when
+const SOMETHING_ELSE: u32 = 4
+fn walks(edit m: Cage, r: u32, edit order: u8[256]) -> Walk:
+	let h = was_kind(m, head(m, r))
+	read k = m.kinds[h & 0xfffff]
+	if low(m.h, r, 0) == G_OBJ: return Walk(r:, n: high_of(m.h, r, 0), i: 0, slots: 0, how: OF_TABLE)
+	if k.mine != 0 and k.what == K_DICT: return Walk(r:, n: high_of(m.h, r, 0), i: 0, slots: 0, how: OF_TEXTS)
+	if k.mine == 0 or k.what != K_REC or k.sub == 2 or k.id == P_ERR: return Walk(r: 0, n: 0, i: 0, slots: 0, how: SOMETHING_ELSE)
+	let slots = k.slots
+	if k.sub == 0: return Walk(r:, n: k.n, i: 0, slots:, how: AS_LAID_OUT)
+	let n = order_in(edit m, r, edit order)
+	return Walk(r:, n:, i: 0, slots:, how: IN_TURN)
+// The next property that shows up, or HOLE. Its key has F_ACC if there is a getter. A name of a compiled program can also be a number that stands there as a text.
+inline fn next_in(m: Cage, edit w: Walk, order: u8[256]) -> Ent:
+	while w.i < w.n:
+		let i = w.i
+		w.i = i + 1
+		if w.how <= OF_TEXTS:
+			let e = entry(m.h, w.r, i)
+			if e.key == HOLE or e.key & flag(F_HID) != 0: continue
+			return Ent(key: e.key, val: e.val)
+		let s = nth_slot(m.h, w.slots, u32(order[i & 255]) if w.how == IN_TURN else i)
+		let x = slot_value(m.h, w.r, s)
+		if has_slot(m.h, w.r, s, x): return Ent(key: shown_key(m, s.name), val: x)
+		if is_pair(m.h, s, x): return Ent(key: shown_key(m, s.name) | flag(F_ACC), val: x)
+	return Ent(key: HOLE, val: UNDEFINED)
+inline fn names_sign(name: u32) -> bool: return name == T_xiterator or name == T_xtag       // what the compiler writes for two symbols
+inline fn shown_key(m: Cage, name: u32) -> u64: return text_at(name) if not names_sign(name) else symbol(m, SY_ITERATOR if name == T_xiterator else SY_TOSTRINGTAG)
+inline fn is_usual(m: Cage, key: u64) -> bool:          // a name that is only a text, and a value
+	return key & flag(F_ACC) == 0 and not is_index(key & ~FLAGS) and low(m.h, at_of(key), 0) < 2 and not hides(m, key & ~FLAGS)
+
+// ---- copies
+
+fn dict_put(edit m: Cage, d, s: u32, x: u64):           // a name of a compiled dictionary, whether it is there or not
+	let at = find(m, Table(at: d), text_at(s)) if high_of(m.h, d, 0) != 0 else NONE
+	if at == NONE: s_dict_add(edit m, d, s, x)
+	else: set_val(edit m.h, Table(at: d), at, x)
+fn text_put(edit m: Cage, d: u32, key, x: u64):         // the same for one of the interpreter
+	let at = prop_find(m, d, key) if high_of(m.h, d, 0) != 0 else -1
+	if at < 0: return s_d_add(edit m, d, key, x)
+	edit e = m.h.b[u64(high_of(m.h, d, 1)) + u64(at) * 16..+16] as Ent
+	e.val = x
+// All of an ordinary object into one that has nothing yet. The table of where things are goes along, so both have as many places, or so few that there is no such table. false if something in it
+// isn't for copies, and then nothing has come.
+const NO_TABLE: u32 = 8
+fn all_copied(edit m: Cage, to, from: u32) -> bool:
+	let n = high_of(m.h, from, 0)
+	let cap = low(m.h, to, 1)
+	if low(m.h, from, 0) != G_OBJ or low(m.h, from, 2) != n or n > cap or cap > NO_TABLE and cap != low(m.h, from, 1): return false
+	let a = high_of(m.h, from, 1)
+	let b = high_of(m.h, to, 1)
+	let instance = symbol(m, SY_HASINSTANCE)
+	var all: u64 = 0
+	for i in 0..<n:
+		let e = m.h.b[u64(a) + u64(i) * 16..+16] as Ent
+		all |= e.key | flag(F_HID if e.key & ~FLAGS == instance or hides(m, e.key & ~FLAGS) else 0)
+		m.h.b[u64(b) + u64(i) * 16..+16] as Ent = Ent(key: e.key & ~FLAGS, val: e.val)
+	if all & flag(F_HID | F_ACC) != 0:
+		for edit e in m.h.b[u64(b)..+u64(n) * 16] as Ent[]: e = Ent()
+		return false
+	if cap > NO_TABLE: m.h.b[u64(b) + u64(cap) * 16..+u64(cap) * 8] = m.h.b[u64(a) + u64(cap) * 16..+u64(cap) * 8]
+	m.h.b[u64(to) + 4..+4] as u32 = n
+	m.h.b[u64(to) + 16..+4] as u32 = n
+	return true
+law copied_whole_or_not_at_all(edit m: Cage, what: u8[], more, other, holes, error: bool):       // each byte says which name an entry has, and whether it is hidden. holes: the source has some
+	if what.len > 14 or holes and what.len == 0: return
+	let cap: u32 = 16 if more else 8
+	let from_cap = cap if not other else 24 - cap
+	m.h.b[u64(realm_SYMBOLS) + SY_HASINSTANCE * 4..+4] as u32 = 16384 + 15 * 16     // nor is the name number 15 for copies
+	m.h.b[4096..+32] as Dict = Dict(hdr: G_ERROR if error else G_OBJ, len: what.len, cap: from_cap, data: Entries(at: 4128), live: what.len - u32(holes), proto: 0, slot: 0, inner: 0)
+	m.h.b[8192..+32] as Dict = Dict(hdr: G_OBJ, len: 0, cap:, data: Entries(at: 8224), live: 0, proto: 0, slot: 0, inner: 0)
+	for i in 0..<64: m.h.b[8224 + i * 8..+8] as u64 = 0
+	for i in 0..<cap: m.h.b[4128 + u64(from_cap) * 16 + i * 8..+8] as u64 = i + 1
+	var plain = true
+	for w, i in what:
+		m.h.b[4128 + i * 16..+16] as Ent = Ent(key: text_at(16384 + u32(w & 15) * 16) | flag(F_HID if w >= 240 else F_RO if w >= 128 else 0), val: i + 5)
+		plain = plain and w < 240 and w & 15 != 15
+	let yes = all_copied(edit m, 8192, 4096)
+	assert yes == (plain and not holes and not error and what.len <= cap and (cap == 8 or from_cap == cap))
+	assert low(m.h, 8192, 2) == high_of(m.h, 8192, 0) and high_of(m.h, 8192, 0) == (what.len if yes else 0)
+	for w, i in what:
+		let e = entry(m.h, 8192, i)
+		assert e.key == (text_at(16384 + u32(w & 15) * 16) if yes else 0) and e.val == (i + 5 if yes else 0)
+	for i in 0..<cap: assert not yes or (word(m.h, 8224 + 256, i) == i + 1 if cap > 8 else word(m.h, 8224 + 128, i) == 0)
+inline fn empty_dict(edit m: Cage, hdr, proto, plain cap: u32) -> u32:  // the same as table_new, but a large one isn't cleared twice
+	let t = area(edit m, 32, cap)
+	m.h.b[t..+32] as u32[8] = [hdr, 0, cap, t + 32, 0, proto, 0, cap]
+	return t
+inline fn takes_copies(m: Cage, h: u32) -> bool: return h != 0 and m.kinds[h & 0xfffff].what == K_DICT and m.kinds[h & 0xfffff].mine != 0
+// A record of the kind h whose properties come one by one, as a copy gives them. Nothing sees it before all of them fit: otherwise it is left lying, and a dictionary is made instead.
+record Growing:
+	t: u32
+	plain h, plain slots, plain next: u32               // next: the first place that can still come, for a kind that doesn't note the order
+	notes: bool
+	missing, given: u64                                 // a bit for each place: it has to come, and it has come
+inline fn grows_alone(m: Cage, plain h: u32) -> bool: return m.kinds[h & 0xfffff].sub <= 1 and m.kinds[h & 0xfffff].n <= 64       // others are made from a dictionary
+fn grows(edit m: Cage, plain h: u32) -> Growing:        // t is 0 if it has to be a dictionary first
+	let k = m.kinds[h & 0xfffff]
+	var g = Growing(t: 0, h:, slots: k.slots, next: 0, notes: k.sub == 1, missing: 0, given: 0)
+	if k.what != K_REC or k.mine == 0 or k.id != 0 or not grows_alone(m, h): return g
+	g.t = object_new(edit m, h)
+	for i in 0..<k.n:
+		let s = nth_slot(m.h, k.slots, i)
+		if s.absent != 0: lay_down(edit m.h, u64(g.t) + s.off, s.mem, UNDEFINED)
+		else: g.missing |= u64(1) <<% i
+	return g
+fn grown_by(edit m: Cage, edit g: Growing, key, x: u64) -> bool:        // key: a name as the interpreter has it
+	if is_index(key) or low(m.h, at_of(key), 0) < 2 and starts_digit(m, at_of(key)): return false     // a symbol has no characters
+	let at = place_of(edit m, g.h, key)
+	if at == NONE: return false
+	let s = slot_there(m.h, at)
+	if not new_fits(edit m, s, x): return false
+	let i = at - g.slots
+	let bit = u64(1) <<% (i & 63)
+	if g.notes: slot_put(edit m, g.t, s, x)
+	else:
+		if g.given & bit == 0:                          // a second value for the same name stays where the first one was
+			if i < g.next: return false
+			g.next = i + 1
+		lay_down(edit m.h, u64(g.t) + s.off, s.mem, x)
+	g.given |= bit
+	return true
+inline fn is_whole(g: Growing) -> bool: return g.missing & ~g.given == 0
+fn lit_as_record(edit m: Cage, plain h: u32, pairs: u64[]) -> u32:      // what `s_lit` gives, or 0 if it isn't that simple
+	ships
+	var g = grows(edit m, h)
+	if g.t == 0: return 0
+	var order: u8[256] = unset
+	for i in 0..<pairs.len / 2:
+		let v = pairs[i * 2 + 1]
+		if pairs[i * 2] != HOLE:
+			if not grown_by(edit m, edit g, text_at(at_of(pairs[i * 2])), v): return 0
+			continue
+		if nothing(v): continue
+		var w = walks(edit m, as_it_lies(edit m, v), edit order)
+		if w.how == SOMETHING_ELSE: return 0
+		while true:
+			let e = next_in(m, edit w, order)
+			if e.key == HOLE: break
+			if e.key & flag(F_ACC) != 0 or not grown_by(edit m, edit g, key_there(edit m, e.key & ~FLAGS) if w.how == OF_TEXTS else e.key & ~FLAGS, e.val): return 0
+	return g.t if is_whole(g) else 0
+// `{ ...a, name: x }`. pairs: a name, or HOLE for all that an object shows, and the value. h: what is expected of it. It is made as a record of that kind, as a dictionary, or as an ordinary
+// object, whatever works first. Nobody sees one that was given up.
+pub fn s_lit(edit m: Cage, plain h: u32, pairs: u64[], edit out: u64) -> bool:
+	if not started(m) or is_broken(m) or h != 0 and m.kinds[h & 0xfffff].id == P_BARE: return false
+	var much: u64 = 0
+	var most: u32 = 0                                   // so many different names there are at least
+	for i in 0..<pairs.len / 2:
+		let v = pairs[i * 2 + 1]
+		if pairs[i * 2] != HOLE: much += 1
+		else if not nothing(v):
+			let q = as_it_lies(edit m, v)
+			if q == 0: return false
+			let n = shows_at_most(m, q)
+			much += n
+			if general(m, q): most = max(most, n)
+	var r: u32 = 0
+	let record_ = h != 0 and m.kinds[h & 0xfffff].what == K_REC
+	if record_ and most <= m.kinds[h & 0xfffff].n: r = lit_as_record(edit m, h, pairs)
+	if takes_copies(m, h): r = lit_as_texts(edit m, h, pairs, much)
+	if r == 0:
+		r = lit_general(edit m, pairs, much)
+		if record_ and r != 0 and not grows_alone(m, h): r = as_kind(edit m, r, h)
+	out = text_at(r)
+	return r != 0
+// The same if some of the names are only known when it runs, `{ [k]: v }`. `pairs` gets the keys that stand for them.
+pub fn s_lit_at(edit m: Cage, plain h: u32, edit pairs: u64[], edit out: u64) -> bool:
+	if not started(m) or is_broken(m): return false
+	let was = m.held()
+	for i in 0..<pairs.len / 2:
+		if pairs[i * 2] == HOLE: continue
+		let key = q_key_for(edit m, pairs[i * 2])
+		if key == HOLE or is_index(key) or not is_text(m, key):       // numbers come first, and a symbol shows nowhere
+			m.drop(was)
+			return false
+		m.hold(key)
+		pairs[i * 2] = key
+	let good = s_lit(edit m, h, pairs, edit out)
+	m.drop(was)
+	return good
+inline fn shows_at_most(m: Cage, r: u32) -> u32:
+	read k = m.kinds[was_kind(m, head(m, r)) & 0xfffff]
+	return high_of(m.h, r, 0) if general(m, r) or k.what == K_DICT else k.n
+// The key that an ordinary object has for one that shows up in a copy.
+inline fn key_in_general(edit m: Cage, key: u64, texts: bool) -> u64:
+	return key_there(edit m, key) if texts else name_key(m, at_of(key)) if starts_digit(m, at_of(key)) else key & ~FLAGS
+fn lit_general(edit m: Cage, pairs: u64[], much: u64) -> u32:           // 0: the interpreter has to do it
+	let t = empty_dict(edit m, G_OBJ, built(m.h, I_OBJECT), cap_for(much))
+	var order: u8[256] = unset
+	for i in 0..<pairs.len / 2:
+		let v = pairs[i * 2 + 1]
+		if pairs[i * 2] != HOLE:                        // a name that is a whole number would have to come first
+			let key = name_key(m, at_of(pairs[i * 2]))
+			if is_index(key): return 0
+			text_put(edit m, t, key, v)
+			continue
+		if nothing(v): continue
+		let r = as_it_lies(edit m, v)
+		let first = high_of(m.h, t, 0) == 0
+		if first and all_copied(edit m, t, r): continue
+		var w = walks(edit m, r, edit order)
+		if w.how == SOMETHING_ELSE: return 0
+		while true:
+			let e = next_in(m, edit w, order)
+			if e.key == HOLE: break
+			if w.how != OF_TEXTS and not is_usual(m, e.key): return 0
+			let key = key_in_general(edit m, e.key, w.how == OF_TEXTS)
+			if is_index(key): return 0
+			if first: s_d_add(edit m, t, key, e.val)
+			else: text_put(edit m, t, key, e.val)
+	return t
+fn lit_as_texts(edit m: Cage, plain h: u32, pairs: u64[], much: u64) -> u32:    // 0: something doesn't fit, or isn't that simple
+	let fit = m.kinds[h & 0xfffff].fit
+	let t = map_new(edit m, h, cap_for(much)).at
+	var order: u8[256] = unset
+	for i in 0..<pairs.len / 2:
+		let v = pairs[i * 2 + 1]
+		if pairs[i * 2] != HOLE:
+			if not it_fits(edit m, v, fit): return 0
+			dict_put(edit m, t, at_of(pairs[i * 2]), v)
+			continue
+		if nothing(v): continue
+		let r = as_it_lies(edit m, v)
+		var w = walks(edit m, r, edit order)
+		if w.how == SOMETHING_ELSE: return 0
+		let same = w.how == OF_TEXTS and m.kinds[was_kind(m, head(m, r)) & 0xfffff].fit == fit
+		let first = high_of(m.h, t, 0) == 0
+		if first and same and same_table(edit m, t, r): continue
+		while true:
+			let e = next_in(m, edit w, order)
+			if e.key == HOLE: break
+			if w.how != OF_TEXTS and not is_usual(m, e.key) or not same and not it_fits(edit m, e.val, fit): return 0
+			let key = e.key & ~FLAGS
+			if low(m.h, at_of(key), 0) > 1: map_set(edit m, Table(at: t), key, e.val)
+			else if first: s_dict_add(edit m, t, at_of(key), e.val)
+			else: dict_put(edit m, t, at_of(key), e.val)
+	return t
+fn same_table(edit m: Cage, to, from: u32) -> bool:     // the same for two compiled dictionaries, for which every entry is as good as any
+	let cap = low(m.h, from, 1)
+	if low(m.h, from, 2) != high_of(m.h, from, 0) or cap != low(m.h, to, 1): return false
+	m.h.b[u64(high_of(m.h, to, 1))..+map_bytes(cap)] = m.h.b[u64(high_of(m.h, from, 1))..+map_bytes(cap)]
+	edit o = m.h.b[to..+32] as Dict
+	o.len = high_of(m.h, from, 0)
+	o.live = o.len
+	o.proto = proto_word(m.h, from)
+	return true
+
+// What an object shows, but for some names. NONE: there is something special about it.
+const MOST_TAKEN: u32 = 256
+record Taken: n, texts: u32, all: Ent[256]              // texts: 1 if they come from a dictionary of the program, so the names can be any texts
+fn taken_from(edit m: Cage, r: u32, without: u64[], symbols: bool, edit out: Taken) -> bool:    // symbols: whoever asks wants to know if there are any
+	// Two names that are both there from the start are different if they aren't the same one. `near`: by where those left out are.
+	var near: u64 = 0
+	var made_up = false
+	for x in without:
+		if not is_text(m, x): return false
+		near |= u64(1) <<% (at_of(x) >> 3 & 63)
+		made_up = made_up or at_of(x) >= m.gc.low
+	out.n = 0
+	out.texts = 0
+	read k = m.kinds[was_kind(m, head(m, r)) & 0xfffff]
+	if k.mine != 0 and k.what == K_DICT:
+		out.texts = 1
+		for i in 0..<high_of(m.h, r, 0):
+			let e = entry(m.h, r, i)
+			if e.key != HOLE and not takes_out(m, at_of(e.key), e.val, without, near, made_up, symbols, edit out): return false
+		return true
+	var order: u8[256] = unset
+	var w = walks(edit m, r, edit order)
+	if w.how == SOMETHING_ELSE: return false
+	while true:
+		let e = next_in(m, edit w, order)
+		if e.key == HOLE: return true
+		if e.key & flag(F_ACC) != 0 or is_index(e.key & ~FLAGS) or not takes_out(m, at_of(e.key), e.val, without, near, made_up, symbols, edit out): return false
+inline fn takes_out(m: Cage, key: u32, x: u64, without: u64[], near: u64, made_up, symbols: bool, edit out: Taken) -> bool:      // false: too many, or a symbol
+	if low(m.h, key, 0) > 1: return not symbols
+	if hides_text(m, key): return true
+	let by_text = made_up or key >= m.gc.low
+	if (by_text or near >> (key >> 3 & 63) & 1 != 0) and is_one_of(m, without, text_at(key), by_text): return true
+	if out.n == MOST_TAKEN: return false
+	out.all[out.n] = Ent(key: text_at(key), val: x)
+	out.n += 1
+	return true
+fn is_one_of(m: Cage, names: u64[], key: u64, by_text: bool) -> bool:
+	for x in names:
+		if x == key or by_text and same_str(m.h, key, Str(at: at_of(x))): return true
+	return false
+// `{ a, ...rest }`: what is left of an object if the names in `without` are taken out.
+pub fn s_omit(edit m: Cage, v: u64, plain h: u32, without: u64[], edit out: u64) -> bool:
+	if not started(m) or is_broken(m) or h != 0 and m.kinds[h & 0xfffff].id == P_BARE: return false
+	let r = as_it_lies(edit m, v)
+	var some: Taken = unset
+	if r == 0 or not taken_from(edit m, r, without, true, edit some): return false
+	var general = not takes_copies(m, h)
+	let fit = m.kinds[h & 0xfffff].fit
+	for e in some.all[0..<some.n]:
+		if general: break
+		general = not it_fits(edit m, e.val, fit)
+	if not general:
+		let t = map_new(edit m, h, cap_for(some.n)).at
+		for e in some.all[0..<some.n]: s_dict_add(edit m, t, at_of(e.key), e.val)
+		out = text_at(t)
+		return true
+	for edit e in some.all[0..<some.n]:
+		e.key = key_in_general(edit m, e.key, some.texts != 0)
+		if is_index(e.key): return false
+	if h != 0 and some.n <= m.kinds[h & 0xfffff].n:
+		var g = grows(edit m, h)
+		var all = g.t != 0
+		for e in some.all[0..<some.n]: all = all and grown_by(edit m, edit g, e.key, e.val)
+		if all and is_whole(g):
+			out = text_at(g.t)
+			return true
+	let cap = cap_for(some.n)
+	let t = empty_dict(edit m, G_OBJ, built(m.h, I_OBJECT), cap)
+	if cap > NO_TABLE:
+		for e in some.all[0..<some.n]: s_d_add(edit m, t, e.key, e.val)
+	else:
+		m.h.b[u64(high_of(m.h, t, 1))..+u64(some.n) * 16] as Ent[] = some.all[0..<some.n]
+		m.h.b[u64(t) + 4..+4] as u32 = some.n
+		m.h.b[u64(t) + 16..+4] as u32 = some.n
+	out = text_at(t if h == 0 or grows_alone(m, h) else as_kind(edit m, t, h))
+	return true
+// `for (k in v) if (k !== without[0] && …) to[k] = v[k]`, where `to` has nothing in it yet.
+pub fn s_copy_in(edit m: Cage, to, v: u64, without: u64[]) -> bool: return copy_in(edit m, to, v, without)
+fn copy_in(edit m: Cage, to, v: u64, without: u64[]) -> bool:
+	if not started(m) or not is_kept_object(edit m, to): return false
+	let t = body(edit m, to)
+	let r = as_it_lies(edit m, v)
+	if r == 0: return false
+	let general = low(m.h, t, 0) == G_OBJ
+	let k = m.kinds[head(m, t)]
+	if t == r or high_of(m.h, t, 0) != 0 or not only_own(edit m, r): return false
+	if proto_word(m.h, t) != built(m.h, I_OBJECT) if general else k.mine == 0 or k.what != K_DICT or k.id == P_BARE: return false
+	var some: Taken = unset
+	if not taken_from(edit m, r, without, false, edit some): return false
+	for edit e in some.all[0..<some.n]:
+		if is_key(m, at_of(e.key), "__proto__") or not general and not it_fits(edit m, e.val, k.fit): return false
+		if not general: continue
+		e.key = text_key(edit m, at_of(e.key))
+		var p: Own
+		let above = led_if(edit m, built(m.h, I_OBJECT))
+		if is_index(e.key) or find_own(edit m, above, e.key, edit p) != Found.None and p.flags & (F_ACC | F_RO) != 0: return false
+	edit run = m.h.b[RUN..+248] as Run
+	run.fuel -= i64(some.n)
+	for e in some.all[0..<some.n]:
+		if general: s_d_add(edit m, t, e.key, e.val)
+		else: s_dict_add(edit m, t, at_of(e.key), e.val)
+	return true

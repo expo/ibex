@@ -1,0 +1,87 @@
+// Loops that the interpreter can leave to compiled code. If something is not as expected in the middle of a loop, the interpreter goes on from there. Without this it would have to do all
+// the turns that are left. So there is a second C function for that: it starts at the head of a loop with the values that are in the registers of the interpreter, and if it has to give
+// up as well, it puts them back there.
+use gc
+use map
+use ir
+use notes
+use found
+use an
+use asked
+use laid
+use code
+use em
+use plans
+use live
+use fits
+use loops
+use hand
+use turning
+use calling
+use body
+use say_body
+
+fn again_signature(edit s: Em) -> Text: return s.e([s.t("lp" if s.solid else "sl"), n(s.c)], "static u64 $$(u64 *S_, u32 at)")
+fn is_entry(op: Op) -> bool:                            // something that only the start of a function has
+	match op:
+		Param, Rest, This, Callee, Cap, Active, Home, Newt, Args, Argc: return true
+		_: return false
+fn find_heads(edit s: Em, p: Program) -> B[+]:          // the heads of loops that are worth it, by how often the training run was there
+	let c = s.c
+	read f = p.funcs[s.f]
+	// Without a training run it is the general copies that can go on with whatever there is.
+	let noted = s.an.notes.some
+	let general = s.an.copies[c].general
+	if c == 0 or not noted and not general or stops(f) or s.ctors[s.f]: return []
+	let places = places_of(f)
+	var l: B[+]
+	for b, i in f.order:
+		if not runs(s.an, c, b): continue
+		let next = after(f.blocks[b])
+		for t in next.to[0..<next.many]:
+			if places[t] > i or has(l, t) or not can_go(s.an, f, c, b, t): continue
+			if noted and not general:
+				var most = 0
+				for v in f.blocks[t].ins: most = max(most, s.an.notes.times_at(s.an.site(s.f, v)))
+				if most < 1000: continue
+			let needed = s.live.start[t]
+			if s.all_come_back(p, needed): l.add(t)
+	let within = reach_from(f, l)
+	for x, b in f.blocks:
+		if not within[b]: continue
+		for v in x.ins:
+			if is_entry(f.vals[v].op): return []
+	return l
+fn again(edit s: Em, p: Program, c: C):                 // the C function that goes on in the loops of a function, if there is one
+	var heads = s.find_heads(p)
+	if heads.len == 0: return
+	let at = s.hand.sites.len
+	let loops = s.hand.loops.len
+	let leaves = s.leaving[s.node()]
+	s.within = reach_from(p.funcs[s.f], heads)
+	s.heads_of = take(edit heads)
+	s.looping = true
+	let text = s.text.len
+	let good = s.body(p, c, Which.All)
+	if good and s.say.on: s.say_copy(p, c, SayPart.Again, at, text, s.hand.gos.len)
+	s.looping = false
+	s.leaving[s.node()] = s.leaving[s.node()] or leaves
+	if not good:
+		s.hand.loops.cut(loops)
+		s.forget_regs(at)
+		return
+	if not s.solid and s.firm[c]: return
+	if s.solid: s.protos([n(c), n(c), n(c), n(c)], "static u64 sl$(u64 *S_, u32 at);\nstatic u64 ln$(u64 *S_, u32 at) { return (UNLIKELY(X.cracked) ? sl$(S_, at) : lp$(S_, at)); }\n")
+	else: s.protos([n(c), n(c)], "static u64 ln$(u64 *S_, u32 at) { return sl$(S_, at); }\n")
+fn enter_loop(edit s: Em, p: Program) -> Text:               // the start of that function: takes the values and goes to the head of the loop
+	var cases: Text[+]
+	for b in copy(s.heads_of):
+		cases.add(s.e([n(b), n(b)], "case $: goto E$; "))
+		s.w([n(b)], "E$:;")
+		let needed = s.live.start[b]
+		var g = s.take_back(p, needed, false)
+		s.w([n(b)], "goto L$;")
+		g.v = b
+		g.pc = s.hand.code.places[s.f].blocks[b]
+		if s.solid or not s.firm[s.c]: s.hand.loops.add(take(edit g))
+	return s.e([s.listed(cases, "")], "  switch (at) { $default: __builtin_unreachable(); }\n")

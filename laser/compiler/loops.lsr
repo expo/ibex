@@ -1,0 +1,86 @@
+// The loops of a function, as one of its copies goes through them.
+use ir
+use bits
+use found
+use an
+use asked
+
+type Ways = B[+][+]                                     // by block: those that lead there, and not with an exception
+fn ways_to(s: An, f: Func, c: C) -> Ways:
+	var all: Ways
+	for x, b in f.blocks:
+		all.add([])
+		if s.went[s.copies[c].blocks + b] & EXEC == 0: continue
+		for q in x.preds:
+			if f.blocks[q].exc != b and can_go(s, f, c, q, b): all[b].add(q)
+	return all
+fn runs(s: An, c: C, b: B) -> bool: return s.went[s.copies[c].blocks + b] & EXEC != 0 // does the program get to this block?
+
+record Loop:                                            // one with one way in
+	head, before: B                                 // its first block, and the one that leads there from outside
+	back: B[+]                                      // those that it goes back from
+	all: Bits                                       // and every block of it
+	many: u32
+fn loops(s: An, f: Func, c: C, ways: Ways) -> Loop[+]:
+	var at = table(f.blocks.len, NONE)
+	var many = 0
+	for b in f.order:
+		if not runs(s, c, b): continue
+		at[b] = many
+		many += 1
+	var l: Loop[+]
+	for head in f.order:
+		if at[head] == NONE: continue
+		var x = Loop(head:, before: NONE, many: 1, all: Bits())
+		var into = 0
+		for q in ways[head]:
+			if at[q] == NONE: continue
+			if at[q] >= at[head]: x.back.add(q)
+			else:
+				into += 1
+				x.before = q
+		if into != 1 or x.back.len == 0: continue
+		match f.blocks[x.before].term:
+			Jump: pass
+			_: continue
+		x.all.set(head)
+		var todo = copy(x.back)
+		while todo.len > 0:
+			let b = todo.pop()
+			if at[b] < at[head] or x.all.has(b): continue
+			x.all.set(b)
+			x.many += 1
+			for q in ways[b]:
+				if at[q] != NONE: todo.add(q)
+		l.add(take(edit x))
+	return l
+fn every_turn(f: Func, ways: Ways, l: Loop) -> bool[+]: // by block: does every whole turn go through it?
+	var is = table(f.blocks.len, false)
+	// Only what is on one way round can be on all of them.
+	let way = way_round(f, ways, l, NONE)
+	for b in way: is[b] = b == l.head or way_round(f, ways, l, b).len == 0
+	// A loop that only an exception takes round has no whole turn, so that all of it is in each.
+	if way.len == 0:
+		for b in f.order: is[b] = l.all.has(b)
+	return is
+fn way_round(f: Func, ways: Ways, l: Loop, without: B) -> B[+]: // from its first block to one that it goes back from. Nothing if there is no such way
+	var from = table(f.blocks.len, NONE)
+	from[l.head] = l.head
+	var todo: B[+] = [l.head]
+	while todo.len > 0:
+		let b = todo.pop()
+		if has(l.back, b):
+			var way: B[+] = [b]
+			while way[way.len - 1] != l.head: way.add(from[way[way.len - 1]])
+			return way
+		let next = after(f.blocks[b])
+		for t in next.to[0..<next.many]:
+			if t == without or from[t] != NONE or not l.all.has(t) or not has(ways[t], b): continue
+			from[t] = b
+			todo.add(t)
+	return []
+fn homes(f: Func) -> B[+]:                              // by value: the block that it is made in, or NONE
+	var home = table(f.vals.len, NONE)
+	for b in f.order:
+		for v in f.blocks[b].ins: home[v] = b
+	return home

@@ -1,0 +1,181 @@
+// Loops over something, in Laser S: `for (… of x)` step by step. What is the same in both languages is in going.lsr.
+use map
+use text
+use ir
+use names
+use value
+use found
+use an
+use code
+use laid
+use fields
+use em
+use plans
+use conv
+use fits
+use single
+use going
+use calling
+use calls
+use number
+use hand
+use gc
+use body
+use ops
+use say
+use say_conv
+use say_fits
+use say_hand
+use say_fields
+use say_over
+use say_calls
+
+fn say_go_over(edit s: Em, p: Program, v: V, t: Text):  // the interpreter has said what to go over, and compiled code does that by itself if it is a Map or Set
+	if not s.goes_over(p, v): return
+	s.begun.set(v, true)
+	s.say_places(v)
+	let at = s.loop_at(v)
+	s.say_def(at.ep, Rep.R, n(0))
+	s.say_def(at.ip, Rep.I, n(0))
+	let is = s.say_if(s.e([t], "rt_is_map(m, $)"))
+	s.say_begin(v, s.e([t], "ref($)"))
+	s.say_end(is)
+
+// ---- the steps
+
+fn say_step(edit s: Em, p: Program, op: Op, x: V, z: Step) or Not: // see `iterate_op`
+	var y = s.ex(x)
+	let opens = op == Op.IterOpen
+	if opens:
+		let good = s.an.picked(y.is, ITERABLE)
+		y = try s.say_only_these(y, STR, good)
+		if y.is.is_none(): return
+	let r = try s.say_conv(y, Rep.R)
+	let l = s.kinds(y.is)
+	if opens:
+		s.begun.set(z.v, true)
+		if s.some_map(y.is): s.say_places(z.v)
+	var keys: IterKey[+]
+	for h in l: keys.add(IterKey(goes: s.goes(h), h: h if s.goes(h) == Goes.Inst else 0, key: s.walk_key(h) if op == Op.IterAt else 0))
+	let g = s.say_cases(r, l, keys)
+	for h, i in l:
+		if not s.say_case(g, i): continue
+		let one = Ex(e: r, rep: Rep.R, is: s.of_head(h))
+		let w = keys[i].goes
+		match op:
+			IterOpen: try s.say_open(p, z, w, one)
+			IterStep: try s.say_go(p, z, w, one)
+			IterMore: try s.say_more(p, z, w, one, h)
+			IterAt: try s.say_at(p, z, w, one, h)
+			_: try s.say_next(p, z, w, one)
+		s.say_case_end(g)
+	s.say_cases_end(g)
+fn say_ask_inst(edit s: Em, p: Program, z: Step, one: Ex) or Not: // the class of the program does it
+	let to = s.targets_by(z.k, s.an.at(one.is, 0))
+	let y = try s.say_call(p, to, [], one, [], [], z.out)
+	try s.say_set_val(z.v, y, p)
+fn say_open(edit s: Em, p: Program, z: Step, w: Goes, one: Ex) or Not:
+	if w == Goes.Inst:
+		try s.say_ask_inst(p, z, one)
+		return
+	if over_map(w): s.say_begin(z.v, one.e)
+	try s.say_set_val(z.v, one, p)
+fn say_go(edit s: Em, p: Program, z: Step, w: Goes, one: Ex) or Not: // is there one more, and where?
+	let r = one.e
+	match w:
+		Inst: try s.say_ask_inst(p, z, one)
+		Elems, Chars:                           // a place that is always the same is not in a variable
+			let y = int(try s.say_conv(z.at, Rep.I), z.out.num) if z.at.rep == Rep.Z else Ex(e: z.at.e, rep: z.at.rep, is: z.out)
+			try s.say_set_val(z.v, y, p)
+		It:
+			let t = s.say_held(Rep.I, s.e([r], "step_it(edit m, $)"))
+			try s.say_set_val(z.v, int(t, lengths()), p)
+		Map:                                    // or only the interpreter begins this one, so it has the place
+			let at = s.loop_at(z.open)
+			if at.ep == Text.None:
+				s.say_leave()
+				return
+			let t = s.tmp()
+			s.say_def(t, Rep.I, try s.say_conv(z.at, Rep.I))
+			let moved = s.say_rare(s.e([r, at.ep], "(entries($, m.h) != $)"))
+			s.say_def(t, Rep.I, s.e([r, at.ep, t], "rt_map_moved(edit m, $, $, $)"))
+			s.say_def(at.ep, Rep.R, s.e([r], "entries($, m.h)"))
+			s.say_keep(s.eps.get_or(z.open, NONE), r, at.ep)
+			s.say_end(moved)
+			s.say_def(t, Rep.I, s.e([r, t], "map_next(m, $, $)"))
+			s.say_def(at.ip, Rep.I, s.e([t], "$ +% 1"))
+			try s.say_set_val(z.v, int(t, lengths()), p)
+fn say_more(edit s: Em, p: Program, z: Step, w: Goes, one: Ex, h: u32) or Not:
+	if w == Goes.Inst:
+		let y = try s.say_prop_of(p, z.at, "done")
+		let more = s.not_so(try s.say_truthy(y))
+		try s.say_set_val(z.v, bool_of(more), p)
+		return
+	let e = try s.say_conv(z.at, Rep.I)
+	// At the end of a list whose memory was given away the interpreter throws.
+	if h != 0 and s.an.sort_of(h - KIND0) == Sort.Ta:
+		let gone = s.say_rare(s.e([e, one.e, one.e], "(not inside($, len(m.h, $)) and at32(m.h, $, 8) == 0)"))
+		s.say_leave()
+		s.say_end(gone)
+	let more = s.e([e, one.e], "($ < len(m.h, at32(m.h, $, 4)))" if is_it(w) else "($ < len(m.h, $))")
+	try s.say_set_val(z.v, bool_of(more), p)
+fn say_at(edit s: Em, p: Program, z: Step, w: Goes, one: Ex, h: u32) or Not:
+	match w:
+		Inst:
+			let y = try s.say_prop_of(p, z.at, "value")
+			try s.say_set_val(z.v, y, p)
+		Chars: try s.say_set_val(z.v, str(s.e([one.e, try s.say_conv(z.at, Rep.I)], "rt_point(edit m, $, $)")), p)
+		Elems: try s.say_get_index(p, z.v, one, z.at, z.out)
+		Map(what): try s.say_entry(p, z, one.e, what, h)
+		It(what):
+			let map = s.say_held(Rep.R, s.e([one.e], "at32(m.h, $, 4)"))
+			try s.say_entry(p, z, map, what, h)
+fn say_entry(edit s: Em, p: Program, z: Step, m: Text, what: u8, h: u32) or Not:
+	let e = try s.say_conv(z.at, Rep.I)
+	let out = s.gives_to_loop(h)
+	let y = try s.say_entry_at(m, e, what, out)
+	try s.say_set_val(z.v, y, p)
+fn say_next(edit s: Em, p: Program, z: Step, w: Goes, one: Ex) or Not:
+	if w == Goes.Inst:
+		try s.say_set_val(z.v, known(num(just(0))), p)
+		return
+	let e = try s.say_conv(z.at, Rep.I)
+	try s.say_set_val(z.v, int(s.e([e, one.e, e], "($ +% point_len(m.h, $, $))") if w == Goes.Chars else s.e([e], "($ +% 1)"), z.out.num), p)
+fn say_prop_of(edit s: Em, p: Program, given: Ex, name: u8[]) -> Ex or Not: // a property that no accessor or method stands for, read from records
+	let n = s.an.names.name(name)
+	let x = Ex(e: given.e, rep: given.rep, is: given.is.without(0xff))
+	s.shut(x.is)
+	let is = s.prop_in_all(x.is, n)
+	let rep = s.rep(is)
+	if rep == Rep.Z: return known(is)
+	let r = s.say_held(Rep.R, try s.say_conv(x, Rep.R))
+	let t = s.tmp()
+	let l = s.kinds(x.is)
+	var from: Src[+]
+	for h in l: from.add(s.src(p, h, n, is))
+	let g = s.say_cases(r, l, from)
+	for h, i in l:
+		if not s.say_case(g, i): continue
+		var y = undef()
+		match from[i]:
+			Field(f, absent): y = Ex(e: s.say_load(f.mem, r, f.off), rep: rep_in(f.mem), is:) if f.mem != Mem.Z else known(s.an.prop_is(h - KIND0, s.an.prop(h - KIND0, n)).is)
+			Known(a): y = known(a)
+			_: return s.no("this kind of iterator result")
+		s.say_def(t, rep, try s.say_conv(y, rep))
+		s.say_case_end(g)
+	s.say_cases_end(g)
+	return Ex(e: t, rep:, is:)
+
+// ---- patterns, which take an array apart
+
+fn say_taken(edit s: Em, p: Program, v, a: V, all: bool) or Not: // all: with a `...rest`, which has undefined where the array has a gap, and what is on a prototype
+	let given = s.ex(a)
+	let good = s.an.picked(given.is, ARRS | TAS)
+	let x = try s.say_only_these(given, 0, good)
+	if x.is.is_none(): return
+	if x.rep != Rep.Z and all and s.has_gaps(x.is):
+		let at = s.say_rare(s.e([try s.say_conv(x, Rep.R)], "rt_gaps(m, $)"))
+		s.say_leave()
+		s.say_end(at)
+	if x.rep != Rep.Z: try s.say_alive(x)
+	try s.say_set_val(v, x, p)

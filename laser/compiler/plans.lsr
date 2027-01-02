@@ -1,0 +1,201 @@
+// The records of the parts of the writer.
+use sets
+use map
+use ir
+use value
+use found
+use bits
+use code
+use laid
+
+// A piece of C: something that stands in `texts`, or a number, a variable or a temporary, which need not
+sum Text:
+	None,
+	Piece(from, to: u32),
+	N(n: u32),
+	Var(v: V),                                      // `v12`, the variable of a value
+	Tmp(n: u32),                                    // `t12`
+	To                                              // `to`, in Laser S: where to go on, see shape.lsr
+
+// ---- what the collector needs, see gc.lsr
+record Edge: from, to: B
+record Waits:                                           // by copy
+	allocs, reaches: bool[+]                        // it can allocate, or get to a place where memory is collected, while it runs
+	entry: bool[+]                                  // it is such a place itself
+	polls: Edge[+][+]                               // ways back round a loop that are one
+	sorts: bool[+]                                  // it can get to a `sort`
+	cyclic: bool[+]                                 // it can end up calling itself, which is where fuel has to be taken besides loops
+
+// ---- what the interpreter needs, see hand.lsr
+record HandAt:                                          // a place where compiled code hands over: where the interpreter goes on, and the registers for the values that are put aside
+	f: F
+	pc: u32
+	from, to: u32                                   // the registers, in `regs`
+	ret: u32                                        // what the caller expects back
+	many: u32                                       // how many registers the function has
+	nogc: bool                                      // no collection must happen there
+record GoAt:                                            // a place where compiled code can go on: in which copy of a function, and after which operation or at which block
+	c: C
+	v: V
+	pc: u32                                         // where that is in the bytecode
+	regs: u16[+]                                    // which registers it takes, and what has to be in them
+	fits: u32[+]
+record FitOf:                                           // what is expected of a value, and 32 if it can be any other object as well
+	lo, hi: u64                                     // a value, with its numbers as bits: those can be looked up
+	objs: Set
+	text: Name
+	bits: u8
+	open: u32
+record Hand:
+	code: Code
+	gos, loops: GoAt[+]                             // where generators go on, and the same for the heads of loops
+	aims: bool[+]                                   // by function: it is called where nothing is known but what a training run has seen
+	ups, slips: bool[+]                             // by copy: a general one that something calls in a way that tries others first. One that keeps how it fares
+	held: Name[+]                                   // by global: if it is set once, to a property of something, the name of that. Or NONE
+	sites: HandAt[+]
+	regs: u16[+]
+	firsts: bool[+]                                 // by value of the main program: it sets a global that may not be set yet
+	order: u32[+]                                   // the globals whose place in the start of the program is known, in that order
+	ranked: bool[+]                                 // by global: it is one of those
+	joins: bool                                     // there are texts that grow in cells or globals
+	grown: bool[+]                                  // by global: a text grows in it
+	sets: Map[u32[+], bool]                         // kinds of objects that some test asks for all at once
+	bits: Map[u32, bool]                            // for what compiled code looks at itself: the place of each has its bit in the words for each kind
+	alone: Map[Place, bool]                         // what the interpreter does alone, although nobody expected it to
+	fits: Map[u8[+], bool]                          // what is expected somewhere, as C
+	fit_of: Map[FitOf, u32]                         // and the place of each in there
+	list_at: Map[u32[+], u32]                       // lists of kinds, and where each is in `lists`
+	lists: u32[+]
+	makes: bool[+]                                  // by Site: an object of the analysis comes from there, or one may stand for what does
+	made: Map[MadeAt, u32]                             // which kinds the analysis gave to what is made there
+	mades: u8[+][+]
+	other: u32                                      // the header for arrays that the analysis did not get to, 0 if there is none, or NONE if nobody has looked
+	slots: u8[+][+]
+	shut: Bits                                      // kinds of objects that compiled code reads as a whole somewhere, so that nothing unforeseen may get into those
+	slotted: bool
+	looks: bool[+]                                  // by value of copy `looks_of`: nothing uses it that does not look at it
+	looks_of: C
+	caps: u32[+]                                    // by function: where its captured values are in the table of slots
+	stats: StaticAt[+]                              // static properties
+	over_it: Map[Place, bool]
+	proxies: bool                                   // the program mentions `Proxy`
+record MadeAt: f: F, v: V
+record StaticAt: class, n: u32                          // a variable of the program: global n if there is no class, or the static property n of one
+
+// ---- tests, see facts.lsr
+record Shaky:                                           // which kinds of objects and which globals did not stay as they were in a training run
+	some: bool                                      // there was one
+	objs: bool[+]
+	globals: bool[+]
+record Facts:
+	lists: Map[Edge, V[+]]                          // the arrays from outside a loop that it reads or writes elements of, by the way into the loop
+	skip: Map[Operand, bool]                           // operations with those of their operands that need no test
+	again, ahead: Map[V, Took[+]]                   // after which operations to look at what again. And after the last operation in front of a loop, what each turn of that would look at otherwise
+record Operand: v, x: V
+
+// ---- the rest
+record Carried:                                         // the parts of a sum: those that don't wait for the turn before, and those that do. See carry.lsr
+	new, old: Summand[+]
+record Summand:
+	minus: bool
+	v: V
+record Save:                                            // a value as the interpreter gets it
+	e: Text
+	id: u32                                         // of this text
+	own: bool                                       // it means the same everywhere in the function
+record Chain: before, a, b, c, d: u32                   // four saves behind others
+record Label: many, at: u32                             // its number, and where it is in the C
+record Tails:                                           // parts that put values aside. Places that follow each other need nearly the same ones, and share those parts, see hand.lsr
+	many: u32                                       // labels in the whole program
+	texts: Map[u8[+], bool]
+	chains: Map[Chain, bool]
+	labels: Label[+]                                // by chain
+	saves: Save[+]                                  // by value, or NONE for its id if nobody has asked
+	at: V[+]                                        // by register, while the values for a place are chosen: which one it gets. Else NONE
+sum Surely:                                               // what the second copy of a loop does without a look, see sure.lsr. `k` is the number of an array
+	No,
+	Len(k: u32), Get(k: u32, i: V), Set(k: u32, i, x: V), // the length of an array, an element of it
+	There(x: V),                                    // something is not missing
+	Var(k: u32)                                     // a variable that is read again in each turn, and that nothing in the loop can change
+record Rowed:                                           // an array that a loop goes along
+	of: V
+	e, load: Text                                   // where it is. `load`: if it is in a variable, what puts it into `e` and says whether there is an object in it
+	h: u32
+	gaps: bool                                      // something that is read could be missing
+	forms: Value[+]                                 // what the array has to be
+	at: V[+]                                        // the places
+record Quick:                                           // a loop with a second copy
+	head, from: B
+	all: Bits
+	sure: Map[V, Surely]
+	fits: V[+]                                      // sums that the look showed to stay exact in every turn
+	counted: bool                                   // all of the fuel is taken at once, because the first block has the only way out, or because of `back`
+	back: V                                         // a variable that goes up or down by one says how many turns were left when the loop ends in another way. Or NONE
+	up: bool
+	spend: Text                                     // what is taken when it ends, if nobody knew before how much
+	test: Text                                      // C that goes to the copy if everything is as it should be
+	start: u32                                      // where the copy starts in the text of the function
+	rows: Rowed[+]
+	there: V[+]
+
+// ---- a function in Laser S, see say.lsr
+sum Say:                                                // a line of it. What stands inside of one comes behind it, up to `End`
+	Def(name: Text, rep: Rep, e: Text),             // a value and its name
+	Line(e: Text), Return(e: Text),                 // Return: with a value, or with nothing
+	If(e: Text), Else,
+	Match(e: Text), Arm(e: Text),                   // an arm has its own `End`
+	Turns,                                          // `while true:`
+	While(e: Text), For(i, e: Text),                // For: i goes over the numbers e, which are u32
+	Leave,                                          // the interpreter takes over: see `say_leaves`
+	When(a, b: u32),                                // only if one of these copies can come back without having ended: by node, or NONE
+	End
+record Taken: rep: Rep, name: u8[+]                     // a parameter
+record Spoken:                                          // a function in Laser S. The names of others are only known once all of them are written
+	c: C
+	solid: bool
+	from, to: u32                                   // its lines, in `lines`
+	slots: u32
+	part: SayPart
+	n: u32                                          // for `sort`: which of the functions that compare two elements, and what those are
+	rep: Rep
+	again: bool                                     // the program can get to the same `sort` while it compares
+	cells: u32                                      // how long its list `aside` is
+record Reason: functions, times: u32                    // why something stays in C: how many there are, and how often the training run was there
+record LoopAt: ep, ip: Text                             // in which entries a loop is, and which of them comes next
+sum SayPart: Whole, Goes, Begins, Again, Compares                // all of a function, or of a generator what goes on after a stop, or what comes before the first, or loops that the interpreter hands back
+record Saying:
+	ends: bool                                      // the interpreter goes on only if what has just come back asks for that
+	fell: bool                                      // some function stays in C, and needs what others have in C as well
+	moved: u32                                      // how long the helpers were that such functions have put away already: a new one has another name than those
+	recs: O[+]                                      // records that have a function in C to find a property by its name, if one stays there
+	on: bool                                        // functions are written in Laser S where that can be done
+	out: Say[+]                                     // the current function, block by block, and then in the order in which it stands in the text
+	made: Say[+]
+	b: B
+	given: Text                                     // what a call gives if the interpreter has ended it
+	called, left: bool                              // the current operation makes a call. It hands over
+	rooted: u32                                     // how many of the values have a place in the stack of what is kept from the collector
+	part: SayPart                                     // which part of it
+	sorts: u32
+	gs: Text                                        // the variable with the state of a generator
+	comes: bool                                     // the interpreter can come back to what is after the last stop
+	woke: u32                                       // the line where that begins, or NONE
+	gos: Map[StaticAt, u32]                         // the number of each place where a generator can go on, by copy and value
+	speaks: bool                                    // a function is written in Laser S just now, and not in C
+	stuck: bool                                     // something in it can't be said
+	rests: bool                                     // `given` is a call of the interpreter, which does the rest of a built-in function
+	why: u8[+]                                      // what the last thing was that can't be said in Laser S
+	done: Spoken[+]
+	lines: Say[+]                                   // of all of them, with their texts
+	texts: u8[+]
+	placed: Map[StaticAt, bool]                     // variables of the program that Laser S needs, in the order in which they lie in the heap
+	names: u8[+][+]                                 // by copy: what its functions are called in profiles, but for the letters in front
+	in_c: Map[u8[+], Reason]                        // which functions are in C, and why
+	loops: Map[V, LoopAt]                           // for a loop over a Map, by where it was opened: the variables with its place
+	caches: u32                                     // how many operations remember where a dictionary has a name
+	records: Bits                                   // by kind: there is a function that finds a property of it by name
+	helpers: u8[+]                                  // those functions
+	lasts: u32[+]                                   // by value: how many operations it is kept for. Only in a function where places hand over very many of them
+	cells: V[+]                                     // which of them lie in the list `aside`, one after the other
+	fresh: u32                                      // how many of these can be from before a stop
+	lens: Map[V, Text]                              // how long a text was when it was read from a variable where more can be put behind it

@@ -1,0 +1,271 @@
+// How values are held in variables and in memory, once the analysis has said what they can be.
+use ir
+use number
+use value
+use sets
+use found
+use an
+use look
+use fresh
+use lists
+use sort
+
+// What a C variable holds.
+sum Rep:
+	Z,                                              // nothing: the value is known
+	I, D,                                           // an integer, a double
+	N,                                              // a double, or undefined as a special NaN
+	B,                                              // true or false
+	R,                                              // the place of an object or text in the heap, 0 for undefined and 1 for null
+	V,                                              // any of these
+	O, U                                            // a small integer or null, a small integer or undefined, with the smallest one of 32 bits for what is none
+// The same in memory, where integers can be smaller.
+sum Mem:
+	Z, I32, U32, I64, D, N, B, R, V,
+	H,                                              // an integer, or the smallest one where an array has a gap
+	O, U,
+	G                                               // a place in the heap, or 2 where an array has a gap
+fn size_of(m: Mem) -> u32:
+	match m:
+		Z: return 0
+		B: return 1
+		I32, U32, R, H, O, U, G: return 4
+		I64, D, N, V: return 8
+fn rep_in(m: Mem) -> Rep:                               // what a variable holds that is read from there
+	match m:
+		Z: return Rep.Z
+		I32, U32, I64, H: return Rep.I
+		D: return Rep.D
+		N: return Rep.N
+		B: return Rep.B
+		R, G: return Rep.R
+		V: return Rep.V
+		O: return Rep.O
+		U: return Rep.U
+
+record Field:
+	off: u32
+	mem: Mem
+	class: u32                                      // fields that some place in the program uses alike have one number
+	rank: u32                                       // where the object notes when it got this property, 0 if it does not
+record Holds:                                           // what every array or variable of a kind has in it
+	mem: Mem
+	is: Value
+record Cap:                                             // a captured variable in a closure
+	off: u32
+	mem: Mem
+record Laid:
+	none: bool                                      // a small integer or nothing is held as one, which Laser S doesn't know yet
+	env: bool[+]                                    // by function: its closures hold something, or are told apart
+	at: u32[+]                                      // by object: where its fields begin in `fields`, which are in the order of its `props`
+	fields: Field[+]                                // classes have none
+	sizes: u32[+]                                   // by object
+	elems: Holds[+]                                 // by object, for arrays and shared variables
+	caps: Cap[+][+]                                 // by object, for functions
+
+fn rep(l: Laid, s: An, a: Value) -> Rep:
+	if a.is_none(): return Rep.Z
+	if a.objs == 0:
+		match a.bits:
+			UNDEF, NULL, TRUE, FALSE, UNSET: return Rep.Z
+			STR:
+				if a.text != NONE: return Rep.Z
+			NUM: return Rep.Z if fine(a.num.one()) else Rep.I if a.num.is_whole() else Rep.D
+			_: pass
+		if l.none and a.may(NUM) and a.num.is_whole() and a.num.lo > LOW32 and a.num.hi <= HIGH32:
+			if a.only(NUM | NULL): return Rep.O
+			if a.only(NUM | UNDEF): return Rep.U
+		if a.only(NUM | UNDEF): return Rep.N
+		if a.only(BOOL): return Rep.B
+	else if a.bits == 0 and s.many(a) == 1:
+		let k = s.kind(s.at(a, 0))
+		match k.sort:
+			Native, Class, Re: return Rep.Z
+			Func:
+				if not l.env[k.n]: return Rep.Z
+			_: pass
+	return Rep.V if a.may(NUM | BOOL | UNSET) else Rep.R
+fn is_int32(n: Num) -> bool: return n.lo >= LOW32 and n.hi <= HIGH32
+fn mem(l: Laid, s: An, a: Value) -> Mem:
+	match l.rep(s, a):
+		Z: return Mem.Z
+		I: return Mem.I32 if is_int32(a.num) else Mem.U32 if a.num.lo >= 0 and a.num.hi <= 4294967295 else Mem.I64
+		D: return Mem.D
+		N: return Mem.N
+		B: return Mem.B
+		R: return Mem.R
+		V: return Mem.V
+		O: return Mem.O
+		U: return Mem.U
+fn field(l: Laid, s: An, o: O, n: Name) -> Field or Missing:
+	let i = s.prop(o, n)
+	if i == NONE or l.at[o] == NONE: return Missing.NotThere
+	return l.fields[l.at[o] + i]
+
+fn laid(p: Program, edit s: An, none: bool) -> Laid:
+	var l = Laid(none:, env: closures(p, s))
+	l.find_env(s)
+	l.place_fields(edit s)
+	l.find_elems(edit s)
+	for o in 0..<s.objs.len: l.place_caps(s, o)
+	return l
+fn find_env(edit l: Laid, s: An):                       // a closure that holds one that holds something
+	var more = true
+	while more:
+		more = false
+		for b in s.objs:
+			if b.kind.sort != Sort.Func or l.env[b.kind.n]: continue
+			for c in b.caps:
+				if l.rep(s, c) == Rep.Z: continue
+				l.env[b.kind.n] = true
+				more = true
+				break
+
+// ---- fields
+
+// Properties that some place in the program reads or writes on more than one kind of object go to the same offset in all of them, so that the place needs no test.
+record Alike:
+	class: u32
+	mem: Mem
+	is: Value
+	least: u32                                      // how many properties the smallest of its objects has
+	objs: O[+]
+record Room:                                            // one that is still to be placed: what an object has, or the byte that notes when it got that
+	least: u32
+	noted: bool
+	i: u32                                          // of the field
+fn is_first(a, b: Alike) -> bool:
+	if a.objs.len != b.objs.len: return a.objs.len > b.objs.len
+	if size_of(a.mem) != size_of(b.mem): return size_of(a.mem) > size_of(b.mem)
+	return a.class < b.class
+fn is_smaller(a, b: Room) -> bool:                      // what small objects have comes first. Otherwise they could only have the places that are left behind everything that a large object has which shares a property with them
+	if a.least != b.least: return a.least < b.least
+	if a.noted != b.noted: return b.noted
+	return a.i < b.i
+fn has_fields(b: Obj) -> bool: return b.kind.sort != Sort.Class
+fn number_fields(edit l: Laid, edit s: An) -> Alike[+]:
+	var all: Alike[+]
+	var at: u32[+]                                  // by class
+	for o in 0..<s.objs.len:
+		l.at.add(l.fields.len if s.objs[o].has_fields() else NONE)
+		if not s.objs[o].has_fields(): continue
+		for i in 0..<s.objs[o].props.entries.len:
+			let x = s.prop_is(o, i)
+			let class = s.prop_node(o, s.objs[o].props.entries[i].key)
+			l.fields.add(Field(off: 0, mem: Mem.Z, class:, rank: 0))
+			at.add_many(max(class + 1, at.len) - at.len, NONE)
+			if at[class] == NONE:
+				at[class] = all.len
+				all.add(Alike(class:, mem: Mem.Z, is: none(), least: NONE))
+			edit k = all[at[class]]
+			k.objs.add(o)
+			k.is = s.join(k.is, x.is.with(UNDEF) if x.absent else x.is)
+			k.least = min(k.least, s.objs[o].props.entries.len)
+	for edit k in all: k.mem = l.mem(s, k.is)
+	sort_with(edit all, is_first)
+	return all
+fn place_fields(edit l: Laid, edit s: An):
+	let all = l.number_fields(edit s)
+	var used: Bytes[+][+]                           // by object
+	var ranked: bool[+]
+	for b in s.objs:
+		ranked.add(b.ranked())
+		used.add([])
+		// Objects that note what they got when keep a count where other objects have their length, and errors their line.
+		if b.ranked() or b.kind.sort == Sort.Err: used[used.len - 1].add(Bytes(from: 0, to: 8))
+	var rooms: Room[+]
+	for k, i in all:
+		rooms.add(Room(least: k.least, noted: false, i:))
+		for o in k.objs:
+			if not ranked[o]: continue
+			rooms.add(Room(least: k.least, noted: true, i:))
+			break
+	sort_with(edit rooms, is_smaller)
+	var offs, ranks: u32[+]                         // by class
+	for r in rooms:
+		read k = all[r.i]
+		let size = 1 if r.noted else size_of(k.mem)
+		let off = free_place(edit used, k.objs, ranked, r.noted, size) if size > 0 else 0
+		if r.noted: set_at(edit ranks, k.class, off)
+		else: set_at(edit offs, k.class, off)
+	var mems = table(offs.len, Mem.Z)
+	for k in all: mems[k.class] = k.mem
+	for o in 0..<s.objs.len:
+		if s.objs[o].has_fields():
+			for edit f in l.fields[l.at[o]..+s.objs[o].props.entries.len]:
+				f.off = offs[f.class]
+				f.mem = mems[f.class]
+				if ranked[o]: f.rank = ranks[f.class]
+		var end = 0
+		for u in used[o]: end = max(end, u.to)
+		l.sizes.add(round_up(end, 8) if used[o].len > 0 else 8)
+fn set_at(edit l: u32[+], i, x: u32):
+	l.add_many(max(i + 1, l.len) - l.len, 0)
+	l[i] = x
+record Bytes: from, to: u32                             // of an object
+fn free_place(edit used: Bytes[+][+], objs: O[], ranked: bool[], noted: bool, size: u32) -> u32: // the first that is free in all of them. `noted`: only those with ranks need it
+	var off = max(size, 4)
+	while is_taken(used, objs, ranked, noted, off, size): off += size
+	for o in objs:
+		if not noted or ranked[o]: used[o].add(Bytes(from: off, to: off + size))
+	return off
+fn is_taken(used: Bytes[+][], objs: O[], ranked: bool[], noted: bool, off, size: u32) -> bool:
+	for o in objs:
+		if noted and not ranked[o]: continue
+		for u in used[o]:
+			if off < u.to and u.from < off + size: return true
+	return false
+fn round_up(n, to: u32) -> u32: return (n + to - 1) / to * to
+law fields_never_overlap(picks: u8[], ranks: u8):       // of each pick, 4 bits say which objects have it, 2 how large it is, and one whether it is a byte that notes something
+	var used: Bytes[+][+]
+	var ranked: bool[+]
+	for o in 0..<4:
+		ranked.add(ranks >> o & 1 == 1)
+		used.add([])
+		if ranked[o]: used[o].add(Bytes(from: 0, to: 8))
+	for x in picks:
+		var objs: O[+]
+		for o in 0..<4:
+			if x >> o & 1 == 1: objs.add(o)
+		let noted = x >> 6 & 1 == 1
+		let size = 1 if noted else u32(1) << (x >> 4 & 3)
+		let off = free_place(edit used, objs, ranked, noted, size)
+		assert off >= 4 and off % size == 0
+	for l in used:
+		for a, i in l:
+			for y in l[i + 1..<l.len]: assert a.to <= y.from or y.to <= a.from
+
+// ---- arrays, shared variables and closures
+
+fn has_elems(b: Obj) -> bool: return b.is_array() or b.kind.sort == Sort.Cell
+fn find_elems(edit l: Laid, edit s: An):                // arrays that are used at the same place hold the same
+	var all = table(s.objs.len, none())
+	for o in 0..<s.objs.len:
+		if not s.objs[o].has_elems(): continue
+		let r = representative(edit s.elem_like, o)
+		let x = s.objs[o].elem
+		all[r] = s.join(all[r], x)
+	for o in 0..<s.objs.len:
+		if not s.objs[o].has_elems(): l.elems.add(Holds(mem: Mem.Z, is: none()))
+		else:
+			let is = all[representative(edit s.elem_like, o)]
+			l.elems.add(Holds(mem: l.mem_in_array(s, is) if s.objs[o].is_array() else l.mem(s, is), is:))
+fn mem_in_array(l: Laid, s: An, a: Value) -> Mem:       // where something can be missing
+	if a.may(UNSET):
+		if a.only(UNSET): return Mem.V
+		if a.only(NUM | UNSET) and a.may(NUM) and a.num.is_whole() and is_int32(a.num): return Mem.H
+		if l.none and not a.may(NUM | BOOL) and not a.only(UNSET | UNDEF) and l.rep(s, a.without(UNSET)) == Rep.R: return Mem.G
+	match l.mem(s, a):
+		O: return Mem.V
+		U: return Mem.N
+		_: return l.mem(s, a)
+fn place_caps(edit l: Laid, s: An, o: O):
+	l.caps.add([])
+	if s.sort_of(o) != Sort.Func: return
+	var off = 4
+	for c in s.objs[o].caps:
+		let mem = l.mem(s, c)
+		if mem != Mem.Z: off = round_up(off, size_of(mem))
+		l.caps[o].add(Cap(off:, mem:))
+		off += size_of(mem)
+	l.sizes[o] = round_up(off, 8)

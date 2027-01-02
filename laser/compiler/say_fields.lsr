@@ -1,0 +1,541 @@
+// Properties and elements, in Laser S.
+use map
+use text
+use ir
+use names
+use number
+use value
+use sets
+use notes
+use found
+use an
+use asked
+use classes
+use props
+use laid
+use em
+use plans
+use conv
+use chain
+use fits
+use hand
+use body
+use ops
+use fields
+use say
+use say_conv
+use say_hand
+use say_fits
+use say_calls
+
+fn say_load(edit s: Em, m: Mem, r: Text, off: u32) -> Text:
+	match m:
+		I32, H: return s.e([r, n(off)], "ati(m.h, $, $)")
+		U32: return s.e([r, n(off)], "atu(m.h, $, $)")
+		I64: return s.e([r, n(off)], "atl(m.h, $, $)")
+		D, N: return s.e([r, n(off)], "atd(m.h, $, $)")
+		B: return s.e([r, n(off)], "atb(m.h, $, $)")
+		R: return s.e([r, n(off)], "at32(m.h, $, $)")
+		_: return s.e([r, n(off)], "at64(m.h, $, $)")
+fn say_put(edit s: Em, m: Mem, r: Text, off: u32, e: Text):
+	match m:
+		Z: pass
+		I32, H, U32: s.say_line([r, n(off), e], "puti(edit m.h, $, $, $)")
+		I64: s.say_line([r, n(off), e], "putl(edit m.h, $, $, $)")
+		D, N: s.say_line([r, n(off), e], "putd(edit m.h, $, $, $)")
+		B: s.say_line([r, n(off), e], "putb(edit m.h, $, $, $)")
+		R: s.say_line([r, n(off), e], "put32(edit m.h, $, $, $)")
+		_: s.say_line([r, n(off), e], "put64(edit m.h, $, $, $)")
+// The same for each sort of object:
+//	let g = s.say_cases(r, heads, keys)
+//	for h, i in heads:
+//		if not s.say_case(g, i): continue
+//		…
+//		s.say_case_end(g)
+//	s.say_cases_end(g)
+fn say_cases(edit s: Em, r: Text, heads: u32[], keys: K[]) -> Cases:
+	var g = grouped(heads, keys)
+	if g.many > 1: s.say.out.add(Say.Match(s.e([r], "hdr(m.h, $)")))
+	return g
+fn say_case(edit s: Em, g: Cases, i: u32) -> bool:      // is this the first one of its sort?
+	if g.like[i] != i: return false
+	if g.many == 1: return true
+	var last = true
+	var l: Text[+]
+	for h, j in g.heads:
+		last = last and (j <= i or g.like[j] != j)
+		if g.like[j] == i: l.add(s.t("0, 1") if h == 0 else n(h))
+	s.say.out.add(Say.Arm(s.t("_") if last else s.listed(l, ", ")))
+	return true
+fn say_case_end(edit s: Em, g: Cases):
+	if g.many > 1: s.say.out.add(Say.End)
+fn say_cases_end(edit s: Em, g: Cases): s.say_case_end(g)
+
+// ---- variables of the program
+
+// Where one lies in the heap, so that both languages find it there. Compiled programs have no tables of forms, and this is behind where those would be.
+const PLACES = 0xf7e70000
+fn heap_place(i: u32) -> u64: return PLACES + u64(i) * 8
+fn say_global(edit s: Em, class, name: u32) -> Text or Not:
+	let key = StaticAt(class:, n: name)
+	if s.say.placed.entries.len >= 0x30000 and not s.say.placed.has(key): return s.no("too many variables of the program")
+	return s.say_bits(heap_place(s.say.placed.entry(key)))
+
+// ---- properties
+
+fn say_get(edit s: Em, p: Program, v: V, a: Ex, name: Name, k: u32, out: Value) or Not: // see `get_of`
+	let place = s.here()
+	let lates = s.an.lates.find(place) else: NONE
+	if lates != NONE:
+		for i in copy(s.an.lates.entries[lates].value):
+			let at = s.say_rare(s.e([n(i)], "(not rt_is_held(m, $))"))
+			s.say_leave()
+			s.say_end(at)
+	let direct = s.an.direct.get_or(place, NONE)
+	if direct != NONE:
+		if s.reps[v] != Rep.Z: return s.say_leave()
+		let at = s.say_rare(s.e([n(direct)], "(not rt_is_live(m, $))"))
+		s.say_leave()
+		return s.say_end(at)
+	// One known value needs no look at the object, unless only a training run says so.
+	if s.reps[v] == Rep.Z and not s.has_accessor(k) and not s.an.trusts.has(place): return
+	if a.is.only(NUM | BOOL) and not (a.is.may(NUM) and a.is.may(BOOL)):
+		return s.say_set_val(v, known(method_of(s.an, "Number" if a.is.may(NUM) else "Boolean", name)), p)
+	if not a.is.may(NUM | BOOL): return s.say_get_object(p, v, a, name, k, out)
+	let e = s.say_held(Rep.V, try s.say_conv(a, Rep.V))
+	let number = s.say_if(s.e([e], "number($)"))
+	if a.is.may(NUM): try s.say_set_val(v, known(method_of(s.an, "Number", name)), p)
+	s.say_else()
+	let truth = s.say_if(s.e([e], "($ >= TAGB)"))
+	if a.is.may(BOOL): try s.say_set_val(v, known(method_of(s.an, "Boolean", name)), p)
+	s.say_else()
+	try s.say_get_object(p, v, Ex(e:, rep: Rep.V, is: a.is), name, k, out)
+	s.say_end(truth)
+	s.say_end(number)
+fn say_get_object(edit s: Em, p: Program, v: V, a: Ex, name: Name, k: u32, out: Value) or Not:
+	let r = try s.say_conv(a, Rep.R)
+	let l = s.kinds(a.is)
+	var from: Src[+]
+	for h in l:
+		let to = s.by_of(k, h -% KIND0) else:
+			from.add(s.src(p, h, name, out))
+			continue
+		from.add(Src.Acc(to))
+	let g = s.say_cases(r, l, from)
+	for h, i in l:
+		if not s.say_case(g, i): continue
+		try s.say_get_from(p, v, r, h, name, from[i], out)
+		s.say_case_end(g)
+	s.say_cases_end(g)
+fn has_accessor(s: Em, k: u32) -> bool: return k != NONE and s.an.copies[s.c].calls.entries[k].value.by.len > 0 // is a getter or setter called there?
+fn say_get_from(edit s: Em, p: Program, v: V, r: Text, h: u32, name: Name, from: Src, out: Value) or Not:
+	let o = h -% KIND0
+	match from:
+		Acc(to):
+			let x = try s.say_call(p, [to], [], Ex(e: r, rep: Rep.R, is: s.an.of(o)), [], [], out)
+			try s.say_set_val(v, x, p)
+		Field(f, absent):
+			if f.mem == Mem.Z: try s.say_set_val(v, known_prop(s.an.prop_is(o, s.an.prop(o, name)).is), p)
+			else: try s.say_set_val(v, Ex(e: s.say_load(f.mem, r, f.off), rep: rep_in(f.mem), is: out), p)
+		Over(f, is): try s.say_get_over(p, v, r, o, name, f, is)
+		Len: try s.say_set_val(v, int(s.e([r], "atu(m.h, $, 4)"), lengths()), p)
+		Size: try s.say_set_val(v, int(s.e([r], "atu(m.h, $, 16)"), lengths()), p)
+		Proto(c): try s.say_set_val(v, Ex(e: s.e([s.t("old" if s.an.is_old(c) else "its"), n(c)], "rt_$_proto(edit m, $)"), rep: Rep.V, is: out), p)
+		Known(is):
+			// Several things at once are not known: the interpreter looks which it is.
+			if s.rep(is) != Rep.Z: s.say_leave()
+			else: try s.say_set_val(v, known(is), p)
+		Static(c, its):
+			let x = s.stat(c, its)
+			if x.mem == Mem.Z:
+				try s.say_set_val(v, known(x.is), p)
+				return
+			let at = try s.say_global(c, its)
+			try s.say_set_val(v, Ex(e: s.say_load(x.mem, at, 0), rep: rep_in(x.mem), is: x.is), p)
+		Dict(all):
+			let key = s.str_const(name)
+			let cache = n(s.say_cache())
+			var e = s.e([r, n(key), cache], "rt_dict_at(m, $, $, $)")
+			if all != NONE:
+				e = s.say_held(Rep.V, e)
+				e = s.e([e, e, r, n(key), cache, n(s.obj_const(all))], "($ if $ != UNDEFV or rt_dict_has(m, $, $, $) else TAGR | $)")
+			try s.say_set_val(v, Ex(e:, rep: Rep.V, is: out), p)
+fn say_cache(edit s: Em) -> u32:                        // a place where the runtime remembers where in a dictionary this operation has found its name
+	s.say.caches += 1
+	return s.say.caches - 1
+fn say_get_over(edit s: Em, p: Program, v: V, r: Text, o: O, name: Name, f: Field, is: Value) or Not: // if it isn't there, it is what the prototype has
+	let t = s.tmp()
+	let rep = rep_in(f.mem)
+	if rep == Rep.Z:
+		try s.say_set_val(v, known(is), p)
+		return
+	s.say_def(t, rep, s.say_load(f.mem, r, f.off))
+	let at = s.say_if(s.e([t], "($ == 0)" if rep == Rep.R else "(raw($) == UNDEFV)" if rep == Rep.N else "($ == UNDEFV)"))
+	try s.say_set_val(v, known(is), p)
+	s.say_else()
+	try s.say_set_val(v, Ex(e: t, rep:, is: s.an.prop_is(o, s.an.prop(o, name)).is), p)
+	s.say_end(at)
+fn say_only_object(edit s: Em, a: Ex) or Not:
+	if a.is.bits & ~NULLISH == 0 or a.rep != Rep.V and not a.is.may(STR): return
+	let at = s.say_rare(s.e([try s.say_conv(a, Rep.V)], "(not is_obj(m.h, $))"))
+	s.say_leave()
+	s.say_end(at)
+fn say_only_these(edit s: Em, x: Ex, bits: u8, good: Value) -> Ex or Not: // the value once it is sure to be one of these objects or one of these other things. Nothing if it can't be
+	let is = x.is.without(~bits).with_objs(good.objs)
+	if is == x.is: return x
+	if x.rep == Rep.Z or is.is_none():
+		s.say_leave()
+		return known(none())
+	let e = try s.say_conv(x, Rep.V)
+	var l: Text[+]
+	for h in s.heads(is): l.add(s.e([e, n(h)], "hdr(m.h, ref($)) == $"))
+	if bits & STR != 0 and x.is.may(STR): l.add(s.e([e], "hdr(m.h, ref($)) < 2"))
+	let null = s.e([e], "$ | 1 == NULLV or ") if bits & NULLISH != 0 and x.is.may(NULLISH) else Text.None
+	let at = s.say_rare(s.e([null, e, s.t("false") if l.len == 0 else s.listed(l, " or ")], "(not ($refers($) and ($)))"))
+	s.say_leave()
+	s.say_end(at)
+	let r = s.rep(is)
+	return Ex(e: try s.say_conv(x, r), rep: r, is:)
+fn say_set(edit s: Em, p: Program, a: Ex, name: Name, x: Ex, k: u32) or Not:
+	if never_object(a.is): return s.say_leave()
+	try s.say_only_object(a)
+	let r = try s.say_conv(a, Rep.R)
+	let l = s.heads(a.is)
+	var to: Src[+]
+	for h in l:
+		let by = s.by_of(k, h - KIND0) else:
+			let from = s.src(p, h, name, none())
+			match from:
+				Over(f, is): to.add(Src.Field(f, true))
+				_: to.add(from)
+			continue
+		to.add(Src.Acc(by))
+	let g = s.say_cases(r, l, to)
+	for h, i in l:
+		if not s.say_case(g, i): continue
+		try s.say_set_in(p, r, h - KIND0, name, to[i], x)
+		s.say_case_end(g)
+	s.say_cases_end(g)
+fn say_set_in(edit s: Em, p: Program, r: Text, o: O, name: Name, to: Src, x: Ex) or Not:
+	match to:
+		Acc(f): try s.say_call(p, [f], [], Ex(e: r, rep: Rep.R, is: s.an.of(o)), [x], [], prim(UNDEF))
+		Field(f, absent): try s.say_store(r, s.ranked_field(p, o, f, absent), x)
+		Static(c, its):
+			let y = s.stat(c, its)
+			if y.mem == Mem.Z: return
+			let e = try s.say_conv(x, rep_in(y.mem))
+			let at = try s.say_global(c, its)
+			s.say_put(y.mem, at, 0, e)
+		Dict:
+			let key = s.str_const(name)
+			let e = try s.say_conv(x, Rep.V)
+			s.say_line([r, n(key), e, n(s.say_cache())], "rt_dict_to(edit m, $, $, $, $)")
+		Len:
+			let its = s.laid.elems[o]
+			let i = s.say_held(Rep.I, s.e([try s.say_d(x)], "idx($)"))
+			let bad = s.say_rare(s.e([i, i], "($ < 0 or $ > 0xffffffff)") if its.is.may(UNSET) else s.e([i, i, r], "($ < 0 or $ > len(m.h, $))"))
+			s.say_leave()
+			s.say_end(bad)
+			if its.is.may(UNSET):
+				let longer = s.say_if(s.e([i, r], "($ > len(m.h, $))"))
+				s.say_line([s.tag(its.mem), r, i], "rt_gap_$(edit m, $, $)")
+				s.say_end(longer)
+			s.say_line([r, i], "puti(edit m.h, $, 4, $)")
+		Known, Size, Over, Proto: pass
+fn say_delete(edit s: Em, a: V, name: Name) or Not: // see `op_delete`
+	let x = s.ex(a)
+	let r = try s.say_conv(x, Rep.R)
+	try s.say_only_object(x)
+	var all: u32[+]
+	var keys: Field[+]
+	var dicts = true
+	for i in 0..<s.an.many(x.is):
+		let o = s.an.at(x.is, i)
+		dicts = dicts and s.an.objs[o].is_dict()
+		let f = s.laid.field(s.an, o, name) else: continue
+		all.add(o + KIND0)
+		keys.add(f)
+	if dicts:
+		let key = s.str_const(name)
+		return s.say_line([r, n(key)], "rt_drop(edit m, $, $)")
+	let g = s.say_cases(r, all, keys)
+	for f, i in keys:
+		if not s.say_case(g, i): continue
+		let none = s.say_const(prim(UNDEF), rep_in(f.mem)) if f.mem != Mem.Z else Text.None
+		s.say_put(f.mem, r, f.off, none)
+		if f.rank > 0: s.say_line([r, n(f.rank)], "putb(edit m.h, $, $, false)")
+		s.say_case_end(g)
+	s.say_cases_end(g)
+fn say_store(edit s: Em, r: Text, f: Field, x: Ex) or Not:
+	if f.mem != Mem.Z and not s.is_hidden():
+		let e = try s.say_conv(x, rep_in(f.mem))
+		s.say_put(f.mem, r, f.off, e)
+	s.say_rank(r, f)
+fn say_rank(edit s: Em, r: Text, f: Field):             // the object has this property from now on, if it did not have it already
+	if f.rank > 0: s.say_line([r, n(f.rank)], "has_now(edit m, $, $)")
+fn say_make(edit s: Em, o: O) -> Text:                  // space for an object, with the properties that it may not get set to undefined
+	let t = s.tmp()
+	s.say_def(t, Rep.R, s.e([n(o + KIND0), n(s.laid.sizes[o])], "alloc(edit m, $, $)"))
+	for i in 0..<s.an.objs[o].props.entries.len:
+		let f = s.laid.fields[s.laid.at[o] + i]
+		if s.an.prop_is(o, i).absent and (f.mem == Mem.N or f.mem == Mem.V):
+			let none = s.say_const(prim(UNDEF), rep_in(f.mem))
+			s.say_put(f.mem, t, f.off, none)
+	return t
+
+// ---- elements
+
+fn say_index(edit s: Em, k: Ex) -> Text or Not: // as an integer, -1 or worse if there can be no such element
+	let x = try s.say_num_of(k)
+	if x.is_integer(): return s.say_conv(x, Rep.I)
+	return s.e([try s.say_conv(x, Rep.D)], "idx($)")
+fn say_inside(edit s: Em, i, r: Text) -> Text: return s.e([i, r], "inside($, len(m.h, $))")
+fn say_place(edit s: Em, h: u32, r, i: Text) -> Text:   // where an element of an array or of binary data is, once it is sure that there is one
+	let k = s.an.kind(h - KIND0)
+	if k.sort == Sort.Ta: return s.e([r, i, n(SIZES[k.n])], "place_ta(m.h, $, $, $)")
+	return s.e([r, i, n(size_of(s.laid.elems[h - KIND0].mem))], "place(m.h, $, $, $)")
+fn say_elem(edit s: Em, h: u32, r, i: Text, out: Value) -> Ex: // what reading element i gives, for one kind of array
+	if h == 0: return s.say_hold(str(s.e([r, i], "rt_chr(edit m, unit(m.h, $, $))")))
+	let k = s.an.kind(h - KIND0)
+	if k.sort == Sort.Ta:
+		let its = elem_of(k.n)
+		let at = s.say_place(h, r, i)
+		match k.n:
+			5: return int(s.e([at], "ati(m.h, $, 0)"), its)
+			6: return int(s.e([at], "atu(m.h, $, 0)"), its)
+			8: return dbl(s.e([at], "atd(m.h, $, 0)"), its)
+			7: return dbl(s.e([at], "ta7(m.h, $, 0)"), its)
+			_: return int(s.e([n(k.n), at], "ta$(m.h, $, 0)"), its)
+	let l = s.laid.elems[h - KIND0]
+	if l.mem == Mem.Z: return known(prim(UNDEF) if l.is.is_none() and out.may(UNDEF) else l.is)
+	let e = s.say_load(l.mem, s.say_place(h, r, i), 0)
+	let some = out.seen().with(UNDEF)
+	if l.mem == Mem.H: return Ex(e: s.e([e], "there_h($)"), rep: Rep.V, is: some)
+	if l.is.may(UNSET): return Ex(e: s.e([e], "there($)"), rep: Rep.V, is: some)
+	return Ex(e:, rep: rep_in(l.mem), is: out)
+fn say_ta_put(edit s: Em, k: u32, at: Text, x: Ex) or Not:
+	match k:
+		2: s.say_line([at, try s.say_d(x)], "tp2(edit m.h, $, $)")
+		7: s.say_line([at, try s.say_d(x)], "tp7(edit m.h, $, $)")
+		8: s.say_line([at, try s.say_d(x)], "putd(edit m.h, $, 0, $)")
+		_: s.say_line([n(0 if k < 2 else 3 if k < 5 else 5), at, try s.say_int32(x)], "tp$(edit m.h, $, $)")
+fn say_missing(edit s: Em, p: Program, v: V, out: Value) or Not: // what an element is that is not there, see `missing_elem`
+	if out.may(UNDEF):
+		if s.reps[v] != Rep.Z: try s.say_set_val(v, undef(), p)
+	else if s.is_nan_as_good(v, out): s.say_def(Text.Var(v), Rep.D, s.t("nan"))
+	else: s.say_leave()
+fn say_named_by(edit s: Em, p: Program, x, k: Ex) -> Name or Not: // the name that a key is known to be, or NONE. See `sym_name`
+	if k.is.text != NONE and k.is.only(STR): return k.is.text
+	let name = symbol_name(p, edit s.an, x.is, k.is)
+	if name != NONE and k.is.bits != 0:
+		let c = s.obj_const(s.an.at(k.is, 0))
+		let at = s.say_rare(s.e([try s.say_conv(k, Rep.V), n(c)], "($ != TAGR | $)"))
+		s.say_leave()
+		s.say_end(at)
+	return name
+fn say_plain_name(edit s: Em, k: Ex) -> Ex or Not: // the name of a property once it is sure to be no symbol or object
+	if k.is.objs == 0: return k
+	let e = s.say_held(Rep.V, try s.say_conv(k, Rep.V))
+	let at = s.say_rare(s.e([e], "is_obj(m.h, $)"))
+	s.say_leave()
+	s.say_end(at)
+	let is = k.is.no_objs()
+	let r = s.rep(is)
+	return Ex(e: try s.say_conv(Ex(e:, rep: Rep.V, is: k.is), r), rep: r, is:)
+fn say_key_text(edit s: Em, k: Ex) -> Text or Not: // a key as text, for a dictionary or a record
+	let x = try s.say_text(k)
+	return s.say_held(Rep.R, try s.say_conv(x, Rep.R))
+fn say_get_index(edit s: Em, p: Program, v: V, a, given: Ex, out: Value) or Not:
+	let k = try s.say_plain_name(given)
+	if not a.is.may(NUM | BOOL): return s.say_get_any(p, v, a, k, out)
+	if a.is.only(NUM | BOOL): return s.say_set_val(v, undef(), p)
+	let e = s.say_held(Rep.V, try s.say_conv(a, Rep.V))
+	let plain = s.say_if(s.e([e, e], "(number($) or $ >= TAGB)"))
+	try s.say_set_val(v, undef(), p)
+	s.say_else()
+	try s.say_get_any(p, v, Ex(e:, rep: Rep.V, is: a.is), k, out)
+	s.say_end(plain)
+fn say_get_any(edit s: Em, p: Program, v: V, a, k: Ex, out: Value) or Not: // of one of several kinds of objects
+	let r = try s.say_conv(a, Rep.R)
+	let l = s.kinds(a.is)
+	var at: At[+]
+	var elems = true
+	var named = false
+	for h in l:
+		at.add(s.elem_at(h, k))
+		match at[at.len - 1]:
+			Elem: pass
+			Row: elems = false
+			Dict, Rec:
+				elems = false
+				named = true
+	if elems: return s.say_get_elem(p, v, r, l, k, out)
+	let text = try s.say_key_text(k) if named else Text.None
+	let g = s.say_cases(r, l, at)
+	for h, i in l:
+		if not s.say_case(g, i): continue
+		match at[i]:
+			Dict:
+				try s.say_odd_name(h, text)
+				try s.say_set_val(v, Ex(e: s.e([r, text], "rt_dict_get(m, $, $)"), rep: Rep.V, is: out), p)
+			Rec(o):
+				try s.say_record_fn(o)
+				try s.say_odd_name(h, text)
+				try s.say_set_val(v, Ex(e: s.e([n(o), r, text], "rec$(m, $, $)"), rep: Rep.V, is: out), p)
+			Row(f, stored, is): try s.say_set_val(v, Ex(e: s.say_load(f.mem, r, f.off), rep: rep_in(f.mem), is: out) if f.mem != Mem.Z else known(is), p)
+			Elem: try s.say_get_elem(p, v, r, [h], k, out)
+		s.say_case_end(g)
+	s.say_cases_end(g)
+fn say_odd_name(edit s: Em, h: u32, text: Text) or Not: // leaves if a computed name is one that every object answers to
+	if s.an.objs[h - KIND0].bare: return
+	let at = s.say_rare(s.e([text], "rt_inherited(m, $)"))
+	s.say_leave()
+	s.say_end(at)
+fn say_record_fn(edit s: Em, o: O) or Not:              // the function that finds a property of a record by a name that is not known before
+	if s.say.records.has(o): return
+	var body, slow: u8[+]
+	for i in 0..<s.an.objs[o].props.entries.len:
+		let name = s.an.objs[o].props.entries[i].key
+		if starts_with(s.an.names.texts.entries[name].key, SYMBOL): continue
+		let is = own_value(s.an.prop_is(o, i))
+		let f = s.laid.fields[s.laid.at[o] + i]
+		let x = known_prop(is) if f.mem == Mem.Z else Ex(e: s.say_load(f.mem, s.t("r"), f.off), rep: rep_in(f.mem), is:)
+		let e = try s.say_conv(x, Rep.V)
+		let c = n(s.str_const(name))
+		add_c(edit body, s.texts, [c, e], "\t\t$: return $\n")
+		add_c(edit slow, s.texts, [c, e], "\tif str_eq(m, k, $): return $\n")
+	s.say.records.set(o)
+	add_c(edit s.say.helpers, s.texts, [n(o)], "\nfn rec$(m: Cage, r, k: u32) -> u64:\n")
+	if body.len > 0:
+		s.say.helpers.add_all("\tmatch k:\n")
+		s.say.helpers.add_all(body)
+		s.say.helpers.add_all("\t\t_: pass\n")
+	s.say.helpers.add_all(slow)
+	s.say.helpers.add_all("\treturn UNDEFV\n")
+fn say_get_elem(edit s: Em, p: Program, v: V, r: Text, l: u32[], k: Ex, out: Value) or Not: // of arrays and texts
+	let i = s.say_held(Rep.I, try s.say_index(k))
+	let there = s.say_if(s.say_inside(i, r))
+	let some = out if out.only(UNDEF) else out.without(UNDEF)
+	var keys: ElemKey[+]
+	for h in l: keys.add(s.elem_key(h))
+	let g = s.say_cases(r, l, keys)
+	for h, j in l:
+		if not s.say_case(g, j): continue
+		if s.is_whole_or_gap(v, h):
+			let t = s.tmp()
+			s.say_def(t, Rep.I, s.say_load(Mem.H, s.say_place(h, r, i), 0))
+			let gap = s.say_rare(s.e([t], "($ == -0x80000000)"))
+			try s.say_hand_over(s.t("UNDEFV"), p)
+			s.say_end(gap)
+			try s.say_put_val(v, int(t, s.in_use(v).num))
+		else:
+			let x = s.say_elem(h, r, i, some)
+			if x.rep == Rep.Z and x.is.only(UNDEF) and not out.may(UNDEF): s.say_leave()
+			else: try s.say_set_val(v, x, p)
+		s.say_case_end(g)
+	s.say_cases_end(g)
+	s.say_else()
+	try s.say_missing(p, v, out)
+	s.say_end(there)
+fn say_to_elem(edit s: Em, m: Mem, x: Ex) -> Text or Not: // a value as an array holds it
+	let e = try s.say_conv(x, rep_in(m))
+	if m != Mem.H or x.is.num.lo > LOW32: return e
+	let t = s.say_held(Rep.I, e)
+	let at = s.say_rare(s.e([t], "($ == -0x80000000)"))
+	s.say_leave()
+	s.say_end(at)
+	return t
+fn say_longer(edit s: Em, r: Text): s.say_line([r, r], "put32(edit m.h, $, 4, len(m.h, $) +% 1)") // an array in which nothing is stored gets one more
+fn say_push(edit s: Em, r: Text, m: Mem, x: Ex) or Not:
+	let given = try s.say_to_elem(m, x)
+	if m == Mem.Z: return s.say_longer(r)
+	let e = s.say_held(rep_in(m), given)
+	let t = s.tmp()
+	s.say_def(t, Rep.R, s.e([r, n(size_of(m))], "room(edit m, $, $)"))
+	s.say_put(m, t, 0, e)
+fn say_set_index(edit s: Em, a, given, x: Ex) or Not:
+	if never_object(a.is): return s.say_leave()
+	try s.say_only_object(a)
+	let k = try s.say_plain_name(given)
+	let r = try s.say_conv(a, Rep.R)
+	let l = s.heads(a.is)
+	var at: At[+]
+	var elems, named = false
+	for h in l:
+		at.add(s.elem_at(h, k))
+		match at[at.len - 1]:
+			Elem: elems = true
+			Dict: named = true
+			Row, Rec: pass
+	let text = try s.say_key_text(k) if named else Text.None
+	let e = try s.say_index(k) if elems else Text.None
+	let i = s.say_held(Rep.I, e) if elems else Text.None
+	let g = s.say_cases(r, l, at)
+	for h, j in l:
+		if not s.say_case(g, j): continue
+		match at[j]:
+			Dict:
+				let y = try s.say_conv(x, Rep.V)
+				let odd = s.say_rare(s.e([text], "rt_is_proto(m, $)"))
+				s.say_leave()
+				s.say_end(odd)
+				s.say_line([r, text, y], "rt_dict_set(edit m, $, $, $)")
+			Row(f, stored, is):
+				if f.mem != Mem.Z:
+					let y = try s.say_conv(x, rep_in(f.mem))
+					s.say_put(f.mem, r, f.off, y)
+			Elem(key): try s.say_set_elem(r, h, key, i, x)
+			Rec: return s.no("an element of a record that is set")
+		s.say_case_end(g)
+	s.say_cases_end(g)
+fn say_set_elem(edit s: Em, r: Text, h: u32, key: ElemKey, i: Text, x: Ex) or Not: // element i of an array
+	let inside = s.say_inside(i, r)
+	if key.sort == 1:
+		let to = s.say_place(h, r, i)
+		var y = x
+		if key.n == 2 or key.n > 6: y = dbl(s.say_held(Rep.D, try s.say_d(x)), x.is.to_num())
+		let at = s.say_if(inside)
+		try s.say_ta_put(key.n, to, y)
+		return s.say_end(at)
+	let l = s.laid.elems[h - KIND0]
+	let given = try s.say_to_elem(l.mem, x)
+	if l.mem == Mem.Z:
+		let next = s.say_if(s.e([i, r], "(un($) == len(m.h, $))"))
+		s.say_longer(r)
+		s.say_else()
+		let far = s.say_if(s.e([inside], "(not $)"))
+		s.say_leave()
+		s.say_end(far)
+		return s.say_end(next)
+	let e = s.say_held(rep_in(l.mem), given)
+	let to = s.say_place(h, r, i)
+	let there = s.say_if(inside)
+	s.say_put(l.mem, to, 0, e)
+	s.say_else()
+	if s.an.notes.stays_in(s.an.site(s.f, s.cur)) or s.is_huge(i):
+		s.say_leave()
+		return s.say_end(there)
+	if l.is.may(UNSET) and not s.is_the(i, "0"):
+		let gap = s.say_if(s.e([i, r, i, r], "($ > len(m.h, $) and $ < i64(len(m.h, $)) + 1000000)"))
+		s.say_line([s.tag(l.mem), r, i], "rt_gap_$(edit m, $, $)")
+		s.say_end(gap)
+	let far = s.say_if(s.e([i, r], "($ != len(m.h, $))"))
+	s.say_leave()
+	s.say_end(far)
+	try s.say_push(r, l.mem, Ex(e:, rep: rep_in(l.mem), is: x.is))
+	s.say_end(there)
+
+// ---- small arrays that built-in functions make
+
+fn say_row_of(edit s: Em, o: O, l: Ex[]) -> Ex or Not:
+	if s.an.objs[o].general:
+		let mem = s.laid.elems[o].mem
+		let t = s.tmp()
+		s.say_def(t, Rep.R, s.e([n(o + KIND0), n(l.len), n(size_of(mem))], "rt_arr(edit m, $, 0, $, $)"))
+		for x in l: try s.say_push(t, mem, x)
+		return Ex(e: t, rep: Rep.R, is: s.an.of(o))
+	let t = s.say_make(o)
+	for x, i in l:
+		let field = s.field_there(o, s.an.names.number_name(i)) else: return s.no("a property that has no place")
+		try s.say_store(t, field, x)
+	return Ex(e: t, rep: Rep.R, is: s.an.of(o))

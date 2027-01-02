@@ -1,0 +1,74 @@
+// What a program may do and how much it gets, as vm/policy.c reads it.
+use text
+
+const POWERS = "print clock random timers os env files net" // each has a bit in `may`, in this order
+const REJECT: u32 = 256                                 // and the one behind them: a program goes on after a rejection that nobody handles
+record Policy:
+	may: u32                                        // what of the host it may use
+	open: bool                                      // the built-in objects can be changed
+	memory: u32                                     // so many MB at most
+	ms: u32                                         // so long at most, or 0
+	fuel: u64                                       // so many steps at most
+	names: u8[+]                                    // of what it may see of the environment, with commas between them
+	named: bool                                     // there is one
+fn only_prints() -> Policy:                             // what holds if nothing else is said
+	return Policy(may: 1, open: false, memory: 64, ms: 0, fuel: 0x7fffffffffffffff, names: copy(""), named: false)
+
+sum Said: Policy, Other, Wrong                          // what an argument is about
+fn powers(names: u8[]) -> u32 or NotANumber:
+	var may: u32 = 0
+	for n in split(names, ","):
+		if n.from == n.to: continue
+		var some = false
+		for p, i in split(POWERS, " "):
+			if POWERS[p.from..<p.to] != names[n.from..<n.to]: continue
+			may |= 1 << i
+			some = true
+		if not some: return NotANumber.NoNumber
+	return may
+fn limit(text: u8[], most: u64) -> u64 or NotANumber:   // from 1 on
+	let n = try to_u64(text)
+	return n if n >= 1 and n <= most else NotANumber.TooLarge
+fn takes(edit p: Policy, a: u8[]) -> Said:              // `--name=value` or `--name`, an argument of the command
+	let at = index_of(a, "=") else: a.len
+	read name = a[0..<at]
+	read value = a[min(at + 1, a.len)..<a.len]
+	if name == "--allow-all": p.may |= 0xff
+	else if name == "--allow-unhandled-rejections": p.may |= REJECT
+	else if name == "--allow":
+		let may = powers(value) else: return Said.Wrong
+		p.may = p.may & REJECT | may
+	else if name == "--allow-env":
+		if p.named: p.names.add(',')
+		p.names.add_all(value)
+		p.named = true
+	else if name == "--no-lockdown": p.open = true
+	else if name == "--max-heap-mb":
+		let n = limit(value, 4095) else: return Said.Wrong
+		p.memory = u32(n)
+	else if name == "--fuel":
+		p.fuel = limit(value, 0x7fffffffffffffff) else: return Said.Wrong
+	else if name == "--timeout-ms":
+		let n = limit(value, 0xffffffff) else: return Said.Wrong
+		p.ms = u32(n)
+	else: return Said.Other
+	return Said.Policy
+fn spelled(p: Policy, private: bool) -> u8[+]:          // private: the program has private names
+	var out: u8[+]
+	out.add_all([p.may, u32(p.open), p.memory, p.ms] as u8[])
+	out.add_all([p.fuel, u64(private)] as u8[])
+	out.add_all(p.names)
+	out.add(0)
+	return out
+
+law powers_are_named():
+	var p = only_prints()
+	assert p.takes("--allow=net,,clock") == Said.Policy and p.may == 0x82
+	assert p.takes("--allow=") == Said.Policy and p.may == 0
+	assert p.takes("--allow=prin") == Said.Wrong
+	assert p.takes("--allow-env=A") == Said.Policy and p.takes("--allow-env=B,C") == Said.Policy and p.names == "A,B,C"
+	assert p.takes("--max-heap-mb=0") == Said.Wrong and p.takes("--max-heap-mb=4096") == Said.Wrong and p.takes("--max-heap-mb") == Said.Wrong
+	assert p.takes("--max-heap-mb=4095") == Said.Policy and p.memory == 4095
+	assert p.takes("--allow-unhandled-rejections") == Said.Policy and p.takes("--allow=clock") == Said.Policy and p.may == 0x102
+	assert p.takes("--script") == Said.Other
+	assert p.spelled(true).len == 32 + 6

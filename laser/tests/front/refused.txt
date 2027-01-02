@@ -1,0 +1,7 @@
+Programs that no engine may take, and that the Rust takes (30 December 2026). <U+…> stands for the character.
+
+/\A/u
+let a = 1;<U+0085>let b = 2
+let a = 1;<U+200B>let b = 2
+class a { default b(){} }
+let b; @a export { b }

@@ -1,0 +1,1785 @@
+// Values as Node shows them: what `util.inspect` does there, and with it `console.log`. The rules are those of Node 24.
+//
+// All of it goes into one text, `out`. An object writes what stands in front of its brace, the brace, and then its entries one after the
+// other as if they had room on one line. Only at its end is it known whether they have, and if not, `spread` writes them again from a copy.
+//
+// Showing a value can run code of the program: getters, traps of proxies further up, and what an object says about itself. So nothing
+// of an object is remembered over such a call but its reference, which is held.
+use sort
+use cage
+use heap
+use dict
+use props
+use loop
+use names
+use digits
+use big
+use text
+use strings
+use dates as d
+use runtime
+use unicode
+
+record Show:
+	out: u8[+]                                          // in UTF-8. Half of a pair of surrogates that is alone has three bytes here, too
+	tail: u8[+]                                         // the copy for `spread`
+	words: u8[+]                                        // the names of the objects that are open: see Name
+	plain starts: u32[+]                                      // where in `out` the entries of all objects begin that are open
+	cols: u32[+]                                              // for `columns`: how wide the entries are
+	plain seen: u32[+]                                  // the objects that are open. `show_value` holds each as long as it is
+	plain circ: u32[+]                                  // those of them that came up again inside themselves. The list at `place` has them, too, so that they stay
+	plain place: u64                                          // where on the stack of held things there is room for a list of those, or 0
+	broke, odd: u32                                                 // behind the last line break in `out`, and behind the last piece where a byte is not one character and one column
+	indent, now: u32                                                // how far lines are moved to the right, and how deep the last object was that got entries
+	plain registered: u32                                     // how many symbols there were when somebody looked for `custom`
+	plain custom, tagged, over: u64                     // three symbols that stay: the one for what an object says about itself, or 0. Symbol.toStringTag and Symbol.iterator
+	depth: f64                                          // the options of `inspect`. Objects deeper than this are only named
+	endless: bool                                       // `depth` was null
+	bare: bool                                          // the buffer of a typed array is next, whose bytes have been shown already
+	hidden, proxies, asks, sorted, getting, setting: bool     // showHidden, showProxy, customInspect, sorted, and getters: for those without and with a setter
+	plain most, plain most_text, plain width, plain lines: u32                  // maxArrayLength, maxStringLength, breakLength, compact. NONE is endless
+	vague, loose, text_big, width_big: bool             // `depth` was no number, `breakLength` was none, and `maxStringLength` and `breakLength` were big integers: see set_options
+	plain most_across: u32                                    // how many columns `compact` allows
+	plain most_odd: u32                                       // `maxArrayLength` was no number, a big integer or a symbol: 1, 2 or 3
+	lost: bool                                          // Node has lost count of the depth. Then nothing is too deep, and each entry gets a line of its own
+	plain given, plain user: u64                                    // a list of the options as the program gave them, and its object if that has others, too. Or 0. Whoever sets them holds them
+
+fn new_show(m: Cage) -> Show:
+	return Show(out: [], tail: [], words: [], starts: [], cols: [], seen: [], circ: [], place: 0, broke: 0, odd: 0, indent: 0, now: 0, registered: 0, custom: 0, tagged: symbol(m, SY_TOSTRINGTAG), over: symbol(m, SY_ITERATOR), depth: 2, endless: false, bare: false, hidden: false, proxies: false, asks: true, sorted: false, getting: false, setting: false, most: 100, most_text: 10000, width: 80, lines: 3, vague: false, loose: false, text_big: false, width_big: false, most_across: 12, most_odd: 0, lost: false, given: 0, user: 0)
+fn begin(edit m: Cage) -> Show:                         // for something that can have circles. At the end: `m.drop(s.place)`
+	var s = new_show(m)
+	s.place = m.held()
+	m.hold(UNDEFINED)
+	return s
+fn same_way(edit m: Cage, s: Show) -> Show:             // a new one with the same options, and circles of its own
+	var t = begin(edit m)
+	t.depth = s.depth
+	t.endless = s.endless
+	t.hidden = s.hidden
+	t.proxies = s.proxies
+	t.asks = s.asks
+	t.sorted = s.sorted
+	t.getting = s.getting
+	t.setting = s.setting
+	t.most = s.most
+	t.most_text = s.most_text
+	t.width = s.width
+	t.lines = s.lines
+	t.vague = s.vague
+	t.loose = s.loose
+	t.text_big = s.text_big
+	t.width_big = s.width_big
+	t.most_across = s.most_across
+	t.most_odd = s.most_odd
+	t.given = s.given
+	t.user = s.user
+	return t
+
+// ---- Texts
+
+// Whether each byte is a character that takes one column: from 32 to 126.
+fn simple(xs: u8[]) -> bool:
+	var at: u32 = 0
+	while xs.len - at >= 16:
+		let v = u8x16(xs[at..+16])
+		if (v -% u8x16(32)).ge(u8x16(95)).any(): return false
+		at += 16
+	for c in xs[at..<xs.len]:
+		if c -% 32 >= 95: return false
+	return true
+fn point(m: Cage, t, i, end: u32) -> u32:               // the character there, which may be a pair of surrogates
+	let c = text_unit(m, t, i)
+	if c & 0xfffffc00 != 0xd800 or i + 1 >= end: return c
+	let d = text_unit(m, t, i + 1)
+	return 0x10000 + ((c & 1023) << 10) + (d & 1023) if d & 0xfffffc00 == 0xdc00 else c
+fn add_part(m: Cage, edit to: u8[+], t, from, end: u32):         // characters of a text in the heap
+	if low(m.h, t, 0) == 0:
+		read xs = m.h.b[u64(chars_at(m.h, t)) + u64(from)..+u64(end - from)]
+		if simple(xs): to.add_all(xs)
+		else:
+			for c in xs: to.add_char(u32(c))
+		return
+	var i = from
+	while i < end:
+		let c = point(m, t, i, end)
+		to.add_char(c)
+		i += 2 if c > 0xffff else 1
+fn add_text(m: Cage, edit to: u8[+], t: u32): add_part(m, edit to, t, 0, count_of(m, t))
+fn look_over(edit s: Show, from: u32):                  // after something was added that nobody knows
+	read new = s.out[from..<s.out.len]
+	if simple(new): return
+	s.odd = s.out.len
+	for c in new:
+		if c == '\n': s.broke = s.out.len
+fn say(edit s: Show, text: u8[]): s.out.add_all(text)
+fn say_part(m: Cage, edit s: Show, t, from, end: u32):
+	let at = s.out.len
+	add_part(m, edit s.out, t, from, end)
+	look_over(edit s, at)
+fn say_text(m: Cage, edit s: Show, t: u32): say_part(m, edit s, t, 0, count_of(m, t))
+fn say_bytes(edit s: Show, some: u8[]):                 // that may be anything. Each line of it is moved to the right
+	let at = s.out.len
+	for c in some:
+		s.out.add(c)
+		if c == '\n': s.out.add_many(s.indent, ' ')
+	look_over(edit s, at)
+fn say_count(edit s: Show, n: u32): s.out.add_number(n)
+fn new_line(edit s: Show, indent: u32):
+	s.out.add('\n')
+	s.out.add_many(indent, ' ')
+	s.broke = s.out.len
+	s.odd = s.out.len
+pub fn s_text_from(edit m: Cage, bytes: u8[]) -> u32:         // a text of the program from UTF-8
+	if simple(bytes): return new_text_short(edit m, bytes)
+	var units: u16[+]
+	var i: u32 = 0
+	while i < bytes.len:
+		let c = u32(bytes[i])
+		let more: u32 = 0 if c < 0x80 else 1 if c < 0xe0 else 2 if c < 0xf0 else 3
+		var x = c if more == 0 else c & 0x3f >> more
+		for b in bytes[i + 1..<min(i + 1 + more, bytes.len)]: x = x << 6 | u32(b & 63)
+		i += more + 1
+		if x > 0xffff:
+			units.add(u16(0xd800 + ((x - 0x10000) >> 10)))
+			x = 0xdc00 + (x & 1023)
+		units.add(u16(x))
+	return new_text16(edit m, units)
+fn units(text: u8[]) -> u32:                            // its length as JavaScript counts it
+	var n: u32 = 0
+	for c in text: n +%= u32(c & 0xc0 != 0x80) + u32(c >= 0xf0)
+	return n
+fn columns_of(c: u32) -> u32:
+	if c < 0x300: return u32(c >= 0xa0 or c >= 32 and c < 127)
+	if c >= 0x4e00 and c <= 0x9fff or c >= 0xac00 and c <= 0xd7a3 or c >= 0x3041 and c <= 0x3096 or c -% 0x1f1e6 < 26: return 2
+	return u_columns(c)
+// Whether it stays what it is in the form NFC, whatever stands beside it, if that is such a character, too.
+fn composed(c: u32) -> bool: return c < 0x300 or c >= 0x4e00 and c <= 0x9fff or c >= 0xac00 and c <= 0xd7a3 or c >= 0x3041 and c <= 0x3096 or c >= 0x30a1 and c <= 0x30fa or c >= 0x400 and c < 0x483 or c >= 0x1f000 and c < 0x1fb00
+// How many columns it takes, as Node counts them. `codes`: without the codes that a terminal understands, like those for colors.
+fn width_of(edit m: Cage, text: u8[], codes: bool) -> u32:
+	var n, i: u32
+	while i < text.len and text[i] < 127 and text[i] != 27:
+		n += u32(text[i] >= 32)
+		i += 1
+	if i == text.len: return n
+	var rest: u32[+]
+	while i < text.len: rest.add(next_point(text, edit i))
+	if codes: without_codes(edit rest)
+	i = 0
+	while i < rest.len and rest[i] < 127:
+		n += u32(rest[i] >= 32)
+		i += 1
+	let from = i                                        // what comes before isn't composed with it
+	while i < rest.len and composed(rest[i]): i += 1
+	if i == rest.len:
+		for c in rest[from..<rest.len]: n += columns_of(c)
+		return n
+	var units: u16[+]
+	for c in rest[from..<rest.len]:
+		if c > 0xffff: units.add(u16(0xd800 + ((c - 0x10000) >> 10)))
+		units.add(u16(0xdc00 + (c & 1023) if c > 0xffff else c))
+	let said = new_text16(edit m, units)
+	let t = unicode_text(edit m, said, 2)               // NFC
+	let end = count_of(m, t)
+	i = 0
+	while i < end:
+		let c = point(m, t, i, end)
+		i += 2 if c > 0xffff else 1
+		n += columns_of(c)
+	return n
+fn next_point(text: u8[], edit i: u32) -> u32:
+	let c = u32(text[i])
+	let more: u32 = 0 if c < 0x80 else 1 if c < 0xe0 else 2 if c < 0xf0 else 3
+	var x = c if more == 0 else c & 0x3f >> more
+	for b in text[i + 1..<min(i + 1 + more, text.len)]: x = x << 6 | u32(b & 63)
+	i += more + 1
+	return x
+// What Node's `ansi` finds in internal/util/inspect.js goes away: ESC ] … up to its end, or one of the short ones.
+fn without_codes(edit all: u32[+]):
+	var to, i: u32
+	while i < all.len:
+		let end = code_at(all, i)
+		if end > i: i = end
+		else:
+			all[to] = all[i]
+			to += 1
+			i += 1
+	all.cut(to)
+fn digit(all: u32[], i: u32) -> bool: return i < all.len and all[i] -% '0' < 10
+fn code_at(all: u32[], from: u32) -> u32:               // where such a code ends, or `from`
+	if all[from] != 27 and all[from] != 0x9b: return from
+	var i = from + 1
+	if all[from] == 27 and i < all.len and all[i] == ']':
+		for c, k in all[i + 1..<all.len]:
+			if c == 7 or c == 0x9c: return i + k + 2
+			if c == 27 and i + k + 2 < all.len and all[i + k + 2] == '\\': return i + k + 3
+	while i < all.len and (all[i] == '[' or all[i] == ']' or all[i] == '(' or all[i] == ')' or all[i] == '#' or all[i] == ';' or all[i] == '?'): i += 1
+	let numbers = digit(all, i)
+	if numbers:                                         // up to four digits, and again behind `;` or `:`
+		var left: u32 = 4
+		while i < all.len and (left > 0 and digit(all, i) or all[i] == ';' or all[i] == ':'):
+			left = left - 1 if digit(all, i) else 4
+			i += 1
+	if i < all.len:
+		let c = all[i]
+		if digit(all, i) or c >= 'A' and c <= 'T' and c != 'Q' or c == 'Z' or c == 'c' or c >= 'f' and c <= 'n' or c >= 'q' and c <= 'u' or c == 'y' or c >= '<' and c <= '>' or c == '~': return i + 1
+	if not numbers: return from
+	while all[i - 1] == ';' or all[i - 1] == ':': i -= 1        // then its last digit is the end
+	return i
+
+const HEX: u8[16] = "0123456789ABCDEF"
+fn add_escaped(m: Cage, edit to: u8[+], t, from, end: u32, quote: u8):    // `quote`: gets a backslash, as that itself does
+	var i = from
+	while i < end:
+		let c = point(m, t, i, end)
+		i += 2 if c > 0xffff else 1
+		if c == u32(quote) or c == '\\':
+			to.add('\\')
+			to.add(u8(c))
+		else if c < 32 or c -% 127 < 33:
+			to.add('\\')
+			match c:
+				8: to.add('b')
+				9: to.add('t')
+				10: to.add('n')
+				12: to.add('f')
+				13: to.add('r')
+				_:
+					to.add('x')
+					to.add(HEX[c >> 4])
+					to.add(HEX[c & 15])
+		else if c & 0xfffff800 == 0xd800:
+			to.add_all("\\u")
+			to.add_hex(u64(c), 4)
+		else: to.add_char(c)
+fn say_quoted(m: Cage, edit s: Show, t, from, end: u32):         // in quotes that don't come up in it, if there are such
+	if low(m.h, t, 0) == 0:
+		read xs = m.h.b[u64(chars_at(m.h, t)) + u64(from)..+u64(end - from)]
+		if harmless(xs):
+			s.out.add('\'')
+			s.out.add_all(xs)
+			s.out.add('\'')
+			return
+	var single = false
+	var double = false
+	var tick = false
+	for i in from..<end:
+		match text_unit(m, t, i):
+			'\'': single = true
+			'"': double = true
+			'`': tick = true
+			'$': tick = tick or i + 1 < end and text_unit(m, t, i + 1) == '{'
+			_: pass
+	let quote: u8 = '\'' if not single or double and tick else '`' if double else '"'
+	s.out.add(quote)
+	let at = s.out.len
+	add_escaped(m, edit s.out, t, from, end, '\'' if quote == '\'' else '\\')
+	look_over(edit s, at)
+	s.out.add(quote)
+fn harmless(xs: u8[]) -> bool:                          // nothing in there needs an escape
+	var at: u32 = 0
+	while xs.len - at >= 16:
+		let v = u8x16(xs[at..+16])
+		if ((v -% u8x16(32)).ge(u8x16(95)) | v.eq(u8x16(39)) | v.eq(u8x16(92))).any(): return false
+		at += 16
+	for c in xs[at..<xs.len]:
+		if c -% 32 >= 95 or c == '\'' or c == '\\': return false
+	return true
+
+// ---- What isn't an object
+
+fn say_number(edit s: Show, x: f64):
+	let n = u32(x) else: 0
+	if n > 0 and n < 1000000:                           // most of them
+		var d: u8[8] = unset
+		var at: u32 = 8
+		var rest = n
+		while rest > 0 and at > 0:
+			at -= 1
+			d[at] = u8('0' + rest % 10)
+			rest /= 10
+		s.out.add_all(d[at..<8])
+		return
+	if bits(x) == 0x8000000000000000: return say(edit s, "-0")
+	var d: u8[64] = unset
+	let k = s_num_text(x, edit d)
+	s.out.add_all(d[0..<min(k, 64)])
+fn mixed(edit m: Cage) -> Thrown: return fail(edit m, "TypeError: Cannot mix BigInt and other types, use explicit conversions")
+fn say_string(edit m: Cage, edit s: Show, t: u32) or Thrown:
+	let all = count_of(m, t)
+	if all > s.most_text and s.text_big: return mixed(edit m)
+	let end = min(all, s.most_text)
+	if end > 16 and s.width_big: return mixed(edit m)
+	if end <= 16 or u64(end) + u64(s.indent) + 4 <= u64(s.width): say_quoted(m, edit s, t, 0, end)
+	else:                                               // line by line
+		var i: u32 = 0
+		while i < end:
+			let from = i
+			while i < end and text_unit(m, t, i) != '\n': i += 1
+			if i < end: i += 1
+			say_quoted(m, edit s, t, from, i)
+			if i < end:
+				say(edit s, " +")
+				new_line(edit s, s.indent + 2)
+	if end < all:
+		say(edit s, "... ")
+		say_count(edit s, all - end)
+		say(edit s, " more characters" if all - end > 1 else " more character")
+fn say_symbol(m: Cage, edit s: Show, x: u64):
+	say(edit s, "Symbol(")
+	let name = high_of(m.h, at_of(x), 0)
+	if name != 0: say_text(m, edit s, name)
+	s.out.add(')')
+fn say_simple(edit m: Cage, edit s: Show, x: u64) or Thrown:      // of all values that aren't objects
+	if number(x): return say_number(edit s, of_bits(x))
+	if x == NULL: return say(edit s, "null")
+	if boolean(x): return say(edit s, "true" if is_true(x) else "false")
+	if not thing(x): return say(edit s, "undefined")
+	if is_text(m, x): return try say_string(edit m, edit s, ref(x))
+	if is_symbol(m, x): return say_symbol(m, edit s, x)
+	let t = s_big_text(edit m, ref(x), 10)
+	say_text(m, edit s, t)
+	s.out.add('n')
+
+// ---- What an object is called
+
+// The name of its class and its tag, one behind the other in `words`.
+record Name:
+	from, tag, end: u32
+	none: bool                                          // it has no prototype. Then the class is what it was made as
+	at, plain first: u64                                // which object had the name, and is only compared with the other: the first prototype, which `class_name` leaves held
+fn is_name(s: Show, w: Name, name: u8[]) -> bool: return not w.none and w.tag == w.end and s.words[w.from..<w.tag] == name
+fn tag_is_class(s: Show, w: Name) -> bool: return not w.none and s.words[w.from..<w.tag] == s.words[w.tag..<w.end]
+
+const KNOWN: u8[20] = [0, 2, 1, 34, 35, 8, 32, 33, 31, 40, 41, 42, 9, 10, 15, 3, 4, 5, 36, 37]       // I_…: prototypes whose name Node knows without asking them
+fn add_known(edit to: u8[+], i: u32):
+	match i:
+		I_OBJECT: to.add_all("Object")
+		I_ARRAY: to.add_all("Array")
+		I_FUNCTION: to.add_all("Function")
+		I_MAP: to.add_all("Map")
+		I_SET: to.add_all("Set")
+		I_ERROR: to.add_all("Error")
+		I_REGEXP: to.add_all("RegExp")
+		I_DATE: to.add_all("Date")
+		I_PROMISE: to.add_all("Promise")
+		I_BUFFER: to.add_all("ArrayBuffer")
+		I_VIEW: to.add_all("DataView")
+		I_TYPED: to.add_all("TypedArray")
+		I_TYPEERROR: to.add_all("TypeError")
+		I_RANGEERROR: to.add_all("RangeError")
+		I_AGGREGATEERROR: to.add_all("AggregateError")
+		I_STRING: to.add_all("String")
+		I_NUMBER: to.add_all("Number")
+		I_BOOLEAN: to.add_all("Boolean")
+		I_WEAKMAP: to.add_all("WeakMap")
+		I_WEAKSET: to.add_all("WeakSet")
+		_: pass
+// What the global object has under a name with a capital letter.
+const GLOBAL_NAMES: u8[483] = " Object Function Array Number Infinity NaN Boolean String Symbol Date Promise RegExp Error AggregateError EvalError RangeError ReferenceError SyntaxError TypeError URIError JSON Math Intl ArrayBuffer Atomics Uint8Array Int8Array Uint16Array Int16Array Uint32Array Int32Array Float16Array Float32Array Float64Array Uint8ClampedArray BigUint64Array BigInt64Array DataView Map BigInt Set Iterator WeakMap WeakSet WeakRef Proxy Reflect FinalizationRegistry SharedArrayBuffer WebAssembly "
+fn is_global(name: u8[]) -> bool:
+	for c in name:
+		if c == ' ': return false
+	var spaced: u8[+] = [' ']
+	spaced.add_all(name)
+	spaced.add(' ')
+	let _ = index_of(GLOBAL_NAMES, spaced) else: return false
+	return true
+
+fn call_it(edit m: Cage, edit to: u8[+], x: u64) or Thrown:      // String(x)
+	if is_symbol(m, x):
+		to.add_all("Symbol(")
+		let name = high_of(m.h, at_of(x), 0)
+		if name != 0: add_text(m, edit to, name)
+		to.add(')')
+		return
+	let t = try to_text(edit m, x)
+	add_text(m, edit to, t)
+// The constructor that `o` has as its own, if that is a function. Else undefined.
+fn maker(edit m: Cage, o: u64) -> u64 or Thrown:
+	var p = Own()
+	let there = try own_at(edit m, o, text_at(T_constructor), edit p)
+	return p.val if there and p.flags & F_ACC == 0 and callable(m, p.val) else UNDEFINED
+// Whose instance an object is: the first in the chain of prototypes that names a constructor which agrees says it.
+// It leaves the first prototype held, which `w` leads to. Whoever calls lets go of it.
+fn class_name(edit m: Cage, edit s: Show, x: u64, level: u32, edit w: Name) or Thrown:
+	w.from = s.words.len
+	w.none = false
+	w.first = 0
+	var o = x
+	let was = m.held()
+	m.hold_two(0, o)                                    // the same two as in each turn: the first prototype, and where it is
+	var ran = false                                     // something of the program, which may have changed the chain
+	var steps: u32 = 0
+	while o != NULL:
+		w.at = o
+		if o != x and not ran:
+			for i in KNOWN:
+				if built(m.h, u32(i)) == ref(o):
+					add_known(edit s.words, u32(i))
+					m.drop(was)
+					m.hold(w.first)
+					return
+		let f = try maker(edit m, o)
+		if f != UNDEFINED:
+			ran = true
+			let name = try get(edit m, f, text_at(T_name))
+			m.hold(name)                                // to ask for the instance can run something of the program
+			if name != text_at(EMPTY) and try is_instance(edit m, x, f):
+				try call_it(edit m, edit s.words, name)
+				m.drop(was)
+				m.hold(w.first)
+				return
+		o = try above(edit m, o, edit steps)
+		m.drop(was)
+		if w.first == 0: w.first = o
+		m.hold_two(w.first, o)
+	w.at = 0
+	try made_as(edit m, edit s.words, x)
+	if w.first == NULL:
+		w.none = true
+		return
+	// Nobody in the chain says so: then it is shown what the prototype is.
+	if f64(level) > s.depth:
+		s.words.add_all(" <Complex prototype>")
+		return
+	s.words.add_all(" <")
+	var up = Name()
+	try class_name(edit m, edit s, w.first, level + 1, edit up)
+	if up.none:
+		s.words.cut(up.from)
+		var t = same_way(edit m, s)
+		t.asks = false
+		t.depth = -1
+		t.endless = false
+		try show_value(edit m, edit t, w.first, 0)
+		s.words.add_all(t.out)
+	s.words.add('>')
+fn above(edit m: Cage, o: u64, edit steps: u32) -> u64 or Thrown:         // the next prototype. With a proxy of itself in its chain, an object has them without end
+	steps += 1
+	if steps > 10000: return fail(edit m, "RangeError: Maximum call stack size exceeded")
+	return try prototype(edit m, o)
+fn is_instance(edit m: Cage, x, f: u64) -> bool or Thrown:
+	let is = instance(edit m, x, f) else:
+		try quiet(edit m)
+		return false
+	return is
+
+// What an object was made as, whatever its prototype says now, if that is one of the built-in kinds. Else nothing.
+fn made_known(edit m: Cage, edit to: u8[+], x: u64):
+	let r = body(edit m, x)
+	var k = Look()
+	look(edit m, r, edit k)
+	let h = low(m.h, r, 0)
+	if k.error != 0: return add_known(edit to, I_ERROR)
+	match k.what:
+		K_ARR, K_ROW: return add_known(edit to, I_ARRAY)
+		K_MAP: return add_known(edit to, I_WEAKMAP if h == G_WMAP else I_MAP)
+		K_SET: return add_known(edit to, I_WEAKSET if h == G_WSET else I_SET)
+		K_RE: return add_known(edit to, I_REGEXP)
+		K_BUF: return add_known(edit to, I_BUFFER)
+		K_PROXY:
+			if is_list(edit m, x): return add_known(edit to, I_ARRAY)
+		K_VIEW: return add_known(edit to, I_VIEW)
+		K_TA:
+			match k.sub:
+				0: to.add_all("Int8Array")
+				1: to.add_all("Uint8Array")
+				2: to.add_all("Uint8ClampedArray")
+				3: to.add_all("Int16Array")
+				4: to.add_all("Uint16Array")
+				5: to.add_all("Int32Array")
+				6: to.add_all("Uint32Array")
+				7: to.add_all("Float32Array")
+				8: to.add_all("Float64Array")
+				9: to.add_all("BigInt64Array")
+				10: to.add_all("BigUint64Array")
+				_: to.add_all("Float16Array")
+			return
+		_: pass
+	if h == G_DATE: return add_known(edit to, I_DATE)
+	if h == G_PROMISE: return add_known(edit to, I_PROMISE)
+	if h == G_ARGS: to.add_all("Arguments")
+	if h == G_BOX: add_type(m, edit to, unboxed(m, r))
+// For what has no prototype that says it. V8 also knows the class that made such an object; here that is lost.
+fn made_as(edit m: Cage, edit to: u8[+], x: u64) or Thrown:
+	let from = to.len
+	made_known(edit m, edit to, x)
+	if to.len > from: return
+	if not try chain_says(edit m, edit to, x): to.add_all("Function" if callable(m, x) else "Object")
+// What the chain of prototypes says by a tag or a constructor, as long as that is no code. The constructor that an object has itself doesn't count.
+fn chain_says(edit m: Cage, edit to: u8[+], x: u64) -> bool or Thrown:
+	quiet                                               // it stops at a proxy, and nothing else runs code
+	var o = x
+	while o != NULL and not proxied(edit m, o):
+		var p = Own()
+		let tagged = try own_at(edit m, o, symbol(m, SY_TOSTRINGTAG), edit p)
+		if tagged and is_text(m, p.val):
+			add_text(m, edit to, ref(p.val))
+			return true
+		let f = try maker(edit m, o) if o != x else UNDEFINED
+		if f != UNDEFINED and not proxied(edit m, f) and try own_at(edit m, f, text_at(T_name), edit p):
+			if is_text(m, p.val) and count_of(m, ref(p.val)) > 0 and not is_key(m, ref(p.val), "Object"):
+				add_text(m, edit to, ref(p.val))
+				return true
+		o = try prototype(edit m, o)
+	return false
+fn proxied(edit m: Cage, x: u64) -> bool:
+	let r = body(edit m, x)
+	return low(m.h, r, 0) == G_PROXY
+fn add_type(m: Cage, edit to: u8[+], x: u64):
+	to.add_all("Number" if number(x) else "String" if is_text(m, x) else "Boolean" if boolean(x) else "BigInt" if is_big(m, x) else "Symbol")
+fn tag_of(edit m: Cage, edit s: Show, x: u64) or Thrown:
+	let tag = try peek(edit m, x, s.tagged)
+	if not is_text(m, tag) or tag == text_at(EMPTY): return
+	m.hold(tag)
+	var p = Own()
+	if try own_at(edit m, x, s.tagged, edit p) and (s.hidden or p.flags & F_HID == 0): return       // then it is shown as a property
+	add_text(m, edit s.words, ref(tag))
+// Whether a tag says the name of the class, perhaps with more in front of it: `List`, and `Some.List`, too. Node has this rule since 24.24.
+fn tag_said(class, tag: u8[]) -> bool:
+	var from: u32 = 0
+	for i in 0..<tag.len:
+		if i > 0 and tag[i] == '.': from = i + 1
+	return tag[from..<tag.len] == class
+// `Foo(3) [Tag]`, or `[Foo(3): null prototype] [Tag]`. If the tag says the name, then it stands there alone.
+fn add_prefix(edit to: u8[+], words: u8[], w: Name, size: u32, plain: bool):       // `size`: or NONE. `plain`: not one of the kinds that are known
+	read tag = words[w.tag..<w.end]
+	read class = "Object" if w.none and plain and words[w.from..<w.tag] == tag else words[w.from..<w.tag]
+	let said = not w.none and tag_said(class, tag)
+	if w.none: to.add('[')
+	to.add_all(tag if said and tag.len > 0 else class)
+	if size != NONE:
+		to.add('(')
+		to.add_number(size)
+		to.add(')')
+	if w.none: to.add_all(": null prototype]")
+	if tag.len > 0 and not said and not (w.none and class == tag):
+		to.add_all(" [")
+		to.add_all(tag)
+		to.add(']')
+fn say_prefix(edit s: Show, w: Name, size: u32, plain: bool):
+	let at = s.out.len
+	add_prefix(edit s.out, s.words, w, size, plain)
+	look_over(edit s, at)
+
+// ---- Entries, and what an object is put together from
+
+record Open:
+	start, head, first: u32                             // where the text of the object begins, where its entries do, and which of `starts` is the first of them
+	based, torn: bool                                   // something stands in front of the brace, and it has several lines
+fn open(edit s: Show, start, brace: u32) -> Open:       // `brace`: where that stands, or what is in front of it
+	return Open(start:, head: s.out.len, first: s.starts.len, based: brace > start, torn: false)
+inline fn next(edit s: Show, o: Open):                  // another entry begins
+	if s.starts.len == o.first: s.out.add(' ')
+	else: s.out.add_all(", ")
+	s.starts.add(s.out.len)
+fn lift(edit s: Show, o: Open):                         // the entries go into `tail`, to be written again. `starts` says where they are there
+	s.tail.cut(0)
+	s.tail.add_all(s.out[o.head..<s.out.len])
+	s.out.cut(o.head)
+	for edit at in s.starts[o.first..<s.starts.len]: at -%= o.head
+fn end_of(s: Show, i: u32) -> u32:                      // of the entry that `starts[i]` belongs to, in `tail`
+	return s.starts[i + 1] -% 2 if i + 1 < s.starts.len else s.tail.len
+fn spread(edit s: Show, o: Open):                       // a line for each entry
+	lift(edit s, o)
+	if s.starts.len == o.first: new_line(edit s, s.indent + 2)       // Node puts an empty one there
+	for i in o.first..<s.starts.len:
+		if i > o.first: s.out.add(',')
+		new_line(edit s, s.indent + 2)
+		s.out.add_all(s.tail[s.starts[i]..<end_of(s, i)])
+	new_line(edit s, s.indent)
+// Many short entries go into columns, if that is worth it. `x`: the list that they come from.
+fn columns(edit m: Cage, edit s: Show, x: u64, o: Open) -> bool or Thrown:
+	let n = s.starts.len - o.first
+	let shown = n - 1 if s.most < n else n              // the last one only says how many more there are
+	let same = s.odd <= o.head                          // each byte takes a column
+	s.cols.cut(0)
+	var total, most: u32
+	for i in 0..<shown:
+		let from = s.starts[o.first + i]
+		let end = s.starts[o.first + i + 1] - 2 if i + 1 < n else s.out.len
+		let wide = end - from if same else width_of(edit m, s.out[from..<end], false)
+		s.cols.add(wide)
+		total += wide + 2
+		most = max(most, wide)
+	let room = nan if s.loose else f64(s.width) if s.width != NONE else inf
+	let all = f64(most + 2)
+	if not (all * 3 + f64(s.indent) < room and (f64(total) / all > 5 or most <= 6)): return false
+	if s.width_big: return mixed(edit m)
+	let bias = sqrt(all - f64(total) / f64(n))
+	let each = max(all - 3 - bias, 1)
+	let count = min(min(floor(sqrt(2.5 * each * f64(shown)) / each + 0.5), floor((room - f64(s.indent)) / all)), f64(s.most_across))
+	if not (count > 1): return false
+	let across = u32(count)
+	var widths: u32[16]
+	for w, i in s.cols:
+		let c = i % across
+		widths[c] = max(widths[c], w + 2)
+	let right = try all_numbers(edit m, x, n)
+	lift(edit s, o)
+	for i in 0..<shown:
+		let c = i % across
+		let at = o.first + i
+		let last = c + 1 == across or i + 1 == shown
+		if c == 0:
+			if i > 0: s.out.add(',')
+			new_line(edit s, s.indent + 2)
+		let gap = widths[c] - s.cols[i] - 2
+		if right: s.out.add_many(gap, ' ')
+		s.out.add_all(s.tail[s.starts[at]..<end_of(s, at)])
+		if not last:
+			s.out.add_all(", ")
+			if not right: s.out.add_many(gap, ' ')
+	if shown < n:
+		s.out.add(',')
+		new_line(edit s, s.indent + 2)
+		s.out.add_all(s.tail[s.starts[s.starts.len - 1]..<s.tail.len])
+	new_line(edit s, s.indent)
+	return true
+fn all_numbers(edit m: Cage, x: u64, n: u32) -> bool or Thrown:  // whether the first n elements are numbers or big integers
+	for i in 0..<n:
+		let r = body(edit m, x)
+		var y = element_in(edit m, r, i)
+		if y == HOLE: y = try get(edit m, x, index(i))
+		if not number(y) and not is_big(m, y): return false
+	return true
+// The end of an object: all on one line if there is room and it isn't too deep, or a line for each entry.
+fn close(edit m: Cage, edit s: Show, x: u64, o: Open, with: u8, list: bool, level: u32) or Thrown:
+	let n = s.starts.len - o.first
+	if list and n > 6 and s.lines > 0 and try columns(edit m, edit s, x, o): pass
+	else:
+		var fits = s.lines > 0 and i64(s.now) - i64(level) < i64(s.lines) and not o.torn and s.broke <= o.head
+		if fits and s.width != NONE:
+			let front = u64(units(s.out[o.start..<o.head]) if s.odd > o.start else o.head - o.start) - u64(o.based)
+			let text = u64(units(s.out[o.head..<s.out.len]) if s.odd > o.head else s.out.len - o.head)      // with 2 characters in front of each, but only 1 for the first
+			let around = u64(n) + u64(s.indent) + front + 10
+			fits = around + u64(n) * 2 <= u64(s.width) and around + text + 1 - u64(n == 0) - u64(n) <= u64(s.width)
+		if fits: say(edit s, " " if n > 0 else "  ")
+		else: spread(edit s, o)
+	s.out.add(with)
+	s.starts.cut(o.first)
+
+// ---- Values
+
+const S_GEN = 16                                        // S_… in hand.h
+const S_ASYNC = 32
+const DEEPEST = 2000                                    // Node's stack is full after 1000 to 2000 objects in each other, and moving all lines to the right takes the longer the more there are
+const KEYS_ALL = 3                                      // KEYS_STR | KEYS_SYM
+// It holds `x`, and everything below that takes one can rely on that. So nobody else needs to hold what is only shown.
+fn show_value(edit m: Cage, edit s: Show, x: u64, level: u32) or Thrown:
+	var r = body(edit m, x) held by x
+	if r == 0: return try say_simple(edit m, edit s, x)
+	try deeper(edit m)
+	try turn(edit m)                                    // objects that share others can make a text that never ends, with `depth: null`
+	if level > DEEPEST:
+		s.out.add('[')
+		let at = s.out.len
+		made_known(edit m, edit s.out, x)
+		if s.out.len == at: say(edit s, "Object")
+		return say(edit s, ": Inspection interrupted prematurely. Maximum call stack size exceeded.]")
+	let was = m.held()
+	m.hold(x)
+	var k = Look()
+	look(edit m, r, edit k)
+	var target = x
+	var once: u64 = 0
+	while k.what == K_PROXY:
+		if high_of(m.h, r, 1) == 0:
+			if once != 0:                               // only the outer one is looked at without its traps, so this throws, or a trap further out answers
+				m.hold_two(target, text_at(r))              // a trap may let go of them
+				if s.asks: let _ = try get(edit m, once, s.custom if find_custom(m, edit s) else s.tagged)
+				break
+			m.drop(was)
+			return say(edit s, "<Revoked Proxy>")
+		target = text_at(low(m.h, r, 1)) held by x      // also when it is revoked
+		if s.proxies:
+			let handler = text_at(high_of(m.h, r, 1))
+			m.hold(handler)                             // that is lost then
+			try show_proxy(edit m, edit s, target, handler, level)
+			m.drop(was)
+			return
+		if once == 0: once = target                     // a proxy that is revoked meanwhile still leads to it
+		r = body(edit m, target) held by x
+		look(edit m, r, edit k)
+	if once != 0:                                       // Node asks a proxy of a proxy through its traps
+		target = once
+		r = body(edit m, target) held by target
+	m.hold(target)                                      // what runs in there may revoke the proxy that leads to it
+	if s.asks and find_custom(m, edit s):
+		if try show_custom(edit m, edit s, x, target, level):
+			m.drop(was)
+			return
+		r = body(edit m, target) held by target
+	if s.asks and low(m.h, r, 0) == G_OTHER and f64(level) <= s.depth:
+		let coder = text_coder(edit m, target, r)
+		if coder != 0:
+			try show_coder(edit m, edit s, target, coder)
+			m.drop(was)
+			return
+	var known = false
+	for o in s.seen: known = known or led_if(edit m, o) == r
+	if known: say_circle(edit m, edit s, r)
+	else: try show_object(edit m, edit s, target, level)
+	m.drop(was)
+fn circle_of(edit m: Cage, s: Show, r: u32) -> u32:     // its number among those that came up again, or how many there are
+	var i: u32 = 0
+	while i < s.circ.len and led_if(edit m, s.circ[i]) != r: i += 1
+	return i
+fn say_circle(edit m: Cage, edit s: Show, r: u32):
+	let i = circle_of(edit m, s, r)
+	if i == s.circ.len:
+		s.circ.add(r)
+		if s.place != 0:                                // it may come again, or something else in its place
+			edit l = m.h.b[ref(s.place)..+8] as u64
+			if l == UNDEFINED: l = text_at(new_list(edit m, 4))
+			push(edit m, ref(l), text_at(r))
+	say(edit s, "[Circular *")
+	say_count(edit s, i + 1)
+	s.out.add(']')
+fn show_proxy(edit m: Cage, edit s: Show, target, handler: u64, level: u32) or Thrown:
+	if f64(level) > s.depth: return say(edit s, "Proxy [Array]")
+	let start = s.out.len
+	say(edit s, "Proxy [")
+	let o = open(edit s, start, start)
+	s.indent += 2
+	next(edit s, o)
+	try show_value(edit m, edit s, target, level + 1)
+	next(edit s, o)
+	try show_value(edit m, edit s, handler, level + 1)
+	s.indent -= 2
+	try close(edit m, edit s, UNDEFINED, o, ']', true, level + 1)
+
+// What an object says itself about how it is shown: with the symbol nodejs.util.inspect.custom, if the program has ever asked for that.
+fn find_custom(m: Cage, edit s: Show) -> bool:
+	let all = built(m.h, I_REGISTRY)
+	let n = high_of(m.h, all, 0)
+	while s.registered < n:
+		let e = entry_at(m, all, s.registered)
+		if is_key(m, ref(e.key), "nodejs.util.inspect.custom"): s.custom = e.val
+		s.registered += 1
+	return s.custom != 0
+extern fn inspect_door() -> u64: quiet                  // `inspect` as the program gets it, in console_doors.c: it has to be the same one each time
+fn show_custom(edit m: Cage, edit s: Show, x, target: u64, level: u32) -> bool or Thrown:
+	let f = try get(edit m, target, s.custom)
+	if not callable(m, f) or f == inspect_door(): return false
+	m.hold(f)
+	let made = try maker(edit m, target)
+	if made != UNDEFINED and try peek(edit m, made, text_at(T_prototype)) == target: return false
+	let deep = option(m, s, 1, NULL if s.endless else number_value(s.depth))
+	if is_big(m, option(m, s, 1, UNDEFINED)): return mixed(edit m)
+	let left = NULL if s.endless else number_value(nan if s.vague or s.lost else s.depth - f64(level))
+	let how = new_object(edit m, 16)
+	m.hold(text_at(how))
+	put_own(edit m, how, named(edit m, "stylize"), text_door())
+	put_own(edit m, how, named(edit m, "showHidden"), option(m, s, 0, truth(s.hidden)))
+	put_own(edit m, how, named(edit m, "depth"), deep)
+	put_own(edit m, how, named(edit m, "colors"), option(m, s, 10, truth(false)))
+	put_own(edit m, how, named(edit m, "customInspect"), option(m, s, 2, truth(s.asks)))
+	put_own(edit m, how, named(edit m, "showProxy"), option(m, s, 3, truth(s.proxies)))
+	put_own(edit m, how, named(edit m, "maxArrayLength"), option(m, s, 4, limit(s.most)))
+	put_own(edit m, how, named(edit m, "maxStringLength"), option(m, s, 5, limit(s.most_text)))
+	put_own(edit m, how, named(edit m, "breakLength"), option(m, s, 6, limit(s.width)))
+	put_own(edit m, how, named(edit m, "compact"), option(m, s, 7, number_value(f64(s.lines)) if s.lines > 0 else truth(false)))
+	put_own(edit m, how, named(edit m, "sorted"), option(m, s, 8, truth(s.sorted)))
+	put_own(edit m, how, named(edit m, "getters"), option(m, s, 9, truth(s.getting and s.setting)))
+	put_own(edit m, how, named(edit m, "numericSeparator"), option(m, s, 11, truth(false)))
+	if s.user != 0: try spread_into(edit m, how, s.user)
+	let _ = try create(edit m, inspect_door(), named(edit m, "custom"), s.custom)
+	let args: u64[3] = [left, text_at(how), inspect_door()]
+	let y = try call(edit m, f, x, args)
+	if y == x: return false
+	s.bare = false
+	if not is_text(m, y): try show_value(edit m, edit s, y, level)
+	else:
+		var said: u8[+]
+		add_text(m, edit said, ref(y))
+		say_bytes(edit s, said)
+	return true
+extern fn text_door() -> u64: quiet                            // `stylize`: gives back what it gets, as there are no colors
+fn option(m: Cage, s: Show, i: u32, usual: u64) -> u64: // as the program gave it, by its number in `option_at`
+	if s.given == 0: return usual
+	let x = word(m.h, high_of(m.h, ref(s.given), 1), i)
+	return usual if x == HOLE else x
+fn spread_into(edit m: Cage, o: u32, x: u64) or Thrown:          // `{ ...o, ...x }`, in o itself, which is held
+	let was = m.held()
+	let l = try keys_shown(edit m, x, KEYS_ALL | KEYS_SHOWN)
+	m.hold(text_at(l))
+	for i in 0..<count_of(m, l):
+		let key = try key_in(edit m, l, i)
+		if not proxied(edit m, x) and not try has_own(edit m, x, key): continue       // a getter has taken it away
+		let y = try get(edit m, x, key)
+		put_own(edit m, o, key, y)
+	m.drop(was)
+// `TextEncoder` and `TextDecoder` say themselves how they are shown: by what their getters give.
+fn text_coder(edit m: Cage, x: u64, r: u32) -> u32:     // 1: it is an encoder, 2: a decoder. Else 0
+	quiet                                               // no proxy is asked, so nothing of the program runs
+	if low(m.h, r, 0) != G_OTHER: return 0
+	let which: u32 = 1 if low(m.h, r, 3) == EMPTY else 2
+	var o = x
+	while body(edit m, o) != 0 and not proxied(edit m, o):
+		var p = Own()
+		let there = own_at(edit m, o, symbol(m, SY_TOSTRINGTAG), edit p) else: return 0
+		if there:
+			return which if is_text(m, p.val) and is_key(m, ref(p.val), "TextEncoder" if which == 1 else "TextDecoder") else 0
+		o = prototype(edit m, o) else: return 0
+	return 0
+fn show_coder(edit m: Cage, edit s: Show, x: u64, which: u32) or Thrown:
+	let o = new_object(edit m, 4)
+	m.hold(text_at(o))
+	for i in 0..<(1 if which == 1 else 3):
+		let key = named(edit m, "encoding" if i == 0 else "fatal" if i == 1 else "ignoreBOM")
+		put_own(edit m, o, key, try get(edit m, x, key))
+	var t = same_way(edit m, s)
+	if which == 2:                                      // Node leaves out the options here
+		t = begin(edit m)
+		var up = x
+		var f = UNDEFINED
+		while up != NULL and f == UNDEFINED:
+			f = try maker(edit m, up)
+			with m.hold(f): up = try prototype(edit m, up)      // a proxy can have made it only now
+		if f == UNDEFINED: t.out.add_all("TextDecoder")
+		else: try call_it(edit m, edit t.out, try get(edit m, f, text_at(T_name)))
+		t.out.add(' ')
+	try show_value(edit m, edit t, text_at(o), 0)
+	say_bytes(edit s, t.out)
+fn limit(n: u32) -> u64: return number_value(f64(n) if n != NONE else inf)
+
+// ---- Properties
+
+fn say_key(m: Cage, edit s: Show, key: u64, hidden: bool):
+	if hidden: s.out.add('[')
+	if key >> 48 == 0xfffd:                             // an index
+		s.out.add('\'')
+		say_count(edit s, ref(key))
+		s.out.add('\'')
+	else if is_symbol(m, key):
+		say(edit s, "Symbol(")
+		let name = high_of(m.h, at_of(key), 0)
+		if name != 0:
+			let at = s.out.len
+			add_escaped(m, edit s.out, name, 0, count_of(m, name), '\'')
+			look_over(edit s, at)
+		s.out.add(')')
+	else if key == text_at(T___proto__): say(edit s, "['__proto__']")
+	else:
+		let t = ref(key)
+		let n = count_of(m, t)
+		var plain = low(m.h, t, 0) == 0 and n > 0
+		if plain:
+			read xs = m.h.b[u64(chars_at(m.h, t))..+u64(n)]
+			plain = xs[0] -% '0' >= 10
+			for c in xs: plain = plain and ((c | 32) -% 'a' < 26 or c -% '0' < 10 or c == '_')
+			if plain: s.out.add_all(xs)
+		if not plain: say_quoted(m, edit s, t, 0, n)
+	if hidden: s.out.add(']')
+	s.out.add_all(": ")
+fn say_own(edit m: Cage, edit s: Show, p: Own, self: u64, level: u32) or Thrown:       // what a property has, without calling anything for it
+	if p.flags & F_ACC == 0:
+		s.indent += 2
+		try show_value(edit m, edit s, p.val, level)
+		s.indent -= 2
+		return
+	if p.get == 0: return say(edit s, "[Setter]" if p.set != 0 else "undefined")
+	say(edit s, "[Getter/Setter" if p.set != 0 else "[Getter")
+	if not (s.setting if p.set != 0 else s.getting):
+		s.out.add(']')
+		return
+	s.indent += 2
+	var y = UNDEFINED
+	let was = m.held()
+	match call(edit m, text_at(p.get), self, []):
+		Fine(got): y = got
+		Failed(_):
+			if stopped(m): return Thrown.Thrown
+			y = caught(edit m)
+			say(edit s, ": <Inspection threw (")
+			try show_value(edit m, edit s, y, level)
+			say(edit s, ")>]")
+			s.indent -= 2
+			m.drop(was)
+			return
+	let is = body(edit m, y) != 0
+	say(edit s, "] " if is else ": ")
+	try show_value(edit m, edit s, y, level)
+	if not is: s.out.add(']')
+	s.indent -= 2
+	m.drop(was)
+fn say_property(edit m: Cage, edit s: Show, x, key: u64, level: u32) or Thrown:
+	var p = Own()
+	if not try own_at(edit m, x, key, edit p):          // it was there before
+		return fail(edit m, "TypeError: Cannot read properties of undefined (reading 'value')")
+	say_key(m, edit s, key, p.flags & F_HID != 0)
+	try say_own(edit m, edit s, p, x, level)
+fn say_more(edit m: Cage, edit s: Show, x: u64, o: Open, name: u8[], bare: bool, level: u32) or Thrown:      // [byteLength]: 5
+	next(edit s, o)
+	s.out.add('[')
+	s.out.add_all(name)
+	s.out.add_all("]: ")
+	let key = named(edit m, name)
+	var y = get(edit m, x, key) else: HOLE
+	if y == HOLE:                                       // a view of a buffer that is gone
+		try quiet(edit m)
+		y = try get(edit m, x, named(edit m, "buffer"))
+		y = try get(edit m, y, named(edit m, name))     // `key` can have gone in the meantime
+	s.indent += 2
+	s.bare = bare
+	try show_value(edit m, edit s, y, level)
+	s.bare = false
+	s.indent -= 2
+
+// A list of keys: `at` is where the next one lies in it, and `n` how many there are.
+fn key_in(edit m: Cage, l, i: u32) -> u64 or Thrown:
+	let k = word(m.h, high_of(m.h, l, 1), i) held by l
+	if not is_text(m, k): return k
+	let key = try known_key(edit m, k)                  // it may be an index, and the names of a compiled dictionary are any texts
+	if key != k:                                        // then nobody else may have it. The list is held, and leads to it from now on
+		edit w = m.h.b[high_of(m.h, l, 1) +% i *% 8..+8] as u64
+		w = key
+	return key held by l
+fn drop_key(edit m: Cage, l: u32, key: u64):            // takes it out of the list, if it is there
+	let n = count_of(m, l)
+	let from = high_of(m.h, l, 1)
+	var j: u32 = 0
+	for i in 0..<n:
+		let k = word(m.h, from, i)
+		if k == key: continue
+		edit to = m.h.b[from +% j *% 8..+8] as u64
+		to = k
+		j += 1
+	edit len = m.h.b[l +% 4..+4] as u32
+	len = j
+fn has_key(m: Cage, l: u32, key: u64) -> bool:
+	for i in 0..<count_of(m, l):
+		if word(m.h, high_of(m.h, l, 1), i) == key: return true
+	return false
+// What a list has beside its elements, as a new list. `d`: the dictionary with that, or 0.
+fn names_beside(edit m: Cage, d: u32, length, hidden: bool) -> u32:
+	let l = new_list(edit m, 4)
+	if length: push(edit m, l, text_at(T_length))
+	if d == 0: return l
+	for symbols in 0..<2:
+		for i in 0..<high_of(m.h, d, 0):
+			let e = word(m.h, high_of(m.h, d, 1) +% i *% 16, 0)
+			if e == HOLE or e >> 48 == 0xfffd or not hidden and e & (u64(F_HID) << 32) != 0: continue
+			let key = e & ~FLAGS
+			if is_symbol(m, key) != (symbols == 1): continue
+			if symbols == 0 and count_of(m, ref(key)) > 0 and low(m.h, ref(key), 0) == 0 and m.h.b[ref(key) +% 8] -% 1 < 2: continue        // a private name
+			push(edit m, l, key)
+	return l
+// For `showHidden`: what the prototypes have that isn't a function, up to the first class that is built in. A list of objects and keys,
+// which it leaves held.
+fn inherited(edit m: Cage, s: Show, x: u64, w: Name) -> u32 or Thrown:
+	let l = new_list(edit m, 4)
+	let before = new_list(edit m, 4)
+	m.hold(text_at(l))
+	m.hold(text_at(before))
+	var o = x if w.first == 0 else w.first
+	if w.at == 0 or w.first == w.at and is_global(s.words[w.from..<w.tag]): return l
+	for depth in 0..<3:
+		if depth > 0 or o == x:
+			o = try prototype(edit m, o)
+			m.hold(o)
+			if o == NULL: break
+			let f = try maker(edit m, o)
+			if f != UNDEFINED:
+				var name: u8[+]
+				try call_it(edit m, edit name, try get(edit m, f, text_at(T_name)))
+				if is_global(name): break
+		else: m.hold(o)                                 // again, so that it is held either way
+		let own = try keys(edit m, o, KEYS_ALL)
+		m.hold(text_at(own))
+		for i in 0..<count_of(m, own):
+			let key = try key_in(edit m, own, i)
+			if key == text_at(T_constructor) or try has_own(edit m, x, key) or has_key(m, before, key): continue
+			var p = Own()
+			if not try own_at(edit m, o, key, edit p) or p.flags & F_ACC == 0 and callable(m, p.val): continue
+			push(edit m, l, o)
+			push(edit m, l, key)
+		for i in 0..<count_of(m, own):
+			let key = try key_in(edit m, own, i)
+			push(edit m, before, key)
+	return l
+
+// ---- Objects
+
+sum Inner: Nothing, List, Typed, Entries, Items, Rest, Bytes, View, Promise, Weak         // what comes between the braces before the properties
+fn show_object(edit m: Cage, edit s: Show, x: u64, level: u32) or Thrown:
+	let start = s.out.len
+	let broke = s.broke
+	let odd = s.odd
+	let words = s.words.len
+	let bare = s.bare
+	s.bare = false
+	let alone = s.lost
+	var w = Name()
+	try class_name(edit m, edit s, x, level, edit w)
+	w.tag = s.words.len
+	try tag_of(edit m, edit s, x)
+	w.end = s.words.len
+	let deep = f64(level) > s.depth
+	var more: u32 = 0
+	if s.hidden and not deep and (s.endless or not s.vague and not alone):
+		more = try inherited(edit m, s, x, w)
+	m.hold(text_at(more))
+	var r = body(edit m, x) held by x
+	let h = low(m.h, r, 0)
+	var k = Look()
+	look(edit m, r, edit k)
+	var inner = Inner.Nothing
+	match k.what:
+		K_ARR, K_ROW: inner = Inner.List
+		K_TA: inner = Inner.Typed
+		K_MAP: inner = Inner.Entries if h != G_WMAP else Inner.Nothing
+		K_SET: inner = Inner.Items if h != G_WSET else Inner.Nothing
+		K_IT: inner = Inner.Rest
+		K_PROXY: inner = Inner.List if is_list(edit m, x) else Inner.Nothing
+		_: pass
+	let through = k.what == K_PROXY                     // a proxy behind a proxy
+	if inner != Inner.Nothing and not w.none:
+		if not try has(edit m, x, s.over): inner = Inner.Nothing
+		r = body(edit m, x) held by x                   // a proxy among the prototypes may have changed something
+		look(edit m, r, edit k)
+	let list = inner == Inner.List or inner == Inner.Typed
+	var keys_: u32 = 0
+	if not list or through:
+		keys_ = try keys(edit m, x, KEYS_ALL) if s.hidden else try keys_shown(edit m, x, KEYS_ALL | KEYS_SHOWN)
+		if list:
+			keys_ = try no_indexes(edit m, keys_)
+			m.hold(text_at(keys_))
+			k.count = u32(min(try length_of(edit m, x), 4294967295))
+	else if k.extra != 0 or s.hidden: keys_ = names_beside(edit m, k.extra, inner == Inner.List and s.hidden, s.hidden)
+	m.hold(text_at(keys_))
+	var skip: u32 = 0                                         // the first keys, if they aren't shown
+	var based = false                                   // what is written stands by itself, and with a brace only if there are properties
+	var ends = k.count == 0                             // without properties there is nothing between the braces
+	match inner:
+		List:
+			if not is_name(s, w, "Array"): say_prefix_of(edit s, w, k.count, false)
+		Typed:
+			say_prefix_of(edit s, w, k.count, false)
+			ends = ends and not s.hidden and not w.none // Node asks for `length`, which it finds in the prototype only
+		Entries, Items: say_prefix_of(edit s, w, k.count, false)
+		Rest:
+			let of = high_of(m.h, r, 0)
+			var map = Look()
+			look(edit m, of, edit map)
+			say_iterator(edit s, w, map.what == K_SET, k.sub == 2)
+			ends = false
+		_:
+			ends = true
+			if callable(m, x):
+				try say_function(edit m, edit s, x, k.sort, w)
+				based = true
+			else if not w.none and s.words[w.from..<w.tag] == "Object":
+				if k.error != 0 and not s.hidden and keys_ != 0: drop_key(edit m, keys_, text_at(T_stack))        // to assign it has made it visible, which it isn't in Node
+				if h == G_ARGS: say(edit s, "[Arguments] ")
+				else if w.tag < w.end: say_prefix_of(edit s, w, NONE, false)
+			else if k.what == K_RE or h == G_DATE:
+				if w.none or s.words[w.from..<w.tag] != ("RegExp" if k.what == K_RE else "Date") or w.tag < w.end and not tag_said(s.words[w.from..<w.tag], s.words[w.tag..<w.end]): say_prefix_of(edit s, w, NONE, false)
+				if k.what == K_RE: try say_regexp(edit m, edit s, x, w.none)
+				else:
+					let t = d_date_text(edit m, r)
+					if t == 0: say(edit s, "Invalid Date")
+					else: say_text(m, edit s, t)
+				based = true
+			else if k.error != 0 or try inherits(edit m, x, I_ERROR):
+				try say_error(edit m, edit s, x, w, keys_)
+				based = true
+			else if h == G_BOX:
+				let of = unboxed(m, r)
+				skip = min(count_of(m, ref(of)), count_of(m, keys_)) if is_text(m, of) else 0
+				try say_box(edit m, edit s, of, w)
+				based = true
+			else:
+				var plain = true
+				match k.what:
+					K_BUF: inner = Inner.Bytes
+					K_VIEW: inner = Inner.View
+					K_MAP, K_SET: inner = Inner.Weak if h == G_WMAP or h == G_WSET else Inner.Nothing
+					_:
+						if h == G_PROMISE: inner = Inner.Promise
+				say_prefix_of(edit s, w, NONE, inner == Inner.Nothing)
+				ends = inner == Inner.Nothing
+	let plain count = (count_of(m, keys_) if keys_ != 0 else 0) - skip
+	let none = count == 0 and (more == 0 or count_of(m, more) == 0)
+	if none and (ends or bare and inner == Inner.Bytes) or based and deep and k.what == K_RE:
+		if not based:
+			s.out.add('[' if list else '{')
+			if inner == Inner.Bytes:
+				say(edit s, " [byteLength]: ")
+				let size = try get(edit m, x, named(edit m, "byteLength"))
+				if number(size): say_number(edit s, of_bits(size))
+				else:
+					let size_text = try to_text(edit m, size)
+					say_text(m, edit s, size_text)
+				s.out.add(' ')
+			s.out.add(']' if list else '}')
+		s.words.cut(words)
+		return
+	if deep:
+		s.out.cut(start)
+		s.broke = broke
+		s.odd = odd
+		if not w.none: s.out.add('[')
+		say_prefix(edit s, w, NONE, true)
+		if not w.none: s.out.add(']')
+		s.words.cut(words)
+		return
+	s.words.cut(words)
+	var o = Open(start: start, head: 0, first: s.starts.len, based: based, torn: based and s.broke > start)
+	if based: s.out.add(' ')
+	s.out.add('[' if list else '{')
+	o.head = s.out.len
+	s.seen.add(ref(x))
+	if more != 0:                                       // Node has these ready before all others, as if they stood beside the object, but shows them last
+		for i in 0..<count_of(m, more) / 2:
+			var p = Own()
+			let from = word(m.h, high_of(m.h, more, 1), i * 2)
+			let key = word(m.h, high_of(m.h, more, 1), i * 2 + 1)
+			if not try own_at(edit m, from, key, edit p): continue
+			next(edit s, o)
+			say_key(m, edit s, key, p.flags & F_HID != 0)
+			try say_own(edit m, edit s, p, x, level)
+	let front = s.starts.len - o.first
+	s.now = level + 1 if not alone else NONE
+	let inside = level + 1
+	var none_of = false
+	if s.most_odd > 0 and inner != Inner.Nothing and inner != Inner.View and inner != Inner.Promise and (inner != Inner.Weak or s.hidden) and (inner != Inner.Bytes or not bare):
+		if s.most_odd > 1: return fail(edit m, "TypeError: Cannot convert a BigInt value to a number" if s.most_odd == 2 else "TypeError: Cannot convert a Symbol value to a number")
+		if inner == Inner.Typed or inner == Inner.Rest or inner == Inner.Weak: return fail(edit m, "RangeError: Invalid array length")
+		none_of = true
+	match inner:
+		Nothing: pass
+		List:
+			if through and not none_of: try show_through(edit m, edit s, x, k.count, o, inside)
+			else if not none_of: try show_elements(edit m, edit s, x, k.count, o, inside)
+		Typed:
+			for i in 0..<min(k.count, s.most):
+				next(edit s, o)
+				let y = element_in(edit m, body(edit m, x), i)
+				if y == HOLE: say(edit s, "undefined")
+				else: try say_simple(edit m, edit s, y)
+			say_rest(edit s, o, k.count)
+			if s.hidden:
+				try say_more(edit m, edit s, x, o, "BYTES_PER_ELEMENT", true, inside)
+				try say_more(edit m, edit s, x, o, "length", true, inside)
+				try say_more(edit m, edit s, x, o, "byteLength", true, inside)
+				try say_more(edit m, edit s, x, o, "byteOffset", true, inside)
+				try say_more(edit m, edit s, x, o, "buffer", true, inside)
+		Entries, Items: try show_entries(edit m, edit s, x, inner == Inner.Entries, w.none, o, inside)
+		Rest: try show_rest(edit m, edit s, x, o, inside)
+		Bytes:
+			if not bare: show_bytes(edit m, edit s, x, o)
+			try say_more(edit m, edit s, x, o, "byteLength", bare, inside)
+		View:
+			try say_more(edit m, edit s, x, o, "byteLength", false, inside)
+			try say_more(edit m, edit s, x, o, "byteOffset", false, inside)
+			try say_more(edit m, edit s, x, o, "buffer", false, inside)
+		Promise:
+			next(edit s, o)
+			let now = body(edit m, x)
+			let slot = low(m.h, now, 3)                 // struct PState in vm.h
+			let state = high_of(m.h, slot, 0) & 0xffff
+			if state == 0: say(edit s, "<pending>")
+			else:
+				if state == 2: say(edit s, "<rejected> ")
+				s.indent += 2
+				try show_value(edit m, edit s, word(m.h, slot, 2), inside)
+				s.indent -= 2
+		Weak:
+			if s.hidden: try show_weak(edit m, edit s, x, o, inside)
+			else:
+				next(edit s, o)
+				say(edit s, "<items unknown>")
+	for i in skip..<skip + count:
+		let key = try key_in(edit m, keys_, i)
+		next(edit s, o)
+		try say_property(edit m, edit s, x, key, inside)
+	let _ = s.seen.pop()
+	if front > 0: arrange(edit s, o.first, front, false)
+	if s.sorted:
+		let first = s.starts.len - count if list else o.first
+		let by = option(m, s, 8, truth(true))
+		if is_true(by): arrange(edit s, first, 0, true)
+		else if not list or count > 1:
+			with m.hold(by): try arrange_by(edit m, edit s, first, by)
+	let circle = circle_of(edit m, s, body(edit m, x))
+	if circle < s.circ.len: mark_circle(edit s, edit o, circle + 1)
+	try close(edit m, edit s, x, o, ']' if list else '}', list, inside)
+fn say_prefix_of(edit s: Show, w: Name, size: u32, plain: bool):
+	if plain and is_name(s, w, "Object"): return
+	say_prefix(edit s, w, size, plain)
+	s.out.add(' ')
+fn inherits(edit m: Cage, x: u64, i: u32) -> bool or Thrown:    // whether a built-in prototype is in its chain
+	var steps: u32 = 0
+	var o = try prototype(edit m, x)
+	while o != NULL and ref(o) != built(m.h, i): o = try above(edit m, o, edit steps)
+	return o != NULL
+fn mark_circle(edit s: Show, edit o: Open, number: u32):         // <ref *1> in front of it
+	s.tail.cut(0)
+	s.tail.add_all(s.out[o.start..<s.out.len])
+	s.out.cut(o.start)
+	say(edit s, "<ref *")
+	say_count(edit s, number)
+	say(edit s, "> ")
+	let by = s.out.len - o.start
+	s.out.add_all(s.tail)
+	for edit at in s.starts[o.first..<s.starts.len]: at += by
+	if s.broke > o.start: s.broke += by
+	if s.odd > o.start: s.odd += by
+	o.head += by
+	o.based = true
+record Shown: text: u8[+]
+fn unit_from(text: u8[], edit at: u32, edit low_half: u32) -> u32:        // the next 16 bits of it, and `at` moves on. Half of a pair may be left over from last time
+	if low_half != 0:
+		let c = low_half
+		low_half = 0
+		return c
+	let c = u32(text[at])
+	let more: u32 = 0 if c < 0x80 else 1 if c < 0xe0 else 2 if c < 0xf0 else 3
+	var x = c if more == 0 else c & 0x3f >> more
+	for b in text[at + 1..<min(at + 1 + more, text.len)]: x = x << 6 | u32(b & 63)
+	at += more + 1
+	if x < 0x10000: return x
+	low_half = 0xdc00 + (x & 1023)
+	return 0xd800 + ((x - 0x10000) >> 10)
+fn before(a, b: Shown) -> bool:                         // JavaScript compares UTF-16. There, what lies behind U+FFFF comes before U+E000
+	var i: u32 = 0
+	while i < a.text.len and i < b.text.len and a.text[i] == b.text[i]: i += 1
+	while i > 0 and (i < a.text.len and a.text[i] & 0xc0 == 0x80 or i < b.text.len and b.text[i] & 0xc0 == 0x80): i -= 1       // to where that character begins
+	var j = i
+	var p, q: u32
+	while (i < a.text.len or p != 0) and (j < b.text.len or q != 0):
+		let c = unit_from(a.text, edit i, edit p)
+		let d = unit_from(b.text, edit j, edit q)
+		if c != d: return c < d
+	return i >= a.text.len and p == 0 and (j < b.text.len or q != 0)
+fn arrange(edit s: Show, from, front: u32, sorted: bool):         // the entries from `starts[from]` on: the first `front` of them go to the end, and then all by their text
+	let n = s.starts.len - from
+	if n < 2: return
+	var all: Shown[+]
+	for i in 0..<n: all.add(entry_text(s, from + (i + front) % n))
+	if sorted: sort_with(edit all, before)
+	put_back(edit s, from, all)
+fn entry_text(s: Show, k: u32) -> Shown: return Shown(text: copy(s.out[s.starts[k]..<(s.starts[k + 1] - 2 if k + 1 < s.starts.len else s.out.len)]))
+fn put_back(edit s: Show, from: u32, all: Shown[]):
+	let head = s.starts[from]
+	s.out.cut(head)
+	for p, i in all:
+		if i > 0: s.out.add_all(", ")
+		s.starts[from + i] = s.out.len
+		s.out.add_all(p.text)
+	if s.broke > head: s.broke = s.out.len
+	if s.odd > head: s.odd = s.out.len
+fn arrange_by(edit m: Cage, edit s: Show, from: u32, by: u64) or Thrown:         // the same in the order that a function of the program gives them. It gets their texts
+	if not callable(m, by): return fail_at(edit m, "TypeError: The comparison function must be either a function or undefined: ", by, "")
+	let n = s.starts.len - from
+	let was = m.held()
+	let texts = new_list(edit m, n)
+	m.hold(text_at(texts))
+	var order: u32[+]
+	var i: u32 = 0
+	while i < n:
+		let t = s_text_from(edit m, entry_text(s, from + i).text) held by texts
+		push(edit m, texts, text_at(t))
+		var low_: u32 = 0
+		var high = i
+		while low_ < high:                              // where it belongs among those before it: behind all that are not larger
+			try turn(edit m)
+			let middle = (low_ + high) / 2
+			let args: u64[2] = [text_at(t), word(m.h, high_of(m.h, texts, 1), order[middle])]
+			let y = try number_of(edit m, try call(edit m, by, UNDEFINED, args))
+			if y < 0: high = middle
+			else: low_ = middle + 1
+		order.add(i)
+		var j = i
+		while j > low_:
+			order[j] = order[j - 1]
+			j -= 1
+		order[low_] = i
+		i += 1
+	m.drop(was)
+	if n < 2: return
+	var all: Shown[+]
+	for k in order: all.add(entry_text(s, from + k))
+	put_back(edit s, from, all)
+
+// ---- What stands in front of the brace
+
+fn say_iterator(edit s: Show, w: Name, set, entries: bool):
+	let at = s.out.len
+	read tag = s.words[w.tag..<w.end]
+	s.out.add('[')
+	if tag.len > 0 and tag != ("Set Iterator" if set else "Map Iterator"):
+		s.out.add_all(tag)
+		s.out.add_all("] [")
+	s.out.add_all("Set" if set else "Map")
+	s.out.add_all(" Entries] " if entries else " Iterator] ")
+	look_over(edit s, at)
+fn say_regexp(edit m: Cage, edit s: Show, x: u64, bare: bool) or Thrown:
+	let r = body(edit m, x)                             // without a prototype nothing leads to the getters any more, but a copy has them
+	let from = text_at(written_regexp(edit m, low(m.h, r, 1), high_of(m.h, r, 1))) if bare else x
+	m.hold(from)
+	s.out.add('/')
+	for flags in 0..<2:
+		let name = text_at(T_flags if flags == 1 else T_source)
+		let y = try get(edit m, from, name)
+		let t = try to_text(edit m, y)
+		say_text(m, edit s, t)
+		if flags == 0: s.out.add('/')
+fn say_box(edit m: Cage, edit s: Show, of: u64, w: Name) or Thrown:
+	let at = s.out.len
+	s.out.add('[')
+	add_type(m, edit s.out, of)
+	let same = not w.none and s.words[w.from..<w.tag] == s.out[at + 1..<s.out.len]
+	if w.none: say(edit s, " (null prototype)")
+	else if not same:
+		say(edit s, " (")
+		s.out.add_all(s.words[w.from..<w.tag])
+		s.out.add(')')
+	look_over(edit s, at)
+	say(edit s, ": ")
+	try say_simple(edit m, edit s, of)
+	s.out.add(']')
+	say_tag(edit s, w)
+fn say_tag(edit s: Show, w: Name):                      // unless the class has the same name
+	if w.tag == w.end or tag_is_class(s, w): return
+	let at = s.out.len
+	say(edit s, " [")
+	s.out.add_all(s.words[w.tag..<w.end])
+	s.out.add(']')
+	look_over(edit s, at)
+fn say_function(edit m: Cage, edit s: Show, x: u64, sort: u32, w: Name) or Thrown:
+	let at = s.out.len
+	if sort & S_CLASS != 0:
+		say(edit s, "[class ")
+		let name = try get(edit m, x, text_at(T_name)) if try has_own(edit m, x, text_at(T_name)) else UNDEFINED
+		if counts(m, name):
+			let its = try to_text(edit m, name)
+			add_text(m, edit s.out, its)
+		else: say(edit s, "(anonymous)")
+		if not w.none and s.words[w.from..<w.tag] != "Function":
+			say(edit s, " [")
+			s.out.add_all(s.words[w.from..<w.tag])
+			s.out.add(']')
+		say_tag(edit s, w)
+		if w.none: say(edit s, " extends [null prototype]")
+		else:
+			let up = try get(edit m, try prototype(edit m, x), text_at(T_name))
+			if counts(m, up):
+				say(edit s, " extends ")
+				let its = try to_text(edit m, up)
+				add_text(m, edit s.out, its)
+	else:
+		s.out.add('[')
+		if sort & S_ASYNC != 0: say(edit s, "Async")
+		if sort & S_GEN != 0: say(edit s, "Generator")
+		say(edit s, "Function")
+		let same = not w.none and s.words[w.from..<w.tag] == s.out[at + 1..<s.out.len]
+		if w.none: say(edit s, " (null prototype)")
+		let name = try get(edit m, x, text_at(T_name))
+		if name == text_at(EMPTY): say(edit s, " (anonymous)")
+		else:
+			say(edit s, ": ")
+			if is_text(m, name): add_text(m, edit s.out, ref(name))
+			else: try show_lost(edit m, edit s, name)
+		s.out.add(']')
+		if not same and not w.none:
+			s.out.add(' ')
+			s.out.add_all(s.words[w.from..<w.tag])
+		look_over(edit s, at)
+		return say_tag(edit s, w)
+	s.out.add(']')
+	look_over(edit s, at)
+
+// The stack of an error, or its name and message if it has none. `l`: its keys, which are held. What the text says already is taken out of them.
+fn say_error(edit m: Cage, edit s: Show, x: u64, w: Name, l: u32) or Thrown:
+	var text: u8[+]
+	let stack = try peek(edit m, x, text_at(T_stack))
+	m.hold(stack)
+	if is_text(m, stack) and count_of(m, ref(stack)) > 0: add_text(m, edit text, ref(stack))
+	else:
+		match error_line(edit m, edit text, x):
+			Fine: pass
+			Failed(_):
+				try quiet(edit m)
+				if not s.hidden: drop_key(edit m, l, text_at(T_stack))
+				let tag = try peek(edit m, x, s.tagged)         // Object.prototype.toString
+				text.cut(0)
+				text.add_all("[object ")
+				if is_text(m, tag): add_text(m, edit text, ref(tag))
+				else: text.add_all("Error")
+				text.add(']')
+				return say_bytes(edit s, text)
+		if counts(m, stack):                            // something else than a text
+			s.seen.add(ref(x))
+			s.indent += 4
+			let at = s.out.len
+			try show_lost(edit m, edit s, stack)
+			s.indent -= 4
+			let _ = s.seen.pop()
+			text.add_all("\n    ")
+			text.add_all(s.out[at..<s.out.len])
+			s.out.cut(at)
+	let message = get(edit m, x, text_at(T_message)) else: HOLE
+	if message == HOLE: try quiet(edit m)
+	m.hold(message)
+	var name = get(edit m, x, text_at(T_name)) else: HOLE
+	if name == HOLE: try quiet(edit m)
+	m.hold(name)
+	if not s.hidden:
+		drop_key(edit m, l, text_at(T_stack))
+		if message != HOLE and says(m, text, message): drop_key(edit m, l, text_at(T_message))
+		if name != HOLE and says(m, text, name): drop_key(edit m, l, text_at(T_name))
+	if not has_key(m, l, text_at(T_cause)) and try has_own(edit m, x, text_at(T_cause)): push(edit m, l, text_at(T_cause))
+	let errors = try peek(edit m, x, text_at(T_errors))
+	if is_list(edit m, errors) and not has_key(m, l, text_at(T_errors)) and try has_own(edit m, x, text_at(T_errors)): push(edit m, l, text_at(T_errors))
+	// The class of the error is named if the text says another one.
+	var called: u8[+]
+	if nothing(name) or name == HOLE: called.add_all("Error")
+	else:
+		let said = try to_text(edit m, name)
+		add_text(m, edit called, said)
+	var made: u8[+]
+	if not is_text(m, name) and not nothing(name) and name != HOLE:
+		add_prefix(edit made, s.words, w, NONE, false)
+		let at = index_of(text, called) else: NONE
+		if at != NONE:
+			var new: u8[+]
+			new.add_all(text[0..<at + called.len])
+			new.add_all(" [")
+			new.add_all(made)
+			new.add(']')
+			new.add_all(text[at + called.len..<text.len])
+			text = copy(new)
+	var cut = called.len
+	if w.none:
+		cut = error_named(text)
+		made.cut(0)
+		made.add('[')
+		made.add_all("Error" if cut == 0 else text[0..<cut])
+		made.add_all(": null prototype]")
+		if w.tag < w.end and s.words[w.tag..<w.end] != made[1..<made.len - 17]:
+			made.add_all(" [")
+			made.add_all(s.words[w.tag..<w.end])
+			made.add(']')
+	else:
+		made.cut(0)
+		add_prefix(edit made, s.words, w, NONE, false)
+	if (w.none or ends_with(called, "Error") and starts_with(text, called) and (text.len == cut or text[cut] == ':' or text[cut] == '\n')) and called != made:
+		var new: u8[+]
+		new.add_all(made)
+		let there = index_of(made, called) else: NONE
+		if there == NONE:
+			new.add_all(" [")
+			new.add_all(called)
+			new.add(']')
+		else if cut == 0: new.add_all(": ")
+		new.add_all(text[min(cut, text.len)..<text.len])
+		text = copy(new)
+	var from: u32 = 0
+	if is_text(m, message):
+		var said: u8[+]
+		add_text(m, edit said, ref(message))
+		let at = index_of(text, said) else: 0
+		if at > 0: from = at + said.len
+	let framed = index_of(text[from..<text.len], "\n    at") else: NONE
+	if framed == NONE: s.out.add('[')
+	say_bytes(edit s, text)
+	if framed == NONE: s.out.add(']')
+fn show_lost(edit m: Cage, edit s: Show, x: u64) or Thrown:      // where Node forgets to say how deep it is
+	let lost = s.lost
+	let depth = s.depth
+	s.lost = true
+	s.depth = inf
+	try show_value(edit m, edit s, x, 0)
+	s.lost = lost
+	s.depth = depth
+fn is_list(edit m: Cage, x: u64) -> bool:               // Array.isArray, but that nothing is thrown for a proxy that is revoked
+	var r = body(edit m, x)
+	while r != 0 and low(m.h, r, 0) == G_PROXY: r = body(edit m, text_at(low(m.h, r, 1)))
+	if r == 0: return false
+	var k = Look()
+	look(edit m, r, edit k)
+	return k.what == K_ARR or k.what == K_ROW
+fn says(m: Cage, text: u8[], x: u64) -> bool:           // whether the text has this in it. True for what is no text
+	if not is_text(m, x): return true
+	var part: u8[+]
+	add_text(m, edit part, ref(x))
+	let _ = index_of(text, part) else: return part.len == 0
+	return true
+fn error_line(edit m: Cage, edit to: u8[+], x: u64) or Thrown:   // Error.prototype.toString
+	let name = try get(edit m, x, text_at(T_name))
+	var t: u32 = EMPTY
+	if name == UNDEFINED: to.add_all("Error")
+	else:
+		t = try to_text(edit m, name)
+		add_text(m, edit to, t)
+	let message = try get(edit m, x, text_at(T_message))
+	if message == UNDEFINED: return
+	t = try to_text(edit m, message)
+	if to.len > 0 and count_of(m, t) > 0: to.add_all(": ")
+	add_text(m, edit to, t)
+// How long the name is that a stack begins with, for an error without a prototype: /^([A-Z][a-z_ A-Z0-9[\]()-]+)(?::|\n {4}at)/ or /^([a-z_A-Z0-9-]*Error)$/
+fn error_named(text: u8[]) -> u32:
+	var n: u32 = 0
+	var only = true
+	while n < text.len:
+		let c = text[n]
+		let letter = (c | 32) -% 'a' < 26 or c -% '0' < 10 or c == '_' or c == '-'
+		if not letter and c != ' ' and c != '[' and c != ']' and c != '(' and c != ')': break
+		only = only and letter
+		n += 1
+	if n > 1 and text[0] -% 'A' < 26 and (n < text.len and text[n] == ':' or starts_with(text[n..<text.len], "\n    at")): return n
+	return n if only and n == text.len and ends_with(text, "Error") else 0
+
+// ---- What stands between the braces
+
+fn say_rest(edit s: Show, o: Open, all: u32):           // how many there are that aren't shown
+	if all <= s.most: return
+	next(edit s, o)
+	say(edit s, "... ")
+	say_count(edit s, all - s.most)
+	say(edit s, " more items" if all - s.most > 1 else " more item")
+fn show_elements(edit m: Cage, edit s: Show, x: u64, long: u32, o: Open, level: u32) or Thrown:
+	let most = min(long, s.most)
+	let from = s.starts.len
+	var all = long
+	var sparse = false
+	var plain i: u32 = 0
+	s.indent += 2
+	while i < all and s.starts.len - from < most:
+		let y = element_in(edit m, body(edit m, x), i)
+		if y == HOLE:
+			var p = Own()
+			let there = try own_at(edit m, x, index(i), edit p)
+			if not there or sparse and p.flags & F_HID != 0:        // behind the first gap Node goes by the names that `Object.keys` gives
+				sparse = true
+				var k = Look()                          // a getter may have changed how long the list is
+				look(edit m, body(edit m, x), edit k)
+				all = k.count
+				if i >= all: break
+				let to = next_there(edit m, x, i, all)
+				if to == all: break
+				say_empty(edit s, o, to - i)
+				i = to
+				continue
+			next(edit s, o)
+			s.indent -= 2
+			try say_own(edit m, edit s, p, x, level)
+			s.indent += 2
+		else:
+			next(edit s, o)
+			try show_value(edit m, edit s, y, level)
+		i += 1
+	s.indent -= 2
+	if sparse:                                          // Node counts again at the end, but only if there was a gap
+		var k = Look()
+		look(edit m, body(edit m, x), edit k)
+		all = k.count
+	if i >= all: return
+	if s.starts.len - from < most: return say_empty(edit s, o, all - i)
+	next(edit s, o)
+	say(edit s, "... ")
+	say_count(edit s, all - i)
+	say(edit s, " more items" if all - i > 1 else " more item")
+fn no_indexes(edit m: Cage, l: u32) -> u32 or Thrown:   // the names of l that aren't those of elements
+	let t = new_list(edit m, 4)
+	for i in 0..<count_of(m, l):
+		let key = try key_in(edit m, l, i)
+		if key >> 48 != 0xfffd: push(edit m, t, key)
+	return t
+// The elements of a proxy that leads to a list. All of it is asked by its traps, as Node does it.
+fn show_through(edit m: Cage, edit s: Show, x: u64, long: u32, o: Open, level: u32) or Thrown:
+	let most = min(long, s.most)
+	let from = s.starts.len
+	var i: u32 = 0
+	while i < most and try has_own(edit m, x, index(i)):
+		try show_there(edit m, edit s, x, index(i), o, level)
+		i += 1
+	if i == most: return say_rest(edit s, o, long)
+	let l = try keys_shown(edit m, x, KEYS_STR | KEYS_SHOWN)        // behind the first gap it goes by the names
+	m.hold(text_at(l))
+	for j in i..<count_of(m, l):
+		let key = try key_in(edit m, l, j)
+		if key >> 48 != 0xfffd or ref(key) < i or s.starts.len - from >= most: break
+		if ref(key) > i:
+			say_empty(edit s, o, ref(key) - i)
+			i = ref(key)
+			if s.starts.len - from == most: break
+		try show_there(edit m, edit s, x, key, o, level)
+		i += 1
+	let all = u32(min(try length_of(edit m, x), 4294967295))
+	if i >= all: return
+	if s.starts.len - from != most: return say_empty(edit s, o, all - i)
+	next(edit s, o)
+	say(edit s, "... ")
+	say_count(edit s, all - i)
+	say(edit s, " more items" if all - i > 1 else " more item")
+fn show_there(edit m: Cage, edit s: Show, x, key: u64, o: Open, level: u32) or Thrown:
+	var p = Own()
+	if not try own_at(edit m, x, key, edit p): p = Own(val: try get(edit m, x, key), get: 0, set: 0, flags: 0)
+	next(edit s, o)
+	try say_own(edit m, edit s, p, x, level)
+fn say_empty(edit s: Show, o: Open, n: u32):
+	next(edit s, o)
+	s.out.add('<')
+	say_count(edit s, n)
+	say(edit s, " empty items>" if n > 1 else " empty item>")
+// The next element that is there. Behind the room that a list has for elements they lie in its dictionary, however far away.
+fn next_there(edit m: Cage, x: u64, from, all: u32) -> u32:
+	let r = body(edit m, x)
+	var k = Look()
+	look(edit m, r, edit k)
+	var best = min(all, k.count)
+	if k.extra != 0:
+		for j in 0..<high_of(m.h, k.extra, 0):
+			let e = word(m.h, high_of(m.h, k.extra, 1) +% j *% 16, 0)
+			if e >> 48 == 0xfffd and e & u64(F_HID) << 32 == 0 and ref(e) > from: best = min(best, ref(e))
+	let room = low(m.h, k.extra, 3) if k.extra != 0 else k.count
+	for j in from..<min(best, room):
+		if element_in(edit m, r, j) != HOLE: return j
+	return best if best < k.count else all
+// A Map or Set, as Node does it: with its own `size` and its own iterator, which a class can have replaced. `none`: without a prototype all are shown.
+fn show_entries(edit m: Cage, edit s: Show, x: u64, pairs, none: bool, o: Open, level: u32) or Thrown:
+	let size = nan if none else try number_of(edit m, try get(edit m, x, text_at(T_size)))
+	let all = 0 if is_nan(size) else size
+	let most = NONE if is_nan(size) else min(s.most, u32(max(0, min(all, 4294967295))))
+	if not none:
+		let f = try get(edit m, x, s.over)
+		if not callable(m, f): return fail(edit m, "TypeError: value is not iterable")
+		if ref(f) != built(m.h, I_FMAPENTRIES if pairs else I_FSETVALUES):
+			try show_walk(edit m, edit s, x, f, pairs, most, o, level)
+			return say_rest(edit s, o, u32(max(0, min(all, 4294967295))))
+	let t = over_map(edit m, 0, body(edit m, x))
+	m.hold(text_at(t))
+	let was = m.held()
+	s.indent += 2
+	for _ in 0..<most:
+		let i = next_of(edit m, t)
+		if i == NONE: break
+		let e = entry_at(m, high_of(m.h, t, 0), i)
+		m.hold(e.val)
+		next(edit s, o)
+		try show_value(edit m, edit s, e.key, level)
+		if pairs:
+			say(edit s, " => ")
+			try show_value(edit m, edit s, e.val, level)
+		m.drop(was)
+	s.indent -= 2
+	say_rest(edit s, o, u32(max(0, min(all, 4294967295))))
+fn show_walk(edit m: Cage, edit s: Show, x, f: u64, pairs: bool, most: u32, o: Open, level: u32) or Thrown:     // what f gives, which goes through x
+	let it = try call(edit m, f, x, [])
+	if body(edit m, it) == 0: return fail(edit m, "TypeError: Result of the Symbol.iterator method is not an object")
+	m.hold(it)
+	let next_one = try get(edit m, it, text_at(T_next))
+	m.hold(next_one)
+	let was = m.held()
+	var n: u32
+	s.indent += 2
+	while true:
+		try turn(edit m)
+		if not callable(m, next_one): return fail_kind(edit m, "TypeError: ", next_one, " is not a function")
+		let step = try call(edit m, next_one, it, [])
+		if body(edit m, step) == 0: return fail_at(edit m, "TypeError: Iterator result ", step, " is not an object")
+		let done = try get(edit m, step, text_at(T_done))
+		if counts(m, done): break
+		var y = try get(edit m, step, text_at(T_value))
+		var val = UNDEFINED
+		if pairs:
+			let pair = y
+			y = try get(edit m, pair, index(0))
+			with m.hold(y): val = try get(edit m, pair, index(1))
+		m.hold(val)
+		if n == most:                                   // it has to give one more before Node knows that it is enough
+			let end = try get(edit m, it, text_at(T_return))
+			if not nothing(end):
+				let _ = try call(edit m, end, it, [])
+			break
+		n += 1
+		next(edit s, o)
+		try show_value(edit m, edit s, y, level)
+		if pairs:
+			say(edit s, " => ")
+			try show_value(edit m, edit s, val, level)
+		m.drop(was)
+	m.drop(was)
+	s.indent -= 2
+// What an iterator over a Map or Set still has to give, or a Map or Set itself: a new list with at most so many entries, and with
+// `two` each has two values. The iterator isn't moved on. `n`: how many there are.
+fn gather(edit m: Cage, r, most: u32, edit two: bool, edit n: u32) -> u32:
+	var k = Look()
+	look(edit m, r, edit k)
+	let walks = k.what == K_IT
+	let map = high_of(m.h, r, 0) if walks else r
+	let kind = k.sub
+	look(edit m, map, edit k)
+	two = kind == 2 if walks else k.what == K_MAP
+	let t = over_rest(edit m, 0, map, high_of(m.h, r, 1) if walks else 0, low(m.h, r, 1) if walks else 0)
+	let l = new_list(edit m, 8)
+	n = 0
+	while true:
+		let i = next_of(edit m, t)
+		if i == NONE: return l
+		n += 1
+		if n > most: continue
+		let e = entry_at(m, map, i)
+		if two or kind == 0 or k.what == K_SET: push(edit m, l, e.key)
+		if two or kind == 1 and k.what != K_SET: push(edit m, l, e.key if k.what == K_SET else e.val)
+fn show_rest(edit m: Cage, edit s: Show, x: u64, o: Open, level: u32) or Thrown:
+	var two = false
+	var n: u32
+	let r = body(edit m, x)
+	let l = gather(edit m, r, s.most, edit two, edit n)
+	m.hold(text_at(l))
+	s.indent += 2
+	for i in 0..<min(n, s.most):
+		next(edit s, o)
+		if not two: try show_value(edit m, edit s, word(m.h, high_of(m.h, l, 1), i), level)
+		else:
+			let start = s.out.len
+			s.out.add('[')
+			let pair = open(edit s, start, start)
+			for j in 0..<2:
+				next(edit s, pair)
+				try show_value(edit m, edit s, word(m.h, high_of(m.h, l, 1), i * 2 + j), level)
+			try close(edit m, edit s, UNDEFINED, pair, ']', true, level)
+	s.indent -= 2
+	say_rest(edit s, o, n)
+fn show_weak(edit m: Cage, edit s: Show, x: u64, o: Open, level: u32) or Thrown:
+	let r = body(edit m, x)
+	let pairs = low(m.h, r, 0) == G_WMAP
+	let from = s.starts.len
+	let l = new_list(edit m, 8)
+	m.hold(text_at(l))
+	for i in 0..<high_of(m.h, r, 0):
+		let e = entry_at(m, r, i)
+		if e.key == HOLE: continue
+		push(edit m, l, e.key)
+		push(edit m, l, e.val)
+	let n = count_of(m, l) / 2
+	s.indent += 2
+	for i in 0..<min(n, s.most):
+		next(edit s, o)
+		try show_value(edit m, edit s, word(m.h, high_of(m.h, l, 1), i * 2), level)
+		if pairs:
+			say(edit s, " => ")
+			try show_value(edit m, edit s, word(m.h, high_of(m.h, l, 1), i * 2 + 1), level)
+	s.indent -= 2
+	arrange(edit s, from, 0, true)
+	say_rest(edit s, o, n)
+fn show_bytes(edit m: Cage, edit s: Show, x: u64, o: Open):
+	let r = body(edit m, x)
+	let n = high_of(m.h, r, 0)
+	let data = low(m.h, r, 1)
+	next(edit s, o)
+	if data == 0: return say(edit s, "(detached)")
+	say(edit s, "[Uint8Contents]: <")
+	for c, i in m.h.b[u64(data)..+u64(min(n, s.most) if s.most_odd == 0 else 0)]:
+		if i > 0: s.out.add(' ')
+		s.out.add_hex(u64(c), 2)
+	if n > s.most:
+		say(edit s, " ... ")
+		say_count(edit s, n - s.most)
+		say(edit s, " more bytes" if n - s.most > 1 else " more byte")
+	s.out.add('>')

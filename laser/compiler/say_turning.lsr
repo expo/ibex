@@ -1,0 +1,213 @@
+// Generators and asynchronous functions in Laser S, see turning.lsr. The function that goes on after a stop would have to jump into the middle of loops and conditions. In place of that,
+// what comes after each stop is an arm of a `match` in a loop around all of it, and so is every block that more than one arm leads to. What only one of them leads to stands in there as
+// in any other function. At its end an arm says which one is next:
+//	while true:
+//		match t5:
+//			12: …
+use map
+use bits
+use text
+use ir
+use number
+use value
+use found
+use an
+use loops
+use live
+use flow
+use code
+use laid
+use em
+use plans
+use conv
+use hand
+use gc
+use fits
+use fields
+use turning
+use body
+use shape
+use spoken
+use both
+use say
+use say_conv
+use say_hand
+use say_fits
+use say_ops
+use say_body
+use builtins
+
+record Pieces:                                          // a function that stops: its blocks, and behind those what comes after each stop
+	all: Stretch[+]
+	starts: V[+]                                    // what the function stops at, and which piece comes then
+	begins: B[+]
+	at: B                                           // the piece that is being written
+
+fn say_turn(edit s: Em, p: Program, v: V, edit t: Pieces) or Not:
+	s.say.stuck = false
+	s.say.woke = NONE
+	let from = s.say.out.len
+	s.turn(p, s.in_use(v))
+	if s.say.stuck: return Not.InS
+	let woke = s.say.woke
+	if woke == NONE: try s.say_leaves(p, from)
+	else: s.say_wakes(edit t, woke)
+	try s.say_look_again(p, v, true)
+	s.say_root_of(v)
+fn say_wakes(edit s: Em, edit t: Pieces, from: u32):    // a new piece begins with that line
+	t.all[t.at].to = from
+	t.all[t.at].ways = 0
+	t.at = t.all.len
+	var new = Stretch()
+	new.runs = true
+	new.from = from
+	t.all.add(new)
+	if not s.say.comes: return
+	t.starts.add(s.cur)
+	t.begins.add(t.at)
+fn say_goes(edit s: Em, p: Program) or Not:             // the function that goes on
+	read f = p.funcs[s.f]
+	let head = s.say.out.len
+	var t = Pieces(all: table(f.blocks.len, Stretch()), at: 0)
+	let places = places_of(f)
+	let gen = begin_of(f)
+	for b in f.order:
+		if runs(s.an, s.c, b) and gen.within[b]: try s.say_block(p, places, b, edit t)
+	let arms = try s.say_arms(t, f.vals.len)
+	s.say.out.cut(head)
+	s.say.out.add_all(arms)
+fn say_again(edit s: Em, p: Program) or Not:            // the loops of a function from one of their heads on, see again.lsr
+	read f = p.funcs[s.f]
+	let head = s.say.out.len
+	var t = Pieces(all: table(f.blocks.len, Stretch()), at: 0)
+	let places = places_of(f)
+	for b in f.order:
+		if runs(s.an, s.c, b) and s.within[b]: try s.say_block(p, places, b, edit t)
+	s.say.stuck = false
+	for b in copy(s.heads_of):
+		var new = Stretch()
+		new.runs = true
+		new.from = s.say.out.len
+		let needed = s.live.start[b]
+		s.take_back(p, needed, false)
+		new.to = s.say.out.len
+		new.ways = 1
+		new.yes = Road(from: new.to, to: new.to, there: b)
+		t.starts.add(b)
+		t.begins.add(t.all.len)
+		t.all.add(new)
+	if s.say.stuck: return Not.InS
+	let arms = try s.say_arms(t, f.blocks.len)
+	s.say.out.cut(head)
+	s.say.out.add_all(arms)
+fn is_next(edit s: Em, edit l: Stretch[+], edit known: Map[B, B], to, last: B, at: Text, names: u32[]) -> B: // the piece that says that this arm is next
+	let old = known.find(to) else: NONE
+	if old != NONE: return known.entries[old].value
+	let from = s.say.out.len
+	s.say_def(at, Rep.R, n(names[to]))
+	var new = Stretch()
+	new.runs = true
+	new.from = from
+	new.to = from + 1
+	new.ways = 1
+	new.yes = Road(from: 0, to: 0, there: last)
+	l.add(new)
+	known.set(to, l.len - 1)
+	return l.len - 1
+fn say_arms(edit s: Em, t: Pieces, vals: u32) -> Say[+] or Not:
+	let many = t.all.len
+	var names: u32[+]                               // by piece: which number it has as an arm
+	for b in 0..<many: names.add(vals + b)
+	var is_arm = table(many, false)
+	for b, i in t.begins:
+		is_arm[b] = true
+		names[b] = t.starts[i]
+	var owner = table(many, NONE)                   // the arm that each other piece stands in
+	var more = true
+	while more:
+		more = false
+		owner = table(many, NONE)
+		for k in 0..<many:
+			if not is_arm[k]: continue
+			var todo: B[+] = [k]
+			while todo.len > 0:
+				let b = todo.pop()
+				for x in next_of(t.all[b]):
+					if is_arm[x] or owner[x] == k: continue
+					if owner[x] == NONE:
+						owner[x] = k
+						todo.add(x)
+					else:
+						is_arm[x] = true
+						more = true
+	let at = s.tmp()
+	var arms: Say[+]
+	var first: Map[Ident, u32]
+	var shared: Ident[+]                            // what more than one arm knows
+	for k in 0..<many:
+		if not is_arm[k]: continue
+		var l = copy(t.all)
+		let last = l.len
+		var end = Stretch()
+		end.runs = true
+		end.last = true
+		l.add(end)
+		var known: Map[B, B]
+		for b in 0..<many:
+			if b != k and owner[b] != k: continue
+			let x = l[b]
+			if x.ways > 0 and is_arm[x.yes.there]: l[b].yes.there = s.is_next(edit l, edit known, x.yes.there, last, at, names)
+			if x.ways > 1 and is_arm[x.no.there]: l[b].no.there = s.is_next(edit l, edit known, x.no.there, last, at, names)
+		let lines = shape(k, l, s.say.out, edit s.texts) else: return s.no("a loop with two ways in")
+		for x in lines:
+			var here = names_in(s.texts, text_in(x))
+			match x:
+				Def(name, rep, e): here.add(name_of(name))
+				_: pass
+			for y in here:
+				if first.get_or(y, k) != k and not is_known(shared, y): shared.add(y)
+				if fine(first.get(y)): continue
+				first.set(y, k)
+		if not some_other(is_arm, k): return lines
+		arms.add(Say.Arm(n(names[k])))
+		arms.add_all(lines)
+		arms.add(Say.End)
+	var all: Say[+]
+	for x in shared:
+		// These are there before the loop, so that they last from one arm to the next.
+		var rep = Rep.Z
+		for y in arms:
+			match y:
+				Def(name, r, e):
+					if name_of(name) == x: rep = r
+				_: pass
+		let name = Text.Var(x.n) if x.sort == 'v' else Text.Tmp(x.n)
+		if rep != Rep.Z and x.sort != 'o' and name != at: all.add(Say.Def(name, rep, s.say_const(none(), rep)))
+	all.add(Say.Def(at, Rep.R, s.t("start")))
+	all.add(Say.Turns)
+	all.add(Say.Match(at))
+	all.add_all(arms)
+	all.add(Say.Arm(s.t("_")))
+	all.add(Say.Return(n(0)))
+	for _ in 0..<3: all.add(Say.End)
+	return all
+fn some_other(is: bool[], k: u32) -> bool:
+	for yes, i in is:
+		if yes and i != k: return true
+	return false
+fn is_known(l: Ident[], y: Ident) -> bool:
+	for x in l:
+		if x == y: return true
+	return false
+fn say_begins(edit s: Em, p: Program) or Not:           // the function up to where it can stop
+	read f = p.funcs[s.f]
+	let head = s.say.out.len
+	var t = Pieces(all: table(f.blocks.len, Stretch()), at: 0)
+	let places = places_of(f)
+	let gen = begin_of(f)
+	for b in f.order:
+		if runs(s.an, s.c, b) and (not gen.within[b] or b == gen.b): try s.say_block(p, places, b, edit t)
+	var l = copy(s.say.out[0..<head])
+	let more = shape(f.order[0], t.all, s.say.out, edit s.texts) else: return s.no("a loop with two ways in")
+	l.add_all(more)
+	s.say.out = take(edit l)

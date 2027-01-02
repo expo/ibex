@@ -1,0 +1,1003 @@
+// What the loop leaves: all instructions that are rare or long, and of the others the cases that the loop doesn't know. Each is done once, and then the loop goes on.
+//
+// `act` does one instruction. It gives BACK, or the value that the function leaves with. Before an instruction puts its answer into a register it reads all the others,
+// as they can be the same, and until then nothing has changed for whoever catches what it throws.
+//
+// **Who holds what.** A register keeps what it has until its own function writes to it, whatever runs meanwhile: so what is read from one is `held by m`. An object that is
+// being made is held here. After a throw nobody lets go: `caught_by` puts the stack where the function has it that goes on.
+use names_of
+use cage
+use heap
+use dict
+use places
+use props
+use ops
+use loop
+use runtime
+use objects
+use elements
+use defining
+use names
+use maps
+use forms
+use fits
+use orders
+use classes
+use calls
+use values
+use private
+use sums
+use literals
+use patterns
+use proxies
+use big as b
+use iter as it
+use promises as pr
+use world as realm
+use asks as k
+use layouts as la
+
+// ---- What is still C
+extern fn ask_handler(m: Cage, at: u32) -> plain u32: quiet             // s_handler with the program's table, which lies outside of the cage
+extern fn ask_note(edit m: Cage, plain place, plain base: u32): quiet    // for training runs: what a value of the program is, whose registers are at `base`
+extern fn ask_noted(edit m: Cage, o, x: u64, plain key: u64, name: u32): quiet  // the same for what a property gets. `key` is HOLE if there is a name
+extern fn ask_noted_fun(edit m: Cage, plain fun, plain base, plain list: u32, x: u64): quiet    // and which function took what along
+extern fn ask_loop(edit m: Cage, plain to, plain base: u32, edit at: u32) -> u64      // whether a compiled program has a faster way from here on: BACK, and `at` says where to go on, or what the function gives
+extern fn ask_made_field(m: Cage, plain at, plain field: u32) -> plain u32: quiet    // one of its fields
+extern fn ask_global(edit m: Cage, plain g: u32) -> u64: quiet          // a variable of the program, or HOLE
+extern fn ask_global_set(edit m: Cage, plain g: u32, x: u64): quiet
+extern fn ask_global_name(m: Cage, plain g: u32) -> u32: quiet
+extern fn ask_cat(edit m: Cage, plain at, plain n: u32) -> u32: quiet   // the texts that lie there, one behind the other
+extern fn ask_class(edit m: Cage, plain c: u32, above: u64, plain base, plain list: u32) -> u64 // above: HOLE if it extends nothing
+extern fn ask_args_cut(edit m: Cage, call_, f, k: u64, plain count: u32, has: bool, plain n, at, plain kind: u32) -> u64: takes at
+extern fn ask_unsupported(edit m: Cage, name: u32): quiet
+
+record State:                                           // struct GState in hand.h: a generator, or an asynchronous function
+	hdr, nregs, fn, pc, state, kind, obj, queue, at, _: u32
+const MADE_ARR = 0                                      // in struct Made
+const MADE_LIT = 2
+const MADE_CELL = 9
+const MADE_RE = 11
+
+// ---- One instruction, and how a function ends
+
+// Does one instruction for the loop, or, if `pc` is odd, looks for who catches what was thrown there. True if the first function has come to its end, with what it gives. `does` puts
+// down where the loop goes on. Each instruction that programs need often has a function of its own, which saves no more registers than it uses.
+inline fn rare(edit m: Cage, edit s: Now, does: fn(edit Cage, u32, u32, u32, u32) -> u64 or Thrown) -> bool:
+	// Each number by itself: what is handed on as a record has to lie in memory from then on, and `s` belongs in registers.
+	let x = done_by(edit m, s.pc, s.base, s.f, s.env, does)
+	s.pc = low(m.h, NOW, 0)
+	s.base = high_of(m.h, NOW, 0)
+	s.f = low(m.h, NOW, 1)
+	s.env = high_of(m.h, NOW, 1)
+	if x == BACK: return false
+	set(edit m.h, NOW, x)
+	return true
+inline fn done_by(edit m: Cage, plain pc, plain base, plain frame, plain env: u32, does: fn(edit Cage, u32, u32, u32, u32) -> u64 or Thrown) -> u64:
+	if pc & 1 != 0: return caught_by(edit m, pc, base, frame, env)
+	here(edit m.h, pc)
+	let x = does(edit m, pc, base, frame, env) else: return caught_by(edit m, pc, base, frame, env)
+	return x if x == BACK else leaving(edit m, frame, env, x)
+// For what only needs its place in the code and the registers. `makes`: it gives what goes into the first register of the instruction. `goes`: it gives nothing. `branches`: whether the program goes there.
+// False if something was thrown, and then `pc` is odd.
+inline fn makes(edit m: Cage, edit s: Now, size: u32, does: fn(edit Cage, u32, u32) -> u64 or Thrown) -> bool:
+	here(edit m.h, s.pc)
+	let x = does(edit m, s.pc, s.base) else: return astray(edit s)
+	set(edit m.h, s.base +% u32(word16(m.h, s.pc +% 2)) *% 8, x)
+	s.pc +%= size
+	return true
+inline fn goes(edit m: Cage, edit s: Now, size: u32, does: fn(edit Cage, u32, u32) or Thrown) -> bool:
+	here(edit m.h, s.pc)
+	does(edit m, s.pc, s.base) else: return astray(edit s)
+	s.pc +%= size
+	return true
+inline fn branches(edit m: Cage, edit s: Now, from, by: u32, does: fn(edit Cage, u32, u32) -> bool or Thrown) -> bool:
+	here(edit m.h, s.pc)
+	let there = does(edit m, s.pc, s.base) else: return astray(edit s)
+	jump(edit s, there, from, by)
+	return true
+inline fn astray(edit s: Now) -> bool:
+	s.pc |= 1
+	return false
+inline fn on_from(edit heap: Heap, s: Now) -> u64:      // the loop goes on there
+	edit now = heap.b[NOW..+16] as Now
+	now = s
+	return BACK
+fn got_far(edit m: Cage, o, k: u64) -> u64:             // o[k], for the loop
+	ships
+	let y = got_any(edit m, o, k) else: UNDEFINED
+	return y
+fn got_any(edit m: Cage, o, k: u64) -> u64 or Thrown:
+	var again = false
+	let key = try key_for(edit m, o, k, edit again)
+	if again:
+		let x = prop_get(edit m, at_of(o), at_of(key), 0)
+		if x < HOLE: return x
+	return try get(edit m, o, key)
+// The key for k, when the short way of the loop has found nothing. again: that is worth another try, as o is an ordinary object, and the name of a text that was only just made is known only now.
+inline fn key_for(edit m: Cage, o, k: u64, edit again: bool) -> u64 or Thrown:
+	let ordinary = is_obj(o) and low(m.h, at_of(o), 0) -% G_OBJ <= G_OTHER - G_OBJ
+	if is_obj(k) and at_of(k) > 1 and low(m.h, at_of(k), 0) < 2 and count_of(m, at_of(k)) > 0 and plain_name(m.h, at_of(k)):
+		let had = prop_atom(m, at_of(k))
+		if had != 0: return text_at(had)
+		again = ordinary
+		return text_at(s_name_far(edit m, at_of(k)))
+	let key = try key_of(edit m, k)
+	again = ordinary and number(k) and is_obj(key) and plain_name(m.h, at_of(key))
+	return key
+// Where the `catch` or `finally` for a place in the code begins, or 0. They are in the order of their ends.
+record Handler: plain from, plain to, plain pc: u32
+pub fn s_handler(handlers: Handler[], plain at: u32) -> plain u32:
+	let pc = (at -% CODE) >> 1
+	var a: u32 = 0
+	var b = handlers.len
+	while a < b:
+		let i = a + (b - a) / 2
+		if handlers[i].to <= pc: a = i + 1
+		else: b = i
+	return CODE +% handlers[a].pc *% 2 if a < handlers.len and handlers[a].from <= pc else 0
+fn caught_by(edit m: Cage, plain pc, plain base, plain frame, plain env: u32) -> u64:
+	ships
+	var s = Now(pc:, base:, f: frame, env:)
+	var at = pc & 0xfffffffe
+	while true:
+		read f = m.h.b[s.f..+64] as Frame
+		edit x = m.h.b[RUN..+248] as Run
+		x.vsp = f.top
+		if x.unwind == 1:                               // nothing in the program catches the others
+			let to = ask_handler(m, at)
+			if to != 0:
+				edit y = m.h.b[RUN..+248] as Run
+				y.unwind = 0
+				s.pc = to
+				return on_from(edit m.h, s)
+		if f.up == 0: return UNDEFINED
+		at = at_of(f.next) -% 2                         // in the call
+		s.base = at_of(f.regs)
+		s.env = f.env
+		s.f = at_of(f.up)
+fn leaving(edit m: Cage, plain at, plain env: u32, gives_: u64) -> u64:
+	ships
+	read f = m.h.b[at..+64] as Frame
+	if f.up == 0: return gives_
+	var x = gives_
+	if f.d & NEWS != 0:
+		if general(m, at_of(f.me)): count_made(edit m, high_of(m.h, env, 0), at_of(f.me))
+		if not is_object(edit m, x): x = f.me
+	edit run = m.h.b[RUN..+248] as Run
+	run.vsp = HEAP | at
+	set(edit m.h, at_of(f.regs) +% (f.d & 0xffff) *% 8, x)
+	return on_from(edit m.h, Now(pc: at_of(f.next), base: at_of(f.regs), f: at_of(f.up), env: f.env))
+
+// ---- Registers, and how an instruction ends
+inline fn nth(heap: Heap, pc, n: u32) -> plain u32: return u32(word16(heap, pc +% 2 +% n *% 2))       // the next numbers of an instruction, behind those in `Ins`
+inline fn reg(m: Cage, base: u32, n: u16) -> u64: return word(m.h, base, u32(n)) held by m
+inline fn reg_at(m: Cage, base, at: u32) -> u64: return word(m.h, base, u32(word16(m.h, at))) held by m  // the register whose number stands there
+inline fn onward(edit m: Cage, s: Now, size: u32) -> u64: return on_from(edit m.h, Now(pc: s.pc +% size, base: s.base, f: s.f, env: s.env))
+inline fn answer(edit m: Cage, s: Now, x: u64, size: u32) -> u64:
+	set(edit m.h, s.base +% u32(word16(m.h, s.pc +% 2)) *% 8, x)
+	return onward(edit m, s, size)
+inline fn branch(edit m: Cage, s: Now, there: bool, from, by: u32) -> u64:
+	var to = s
+	jump(edit to, there, from, by)
+	return on_from(edit m.h, to)
+inline fn made_of(m: Cage, plain at, plain field: u32) -> plain u32: return ask_made_field(m, at, field) if at != 0 and broken(m.h) == 0 else 0
+inline fn maker(m: Cage, plain at: u32) -> plain u64: return c_made_at(m, at) if at != 0 and broken(m.h) == 0 else 0
+inline fn alike(m: Cage, p, q: u64) -> bool:            // p === q
+	let t = same(m.h, m.h.b[TEXTS..+4] as u32, p, q)
+	return t == 1 or t == 2 and strictly(m, p, q)
+
+fn act(edit m: Cage, pc, base, frame, env: u32) -> u64 or Thrown:
+	ships
+	let s = Now(pc:, base:, f: frame, env:)
+	read i = m.h.b[pc..+16] as Ins
+	match i.op:
+		// Properties
+		O_GETI: return fail_none(edit m, reg(m, base, i.b), reg(m, base, i.c), "read")
+		O_DEL:
+			try deleted(edit m, reg(m, base, i.b), name_key(m, long(i, 6)))
+			return answer(edit m, s, truth(true), 10)
+		// Private names
+		O_SETP:
+			try set_private(edit m, reg(m, base, i.a), long(i, 6), long(i, 10), reg(m, base, i.b))
+			return onward(edit m, s, 14)
+		// What is made
+		O_ARGS:
+			read f = m.h.b[frame..+64] as Frame
+			return answer(edit m, s, text_at(args_of(edit m, at_of(f.args), f.n)), 4)
+		O_CLASS:
+			let above = HOLE if i.c == 0xffff else reg(m, base, i.c)
+			let x = ask_class(edit m, u32(i.b), above, base, pc +% 10)
+			if threw(m): return Thrown.Thrown
+			return answer(edit m, s, x, 10 +% u32(i.d) *% 2)
+		// Patterns, and going over things
+		O_STEP:
+			let x = try step_more(edit m, base, i.b, long(i, 6))
+			return answer(edit m, s, x if x != HOLE else UNDEFINED, 10)
+		O_ITREC:
+			let t = try it_sync(edit m, reg(m, base, i.b))
+			return answer(edit m, s, t, 6)
+		O_AITER:
+			let t = try it_async(edit m, reg(m, base, i.b))
+			return answer(edit m, s, t, 6)
+		O_ITSTEP, O_ITFOR:
+			let t = reg(m, base, i.b)
+			let r = led_if(edit m, at_of(t)) held by m
+			let w = what_at(m, r)
+			if w == K_TEXT or w == K_ARR or w == K_ROW or w == K_TA: return answer(edit m, s, reg(m, base, i.c), 8)
+			let x = it_s_it_next(edit m, t) else: return Thrown.Thrown
+			return answer(edit m, s, x, 8)
+		O_ITMORE:
+			let end = it_s_it_done(edit m, reg(m, base, i.b), reg(m, base, i.c))
+			if threw(m): return Thrown.Thrown
+			return answer(edit m, s, truth(not end), 8)
+		O_ITAT:
+			let x = it_s_it_value(edit m, reg(m, base, i.b), reg(m, base, i.c), maker(m, long(i, 8))) else: return Thrown.Thrown
+			return answer(edit m, s, x, 12)
+		O_ITNEXT:
+			let t = reg(m, base, i.b)
+			let at = reg(m, base, i.c)
+			var by: f64 = 1
+			if is_text(m, t) and pair_at(m, at_of(t), plain(js_i32(of_bits(at)))): by = 2
+			return answer(edit m, s, bits(of_bits(at) + by) if number(at) else 0, 8)
+		O_ITRES:
+			let x = reg(m, base, i.a)
+			if not is_object(edit m, x): return fail_at(edit m, "TypeError: Iterator result ", x, " is not an object")
+			return onward(edit m, s, 4)
+		O_MISSING: return answer(edit m, s, truth(reg(m, base, i.b) == HOLE), 6)
+		O_PAIRS: return answer(edit m, s, truth(it_s_plain_pairs(edit m, reg(m, base, i.b))), 6)
+		O_COPYIN:
+			var names: u64[8] = unset                   // the compiler writes this for no more than eight
+			let n = min(u32(i.d), 8)
+			for j in 0..<n: names[j] = reg_at(m, base, pc +% 10 +% j *% 2)
+			let ok = i.d <= 8 and copy_in(edit m, reg(m, base, i.b), reg(m, base, i.c), names[0..<n])
+			return answer(edit m, s, truth(ok), 10 +% u32(i.d) *% 2)
+		O_CHECK: return fail_missing(edit m, reg(m, base, i.a), pc +% 4)
+		// Calls
+		O_APPLY: return try applied(edit m, s)
+		O_SUPERSET:                                     // home key this r cid fixed
+			let above = try super_of(edit m, reg(m, base, i.a), u32(i.e), i.f != 0)
+			with m.hold(above):
+				if above == NULL: return fail_none(edit m, NULL, reg(m, base, i.b), "set")
+				let key = try key_of(edit m, reg(m, base, i.b))
+				with m.hold(key):
+					if not try write_key(edit m, above, key, reg(m, base, i.d), reg(m, base, i.c), 0): return refused(edit m, above, key, reg(m, base, i.c))
+			return onward(edit m, s, 14)
+		O_ARGCUT:
+			let was = m.held()
+			let n = nth(m.h, pc, 8)
+			for j in 0..<n: m.hold(reg_at(m, base, pc +% 20 +% j *% 2))
+			let count = plain(js_i32(of_bits(reg(m, base, i.e))))
+			let x = ask_args_cut(edit m, reg(m, base, i.b), reg(m, base, i.c), reg(m, base, i.d), count, i.f != 0, n -% 1, ref(was), made_of(m, low(m.h, pc +% 14, 0), MADE_ARR))
+			m.drop(was)
+			return answer(edit m, s, try asked(m, x), 20 +% n *% 2)
+		// What a function was called with
+		O_CAP: return answer(edit m, s, captured(m, env, u32(i.b)), 6)
+		O_CAPS:
+			for j in 0..<u32(i.a):
+				let at = pc +% 4 +% j *% 4
+				set(edit m.h, base +% u32(word16(m.h, at)) *% 8, captured(m, env, u32(word16(m.h, at +% 2))))
+			return onward(edit m, s, 4 +% u32(i.a) *% 4)
+		// Variables
+		O_GGET:
+			let x = try variable(edit m, u32(i.b))
+			seen_now(edit m, at_of(x))
+			return answer(edit m, s, x, 6)
+		O_JSEQG, O_JSNEG:
+			let x = try variable(edit m, u32(i.b))
+			seen_now(edit m, at_of(x))
+			return branch(edit m, s, alike(m, reg(m, base, i.a), x) == (i.op == O_JSEQG), 6, long(i, 6))
+		O_CELL:
+			let x = reg(m, base, i.b)
+			var h = made_of(m, long(i, 6), MADE_CELL)
+			if h == 0 or not fits(edit m, x, m.kinds[h].fit): h = G_CELL
+			let r = room(edit m, 16)
+			m.h.b[r..+4] as u32 = h
+			lay_down(edit m.h, u64(r) + 8, m.kinds[h].mem, x)
+			return answer(edit m, s, text_at(r), 10)
+		O_CGET, O_CGETT:
+			let r = at_of(reg(m, base, i.b))
+			if low(m.h, r, 0) == G_GROW: m.h.b[r..+4] as u32 = G_CELL
+			let x = cell_value(m, r)
+			if x == HOLE and i.op == O_CGETT: return too_early(edit m, long(i, 6))
+			seen_now(edit m, at_of(x))
+			return answer(edit m, s, x, 10 if i.op == O_CGETT else 6)
+		O_CSET:
+			cell_put(edit m, at_of(reg(m, base, i.a)), reg(m, base, i.b))
+			return onward(edit m, s, 6)
+		O_CSETT:
+			if cell_value(m, at_of(reg(m, base, i.a))) == HOLE: return too_early(edit m, long(i, 6))
+			cell_put(edit m, at_of(reg(m, base, i.a)), reg(m, base, i.b))
+			return onward(edit m, s, 10)
+		O_SETTHIS:
+			if cell_value(m, at_of(reg(m, base, i.a))) != HOLE: return fail(edit m, "ReferenceError: Super constructor may only be called once")
+			cell_put(edit m, at_of(reg(m, base, i.a)), reg(m, base, i.b))
+			return onward(edit m, s, 6)
+		O_CPEEK:
+			let x = cell_value(m, at_of(reg(m, base, i.b)))
+			if x == HOLE and long(i, 8) != NONE: return too_early(edit m, long(i, 8))
+			set(edit m.h, base +% u32(i.c) *% 8, long_text(m, x))
+			return answer(edit m, s, x, 12)
+		O_NOTE:
+			ask_note(edit m, long(i, 2), base)
+			return onward(edit m, s, 6)
+		O_NOTED:
+			ask_noted(edit m, reg(m, base, i.a), reg(m, base, i.b), HOLE if i.c == 0xffff else reg(m, base, i.c), long(i, 8))
+			return onward(edit m, s, 12)
+		O_NOTEF:                                        // makes a function, as O_FUN does
+			let x = made_function(edit m, s.pc, base)
+			ask_noted_fun(edit m, long(i, 4), base, s.pc +% 10, x)
+			return answer(edit m, s, x, 10 +% u32(i.d) *% 2)
+		O_EARLY: return too_early(edit m, long(i, 4))
+		O_CHECKN: return fail_none(edit m, reg(m, base, i.a), text_at(long(i, 4)), "read")
+		O_RDONLY: return fail(edit m, "TypeError: Assignment to constant variable.")
+		O_GLOBAL:
+			let x = try undeclared(edit m, long(i, 4), long(i, 8), true)
+			return answer(edit m, s, x, 12)
+		O_GPUT:
+			let g = text_at(built(m.h, I_GLOBAL)) held by m
+			let key = text_at(long(i, 4))
+			if not try has(edit m, g, key): return fail_key(edit m, "ReferenceError: ", key, " is not defined")
+			try put(edit m, g, key, reg(m, base, i.a))
+			return onward(edit m, s, 8)
+		// Calculating. The operators count from b_A_SUB, which is 1, and those with a constant leave out `**`
+		O_SUB, O_MUL, O_DIV, O_MOD, O_POW, O_AND, O_OR, O_XOR, O_SHL, O_SHR, O_USHR:
+			let x = try calculate(edit m, u32(i.op) -% O_SUB +% 1, reg(m, base, i.b), reg(m, base, i.c))
+			return answer(edit m, s, x, 8)
+		O_SUBK, O_MULK, O_DIVK, O_MODK, O_ANDK, O_ORK, O_XORK, O_SHLK, O_SHRK, O_USHRK:
+			let x = try calculate(edit m, u32(i.op) -% O_SUBK +% (1 if i.op < O_ANDK else 2), reg(m, base, i.b), word(m.h, long(i, 6), 0) held by m)
+			return answer(edit m, s, x, 10)
+		O_PLUS:
+			let x = try number_of(edit m, reg(m, base, i.b))
+			return answer(edit m, s, bits(x), 6)
+		O_NUMERIC:
+			let x = try numeric(edit m, reg(m, base, i.b))
+			return answer(edit m, s, x, 6)
+		O_NOT: return answer(edit m, s, truth(not counts(m, reg(m, base, i.b))), 6)
+		O_JT, O_JF: return branch(edit m, s, counts(m, reg(m, base, i.a)) == (i.op == O_JT), 4, long(i, 4))
+		O_SEQ, O_SNE: return answer(edit m, s, truth(alike(m, reg(m, base, i.b), reg(m, base, i.c)) == (i.op == O_SEQ)), 8)
+		O_LT, O_LE, O_GT, O_GE:
+			let yes = try ordered(edit m, u32(i.op) -% O_LT, reg(m, base, i.b), reg(m, base, i.c))
+			return answer(edit m, s, truth(yes), 8)
+		// Where it goes on
+		O_THROW: return throw(edit m, reg(m, base, i.a))
+		O_CAUGHT: return answer(edit m, s, caught(edit m), 4)
+		O_NOP: return onward(edit m, s, 2)
+		O_LOOP, O_LOOPL, O_LOOPX: return try turned(edit m, s, pc +% long(i, 2))
+		O_AWAIT:                                        // at the top of the program. In a function the loop does it
+			let x = try pr_s_await_here(edit m, reg(m, base, i.b))
+			return answer(edit m, s, try asked(m, x), 6)
+		O_UNSUP:
+			ask_unsupported(edit m, long(i, 2))
+			return Thrown.Thrown
+		_: return lacks(edit m, "an instruction")       // the loop does all others itself
+
+// ---- One function for each of the usual ones, for what the loop doesn't know of them
+fn get_length(edit m: Cage, pc, base: u32) -> u64 or Thrown:
+	ships
+	read i = m.h.b[pc..+16] as Ins
+	let o = reg(m, base, i.b)
+	if thing(o): learn(edit m, at_of(o), T_length)
+	return try read_key(edit m, o, LENGTH, o, 0)
+fn delete_at(edit m: Cage, pc, base: u32) -> u64 or Thrown:
+	ships
+	read i = m.h.b[pc..+16] as Ins
+	let o = try object(edit m, reg(m, base, i.b))
+	with m.hold(o): try deleted(edit m, o, try key_of(edit m, reg(m, base, i.c)))
+	return truth(true)
+fn has_key(edit m: Cage, pc, base: u32) -> u64 or Thrown:
+	ships
+	read i = m.h.b[pc..+16] as Ins
+	let o = reg(m, base, i.c)
+	if not is_object(edit m, o): return fail_in(edit m, reg(m, base, i.b), o)
+	let key = try key_of(edit m, reg(m, base, i.b))
+	let yes = try has(edit m, o, key)
+	return truth(yes)
+fn as_key(edit m: Cage, pc, base: u32) -> u64 or Thrown:
+	ships
+	read i = m.h.b[pc..+16] as Ins
+	let x = reg(m, base, i.b)
+	return try key_of(edit m, text_at(try to_text(edit m, x)) if nothing(x) else x)
+fn mark_brand(edit m: Cage, pc, base: u32) or Thrown:
+	ships
+	read i = m.h.b[pc..+16] as Ins
+	try brand(edit m, reg(m, base, i.a), reg(m, base, i.b), long(i, 6))
+fn sees_private(edit m: Cage, pc, base: u32) -> u64 or Thrown:
+	ships
+	read i = m.h.b[pc..+16] as Ins
+	let o = reg(m, base, i.b)
+	if not is_object(edit m, o): return fail_key_at(edit m, "TypeError: Cannot use 'in' operator to search for '", text_at(long(i, 6)), "' in ", o, "")
+	return truth(has_private(edit m, o, long(i, 10)))
+fn give_strings(edit m: Cage, pc, base: u32) -> u64 or Thrown:    // for a tagged template
+	ships
+	read i = m.h.b[pc..+16] as Ins
+	return try template(edit m, long(i, 4))
+fn new_regexp(edit m: Cage, pc, base: u32) -> u64 or Thrown:
+	ships
+	read i = m.h.b[pc..+16] as Ins
+	var r = made_of(m, long(i, 12), MADE_RE)
+	if r == 0: r = written_regexp(edit m, long(i, 4), long(i, 8))
+	if threw(m): return Thrown.Thrown
+	return text_at(r)
+fn take_list(edit m: Cage, pc, base: u32) -> u64 or Thrown:
+	ships
+	read i = m.h.b[pc..+16] as Ins
+	let x = reg(m, base, i.b)
+	return try taken(edit m, x, long(i, 10))
+fn go_over(edit m: Cage, pc, base: u32) -> u64 or Thrown:
+	ships
+	read i = m.h.b[pc..+16] as Ins
+	let x = reg(m, base, i.b)
+	return try step_over(edit m, x)
+fn take_rest(edit m: Cage, pc, base: u32) -> u64 or Thrown:
+	ships
+	read i = m.h.b[pc..+16] as Ins
+	let l = try step_rest(edit m, base, i.b, long(i, 6))
+	return text_at(l)
+fn open_(edit m: Cage, pc, base: u32) -> u64 or Thrown:
+	ships
+	read i = m.h.b[pc..+16] as Ins
+	let x = reg(m, base, i.b)
+	let t = it_s_it_open(edit m, x) else: return Thrown.Thrown
+	return t
+fn close_(edit m: Cage, pc, base: u32) or Thrown:
+	ships
+	read i = m.h.b[pc..+16] as Ins
+	it_s_it_close(edit m, reg(m, base, i.a), i.b != 0)
+	if threw(m): return Thrown.Thrown
+fn call_iterator(edit m: Cage, pc, base: u32) -> u64 or Thrown:
+	ships
+	read i = m.h.b[pc..+16] as Ins
+	return try s_it_call(edit m, reg(m, base, i.b), u32(i.c), reg(m, base, i.d))
+fn list_names(edit m: Cage, pc, base: u32) -> u64 or Thrown:
+	ships
+	read i = m.h.b[pc..+16] as Ins
+	let l = try names_in(edit m, reg(m, base, i.b))
+	return text_at(as_kind(edit m, l, made_of(m, long(i, 6), MADE_ARR)))
+fn still_there(edit m: Cage, pc, base: u32) -> u64 or Thrown:
+	ships
+	read i = m.h.b[pc..+16] as Ins
+	let key = (try known_key(edit m, reg(m, base, i.c))) held by m
+	let yes = try still(edit m, reg(m, base, i.b), key)
+	return truth(yes)
+fn call_(edit m: Cage, pc, base, frame, env: u32) -> u64 or Thrown:
+	ships
+	let s = Now(pc:, base:, f: frame, env:)
+	read i = m.h.b[pc..+16] as Ins
+	return try called(edit m, s, reg(m, base, i.b), reg(m, base, i.c), long(i, 8), pc +% 14, true)
+fn call_spread(edit m: Cage, pc, base, frame, env: u32) -> u64 or Thrown:
+	ships
+	let s = Now(pc:, base:, f: frame, env:)
+	read i = m.h.b[pc..+16] as Ins
+	return try called(edit m, s, reg(m, base, i.b), reg(m, base, i.c), long(i, 8), pc +% 14, false)
+fn call_plain(edit m: Cage, pc, base, frame, env: u32) -> u64 or Thrown:
+	ships
+	let s = Now(pc:, base:, f: frame, env:)
+	read i = m.h.b[pc..+16] as Ins
+	return try called(edit m, s, reg(m, base, i.b), UNDEFINED, long(i, 6), pc +% 12, true)
+fn get_super(edit m: Cage, pc, base: u32) -> u64 or Thrown:  // d home key this cid fixed
+	ships
+	read i = m.h.b[pc..+16] as Ins
+	let above = try super_of(edit m, reg(m, base, i.b), u32(i.e), i.f != 0)
+	with m.hold(above):
+		if above == NULL: return fail_none(edit m, NULL, reg(m, base, i.c), "read")
+		return try read_key(edit m, above, try key_of(edit m, reg(m, base, i.c)), reg(m, base, i.d), 0)
+fn resolve_(edit m: Cage, pc, base: u32) -> u64 or Thrown:  // Promise.resolve(x), of which only the value counts
+	ships
+	read i = m.h.b[pc..+16] as Ins
+	let x = reg(m, base, i.d)
+	let f = reg(m, base, i.b)
+	if pr_s_k_settled(edit m, f, reg(m, base, i.c), x): return x
+	if not callable(m, f): return fail(edit m, "TypeError: Promise.resolve is not a function")
+	with m.hold(x):
+		return try call_at(edit m, f, reg(m, base, i.c), ref(m.held()) -% 8, u32(i.e))
+fn put_global(edit m: Cage, pc, base: u32) or Thrown:
+	ships
+	read i = m.h.b[pc..+16] as Ins
+	if i.op == O_GSETT:
+		let _ = try variable(edit m, u32(i.a))
+	ask_global_set(edit m, u32(i.a), reg(m, base, i.b))
+fn peek_global(edit m: Cage, pc, base: u32) -> u64 or Thrown:
+	ships
+	read i = m.h.b[pc..+16] as Ins
+	let g = u32(i.b)
+	var x = (word(m.h, GLOBALS, g) if broken(m.h) != 0 else ask_global(edit m, g)) held by m
+	if x == HOLE and broken(m.h) != 0: x = grown_in(m, g) held by m
+	if x == HOLE: return too_early(edit m, ask_global_name(m, g))
+	set(edit m.h, base +% u32(i.c) *% 8, long_text(m, x))
+	return x
+fn type_undeclared(edit m: Cage, pc, base: u32) -> u64 or Thrown:
+	ships
+	read i = m.h.b[pc..+16] as Ins
+	let x = try undeclared(edit m, long(i, 4), 0, false)
+	return text_at(s_type_of(m, x))
+fn add_one(edit m: Cage, pc, base: u32) -> u64 or Thrown:
+	ships
+	read i = m.h.b[pc..+16] as Ins
+	let x = try numeric(edit m, reg(m, base, i.b))
+	read by = i.c as i16
+	if number(x):
+		let y = of_bits(x)
+		return bits(y + f64(by) if i.op == O_INC else -y if i.op == O_NEG else f64(signed(plain(js_i32(y)) ^ 0xffffffff)))
+	let y = b_s_big_op(edit m, 0, x, b_s_big_from_i64(edit m, i64(by))) if i.op == O_INC else b_s_big_op(edit m, 1, b_s_big_from_i64(edit m, 0 if i.op == O_NEG else -1), x)
+	return try asked(m, y)
+fn jump_same(edit m: Cage, pc, base: u32) -> bool or Thrown:
+	ships
+	read i = m.h.b[pc..+16] as Ins
+	return alike(m, reg(m, base, i.a), reg(m, base, i.b)) == (i.op == O_JSEQ)
+fn jump_same_k(edit m: Cage, pc, base: u32) -> bool or Thrown:
+	ships
+	read i = m.h.b[pc..+16] as Ins
+	return alike(m, reg(m, base, i.a), word(m.h, long(i, 4), 0)) == (i.op == O_JSEQK)
+fn equal_loosely(edit m: Cage, pc, base: u32) -> u64 or Thrown:
+	ships
+	read i = m.h.b[pc..+16] as Ins
+	let yes = try loosely(edit m, reg(m, base, i.b), reg(m, base, i.c))
+	return truth(yes == (i.op == O_EQ))
+fn jump_ordered(edit m: Cage, pc, base: u32) -> bool or Thrown:
+	ships
+	read i = m.h.b[pc..+16] as Ins
+	let n = u32(i.op) -% O_JLT                          // of each four the second has something on the right that stands in the program, and the third goes there if it doesn't hold
+	let yes = try ordered(edit m, n >> 2, reg(m, base, i.a), reg(m, base, i.b))
+	return yes == (n & 2 == 0)
+fn jump_ordered_k(edit m: Cage, pc, base: u32) -> bool or Thrown:
+	ships
+	read i = m.h.b[pc..+16] as Ins
+	let n = u32(i.op) -% O_JLT
+	let yes = try ordered(edit m, n >> 2, reg(m, base, i.a), word(m.h, long(i, 4), 0) held by m)
+	return yes == (n & 2 == 0)
+fn give(edit m: Cage, pc, base, frame, env: u32) -> u64 or Thrown:    // the function ends
+	ships
+	read i = m.h.b[pc..+16] as Ins
+	return reg(m, base, i.a) if i.op == O_RET else word(m.h, long(i, 2), 0)
+fn is_one_of(edit m: Cage, pc, base: u32) -> u64 or Thrown:
+	ships
+	read i = m.h.b[pc..+16] as Ins
+	let known = k_s_q_inst(edit m, reg(m, base, i.b), reg(m, base, i.c))
+	return known if known != HOLE else truth(try is_instance(edit m, reg(m, base, i.b), reg(m, base, i.c)))
+
+// ---- Properties by name
+
+fn learn(edit m: Cage, r, name: u32):                   // for all places together, if they don't know it yet
+	let h = low(m.h, r, 0)
+	if h < 2 or h == G_ARR or m.kinds[h].form == FORMED or bare_off(h) != 0 and h != G_RE:
+		read e = m.h.b[MEGA +% (((name >> 3) +% h *% 181) & 8191) *% 32..+32] as Shared
+		if e.hdr != h or e.name != name or e.slot == NONE and e.epoch != epoch(m.h) and (e.absent != 2 or e.off != epoch(m.h)): remember(edit m, r, name)
+fn get_name(edit m: Cage, pc, base: u32) -> u64 or Thrown:       // d r name name cache cache
+	ships
+	read i = m.h.b[pc..+16] as Ins
+	let o = reg(m, base, i.b)
+	let name = long(i, 6) held by m
+	let place = long(i, 10)
+	if hides(m, text_at(name)):
+		return try read_private(edit m, o, text_at(name), place)
+	if not thing(o):
+		return try read_key(edit m, o, name_key(m, name), o, 0)
+	let r = at_of(o)
+	let plain h = low(m.h, r, 0)
+	read c = m.h.b[place..+24] as Place
+	if h == c.hdr and h >= KIND0:                       // of a compiled program, whose values don't all lie there as they are
+		if c.at & 3 == 1 and c.epoch == epoch(m.h): return c.val
+		if c.at & 3 == 0:
+			let t = slot_at(m, c.at >> 2)
+			let x = slot_value(m.h, r, t)
+			if has_slot(m.h, r, t, x): return x
+	learn(edit m, r, name)
+	let x = try read_key(edit m, o, name_key(m, name), o, place)
+	if h < 2 or h == G_ARR or m.kinds[h].form == FORMED or bare_off(h) != 0: note_place(edit m, place, h)
+	return x
+fn note_place(edit m: Cage, plain place, plain h: u32): // from now on the loop finds it there by itself
+	edit c = m.h.b[place..+24] as Place
+	if c.hdr != h: return
+	if c.at & 3 == 0: c.at = la_slot_there(m.h, c.at >> 2).off <<% 2 | 2
+	else if c.at == 1: c.at = bare_off(h) << 2 | 3
+fn set_name(edit m: Cage, pc, base: u32) or Thrown:       // r r name name cache cache
+	ships
+	read i = m.h.b[pc..+16] as Ins
+	let o = reg(m, base, i.a)
+	let x = reg(m, base, i.b)
+	let name = long(i, 6) held by m
+	let place = long(i, 10)
+	if hides(m, text_at(name)):
+		try write_private(edit m, o, text_at(name), x, place)
+		return
+	if thing(o) and low(m.h, at_of(o), 0) >= KIND0:
+		let r = at_of(o)
+		let plain h = low(m.h, r, 0)
+		let k = m.kinds[h]
+		if k.what == K_REC:
+			read c = m.h.b[place..+24] as Place
+			let t = spot(edit m, h, text_at(name)) if h != c.hdr or c.at & 3 != 0 else Spot(at: c.at >> 2, slot: slot_at(m, c.at >> 2))
+			if t.at != NONE and t.slot.absent & 4 == 0 and slot_takes(edit m, k.mine, t.slot, x) and (m.h.b[realm_WAYS +% it_ABOVE] == 0 or has_slot(m.h, r, t.slot, slot_value(m.h, r, t.slot))):
+				slot_put(edit m, r, t.slot, x)
+				edit new = m.h.b[place..+24] as Place
+				new.hdr = h
+				new.at = t.slot.off <<% 2 | 2 if k.form == FORMED else t.at <<% 2
+				return
+		if k.form == FORMED and s_form_set(edit m, r, name, x, place):
+			remember(edit m, r, name)
+			return
+	try put_strictly(edit m, o, name_key(m, name), x, place)
+fn set_element(edit m: Cage, pc, base: u32) or Thrown:    // r r r
+	ships
+	read i = m.h.b[pc..+16] as Ins
+	let o = reg(m, base, i.a)
+	let k = reg(m, base, i.b)
+	let x = reg(m, base, i.c)
+	if thing(o) and number(k):
+		let r = at_of(o)
+		let plain h = low(m.h, r, 0)
+		let n = place_in(k)
+		if h == G_ARR and n == high_of(m.h, r, 0) and behind(m.h) == 0 and n != NONE:
+			let _ = list_push(edit m, r, x)
+			return
+		let t = m.kinds[h].sub
+		if number(x) and m.kinds[h].what == K_TA and not holds_big(t):
+			if n < high_of(m.h, r, 0): typed_put(edit m, t, low(m.h, r, 1), n, x)
+			return
+	if nothing(o): return fail_none(edit m, o, k, "set")
+	var again = false
+	let key = try key_for(edit m, o, k, edit again)
+	if again and prop_set(edit m, at_of(o), at_of(key), 0, x): return
+	try put(edit m, o, key, x)
+fn define_name(edit m: Cage, pc, base: u32) or Thrown:    // r i name name r, or r i r _ r with a key. What is defined is a field of a class, or a part of a literal
+	ships
+	read i = m.h.b[pc..+16] as Ins
+	let o = reg(m, base, i.a)
+	let x = reg(m, base, i.e)
+	let key = (reg(m, base, i.c) if i.b != 0 else text_at(long(i, 6))) held by m
+	if hides(m, key): try add_private(edit m, o, key, x, 1)
+	else if i.b != 0 or not thing(o) or m.kinds[head(m, at_of(o))].form != FORMED or not form_def(edit m, at_of(o), at_of(key), x):
+		try create_strictly(edit m, o, key if i.b != 0 else name_key(m, at_of(key)), x)
+fn deleted(edit m: Cage, x, key: u64) or Thrown:
+	ships
+	let o = (try object(edit m, x)) held by x           // x itself, or something new that asks nobody when it loses a property
+	if try remove(edit m, o, key): return
+	let r = body(edit m, o)
+	if what_at(m, r) == K_PROXY and trap_refused(edit m, key): return Thrown.Thrown
+	let whose = text_at(behind_all(m, r)) if r != 0 else o
+	return fail_key_at(edit m, "TypeError: Cannot delete property '", key, "' of ", whose, "")
+fn undeclared(edit m: Cage, name, plain place: u32, must: bool) -> u64 or Thrown:    // a variable that the program doesn't declare: a property of the global object
+	ships
+	let key = text_at(name)
+	let g = text_at(built(m.h, I_GLOBAL)) held by m
+	let r = body(edit m, g)
+	let at = prop_find(m, r, key)
+	if at >= 0:
+		if place != 0: m.h.b[place +% 4..+4] as u32 = u32(at)
+	else if not try has(edit m, g, key):
+		return fail_key(edit m, "ReferenceError: ", key, " is not defined") if must else UNDEFINED
+	return try read_key(edit m, g, key, g, 0)
+fn super_of(edit m: Cage, home: u64, plain c: u32, fixed: bool) -> u64 or Thrown:    // what `super` stands for in a method, or null: what is above the object that the method belongs to
+	let r = body(edit m, home)
+	let above = above_of(edit m, r) if r != 0 else 0
+	let x = (text_at(above) if above != 0 else NULL) if r != 0 else s_super_of(edit m, UNDEFINED, c, fixed)
+	return NULL if x == UNDEFINED else x
+
+// ---- What goes wrong with undefined and null
+
+fn key_told(edit m: Cage, k: u64) -> u64:               // for a message. No object is asked for its name
+	if is_object(edit m, k): return text_at(EMPTY)
+	let key = key_of(edit m, k) else: return text_at(EMPTY)
+	return key
+fn fail_none(edit m: Cage, x, k: u64, how: u8[]) -> Thrown:    // how: "read" or "set"
+	ships
+	let key = key_told(edit m, k)
+	if how.len == 3: return fail_key(edit m, "TypeError: Cannot set properties of null (setting '" if x == NULL else "TypeError: Cannot set properties of undefined (setting '", key, "')")
+	return fail_key(edit m, "TypeError: Cannot read properties of null (reading '" if x == NULL else "TypeError: Cannot read properties of undefined (reading '", key, "')")
+fn fail_missing(edit m: Cage, x: u64, next: u32) -> Thrown:    // next: the instruction that would have used it
+	ships
+	let op = m.h.b[next]
+	if op == O_GET: return fail_none(edit m, x, text_at(low(m.h, next +% 6, 0)), "read")
+	if op == O_ITOPEN or op == O_STEPOVER or op == O_TAKE: return fail(edit m, "TypeError: null is not iterable" if x == NULL else "TypeError: undefined is not iterable")
+	return fail(edit m, "TypeError: Cannot read properties of null" if x == NULL else "TypeError: Cannot read properties of undefined")
+fn fail_in(edit m: Cage, k, o: u64) -> Thrown:
+	ships
+	let key = key_told(edit m, k)
+	return fail_key_at(edit m, "TypeError: Cannot use 'in' operator to search for '", key, "' in ", o, "")
+fn too_early(edit m: Cage, name: u32) -> Thrown:
+	ships
+	if name == NONE: return fail(edit m, "ReferenceError: Must call super constructor in derived class before accessing 'this' or returning from derived constructor")
+	return fail_key(edit m, "ReferenceError: Cannot access '", text_at(name), "' before initialization")
+
+// ---- Variables. One lies in GLOBALS, or in a cell if a closure has it. Text that only the variable holds can grow in place
+
+fn variable(edit m: Cage, plain g: u32) -> u64 or Thrown:
+	let x = ask_global(edit m, g) held by m
+	if x == HOLE: return too_early(edit m, ask_global_name(m, g))
+	return x
+inline fn cell_value(m: Cage, r: u32) -> u64:           // or HOLE
+	read k = m.kinds[low(m.h, r, 0)]
+	return stored(m.h, r +% 8, k.mem, k.known) held by m
+fn cell_put(edit m: Cage, r: u32, x: u64):
+	let h = low(m.h, r, 0)
+	if h == G_GROW: m.h.b[r..+4] as u32 = G_CELL
+	else if h != G_CELL and not takes(edit m, m.kinds[h].mine, x, m.kinds[h].fit):
+		let _ = loosened(edit m, r)
+	lay_down(edit m.h, u64(r) + 8, m.kinds[low(m.h, r, 0)].mem, x)
+inline fn long_text(m: Cage, x: u64) -> u64: return bits(f64(count_of(m, at_of(x)))) if is_text(m, x) else UNDEFINED
+// p + q for a variable that held p and gets the sum. `len`: how long p was when it was read, because q can have put more behind it since then. `own`: only the variable holds p.
+// `more`: whether there is room for more behind the sum, which only the variable holds then.
+fn joined(edit m: Cage, p, len, q: u64, own: bool, edit more: bool) -> u64 or Thrown:
+	more = false
+	if number(p) and number(q): return bits(of_bits(p) + of_bits(q))
+	if not is_text(m, p):
+		return try added(edit m, p, q)
+	let object_ = is_object(edit m, q)
+	let add = 0 if object_ else try to_text(edit m, q)  // which isn't asked, so nothing runs
+	let whole = of_bits(len) == f64(count_of(m, at_of(p)))
+	let t = at_of(p) if whole else part_of(edit m, at_of(p), 0, plain(js_i32(of_bits(len))))
+	if object_:
+		return try added(edit m, text_at(t), q)
+	let all = ask_grow(edit m, t, add, own and whole)
+	more = has_room(m, all)                             // for the next one behind it
+	return text_at(all)
+inline fn grown_in(m: Cage, plain g: u32) -> u64:       // a text in there that nothing else has, or HOLE
+	let x = word(m.h, m.kept.realm.grown, g)
+	return x if x != 0 else HOLE
+fn join_variable(edit m: Cage, pc, base: u32) or Thrown:  // g r r r: the variable, what it held, how long that was, and what is added
+	ships
+	read i = m.h.b[pc..+16] as Ins
+	let g = u32(i.a)
+	let p = reg(m, base, i.b)
+	let own = broken(m.h) != 0 and word(m.h, GLOBALS, g) == HOLE and grown_in(m, g) == p
+	if broken(m.h) != 0:
+		let _ = ask_global(edit m, g)
+	var more = false
+	let x = try joined(edit m, p, reg(m, base, i.c), reg(m, base, i.d), own, edit more)
+	if more and broken(m.h) != 0 and (own or x != p):
+		m.h.b[u64(GLOBALS) + u64(g) * 8..+8] as u64 = HOLE
+		m.h.b[u64(m.kept.realm.grown) + u64(g) * 8..+8] as u64 = x
+	else: ask_global_set(edit m, g, x)
+fn join_cell(edit m: Cage, pc, base: u32) or Thrown:      // the same for a cell
+	ships
+	read i = m.h.b[pc..+16] as Ins
+	let r = at_of(reg(m, base, i.a))
+	let p = reg(m, base, i.b)
+	let own = low(m.h, r, 0) == G_GROW and word(m.h, r, 1) == p
+	if low(m.h, r, 0) == G_GROW: m.h.b[r..+4] as u32 = G_CELL
+	var more = false
+	let x = try joined(edit m, p, reg(m, base, i.c), reg(m, base, i.d), own, edit more)
+	cell_put(edit m, r, x)
+	if more and low(m.h, r, 0) == G_CELL and (own or x != p): m.h.b[r..+4] as u32 = G_GROW
+
+// ---- Calls
+
+fn spread_on(edit m: Cage, x: u64, plain made: u64) or Thrown: // puts all that it gives on the stack of what is held, where arguments lie
+	ships
+	let t = it_s_list_of(edit m, x, made) held by m     // a new list, or x itself, if it is a list and nobody but us has a say in it
+	if threw(m): return Thrown.Thrown
+	var plain j = 0
+	while j < count_of(m, t):
+		read run = m.h.b[RUN..+248] as Run
+		if at_of(run.vsp) >= at_of(run.vs_end): return fail(edit m, "RangeError: Maximum call stack size exceeded")
+		var y = element_here(m, t, j) held by m
+		if y == HOLE: y = try get(edit m, text_at(t), index(j)) held by m
+		m.hold(y)
+		j += 1
+fn arguments_on(edit m: Cage, base: u32, plain list: u32, plain made: u64) -> plain u32 or Thrown:       // how many there are. list: how many registers, and which. One with the highest bit is spread
+	let was = m.held()
+	for j in 0..<u32(word16(m.h, list)):
+		let r = word16(m.h, list +% 2 +% j *% 2)
+		if r & 0x8000 != 0: try spread_on(edit m, reg(m, base, r & 0x7fff), made)
+		else: m.hold(reg(m, base, r))
+	return u32(m.held() -% was) >> 3
+fn goes_in(edit m: Cage, s: Now, to, plain list, plain d: u32, plain k: u16, me: u64) -> u64 or Thrown: // the same as in the loop, after a look at the fuel and the memory
+	if not unhurried(edit m.h) and not more_fuel(edit m, high_of(m.h, to, 0)): return Thrown.Thrown
+	with m.hold(me): collects(edit m)
+	var t = s
+	if enter_as(edit m.h, edit t, to, list, d, k, me, 0, true): return on_from(edit m.h, t)
+	return fail(edit m, "RangeError: Maximum call stack size exceeded")
+fn called(edit m: Cage, s: Now, f, me: u64, plain made, plain list: u32, single: bool) -> u64 or Thrown:       // list: the registers. single: none of them is spread
+	let k = word16(m.h, list -% 2)
+	if single and thing(f) and low(m.h, at_of(f), 0) == G_FUNC and fn_at(m, high_of(m.h, at_of(f), 0)).sort & S_CLASS == 0:
+		return try goes_in(edit m, s, at_of(f), list, nth(m.h, s.pc, 0), k, me)
+	let was = m.held()
+	let by = maker(m, made)
+	let n = try arguments_on(edit m, s.base, list -% 2, by)
+	let x = call_it(edit m, f, me, HEAP | ref(was), n, by)
+	m.drop(was)
+	return answer(edit m, s, try asked(m, x), list +% u32(k) *% 2 -% s.pc)
+fn applied(edit m: Cage, s: Now) -> u64 or Thrown:        // f.apply(x, arguments), where a list stands for those
+	ships
+	read i = m.h.b[s.pc..+16] as Ins
+	let f = reg(m, s.base, i.b)
+	let list = s.pc +% 14
+	if thing(f) and low(m.h, at_of(f), 0) == G_NATIVE and low(m.h, at_of(f), 3) == NF_APPLY:
+		if not enter_via(edit m.h, s.pc, s.base, s.f, s.env, list, i.a, i.f, NF_APPLY, reg(m, s.base, i.c)): return try called(edit m, s, f, reg(m, s.base, i.c), long(i, 8), list, true)
+		return BACK
+	let was = m.held()
+	let d = args_of_list(edit m, body(edit m, reg_at(m, s.base, list +% 2)) held by m)
+	if threw(m): return Thrown.Thrown
+	m.hold(reg_at(m, s.base, list))
+	m.hold(text_at(d))
+	let x = call_it(edit m, f, reg(m, s.base, i.c), HEAP | ref(was), 2, 0)
+	m.drop(was)
+	return answer(edit m, s, try asked(m, x), 14 +% u32(i.f) *% 2)
+fn made_new(edit m: Cage, pc, base, frame, env: u32) -> u64 or Thrown:       // d f made made k registers…
+	ships
+	let s = Now(pc:, base:, f: frame, env:)
+	read i = m.h.b[pc..+16] as Ins
+	let f = reg(m, base, i.b)
+	if i.op == O_NEWA and thing(f) and low(m.h, at_of(f), 0) == G_FUNC and fn_at(m, high_of(m.h, at_of(f), 0)).sort & S_NOT_NEW == 0:
+		let me = begins(edit m, at_of(f))
+		if threw(m): return Thrown.Thrown
+		return try goes_in(edit m, s, at_of(f), pc +% 12, u32(i.a) | NEWS, i.e, me)
+	let was = m.held()
+	let by = maker(m, long(i, 6))
+	let n = try arguments_on(edit m, base, pc +% 10, by)
+	let x = try make(edit m, f, f, HEAP | ref(was), n, by)
+	m.drop(was)
+	return answer(edit m, s, x, 12 +% u32(i.e) *% 2)
+// d this newt active cid how made made n registers… how: 1 if the constructor itself does it, 2 if it passes on all it got. An error that this makes gets the line of `new`.
+fn super_call(edit m: Cage, pc, base, frame, env: u32) -> u64 or Thrown:
+	ships
+	let s = Now(pc:, base:, f: frame, env:)
+	read i = m.h.b[pc..+16] as Ins
+	read f = m.h.b[frame..+64] as Frame
+	let itself_ = i.f & 1 != 0
+	let k = nth(m.h, pc, 8)
+	let me = reg(m, base, i.b)
+	let was = m.held()
+	let by = maker(m, low(m.h, pc +% 14, 0))
+	let all = i.f & 2 != 0 and f.args != 0
+	let n = u32(f.n) if all else try arguments_on(edit m, base, pc +% 18, by)
+	if itself_:
+		edit x = m.h.b[RUN..+248] as Run
+		x.pc = f.from
+	let x = try s_super_call(edit m, me, reg(m, base, i.c), reg(m, base, i.d), u32(i.e), HEAP | (at_of(f.args) if all else ref(was)), n, by)
+	m.drop(was)
+	if itself_:                                         // in front of the registers is `this`
+		if not made_before(edit m, me, u32(i.e)) and word(m.h, base -% 8, 0) != HOLE: return fail(edit m, "ReferenceError: Super constructor may only be called once")
+		set(edit m.h, base -% 8, x)
+	return answer(edit m, s, x, 20 +% k *% 2)
+
+inline fn itself(m: Cage, env: u32) -> u64:             // the function that runs, as the program knows it
+	let was = low(m.h, env, 2) if low(m.h, env, 0) == G_FUNC else 0
+	return text_at(was if was != 0 else env) held by m
+inline fn captured(m: Cage, env, n: u32) -> u64:
+	if low(m.h, env, 0) == G_FUNC: return word(m.h, env, 3 +% n)
+	return slot_value(m.h, env, slot_at(m, m.kinds[low(m.h, env, 0)].slots +% n))
+fn entry_value(m: Cage, frame, env: u32, what: u16) -> u64:    // what a function knows of its call: 0 itself, 1 the object that `super` begins at, 2 `new.target`
+	ships
+	read f = m.h.b[frame..+64] as Frame
+	if what == 2: return new_target(m) if f.up == 0 else text_at(env) if f.d & NEWS != 0 else UNDEFINED
+	if env == 0: return UNDEFINED
+	if what == 0: return itself(m, env)
+	return text_at(high_of(m.h, env, 1)) if low(m.h, env, 0) == G_FUNC and high_of(m.h, env, 1) != 0 else UNDEFINED
+fn argument_at(edit m: Cage, pc, base: u32) -> u64 or Thrown:    // d k n registers…: `arguments[k]`, where the last register has a list of those that have none
+	ships
+	read i = m.h.b[pc..+16] as Ins
+	let k = reg(m, base, i.b)
+	let own = u32(i.c) -% 1
+	var x = UNDEFINED
+	var at = place_in(k) if number(k) else NONE
+	if not number(k):
+		let key = try key_of(edit m, k)
+		if is_index(key): at = at_of(key)
+	if at < own: x = reg_at(m, base, pc +% 8 +% at *% 2)
+	else if at != NONE:
+		let l = body(edit m, reg_at(m, base, pc +% 8 +% own *% 2)) held by m
+		if at -% own < list_long_as(m, l): x = element_here(m, l, at -% own)
+	return x
+
+// What `arguments` is
+fn args_of(edit m: Cage, plain at, plain n: u32) -> u32:
+	quiet
+	let d = s_obj_new(edit m, G_ARGS, built(m.h, I_OBJECT), n +% 3)
+	for j in 0..<n: prop_add(edit m, d, index(j), word(m.h, at, j))
+	prop_add(edit m, d, LENGTH | flag(F_HID), bits(f64(n)))
+	prop_add(edit m, d, symbol(m, SY_ITERATOR) | flag(F_HID), text_at(built(m.h, I_FARRAYVALUES)))
+	prop_add(edit m, d, text_at(T_callee) | flag(F_HID | F_FIX | F_ACC), text_at(built(m.h, I_PTHROWER)))
+	return d
+pub fn s_args_new(edit m: Cage, plain at, plain n: u32) -> u32: return args_of(edit m, at, n)
+fn args_of_list(edit m: Cage, l: u32) -> u32:
+	quiet
+	let n = list_long_as(m, l)
+	read run = m.h.b[RUN..+248] as Run
+	let at = at_of(run.vsp)
+	if u64(at) + u64(n) * 8 > run.vs_end & LOW:
+		let _ = fail(edit m, "RangeError: Maximum call stack size exceeded")
+		return 0
+	for j in 0..<n: set(edit m.h, at +% j *% 8, element_here(m, l, j))
+	return args_of(edit m, at, n)
+
+// ---- Calculating with what isn't a number
+
+fn ordered(edit m: Cage, how: u32, p, q: u64) -> bool or Thrown:       // how: 0 <, 1 <=, 2 >, 3 >=. The left one is always the first that is asked for its value
+	if number(p) and number(q):
+		let x = of_bits(p)
+		let y = of_bits(q)
+		return x < y if how == 0 else x <= y if how == 1 else x > y if how == 2 else x >= y
+	let t = try compared(edit m, p, q)
+	return t & (LESS if how == 0 else LESS | SAME if how == 1 else MORE if how == 2 else SAME | MORE) != 0
+
+// ---- Loops, generators
+
+fn turned(edit m: Cage, s: Now, plain to: u32) -> u64 or Thrown:
+	try turn(edit m)
+	collects(edit m)
+	var at = to
+	if broken(m.h) == 0:
+		let x = ask_loop(edit m, to, s.base, edit at)
+		if threw(m): return caught_by(edit m, at, s.base, s.f, s.env)       // `at` is 0 if nothing in this function may catch it
+		if x != BACK: return x
+	return on_from(edit m.h, Now(pc: at, base: s.base, f: s.f, env: s.env))
+fn generator(edit m: Cage, pc, base, frame, env: u32) -> u64 or Thrown:      // kind fn fn callee: from here on the function is a generator, and the call that started it gives the object for it
+	ships
+	read i = m.h.b[pc..+16] as Ins
+	let f = reg(m, base, i.d)
+	var above = HOLE if i.a == realm_S_ASYNC else s_proto_here(edit m, f)
+	if above == HOLE and i.a != realm_S_ASYNC and is_object(edit m, f): above = try field(edit m, f, T_prototype)
+	let n = fn_at(m, long(i, 4)).nregs
+	let t = room(edit m, 40 + u64(n) * 8)
+	edit g = m.h.b[t..+40] as State
+	g.hdr = G_GSTATE
+	g.nregs = n
+	g.fn = long(i, 4)
+	g.pc = (pc +% 10 -% CODE) >> 1
+	g.kind = u32(i.a)
+	for j in 0..<n: set(edit m.h, t +% 40 +% j *% 8, word(m.h, base, j))
+	if i.a == realm_S_ASYNC:
+		let x = pr_s_async(edit m, t) else: return Thrown.Thrown
+		return asked(m, x)
+	var p = built(m.h, I_GENERATOR if u32(i.a) & realm_S_ASYNC == 0 else I_ASYNCGENERATOR)
+	if is_object(edit m, above):
+		p = at_of(above)
+		is_inherited(edit m, p)
+	let o = s_obj_new(edit m, realm_G_GEN, p, 1)
+	m.h.b[o +% 24..+4] as u32 = t
+	m.h.b[t +% 24..+4] as u32 = o
+	return text_at(o)
+
+// ---- What is made of a list of registers, or grows
+
+fn made_function(edit m: Cage, plain pc, plain base: u32) -> u64:      // d fn fn n registers…
+	ships
+	quiet
+	read i = m.h.b[pc..+16] as Ins
+	let f = long(i, 4)
+	let g = fn_at(m, f)
+	if g.hdr != 0 and broken(m.h) == 0 and g.sort & S_HOME == 0: return s_closure(edit m, f, base, pc +% 10)
+	let r = room(edit m, 24 + u64(g.ncaps) * 8)
+	m.h.b[r..+8] as u32[2] = [G_FUNC, f]
+	for j in 0..<g.ncaps: set(edit m.h, r +% 24 +% j *% 8, word(m.h, base, u32(word16(m.h, pc +% 10 +% j *% 2))))
+	return text_at(r)
+fn made_longer(edit m: Cage, p, q: u64) -> u64:         // p + q where nothing else has p, so that it can grow
+	ships
+	var more = false
+	let x = joined(edit m, p, long_text(m, p), q, true, edit more) else: return UNDEFINED
+	return x
+fn made_text(edit m: Cage, pc, base: u32) -> u64 or Thrown:       // d n registers…
+	ships
+	let n = u32(word16(m.h, pc +% 4))
+	let was = m.held()
+	for j in 0..<n:
+		let x = word(m.h, base, u32(word16(m.h, pc +% 6 +% j *% 2))) held by m
+		m.hold(text_at(try to_text(edit m, x)))
+	let y = ask_cat(edit m, ref(was), n)
+	m.drop(was)
+	return text_at(y)
+fn made_list(edit m: Cage, pc, base: u32) -> u64 or Thrown:       // d made made n registers…
+	ships
+	read i = m.h.b[pc..+16] as Ins
+	let was = m.held()
+	let n = try arguments_on(edit m, base, pc +% 8, maker(m, long(i, 4)))
+	let l = list_from(edit m, ref(was), n)
+	m.drop(was)
+	return text_at(as_kind(edit m, l, made_of(m, long(i, 4), MADE_ARR)))
+fn made_rest(edit m: Cage, pc, f: u32) -> u64:          // d n made made: the arguments from number n on
+	ships
+	quiet
+	read i = m.h.b[pc..+16] as Ins
+	read fr = m.h.b[f..+64] as Frame
+	let from = u32(i.b)
+	let l = list_from(edit m, at_of(fr.args) +% from *% 8, fr.n -% from if fr.n > from else 0)
+	return text_at(as_kind(edit m, l, made_of(m, long(i, 6), MADE_ARR)))
+fn list_from(edit m: Cage, plain at, plain n: u32) -> u32:
+	quiet
+	let l = new_list(edit m, n)
+	let to = high_of(m.h, l, 1)
+	for j in 0..<n: set(edit m.h, to +% j *% 8, word(m.h, at, j))
+	m.h.b[l +% 4..+4] as u32 = n
+	return l

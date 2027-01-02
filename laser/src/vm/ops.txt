@@ -1,0 +1,180 @@
+K d w
+MOV d r
+MOVS M
+PARAM d i
+REST d i w
+ARGS d
+ARGC d
+ARGAT d r l
+THIS d
+ENTRY d i
+CALLEE d
+CAP d i
+FUN d w l
+CLASS d i p l
+SUPERCALL d r r r i i w l
+SUPERGET d r r r i i
+SUPERSET r r r r i i
+GLOBAL d s w
+GTYPE d s
+GPUT r s
+CAT d l
+GGET d i
+GSET i r
+GSETT i r
+CELL d r w
+CGET d r
+CGETT d r s
+CSET r r
+CSETT r r s
+SETTHIS r r
+EARLY r s
+RDONLY
+GET d r s w
+LEN d r
+SET r r s w
+GETP d r s w s
+SETP r r s s
+BRAND r r s
+DEF r i s r
+DEL d r s
+DELI d r r
+GETI d r r
+SETI r r r
+OBJ d w O
+OBJN d w w N
+LIT d T
+OMIT d r w l
+ARR d w l
+TEMPL d w
+REGEX d s s w
+CALL d r r w l
+CALLU d r w l
+APPLY d r r w l
+NEWA d r w l
+NEW d r w l
+CHECK r
+CHECKN r s
+TAKE d r w w
+STEPOVER d r
+STEP d r w
+STEPS d r w
+ITOPEN d r
+ITREC d r
+ITSTEP d r r
+ITMORE d r r
+ITAT d r r w
+ITNEXT d r r
+ITCLOSE r i
+AITER d r
+ITCALL d r i r
+MISSING d r
+ITRES r
+FORIN d r w
+STILL d r r
+PAIRS d r
+COPYIN d r r l
+SETTLED d r r r i
+ARGCUT d r r r r i w l
+CAUGHT d
+GEN i w r
+YIELD i d r
+RESUMED d
+AWAIT d r
+KEY d r
+HASP d r s s
+UNSUP s
+LOOP j
+JMP j
+JT r j
+JF r j
+RET r
+THROW r
+NOP
+ADD d r r
+GROW d r r
+SHUT r
+CPEEK d r r s
+CJOIN r r r r
+GPEEK d i r
+GJOIN i r r r
+SUB d r r
+MUL d r r
+DIV d r r
+MOD d r r
+POW d r r
+AND d r r
+OR d r r
+XOR d r r
+SHL d r r
+SHR d r r
+USHR d r r
+LT d r r
+LE d r r
+GT d r r
+GE d r r
+EQ d r r
+NE d r r
+SEQ d r r
+SNE d r r
+HAS d r r
+INSTOF d r r
+NEG d r
+PLUS d r
+NUMERIC d r
+NOT d r
+BITNOT d r
+TYPEOF d r
+STR d r
+INC d r i
+ADDK d r w
+SUBK d r w
+MULK d r w
+DIVK d r w
+MODK d r w
+ANDK d r w
+ORK d r w
+XORK d r w
+SHLK d r w
+SHRK d r w
+USHRK d r w
+JSEQ r r j
+JSNE r r j
+JSEQK r w j
+JSNEK r w j
+JLT r r j
+JLTK r w j
+JNLT r r j
+JNLTK r w j
+JLE r r j
+JLEK r w j
+JNLE r r j
+JNLEK r w j
+JGT r r j
+JGTK r w j
+JNGT r r j
+JNGTK r w j
+JGE r r j
+JGEK r w j
+JNGE r r j
+JNGEK r w j
+JNUL r j
+JNNUL r j
+RETK w
+CALLS d r r w l
+JTYPE r w j
+JNTYPE r w j
+ITFOR d r r
+SWITCH r E
+JSEQG r i j
+JSNEG r i j
+CAPS M
+JFN r w j
+JNFN r w j
+JGFN i w j
+JNGFN i w j
+LOOPL j l
+LOOPX j l
+NOTE w
+NOTED r r r s
+NOTEF d w l

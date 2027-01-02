@@ -1,0 +1,144 @@
+// Typed arrays in loops. Where the elements of one are and how many there are only changes when its buffer is taken away. clang cannot know that and reads both again on every turn, as
+// a turn can end in a function that looks after memory and time. So they are kept in variables, and read again after what could run anything.
+use fields
+use map
+use bits
+use sort
+use ir
+use value
+use sets
+use found
+use an
+use asked
+use loops
+use laid
+use flow
+use em
+use plans
+use live
+use single
+
+fn is_view(s: Em, v: V) -> bool:                        // is it always a typed array?
+	let a = s.in_use(v)
+	return s.reps[v] == Rep.R and a.bits == 0 and a.objs != 0 and not s.late.has(v) and s.an.all_are(a, TAS)
+fn viewed(s: Em, f: Func, v: V) -> V:                   // the typed array that an operation is about, or NONE
+	match f.vals[v].op:
+		GetI, SetI, Get:
+			let o = f.arg(v, 0)
+			return o if s.is_view(o) else NONE
+		_: return NONE
+fn is_larger(a, b: Loop) -> bool: return a.many > b.many
+fn find_views(edit s: Em, p: Program):                  // for each typed array that a loop has from outside, the values that are this one, with the first of them
+	read f = p.funcs[s.f]
+	s.views.cut(0)
+	var some = false
+	for b in f.order:
+		if not runs(s.an, s.c, b): continue
+		for v in f.blocks[b].ins: some = some or s.viewed(f, v) != NONE
+	if not some: return
+	s.views.add_many(f.vals.len, NONE)
+	let home = homes(f)
+	let ways = ways_to(s.an, f, s.c)
+	// A phi in front of an inner loop, like `st.p || new Uint16Array(n)`, can be outside of that and still inside of a larger one, so those come first.
+	var all = loops(s.an, f, s.c, ways)
+	sort_with(edit all, is_larger)
+	var found = false
+	for l in all:
+		for b in f.order:
+			if not l.all.has(b): continue
+			for v in f.blocks[b].ins:
+				let o = s.viewed(f, v)
+				if o == NONE or s.views[o] != NONE: continue
+				let same = same_as(f, home, ways, l, o)
+				if same.len == 0: continue
+				let r = same[same.len - 1]
+				if not s.is_view(r) or home[r] == NONE: continue
+				let first = r if s.views[r] == NONE else s.views[r]
+				for x in same:
+					if s.views[x] == NONE: s.views[x] = first
+				s.views[first] = first
+				found = true
+	if not found: s.views.cut(0)
+fn same_as(f: Func, home: B[], ways: Ways, l: Loop, v: V) -> V[+]: // the values that this one can be on its way through the loop, and last the one from outside. Nothing if there are several
+	var seen: V[+] = [v]
+	var i = 0
+	var from = NONE
+	while i < seen.len:
+		let x = seen[i]
+		i += 1
+		if home[x] == NONE or not l.all.has(home[x]):
+			if from != NONE and from != x: return []
+			from = x
+			continue
+		var many = 0
+		match f.vals[x].op:
+			Is, Check:
+				many = 1
+				if not has(seen, f.arg(x, 0)): seen.add(f.arg(x, 0))
+			Phi:
+				for a in f.args[f.vals[x].from..+f.vals[x].many]:
+					if not has(ways[home[x]], a.with): continue
+					many += 1
+					if not has(seen, a.v): seen.add(a.v)
+			_: pass
+		if many == 0: return []
+	if from == NONE: return []
+	seen.add(from)
+	return seen
+
+fn view(s: Em, r: Text) -> V:                           // the first value that is this array, if there are variables for it, or NONE
+	match r:
+		Var(v): return s.views[v] if s.views.len > 0 else NONE
+		_: return NONE
+fn near(s: Em, r: Text) -> bool: return s.view(r) != NONE
+fn len_of(edit s: Em, r: Text) -> Text:
+	let q = s.view(r)
+	return s.e([r], "LEN($)") if q == NONE else s.e([n(q)], "vl$")
+fn data_of(edit s: Em, r: Text) -> Text:
+	let q = s.view(r)
+	return s.e([r], "TA($)->data") if q == NONE else s.e([n(q)], "vd$")
+fn ta_get(edit s: Em, r: Text, k: u32, i: Text) -> Text:
+	let from = s.data_of(r)
+	return s.e([n(k), from, i], "get_near_ta$($, $)") if s.near(r) else s.e([n(k), from, i], "get_ta$($, $)")
+fn view_at(edit s: Em, v: V):                           // where a value has just been set
+	if s.views.len > 0 and s.views[v] == v: s.w([n(v), n(v), n(v), n(v)], "vl$ = LEN(v$); vd$ = NEAR(TA(v$)->data);")
+
+// ---- calls
+
+// Does a call only get to something small that cannot take the memory from a typed array by itself? The interpreter can still do so if that is handed over in the middle, and then come
+// back here as if nothing had happened.
+fn views_calm(s: Em, p: Program, v: V) -> bool:
+	if p.funcs[s.f].vals[v].op != Op.Call or s.is_asked(v) or not s.live.used[v]: return false
+	let i = s.an.copies[s.c].calls.find(v) else: return false
+	read k = s.an.copies[s.c].calls.entries[i].value
+	if k.targets.len == 0 or k.natives.len > 0 or k.shift or k.apply: return false
+	for t in k.targets:
+		if not is_small(p, s.an, t.copy): return false
+	return true
+fn is_small(p: Program, s: An, c: C) -> bool:
+	let at = s.copies[c].at
+	read f = p.funcs[s.copies[c].f]
+	for b in f.order:
+		if not runs(s, c, b): continue
+		for v in f.blocks[b].ins:
+			if s.said[at + v].error != 0 or s.said[at + v].ask != 0 or s.copies[c].calls.has(v): return false
+			match f.vals[v].op:
+				Phi, Param, This, Cap, Check, Is, Undef, Null, Bool, Num, Str, Get, GetI, Set, SetI, GGet, CGet: pass
+				Un:
+					if s.vals[at + f.arg(v, 0)].objs != 0: return false
+				Bin(how):
+					if how == Bin.In or how == Bin.InstOf or s.vals[at + f.arg(v, 0)].objs != 0 or s.vals[at + f.arg(v, 1)].objs != 0: return false
+				_: return false
+	return true
+fn views_again(edit s: Em, v: V, small: bool):          // after an operation that could have run anything. small: only if a typed array has lost its memory or its form meanwhile
+	if s.views.len == 0: return
+	var all: V[+]
+	for i in s.live.after[v].from..<s.live.after[v].to:
+		let x = s.views[s.live.items[i]]
+		if x != NONE: include(edit all, x)
+	if all.len == 0: return
+	if small:
+		s.minds = true
+		s.line("if (UNLIKELY(MOVED != moved_)) { moved_ = MOVED;")
+	for r in all: s.view_at(r)
+	if small: s.line("}")

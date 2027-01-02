@@ -1,0 +1,6 @@
+// patterns: - g m - g - i g gi - - - u gu su - g - - g v -
+// Expressions that the compiler writes as C (s/matchers.lsr): each kind of step, on texts of bytes and on others. In training they see few texts.
+const texts = ['aab ccab', 'name = some value ', '2024-05 foo1 bar2', 'yyz xyz wow Wer', 'xxxxy', 'POST', 'abcd', '12px 3px', 'abx09;', 'say "a \\" b" now', '', 'größe übel Äpfel', 'Καλημέρα 日本', '😀 smile', 'bbkkt'];
+const list = [/a+b/, /(a|b)*c/g, /^\s*(\w+)\s*=\s*(.*?)\s*$/m, /(?<year>\d{4})-(?<month>\d{2})/, /(?:foo|bar|bazaar)(?=\d)/g, /(?<!x)y+?z/, /([a-z])\1/i, /[^\x00-\x7f]+/g, /\bw\w*\b/gi, /(x{2,4}?)(y?)$/,
+  /^(?:GET|POST|DELETE|OPTIONS|CONNECT)$/, /(?:(a)|(b)|c)+d/, /[\u{1F600}-\u{1F64F}]/u, /\p{Lu}\p{Ll}+/gu, /(.)(?!\1)(.)/su, /a(?=(b+))(?!bbb)/, /(?<=(\d+))px/g, /[a-fx-z0-9_]{3,}?;/, /(?:a*)*b/, /"(?:[^"\\]|\\.)*"/g, /[[a-z]--[aeiou]]+/v, /^$/];
+for (let r = 0; r < 3; r++) for (const t of texts) { const out = []; for (const re of list) { re.lastIndex = 0; const m = re.exec(t); out.push(m ? m.index + ':' + [...m].map((x) => x === undefined ? '-' : x).join('|') : '.'); if (re.flags.includes('g')) out.push((t.match(re) ?? []).length, t.replace(re, '<$&>').length) } if (r === 2) console.log(JSON.stringify(out)) }

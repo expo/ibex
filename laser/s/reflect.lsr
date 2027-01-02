@@ -1,0 +1,83 @@
+// Reflect. Each function looks at what it is given in the order of the standard, and does what an operation of the language does, but says how it went.
+use cage
+use heap
+use props
+use names
+use loop
+use runtime
+use objects
+use defining
+use methods
+use calls
+use asks
+use proxies
+held x, k, to, recv, p, d, f, self, list, newt          // arguments of the program: C holds them for each `pub fn` here
+
+fn no_object(edit m: Cage, what: u8[]) -> Thrown:
+	ships
+	var t: u8[+]
+	t.add_all("TypeError: Reflect.")
+	t.add_all(what)
+	t.add_all(" called on non-object")
+	return fail(edit m, t)
+inline fn is_one(edit m: Cage, x: u64) -> bool: return thing(x) and dictionary(low(m.h, at_of(x), 0)) or is_object(edit m, x)      // `is_object`, sooner for most
+inline fn given_key(edit m: Cage, k: u64) -> u64 or Thrown:     // `key_of`, sooner for a text
+	if not is_text(m, k): return try key_of(edit m, k)
+	return key_for(edit m, k)
+
+// ---- Reading and writing
+
+pub fn s_r_get(edit m: Cage, x, k, recv: u64) -> u64 or Thrown:
+	if not is_one(edit m, x): return no_object(edit m, "get")
+	return try read_key(edit m, x, try given_key(edit m, k), recv, 0)
+pub fn s_r_set(edit m: Cage, x, k, to, recv: u64) -> u64 or Thrown:
+	if not is_one(edit m, x): return no_object(edit m, "set")
+	return truth(try write_key(edit m, x, try given_key(edit m, k), to, recv, 0))
+
+// ---- One property
+
+pub fn s_r_has(edit m: Cage, x, k: u64) -> u64 or Thrown:
+	if not is_one(edit m, x): return no_object(edit m, "has")
+	return truth(try has_anywhere(edit m, x, try given_key(edit m, k)))
+pub fn s_r_delete(edit m: Cage, x, k: u64) -> u64 or Thrown:
+	if not is_one(edit m, x): return no_object(edit m, "deleteProperty")
+	return truth(try delete_key(edit m, x, try given_key(edit m, k)))
+pub fn s_r_define(edit m: Cage, x, k, d: u64) -> u64 or Thrown:
+	if not is_one(edit m, x): return no_object(edit m, "defineProperty")
+	let key = try given_key(edit m, k)
+	with m.hold(key):
+		let how = try describe(edit m, d)
+		with m.hold_two(how.val, how.get), m.hold(how.set): return truth(try define(edit m, x, key, how))
+pub fn s_r_desc(edit m: Cage, x, k: u64) -> u64 or Thrown:
+	if not is_one(edit m, x): return no_object(edit m, "getOwnPropertyDescriptor")
+	return try s_o_desc(edit m, x, k, false)
+
+// ---- The object as a whole
+
+pub fn s_r_keys(edit m: Cage, x: u64) -> u64 or Thrown:
+	if not is_one(edit m, x): return no_object(edit m, "ownKeys")
+	return text_at(try keys_there(edit m, x, KEYS_STR | KEYS_SYM))
+pub fn s_r_proto(edit m: Cage, x: u64) -> u64 or Thrown:
+	if not is_one(edit m, x): return no_object(edit m, "getPrototypeOf")
+	return try s_proto_val(edit m, x)
+pub fn s_r_setproto(edit m: Cage, x, p: u64) -> u64 or Thrown:
+	if not is_one(edit m, x): return no_object(edit m, "setPrototypeOf")
+	try valid_proto(edit m, p)
+	return truth(try give_above(edit m, x, ref(p) if p != NULL else 0, true))
+pub fn s_r_extensible(edit m: Cage, x: u64) -> u64 or Thrown:
+	if not is_one(edit m, x): return no_object(edit m, "isExtensible")
+	return truth(try extensible(edit m, x))
+pub fn s_r_prevent(edit m: Cage, x: u64) -> u64 or Thrown:
+	if not is_one(edit m, x): return no_object(edit m, "preventExtensions")
+	return truth(try prevent(edit m, x))
+
+// ---- Calling
+
+pub fn s_r_apply(edit m: Cage, f, self, list, plain made: u64) -> u64 or Thrown:
+	if not callable(m, f): return not_applied(edit m, f)
+	if not is_object(edit m, list): return fail(edit m, "TypeError: CreateListFromArrayLike called on non-object")
+	return try s_apply_to(edit m, f, self, list, made)
+pub fn s_r_construct(edit m: Cage, f, list, newt, plain made: u64) -> u64 or Thrown:
+	if not constructor(edit m, f) or newt != f and not constructor(edit m, newt): return fail_named(edit m, "", newt if constructor(edit m, f) else f, " is not a constructor")
+	if not is_object(edit m, list): return fail(edit m, "TypeError: CreateListFromArrayLike called on non-object")
+	return try make_with(edit m, f, newt, list, made)

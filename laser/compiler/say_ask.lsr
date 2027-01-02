@@ -1,0 +1,133 @@
+// An operation that the interpreter does alone, as Laser S asks for it. First something quicker is tried, which nobody can notice: see quick.lsr. What the interpreter gives fits what
+// is known here, or it comes back with an `unwound` of 3, and does the rest of the function as well.
+use asked
+use map
+use text
+use ir
+use names
+use number
+use value
+use an
+use code
+use laid
+use fields
+use em
+use plans
+use conv
+use live
+use fits
+use single
+use quick
+use hand
+use gc
+use body
+use ops
+use facts
+use say
+use say_conv
+use say_calls
+use say_hand
+use say_fits
+use say_going
+
+fn say_asked(edit s: Em, p: Program, v: V, out: Value) or Not:
+	let place = s.an.copies[s.c].at + v
+	let op = p.funcs[s.f].vals[v].op
+	let a = s.set_apart(p, out)
+	var saves: Text[+]
+	for x in copy(a.values): saves.add(try s.say_aside(p, x))
+	let t = s.tmp()
+	let site = s.hand.sites.len
+	s.say.stuck = false
+	let long = runs_long(p.funcs[s.f], v)
+	let q = s.say_long_way(p, v, a, t) if long else s.say_quick_way(p, v, a, t)
+	if s.say.stuck: return Not.InS                  // `why` says what it is
+	let list = s.listed(saves, ", ") if saves.len > 0 else n(0)
+	let asked = s.e([n(site), list], "rt_asked(edit m, $, [$])")
+	var tried: u32 = NONE
+	if q.e != Text.None:
+		s.say_def(t, Rep.V, n(0))
+		tried = s.say_rare(s.e([q.e], "(not $)"))
+	if q.got != Text.None:
+		let at = s.say_if(s.e([q.got], "(not $)"))
+		s.say_def(t, Rep.V, asked)
+		s.say_end(at)
+	else: s.say_def(t, Rep.V, asked)
+	// Only what can run for long counts as a place where memory is collected.
+	s.add_site(a, s.hand.alone.has(place) or not long and (q.e != Text.None or not can_run(op)))
+	if long and tried != NONE: s.say_end(tried)
+	try s.say_came_back(p)
+	if not long and tried != NONE: s.say_end(tried)
+	s.leaves = true
+	s.say_go_over(p, v, t)
+	if s.live.used[v]: try s.say_set_val(v, Ex(e: t, rep: Rep.V, is: out), p)
+	else if s.reps[v] != Rep.Z: s.say_def(Text.Var(v), s.reps[v], s.say_const(none(), s.reps[v])) // an operation that nobody needs can still mention it
+	if s.is_calm(p.funcs[s.f], v) or s.only_calls(v): try s.say_crack_test(p, v)
+	try s.say_look_again(p, v, false)
+fn say_came_back(edit s: Em, p: Program) or Not:        // after something that can end otherwise: with an exception, or with a value that doesn't fit
+	let at = s.say_rare(s.t("(unwound(m.h) != 0)"))
+	let given = s.t(RESULT)
+	try s.say_ended(p, given, false)
+	s.say_end(at)
+
+record Tried:
+	e: Text                                         // a condition that puts the result into a variable, or nothing
+	got: Text                                       // what can call a getter or a trap right here, if that has not worked
+fn runs_long(f: Func, v: V) -> bool:                    // calls something, which ends as it likes. Then it has to be asked how that was even if the quick way has worked
+	match f.vals[v].op:
+		Call, IterStep, IterClose: return true
+		New: return all_plain(f, v)
+		Await: return not stops(f)
+		_: return false
+fn say_quick_way(edit s: Em, p: Program, v: V, a: Alone, t: Text) -> Tried:
+	let q = s.quickly(p, v, t)
+	if q.e == Text.None: return Tried(e: Text.None, got: Text.None)
+	let op = p.funcs[s.f].vals[v].op
+	let got = s.got(p, v, q.got, t)
+	if a.ret == 0 or op == Op.Un(Un.Typeof) and s.reps[v] != Rep.Z or op == Op.IterNext: return Tried(e: q.e, got:)
+	let e = s.with_fit(q.e, v, a, t)
+	match op:
+		Get(name):
+			if s.an.name_is(name, "byteLength") and binary_at(s.an, p.funcs[s.f], s.f, p.funcs[s.f].arg(v, 0)) != NONE and s.takes_numbers(v, s.in_use(v), lengths()):
+				return Tried(e: s.e([s.attempt([s.aside(p, v, 0)], t, "bytes", ""), e], "($ or $)"), got:)
+		_: pass
+	return Tried(e:, got:)
+fn with_fit(edit s: Em, e: Text, v: V, a: Alone, t: Text) -> Text:
+	let fit = s.say_fits(t, v, a.ret)
+	return e if s.is_true(fit) else s.e([e, fit], "($ and $)")
+fn say_long_way(edit s: Em, p: Program, v: V, a: Alone, t: Text) -> Tried:
+	read f = p.funcs[s.f]
+	let site = n(s.hand.sites.len)
+	let made = n(a.made)
+	var e = Text.None
+	match f.vals[v].op:
+		Call: e = s.say_ask_call(p, v, a, t)
+		New:
+			let l = s.asides(p, v, 1)
+			e = s.attempt([s.aside(p, v, 0), s.array_or(l), site, made], t, "new", "")
+		IterStep: e = s.attempt([s.aside(p, v, 0), s.aside(p, v, 1), site, s.top(s.in_use(v), a.ret)], t, "step", "")
+		IterClose(quiet): e = s.attempt([s.aside(p, v, 0), s.yes(quiet), site], t, "close", "")
+		_: e = s.attempt([s.aside(p, v, 0), site], t, "await", "")
+	return Tried(e:, got: Text.None)
+fn array_or(edit s: Em, l: Text[]) -> Text: return s.array_of(l) if l.len > 0 else s.t("[]") // a list that may be empty
+fn say_ask_call(edit s: Em, p: Program, v: V, a: Alone, t: Text) -> Text:
+	read f = p.funcs[s.f]
+	let site = n(s.hand.sites.len)
+	let g = s.aside(p, v, 0)
+	let this = s.aside(p, v, 1)
+	var l = s.asides(p, v, 2)
+	read args = f.args[f.vals[v].from + 2..<f.vals[v].from + f.vals[v].many]
+	for y in args[0..<max(args.len, 1) - 1]:
+		if y.how == How.Spread: return Text.None      // only the last argument can be a list of them
+	if args.len > 0 and args[args.len - 1].how == How.Spread:
+		let rest = l.pop()
+		return s.attempt([g, this, s.array_or(l), rest, site, n(a.made)], t, "spread", "")
+	let lists = args.len == 2 and is_list(f, args[1].v)
+	if lists: l[1] = s.e([g, l[1]], "rt_args_from(edit m, $, $)")
+	let named = s.by_name(p, v, g, this, l, t)
+	var first = Text.None
+	if named != Text.None:
+		let fit = s.say_fits(t, v, a.ret) if a.ret != 0 else s.says(true)
+		first = s.e([named], "$ or ") if s.is_true(fit) else s.e([named, fit, t], "($ and ($ or rt_as_it_is(edit m, $))) or ")
+	let call = s.attempt([this, l[0]], t, "tests", "") if l.len == 1 and s.only_tests(v) else s.attempt([g, this, s.array_or(l), site, n(a.made)], t, "call", "")
+	return call if first == Text.None else s.e([first, call], "($$)")

@@ -1,0 +1,13 @@
+e1: SyntaxError: wrong/e1.mjs, line 1: `wrong/dep.js` doesn't export `nope`
+e10: SyntaxError: wrong/e10.mjs, line 1: `wrong/dep.js` doesn't export `default`
+e11: SyntaxError: wrong/e11.mjs, line 1: `wrong/s1.js` doesn't export `x`
+e12: line 1: not supported: import()
+e13: line 1: Uncaught TypeError: Cannot set property a of [object Object] which has only a getter
+e2: wrong/e2.mjs: there is no file ./gone.js
+e3: SyntaxError: wrong/syn.js, line 1: A name has to stand here, and no word that means something
+e4: TypeError: Cannot read properties of null (reading 'x') |     at line 5
+e5: SyntaxError: wrong/e5.mjs, line 3: `a` is imported, so it can't be set here
+e6: SyntaxError: wrong/e6.mjs, line 2: `a` is imported, so it can't be set here
+e7: line 1: not supported: import from "node:fs"
+e8: SyntaxError: wrong/e8.mjs, line 2: `x` is declared already
+e9: SyntaxError: wrong/e9.mjs, line 2: `a` is declared already

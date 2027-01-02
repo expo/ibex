@@ -1,0 +1,123 @@
+// Which values each place of a function still needs, by name. flow.lsr has the same for registers, where a value and what is known about it besides are one.
+use ir
+use flow
+use sort
+use bits
+use sets
+
+record Some: from, to: u32                              // of `items`
+record Live:                                            // of one function. Every list is sorted
+	items: V[+]
+	start: Some[+]                                  // by block: what is needed from its start on, with its own phis
+	before, after: Some[+]                          // by value: before the operation, with its operands, and after it, without its result
+	used: bool[+]                                   // whether anybody needs the result
+fn stops(f: Func) -> bool: return f.sort & (GEN | ASYNC) != 0 // a generator, or an asynchronous function
+
+record Starts:                                          // while it is searched for: from each use back to where the value is made
+	home: B[+]                                      // by value
+	row: u32[+]                                     // by value: its row in `is`, or NONE as long as it is not needed at the start of any block
+	rows: u32
+	is: Bits                                        // [row * blocks + block]
+	lists: V[+][+]                                  // the same by block
+	todo: At[+]
+record At: v: V, b: B
+fn live_in(f: Func, flow: Flow) -> Live:
+	var s = Starts(home: table(f.vals.len, NONE), row: table(f.vals.len, NONE), rows: 0, is: Bits())
+	for _ in f.blocks: s.lists.add([])
+	for b in f.order:
+		for v in f.blocks[b].ins: s.home[v] = b
+	for b in f.order:
+		for v in f.blocks[b].ins:
+			if not flow.of[v].needed or is_phi(f, v): continue
+			for a in f.args[f.vals[v].from..+flow.of[v].takes]:
+				if s.home[a.v] != b or is_phi(f, a.v): s.at_start(f, a.v, b)
+		let x = asked(f.blocks[b].term)
+		if x != NONE: s.at_end(f, x, b)
+	while s.todo.len > 0:
+		let x = s.todo.pop()
+		for p in f.blocks[x.b].preds:
+			let y = brought(f, x.v, s.home[x.v], x.b, p)
+			if y == NONE: continue
+			s.at_end(f, y, p)
+			if stops(f) and f.blocks[p].exc != NONE: s.at_end(f, all_through(f, p, y), p)
+	var l = Live(used: table(f.vals.len, false))
+	l.start.add_many(f.blocks.len, Some(from: 0, to: 0))
+	l.before.add_many(f.vals.len, Some(from: 0, to: 0))
+	l.after.add_many(f.vals.len, Some(from: 0, to: 0))
+	for b in f.order: l.go_back(f, flow, s, b)
+	return l
+fn at_start(edit s: Starts, f: Func, v: V, b: B):
+	if s.row[v] == NONE:
+		s.row[v] = s.rows
+		s.rows += 1
+	let i = s.row[v] * f.blocks.len + b
+	if s.is.has(i): return
+	s.is.set(i)
+	s.lists[b].add(v)
+	s.todo.add(At(v:, b:))
+fn at_end(edit s: Starts, f: Func, v: V, b: B):
+	if s.home[v] != b or is_phi(f, v): s.at_start(f, v, b)
+fn brought(f: Func, v: V, home, b, from: B) -> V:       // what v, which is needed at the start of b, is at the end of the block `from`
+	let x = from_block(f, v, from) if home == b and is_phi(f, v) else v
+	return x if x == NONE or f.blocks[from].exc != b else all_through(f, from, x)
+// What holds x all through a block of a `try`. More can get known about a value there, which gives it another name from then on, and that one has nothing in it yet if an
+// exception came up before.
+fn all_through(f: Func, b: B, v: V) -> V:
+	var x = v
+	while true:
+		match f.vals[x].op:
+			Is(fact): pass
+			Check(sought): pass
+			_: return x
+		if not has(f.blocks[b].ins, x): return x
+		x = f.arg(x, 0)
+	return x
+fn needed_at_end(f: Func, s: Starts, b: B) -> V[+]:
+	var l: V[+]
+	let to = after(f.blocks[b])
+	for t in to.to[0..<to.many]:
+		for v in s.lists[t]:
+			let y = brought(f, v, s.home[v], t, b)
+			if y == NONE: continue
+			l.add(y)
+			if stops(f) and f.blocks[b].exc != NONE: l.add(all_through(f, b, y))
+	let x = asked(f.blocks[b].term)
+	if x != NONE: l.add(x)
+	sort(edit l)
+	var many = 0
+	for i in 0..<l.len:
+		if i > 0 and l[i] == l[i - 1]: continue
+		l[many] = l[i]
+		many += 1
+	l.cut(many)
+	return l
+fn go_back(edit l: Live, f: Func, flow: Flow, s: Starts, b: B): // through the operations of a block, from the last to the first
+	var now = needed_at_end(f, s, b)
+	var at = l.keep(now)
+	var i = f.blocks[b].ins.len
+	while i > 0:
+		i -= 1
+		let v = f.blocks[b].ins[i]
+		if is_phi(f, v):
+			l.used[v] = s.row[v] != NONE and s.is.has(s.row[v] * f.blocks.len + b)
+			continue
+		let p = place(now, v)
+		if p < now.len and now[p] == v:
+			l.used[v] = true
+			now.remove(p)
+			at = l.keep(now)
+		l.after[v] = at
+		var more = false
+		if flow.of[v].needed:
+			for a in f.args[f.vals[v].from..+flow.of[v].takes]:
+				let q = place(now, a.v)
+				if q < now.len and now[q] == a.v: continue
+				insert(edit now, q, a.v)
+				more = true
+		if more: at = l.keep(now)
+		l.before[v] = at
+	l.start[b] = at
+fn keep(edit l: Live, now: V[]) -> Some:
+	let from = l.items.len
+	l.items.add_all(now)
+	return Some(from:, to: l.items.len)

@@ -1,0 +1,154 @@
+// What the analysis knows about a value: which kinds it can be, a range for numbers, which objects, and the text if there is only one.
+use ir
+use number
+use sets
+
+const UNDEF = 1
+const NULL = 2
+const TRUE = 4
+const FALSE = 8
+const STR = 16
+const NUM = 32
+const UNSET = 64                                        // a variable that is not set yet, which only the operations that look for it ever see
+const BOOL = 12
+const NULLISH = 3
+const ANY_BITS = 63                                     // everything but objects and UNSET
+
+record Value:
+	num: Num
+	objs: Set
+	text: Name                                      // or NONE
+	bits: u8
+
+fn prim(bits: u8) -> Value: return Value(num: no_number(), objs: 0, text: NONE, bits:)
+fn none() -> Value: return prim(0)
+fn num(n: Num) -> Value: return none() if n.is_empty() else Value(num: n, objs: 0, text: NONE, bits: NUM)
+fn string(n: Name) -> Value: return Value(num: no_number(), objs: 0, text: n, bits: STR)
+fn objects(l: Set) -> Value: return Value(num: no_number(), objs: l, text: NONE, bits: 0)
+fn boolean(s: Sure) -> Value: return prim(TRUE if s == Sure.Yes else FALSE if s == Sure.No else BOOL)
+fn is_none(a: Value) -> bool: return a.bits == 0 and a.objs == 0
+fn only(a: Value, bits: u8) -> bool: return a.objs == 0 and a.bits & ~bits == 0 and a.bits != 0
+fn may(a: Value, bits: u8) -> bool: return a.bits & bits != 0
+fn is_num(a: Value) -> bool: return a.only(NUM)
+fn constant(a: Value) -> f64 or Several:
+	if a.is_num(): return try a.num.one()
+	return Several.NotOne
+fn is_constant(a: Value, x: f64) -> bool:
+	let y = a.constant() else: return false
+	return x == y
+fn with(a: Value, bits: u8) -> Value:
+	var r = a
+	r.bits |= bits
+	return r
+fn without(a: Value, bits: u8) -> Value:
+	var r = a
+	r.bits &= ~bits
+	if bits & NUM != 0: r.num = no_number()
+	if bits & STR != 0: r.text = NONE
+	return r
+fn with_objs(a: Value, l: Set) -> Value:                // the same with these objects in place of its own
+	var r = a
+	r.objs = l
+	return r
+fn no_objs(a: Value) -> Value: return a.with_objs(0)
+fn seen(a: Value) -> Value: return a.without(UNSET).with(UNDEF) if a.may(UNSET) else a // what reading a place gives that may never have been set
+fn with_num(a: Value, n: Num) -> Value:
+	var r = a
+	r.num = n
+	return a.without(NUM) if n.is_empty() else r
+fn widened(a, old: Value) -> Value:
+	var r = a
+	if old.may(NUM): r.num = stretched(a.num, old.num)
+	return r
+
+fn can_be_true(a: Value) -> bool:                       // in a condition
+	let n = a.num
+	return a.objs != 0 or a.may(TRUE | STR) or a.may(NUM) and not (n.lo >= 0 and n.hi <= 0) and n.lo <= n.hi
+fn can_be_false(a: Value) -> bool: return a.may(FALSE | NULLISH | STR) or a.may(NUM) and (a.num.spans(0) or a.num.nan or a.num.nz)
+fn truthy(a: Value) -> Value:
+	var n = a.num
+	n.nan = false
+	n.nz = false
+	if n.int and n.lo == 0: n.lo = 1
+	if n.int and n.hi == 0: n.hi = -1
+	return a.without(FALSE | NULLISH).with_num(n)
+fn falsy(a: Value) -> Value:
+	var zero = ints(0, 0) if a.num.spans(0) or a.num.nz else no_number()
+	zero.nz = zero.lo == 0 and a.num.nz
+	zero.nan = a.num.nan
+	let r = a.without(TRUE).no_objs()
+	return r.with_num(zero) if r.may(NUM) else r
+fn to_num(a: Value) -> Num:                             // what ToNumber makes of it. Objects and texts can become anything
+	if a.may(STR) or a.objs != 0: return any_number()
+	var n = a.num if a.may(NUM) else no_number()
+	if a.may(UNDEF): n.nan = true
+	if a.may(NULL | FALSE): n = either(n, ints(0, 0))
+	if a.may(TRUE): n = either(n, ints(1, 1))
+	return n
+
+// ---- two of them
+
+fn joined(edit t: Sets, a, b: Value) -> Value:
+	if a.is_none(): return b
+	if b.is_none() or a == b: return a
+	var text = a.text
+	if b.may(STR): text = b.text if not a.may(STR) or a.text == b.text else NONE
+	return Value(num: either(a.num, b.num), objs: t.union(a.objs, b.objs), text:, bits: a.bits | b.bits)
+
+// What is left of `a` once `a how b` is known to hold. `sure`: neither side was NaN. `same`: both are the same value.
+fn holding(edit t: Sets, a: Value, how: Bin, b: Value, sure, same: bool) -> Value:
+	if same:
+		var n = a.num                           // x === x says that x is not NaN
+		n.nan = false
+		return a.with_num(n) if how == Bin.SEq and a.may(NUM) else a
+	match how:
+		Lt, Le, Gt, Ge: return holding_order(a, how, b, sure)
+		SEq:
+			var r = a.without(~b.bits).with_objs(t.common(a.objs, b.objs))
+			let zero = b.num.spans(0) or b.num.nz
+			if r.may(NUM): r = r.with_num(number(max_number(r.num.lo, b.num.lo), min_number(r.num.hi, b.num.hi), r.num.int or b.num.int, false, r.num.nz and zero))
+			return r
+		SNe:
+			if b.objs == 0 and (b.bits == UNDEF or b.bits == NULL or b.bits == TRUE or b.bits == FALSE): return a.without(b.bits)
+			let x = b.constant() else: return a
+			if not a.may(NUM): return a
+			var n = a.num
+			if n.int and n.lo == x: n.lo += 1
+			if n.int and n.hi == x: n.hi -= 1
+			if x == 0: n.nz = false
+			return a.with_num(n)
+		Eq: return a.without(~NULLISH).no_objs() if b.only(NULLISH) else a
+		Ne: return a.without(NULLISH) if b.only(NULLISH) else a
+		_: return a
+fn holding_order(a: Value, how: Bin, b: Value, sure: bool) -> Value:
+	if a.may(STR) or b.may(STR) or a.objs != 0 or b.objs != 0: return a
+	let o = b.to_num()
+	if not sure and (o.nan or a.to_num().nan): return a
+	let r = a.without(UNDEF)
+	if not r.may(NUM): return r
+	var n = r.num
+	n.nan = false
+	let step = 1.0 if n.int and o.int else 0.0
+	match how:
+		Lt: n.hi = min_number(n.hi, o.hi - step)
+		Le: n.hi = min_number(n.hi, o.hi)
+		Gt: n.lo = max_number(n.lo, o.lo + step)
+		_: n.lo = max_number(n.lo, o.lo)
+	if n.int:
+		n.lo = ceil(n.lo)
+		n.hi = floor(n.hi)
+	if n.lo > 0 or n.hi < 0: n.nz = false
+	return r.with_num(n)
+
+law a_test_keeps_what_passes_it(a, b: Num, x, y: f64):
+	var t: Sets
+	t.begin()
+	if not a.holds(x) or not b.holds(y): return
+	let p = num(a)
+	let q = num(b)
+	if x < y: assert t.holding(p, Bin.Lt, q, true, false).num.holds(x)
+	if x >= y: assert t.holding(p, Bin.Ge, q, true, false).num.holds(x)
+	if x == y: assert t.holding(p, Bin.SEq, q, true, false).num.holds(x)
+	if x != y: assert t.holding(p, Bin.SNe, q, true, false).num.holds(x)
+	if x != 0 and not is_nan(x): assert p.truthy().num.holds(x)
+	else: assert p.falsy().num.holds(x)

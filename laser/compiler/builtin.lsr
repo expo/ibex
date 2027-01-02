@@ -1,0 +1,191 @@
+// Built-in functions: which there are, which ones compiled code has, and what the properties of built-in objects are.
+use map
+use text
+use ir
+use number
+use value
+use names
+use found
+use an
+
+// Those that compiled code has
+const MATH = "abs floor ceil trunc round max min sqrt cbrt log log2 log10 log1p exp expm1 pow hypot sin cos tan atan atan2 asin acos sinh cosh tanh sign imul fround random clz32"
+const OF_ARRAY = "push pop shift unshift slice splice sort reverse indexOf includes join concat fill map filter forEach reduce some every find findIndex flatMap"
+const OF_TYPED = "subarray fill set slice sort indexOf"
+const OF_STRING = "charCodeAt charAt slice substring indexOf startsWith endsWith includes toUpperCase toLowerCase trim repeat split padStart padEnd toString"
+const OF_MAP = "get set has delete clear keys values entries forEach"
+const OF_SET = "add has delete clear keys values entries forEach"
+const OTHERS = "Symbol.for Date.now performance.now console.log console.error console.warn console.info console.debug JSON.stringify JSON.parse Array.from Array.isArray Number.isInteger Number.isFinite Number.isNaN Function.prototype.call Number.prototype.toString Number.prototype.toFixed Boolean.prototype.toString String.fromCharCode Iterator.prototype.next Object.is Object.keys Object.values Object.entries Object.assign Object.create Object.hasOwn Object.prototype Object.prototype.hasOwnProperty Reflect Reflect.deleteProperty"
+const GLOBALS = "Math JSON console Date performance Array Number String Boolean Object Map Set Symbol Error TypeError RangeError parseInt parseFloat isNaN isFinite"
+// What each built-in type has. Reading any other name gives undefined, and calling one that is not supported is an error.
+const ALL_ARRAY = "at concat copyWithin entries every fill filter find findIndex findLast findLastIndex flat flatMap forEach includes indexOf join keys lastIndexOf map pop push reduce reduceRight reverse shift slice some sort splice toReversed toSorted toSpliced unshift values with"
+const ALL_TYPED = "at copyWithin entries every fill filter find findIndex findLast findLastIndex forEach includes indexOf join keys lastIndexOf map reduce reduceRight reverse set slice some sort subarray toReversed toSorted values with"
+const ALL_STRING = "at charAt charCodeAt codePointAt concat endsWith includes indexOf isWellFormed lastIndexOf localeCompare match matchAll normalize padEnd padStart repeat replace replaceAll search slice split startsWith substr substring toLocaleLowerCase toLocaleUpperCase toLowerCase toUpperCase toWellFormed trim trimEnd trimStart trimLeft trimRight anchor big blink bold fixed fontcolor fontsize italics link small strike sub sup"
+const ALL_NUMBER = "toExponential toFixed toPrecision"
+const ALL_MAP = "clear delete entries forEach get has keys set values getOrInsert getOrInsertComputed"
+const ALL_SET = "add clear delete entries forEach has keys values union intersection difference symmetricDifference isSubsetOf isSupersetOf isDisjointFrom"
+const ALL_ITERATOR = "next map filter take drop flatMap reduce toArray forEach some every find"
+const ALL_FUNCTION = "apply bind call"
+const ALL_REGEXP = "exec test compile"
+const FUNCTIONS = "Object Function Error TypeError RangeError SyntaxError ReferenceError EvalError URIError AggregateError Symbol Iterator Array String Number parseInt parseFloat isNaN isFinite Boolean BigInt Map Set WeakMap WeakSet WeakRef FinalizationRegistry RegExp Date Promise setTimeout setInterval setImmediate clearTimeout clearInterval clearImmediate queueMicrotask ArrayBuffer Int8Array Uint8Array Uint8ClampedArray Int16Array Uint16Array Int32Array Uint32Array Float32Array Float64Array BigInt64Array BigUint64Array Float16Array DataView TextEncoder TextDecoder btoa atob Proxy encodeURIComponent encodeURI decodeURIComponent decodeURI escape unescape structuredClone eval"
+const TYPES = "Function TypedArray RegExp Map Set Array String Number Boolean"
+
+fn typeof_global(t: u8[]) -> Typed:                     // what `typeof` says about a variable that the program does not declare
+	if is_word(FUNCTIONS, t): return Typed.Function
+	if is_word("Math JSON Reflect console performance process globalThis", t): return Typed.Object
+	return Typed.Number if is_word("NaN Infinity", t) else Typed.Undefined
+fn typed_kind(t: u8[]) -> u32:                          // which one of KINDS, or NONE
+	for k, i in KINDS:
+		if t.len <= k.len and k[0..<t.len] == t and (t.len == k.len or k[t.len] == 0) and t.len > 0: return i
+	return NONE
+record OnType:                                          // `T.prototype.n`, or `T.n`
+	type, name: Part
+	proto: bool
+fn split_name(t: u8[]) -> OnType or Absent:
+	let at = index_of(t, ".prototype.") else: NONE
+	if at != NONE: return OnType(type: Part(from: 0, to: at), name: Part(from: at + 11, to: t.len), proto: true)
+	let dot = try index_of(t, ".")
+	return OnType(type: Part(from: 0, to: dot), name: Part(from: dot + 1, to: t.len), proto: false)
+fn is_known(t: u8[]) -> bool:                           // does compiled code have it?
+	if starts_with(t, "Math."): return is_word(MATH, t[5..<t.len])
+	match split_name(t):
+		Fine(p):
+			read type = t[p.type.from..<p.type.to]
+			read n = t[p.name.from..<p.name.to]
+			if p.proto:
+				if type == "Array": return is_word(OF_ARRAY, n)
+				if type == "TypedArray": return is_word(OF_TYPED, n)
+				if type == "String": return is_word(OF_STRING, n)
+				if type == "Map": return is_word(OF_MAP, n)
+				if type == "Set": return is_word(OF_SET, n)
+			else if n == "from" and typed_kind(type) != NONE: return true
+		Failed: pass
+	return is_word(OTHERS, t) or is_word(GLOBALS, t) or typed_kind(t) != NONE
+fn is_standard(type, n: u8[]) -> bool:
+	if type == "Array": return is_word(ALL_ARRAY, n)
+	if type == "TypedArray": return is_word(ALL_TYPED, n)
+	if type == "String": return is_word(ALL_STRING, n)
+	if type == "Number": return is_word(ALL_NUMBER, n)
+	if type == "Map": return is_word(ALL_MAP, n)
+	if type == "Set": return is_word(ALL_SET, n)
+	if type == "Iterator": return is_word(ALL_ITERATOR, n)
+	if type == "Function": return is_word(ALL_FUNCTION, n)
+	return type == "RegExp" and is_word(ALL_REGEXP, n)
+fn is_field(type, n: u8[]) -> bool:                     // a standard property that is not a function, that the program could compare, or that only some of these have
+	if n == "constructor" or n == "__proto__": return true
+	if type == "Function": return is_word("name length prototype arguments caller", n)
+	if type == "TypedArray": return is_word("buffer byteLength byteOffset setFromBase64 setFromHex toBase64 toHex", n)
+	return type == "RegExp" and is_word("flags source global ignoreCase multiline dotAll unicode unicodeSets sticky hasIndices lastIndex", n)
+fn is_new(t: u8[]) -> bool:                             // no built-in type has something of that name, and no number that an element is read with stands for it
+	if t.len == 0 or t[0] >= '0' and t[0] <= '9' or t[0] == '-' or t == "NaN" or t == "Infinity" or is_word(OF_ALL, t) or symbolic(t): return false
+	if is_standard("Iterator", t): return false
+	read types = TYPES
+	for p in split(types, " "):
+		read type = types[p.from..<p.to]
+		var on: u8[+]
+		on.add_all(type)
+		on.add('.')
+		on.add_all(t)
+		if is_standard(type, t) or is_field(type, t) or is_known(on): return false
+		on.cut(type.len)
+		on.add_all(".prototype.")
+		on.add_all(t)
+		if is_known(on): return false
+	return true
+fn has_own(type, n: u8[]) -> bool:                      // of what every object answers to
+	if n == "toString": return is_word("Function Array TypedArray Number String Boolean RegExp Symbol", type)
+	if n == "toLocaleString": return is_word("Array TypedArray Number", type)
+	if n == "valueOf": return is_word("Number String Boolean Symbol", type)
+	return n == "constructor" or n == "__proto__"
+
+fn look_up(edit s: An, t: u8[]) -> Known:               // the one with this name, such as `Array.prototype.push`
+	let p = split_name(t) else: OnType(type: Part(from: 0, to: 0), name: Part(from: 0, to: 0), proto: false)
+	read type = t[p.type.from..<p.type.to]
+	read n = t[p.name.from..<p.name.to]
+	// What every object has comes from Object.prototype, unless the type has its own.
+	if p.proto and type != "Object" and is_word(OF_ALL, n) and not has_own(type, n): return s.look_up(on_type("Object", n))
+	if not is_known(t):
+		if p.proto and not is_field(type, n) and not symbolic(n) and not is_word(OF_ALL, n) and not is_standard(type, n): return Known(is: prim(UNDEF), why: 0)
+		if not p.proto or is_field(type, n) or symbolic(n): return Known(is: none(), why: s.says.entry(glued("built-in ", t)))
+	let name = s.names.name(t)
+	return Known(is: s.value_of(made(Sort.Native, name, 0)), why: 0)
+fn answer(edit s: An, k: Known, v: V) -> Value: return s.fails(v, k.why) if k.why != 0 else k.is
+fn built_in(edit s: An, t: u8[], v: V) -> Value:
+	let k = s.look_up(t)
+	return s.answer(k, v)
+fn glued(a, b: u8[]) -> u8[+]:
+	var t: u8[+]
+	t.add_all(a)
+	t.add_all(b)
+	return t
+fn on_type(type, n: u8[]) -> u8[+]:
+	var t = glued(type, ".prototype.")
+	t.add_all(n)
+	return t
+fn method(edit s: An, type: u8[], n: Name, v: V) -> Value: // what values of a built-in type have under a name, or without a type a global
+	let some = type.len > 0
+	let key = OfType(first: type[0] if some else 0, second: type[1] if some else 0, name: n)
+	var i = s.methods.find(key) else: NONE
+	if i == NONE:
+		let k = s.look_up(on_type(type, s.names.texts.entries[n].key) if some else s.names.text_of(n))
+		i = s.methods.entry(key)
+		s.methods.entries[i].value = k
+	let k = s.methods.entries[i].value
+	return s.answer(k, v)
+fn property(edit s: An, on, n: Name, v: V) -> Value:    // of a built-in object or function
+	let base = s.names.text_of(on)
+	let of_proto = fine(index_of(base, ".prototype."))
+	if base == "Object.prototype" or not is_known(base) or of_proto:
+		// A method of a built-in function, or a method that is there but not supported.
+		if s.name_is(n, "call") or s.name_is(n, "apply") or s.name_is(n, "bind"): return s.method("Function", n, v)
+		if of_proto: return s.error(v, "property of a built-in method")
+	var t = glued(base, ".")
+	t.add_all(s.names.texts.entries[n].key)
+	let x = constant_of(t) else: return s.built_in(t, v)
+	return num(just(x))
+fn constant_of(t: u8[]) -> f64 or Missing:              // numbers that built-in objects carry
+	if t == "Math.PI": return 3.141592653589793
+	if t == "Math.E": return 2.718281828459045
+	if t == "Math.LN2": return 0.6931471805599453
+	if t == "Math.LN10": return 2.302585092994046
+	if t == "Math.SQRT2": return 1.4142135623730951
+	if t == "Math.SQRT1_2": return 0.7071067811865476
+	if t == "Math.LOG2E": return 1.4426950408889634
+	if t == "Math.LOG10E": return 0.4342944819032518
+	if t == "Number.MAX_SAFE_INTEGER": return 9007199254740991
+	if t == "Number.MIN_SAFE_INTEGER": return -9007199254740991
+	if t == "Number.EPSILON": return 2.220446049250313e-16
+	if t == "Number.MAX_VALUE": return 1.7976931348623157e308
+	if t == "Number.POSITIVE_INFINITY": return inf
+	if t == "Number.NEGATIVE_INFINITY": return -inf
+	return Missing.NotThere
+
+// ---- typeof
+
+sum Typed: Undefined, Object, Boolean, Number, String, Function, Symbol
+fn word(t: Typed) -> u8[+]:
+	var w: u8[+]
+	match t:
+		Undefined: w.add_all("undefined")
+		Object: w.add_all("object")
+		Boolean: w.add_all("boolean")
+		Number: w.add_all("number")
+		String: w.add_all("string")
+		Function: w.add_all("function")
+		Symbol: w.add_all("symbol")
+	return w
+fn typeof_obj(s: An, o: O) -> Typed:
+	let k = s.kind(o)
+	match k.sort:
+		Func, Class: return Typed.Function
+		Native: return Typed.Object if s.name_is(k.n, "Object.prototype") or typeof_global(s.names.texts.entries[k.n].key) == Typed.Object else Typed.Function
+		Sym: return Typed.Symbol
+		_: return Typed.Object
+fn all_in_json(s: An, a: Value) -> bool:                // JSON has a way to write all of these: it leaves out functions and symbols
+	for i in 0..<s.many(a):
+		if s.typeof_obj(s.at(a, i)) != Typed.Object: return false
+	return true
+
+law names_of_built_ins():
+	assert is_known("Array.prototype.push") and is_known("Math.abs") and is_known("Uint8Array.from") and is_known("Uint8Array") and is_known("Object.prototype") and not is_known("Array.prototype.at")
+	assert not is_known("Uint8") and typed_kind("Uint8ClampedArray") == 2 and is_new("foo") and not is_new("at") and not is_new("from")

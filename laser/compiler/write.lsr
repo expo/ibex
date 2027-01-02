@@ -1,0 +1,283 @@
+// The inverse of handed.lsr. write_program also works on a program made here.
+// Emit all values and blocks by number, including those no longer in any instruction list or order.
+use ir
+use sort
+
+record Out: words: u32[+], texts: u8[+]
+fn optional(edit w: u32[+], x: u32):
+	w.add(u32(x != NONE))
+	if x != NONE: w.add(x)
+fn numbers(edit w: u32[+], xs: u32[]):
+	w.add(xs.len)
+	w.add_all(xs)
+fn string(edit o: Out, p: Program, n: Name):
+	read s = p.names.entries[n].key
+	o.words.add_all([o.texts.len, s.len])
+	o.texts.add_all(s)
+fn values(edit w: u32[+], a: Arg[]):
+	w.add(a.len)
+	for x in a: w.add(x.v)
+fn flagged(edit w: u32[+], a: Arg[]):
+	w.add(a.len)
+	for x in a: w.add_all([x.v, u32(x.how == How.Spread)])
+fn write_fact(edit w: u32[+], fact: Fact, a: Arg[]):
+	match fact:
+		Cmp(how, sure): w.add_all([0, u32(how), a[1].v, u32(sure)])
+		Truthy: w.add(1)
+		Falsy: w.add(2)
+		Nullish: w.add(3)
+		NotNullish: w.add(4)
+		TypeIs(n): w.add_all([5, n])
+		TypeNot(n): w.add_all([6, n])
+		InstIs: w.add_all([7, a[1].v])
+		InstNot: w.add_all([8, a[1].v])
+
+// A computed property occupies two args but counts as one part. Lit keeps the values in a separate list.
+fn properties(edit w: u32[+], a: Arg[], lit: bool):
+	let count = w.len
+	w.add(0)
+	var i = 0
+	while i < a.len:
+		w[count] += 1
+		let at = a[i].how == How.Key or a[i].how == How.Naming
+		let naming = a[i].how == How.Naming
+		read x = a[i + u32(at)]
+		if lit:
+			match x.how:
+				Plain: w.add(0)
+				Method: w.add(1)
+				Get: w.add(2)
+				Set: w.add(3)
+				Spread: w.add(4)
+				Proto: w.add(5)
+				Key, Naming: assert false
+			w.optional(x.with)
+			w.add(u32(naming))
+		else:
+			if at: w.add_all([1, a[i].v, u32(naming)])
+			else if x.how == How.Spread: w.add(2)
+			else: w.add_all([0, x.with])
+			w.add(x.v)
+		i += 1 + u32(at)
+	if lit: w.values(a)
+
+// Rust has two sums here. Each Ext has its list of operands last.
+fn write_op(edit o: Out, p: Program, op: Op, a: Arg[]):
+	edit w = o.words
+	match op:
+		Undef: w.add(0)
+		Null: w.add(1)
+		Bool(x): w.add_all([2, u32(x)])
+		Num(x): w.add_all([3, u32(bits(x) & 0xffffffff), u32(bits(x) >> 32)])
+		Str(n): w.add_all([4, n])
+		Param(i): w.add_all([5, i])
+		Rest(i): w.add_all([6, i])
+		This: w.add(7)
+		Callee: w.add(8)
+		Cap(i): w.add_all([9, i])
+		Active: w.add(10)
+		Home: w.add(11)
+		Newt: w.add(12)
+		Native(n): w.add_all([13, n])
+		Fun(f):
+			w.add_all([14, f])
+			w.values(a)
+		Class(c, heir):
+			w.add_all([15, c, u32(heir)])
+			if heir: w.add(a[0].v)
+			w.values(a[u32(heir)..<a.len])
+		SuperCall(c, own, all):
+			w.add_all([16, c, a[0].v, a[1].v, a[2].v, u32(own), u32(all)])
+			w.flagged(a[3..<a.len])
+		Super(c, n): w.add_all([17, c, n, 0, a[0].v, a[1].v, a[2].v])
+		SuperFixed(c, n): w.add_all([17, c, n, 1, a[0].v, a[1].v, a[2].v])
+		Phi:
+			w.add_all([18, a.len])
+			for x in a: w.add_all([x.with, x.v])
+		Is(fact):
+			w.add_all([19, a[0].v])
+			w.write_fact(fact, a)
+		Bin(how): w.add_all([20, u32(how), a[0].v, a[1].v])
+		Un(how): w.add_all([21, u32(how), a[0].v])
+		Cat:
+			w.add(22)
+			w.values(a)
+		GGet(g): w.add_all([23, g])
+		GSet(g, unset): w.add_all([24, g, a[0].v])
+		NewCell: w.add_all([25, a[0].v])
+		CGet: w.add_all([26, a[0].v])
+		CSet: w.add_all([27, a[0].v, a[1].v])
+		Def(n): w.add_all([28, a[0].v, n, a[1].v])
+		Get(n): w.add_all([29, a[0].v, n])
+		Set(n): w.add_all([30, a[0].v, n, a[1].v])
+		Del(n): w.add_all([31, a[0].v, n])
+		GetI: w.add_all([32, a[0].v, a[1].v])
+		SetI: w.add_all([33, a[0].v, a[1].v, a[2].v])
+		Obj:
+			w.add(34)
+			w.properties(a, false)
+		Arr:
+			w.add(35)
+			w.flagged(a)
+		Regex(s, flags): w.add_all([36, s, flags])
+		Call:
+			w.add_all([37, a[0].v, a[1].v])
+			w.flagged(a[2..<a.len])
+		New:
+			w.add_all([38, a[0].v])
+			w.flagged(a[1..<a.len])
+		Check: w.add_all([39, a[0].v])
+		Take(n): w.add_all([40, a[0].v, n])
+		IterOpen: w.add_all([41, a[0].v])
+		IterStep: w.add_all([42, a[0].v, a[1].v])
+		IterMore: w.add_all([43, a[0].v, a[1].v])
+		IterAt: w.add_all([44, a[0].v, a[1].v])
+		IterNext: w.add_all([45, a[0].v, a[1].v])
+		IterClose(q): w.add_all([46, a[0].v, u32(q)])
+		Early(n): w.add_all([47, a[0].v, n])
+		Unsup(n):
+			w.add(49)
+			o.string(p, n)
+		_:
+			w.add(48)
+			match op:
+				Try: w.add(0)
+				Caught: w.add(1)
+				Args: w.add(2)
+				Argc: w.add(3)
+				ArgAt: w.add(4)
+				BigInt(n): w.add_all([5, n])
+				Template(n): w.add_all([6, n])
+				TypeofGlobal(n): w.add_all([7, n])
+				SetGlobal(n): w.add_all([8, n])
+				Const: w.add(9)
+				Key: w.add(10)
+				DefAt: w.add(11)
+				DelAt: w.add(12)
+				Lit:
+					w.add(13)
+					w.properties(a, true)
+					return
+				Holey:
+					w.add_all([14, a.len])
+					for x in a: w.add(u32(x.how == How.Spread))
+				Omit: w.add(15)
+				SuperGet(c, s): w.add_all([16, c, u32(s)])
+				SuperSet(c, s): w.add_all([17, c, u32(s)])
+				HasPrivate(n): w.add_all([18, n])
+				ForIn: w.add(19)
+				Still: w.add(20)
+				Pairs: w.add(21)
+				CopyIn: w.add(22)
+				ArgCut(k): w.add_all([23, u32(k)])
+				Settled(n): w.add_all([24, n])
+				Gen(k): w.add_all([25, k])
+				Yield(q): w.add_all([26, u32(q)])
+				Resumed: w.add(27)
+				Await: w.add(28)
+				AsyncIter: w.add(29)
+				IterRec: w.add(30)
+				IterCall(k): w.add_all([31, k])
+				Missing: w.add(32)
+				IterRes: w.add(33)
+				StepOver: w.add(34)
+				Step(n): w.add_all([35, n])
+				Steps(n): w.add_all([36, n])
+				SetThis: w.add(37)
+				Brand(c): w.add_all([38, c])
+				IsFn(f): w.add_all([39, f])
+				_: assert false
+			w.values(a)
+
+fn by_value(x: Row[Name]) -> V: return x.of
+fn write_func(edit o: Out, p: Program, f: Func):
+	o.string(p, f.name)
+	o.words.add(f.vals.len)
+	var checks, holes: u32[+]
+	var sought = copy(f.former)
+	for x, v in f.vals:
+		o.write_op(p, x.op, f.args[x.from..+x.many])
+		o.words.add(x.pos)
+		let unset = unset_name(x.op)
+		if unset != SURE: checks.add_all([v, unset])
+		match x.op:
+			Check(n):
+				if n != NONE: sought.add(Row[Name](of: v, x: n))
+			Undef(hole):
+				if hole: holes.add(v)
+			_: pass
+	edit w = o.words
+	w.add(f.blocks.len)
+	for b in f.blocks:
+		w.numbers(b.ins)
+		match b.term:
+			None: w.add(0)
+			Jump(t): w.add_all([1, t])
+			Br(v, y, n): w.add_all([2, v, y, n])
+			Ret(v): w.add_all([3, v])
+			Throw(v): w.add_all([4, v])
+		w.numbers(b.preds)
+		w.optional(b.exc)
+	w.numbers(f.order)
+	w.add_all([f.caps, f.params, f.js, f.length, f.sort, u32(f.listed)])
+	w.optional(f.passed)
+	w.add(checks.len / 2)
+	w.add_all(checks)
+	if f.former.len > 0: sort_by(edit sought, by_value)
+	w.add(sought.len)
+	for x in sought: w.add_all([x.of, x.x])
+	w.numbers(holes)
+	var kept = copy(f.kept)
+	sort(edit kept)
+	w.numbers(kept)
+	w.numbers(f.aside)
+
+fn write_program(p: Program) -> u8[+]:
+	var o: Out
+	let named = p.names.entries.len - p.extra_names
+	o.words.add_all([0x31524949, 0, 0, named])
+	for n in 0..<named: o.string(p, n)
+	o.words.add(p.funcs.len)
+	for f in p.funcs: o.write_func(p, f)
+	edit w = o.words
+	w.add(p.classes.len)
+	for c in p.classes:
+		w.add_all([c.ctor, c.methods.len])
+		for m in c.methods:
+			w.add(m.key)
+			w.optional(m.at)
+			w.add_all([m.f, u32(m.kind), u32(m.fixed), m.caps])
+		w.add_all([u32(c.simple), u32(c.brand), u32(c.private)])
+	let olds = w.len
+	w.add(0)
+	for f, id in p.funcs:
+		if f.class == NONE: continue
+		w[olds] += 1
+		w.add_all([id, f.class])
+	w.add(p.globals.len)
+	for g in p.globals: o.string(p, g.name)
+	w.add(p.globals.len)
+	for g in p.globals: w.add(u32(g.lexical))
+	w.add(p.globals.len)
+	for g in p.globals: w.add(u32(g.within))
+	w.add(p.globals.len)
+	for g in p.globals: w.optional(g.owner)
+	w.numbers(p.once)
+	w.add(p.templates.len)
+	for t in p.templates:
+		w.add(t.len)
+		for part in t:
+			w.optional(part.text)
+			w.add(part.raw)
+	w.numbers(p.lines)
+	w.numbers(p.enums)
+	w.add(p.policy.len)
+	for x in p.policy: w.add(x)
+	if p.starts.len > 0: w.numbers(p.starts)
+	w[1] = w.len - 3
+	w[2] = o.texts.len
+	var out: u8[+]
+	out.room(w.len * 4 + o.texts.len)
+	out.add_all(w[0..<w.len] as u8[])
+	out.add_all(o.texts)
+	return out

@@ -1,0 +1,97 @@
+// Text that several `+` in a row put together. Only the last of them makes a text, out of all the pieces. The sums before it are never seen by anyone, unless the interpreter takes over
+// in between, for which they are made then.
+use body
+use fields
+use map
+use ir
+use value
+use found
+use an
+use asked
+use loops
+use laid
+use flow
+use em
+use conv
+use plans
+use live
+use hand
+use single
+use turning
+
+fn is_joined(s: Em, v: V) -> bool:                      // is it the sum in `s += x` for a variable in a cell or a global?
+	read x = s.flows[s.f].of[v]
+	return x.join != NONE and s.flows[s.f].joins[x.join].old != v
+fn is_text_for_sure(s: Em, v: V) -> bool:
+	let at = s.an.copies[s.c].at + v
+	return s.an.said[at].error == 0 and s.an.said[at].ask == 0 and not s.an.fast.has(at) and not s.an.trusts.has(at) and s.an.vals[at].only(STR)
+fn is_piece(s: Em, v: V) -> bool:
+	let a = s.in_use(v)
+	return not a.is_none() and a.objs == 0 and not a.may(UNSET) and not s.peeks(v)
+fn is_sum(op: Op) -> bool: return op == Op.Bin(Bin.Add)
+fn find_chains(edit s: Em, p: Program):                 // the sums that are nothing but the start of a longer one, or a piece of it, with their own pieces
+	read f = p.funcs[s.f]
+	s.late = Map()
+	var some = false
+	for x, v in f.vals: some = some or is_sum(x.op) and s.is_text_for_sure(v)
+	if not some: return
+	var by = table(f.vals.len, NONE)                // the only operation that uses it
+	var many = table(f.vals.len, 0)
+	for b in f.order:
+		for x in f.blocks[b].ins:
+			for a in f.args[f.vals[x].from..+f.vals[x].many]:
+				by[a.v] = x
+				many[a.v] += 2 if is_phi(f, x) else 1
+	for b in f.blocks:
+		if asked(b.term) != NONE: many[asked(b.term)] += 2
+	for b in f.order:
+		if not runs(s.an, s.c, b): continue
+		read ins = f.blocks[b].ins
+		for v, i in ins:
+			if many[v] != 1 or not is_sum(f.vals[v].op) or not s.is_text_for_sure(v): continue
+			let x = f.arg(v, 0)
+			let y = f.arg(v, 1)
+			if not s.is_piece(x) or not s.is_piece(y) or s.is_joined(v) or s.flows[s.f].root(v) != v or s.reps[v] != Rep.R: continue
+			// What grows in place stays where it is.
+			if s.flows[s.f].of[v].grows and not s.late.has(x) and is_made_of_text(f.vals[s.flows[s.f].root(x)].op): continue
+			let u = by[v]
+			if not has(ins[i + 1..<ins.len], u) or not s.is_text_for_sure(u) or not is_sum(f.vals[u].op) and f.vals[u].op != Op.Cat: continue
+			var all = s.pieces(x)
+			all.add_all(s.pieces(y))
+			if all.len <= 24 and s.stays(f, all, ins[i + 1..<ins.len], v, u): s.late.set(v, all)
+fn is_made_of_text(op: Op) -> bool:
+	match op:
+		Phi, Bin, Cat: return true
+		_: return false
+fn stays(s: Em, f: Func, pieces: V[], ins: V[], v, u: V) -> bool: // does nothing change one of the pieces of v before u puts them together?
+	read flow = s.flows[s.f]
+	for w in ins:
+		if is_turn(f, w): return false
+		if is_sum(f.vals[w].op) and (flow.of[w].grows or s.is_joined(w)) and not (w == u and not s.is_joined(w) and f.arg(w, 0) == v):
+			for x in pieces:
+				if flow.root(x) == flow.root(f.arg(w, 0)): return false
+		if w == u: return true
+	return true
+fn pieces(s: Em, v: V) -> V[+]:                         // of a value, or just that
+	let i = s.late.find(v) else: return [v]
+	return copy(s.late.entries[i].value)
+fn all_pieces(s: Em, l: V[]) -> Ex[+]:                  // of some values
+	var all: Ex[+]
+	for v in l:
+		for x in s.pieces(v): all.add(s.ex(x))
+	return all
+fn cat_of(edit s: Em, l: V[]) -> Ex: return s.cat(s.all_pieces(l)) // text out of them
+fn chained(edit s: Em, p: Program, v, a, b: V) -> bool: // a sum with one of these in it. False if there is none
+	if s.late.has(v): return true
+	if not s.late.has(a) and not s.late.has(b): return false
+	let first = s.ex(a)
+	if s.late.has(a) or not s.flows[s.f].of[v].grows or not first.is.only(STR):
+		s.set_val(v, s.cat_of([a, b]), p)
+		return true
+	let e = s.conv(first, Rep.R)
+	var l: Text[+]
+	for x in s.pieces(b):
+		let y = s.ex(x)
+		l.add(s.conv(s.as_text(y), Rep.R))
+	s.set_val(v, str(s.e([e, n(l.len), s.listed(l, ", ")], "str_grows($, $, (u32[]){ $ })")), p)
+	return true

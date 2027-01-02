@@ -1,0 +1,465 @@
+// Properties and elements: what reading one gives, and what setting one does.
+use map
+use ir
+use number
+use value
+use sets
+use names
+use found
+use look
+use notes
+use an
+use classes
+use calls
+use builtin
+
+fn is_place(s: An, n: Name) -> bool: return s.names.index[n] != NONE // the name of an element
+fn is_private(s: An, n: Name) -> bool: return s.names.marked(n, PRIVATES)
+fn is_brand(s: An, n: Name) -> bool: return s.names.marked(n, BRAND) and not s.names.marked(n, SECRET)
+fn is_added(s: An, n: Name) -> bool: return s.notes.added.entries.len > 0 and s.notes.added.has(s.names.texts.entries[n].key) // the program puts it on something built in
+fn comes_later_somewhere(p: Program, s: An, a: Value, n: Name, set: bool) -> bool: // on the prototype of one of these, and it matters
+	if s.notes.added_to.entries.len == 0: return false
+	for i in 0..<s.many(a):
+		let o = s.at(a, i)
+		let k = s.kind(o)
+		let at = s.prop(o, n)
+		if k.sort == Sort.Inst and comes_later(p, s, k.n, n, set) and (set or at == NONE or s.prop_is(o, at).absent): return true
+	return false
+
+// ---- reading a property
+
+fn inherited(edit s: An, o: O, n: Name, v: V) -> Value: // a name that an object without such a property of its own still answers to
+	if s.is_private(n): return s.error(v, "private name of another class")
+	if s.objs[o].bare or not s.names.marked(n, INHERITED): return prim(UNDEF)
+	return s.method("Object", n, v)
+fn get(p: Program, edit s: An, a: Value, n: Name, v: V) -> Value:
+	if s.is_any(a): return s.error(v, "property of something unknown")
+	let bare = a.bits & ~NULLISH == 0
+	if s.is_added(n) and not (bare and s.all_are(a, INSTS | LITS)): return s.ask(v, "name that the program puts on something built in", none())
+	if a.may(STR) and s.names.marked(n, DIGIT): return s.ask(v, "unit of a text by its place as text", none())
+	if s.is_private(n) and not (bare and s.all_are(a, INSTS | CLASSES)): return s.error(v, "private name of another class")
+	if comes_later_somewhere(p, s, a, n, false): return s.ask(v, "name that the program puts on a prototype later", none())
+	s.same_props(a, n)
+	var r = none()
+	var k = Call()
+	for i in 0..<s.many(a):
+		let o = s.at(a, i)
+		s.reads(o)
+		if s.objs[o].paired(n):
+			let any = s.any()
+			let x = s.ask(v, "getter that an object put on itself", any)
+			r = s.join(r, x)
+			continue
+		if s.objs[o].is_dict():
+			let x = s.inherited(o, n, v)
+			let elem = s.objs[o].elem
+			r = s.join(r, elem)
+			r = s.join(r, x).with(UNDEF)
+			continue
+		let kind = s.kind(o)
+		let at = s.prop(o, n)
+		if at != NONE:
+			let own = s.prop_is(o, at)
+			r = s.join(r, own.is)
+			if not own.absent: continue
+			if own.is.may(UNDEF) and kind.sort == Sort.Inst and has_held(p, s, kind.n, n): return s.error(v, "property that hides one of a prototype some of the time")
+		var x = none()
+		if kind.sort == Sort.Class:
+			match s.of_parents(o, n):
+				Fine(is): x = s.ask(v, "static property that a class has from its parent", is)
+				Failed: x = of_class(p, edit s, o, n, v, edit k)
+		else if kind.sort == Sort.Inst: x = of_class(p, edit s, o, n, v, edit k)
+		else: x = s.of_built_in(o, n, v)
+		r = s.join(r, x)
+	if a.may(STR):
+		let x = num(lengths()) if s.name_is(n, "length") else s.method("String", n, v)
+		r = s.join(r, x)
+	if a.may(NUM):
+		let x = s.method("Number", n, v)
+		r = s.join(r, x)
+	if a.may(BOOL):
+		let x = s.method("Boolean", n, v)
+		r = s.join(r, x)
+	if k.targets.len > 0: s.set_call(v, edit k)
+	return r
+fn set_call(edit s: An, v: V, edit k: Call):            // says which functions the operation gets to
+	let i = s.copies[s.cur].calls.entry(v)
+	s.copies[s.cur].calls.entries[i].value = take(edit k)
+fn of_class(p: Program, edit s: An, o: O, n: Name, v: V, edit k: Call) -> Value: // what an instance has from its class, or a class itself
+	let c = s.kind(o).n
+	let fixed = s.sort_of(o) == Sort.Class
+	if fixed and s.is_private(n):                   // a class does not have the private methods of its parent
+		var own = false
+		for m in p.classes[c].methods: own = own or m.key == n and m.fixed
+		if not own: return s.error(v, "private name of another class")
+	if not fixed:
+		let h = held(p, s, c, n)
+		if h.number != NONE: return s.take_held(h, v)
+	let m = in_class(p, s, c, n, fixed)
+	if m.f != NONE:
+		if m.kind == MKind.Method: return s.func(m.f)
+		if m.kind == MKind.Set: return s.error(v, "private name without a getter") if s.is_private(n) else prim(UNDEF)
+		return runs(p, edit s, m.f, o, [], v, edit k)
+	if not fixed: return s.inherited(o, n, v)
+	if s.name_is(n, "prototype"): return s.odd()    // compiled code asks for it each time
+	if s.name_is(n, "name"): return s.error(v, "name of a class")
+	return s.method("Function", n, v)
+fn runs(p: Program, edit s: An, f: F, o: O, args: Given[], v: V, edit k: Call) -> Value: // a getter or setter of this object
+	let g = s.obj(made(Sort.Func, f, 0))
+	let this = s.of(o)
+	let a = invoke(p, edit s, g, this, args, v, false)
+	k.targets.add(a.to)
+	k.by.add(By(obj: o, to: a.to))
+	return a.is
+fn of_built_in(edit s: An, o: O, n: Name, v: V) -> Value: // what other objects have that isn't theirs alone
+	let k = s.kind(o)
+	let length = s.name_is(n, "length")
+	match k.sort:
+		Lit: return s.inherited(o, n, v)
+		Err:
+			if s.names.marked(n, INHERITED) or s.name_is(n, "stack") or s.name_is(n, "name") or s.name_is(n, "cause"): return s.error(v, "what an error has besides its message")
+			return s.inherited(o, n, v)
+		Arr:
+			if length and not s.objs[o].general: return num(just(f64(s.objs[o].props.entries.len)))
+			return num(lengths()) if length else s.method("Array", n, v)
+		Ta:
+			if s.name_is(n, "BYTES_PER_ELEMENT"): return num(just(f64(SIZES[k.n])))
+			return num(lengths()) if length else s.method("TypedArray", n, v)
+		Map: return num(lengths()) if s.name_is(n, "size") else s.method("Map", n, v)
+		Set: return num(lengths()) if s.name_is(n, "size") else s.method("Set", n, v)
+		It: return s.method("Iterator", n, v)
+		Re: return s.method("RegExp", n, v)
+		Sym: return s.error(v, "property of a symbol") if s.name_is(n, "description") or s.names.marked(n, INHERITED) else prim(UNDEF)
+		Native:
+			let x = s.property(k.n, n, v)
+			s.of_native.set(PropOf(obj: o, name: n), x)
+			return x
+		Func, Cell: return s.method("Function", n, v)
+		Class, Inst, Any, Odd: return none()
+
+// ---- setting one
+
+fn can_put(s: An, o: O, n: Name) -> bool:               // whether there is a compiled form for a property that is put on an object
+	match s.sort_of(o):
+		Lit, Inst, Err, Class: return true
+		Arr: return s.name_is(n, "length")
+		_: return false
+fn seen_ones(edit s: An, a: Value) -> Value: return s.picked(a, ~(ANYS | ODDS)) // those that are not only for the interpreter
+fn set(p: Program, edit s: An, a: Value, n: Name, x: Value, v: V, own: bool) -> Value: // own: the property is put on the object whatever its class has
+	// This is no property but another prototype, and only the interpreter has a form for objects with one.
+	if not own and s.name_is(n, "__proto__"): return s.ask(v, "setting the prototype", prim(UNDEF))
+	if s.is_any(a): s.ask(v, "setting a property of something unknown", none())
+	let list = s.seen_ones(a)
+	if s.is_private(n) and a.bits & ~NULLISH != 0: return s.error(v, "private name of another class")
+	if not own and comes_later_somewhere(p, s, list, n, true): return s.ask(v, "setting a name that the program puts on a prototype later", prim(UNDEF))
+	var k = Call()
+	for i in 0..<s.many(list):
+		let o = s.at(list, i)
+		let r = put(p, edit s, a, o, n, x, v, own, edit k) else: continue
+		return r
+	s.same_props(list, n)
+	if k.targets.len > 0: s.set_call(v, edit k)
+	return prim(UNDEF)
+sum Next: GoesOn                                        // an operation on one of several objects is done, and nothing keeps it from the next one
+fn put(p: Program, edit s: An, a: Value, o: O, n: Name, x: Value, v: V, own: bool, edit k: Call) -> Value or Next: // on one of those in `a`
+	let kind = s.kind(o)
+	let at = s.prop(o, n)
+	let inst = kind.sort == Sort.Inst
+	let setter = setter(p, s, kind.n, n, false) if inst else NONE
+	if s.is_private(n) and not own and at == NONE and setter == NONE: return s.error(v, "private name of another class")
+	match kind.sort:
+		Inst:
+			if s.objs[o].paired(n):
+				s.ask(v, "setter that an object put on itself", none())
+				return Next.GoesOn
+			if s.is_brand(n) and setter == NONE: return s.error(v, "setting a private method")
+			if not own and held(p, s, kind.n, n).is == Held.Acc:
+				s.ask(v, "setter on the prototype of a function", none())
+				return Next.GoesOn
+			// As long as the field is there it is what is set, and before that, in the constructor above, or after `delete` it is the setter.
+			if not own and at != NONE and setter != NONE:
+				s.add_prop(o, n, x, true)
+				s.ask(v, "setting a field that covers a setter", none())
+				return Next.GoesOn
+			if not own and setter == NO_SETTER: return s.error(v, "setting a property that only has a getter")
+			if not own and setter != NONE:
+				runs(p, edit s, setter, o, [Given(is: x, spread: false)], v, edit k)
+				return Next.GoesOn
+			let sure = s.is_old(kind.n) or definite(p, edit s, kind.n, n)
+			s.add_prop(o, n, x, not sure)
+		Lit:
+			if s.objs[o].general or s.is_place(n):
+				s.generalize(o)
+				s.add_elem(o, x)
+			else: s.add_prop(o, n, x, at == NONE or s.prop_is(o, at).absent)
+		Err:
+			for e in s.objs[o].props.entries:
+				if e.value.absent and e.key != n: return s.error(v, "several properties on an error")
+			// It is worked out when somebody asks for it. The runtime does that, and keeps what a program puts there.
+			if s.name_is(n, "stack"): return s.error(v, "the stack of an error")
+			s.add_prop(o, n, x, at == NONE or s.prop_is(o, at).absent)
+		Class:
+			if not own and setter(p, s, kind.n, n, true) != NONE or s.is_brand(n): return s.error(v, "static accessor")
+			let fixed = s.name_is(n, "prototype") or s.name_is(n, "name") or s.name_is(n, "length")
+			if fixed and (not own or s.is_old(kind.n)): return s.ask(v, "setting the prototype, name or length of a function", prim(UNDEF))
+			s.add_prop(o, n, x, true)
+		_:
+			if kind.sort == Sort.Arr and s.name_is(n, "length"):
+				s.generalize(o)
+				if not x.is_num(): return s.error(v, "length set to something that is not a number")
+			else if kind.sort != Sort.Func or not s.is_any(a): // the interpreter sets it in any case, whatever the object is
+				var what = glued("setting .", s.names.texts.entries[n].key)
+				what.add_all(" on this kind of object")
+				return s.error(v, what)
+	return Next.GoesOn
+
+// ---- elements
+
+fn fixed_symbol(p: Program, s: An, o: O) -> bool:       // a symbol that is made only once and always there, with a description that is written there. Such a symbol can stand for a name
+	let k = s.kind(o)
+	if k.sort != Sort.Sym: return false
+	var once = s.sites[s.site(k.n, k.v)] & ONCE != 0
+	for e in s.shared.entries: once = once or e.value == k
+	read f = p.funcs[k.n]
+	let many = f.vals[k.v].many
+	match f.vals[k.v].op:
+		Call: once = once and many <= 3 and f.all_plain(k.v)
+		_: return false
+	if not once or many < 3: return once
+	match f.vals[f.arg(k.v, 2)].op:
+		Str: return true
+		_: return false
+// The property that a symbol stands for, if that is known and all these objects have places for their properties. Compiled code sees to it that the symbol is there.
+fn symbol_name(p: Program, edit s: An, a, key: Value) -> Name: // or NONE
+	let o = s.one(key)
+	if o == NONE or key.bits & ~UNDEF != 0 or a.objs == 0 or a.bits & ~NULLISH != 0 or not fixed_symbol(p, s, o): return NONE
+	var all = s.all_are(a, LITS | INSTS)
+	for i in 0..<s.many(a):
+		let x = s.at(a, i)
+		s.reads(x)
+		all = all and not s.objs[x].is_dict()
+	if not all: return NONE
+	var t = glued(SYMBOL, "")
+	t.add_number(o)
+	return s.names.name(t)
+fn place_of(x: f64) -> u64: return 0xffffffffffffffff if x >= 18446744073709551615.0 else u64(floor(x)) if x > 0 else 0 // the number of an element
+fn in_row(edit s: An, o: O, x: f64) -> Value:           // the value at a known place of a row
+	s.reads(o)
+	if not (x >= 0) or not is_int(x): return prim(UNDEF)
+	let n = s.names.number_name(place_of(x))
+	let i = s.prop(o, n)
+	return prim(UNDEF) if i == NONE else s.prop_is(o, i).is
+record OnKey: a, key: Value
+// Those of some objects that have elements, and the numbers among some keys, if there are others as well that compiled code cannot do.
+fn indexed(edit s: An, a, key: Value) -> OnKey or Missing:
+	if s.is_open(a) or s.is_any(key) or not key.may(NUM): return Missing.NotThere
+	let nums = key.only(NUM | UNDEF)
+	let lits = s.all_are(a, LITS)
+	let bits = a.bits & NULLISH
+	if not nums and not lits and key.may(STR) and s.all_are(a, ARRS | LITS):
+		// An array that the training run never made, where it had objects with names as keys.
+		var l: O[+]
+		var fits = true
+		for i in 0..<s.many(a):
+			let k = s.kind(s.at(a, i))
+			if s.never(k.n, k.v): continue
+			l.add(s.at(a, i))
+			fits = fits and k.sort == Sort.Lit
+		if fits and l.len > 0: return OnKey(a: s.these(l).with(bits), key: prim(STR))
+	let good = s.picked(a, ARRS | TAS | u32(LITS if nums else 0))
+	if good.objs == 0 or nums and good.objs == a.objs or not nums and lits: return Missing.NotThere
+	return OnKey(a: good.with(bits), key: key if nums else num(key.num))
+fn has_place(s: An, a: Value, n: Name) -> bool: return s.is_place(n) and s.some_is(a, ARRS | TAS) // the name is the place of an element in one of these
+fn read_index(p: Program, edit s: An, a, key: Value, v: V, ob: bool) -> Value: // ob: the program asks whether it is undefined
+	if key.text != NONE and key.only(STR):
+		if s.has_place(a, key.text): return s.ask(v, "element by its place as text", none())
+		return get(p, edit s, a, key.text, v)
+	let n = symbol_name(p, edit s, a, key)
+	if n != NONE: return get(p, edit s, a, n, v)
+	if s.is_any(a): return s.error(v, "element of something unknown")
+	let nums = key.only(NUM | UNDEF)
+	let x = key.constant() else: nan
+	let known = fine(key.constant())
+	var r = none()
+	var elems = a.may(STR)
+	for i in 0..<s.many(a):
+		let o = s.at(a, i)
+		let k = s.kind(o)
+		if k.sort == Sort.Lit:
+			if key.bits == 0 and key.objs != 0: return s.error(v, "symbol or object as the name of a property")
+			s.reads(o)
+			let all = s.all_in(o)
+			r = s.join(r, all).with(UNDEF)
+			continue
+		if not nums: return s.error(v, "property by a computed name")
+		if k.sort == Sort.Arr:
+			if known and not s.objs[o].general:
+				let is = s.in_row(o, x)
+				r = s.join(r, is)
+				let place = s.names.number_name(place_of(x))
+				s.same_props(a, place)
+				continue
+			s.generalize(o)
+			let is = s.read_elem(o)
+			r = s.join(r, is)
+		else if k.sort == Sort.Ta: r = s.join(r, num(elem_of(k.n)))
+		else: return s.error(v, "element of this kind of object")
+		elems = true
+	s.same_elems(a)
+	if a.may(STR):
+		if not nums: return s.error(v, "property by a computed name")
+		r = s.join(r, prim(STR))
+	if a.may(NUM | BOOL) or elems and (ob or key.may(UNDEF)): r = r.with(UNDEF)
+	return r
+fn set_index(p: Program, edit s: An, a, key, x: Value, v: V) -> Value:
+	if key.text != NONE and key.only(STR):
+		if s.has_place(a, key.text): return s.error(v, "element by its place as text")
+		return set(p, edit s, a, key.text, x, v, false)
+	let n = symbol_name(p, edit s, a, key)
+	if n != NONE: return set(p, edit s, a, n, x, v, false)
+	if s.is_any(a): s.ask(v, "setting an element of something unknown", none())
+	let list = s.seen_ones(a)
+	let i = key.constant() else: nan
+	for j in 0..<s.many(list):
+		let o = s.at(list, j)
+		let k = s.sort_of(o)
+		if k == Sort.Lit:
+			if key.bits == 0 and key.objs != 0: return s.error(v, "symbol or object as the name of a property")
+			s.generalize(o)
+			s.add_elem(o, x)
+			continue
+		if not key.only(NUM | UNDEF): return s.error(v, "property set by a computed name")
+		if k == Sort.Arr:
+			if not s.objs[o].general and i >= 0 and is_int(i) and i < f64(s.objs[o].props.entries.len):
+				let place = s.names.number_name(place_of(i))
+				s.add_prop(o, place, x, false)
+				s.same_props(list, place)
+				continue
+			s.generalize(o)
+			s.add_elem(o, x)
+		else if k == Sort.Ta:
+			if x.objs != 0: return s.error(v, "object stored in a typed array")
+		else: return s.error(v, "element of this kind of object")
+	s.same_elems(list)
+	return prim(UNDEF)
+
+// ---- object literals
+
+sum From: Named(name: Name), Computed, All              // where a part of an object literal puts what it has: under a name, under any name, or it is `...x`
+record Piece:
+	from: From
+	is: Value
+fn gives_all(x: Piece) -> bool: return x.from == From.All
+// A name that a later part surely gives again does not keep what an earlier part gave.
+fn literal(edit s: An, o: O, parts: Piece[], v: V) -> Value:
+	var general, odd = false
+	for x in parts:
+		match x.from:
+			Named(n): general = general or s.is_place(n)
+			Computed: general = true
+			All:
+				odd = odd or s.is_any(x.is)
+				for i in 0..<s.many(x.is): general = general or s.objs[s.at(x.is, i)].is_dict()
+	if general: s.generalize(o)
+	var good: Piece[+]
+	for x in parts:
+		if not gives_all(x) or x.is.only(~STR): good.add(x)
+		else:
+			let l = s.pick_listed(x.is, v, "spread of this kind of object")
+			good.add(Piece(from: x.from, is: l.with(x.is.bits & NULLISH)))
+	for x in good:
+		if not gives_all(x): continue
+		for i in 0..<s.many(x.is): s.listed(s.at(x.is, i), v)
+	if s.objs[o].general:
+		for x in good:
+			if not gives_all(x):
+				s.add_elem(o, x.is)
+				continue
+			for i in 0..<s.many(x.is):
+				s.listed(s.at(x.is, i), v)
+				let all = s.all_in(s.at(x.is, i))
+				s.add_elem(o, all)
+		return s.of(o)
+	var names: Map[Name, bool]                      // in order. Are they only known from the training run? Some of what is copied may only be known to the interpreter
+	if odd:
+		for t in s.notes.copied_names(s.site(s.f, v)):
+			let n = s.names.name(t)
+			names.set(n, true)
+	let mixed = s.literal_names(good, edit names)
+	for e in copy(names.entries):
+		var is = Prop(is: none(), absent: true)
+		for i in 0..<good.len:
+			s.add_part(good[good.len - 1 - i], e.key, edit is)
+			if not is.absent: break
+		if is.absent and e.value: is.is = s.any()
+		s.add_prop(o, e.key, is.is, is.absent)
+	s.fill(o, s.here + v, names, mixed)
+	return s.of(o)
+fn literal_names(s: An, parts: Piece[], edit names: Map[Name, bool]) -> bool: // adds those that the parts have. Is their order not always the same?
+	var mixed = false
+	for x in parts:
+		match x.from:
+			Named(n):
+				names.entry(n)
+				continue
+			_: pass
+		for i in 0..<s.many(x.is):
+			read b = s.objs[s.at(x.is, i)]
+			mixed = mixed or not b.ordered() or i > 0 and not s.same_names(b, s.objs[s.at(x.is, 0)])
+			for e in b.props.entries:
+				if not s.names.marked(e.key, SECRET): names.entry(e.key)
+	return mixed
+fn same_names(s: An, a, b: Obj) -> bool:                // but for private ones
+	var i = 0
+	for e in b.props.entries:
+		if s.names.marked(e.key, SECRET): continue
+		while i < a.props.entries.len and s.names.marked(a.props.entries[i].key, SECRET): i += 1
+		if i == a.props.entries.len or a.props.entries[i].key != e.key: return false
+		i += 1
+	while i < a.props.entries.len and s.names.marked(a.props.entries[i].key, SECRET): i += 1
+	return i == a.props.entries.len
+fn add_part(edit s: An, x: Piece, n: Name, edit to: Prop): // what one part gives for this name, and whether it surely does
+	match x.from:
+		Named(m):
+			if m != n: return
+			to.is = s.join(to.is, x.is)
+			to.absent = false
+			return
+		_: pass
+	var all = x.is.bits == 0 and x.is.objs != 0
+	for i in 0..<s.many(x.is):
+		let o = s.at(x.is, i)
+		let at = s.prop(o, n)
+		if at == NONE: all = false
+		else:
+			let its = s.prop_is(o, at)
+			to.is = s.join(to.is, its.is)
+			all = all and not its.absent
+	to.absent = not all
+// Other copies of the function make the same kind of object, maybe with other names. What one of them does not give may be missing.
+fn fill(edit s: An, o: O, at: Place, names: Map[Name, bool], mixed: bool):
+	while s.names_at.len <= o: s.names_at.add([])
+	var l = Filled(at:)
+	for e in names.entries: l.names.add(e.key)
+	var i = 0
+	while i < s.names_at[o].len and s.names_at[o][i].at != at: i += 1
+	var other = false
+	for x in s.names_at[o]: other = other or x.at != at and x.names != l.names
+	if i == s.names_at[o].len: s.names_at[o].add(copy(l))
+	else: s.names_at[o][i] = copy(l)
+	if other:
+		var less: Name[+]
+		for e in s.objs[o].props.entries:
+			var given = true
+			for x in s.names_at[o]: given = given and has(x.names, e.key)
+			if not e.value.absent and not given: less.add(e.key)
+		for n in less: s.add_prop(o, n, none(), true)
+	var next = 0                                    // do its properties come in this order?
+	var odd = mixed
+	for e in s.objs[o].props.entries:
+		let j = names.find(e.key) else: continue
+		odd = odd or j != next
+		next += 1
+	if (odd or next != names.entries.len) and not s.objs[o].mixed and not s.keeps(o):
+		s.objs[o].mixed = true
+		s.changed(o)

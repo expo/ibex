@@ -1,0 +1,319 @@
+// Regular expressions, as a C function that finds the end of a match.
+//
+// Only patterns that never have to go back: characters and sets in a row, each with a repeat, where what may follow a repeat can't be part of it as well. The interpreter does not
+// get the others either, so this says what is wrong with them.
+use ir
+use text
+use sort
+use alpha
+
+const LAST = 0x10ffff
+// The characters in `\p{Z}` and `\p{P}` in Unicode 17.0, first and last of each range.
+const SEPARATORS: u32[] = [
+	32, 32, 160, 160, 5760, 5760, 8192, 8202, 8232, 8233, 8239, 8239, 8287, 8287, 12288, 12288]
+const PUNCTUATION: u32[] = [
+	33, 35, 37, 42, 44, 47, 58, 59, 63, 64, 91, 93, 95, 95, 123, 123, 125, 125, 161, 161, 167, 167, 171, 171, 182, 183, 187, 187, 191, 191, 894, 894,
+	903, 903, 1370, 1375, 1417, 1418, 1470, 1470, 1472, 1472, 1475, 1475, 1478, 1478, 1523, 1524, 1545, 1546, 1548, 1549, 1563, 1563, 1565, 1567,
+	1642, 1645, 1748, 1748, 1792, 1805, 2039, 2041, 2096, 2110, 2142, 2142, 2404, 2405, 2416, 2416, 2557, 2557, 2678, 2678, 2800, 2800, 3191, 3191,
+	3204, 3204, 3572, 3572, 3663, 3663, 3674, 3675, 3844, 3858, 3860, 3860, 3898, 3901, 3973, 3973, 4048, 4052, 4057, 4058, 4170, 4175, 4347, 4347,
+	4960, 4968, 5120, 5120, 5742, 5742, 5787, 5788, 5867, 5869, 5941, 5942, 6100, 6102, 6104, 6106, 6144, 6154, 6468, 6469, 6686, 6687, 6816, 6822,
+	6824, 6829, 6990, 6991, 7002, 7008, 7037, 7039, 7164, 7167, 7227, 7231, 7294, 7295, 7360, 7367, 7379, 7379, 8208, 8231, 8240, 8259, 8261, 8273,
+	8275, 8286, 8317, 8318, 8333, 8334, 8968, 8971, 9001, 9002, 10088, 10101, 10181, 10182, 10214, 10223, 10627, 10648, 10712, 10715, 10748, 10749,
+	11513, 11516, 11518, 11519, 11632, 11632, 11776, 11822, 11824, 11855, 11858, 11869, 12289, 12291, 12296, 12305, 12308, 12319, 12336, 12336,
+	12349, 12349, 12448, 12448, 12539, 12539, 42238, 42239, 42509, 42511, 42611, 42611, 42622, 42622, 42738, 42743, 43124, 43127, 43214, 43215,
+	43256, 43258, 43260, 43260, 43310, 43311, 43359, 43359, 43457, 43469, 43486, 43487, 43612, 43615, 43742, 43743, 43760, 43761, 44011, 44011,
+	64830, 64831, 65040, 65049, 65072, 65106, 65108, 65121, 65123, 65123, 65128, 65128, 65130, 65131, 65281, 65283, 65285, 65290, 65292, 65295,
+	65306, 65307, 65311, 65312, 65339, 65341, 65343, 65343, 65371, 65371, 65373, 65373, 65375, 65381, 65792, 65794, 66463, 66463, 66512, 66512,
+	66927, 66927, 67671, 67671, 67871, 67871, 67903, 67903, 68176, 68184, 68223, 68223, 68336, 68342, 68409, 68415, 68505, 68508, 68974, 68974,
+	69293, 69293, 69328, 69328, 69461, 69465, 69510, 69513, 69703, 69709, 69819, 69820, 69822, 69825, 69952, 69955, 70004, 70005, 70085, 70088,
+	70093, 70093, 70107, 70107, 70109, 70111, 70200, 70205, 70313, 70313, 70612, 70613, 70615, 70616, 70731, 70735, 70746, 70747, 70749, 70749,
+	70854, 70854, 71105, 71127, 71233, 71235, 71264, 71276, 71353, 71353, 71484, 71486, 71739, 71739, 72004, 72006, 72162, 72162, 72255, 72262,
+	72346, 72348, 72350, 72354, 72448, 72457, 72673, 72673, 72769, 72773, 72816, 72817, 73463, 73464, 73539, 73551, 73727, 73727, 74864, 74868,
+	77809, 77810, 92782, 92783, 92917, 92917, 92983, 92987, 92996, 92996, 93549, 93551, 93847, 93850, 94178, 94178, 113823, 113823, 121479, 121483,
+	124415, 124415, 125278, 125279]
+// Numbers in other scripts that aren't letters too, in Unicode 17.0, made with Node v24.21.0.
+const NUMBERS: u32[] = [
+	178, 179, 185, 185, 188, 190, 1632, 1641, 1776, 1785, 1984, 1993, 2406, 2415, 2534, 2543, 2548, 2553, 2662, 2671, 2790, 2799, 2918, 2927, 2930, 2935, 3046, 3058, 3174, 3183, 3192, 3198, 3302,
+	3311, 3416, 3422, 3430, 3448, 3558, 3567, 3664, 3673, 3792, 3801, 3872, 3891, 4160, 4169, 4240, 4249, 4969, 4988, 6112, 6121, 6128, 6137, 6160, 6169, 6470, 6479, 6608, 6618, 6784, 6793, 6800,
+	6809, 6992, 7001, 7088, 7097, 7232, 7241, 7248, 7257, 8304, 8304, 8308, 8313, 8320, 8329, 8528, 8543, 8585, 8585, 9312, 9371, 9450, 9471, 10102, 10131, 11517, 11517, 12690, 12693, 12832, 12841,
+	12872, 12879, 12881, 12895, 12928, 12937, 12977, 12991, 42528, 42537, 43056, 43061, 43216, 43225, 43264, 43273, 43472, 43481, 43504, 43513, 43600, 43609, 44016, 44025, 65296, 65305, 65799, 65843,
+	65909, 65912, 65930, 65931, 66273, 66299, 66336, 66339, 66720, 66729, 67672, 67679, 67705, 67711, 67751, 67759, 67835, 67839, 67862, 67867, 68028, 68029, 68032, 68047, 68050, 68095, 68160, 68168,
+	68221, 68222, 68253, 68255, 68331, 68335, 68440, 68447, 68472, 68479, 68521, 68527, 68858, 68863, 68912, 68921, 68928, 68937, 69216, 69246, 69405, 69414, 69457, 69460, 69573, 69579, 69714, 69743,
+	69872, 69881, 69942, 69951, 70096, 70105, 70113, 70132, 70384, 70393, 70736, 70745, 70864, 70873, 71248, 71257, 71360, 71369, 71376, 71395, 71472, 71483, 71904, 71922, 72016, 72025, 72688, 72697,
+	72784, 72812, 73040, 73049, 73120, 73129, 73184, 73193, 73552, 73561, 73664, 73684, 90416, 90425, 92768, 92777, 92864, 92873, 93008, 93017, 93019, 93025, 93552, 93561, 93824, 93846, 118000,
+	118009, 119488, 119507, 119520, 119539, 119648, 119672, 120782, 120831, 123200, 123209, 123632, 123641, 124144, 124153, 124401, 124410, 125127, 125135, 125264, 125273, 126065, 126123, 126125,
+	126127, 126129, 126132, 126209, 126253, 126255, 126269, 127232, 127244, 130032, 130041
+]
+const DIGITS: u32[] = [48, 57]
+const WORD: u32[] = [48, 57, 65, 90, 95, 95, 97, 122]
+const SPACE: u32[] = [9, 13, 32, 32, 160, 160, 0x1680, 0x1680, 0x2000, 0x200a, 0x2028, 0x2029, 0x202f, 0x202f, 0x205f, 0x205f, 0x3000, 0x3000, 0xfeff, 0xfeff]
+const LINES: u32[] = [10, 10, 13, 13, 0x2028, 0x2029]
+
+record Range: from, to: u32                             // both are in it
+record Item:                                            // something that is there `min` to `max` times. NONE: any number of times
+	chars: Range[+]                                 // in order, with something between each two
+	min, max: u32
+record Pattern:
+	p: u32[+]                                       // its characters, and the next one
+	i: u32
+	by_char: bool                                   // the flag `u`
+	why: u8[+]                                      // what is wrong with it, if something is
+fn next(g: Pattern) -> u32: return g.p[g.i] if g.i < g.p.len else NONE
+fn no(edit g: Pattern, what: u8[]):
+	if g.why.len > 0: return
+	g.why.add_all("regular expression ")
+	g.why.add_all(what)
+fn ranges(l: u32[], others: bool) -> Range[+]:
+	var r: Range[+]
+	for i in 0..<l.len / 2: r.add(Range(from: l[2 * i], to: l[2 * i + 1]))
+	return tidy(edit r, others)
+fn starts_first(a, b: Range) -> bool: return a.from < b.from
+fn tidy(edit r: Range[+], others: bool) -> Range[+]:       // in order and joined, or if `others`, all other characters
+	sort_with(edit r, starts_first)
+	var l: Range[+]
+	for x in r:
+		if l.len > 0 and x.from <= l[l.len - 1].to + 1: l[l.len - 1].to = max(l[l.len - 1].to, x.to)
+		else: l.add(x)
+	if not others: return l
+	var rest: Range[+]
+	var from = 0
+	for x in l:
+		if x.from > from: rest.add(Range(from:, to: x.from - 1))
+		from = x.to + 1
+	if from <= LAST: rest.add(Range(from:, to: LAST))
+	return rest
+fn meet(a, b: Range[]) -> bool:
+	for x in a:
+		for y in b:
+			if x.from <= y.to and y.from <= x.to: return true
+	return false
+fn is_letter(c: u32) -> bool:                           // or a number
+	if c < 128: return c >= 'a' and c <= 'z' or c >= 'A' and c <= 'Z' or c >= '0' and c <= '9'
+	for i in 0..<ALPHA.len / 2:
+		if ALPHA[2 * i] <= c and c < ALPHA[2 * i + 1]: return true
+	for i in 0..<NUMBERS.len / 2:
+		if NUMBERS[2 * i] <= c and c <= NUMBERS[2 * i + 1]: return true
+	return false
+fn escape(edit g: Pattern) -> Range[+]:                 // the set that one escape stands for
+	g.i += 1
+	let c = g.next()
+	g.i += 1
+	if c == 'd' or c == 'D': return ranges(DIGITS, c == 'D')
+	if c == 'w' or c == 'W': return ranges(WORD, c == 'W')
+	if c == 's' or c == 'S': return ranges(SPACE, c == 'S')
+	if g.by_char and (c == 'p' or c == 'P'):
+		var name: u8[+]
+		var end = g.i
+		while end < g.p.len and g.p[end] != '}': end += 1
+		if end == g.p.len: g.no("with a strange property")
+		else:
+			for x in g.p[g.i + 1..<end]: name.add_char(x)
+		g.i = end + 1
+		if name == "Z" or name == "Separator": return ranges(SEPARATORS, c == 'P')
+		if name == "P" or name == "Punctuation" or name == "punct": return ranges(PUNCTUATION, c == 'P')
+		var what = copy("with \\p{")
+		what.add_all(name)
+		what.add('}')
+		g.no(what)
+		return []
+	let one = 10 if c == 'n' else 13 if c == 'r' else 9 if c == 't' else 11 if c == 'v' else 12 if c == 'f' else c
+	if c == NONE: g.no("that ends in a backslash")
+	else if one == c and is_letter(c):
+		var what = copy("with \\")
+		what.add_char(c)
+		g.no(what)
+	return [Range(from: one, to: one)]
+fn one_of(edit g: Pattern) -> Range[+]:                 // the next character of a set, or an escape there
+	if g.next() == '\\': return g.escape()
+	g.i += 1
+	return [Range(from: g.p[g.i - 1], to: g.p[g.i - 1])]
+fn between(edit g: Pattern) -> Range[+]:                // a set in brackets
+	g.i += 1
+	let others = g.next() == '^'
+	if others: g.i += 1
+	var l: Range[+]
+	while g.next() != ']':
+		if g.i >= g.p.len:
+			g.no("with an open set")
+			return l
+		let a = g.one_of()
+		if g.next() == '-' and g.i + 1 < g.p.len and g.p[g.i + 1] != ']':
+			g.i += 1
+			let b = g.one_of()
+			if a.len != 1 or b.len != 1 or a[0].from != a[0].to or b[0].from != b[0].to:
+				g.no("with a strange range")
+				return l
+			l.add(Range(from: a[0].from, to: b[0].to))
+		else: l.add_all(a)
+	g.i += 1
+	return tidy(edit l, others)
+fn items(edit g: Pattern) -> Item[+]:
+	var l: Item[+]
+	while g.i < g.p.len and g.why.len == 0:
+		let c = g.p[g.i]
+		var chars: Range[+]
+		if c == '\\': chars = g.escape()
+		else if c == '[': chars = g.between()
+		else if c == '.':
+			chars = ranges(LINES, true)
+			g.i += 1
+		else:
+			if c < 128 and fine(index_of("()|^$*+?{}]", [u8(c)])):
+				var what = copy("with '")
+				what.add(u8(c))
+				what.add('\'')
+				g.no(what)
+			chars = [Range(from: c, to: c)]
+			g.i += 1
+		let next = g.next()
+		if next == '{': g.no("with a counted repeat")
+		let many = next == '*' or next == '+' or next == '?'
+		if many:
+			g.i += 1
+			if g.next() == '?': g.no("with a lazy repeat")
+		l.add(Item(chars: take(edit chars), min: 0 if next == '*' or next == '?' else 1, max: NONE if next == '*' or next == '+' else 1))
+	for x, i in l:
+		if x.min == x.max: continue
+		for y in l[i + 1..<l.len]:
+			if meet(x.chars, y.chars): g.no("with a repeat that may have to give something back")
+			if y.min > 0: break
+	return l
+
+record Items: l: Item[+], by_char: bool, why: u8[+]
+fn items_of(pattern, flags: u8[]) -> Items:
+	var g = Pattern(p: [], i: 0, by_char: flags.len > 0, why: [])
+	for c in flags:
+		if c != 'u': g.no("with these flags")
+	var at = 0
+	while at < pattern.len:
+		let size = char_size(pattern[at..<pattern.len])
+		var c = u32(pattern[at])
+		if size > 1: c &= 0x7f >> size
+		for b in pattern[at + 1..<at + size]: c = c << 6 | b & 63
+		g.p.add(c)
+		at += size
+	var out: Items
+	out.l = g.items()
+	out.by_char = g.by_char
+	out.why = take(edit g.why)
+	return out
+// Writes `static i64 re0(u32 s, i64 i)`: the end of the match that starts at i, or -1. Gives what is wrong with the pattern, or nothing.
+fn write_regex(edit out: u8[+], name, pattern, flags: u8[]) -> u8[+]:
+	var g = items_of(pattern, flags)
+	if g.why.len > 0: return take(edit g.why)
+	read l = g.l
+	for x, i in l: out.write_chars(name, i, x.chars)
+	// With the flag `u`, two units can be one character.
+	read step = "c = unit(s, i); w = 1; if ((c & 0xFC00) == 0xD800 && i + 1 < n && (unit(s, i + 1) & 0xFC00) == 0xDC00) { c = 0x10000 + ((c & 1023) << 10) + (unit(s, i + 1) & 1023); w = 2; }" if g.by_char else "c = unit(s, i); w = 1;"
+	out.fill("static i64 $(u32 s, i64 i) {\n  i64 n = LEN(s); u32 c; int w;\n", name, "", "")
+	for x, i in l:
+		var test = copy(name)
+		test.add('_')
+		test.add_number(i)
+		if x.min > 0: out.fill("  if (i >= n) return -1;\n  $\n  if (!$(c)) return -1;\n  i += w;\n", step, test, "")
+		if x.max > x.min: out.fill("  $ (i < n) { $ if (!$(c)) break; i += w; }\n" if x.max > 1 else "  for (int once = 1; once && i < n; once = 0) {$ $ if (!$(c)) break; i += w; }\n", "while" if x.max > 1 else "", step, test)
+	out.add_all("  return i;\n}\n")
+	return []
+// The same in Laser S: `fn re0(m: Cage, s: u32, from: i64) -> i64`.
+fn say_regex(edit out: u8[+], name, pattern, flags: u8[]) -> u8[+]:
+	var g = items_of(pattern, flags)
+	if g.why.len > 0: return take(edit g.why)
+	read l = g.l
+	for x, i in l: out.say_chars(name, i, x.chars)
+	read next = "let c$ = char_at(m.h, s, i, n)" if g.by_char else "let c$ = unit(m.h, s, i)"
+	read width = "i +%= width(c$)" if g.by_char else "i +%= 1"
+	out.fill("fn $(m: Cage, s: u32, from: i64) -> i64:\n", name, "", "")
+	if l.len > 0: out.add_all("\tlet n = i64(len(m.h, s))\n\tvar i = from\n")
+	for x, i in l:
+		var at: u8[+]
+		at.add_number(i)
+		var step, on: u8[+]
+		step.fill(next, at, "", "")
+		on.fill(width, at, "", "")
+		var test = copy(name)
+		test.said("_", at, "(c")
+		test.said("", at, ")")
+		if x.min > 0: out.fill("\tif i >= n: return -1\n\t$\n\tif not $: return -1\n\t$\n", step, test, on)
+		if x.min > 0 and x.max > x.min:
+			// Another name, because the first one is still known there.
+			step.cut(0)
+			step.fill(next, "", "", "")
+			on.cut(0)
+			on.fill(width, "", "", "")
+			test = copy(name)
+			test.said("_", at, "(c)")
+		if x.max > x.min: out.fill("\twhile i < n:\n\t\t$\n\t\tif not $: break\n\t\t$\n" if x.max > 1 else "\tif i < n:\n\t\t$\n\t\tif $: $\n", step, test, on)
+	out.add_all("\treturn from\n" if l.len == 0 else "\treturn i\n")
+	return []
+fn fill(edit out: u8[+], t, a, b, c: u8[]):             // t with the three texts in the places of its `$`
+	var many = 0
+	for x in t:
+		if x != '$':
+			out.add(x)
+			continue
+		out.add_all(a if many == 0 else b if many == 1 else c)
+		many += 1
+record Chars: low: u64[+], high: u8[+], many: u32       // below 128 one bit for each, and from there on ranges
+fn chars_of(l: Range[]) -> Chars:
+	var low: u64[+] = [0, 0]
+	var high: u8[+]
+	var many = 0
+	for r in l:
+		if r.from < 128:
+			for c in r.from..<min(r.to, 127) + 1: low[c / 64] |= u64(1) << c % 64
+		if r.to < 128: continue
+		if many > 0: high.add(',')
+		many += 1
+		high.add_number(max(r.from, 128))
+		high.add(',')
+		high.add_number(r.to)
+	return Chars(low: take(edit low), high: take(edit high), many:)
+fn say_chars(edit out: u8[+], name: u8[], i: u32, l: Range[]):
+	let g = chars_of(l)
+	var its = copy(name)
+	its.add('_')
+	its.add_number(i)
+	if l.len <= 3:
+		out.fill("inline fn $(c: u32) -> bool: return ", its, "", "")
+		for r, k in l:
+			var from, to: u8[+]
+			from.add_number(r.from)
+			to.add_number(r.to)
+			if k > 0: out.add_all(" or ")
+			if r.from == 0 and r.to == LAST: out.add_all("true")
+			else if r.from == r.to: out.fill("c == $", from, "", "")
+			else if r.from == 0: out.fill("c <= $", to, "", "")
+			else if r.to == LAST: out.fill("c >= $", from, "", "")
+			else: out.fill("c >= $ and c <= $", from, to, "")
+		out.add_all("false\n" if l.len == 0 else "\n")
+		return
+	if g.many > 0: out.fill("const $_HIGH: u32[] = [$]\n", its, g.high, "")
+	out.fill("inline fn $(c: u32) -> bool:\n", its, "", "")
+	let some = g.low[0] | g.low[1] != 0
+	if some:
+		var low: u8[+]
+		low.add_number(g.low[0])
+		if g.low[0] != g.low[1]:
+			low.add_all(" if c < 64 else ")
+			low.add_number(g.low[1])
+		out.fill("\tif c < 128: return u64($) >> (c & 63) & 1 != 0\n", low, "", "")
+	if g.many == 0: out.add_all("\treturn false\n")
+	else: out.fill("\treturn in_ranges(c, $_HIGH)\n" if some else "\treturn c >= 128 and in_ranges(c, $_HIGH)\n", its, "", "")
+fn write_chars(edit out: u8[+], name: u8[], i: u32, l: Range[]): // whether a character is one of these
+	let g = chars_of(l)
+	read low = g.low
+	read high = g.high
+	let many = g.many
+	out.said("static inline bool ", name, "_")
+	out.add_number(i)
+	out.add_all("(u32 c) {\n  static const u64 low[] = { ")
+	out.add_number(low[0])
+	out.add_all("ull, ")
+	out.add_number(low[1])
+	out.add_all("ull };\n")
+	if many == 0:
+		out.add_all("  return c < 128 && (low[c >> 6] >> (c & 63) & 1);\n}\n")
+		return
+	out.said("  static const u32 high[] = { ", high, " };\n  return c < 128 ? low[c >> 6] >> (c & 63) & 1 : in_ranges(c, high, ")
+	out.add_number(many)
+	out.add_all(");\n}\n")

@@ -1,0 +1,102 @@
+// All memory of a running program: one record at one address, so that one register leads to everything in it. C has the same places in rt.h.
+//
+// A reference is the place of a byte in the heap, and always a multiple of 8. The heap goes on for 1 MiB behind the 4 GiB that
+// a reference can name. So whatever number stands in there, what it leads to is in the heap, and to read a field needs no check.
+// An element lies at most 2^32 places of 8 bytes behind a reference. So the record goes on for 32 GiB more, and there the system stops
+// whoever comes: an element is where C would look for it, in 64 bits, and needs no check either.
+use kept
+
+const TAGR: u64 = 0xfffa000000000000                    // a reference, undefined or null. Below are the numbers
+const TAGB: u64 = 0xfffb000000000000                    // false, and one more is true
+const HOLE: u64 = 0xfffc000000000000
+const LOW: u64 = 0xffffffff
+const NONE: u32 = 0xffffffff
+const EMPTY: u32 = 4112
+
+// Where all of it lies: one bit, so that a reference and it make an address with `|`. Between 2^36 and 2^39 a Mac has something of its own.
+const HEAP: u64 = 0x8000000000
+record Heap: b: u8[0x900100000]                         // behind the first 0x100100000 nobody may read or write: see `cage` in rt.h
+record Cage:
+	h: Heap
+	gc: Marks
+	roots: u32[0x4010000]                               // what compiled code holds. Frames begin in the first 0x4000000
+	kinds: Kind[0x100000]                               // what each header stands for
+	kept: Kept                                          // what each piece remembers: kept.lsr
+
+record Kind:                                            // struct Kind in hand.h
+	what, mem, sub, mine: u8
+	n, slots, fit, key, size, id, _: u32
+	known: u64
+	form, flat: u8
+	row: u16
+	_: u32
+record Marks:                                           // apart from the heap: an object can be read while what it leads to is marked
+	n, n_weak, low: u32                                                   // what the program starts with ends at `low`. It is never marked
+	plain deep: u32                                           // how much of `work` was ever in use. That is memory too, and counts
+	plain n_notes, plain mask, plain most_notes: u32    // of `notes` and `chains`: how many, how far the hash goes, and the most there ever were
+	found: u32                                          // views whose memory has gone to somebody else
+	_: u32[0x3ff8]
+	lines: u8[0x2000000]                                // one for each 128 bytes: is anything in there?
+	marks: u64[0x800000]                                // a bit for each 8 bytes: is this object in use?
+	work: u32[0x20000000]                               // marked, and not looked into yet. There is room for every object there can be
+	weak: u32[0x8000000]                                // WeakMaps and WeakSets that were met
+	plain chains: u32[0x20000000]                       // for a hash of a key: the number of the last of `notes` with it. That one leads to the one before
+	notes: Note[0x10000000]                             // the entries of these whose keys nobody has reached so far. There is room for every entry there can be
+record Note: plain at, plain before: u32                // where the entry lies, and which note is the next with the same hash. 0: none
+
+record Run:                                             // struct Run in rt.h. It lies in the heap, at 4160
+	top, end: u32                                       // where the next small object goes, and where the room for them ends
+	fuel: i64
+	unwind, gc, nogc, plain line: u32                                           // gc: it is time to collect
+	what, exc, sp: u64                                  // exc: what was thrown. sp: where the roots end, as an address
+	hw, at, big, since, limit, total, runs, stack: u64  // hw: how far the heap has ever reached. at, big: where the search for room is
+	plain vsp, result, me, hands: u64
+	pc, broken, set, site, low, back, cracked, loose, yield, bigs: u32
+	cap, side: u64                                      // the most memory there can be, and how much there is beside the heap
+	turns, spare: i64                                   // turns: fuel for compiled loops that create something, and none while it is time to collect
+	vs_end: u64
+	over, lock, first, walled: u32                      // built-in objects lie in `walled` bytes from `first` on, and stay
+const RUN: u32 = 4160
+
+record Ent: key, val: u64                               // a property, or what a Map has
+record Hdr: hdr, len: u32                               // what everything in the heap begins with, struct Hdr in rt.h: what it is, and for most how long
+record Str: at: u32                                     // leads to a text
+record Letters: h: Hdr, first, second: u64              // the start of any text. hdr: 1 if a character takes 16 bits. Of a view, `struct Slice`, only `h` and `first` are what they are elsewhere
+
+inline fn is_ref(x: u64) -> bool: return x >= TAGR and x < TAGB       // also undefined and null, whose place is below every object
+inline fn ref(x: u64) -> u32: return u32(x & LOW)
+inline fn word(heap: Heap, r, i: u32) -> u64: return heap.b[r +% i *% 8..+8] as u64          // word i of an object, and its two halves
+inline fn overread_word(heap: Heap, r, i: u32) -> u64: return overread(heap.b[r +% i *% 8..+8] as u64)    // the same if it may lie behind the end of a short text, and then nobody uses it
+inline fn low(heap: Heap, r, i: u32) -> u32: return heap.b[r +% i *% 8..+4] as u32
+inline fn high_of(heap: Heap, r, i: u32) -> u32: return heap.b[r +% i *% 8 +% 4..+4] as u32
+inline fn header(heap: Heap, r: u32) -> u32: return heap.b[r..+4] as u32      // what lies there: G_…, or from KIND0 on what a compiled program says
+const SLICES_AT: u32 = 0xf6e00000                       // views of texts: `struct Slice` in rt.h
+const SLICES_SIZE: u32 = 0x200000
+inline fn chars_at(heap: Heap, r: u32) -> u32: return low(heap, r, 2) if r -% SLICES_AT < SLICES_SIZE else r +% 8      // where the characters of a text are. A long piece of another text can lead there
+inline fn up8(n: u64) -> u64: return n +% 7 & 0xfffffffffffffff8
+
+// What has to outlive a call that may collect. The collector knows this stack, the frames of the program and the objects
+// themselves, and nothing else: no variable and no memory of `malloc`. Nothing moves, so `x` itself stays right as long as
+// it is held. `let was = m.held()`, `m.hold(x)`, the calls, `m.drop(was)`. C says KEPT, KEEP and DROP.
+inline fn held(m: Cage) -> u64:                         // how far that stack goes
+	read run = m.h.b[RUN..+248] as Run
+	return run.vsp
+inline fn hold(edit m: Cage, x: u64):
+	undone by drop(held)                                // so `with m.hold(x):` lets go on every way out of its block, also with `try`
+	holds x
+	edit run = m.h.b[RUN..+248] as Run
+	let to = ref(run.vsp)
+	run.vsp +%= 8
+	edit w = m.h.b[to..+8] as u64
+	w = x
+inline fn hold_two(edit m: Cage, x, y: u64):           // the same twice, with one look at how far it goes
+	undone by drop(held)
+	holds x, y
+	edit run = m.h.b[RUN..+248] as Run
+	let to = ref(run.vsp)
+	run.vsp +%= 16
+	edit w = m.h.b[to..+16] as u64[2]
+	w = [x, y]
+inline fn drop(edit m: Cage, was: u64):               // of everything that was held since then
+	edit run = m.h.b[RUN..+248] as Run
+	run.vsp = was

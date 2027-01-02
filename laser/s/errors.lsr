@@ -1,0 +1,219 @@
+// What is thrown, and what catches it. An error is only made when somebody catches it. Until then there are its text, its line and its kind, which is
+// how the text begins: `what`, `line` and `unwind` of Run. What a program throws itself lies in `exc`, and `what` is 0 then.
+// Nothing here runs anything of the program but `s_error_stack`.
+use cage
+use heap
+use props
+use loop
+use names
+use objects
+use methods
+use runtime
+use values
+use numbers
+use build
+use json as j
+use console as c
+
+extern fn ask_lasting(text: u8[]) -> u64: quiet         // the address of the same text with a 0 behind it, until the next one is thrown: C reads `what`
+extern fn ask_said(what: u64, edit to: u8[]) -> u32: quiet     // what stands at such an address, and how long that is
+extern fn ask_line(m: Cage) -> i32: quiet
+
+const LONGEST = 599                                     // of a message. C has as much room for it
+
+// ---- Throwing
+
+// Ends what runs with this as the text of an error. If something is on its way already, that is what counts.
+fn thrown(edit m: Cage, text: u8[]) -> Thrown:
+	let line = ask_line(m)
+	if threw(m): return Thrown.Thrown
+	if text.len > LONGEST: return thrown_value(edit m, text_at(error_of(edit m, text, line)))     // names of the program can be long
+	edit run = m.h.b[RUN..+248] as Run
+	run.unwind = 1
+	run.line = line as u32
+	run.what = ask_lasting(text[0..<min(text.len, LONGEST)])
+	run.exc = UNDEFINED
+	return Thrown.Thrown
+
+// A message of several parts, cut where it gets too long.
+record Message: n: u32, text: u8[LONGEST]
+fn put_part(edit t: Message, part: u8[]):
+	let from = min(t.n, LONGEST)
+	let n = min(part.len, LONGEST - from)
+	t.text[from..+n] = part[0..<n]
+	t.n = from + n
+fn add_until_0(edit t: Message, part: u8[]):
+	var n = 0
+	while n < part.len and part[n] != 0: n += 1
+	put_part(edit t, part[0..<n])
+fn told(edit m: Cage, before: u8[], how: u32, x: u64, after: u8[]) -> Thrown:       // how: 1 for x as Node shows it, 2 for what kind of thing it is
+	ships
+	quiet                                               // showing something asks nobody for anything
+	var t: Message
+	put_part(edit t, before)
+	if how == 1: add_shown(edit m, edit t, x)
+	else:
+		var kind: u8[120]
+		c_s_kind_of(edit m, x, edit kind)
+		add_until_0(edit t, kind)
+	put_part(edit t, after)
+	return thrown(edit m, t.text[0..<t.n])
+fn add_shown(edit m: Cage, edit t: Message, x: u64):
+	var said_: u8[480]
+	c_s_show(edit m, x, edit said_)
+	add_until_0(edit t, said_)
+fn told_key(edit m: Cage, before: u8[], key: u64, after: u8[], x: u64, end: u8[]) -> Thrown:        // with the name of a property, and then a value if x isn't HOLE
+	ships
+	quiet
+	var t: Message
+	var name: u8[80] = unset
+	put_part(edit t, before)
+	let n = name_of(m, key, edit name)
+	put_part(edit t, name[0..<n])
+	put_part(edit t, after)
+	if x != HOLE: add_shown(edit m, edit t, x)
+	put_part(edit t, end)
+	return thrown(edit m, t.text[0..<t.n])
+fn thrown_value(edit m: Cage, x: u64) -> Thrown:        // what a program throws
+	let line = ask_line(m)
+	edit run = m.h.b[RUN..+248] as Run
+	run.unwind = 1
+	run.line = line as u32
+	run.what = 0
+	run.exc = x
+	return Thrown.Thrown
+
+// The name of a property for a message, and how long that is. It is cut if there isn't room for all of it.
+fn name_of(m: Cage, key: u64, edit to: u8[]) -> u32:
+	gives result <= to.len
+	var all: u8[256] = unset
+	var n = 0
+	if is_index(key):
+		var x = at_of(key)
+		var from = 10
+		while from == 10 or x > 0 and from > 0:
+			from -= 1
+			all[from] = '0' + u8(x % 10)
+			x = x / 10
+		n = min(10 - from, to.len)
+		to[0..+n] = all[from..+n]
+		return n
+	var s = at_of(key)
+	let symbol = is_symbol(m, text_at(s))
+	if symbol:
+		all[0..+7] = "Symbol("
+		n = 7
+		s = count_of(m, s)
+		if s == 0: s = EMPTY
+	var from = 0
+	if not symbol and s_private_tail(m, s):             // one of a class has its number before it
+		while text_unit(m, s, from) != ':': from += 1
+		from += 1
+	n += min(u32(j_s_put_utf8(m, s, from, false, edit all[n..<255]) & LOW), 248)
+	if symbol:
+		all[n] = ')'
+		n += 1
+	n = min(n, to.len)
+	to[0..+n] = all[0..<n]
+	return n
+pub fn s_msg_name(m: Cage, key: u64, edit to: u8[]) -> u32: return name_of(m, key, edit to)
+
+pub fn s_too_deep(edit m: Cage, line: i32):
+	let wrong = thrown(edit m, "RangeError: Maximum call stack size exceeded")
+	edit run = m.h.b[RUN..+248] as Run
+	run.line = line as u32
+
+// ---- Lines. The table lies in what C has read of the program: from which place in the code on, and which line. The first one begins at 0.
+fn line_in(lines: u32[2][], pc: u32) -> i32:            // the last one that begins at pc or before
+	if lines.len == 0: return 0
+	var from = 0
+	var to = lines.len
+	while to - from > 1:
+		keep from < to and to <= lines.len
+		let half = from + (to - from) / 2
+		if lines[half][0] <= pc: from = half
+		else: to = half
+	return lines[from][1] as i32
+pub fn s_line_at(lines: u32[2][], pc: u32) -> i32: return line_in(lines, pc)
+law the_last_that_begins(steps: u8[], pc: u32):
+	var lines: u32[2][+]
+	var at = 0
+	for x, i in steps:
+		lines.add([at, i + 1])
+		at += u32(x) + 1
+	let line = line_in(lines, pc)
+	assert (line == 0) == (steps.len == 0)
+	for l in lines: assert (l[0] <= pc) == (i32(l[1]) <= line)
+// Where the program is. `pc` is twice the place in the code and one more, or the lower half of the address right after an instruction of the interpreter, which is always even.
+pub fn s_place_now(m: Cage) -> u32:
+	read run = m.h.b[RUN..+248] as Run
+	return run.pc >> 1 if run.pc & 1 != 0 else (run.pc -% CODE) / 2 -% 1
+
+// ---- Errors
+
+// proto: a reference. message: a text, or undefined for none. What programs read as `stack` is worked out when somebody asks. Until then its cell has the line.
+fn error_at(edit m: Cage, proto: u32, message: u64, line: i32) -> u32:
+	let r = s_obj_new(edit m, G_ERROR, proto, 2)
+	if message != UNDEFINED: s_d_add(edit m, r, text_at(T_message) | flags(F_HID), message)
+	let cell = s_cell_new(edit m, raw(f64(line)))
+	m.h.b[r +% 24..+4] as u32 = cell
+	return r
+pub fn s_make_error(edit m: Cage, proto: u32, message: u64) -> u32:
+	let line = ask_line(m)
+	return error_at(edit m, proto, message, line)
+
+// What was thrown, once something has caught it. That is over with this.
+pub fn s_caught(edit m: Cage) -> u64:
+	edit run = m.h.b[RUN..+248] as Run
+	let what = run.what
+	let x = run.exc
+	let line = run.line as i32
+	run.unwind = 0
+	run.what = 0
+	run.exc = UNDEFINED
+	if what == 0: return x
+	var text: u8[600] = unset
+	let n = min(ask_said(what, edit text), 600)
+	return text_at(error_of(edit m, text[0..<n], line))
+fn error_of(edit m: Cage, text: u8[], line: i32) -> u32:       // "TypeError: that isn't a list"
+	var n = 0
+	while n < text.len and (text[n] | 32) -% 'a' < 26: n += 1
+	let named = n < text.len and n >= 5 and text[n] == ':' and text[n - 5..+5] == "Error"
+	read name = text[0..<n]
+	let message = said(edit m, text[min(n + 2, text.len)..<text.len] if named else text)
+	let which = I_ERROR if not named else I_TYPEERROR if name == "TypeError" else I_RANGEERROR if name == "RangeError" else I_SYNTAXERROR if name == "SyntaxError" else I_REFERENCEERROR if name == "ReferenceError" else I_URIERROR if name == "URIError" else I_EVALERROR if name == "EvalError" else I_ERROR
+	let e = error_at(edit m, built(m.h, which), text_at(message), line)
+	if named and which == I_ERROR and n > 5:            // errors of the web have names that are no classes
+		let own = said(edit m, name)
+		s_d_add(edit m, e, text_at(T_name) | flags(F_HID), text_at(own))
+	return e
+inline fn said(edit m: Cage, bytes: u8[]) -> u32: return EMPTY if bytes.len == 0 else s_finish_utf8(edit m, bytes)
+
+// The text that Node gives as the `stack` of an error, but only with the line where it was made. r is held.
+pub fn s_error_stack(edit m: Cage, r: u32) -> u64 or Thrown:
+	held r
+	let of_class = m.kinds[header(m.h, r) & 0xfffff].mine != 0       // the form that compiled code has for errors has no place to keep the text
+	let x = raw(f64(count_of(m, r))) if of_class else word(m.h, low(m.h, r, 3), 1)
+	if not number(x): return x held by r
+	let first = try part_of_stack(edit m, r, T_name, T_Error)
+	var t = first
+	with m.hold(text_at(first)):
+		let message = try part_of_stack(edit m, r, T_message, EMPTY)
+		if count_of(m, first) == 0: t = message
+		else if count_of(m, message) != 0:
+			with m.hold(text_at(message)):
+				let sep = new_text_short(edit m, ": ")
+				t = join(edit m, first, sep)
+				t = join(edit m, t, message)
+	let at = new_text_short(edit m, "\n    at line ")
+	let line = num_text_ref(edit m, of_bits(x))
+	t = join(edit m, t, at)
+	t = join(edit m, t, line)
+	if not of_class and word(m.h, low(m.h, r, 3), 1) != HOLE:       // a getter may have taken `stack` away
+		m.h.b[low(m.h, r, 3) +% 8..+8] as u64 = text_at(t)
+	return text_at(t)
+// `name` or `message` as Node puts it there: what they throw goes on, and what is no text becomes one.
+fn part_of_stack(edit m: Cage, r, key, without: u32) -> u32 or Thrown:
+	let x = try get(edit m, text_at(r), text_at(key))
+	if x == UNDEFINED: return without
+	return ref(x) if is_text(m, x) else try any_text(edit m, x)

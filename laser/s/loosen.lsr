@@ -1,0 +1,271 @@
+// How an object of a compiled program loses its form.
+//
+// Compiled code knows where everything lies in the objects of its kinds. As soon as one gets something that has no place there, it becomes one of the general sort, as the interpreter makes
+// them. What had no room for that where it was leads there from now on: its header says so (`away`), and everything that refers to it goes on doing that.
+//
+// How bad that is depends on `mine` of its kind. 1: compiled code takes the form for granted, so no compiled function is entered any more, `breaks`, and that is for good. 2: compiled code looks at the
+// header each time. 3: so does it, but some copies of functions don't, and those end, `cracked`.
+//
+// A frozen record, dictionary or list only gets another header, K_ICE, and all stays where it was: `ice`. For who only reads that is enough. For all others `led_far` makes a frozen object of the general sort.
+use cage
+use heap
+use layouts
+use kept
+use names
+use props
+use loop
+use maps
+use dict
+use rows
+use forms
+use objects
+use orders
+use elements
+use classes
+use runtime
+use typed
+
+extern fn ask_leave(edit m: Cage): quiet                // moves what compiled code keeps in variables of its own to where only the interpreter looks
+extern fn ask_lost(m: Cage, h: u32): quiet              // for a training run: one of this kind has lost its form
+extern fn ask_moved(m: Cage): quiet                     // tells compiled code that a typed array lies somewhere else
+extern fn ask_lazy(edit m: Cage, r: u32) -> u32: quiet  // makes the regular expression that a program has written down, the first time that somebody asks for it
+const FIRM: u8 = 3                                      // `mine`
+const LOOKED_AT: u8 = 2
+
+inline fn away(edit m: Cage, r, to: u32):               // from now on r stands for `to`
+	let h = head(m, r)
+	m.h.b[r..+4] as u32 = h + m.kept.layouts.kinds if m.kinds[h].mine >= LOOKED_AT else G_FWD
+	m.h.b[u64(r) + 4..+4] as u32 = to
+pub fn s_breaks(edit m: Cage): breaks(edit m)
+fn breaks(edit m: Cage):                                // from here on no compiled code is entered any more
+	ships
+	if is_broken(m): return
+	ask_leave(edit m)
+	for edit g in m.kept.sums.room: g.own = 0
+	for c in 0..<m.kept.layouts.n_classes:
+		let cell = class_there(m, c).cell
+		if cell != 0 and is_mine(m, cell): class_loosen(edit m, c)
+	edit run = m.h.b[RUN..+248] as Run
+	run.broken = 1
+
+pub fn s_loosen(edit m: Cage, r: u32) -> u32: return loosen(edit m, r)
+fn loosen(edit m: Cage, r: u32) -> u32:                 // gives where it is then
+	ships
+	let mine = m.kinds[head(m, r)].mine
+	if m.kinds[head(m, r)].form == FORMED: return unform(edit m, r)
+	ask_lost(m, head(m, r))
+	if mine >= LOOKED_AT: lost_one(edit m, r)
+	else if mine != 0: breaks(edit m)
+	return general_form(edit m, led_if(edit m, r))
+// Before a Map or Set of the program gets this key and this value.
+fn map_loosened(edit m: Cage, r: u32, key, x: u64):
+	ships
+	let k = m.kinds[head(m, r)]
+	if k.mine == 0 or takes(edit m, k.mine, key, k.key) and (k.what != K_MAP or takes(edit m, k.mine, x, k.fit)): return
+	ask_missed(m, head(m, r), 'k', 0, key)
+	if k.what == K_MAP: ask_missed(m, head(m, r), 'e', 0, x)
+	let _ = loosen(edit m, r)
+inline fn lost_one(edit m: Cage, r: u32):
+	let h = head(m, r)
+	edit run = m.h.b[RUN..+248] as Run
+	run.loose +%= 1                                    // after so many it may begin anew: whoever looks only wants to know if it is still the same
+	if m.kinds[h].mine == FIRM and run.cracked == 0: run.cracked = h
+// The same for something that nothing else can see yet: then no compiled code relies on what it is, and all of it can go on.
+pub fn s_loosen_new(edit m: Cage, r: u32) -> u32:
+	if m.kinds[head(m, r)].form == FORMED or m.kinds[head(m, r)].mine < LOOKED_AT: return loosen(edit m, r)
+	ask_lost(m, head(m, r))
+	return general_form(edit m, led_if(edit m, r))
+
+fn general_form(edit m: Cage, r: u32) -> u32:
+	let h = head(m, r)
+	let k = m.kinds[h]
+	if k.mine == 0: return r
+	if k.form == FORMED: return unform(edit m, r)
+	match k.what:
+		K_REC: return record_general(edit m, r, k)
+		K_ROW:
+			let d = s_list_new(edit m, k.n + 1)
+			for i in 0..<k.n: push(edit m, d, slot_value(m.h, r, nth_slot(m.h, k.slots, i)))
+			away(edit m, r, d)
+			return d
+		K_ARR: list_general(edit m, r, k)
+		K_CELL:
+			let x = stored(m.h, r + 8, k.mem, k.known)
+			m.h.b[r..+4] as u32 = general_header(m, h, G_CELL)
+			m.h.b[u64(r) + 8..+8] as u64 = x
+		K_DICT: return dictionary_general(edit m, r, k)
+		K_MAP, K_SET:
+			m.h.b[r..+4] as u32 = general_header(m, h, G_MAP if k.what == K_MAP else G_SET)
+			m.h.b[u64(r) + 20..+4] as u32 = 0
+		K_FUNC: return function_general(edit m, r, k)
+		K_CLASS:
+			class_loosen(edit m, k.id)
+			return high_of(m.h, r, 0) held by r
+		K_TA: return typed_general(edit m, r, k)
+		_: pass
+	return r
+inline fn general_header(m: Cage, plain h, plain usual: u32) -> plain u32: return h + m.kept.layouts.kinds if m.kinds[h & 0xfffff].mine >= LOOKED_AT else usual      // of what stays where it is
+// The key for a name of the program, which can stand for the number of an element.
+inline fn key_by_name(m: Cage, name: u32) -> u64: return shown_key(m, name) if names_sign(name) else name_key(m, name)
+fn record_general(edit m: Cage, r: u32, k: Kind) -> u32:
+	let error = k.id == P_ERR
+	let d = s_obj_new(edit m, G_ERROR if error else G_OBJ, proto_by_id(edit m, k.id), k.n + 1)
+	var order: u8[256] = unset
+	let n = order_in(edit m, r, edit order) if k.sub == 1 else k.n
+	for i in 0..<n:
+		let s = nth_slot(m.h, k.slots, u32(order[i & 255]) if k.sub == 1 else i)
+		let x = slot_value(m.h, r, s)
+		let hidden = error and s.name == T_message or hides(m, text_at(s.name))
+		if is_pair(m.h, s, x): s_d_add(edit m, d, key_by_name(m, s.name) | flag(high_of(m.h, at_of(x), 0)), x)
+		else if has_slot(m.h, r, s, x): s_d_add(edit m, d, key_by_name(m, s.name) | flag(F_HID if hidden else 0), x)
+	if k.id != 0 and k.id < P_ERR:                      // private methods leave a sign of each class that has some
+		var c = k.id - 1
+		while c != NONE:
+			if class_there(m, c).brand != 0: s_d_put(edit m, d, text_at(class_there(m, c).brand) | flag(F_HID), text_at(class_proto(edit m, c)))
+			c = above_class(m, c)
+	if error:                                           // the line where it was made, from which its `stack` is worked out
+		let line = s_cell_new(edit m, bits(f64(high_of(m.h, r, 0))))
+		m.h.b[u64(d) + 24..+4] as u32 = line
+	away(edit m, r, d)
+	return d
+fn list_general(edit m: Cage, r: u32, k: Kind):         // the values lie somewhere else then, and the list where it was
+	let n = high_of(m.h, r, 0)
+	let cap = max(n, 4)
+	let much = u64(cap) * 8
+	let to = room(edit m, much) if much <= 8192 else s_more(edit m, much, false)
+	if k.mem != M_Z: laid(edit m.h, u64(to), VALUES, Row(r:, data: high_of(m.h, r, 1), n:, mem: k.mem), 0, n)
+	else:
+		for i in 0..<n: m.h.b[u64(to) + u64(i) * 8..+8] as u64 = k.known
+	m.h.b[r..+16] as List = List(hdr: general_header(m, head(m, r), G_ARR), len: n, cap:, data: to)
+fn dictionary_general(edit m: Cage, r: u32, k: Kind) -> u32:
+	let n = high_of(m.h, r, 0)
+	let proto = proto_by_id(edit m, k.id)
+	if k.mine >= LOOKED_AT:
+		let d = s_obj_new(edit m, G_OBJ, proto, n)
+		entries_general(edit m, d, high_of(m.h, r, 1), n)
+		away(edit m, r, d)
+		return d
+	// The names have to be those that the interpreter uses, and its table of places is another one.
+	let old = high_of(m.h, r, 1)
+	let inner = low(m.h, r, 1) if old == r + 32 else high_of(m.h, r, 3)
+	let cap = cap_for(n)
+	let data = area(edit m, 0, cap)
+	m.h.b[r..+32] as u32[8] = [G_OBJ, 0, cap, data, 0, proto, 0, inner]
+	entries_general(edit m, r, old, n)
+	return r
+fn entries_general(edit m: Cage, d, from, n: u32):
+	for i in 0..<n:
+		let e = m.h.b[u64(from) + u64(i) * 16..+16] as Ent
+		if e.key != HOLE: s_d_add(edit m, d, key_there(edit m, e.key), e.val)
+fn typed_general(edit m: Cage, r: u32, k: Kind) -> u32: // the elements stay where they are
+	let n = high_of(m.h, r, 0)
+	let much = n << TA_SHIFT[k.sub]
+	let data = low(m.h, r, 1)
+	let b = s_buf_of(edit m, r)
+	s_more_views(edit m, b)
+	let d = room(edit m, 24)
+	m.h.b[d..+24] as u32[6] = [G_TA0 + k.sub, n, data, b, 0, 0]
+	ask_moved(m)
+	let inside = data == r + 16
+	m.h.b[r..+8] as u32[2] = [general_header(m, head(m, r), G_FWDT), d]
+	m.h.b[u64(r) + 12..+4] as u32 = much if inside else 0   // how much room there still is in the old place
+	return d
+fn function_general(edit m: Cage, r: u32, k: Kind) -> u32:
+	let f = fn_at(m, k.id)
+	let d = s_fun_copy(edit m, r)
+	if f.env == 1 and f.nclones != 0 and not is_broken(m):      // a compiled copy of it that asks for itself would get this one
+		let much = m.kinds[f.hdr & 0xfffff].size
+		let t = object_like(edit m, r, f.hdr, much)
+		(m.h.b[d..+24] as Function).compiled = t
+	away(edit m, r, d)
+	sign_kept(edit m, r)
+	(m.h.b[d..+24] as Function).was = r
+	if not constructs(f.sort): return d
+	// Its prototype has to know it by the reference that everyone has.
+	let e = extras(edit m, d)
+	let i = prop_find(m, e, PROTOTYPE)
+	let q = function_proto(m, r)
+	edit p = m.h.b[u64(high_of(m.h, e, 1)) + u64(u32(i)) * 16..+16] as Ent
+	if q != 0: p.val = text_at(q)
+	else: s_d_put(edit m, at_of(p.val), text_at(T_constructor) | flag(F_HID), text_at(r))
+	return d
+fn object_like(edit m: Cage, r, hdr, plain much: u32) -> u32:
+	let t = room(edit m, much)
+	m.h.b[t..+much] = m.h.b[r..+much]
+	m.h.b[t..+4] as u32 = hdr
+	return t
+
+// ---- what stands for something else
+
+// The collector doesn't look at what the program starts with. So what stands there for another object is listed.
+pub fn s_leads_to(edit m: Cage, r, to: u32):
+	let first = high_of(m.h, r, 0) < 2
+	m.h.b[u64(r) + 4..+4] as u32 = to
+	if first: sign_kept(edit m, r)
+fn sign_kept(edit m: Cage, r: u32):
+	if r >= m.gc.low: return
+	let n = m.kept.layouts.n_signs
+	if n == m.kept.layouts.room_signs:
+		let more = max(n * 2, 64)
+		let at = lasting(edit m, u64(more) * 4)
+		if at == 0:
+			let _ = no_memory()
+			return
+		m.h.b[at..+n * 4] = m.h.b[m.kept.layouts.signs..+n * 4]
+		m.kept.layouts.signs = at
+		m.kept.layouts.room_signs = more
+	m.h.b[m.kept.layouts.signs + n * 4..+4] as u32 = r held by m
+	m.kept.layouts.n_signs = n + 1
+fn trace_signs(edit m: Cage):
+	for i in 0..<m.kept.layouts.n_signs: mark(edit m.gc, high_of(m.h, nth(m.h, m.kept.layouts.signs, i), 0))
+// Where the object is that stands behind something in the program.
+pub fn s_led(edit m: Cage, r: u32) -> u32:
+	let to = high_of(m.h, r, 0) held by r
+	return to if to != 0 and what_at(m, r) != K_ICE else led_far(edit m, r)
+fn led_far(edit m: Cage, r: u32) -> u32:
+	ships
+	let what = what_at(m, r)
+	if what == K_ICE: return thaw(edit m, r)
+	if what == K_LAZY and high_of(m.h, r, 0) == 0: s_leads_to(edit m, r, ask_lazy(edit m, r))
+	return high_of(m.h, r, 0) held by r
+
+// ---- frozen
+
+// Whether objects of a kind can be frozen where they are. `k` can still be on its way into the table.
+pub fn s_can_ice(m: Cage, k: Kind) -> bool:
+	if k.mine < LOOKED_AT or k.what == K_REC and k.sub == 2 or k.id == P_ERR: return false
+	if k.id != 0 and k.id < P_ERR:
+		var c = k.id - 1
+		while c != NONE:                                // what is private can change all the same
+			if class_there(m, c).brand != 0 or class_there(m, c).private != 0: return false
+			c = above_class(m, c)
+	for i in 0..<k.n:
+		if hides(m, text_at(nth_slot(m.h, k.slots, i).name)): return false
+	return true
+fn ice(edit m: Cage, r: u32) -> bool:                   // false: it has to become an ordinary object for that
+	let h = head(m, r)
+	let k = m.kinds[h]
+	if k.mine < LOOKED_AT or is_broken(m) or k.form != 0: return false
+	let to = h + (3 if k.what == K_ARR else 2) * m.kept.layouts.kinds
+	if k.what != K_ARR and k.what != K_REC and k.what != K_DICT or m.kinds[to & 0xfffff].what != K_ICE: return false
+	if k.key != 0 and k.what == K_REC:                  // some of these can have a getter
+		for i in 0..<k.n:
+			let s = nth_slot(m.h, k.slots, i)
+			if is_pair(m.h, s, slot_value(m.h, r, s)): return false
+	ask_lost(m, h)
+	lost_one(edit m, r)
+	m.h.b[r..+4] as u32 = to
+	return true
+fn thaw(edit m: Cage, r: u32) -> u32:                   // an ordinary object that is frozen, for whoever needs that
+	ships
+	let row = m.kinds[head(m, r)].row
+	m.h.b[r..+4] as u32 = was_kind(m, head(m, r))
+	let d = general_form(edit m, r)
+	let x = extras(edit m, d)                           // of a list the dictionary beside it, and otherwise the object itself
+	edit o = m.h.b[x..+32] as Dict
+	o.proto |= F_NOEXT
+	o.inner |= X_SEALED | X_FROZEN | (X_LENRO if row == 3 else 0)
+	if row == 3: return d
+	for edit e in m.h.b[u64(high_of(m.h, x, 1))..+u64(high_of(m.h, x, 0)) * 16] as Ent[]:
+		if e.key != HOLE: e.key |= flag(F_FIX | F_RO)
+	return d

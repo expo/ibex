@@ -1,0 +1,748 @@
+// What each operation is in C, if compiled code does it.
+use say_fields
+use say
+use both
+use quick
+use builtin
+use eval
+use map
+use sort
+use text
+use ir
+use names
+use number
+use value
+use sets
+use found
+use an
+use asked
+use calls
+use look
+use classes
+use general
+use settle
+use laid
+use flow
+use live
+use em
+use plans
+use conv
+use fields
+use going
+use fits
+use hand
+use gc
+use facts
+use viewing
+use chain
+use carry
+use single
+use calling
+use lent
+use body
+use builtins
+
+// ---- with a look at its operands, if it needs one
+
+fn ask_here(edit s: Em, p: Program, v: V, out: Value):  // the interpreter does it
+	let x = s.single(p, out)
+	s.set_if_used(v, x, p)
+fn guarded(edit s: Em, p: Program, v: V, out: Value):
+	if s.is_asked(v): return s.ask_here(p, v, out)
+	let place = s.an.copies[s.c].at + v
+	if s.an.softs and calls_back(s, s.c, v): s.w([n(v)], "u32 lo$ = X.loose;")
+	let wide = s.an.trusts.get_or(place, out)
+	let test = s.global_test(p, v)
+	if test != Text.None: return s.op_if(p, v, test, [], true, wide)
+	let k = s.tests_of(p, s.c, v)
+	if k.tests.len == 0: return s.op(p, v, wide)
+	// Where the training run often saw another form, nothing later counts on what this finds out, so that it can be less.
+	match p.funcs[s.f].vals[v].op:
+		Get, GetI: s.icy = s.is_lossy(v)
+		_: pass
+	var tests: Text[+]
+	for x in k.tests:
+		if s.facts.skip.has(Operand(v:, x: x.v)): continue
+		let y = s.ex(x.v)
+		for t in [s.is_one(y, x.is), s.in_range(y, x.is)]:
+			if t != Text.N(1): tests.add(t)
+	s.icy = false
+	if tests.len == 0 and s.facts.skip.entries.len > 0:
+		// Everything has been looked at before.
+		s.over = copy(k.tests)
+		s.op(p, v, wide)
+		return s.over.cut(0)
+	let all = n(1) if tests.len == 0 else s.listed(tests, " && ")
+	s.op_if(p, v, all, k.tests, k.alone, wide)
+fn op_if(edit s: Em, p: Program, v: V, test: Text, over: Took[], alone: bool, wide: Value):
+	s.w([test, n(v)], "if (UNLIKELY(!($))) goto s$;")
+	s.over = copy(over)
+	s.op(p, v, wide)
+	s.over.cut(0)
+	s.w([n(v), n(v), n(s.line), n(s.f), n(v)], "goto d$; s$: OTHER_FORM($, $, $)")
+	if alone:
+		s.ask_here(p, v, s.in_use(v))
+		s.crack_test(p, v)
+		s.look_again(p, v, false)
+		s.views_again(v, false)                 // a getter of an object that nobody expected can take a buffer away
+	else: s.leave_for("object that has another form now")
+	s.w([n(v)], "d$:;")
+fn global_test(edit s: Em, p: Program, v: V) -> Text:   // whether a global is what it should be, if that is not sure
+	var reads = false
+	var g = NONE
+	match p.funcs[s.f].vals[v].op:
+		GGet(x):
+			reads = true
+			g = x
+		GSet(x, unset): g = x
+		_: return Text.None
+	let look = s.global_look(p, g, reads)
+	if look.soft and look.early: return s.e([n(g), n(g)], "!GLOOSE[$] && GSET[$]")
+	return s.e([n(g)], "!GLOOSE[$]") if look.soft else s.e([n(g)], "GSET[$]") if look.early else Text.None
+record GlobalLook: soft, early: bool                    // it can have another form than the one that is known. It can be read before it is set
+fn global_look(edit s: Em, p: Program, g: u32, reads: bool) -> GlobalLook:
+	// Nobody can say when a function runs that the interpreter calls, so this has to look whether a global is set.
+	let early = reads and s.f != 0 and is_entered(s.an) and not s.hand.ranked[g] and not s.an.globals[g].unset
+	return GlobalLook(soft: s.soft_global(p, g), early:)
+fn in_range(edit s: Em, x: Ex, a: Value) -> Text:       // is a number one of those that are expected? 1 if it has to be
+	if not a.is_num() or not x.is.may(NUM) or either(a.num, x.is.num) == a.num: return n(1)
+	let lo = s.whole(a.num.lo)
+	let hi = s.whole(a.num.hi)
+	match x.rep:
+		I: return s.e([x.e, lo, x.e, hi], "($ >= $ll && $ <= $ll)")
+		O, U: return s.e([x.e, x.e, lo, x.e, hi], "($ != NO_INT && $ >= $ll && $ <= $ll)")
+		D, N: return s.e([x.e, lo, hi], "({ f64 d_ = $; d_ >= $.0 && d_ <= $.0 && bits((f64)(i32)d_) == bits(d_); })")
+		V: return s.e([x.e, lo, hi, n(u32(a.num.int)), n(u32(a.num.nz))], "num_in($, $.0, $.0, $, $)")
+		_: return n(0)                              // a constant that isn't one of them
+
+// ---- text that grows
+
+fn grows_text(edit s: Em, a, b: V) -> bool:             // can a sum be put behind its first part, if that is a text? Turning the parts into text must run nothing of the program
+	let x = s.ex(a)
+	let y = s.ex(b)
+	return x.is.may(STR) and (x.rep == Rep.R or x.rep == Rep.V) and x.is.objs == 0 and (y.is.objs == 0 or x.is.only(STR))
+record Grown: own, len: Text                            // who owns the text, and how long it was
+fn grown_text(edit s: Em, p: Program, v: V) -> Grown:        // for the sum in `s += x`, where s is in a cell or a global. Else nothing
+	let no = Grown(own: Text.None, len: Text.None)
+	read f = p.funcs[s.f]
+	if not s.is_joined(v) or not is_sum(f.vals[v].op): return no
+	let old = f.arg(v, 0)
+	if s.reps[old] == Rep.Z or not s.peeks(old): return no
+	let len = s.say.lens.get_or(old, n(0)) if s.say.speaks else s.e([n(old)], "jl$")
+	match f.vals[old].op:
+		CGet:
+			let x = s.raw_ex(f.arg(old, 0))
+			return no if x.rep == Rep.Z else Grown(own: s.e([x.e], "ref($)" if s.say.speaks else "(u32)$"), len:)
+		GGet(g): return Grown(own: s.e([n(g * 8 + 1)], "$" if s.say.speaks else "$u"), len:)
+		_: return no
+fn reads_grown(s: Em, p: Program, v: V) -> bool:        // was a variable read that a text can grow in, and may it be one?
+	match p.funcs[s.f].vals[v].op:
+		CGet:
+			if not s.hand.joins: return false
+		GGet(g):
+			if not s.hand.grown[g]: return false
+		_: return false
+	let x = s.raw_ex(v)
+	return x.is.may(STR) and (x.rep == Rep.R or x.rep == Rep.V)
+fn has_read(edit s: Em, p: Program, v: V):
+	if not s.reads_grown(p, v): return
+	let x = s.raw_ex(v)
+	if s.peeks(v): s.w([n(v), x.e], "jl$ = length_of(TAGR | (u64)$);" if x.rep == Rep.R else "jl$ = length_of($);")
+	else: s.w([x.e], "seen_r($);" if x.rep == Rep.R else "seen_v($);")
+fn grow(edit s: Em, p: Program, v, a, b: V):            // the sum is put behind its first part
+	let x = s.ex(a)
+	let y = s.ex(b)
+	let more = s.conv(s.as_text(y), Rep.R)
+	let e = s.conv(x, Rep.R)
+	let g = s.grown_text(p, v)
+	let sum = s.e([e, more], "str_adds($, $)") if g.own == Text.None or s.flows[s.f].of[v].grows else s.e([e, g.len, more, g.own], "str_join($, $, $, $)")
+	if x.is.only(STR): return s.set_val(v, str(sum), p)
+	// It is often undefined before the first text, or something else that is not a text.
+	let test = s.e([e], "$ >= 2") if x.rep == Rep.R else s.e([x.e], "is_text_v($)")
+	let t = s.tmp()
+	let first = s.conv(s.as_text(x), Rep.R)
+	s.w([t, test, t, sum, t, first, more], "u32 $; if (LIKELY($)) $ = $; else $ = str_cat2($, $);")
+	s.set_val(v, str(t), p)
+
+// ---- all of them
+
+fn op(edit s: Em, p: Program, v: V, out: Value):
+	read f = p.funcs[s.f]
+	let op = f.vals[v].op
+	let many = f.vals[v].many
+	let a = f.arg(v, 0) if many > 0 else NONE
+	let b = f.arg(v, 1) if many > 1 else NONE
+	let call = s.an.copies[s.c].calls.find(v) else: NONE
+	match op:
+		Num(x):
+			if s.reps[v] != Rep.Z: s.w([n(v), s.t("0") if s.reps[v] == Rep.I else s.as_double(x)], "v$ = $;")
+		Str(name):
+			if s.reps[v] != Rep.Z: s.set_val(v, known(string(name)), p)
+		Undef, Null, Bool, Native, Super, SuperFixed, Active, Home, Newt, IterClose:
+			if s.reps[v] != Rep.Z: s.set_val(v, known(out), p)
+		Param, This, Callee, Cap, Rest: s.op_entry(p, v, op, out)
+		Fun(g): s.op_function(p, v, g, out)
+		Class(class, heir):
+			s.made_again(p, v, class, heir)
+		SuperCall:
+			let this = s.ex(a)
+			let args = s.args_of(p, v, 3)
+			// The parent can give another object. The constructor then goes on with that one, and gives it as well.
+			let e = s.conv(this, Rep.V)
+			if s.say.speaks: s.say.given = s.e([e], "rt_super_gave(edit m, $, result(m.h))")
+			else: s.given = s.e([e, e], "(is_object(X.result) && X.result != $ ? (X.self = X.result) : $)")
+			let to = copy(s.an.copies[s.c].calls.entries[call].value.targets)
+			s.call(p, to, [], this, args.l, args.spread, prim(UNDEF))
+			s.set_val(v, this, p)
+		Early:
+			let x = s.raw_ex(a)
+			if x.is.may(UNSET): s.if_unset(s.conv(x, Rep.V))
+		Take(all): s.op_take(p, v, a, all)
+		StepOver:
+			let x = s.ex(a)
+			let good = s.an.picked(x.is, ARRS | TAS)
+			s.set_val(v, s.only_these(x, 0, good, "taking this kind of object apart"), p)
+		Step(i):
+			if i & SKIP != 0: return
+			let x = s.ex(a)
+			// Between two steps of a pattern the program can give the memory of the list away. The interpreter throws then.
+			if s.an.some_is(x.is, TAS):
+				let r = s.conv(x, Rep.R)
+				s.alive(x.is, r)
+			s.get_index(p, v, x, known(num(just(f64(i)))), out)
+		Is:
+			if s.reps[v] == Rep.Z: return
+			let x = s.ex(a)
+			let e = s.const_as(x.is, s.reps[v]) if x.rep == Rep.Z else s.conv(Ex(e: x.e, rep: x.rep, is: out), s.reps[v])
+			s.w([n(v), e], "v$ = $;")
+		Check: s.op_check(p, v, a, out)
+		Bin(how): s.op_binary(p, v, how, a, b, out)
+		Un(how): s.op_unary(p, v, how, a, out)
+		Cat: s.set_val(v, s.cat_of(s.operands(f, v, 0)), p)
+		GGet(g):
+			let x = s.global(p, g)
+			if x.is.may(UNSET) and x.mem != Mem.Z: s.if_unset(x.name)
+			s.set_val(v, known(x.is) if x.mem == Mem.Z else Ex(e: x.name, rep: rep_in(x.mem), is: out), p)
+		GSet(g, unset):
+			let x = s.global(p, g)
+			if unset != SURE and x.is.may(UNSET) and x.mem != Mem.Z: s.if_unset(x.name)
+			if s.tells_set(v, g): s.w([n(g)], "GSET[$] = 1;")
+			if x.mem == Mem.Z: return
+			let y = s.raw_ex(a)
+			s.w([x.name, s.conv(y, rep_in(x.mem))], "$ = $;")
+		NewCell:
+			let o = s.an.at(out, 0)
+			let mem = s.laid.elems[o].mem
+			let t = s.tmp()
+			s.w([t, n(o + KIND0)], "u32 $ = alloc($, 16);")
+			if mem != Mem.Z:
+				let x = s.raw_ex(a)
+				s.w([s.mem_name(mem), t, s.conv(x, rep_in(mem))], "((struct C$ *)(H + $ + 8))->v = $;")
+			s.set_val(v, Ex(e: t, rep: Rep.R, is: out), p)
+		CGet(unset): s.op_cell(p, v, a, NONE, unset, out)
+		CSet(unset): s.op_cell(p, v, a, b, unset, out)
+		Get(name):
+			let x = s.ex(a)
+			s.get_of(p, v, x, name, call, out)
+		Set(name): s.set_prop(p, s.ex(a), name, s.ex(b), call)
+		Def(name): s.set_prop(p, s.ex(a), name, s.ex(b), call)
+		Del(name): s.op_delete(p, a, name)
+		GetI:
+			let x = s.ex(a)
+			let k = s.ex(b)
+			let name = s.named_by(p, x, k)
+			if name != NONE: s.get_of(p, v, x, name, call, out)
+			else: s.get_index(p, v, x, k, out)
+		SetI:
+			let x = s.ex(a)
+			let k = s.ex(b)
+			let y = s.ex(f.arg(v, 2))
+			let name = s.named_by(p, x, k)
+			if name != NONE: s.set_prop(p, x, name, y, call)
+			else: s.set_index(p, x, k, y)
+		Obj:
+			let parts = s.parts_in(f, v)
+			s.set_val(v, s.literal(p, s.an.at(out, 0), parts), p)
+		Arr: s.op_array(p, v, out)
+		Call: s.op_call(p, v, call, out)
+		New: s.op_new(p, v, call, out)
+		IterOpen: s.step_over(p, v, op, a, known(none()), v, call, out)
+		IterStep, IterMore, IterNext: s.step_over(p, v, op, a, s.ex(b), a, call, out)
+		IterAt:
+			if f.vals[a].op == Op.IterOpen: return s.step_over(p, v, op, a, s.ex(b), a, call, out)
+			let x = s.ex(a)
+			let i = s.ex(b)
+			s.get_index(p, v, x, i, out)
+		Key: s.set_val(v, s.ex(a), p)
+		Argc: s.set_val(v, int(s.t("argc"), lengths()), p)
+		ArgAt: s.arg_at(p, v, out)
+		TypeofGlobal: s.set_val(v, known(out), p)
+		_: pass                                 // the analysis has an error for everything else that does something
+fn tells_set(s: Em, v: V, g: u32) -> bool: return s.f == 0 and s.hand.firsts[v] or s.f != 0 and (s.an.globals[g].early or is_entered(s.an)) // does somebody ask whether this variable is set already?
+fn if_unset(edit s: Em, e: Text):
+	s.w([e], "if (UNLIKELY($ == HOLE))")
+	s.leave_for("variable that is not set yet")
+fn operands(s: Em, f: Func, v: V, from: u32) -> V[+]:
+	var l: V[+]
+	for x in f.args[f.vals[v].from + from..<f.vals[v].from + f.vals[v].many]: l.add(x.v)
+	return l
+fn named_by(edit s: Em, p: Program, x, k: Ex) -> Name:  // the name that a key is known to be, or NONE
+	if k.is.text != NONE and k.is.only(STR): return k.is.text
+	return s.sym_name(p, x, k)
+fn step_over(edit s: Em, p: Program, v: V, op: Op, x: V, at: Ex, open: V, k: u32, out: Value):
+	let y = s.ex(x)
+	s.iterate_op(p, op, y, Step(v:, open:, at:, k:, kept: NONE, out:))
+
+// ---- how a function starts
+
+fn op_entry(edit s: Em, p: Program, v: V, op: Op, out: Value):
+	match op:
+		Param(i):
+			let is = s.an.copies[s.c].params[i]
+			s.op_given(v, s.e([n(i)], "p$"), is, p)
+		This:
+			let is = s.an.copies[s.c].this
+			s.op_given(v, s.t("self"), is, p)
+		Callee: s.set_val(v, Ex(e: s.t("env"), rep: Rep.R, is: out), p)
+		Rest: s.op_rest(p, v)
+		Cap(i):
+			let o = s.an.find(made(Sort.Func, s.f, 0))
+			// Nothing where nobody has seen the function being made: then this is not reached.
+			if o == NONE or i >= s.laid.caps[o].len: return
+			let x = s.laid.caps[o][i]
+			if x.mem != Mem.Z: s.set_val(v, Ex(e: s.e([s.mem_name(x.mem), n(x.off)], "((struct C$ *)(H + env + $))->v"), rep: rep_in(x.mem), is: out), p)
+		_: pass
+fn op_given(edit s: Em, v: V, e: Text, a: Value, p: Program):
+	let x = Ex(e:, rep: s.rep(a), is: a)
+	if s.has_to_look(v, a): s.taken.set(v, x)
+	else: s.set_val(v, x, p)
+fn op_rest(edit s: Em, p: Program, v: V):
+	let a = s.an.copies[s.c].rest
+	if takes_rest(s.an.copies[s.c]):
+		if s.gc.reaches[s.c]:
+			for x in s.extras():
+				if not x.is.may(STR) and x.is.objs == 0: continue
+				let at = s.slot()
+				s.keep_in(at, x)
+		if s.listed == NONE: s.set_val(v, Ex(e: s.list_of_extras(), rep: Rep.R, is: a), p)
+		return
+	let r = s.rep(a)
+	// A general copy gets a plain list. Copies for certain objects that it hands that to take the kind they know.
+	let o = s.an.find(made(Sort.Arr, s.f, v))
+	if r == Rep.V and s.an.is_any(a) and o != NONE and not s.an.objs[o].wild and not s.an.objs[o].is_row(): s.w([n(o + KIND0)], "rest = REF(as_kind((u32)rest, $));")
+	s.set_val(v, Ex(e: s.t("rest"), rep: r, is: a), p)
+fn arg_at(edit s: Em, p: Program, v: V, out: Value):    // one of the arguments by its number: that, the parameters, and an array of what came after them
+	read f = p.funcs[s.f]
+	var r = s.reps[v]
+	if r == Rep.Z:
+		if not s.an.trusts.has(s.here()): return
+		r = Rep.V
+	let many = f.vals[v].many - 2
+	let which = s.ex(f.arg(v, 0))
+	let c = which.is.constant() else: -1
+	if c >= 0 and c < f64(many) and c == trunc(c): return s.set_val(v, s.ex(f.arg(v, 1 + u32(c))), p)
+	let i = s.index_of_elem(which)
+	let at = s.tmp()
+	let t = s.tmp()
+	s.w([at, i, s.ctype(r), t, s.const_as(prim(UNDEF), r), at], "i64 $ = $; $ $ = $; switch ($) {")
+	for k in 0..<many:
+		if which.is.num.lo > f64(k) or f64(k) > which.is.num.hi: continue
+		let x = s.ex(f.arg(v, 1 + k))
+		s.w([n(k), t, s.conv(x, r)], "case $: $ = $; break;")
+	let rest = s.ex(f.arg(v, 1 + many))
+	if rest.rep != Rep.Z and which.is.num.hi >= f64(many):
+		let l = s.conv(rest, Rep.R)
+		let k = s.e([at, n(many)], "($ - $)")
+		s.w([at, n(many), k, l], "default: if ($ >= $ && $ < LEN($)) {")
+		let all = s.kinds(rest.is)
+		var keys: ElemKey[+]
+		for h in all: keys.add(s.elem_key(h))
+		let g = s.cases(l, all, keys)
+		for h, j in all:
+			if not s.case(g, j): continue
+			let x = s.elem(h, l, k, out.without(UNDEF))
+			s.w([t, s.conv(x, r)], "$ = $;")
+			s.case_end(g)
+		s.cases_end(g)
+		s.line("}")
+	s.line("}")
+	s.set_val(v, Ex(e: t, rep: r, is: out), p)
+
+// ---- calculating
+
+fn op_check(edit s: Em, p: Program, v, a: V, out: Value):
+	let x = s.ex(a)
+	if x.is.may(NULLISH):
+		if x.is.only(NULLISH): return s.no_props(p, v, x)
+		match x.rep:
+			O, U: s.w([x.e], "if (UNLIKELY($ == NO_INT))")
+			N: s.w([x.e], "if (UNLIKELY(bits($) == UNDEFV))")
+			R: s.w([x.e], "if (UNLIKELY($ < 2))")
+			_: s.w([x.e], "if (UNLIKELY(($ | 1) == NULLV))")
+		s.no_props(p, v, x)
+	// What is known exactly stays what it is, even if more was thought possible here.
+	s.set_val(v, Ex(e: x.e, rep: x.rep, is: x.is.without(NULLISH) if x.rep == Rep.Z else out), p)
+fn no_props(edit s: Em, p: Program, v: V, x: Ex):       // the error for undefined or null in v, which depends on what comes next
+	let a = s.asked_next(p, v)
+	let k = s.ex(a.key) if a.key != NONE else known(string(a.name))
+	if a.name == NONE and a.key == NONE or not k.is.only(STR) and not k.is.is_num(): return s.leave_for("undefined or null has no properties")
+	let e = s.conv(x, Rep.V)
+	s.leaves = true
+	s.w([n(s.line), e, s.conv(k, Rep.V), n(u32(a.set))], "{ no_prop($, $, $, $); goto out; }")
+record AskedNext: name: Name, key: V, set: bool         // the property that something is asked for: its name, or the value for that. Or NONE for both. set: it would be set
+fn asked_next(s: Em, p: Program, v: V) -> AskedNext:    // of v, by what comes next
+	read f = p.funcs[s.f]
+	var sought = NONE
+	match f.vals[v].op:
+		Check(name): sought = name
+		_: pass
+	var next = NONE
+	for b in f.blocks:
+		var behind = false
+		for u in b.ins:
+			if behind and next == NONE and s.flows[s.f].of[u].needed: next = u
+			behind = behind or u == v
+	var name = sought
+	var key = NONE
+	var set = false
+	if sought == NONE and next != NONE and f.vals[next].many > 0 and f.arg(next, 0) == v:
+		match f.vals[next].op:
+			Get(its): name = its
+			Set(its):
+				name = its
+				set = true
+			GetI: key = f.arg(next, 1)
+			SetI:
+				key = f.arg(next, 1)
+				set = true
+			_: pass
+	if name != NONE and sought == NONE and s.an.names.marked(name, SECRET): name = NONE
+	return AskedNext(name:, key:, set:)
+fn is_typeof(op: Op) -> bool: return op == Op.Un(Un.Typeof)
+fn is_str(op: Op) -> bool:
+	match op:
+		Str: return true
+		_: return false
+fn is_type_test(s: Em, f: Func, v: V, how: Bin, a, b: V) -> bool: // typeof x == "…"
+	let named = is_typeof(f.vals[a].op) and is_str(f.vals[b].op) or is_str(f.vals[a].op) and is_typeof(f.vals[b].op)
+	return named and s.reps[v] == Rep.B and (how == Bin.SEq or how == Bin.SNe or how == Bin.Eq or how == Bin.Ne)
+fn op_binary(edit s: Em, p: Program, v: V, how: Bin, a, b: V, out: Value):
+	read f = p.funcs[s.f]
+	let i = s.carries.find(v) else: NONE
+	if i != NONE:
+		let c = copy(s.carries.entries[i].value)
+		return s.set_val(v, s.carry(c, out), p)
+	if how == Bin.Add:
+		if s.late.entries.len > 0 and s.chained(p, v, a, b): return
+		let grows = s.flows[s.f].of[v].grows or s.grown_text(p, v).own != Text.None
+		if grows and out.only(STR) and s.grows_text(a, b): return s.grow(p, v, a, b)
+	// The names of types are the same texts everywhere.
+	if s.is_type_test(f, v, how, a, b):
+		let x = s.ex(a)
+		let y = s.ex(b)
+		let e = s.conv(x, Rep.R)
+		return s.set_val(v, bool_of(s.e([e, s.conv(y, Rep.R)], "($ == $)" if how == Bin.SEq or how == Bin.Eq else "($ != $)")), p)
+	if how == Bin.Mul and s.product(p, v, a, b): return
+	if how == Bin.Add and s.reps[a] == Rep.V:
+		let g = s.grown_text(p, v)
+		if g.own != Text.None: s.w([n(a), n(a), g.len], "v$ = peeked(v$, $);")
+	let x = s.ex(a)
+	let y = s.ex(b)
+	if s.reps[v] != Rep.Z or x.is.objs != 0 or y.is.objs != 0: s.set_val(v, s.binary_of(p, how, x, y, out), p)
+fn fits_64(x, y: Num) -> bool: return x.lo >= -4294967296 and x.hi <= 4294967296 and y.lo >= -4294967296 and y.hi <= 4294967296 and x.lo >= LOW32 and y.lo >= LOW32 and (x.hi <= HIGH32 or y.hi <= HIGH32)
+fn is_near_product(s: Em, v, a, b: V) -> bool:          // does the training run say of this product of integers that it is one?
+	let is = s.in_use(v)
+	return s.an.trusts.has(s.here()) and is.is_num() and is.num.int and not is.num.nan and s.ex(a).is_integer() and s.ex(b).is_integer()
+fn may_lose_sign(s: Em, v: V, x, y: Ex) -> bool: return not s.signless[v] and (x.is.num.lo < 0 or y.is.num.lo < 0) // can it be -0, so that it shows?
+fn far_for(is: Num) -> f64: return FAR if is.lo < -START or is.hi > START else START
+fn product(edit s: Em, p: Program, v, a, b: V) -> bool: // one that has never been too large to be exact. False if it isn't
+	if not s.is_near_product(v, a, b): return false
+	let is = s.in_use(v)
+	let x = s.ex(a)
+	let y = s.ex(b)
+	let far = far_for(is.num)
+	let e = s.conv(x, Rep.I)
+	let q = s.conv(y, Rep.I)
+	let t = s.tmp()
+	let zero = s.e([t, e, q], " || (!$ && (($) | ($)) < 0)") if s.may_lose_sign(v, x, y) else Text.None
+	// What they can be may already say that it is not too large.
+	var near = zero == Text.None
+	for end in [x.is.num.lo * y.is.num.lo, x.is.num.lo * y.is.num.hi, x.is.num.hi * y.is.num.lo, x.is.num.hi * y.is.num.hi]: near = near and abs(end) <= far
+	if near:
+		s.put_val(v, int(s.e([e, q], "($ * $)"), is.num))
+		return true
+	let most = s.whole(far)
+	let twice = s.whole(2 * far)
+	if fits_64(x.is.num, y.is.num): s.w([t, e, q, t, most, twice, zero], "i64 $ = $ * $; if (UNLIKELY((u64)($ + $ll) > $ull$)) {")
+	else: s.w([t, e, q, t, t, most, twice, zero], "i64 $; if (UNLIKELY(__builtin_mul_overflow($, $, &$) || (u64)($ + $ll) > $ull$)) {")
+	s.hand_over(s.e([e, q], "bits((f64)$ * (f64)$)"), p)
+	s.line("}")
+	s.leaves = true
+	s.put_val(v, int(t, is.num))
+	return true
+fn op_unary(edit s: Em, p: Program, v: V, how: Un, a: V, out: Value):
+	var x = s.ex(a)
+	if how != Un.Not and how != Un.Typeof: x = s.prims(x)
+	if s.reps[v] == Rep.Z: return
+	match how:
+		Neg:
+			let y = s.num_of(x)
+			if y.is_integer() and s.reps[v] == Rep.I: s.set_val(v, int(s.e([s.conv(y, Rep.I)], "(-($))"), out.num), p)
+			else: s.set_val(v, dbl(s.e([s.conv(y, Rep.D)], "(-($))"), out.num), p)
+		Plus, Numeric: s.set_val(v, s.num_of(x), p)
+		BitNot: s.set_val(v, int(s.e([s.int32_of(x)], "(i64)(~$)"), int32()), p)
+		Not: s.set_val(v, bool_of(s.e([s.truthy_of(x)], "!$")), p)
+		Str: s.set_val(v, s.as_text(x), p)
+		Typeof: s.set_val(v, s.type_of(x), p)
+fn type_of(edit s: Em, x: Ex) -> Ex:
+	let e = s.conv(x, Rep.V)
+	let none = s.name_at("undefined")
+	let object = s.name_at("object")
+	let boolean = s.name_at("boolean")
+	let number = s.name_at("number")
+	let text = s.name_at("string")
+	let function = s.name_at("function")
+	var functions, symbols: Text[+]
+	for i in 0..<s.an.many(x.is):
+		let o = s.an.at(x.is, i)
+		let test = s.two([e, n(o + KIND0)], "HDR((u32)$) == $", "hdr(m.h, ref($)) == $")
+		match s.an.typeof_obj(o):
+			Function: functions.add(test)
+			Symbol: symbols.add(test)
+			_: pass
+	if s.say.speaks:
+		// Only what it can be is asked for.
+		var all = object
+		if symbols.len > 0: all = s.e([s.name_at("symbol"), s.listed(symbols, " or "), all], "($ if $ else $)")
+		if functions.len > 0: all = s.e([function, s.listed(functions, " or "), all], "($ if $ else $)")
+		if x.is.may(STR): all = s.e([text, e, all], "($ if hdr(m.h, ref($)) < 2 else $)")
+		if x.is.may(NULL): all = s.e([object, e, all], "($ if $ == NULLV else $)")
+		if x.is.may(UNDEF): all = s.e([none, e, all], "($ if $ == UNDEFV else $)")
+		if x.is.may(BOOL): all = s.e([boolean, e, all], "($ if $ >= TAGB else $)")
+		if x.is.may(NUM): all = s.e([number, e, all], "($ if number($) else $)")
+		return str(all)
+	let is_function = s.t("0") if functions.len == 0 else s.listed(functions, " || ")
+	let symbol = Text.None if symbols.len == 0 else s.e([s.listed(symbols, " || "), s.name_at("symbol")], "($) ? $u : ")
+	return str(s.e([e, number, e, boolean, e, none, e, object, e, text, is_function, function, symbol, object], "(isnum($) ? $u : $ >= TAGB ? $u : (u32)$ == 0 ? $u : (u32)$ == 1 ? $u : HDR((u32)$) < 2 ? $u : ($) ? $u : $$u)"))
+
+// ---- variables, objects and arrays
+
+fn global(edit s: Em, p: Program, g: u32) -> Slot:
+	read x = s.an.globals[g]
+	let is = x.is.with(UNSET if p.globals[g].lexical else UNDEF) if x.unset else x.is
+	// There has to be room for what turns out not to be what was expected.
+	let mem = Mem.V if x.soft and s.mem(is) == Mem.Z else s.mem(is)
+	let name = s.e([n(g)], "g$")
+	s.statics.set(StaticAt(class: NONE, n: g), Holds(mem:, is:))
+	return Slot(name:, mem:, is:)
+record CellKey: mem: Mem, h: u32                        // cells that the same C is for
+fn cell_keys(s: Em, heads: u32[], reads: bool) -> CellKey[+]:
+	var l: CellKey[+]
+	for h in heads:
+		let mem = s.laid.elems[h - KIND0].mem
+		l.add(CellKey(mem:, h: h if mem == Mem.Z and reads else 0))
+	return l
+fn op_cell(edit s: Em, p: Program, v, a, b: V, unset: Name, out: Value): // what is in a shared variable. b: what is put there, or NONE
+	let x = s.ex(a)
+	let y = s.raw_ex(b) if b != NONE else known(none())
+	let all = s.kinds(x.is)
+	for h in all:                                   // without notes on a part of the program the analysis can think of something else as well
+		if h < KIND0 or not s.an.objs[h - KIND0].has_elems(): return s.fail("shared variable that could be something else")
+	let r = s.conv(x, Rep.R)
+	let g = s.cases(r, all, s.cell_keys(all, b == NONE))
+	for h, i in all:
+		if not s.case(g, i): continue
+		let holds = s.laid.elems[h - KIND0]
+		let place = Text.None if holds.mem == Mem.Z else s.e([s.mem_name(holds.mem), r], "((struct C$ *)(H + $ + 8))->v")
+		let e = s.conv(y, rep_in(holds.mem)) if b != NONE and holds.mem != Mem.Z else Text.None
+		if unset != SURE and holds.mem == Mem.V and holds.is.may(UNSET): s.if_unset(place)
+		if b == NONE: s.set_val(v, known(holds.is) if holds.mem == Mem.Z else Ex(e: place, rep: rep_in(holds.mem), is: out), p)
+		else if holds.mem != Mem.Z: s.w([place, e], "$ = $;")
+		s.case_end(g)
+	s.cases_end(g)
+fn op_delete(edit s: Em, p: Program, a: V, name: Name):
+	let x = s.ex(a)
+	if x.is.objs == 0 and not x.is.is_none(): return s.fail("delete on something that is no object")
+	let r = s.conv(x, Rep.R)
+	s.only_object(x)
+	var all: u32[+]
+	var dicts = true
+	var some = false                                // is one of them a dictionary? It can have any name
+	for i in 0..<s.an.many(x.is):
+		let o = s.an.at(x.is, i)
+		dicts = dicts and s.an.objs[o].is_dict()
+		some = some or s.an.objs[o].is_dict()
+		if fine(s.laid.field(s.an, o, name)): all.add(o + KIND0)
+	if dicts:
+		let k = s.str_const(name)
+		return s.w([r, r, n(k)], "map_drop($, map_find_str($, $u));")
+	if (some or all.len > 0) and all.len != s.an.many(x.is): return s.fail("delete on one of several kinds of object")
+	var keys: Field[+]
+	for h in all:
+		let f = s.laid.field(s.an, h - KIND0, name) else: continue
+		keys.add(f)
+	let g = s.cases(r, all, keys)
+	for f, i in keys:
+		if not s.case(g, i): continue
+		if f.mem != Mem.Z:
+			let none = s.const_as(prim(UNDEF), rep_in(f.mem))
+			s.w([s.field_at(r, f), none], "$ = $;")
+		if f.rank > 0: s.w([r, n(f.rank)], "RANK($, $) = 0;")
+		s.case_end(g)
+	s.cases_end(g)
+fn op_take(edit s: Em, p: Program, v, a: V, many: u32):
+	let given = s.ex(a)
+	let good = s.an.picked(given.is, ARRS | TAS)
+	let x = s.only_these(given, 0, good, "taking this kind of object apart")
+	// `...rest` has undefined where the array has a gap, and what is on a prototype.
+	if many == NONE and x.rep != Rep.Z and s.has_gaps(x.is):
+		s.w([s.conv(x, Rep.R)], "if (UNLIKELY(gaps($)))")
+		s.leave_for("array with elements that were never set")
+	if x.rep != Rep.Z and s.an.some_is(x.is, TAS):
+		let r = s.conv(x, Rep.R)
+		s.alive(x.is, r)
+	s.set_val(v, x, p)
+fn has_gaps(s: Em, a: Value) -> bool:                   // can one of these arrays have elements that were never set?
+	for i in 0..<s.an.many(a):
+		if s.an.objs[s.an.at(a, i)].elem.may(UNSET): return true
+	return false
+fn op_array(edit s: Em, p: Program, v: V, out: Value):
+	read f = p.funcs[s.f]
+	read l = f.args[f.vals[v].from..+f.vals[v].many]
+	let o = s.an.at(out, 0)
+	if s.an.objs[o].is_row():
+		var all: Ex[+]
+		for x in l: all.add(s.ex(x.v))
+		return s.set_val(v, s.row_of(o, all), p)
+	let mem = s.laid.elems[o].mem
+	let t = s.tmp()
+	var spread = false
+	for x in l: spread = spread or x.how == How.Spread
+	s.set_up(t, Rep.R, s.two([n(o + KIND0), n(0 if spread else l.len), n(l.len), n(size_of(mem))], "arr_new($, $, $, $)", "rt_arr(edit m, $, $, $, $)"))
+	for a, i in l:
+		let x = s.ex(a.v)
+		if a.how == How.Spread: s.push_all(p, t, mem, x, 0)
+		else if spread: s.push(t, mem, x)
+		else if mem != Mem.Z:
+			let e = s.to_elem(mem, x)
+			if s.say.speaks: s.say_put(mem, t, 16 + i * size_of(mem), e)
+			else: s.w([s.tag(mem), t, n(i), e], "set_$($ + 16, $, $);")
+	s.set_val(v, Ex(e: t, rep: Rep.R, is: out), p)
+fn op_function(edit s: Em, p: Program, v: V, g: F, out: Value):
+	if not s.laid.env[g]: return
+	let o = s.an.find(made(Sort.Func, g, 0))
+	let t = s.tmp()
+	s.w([t, n(o + KIND0), n(s.laid.sizes[o])], "u32 $ = alloc($, $);")
+	for a, i in s.operands(p.funcs[s.f], v, 0):
+		let x = s.laid.caps[o][i]
+		if x.mem == Mem.Z: continue
+		let y = s.raw_ex(a)
+		s.w([s.mem_name(x.mem), t, n(x.off), s.conv(y, rep_in(x.mem))], "((struct C$ *)(H + $ + $))->v = $;")
+	s.set_val(v, Ex(e: t, rep: Rep.R, is: out), p)
+fn made_again(edit s: Em, p: Program, v: V, class: u32, heir: bool): // leaves it to the interpreter to make a class again
+	// The class that it extends is one that the analysis has chosen from what it can be.
+	let parent = parent_class(s.an, class)
+	if heir and parent != NONE:
+		let x = s.ex(p.funcs[s.f].arg(v, 0))
+		let o = s.an.obj(made(Sort.Class, parent, 0))
+		if x.is.bits != 0 or s.an.many(x.is) != 1 or s.an.at(x.is, 0) != o:
+			let e = s.conv(x, Rep.V)
+			s.leave_if([e, n(s.obj_const(o))], "if ($ != (TAGR | (u64)($)))", "($ != TAGR | $)", "class that extends another one")
+		if s.an.is_old(parent):
+			if s.say.speaks: s.leave_if([n(parent)], "", "(not rt_is_class(m, $))", "")
+			else: s.leave_if([n(parent), n(parent)], "if (UNLIKELY(!LIVE[$]) && !old_live($))", "", "class that extends a function that is no class yet")
+	if s.an.sites[s.an.site(s.f, v)] & ONCE != 0: return
+	let r = n(s.obj_const(s.an.obj(made(Sort.Class, class, 0))))
+	s.leave_if([r], "if (LEN($))", "(len(m.h, $) != 0)", "class that is made again")
+	s.does([r], "LEN($) = 1;", "put32(edit m.h, $, 4, 1)")
+
+// ---- calls
+
+record Args: l, spread: Ex[+]                           // `spread`: what `...x` at the end is, or nothing
+fn args_of(edit s: Em, p: Program, v: V, from: u32) -> Args:
+	read f = p.funcs[s.f]
+	read l = f.args[f.vals[v].from + from..<f.vals[v].from + f.vals[v].many]
+	var a: Args
+	let each = l.len > 0 and l[l.len - 1].how == How.Spread and is_each(s.an, f, s.c, v)
+	for x, i in l:
+		if x.how == How.Spread:
+			if each and i + 1 == l.len: a.l.add_all(s.extras())
+			else:
+				let y = s.ex(x.v)
+				a.spread.add(s.only_these(y, STR, s.an.picked(y.is, ITERABLE), "spread of something that cannot be iterated"))
+			return a
+		a.l.add(s.ex(x.v))
+	return a
+fn call_at(s: Em, call: u32) -> Call:                   // what the analysis knows of it, or nothing
+	if call == NONE: return Call()
+	return copy(s.an.copies[s.c].calls.entries[call].value)
+fn op_call(edit s: Em, p: Program, v: V, call: u32, out: Value):
+	read f = p.funcs[s.f]
+	let k = s.call_at(call)
+	let g = f.arg(v, 0)
+	var callee = s.ex(g)
+	var this = s.ex(f.arg(v, 1))
+	var a = s.args_of(p, v, 2)
+	if k.each:
+		a.l.cut(1)
+		a.l.add_all(s.extras())
+	if k.apply:
+		a.spread.cut(0)
+		a.spread.add(a.l[1])
+		a.l.remove(1)
+	if k.shift:
+		callee = this
+		this = undef()
+		if a.l.len > 0:
+			this = a.l[0]
+			a.l.remove(0)
+	var same = false
+	match f.vals[g].op:
+		Get, GetI: same = f.arg(g, 0) == f.arg(v, 1)
+		_: pass
+	let x = s.call(p, k.targets, [callee], this, a.l, a.spread, out) if k.natives.len == 0 else s.any_call(p, v, k, callee, this, a.l, a.spread, same, out)
+	s.set_val(v, x, p)
+fn op_new(edit s: Em, p: Program, v: V, call: u32, out: Value):
+	let k = s.call_at(call)
+	let a = s.args_of(p, v, 1)
+	if k.natives.len > 0:
+		var name = copy("new ")
+		name.add_all(s.an.names.texts.entries[k.natives[0].name].key)
+		return s.set_val(v, s.native(name, v, undef(), a.l, a.spread, k.natives[0], out, p), p)
+	// The function can give an object of its own.
+	let ret = s.an.copies[k.targets[0].copy].gives if k.targets.len > 0 else none()
+	let other = ret.objs != 0
+	let o = s.kind_made(p, out, k, other)
+	if o == NONE: return s.leave_for("not a constructor")
+	if s.an.sort_of(o) == Sort.Lit: return s.set_val(v, s.literal(p, o, []), p)
+	if s.an.sort_of(o) == Sort.Inst and s.an.is_old(s.an.kind(o).n):
+		let class = n(s.an.kind(o).n)
+		if s.say.speaks: s.leave_if([class], "", "(not rt_is_class(m, $))", "")
+		else: s.leave_if([class, class], "if (UNLIKELY(!LIVE[$]) && !old_live($))", "", "function that is no class yet")
+	let t = s.make(o)
+	let this = Ex(e: t, rep: Rep.R, is: s.an.of(o))
+	if s.say.speaks: s.say.given = s.e([t], "(result(m.h) if rt_is_object(m, result(m.h)) else TAGR | $)")
+	else: s.given = s.e([t], "(is_object(X.result) ? X.result : TAGR | $)")
+	var reaches = false
+	for x in k.targets: reaches = reaches or s.gc.reaches[x.copy]
+	if reaches:
+		let at = s.slot()
+		s.keep_in(at, this)
+	if not other:
+		s.call(p, k.targets, [], this, a.l, a.spread, prim(UNDEF))
+		return s.set_val(v, Ex(e: t, rep: Rep.R, is: out), p)
+	let x = s.call(p, k.targets, [], this, a.l, a.spread, ret)
+	let e = s.conv(x, Rep.V)
+	let u = s.tmp()
+	if s.say.speaks:
+		s.say_def(u, Rep.V, e)
+		return s.set_val(v, Ex(e: s.e([u, u, t], "($ if rt_is_object(m, $) else TAGR | $)"), rep: Rep.V, is: out), p)
+	s.w([u, e, u, u, t], "u64 $ = $; if (!is_object($)) $ = TAGR | (u64)$;")
+	s.set_val(v, Ex(e: u, rep: Rep.V, is: out), p)
+fn kind_made(s: Em, p: Program, out: Value, k: Call, other: bool) -> O: // what `new` makes before it calls the function, or NONE. other: that one can give an object of its own
+	for i in 0..<s.an.many(out):
+		let x = s.an.at(out, i)
+		if not other or s.is_made_by(p, x, k.targets[0].obj): return x
+	return NONE
+fn is_made_by(s: Em, p: Program, o, f: O) -> bool:      // are the objects of this kind what `new f` makes?
+	return s.an.sort_of(o) == Sort.Inst and s.an.sort_of(f) == Sort.Func and p.classes[s.an.kind(o).n].ctor == s.an.kind(f).n

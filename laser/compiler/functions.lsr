@@ -1,0 +1,293 @@
+// The parser for functions and classes.
+use expressions
+use ir
+use lexer
+use statements
+use tree
+use types
+use typescript
+use words
+
+// Where the parser is inside of a function, starting with its parameters
+fn around(p: Parser, waits, gives, home, heir: bool) -> Around:
+	return Around(waits:, gives:, function: true, params: true, in_: true, between: false, between_types: false, loop: false, switch: false, fixed: false, home:, heir:, new_target: true,
+		ambient: p.at.ambient, barred: false, labels: p.labels.len, waited: 0, gave: 0)
+fn is_plain(p: Parser, params: List, rest: N) -> bool:  // only names
+	for n in p.tree.kids[params.at..+params.many]:
+		if not is_simple(p.tree, n): return false
+	return rest == NONE
+fn body(edit p: Parser, plain: bool) -> List:           // of a function, between { and }. It can't ask for strict code if a parameter is more than a name
+	let base = p.stack.len
+	p.at.params = false
+	expect(edit p, Tok.LBrace)
+	directives(edit p, plain)
+	statements(edit p)
+	expect(edit p, Tok.RBrace)
+	return list(edit p, base)
+const ONLY = "Only a constructor has parameters that are fields"
+fn parameters(edit p: Parser) -> N:                     // puts them on the stack, and gives what stands behind ...
+	var rest = NONE
+	expect(edit p, Tok.LParen)
+	while p.now.tok != Tok.RParen and rest == NONE and p.why.len == 0:
+		decorators(edit p)
+		let before = p.now.from
+		if p.typed and this_type(edit p): continue
+		let from = p.now.from
+		if eat(edit p, Tok.Dots):
+			forbid(edit p, from != before, "A parameter that is a field can't have ... before it")
+			rest = pattern(edit p)
+			annotation(edit p)
+		else:
+			let target = pattern(edit p)
+			if from != before: field_of(edit p, from, target)
+			let maybe = p.typed and eat(edit p, Tok.Quest)
+			annotation(edit p)
+			forbid(edit p, maybe and p.now.tok == Tok.Assign, "What has a value can't have a ? too")
+			p.stack.add(default_of(edit p, from, target))
+		if p.now.tok != Tok.RParen and rest == NONE: expect(edit p, Tok.Comma)
+	expect(edit p, Tok.RParen)
+	return rest
+fn made(edit p: Parser, from: u32, f: FunctionNode) -> N:
+	p.tree.functions.add(f)
+	return node(edit p, from, What.Function(p.tree.functions.len - 1))
+fn rest_of_function(edit p: Parser, from: u32, name: N, sort: Sort, at: Around, says: bool) -> N: // from its parameters on. says: it can say what type it gives
+	let was = p.at
+	p.at = at
+	type_parameters(edit p)
+	let base = p.stack.len
+	let props = p.props.len
+	let rest = parameters(edit p)
+	forbid(edit p, p.props.len > props and (says or sort != Sort.Method), ONLY)
+	let params = list(edit p, base)
+	forbid(edit p, not says and p.typed and p.now.tok == Tok.Colon, "No type can stand here")
+	return_type(edit p)
+	let bodiless = p.typed and p.now.tok != Tok.LBrace
+	var body = List(at: 0, many: 0)
+	forbid(edit p, bodiless and (at.gives or sort == Sort.Expression), "This function needs a body")
+	forbid(edit p, at.ambient and not bodiless, "What is only declared has no body")
+	if bodiless: end(edit p)
+	else: body = body(edit p, is_plain(p, params, rest))
+	p.at = was
+	return made(edit p, from, FunctionNode(name:, params:, rest:, body:, value: NONE, sort:, waits: at.waits, gives: at.gives, bodiless:))
+fn function(edit p: Parser, sort: Sort, waits: bool) -> N:
+	let from = p.now.from
+	next(edit p)
+	let gives = eat(edit p, Tok.Mul)
+	var name = NONE
+	let was = p.at
+	if sort == Sort.Expression:                     // its name belongs to itself
+		p.at.waits = waits
+		p.at.barred = false
+	if is_free(edit p): name = binding(edit p)
+	p.at = was
+	return rest_of_function(edit p, from, name, sort, around(p, waits, gives, false, false), true)
+fn method(edit p: Parser, access: Access, waits, gives, heir, says: bool) -> N: // starts at its parenthesis
+	let from = p.now.from
+	forbid(edit p, p.now.tok == Tok.Lt and (access != Access.Plain or not says), "No types can stand here")
+	let props = p.props.len
+	let f = rest_of_function(edit p, from, NONE, Sort.Method, around(p, waits, gives, true, heir), says and access != Access.Set)
+	read x = p.tree.functions[p.tree.functions.len - 1]
+	let many = x.params.many + u32(x.rest != NONE)
+	if access == Access.Get and many > 0: fail(edit p, from, "A getter has no parameters")
+	else if access == Access.Set:
+		if many != 1 or x.rest != NONE: fail(edit p, from, "A setter has one parameter")
+		else if p.props.len > props: fail(edit p, from, ONLY)
+		else if p.typed:
+			match p.tree.nodes[p.tree.kids[x.params.at]].what:
+				Default: fail(edit p, from, "The parameter of a setter can't have a value")
+				_: pass
+	return f
+fn arrow(edit p: Parser, from, base: u32, rest: N, waits: bool) -> N: // what is on the stack from `base` on are its parameters. The => comes next
+	if p.at.waited > from: fail(edit p, from, "Nothing can be awaited in the parameters of a function")
+	if p.at.gave > from: fail(edit p, from, "Nothing can be yielded in the parameters of a function")
+	for i in base..<p.stack.len: p.stack[i] = to_pattern(edit p, p.stack[i], true)
+	let params = list(edit p, base)
+	let was = p.at
+	p.at = around(p, waits, false, was.home, was.heir)
+	p.at.fixed = was.fixed
+	p.at.new_target = was.new_target
+	p.at.in_ = was.in_
+	p.at.between = was.between
+	p.at.params = false
+	expect(edit p, Tok.Arrow)
+	var body = List(at: 0, many: 0)
+	var value = NONE
+	if p.now.tok == Tok.LBrace:
+		p.at.in_ = true
+		p.at.between = false
+		body = body(edit p, is_plain(p, params, rest))
+	else: value = assignment(edit p)
+	p.at = was
+	p.arrow = made(edit p, from, FunctionNode(name: NONE, params:, rest:, body:, value:, sort: Sort.Arrow, waits:, gives: false, bodiless: false))
+	return p.arrow
+
+// ---- classes
+
+fn decorators(edit p: Parser):                          // @a, @a.b, @a.b(c) or @(a), which end before a [
+	while p.now.tok == Tok.At:
+		next(edit p)
+		let from = p.now.from
+		var x = group(edit p) if p.now.tok == Tok.LParen else node(edit p, from, What.Name(variable(edit p)))
+		while eat(edit p, Tok.Dot): x = member(edit p, x, from, false)
+		if p.typed and p.now.tok == Tok.Lt: type_arguments(edit p)
+		if p.now.tok == Tok.LParen: x = node(edit p, from, What.Call(callee: x, args: arguments(edit p), optional: false))
+		p.marks.add(x)
+fn decorated(edit p: Parser, declared: bool, from, marks: u32) -> N: // a class behind its decorators
+	if p.typed: eat(edit p, Tok.Abstract)
+	if p.now.tok != Tok.Class: unexpected(edit p)
+	let c = class(edit p, declared, marks)
+	p.tree.nodes[c].from = from
+	return c
+fn class(edit p: Parser, declared: bool, marks: u32) -> N: // marks: where its decorators start among all of them
+	let from = p.now.from
+	let base = p.stack.len
+	let props = p.props.len
+	next(edit p)
+	var c = ClassNode(name: NONE, parent: NONE, ctor: NONE, declared:, parts: List(at: 0, many: 0), marks: List(at: p.tree.kids.len, many: p.marks.len - marks), inner: List(at: 0, many: 0))
+	p.tree.kids.add_all(p.marks[marks..<p.marks.len])
+	p.marks.cut(marks)
+	if is_free(edit p): c.name = type_name(edit p)
+	type_parameters(edit p)
+	if eat(edit p, Tok.Extends):
+		c.parent = left_side(edit p)
+		if p.typed and (p.now.tok == Tok.Lt or p.now.tok == Tok.Shl): angles(edit p)
+	if p.typed and eat(edit p, Tok.Implements): parents(edit p)
+	expect(edit p, Tok.LBrace)
+	var open = NONE                                 // in TypeScript a method can have several types, and the last of them has the body
+	while p.now.tok != Tok.RBrace and p.why.len == 0:
+		if eat(edit p, Tok.Semi): continue
+		let was = open
+		open = NONE
+		let name = part(edit p, edit c, edit open)
+		if was != NONE and name != was: open = was
+		if open != NONE and open != name: break
+	if open != NONE: fail(edit p, from, "A method has no body")
+	expect(edit p, Tok.RBrace)
+	c.parts = List(at: p.tree.kids.len, many: p.props.len - props + p.stack.len - base)
+	p.tree.kids.add_all(p.props[props..<p.props.len])
+	p.tree.kids.add_all(p.stack[base..<p.stack.len])
+	p.props.cut(props)
+	p.stack.cut(base)
+	c.inner = List(at: p.tree.kids.len, many: p.marks.len - marks)
+	p.tree.kids.add_all(p.marks[marks..<p.marks.len])
+	p.marks.cut(marks)
+	p.tree.classes.add(c)
+	return node(edit p, from, What.Class(p.tree.classes.len - 1))
+fn starts_key(t: Tok) -> bool:
+	match t:
+		Str, Num, BigInt, LBracket, Hash: return true
+		_: return is_word(t)
+// The words before the name of a part of a class, as bits. JavaScript only has the first three
+const FIXED = 1                                         // static
+const WAITS = 2                                         // async
+const ACCESSOR = 4
+const READONLY = 8
+const OVERRIDE = 16
+const ABSTRACT = 32
+const DECLARE = 64
+const SHOWN = 128                                       // public, private, protected
+fn modifier(t: Tok) -> u32:                             // or 0 if it is none
+	match t:
+		Static: return FIXED
+		Async: return WAITS
+		Accessor: return ACCESSOR
+		Readonly: return READONLY
+		Override: return OVERRIDE
+		Abstract: return ABSTRACT
+		Declare: return DECLARE
+		Public, Private, Protected: return SHOWN
+		_: return 0
+fn not_before(modifier: u32) -> u32:                    // which ones can't stand before it. None stands there twice
+	match modifier:
+		SHOWN: return SHOWN | ABSTRACT | FIXED | OVERRIDE | READONLY | ACCESSOR
+		FIXED: return FIXED | ABSTRACT | OVERRIDE | READONLY | ACCESSOR
+		ABSTRACT: return ABSTRACT | FIXED | OVERRIDE | ACCESSOR
+		OVERRIDE: return OVERRIDE | READONLY | ACCESSOR | DECLARE
+		DECLARE: return DECLARE | OVERRIDE
+		_: return modifier
+record Modifiers: all: u32, access: Access, _: u8[3]
+fn modifiers(edit p: Parser) -> Modifiers:              // up to the name. The last word can be the name itself
+	var m = Modifiers(all: 0, access: Access.Plain)
+	while true:
+		let access = Access.Get if p.now.tok == Tok.Get else (Access.Set if p.now.tok == Tok.Set else Access.Plain)
+		let new = modifier(p.now.tok)
+		if access == Access.Plain and (new == 0 or new > ACCESSOR and not p.typed) or not_before(new) & m.all > 0: return m
+		let then = peek(edit p)
+		if not starts_key(then.tok) and (access != Access.Plain or then.tok != Tok.Mul and (new != FIXED or then.tok != Tok.LBrace)): return m
+		if then.line and new > FIXED: return m         // the others end at the end of the line
+		next(edit p)
+		m.access = access
+		m.all |= new
+		if new == WAITS or access != Access.Plain: return m
+fn part(edit p: Parser, edit c: ClassNode, edit open: Atom) -> Atom: // gives the name of a method, and sets `open` to it if its body has to come yet
+	let from = p.now.from
+	let marks = p.marks.len
+	decorators(edit p)
+	let m = modifiers(edit p)
+	let fixed = m.all & FIXED > 0
+	if fixed and p.now.tok == Tok.LBrace:
+		forbid(edit p, p.marks.len > marks or m.all != FIXED, "Before a static block nothing can stand but `static`")
+		p.stack.add(static_block(edit p, from))
+		return NONE
+	if p.typed and p.now.tok == Tok.LBracket and index_signature(edit p): return NONE
+	let waits = m.all & WAITS > 0
+	let gives = m.access == Access.Plain and eat(edit p, Tok.Mul)
+	let at = p.now
+	let k = key(edit p)
+	let name = NONE if k.computed else key_name(p, k.n)
+	let ctor = name == word(Tok.Constructor) and not fixed
+	forbid(edit p, fixed and name == word(Tok.Prototype), "Nothing static can be called `prototype`")
+	if at.tok == Tok.Hash and at.atom == word(Tok.Constructor): fail(edit p, at.from, "Nothing private can be called `#constructor`")
+	if at.tok == Tok.Hash and m.all & (SHOWN | ABSTRACT) > 0: fail(edit p, from, "What has a # is private already, and nothing else can say who sees it")
+	let maybe = p.typed and eat(edit p, Tok.Quest)
+	if p.typed and not maybe and not p.now.line: eat(edit p, Tok.Not)
+	if p.now.tok == Tok.LParen or p.now.tok == Tok.Lt or gives or waits or m.access != Access.Plain:
+		forbid(edit p, m.all & (ACCESSOR | READONLY | DECLARE) > 0, "Only a field can be `accessor`, `readonly` or `declare`")
+		if ctor and (gives or waits or m.access != Access.Plain): fail(edit p, at.from, "The constructor can't be a getter, a setter, a generator or asynchronous")
+		let props = p.props.len
+		let f = method(edit p, m.access, waits, gives, ctor and c.parent != NONE, not ctor)
+		if p.tree.functions[p.tree.functions.len - 1].bodiless:
+			p.props.cut(props)
+			if m.all & ABSTRACT > 0 or maybe or p.at.ambient: return name
+			if m.access != Access.Plain: fail(edit p, at.from, "This has no body")
+			open = name
+			return name
+		if m.all & ABSTRACT > 0: fail(edit p, from, "What is abstract has no body")
+		if ctor:
+			if c.ctor != NONE: fail(edit p, at.from, "A class has only one constructor")
+			c.ctor = f
+			if p.props.len > props: fill(edit p, f, props, c.parent != NONE)
+		let kind = MKind.Get if m.access == Access.Get else (MKind.Set if m.access == Access.Set else MKind.Method)
+		p.stack.add(node(edit p, from, What.Method(kind:, fixed:, computed: k.computed, key: k.n, f:)))
+		return name
+	if name == word(Tok.Constructor): fail(edit p, at.from, "No field can be called `constructor`")
+	annotation(edit p)
+	var value = NONE
+	if eat(edit p, Tok.Assign):
+		let was = p.at
+		p.at = around(p, false, false, true, false)
+		p.at.function = false
+		p.at.params = false
+		p.at.fixed = true
+		value = assignment(edit p)
+		p.at = was
+	end(edit p)
+	if m.all & (DECLARE | ABSTRACT) > 0: return NONE
+	if m.all & ACCESSOR > 0: p.stack.add(node(edit p, from, What.Accessor(computed: k.computed, key: k.n, value:)))
+	else: p.stack.add(node(edit p, from, What.Field(fixed:, computed: k.computed, key: k.n, value:)))
+	return NONE
+fn static_block(edit p: Parser, from: u32) -> N:
+	let was = p.at
+	let base = p.stack.len
+	p.at = around(p, false, false, true, false)
+	p.at.function = false
+	p.at.params = false
+	p.at.fixed = true
+	p.at.barred = true
+	p.inner += 1
+	next(edit p)
+	statements(edit p)
+	expect(edit p, Tok.RBrace)
+	p.inner -= 1
+	p.at = was
+	return node(edit p, from, What.Static(list(edit p, base)))
